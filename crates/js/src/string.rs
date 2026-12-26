@@ -337,13 +337,14 @@ impl Str {
         }
         let cell = Str {
             kind: Kind::String,
-            flags: Cell::new(ROPE | u8::from(wide)),
+            flags: Cell::new(u8::from(wide)),
             length: length as u32,
             hash: Cell::new(0),
             data: Cell::new(std::ptr::null()),
         };
         let string = heap.alloc_extra(cell, 2 * size_of::<JsStr>());
         unsafe { string.behind().cast::<[JsStr; 2]>().write([left, right]) };
+        string.flags.set(ROPE | u8::from(wide));
         string
     }
 
@@ -367,13 +368,14 @@ impl Str {
         };
         let cell = Str {
             kind: Kind::String,
-            flags: Cell::new(SLICE | string.flags.get() & WIDE),
+            flags: Cell::new(string.flags.get() & WIDE),
             length: length as u32,
             hash: Cell::new(0),
             data: Cell::new(data),
         };
         let part = heap.alloc_extra(cell, size_of::<JsStr>());
         unsafe { part.behind().cast::<JsStr>().write(base) };
+        part.flags.set(part.flags.get() | SLICE);
         part
     }
 

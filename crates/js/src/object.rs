@@ -286,6 +286,12 @@ impl Object {
         self.set_flag(PROTOTYPE);
     }
 
+    /// Reports whether the object is a prototype.
+    #[inline(always)]
+    pub fn is_prototype(&self) -> bool {
+        self.has_flag(PROTOTYPE)
+    }
+
     /// Tells caches that they may be wrong if they depend on this object.
     #[inline(always)]
     fn note_change(&self, vm: &Vm) {

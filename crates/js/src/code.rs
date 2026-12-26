@@ -666,29 +666,36 @@ unsafe impl Trace for Compiled {
 pub struct Env {
     /// The environment around it.
     pub parent: Option<Gc<Env>>,
-    /// Number of slots.
-    count: u32,
+    /// Number of slots. The cell also tells the compiler that memory reached
+    /// through a shared reference changes, as the slots behind it do.
+    count: Cell<u32>,
 }
 
 impl Env {
     /// Makes an environment whose slots have a value.
     pub fn new(heap: &gc::Heap, parent: Option<Gc<Env>>, count: u32, value: Value) -> Gc<Env> {
-        let env = heap.alloc_extra(Env { parent, count: 0 }, count as usize * 8);
+        let env = heap.alloc_extra(
+            Env {
+                parent,
+                count: Cell::new(0),
+            },
+            count as usize * 8,
+        );
         unsafe {
             for slot in 0..count as usize {
                 env.slots().add(slot).write(value);
             }
-            (*env.as_ptr()).count = count;
         }
+        env.count.set(count);
         env
     }
 
     /// Makes a copy.
     pub fn copy(heap: &gc::Heap, from: Gc<Env>) -> Gc<Env> {
-        let env = Env::new(heap, from.parent, from.count, Value::UNDEFINED);
+        let env = Env::new(heap, from.parent, from.count.get(), Value::UNDEFINED);
         unsafe {
             env.slots()
-                .copy_from_nonoverlapping(from.slots(), from.count as usize);
+                .copy_from_nonoverlapping(from.slots(), from.count.get() as usize);
         }
         env
     }
@@ -703,14 +710,14 @@ impl Env {
     /// Returns the value of a slot.
     #[inline(always)]
     pub fn load(&self, slot: u32) -> Value {
-        debug_assert!(slot < self.count);
+        debug_assert!(slot < self.count.get());
         unsafe { self.slots().add(slot as usize).read() }
     }
 
     /// Changes the value of a slot.
     #[inline(always)]
     pub fn store(&self, slot: u32, value: Value) {
-        debug_assert!(slot < self.count);
+        debug_assert!(slot < self.count.get());
         unsafe { self.slots().add(slot as usize).write(value) };
     }
 }
@@ -718,7 +725,7 @@ impl Env {
 unsafe impl Trace for Env {
     fn trace(&self, marker: &mut Marker) {
         self.parent.trace(marker);
-        for slot in 0..self.count {
+        for slot in 0..self.count.get() {
             self.load(slot).trace(marker);
         }
     }

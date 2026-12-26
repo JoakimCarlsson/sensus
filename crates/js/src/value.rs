@@ -101,6 +101,12 @@ impl Value {
         }
     }
 
+    /// Makes a value from one of the constants whose bits fit into a byte.
+    #[inline(always)]
+    pub(crate) const fn small(bits: u8) -> Value {
+        Value::from_bits(bits as u64)
+    }
+
     /// Returns the bits.
     #[inline(always)]
     pub const fn bits(self) -> u64 {
