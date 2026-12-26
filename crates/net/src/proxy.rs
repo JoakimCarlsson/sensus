@@ -1,0 +1,111 @@
+//! Proxies.
+
+use url::Url;
+
+/// How to talk to a proxy.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ProxyKind {
+    /// Plain HTTP.
+    Http,
+    /// HTTP inside TLS.
+    Https,
+    /// SOCKS5; the proxy looks names up.
+    Socks5,
+}
+
+/// A server that connects on our behalf.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Proxy {
+    /// How to talk to it.
+    pub kind: ProxyKind,
+    /// Its host.
+    pub host: String,
+    /// Its port.
+    pub port: u16,
+    /// Name and password to sign in with.
+    pub credentials: Option<(String, String)>,
+    /// Hosts that are reached directly: names, suffixes that start with a dot
+    /// or `*`, or `<local>` for names without dots.
+    pub bypass: Vec<String>,
+}
+
+impl Proxy {
+    /// Parses an address such as `socks5://name:password@host:1080`. The
+    /// scheme defaults to `http`.
+    pub fn parse(text: &str) -> Option<Proxy> {
+        let text = text.trim();
+        let (scheme, rest) = text.split_once("://").unwrap_or(("http", text));
+        let (kind, port) = match scheme.to_ascii_lowercase().as_str() {
+            "http" => (ProxyKind::Http, 80),
+            "https" => (ProxyKind::Https, 443),
+            "socks5" | "socks5h" | "socks" => (ProxyKind::Socks5, 1080),
+            _ => return None,
+        };
+        let url = Url::parse(&format!("ws://{rest}"), None)?;
+        let decode = |text: &str| {
+            String::from_utf8_lossy(&url::percent_decode(text.as_bytes())).into_owned()
+        };
+        let explicit = rest
+            .rsplit('@')
+            .next()?
+            .trim_end_matches('/')
+            .ends_with(":80");
+        Some(Proxy {
+            kind,
+            host: url.hostname(),
+            port: url.port().unwrap_or(if explicit { 80 } else { port }),
+            credentials: url
+                .has_credentials()
+                .then(|| (decode(url.username()), decode(url.password()))),
+            bypass: Vec::new(),
+        })
+    }
+
+    /// Reports whether a host is reached directly.
+    pub fn bypasses(&self, host: &str) -> bool {
+        self.bypass.iter().any(|rule| match rule.trim() {
+            "" => false,
+            "*" => true,
+            "<local>" => !host.contains('.') && !host.contains(':'),
+            rule => {
+                let rule = rule.trim_start_matches('*');
+                match rule.strip_prefix('.') {
+                    Some(domain) => {
+                        host.eq_ignore_ascii_case(domain)
+                            || (host.len() > rule.len()
+                                && host[host.len() - rule.len()..].eq_ignore_ascii_case(rule))
+                    }
+                    None => host.eq_ignore_ascii_case(rule),
+                }
+            }
+        })
+    }
+
+    /// Returns the value of the `Proxy-Authorization` header.
+    pub(crate) fn authorization(&self) -> Option<String> {
+        let (name, password) = self.credentials.as_ref()?;
+        Some(format!(
+            "Basic {}",
+            base64(format!("{name}:{password}").as_bytes())
+        ))
+    }
+}
+
+/// Encodes bytes in Base64.
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let mut group = [0; 4];
+        group[1..=chunk.len()].copy_from_slice(chunk);
+        let word = u32::from_be_bytes(group);
+        for at in 0..4 {
+            out.push(if at <= chunk.len() {
+                char::from(DIGITS[(word >> (18 - 6 * at) & 63) as usize])
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}

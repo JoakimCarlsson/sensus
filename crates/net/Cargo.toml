@@ -1,0 +1,19 @@
+[package]
+name = "net"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+compress.workspace = true
+rustls = { version = "0.23.49", default-features = false, features = [
+  "ring",
+  "std",
+  "tls12",
+] }
+url.workspace = true
+webpki-roots = "1.0.12"

@@ -13,6 +13,7 @@ compress = { path = "crates/compress" }
 gc = { path = "crates/gc" }
 html = { path = "crates/html" }
 json = { path = "crates/json" }
+net = { path = "crates/net" }
 unicode = { path = "crates/unicode" }
 url = { path = "crates/url" }
 dom = { path = "crates/dom" }
