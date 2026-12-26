@@ -132,6 +132,157 @@ def idna():
     (TARGET / "idna.txt").write_bytes(text)
 
 
+def aliases(name):
+    """Yield the fields of each line of a file of aliases."""
+    for line in (SOURCE / name).read_text(encoding="utf-8").splitlines():
+        line = line.split("#")[0].strip()
+        if line:
+            yield [field.strip() for field in line.split(";")]
+
+
+def varint(value):
+    """Return a number in 7-bit groups, the lowest first."""
+    out = bytearray()
+    while value >= 0x80:
+        out.append(value & 0x7F | 0x80)
+        value >>= 7
+    out.append(value)
+    return bytes(out)
+
+
+BINARY = (
+    "ASCII_Hex_Digit Alphabetic Bidi_Control Bidi_Mirrored Case_Ignorable Cased "
+    "Changes_When_Casefolded Changes_When_Casemapped Changes_When_Lowercased "
+    "Changes_When_NFKC_Casefolded Changes_When_Titlecased Changes_When_Uppercased Dash "
+    "Default_Ignorable_Code_Point Deprecated Diacritic Emoji Emoji_Component Emoji_Modifier "
+    "Emoji_Modifier_Base Emoji_Presentation Extended_Pictographic Extender Grapheme_Base "
+    "Grapheme_Extend Hex_Digit IDS_Binary_Operator IDS_Trinary_Operator ID_Continue ID_Start "
+    "Ideographic Join_Control Logical_Order_Exception Lowercase Math Noncharacter_Code_Point "
+    "Pattern_Syntax Pattern_White_Space Quotation_Mark Radical Regional_Indicator "
+    "Sentence_Terminal Soft_Dotted Terminal_Punctuation Unified_Ideograph Uppercase "
+    "Variation_Selector White_Space XID_Continue XID_Start"
+).split()
+
+
+def code_point_sets():
+    """Write the sets that regular expressions name.
+
+    Each line of `sets.txt` holds the names of a set separated by `|`, the
+    offset of its data in `sets.bin` and the length. The data are the distances
+    between the places where the set begins and ends, as varints.
+    """
+    data, lines = b"", []
+
+    def add(names, points):
+        nonlocal data
+        edges, last = [], None
+        for point in sorted(points):
+            if point != last:
+                if last is not None:
+                    edges.append(last)
+                edges.append(point)
+            last = point + 1
+        if last is not None:
+            edges.append(last)
+        packed = b"".join(varint(b - a) for a, b in zip([0, *edges], edges))
+        lines.append(f"{'|'.join(dict.fromkeys(names))} {len(data)} {len(packed)}")
+        data += packed
+
+    categories = {}
+    for first, last, fields in rows("DerivedGeneralCategory.txt"):
+        categories.setdefault(fields[0], set()).update(range(first, last + 1))
+    values = {"gc": {}, "sc": {}}
+    names = {}
+    for fields in aliases("PropertyValueAliases.txt"):
+        if fields[0] in values:
+            values[fields[0]][fields[1]] = fields[1:]
+    for fields in aliases("PropertyAliases.txt"):
+        for field in fields:
+            names[field] = fields
+    groups = {"LC": ["Lu", "Ll", "Lt"]}
+    for short, all_names in values["gc"].items():
+        parts = groups.get(short) or [name for name in categories if name.startswith(short)]
+        add([f"gc={name}" for name in all_names], set().union(*(categories[p] for p in parts)))
+    scripts = {}
+    for first, last, fields in rows("Scripts.txt"):
+        scripts.setdefault(fields[0], set()).update(range(first, last + 1))
+    by_long = {all_names[1]: short for short, all_names in values["sc"].items()}
+    extended = {by_long[name]: set(points) for name, points in scripts.items()}
+    for first, last, fields in rows("ScriptExtensions.txt"):
+        for point in range(first, last + 1):
+            for name in ("Zyyy", "Zinh"):
+                extended[name].discard(point)
+        for name in fields[0].split():
+            extended.setdefault(name, set()).update(range(first, last + 1))
+    for name, points in scripts.items():
+        short = by_long[name]
+        all_names = values["sc"][short]
+        if points == extended[short]:
+            add([f"{key}={name}" for key in ("sc", "scx") for name in all_names], points)
+        else:
+            add([f"sc={name}" for name in all_names], points)
+            add([f"scx={name}" for name in all_names], extended[short])
+    binary = {name: set() for name in BINARY}
+    for source in ("PropList.txt", "DerivedCoreProperties.txt", "emoji-data.txt",
+                   "DerivedNormalizationProps.txt"):
+        for first, last, fields in rows(source):
+            if fields[0] in binary:
+                binary[fields[0]].update(range(first, last + 1))
+    for line in (SOURCE / "UnicodeData.txt").read_text(encoding="utf-8").splitlines():
+        fields = line.split(";")
+        if fields[9] == "Y":
+            binary["Bidi_Mirrored"].add(int(fields[0], 16))
+    for name, points in binary.items():
+        assert points, name
+        known = names.get(name, [name])
+        add([name, *known], points)
+    (TARGET / "sets.bin").write_bytes(data)
+    (TARGET / "sets.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def emoji_sequences():
+    """Write the emoji sequences, a line for each kind with its name first."""
+    kinds = {}
+    for source in ("emoji-sequences.txt", "emoji-zwj-sequences.txt"):
+        for line in (SOURCE / source).read_text(encoding="utf-8").splitlines():
+            line = line.split("#")[0].strip()
+            if not line:
+                continue
+            points, kind = (field.strip() for field in line.split(";")[:2])
+            if ".." in points:
+                first, last = (int(part, 16) for part in points.split(".."))
+                found = [chr(point) for point in range(first, last + 1)]
+            else:
+                found = ["".join(chr(int(part, 16)) for part in points.split())]
+            kinds.setdefault(kind, []).extend(found)
+    lines = [" ".join([kind, *found]) for kind, found in kinds.items()]
+    (TARGET / "emoji.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def folding():
+    """Write simple case folding.
+
+    `fold.bin` holds runs of characters that fold by the same distance: the
+    first and last as 32-bit words, the step between them and the distance.
+    """
+    runs = []
+    for line in (SOURCE / "CaseFolding.txt").read_text(encoding="utf-8").splitlines():
+        fields = [field.strip() for field in line.split("#")[0].split(";")]
+        if len(fields) < 3 or fields[1] not in "CS":
+            continue
+        code, target = int(fields[0], 16), int(fields[2], 16)
+        distance = target - code
+        if runs and runs[-1][3] == distance:
+            first, last, step, _ = runs[-1]
+            gap = code - last
+            if gap <= 2 and (first == last or gap == step):
+                runs[-1] = (first, code, gap, distance)
+                continue
+        runs.append((code, code, 1, distance))
+    (TARGET / "fold.bin").write_bytes(b"".join(struct.pack("<IIii", *run) for run in runs))
+
+
+
 def main():
     """Write all tables."""
     TARGET.mkdir(parents=True, exist_ok=True)
@@ -144,6 +295,9 @@ def main():
     ranges("combining.bin", combining)
     decompositions()
     idna()
+    code_point_sets()
+    emoji_sequences()
+    folding()
 
 
 if __name__ == "__main__":

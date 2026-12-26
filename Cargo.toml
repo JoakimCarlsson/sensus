@@ -16,6 +16,7 @@ gc = { path = "crates/gc" }
 html = { path = "crates/html" }
 json = { path = "crates/json" }
 net = { path = "crates/net" }
+regex = { path = "crates/regex" }
 unicode = { path = "crates/unicode" }
 url = { path = "crates/url" }
 dom = { path = "crates/dom" }
