@@ -1,0 +1,812 @@
+//! Nodes and the links between them.
+
+use crate::walk::{Ancestors, Children, Descendants};
+use crate::{Atom, name};
+use gc::{AnyGc, Gc, Heap, Marker, Trace};
+use std::cell::{Cell, Ref, RefCell};
+
+/// What a node is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Kind {
+    /// An [`Element`].
+    Element,
+    /// A [`Text`] node.
+    Text,
+    /// A CDATA section, stored as [`Text`].
+    CData,
+    /// A comment, stored as [`Text`].
+    Comment,
+    /// A processing instruction, stored as [`Text`] with a name.
+    Instruction,
+    /// A document type declaration, stored as [`Text`] with a name.
+    Doctype,
+    /// A [`Document`].
+    Document,
+    /// A document fragment.
+    Fragment,
+    /// The root of a shadow tree.
+    Shadow,
+}
+
+/// The namespace of an element or attribute.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Namespace {
+    /// No namespace.
+    None,
+    /// `http://www.w3.org/1999/xhtml`
+    Html,
+    /// `http://www.w3.org/2000/svg`
+    Svg,
+    /// `http://www.w3.org/1998/Math/MathML`
+    MathMl,
+    /// `http://www.w3.org/1999/xlink`
+    XLink,
+    /// `http://www.w3.org/XML/1998/namespace`
+    Xml,
+    /// `http://www.w3.org/2000/xmlns/`
+    Xmlns,
+    /// Any other address.
+    Other(Atom),
+}
+
+impl Namespace {
+    /// Returns the namespace with the given address.
+    pub fn from_url(url: &str) -> Namespace {
+        match url {
+            "" => Namespace::None,
+            "http://www.w3.org/1999/xhtml" => Namespace::Html,
+            "http://www.w3.org/2000/svg" => Namespace::Svg,
+            "http://www.w3.org/1998/Math/MathML" => Namespace::MathMl,
+            "http://www.w3.org/1999/xlink" => Namespace::XLink,
+            "http://www.w3.org/XML/1998/namespace" => Namespace::Xml,
+            "http://www.w3.org/2000/xmlns/" => Namespace::Xmlns,
+            other => Namespace::Other(Atom::new(other)),
+        }
+    }
+
+    /// Returns the address of the namespace, empty for none.
+    pub fn url(self) -> &'static str {
+        match self {
+            Namespace::None => "",
+            Namespace::Html => "http://www.w3.org/1999/xhtml",
+            Namespace::Svg => "http://www.w3.org/2000/svg",
+            Namespace::MathMl => "http://www.w3.org/1998/Math/MathML",
+            Namespace::XLink => "http://www.w3.org/1999/xlink",
+            Namespace::Xml => "http://www.w3.org/XML/1998/namespace",
+            Namespace::Xmlns => "http://www.w3.org/2000/xmlns/",
+            Namespace::Other(url) => url.as_str(),
+        }
+    }
+}
+
+/// A pointer to a node of any kind.
+pub type NodeRef = Gc<Node>;
+
+/// The part every node starts with.
+#[repr(C)]
+pub struct Node {
+    /// What the node is, which fixes the type of the whole cell.
+    kind: Kind,
+    /// Bits owned by style and layout; see their crates.
+    pub flags: Cell<u32>,
+    /// The parent, if any.
+    parent: Cell<Option<NodeRef>>,
+    /// The sibling before this node.
+    previous: Cell<Option<NodeRef>>,
+    /// The sibling after this node.
+    next: Cell<Option<NodeRef>>,
+    /// The first child.
+    first: Cell<Option<NodeRef>>,
+    /// The last child.
+    last: Cell<Option<NodeRef>>,
+    /// The document the node belongs to; a document names itself.
+    document: Cell<Option<NodeRef>>,
+    /// The script object that stands for the node.
+    pub wrapper: Cell<Option<AnyGc>>,
+}
+
+unsafe impl Trace for Node {
+    fn trace(&self, marker: &mut Marker) {
+        self.parent.trace(marker);
+        self.previous.trace(marker);
+        self.next.trace(marker);
+        self.first.trace(marker);
+        self.last.trace(marker);
+        self.document.trace(marker);
+        self.wrapper.trace(marker);
+    }
+}
+
+/// One attribute of an element.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Attribute {
+    /// Namespace of the name.
+    pub namespace: Namespace,
+    /// Prefix, empty for none.
+    pub prefix: Atom,
+    /// Name without its prefix.
+    pub local: Atom,
+    /// The value.
+    pub value: Box<str>,
+}
+
+impl Attribute {
+    /// Creates an attribute without a namespace.
+    pub fn new(local: Atom, value: impl Into<Box<str>>) -> Self {
+        Attribute {
+            namespace: Namespace::None,
+            prefix: Atom::EMPTY,
+            local,
+            value: value.into(),
+        }
+    }
+
+    /// Returns the name with its prefix.
+    pub fn qualified(&self) -> Atom {
+        qualified(self.prefix, self.local)
+    }
+}
+
+/// Joins a prefix and a local name.
+fn qualified(prefix: Atom, local: Atom) -> Atom {
+    if prefix.is_empty() {
+        local
+    } else {
+        Atom::new(&format!("{prefix}:{local}"))
+    }
+}
+
+/// An element.
+#[repr(C)]
+pub struct Element {
+    /// Links and shared state.
+    node: Node,
+    /// Namespace of the tag name.
+    pub namespace: Namespace,
+    /// Prefix of the tag name, empty for none.
+    pub prefix: Atom,
+    /// Tag name without its prefix.
+    pub local: Atom,
+    /// The `id` attribute, empty for none.
+    id: Cell<Atom>,
+    /// The words of the `class` attribute.
+    classes: RefCell<Box<[Atom]>>,
+    /// Attributes in source order.
+    attributes: RefCell<Vec<Attribute>>,
+    /// The fragment behind a `template`, or the shadow root of a host.
+    pub inner: Cell<Option<NodeRef>>,
+}
+
+unsafe impl Trace for Element {
+    fn trace(&self, marker: &mut Marker) {
+        self.node.trace(marker);
+        self.inner.trace(marker);
+    }
+}
+
+/// A node that carries character data.
+#[repr(C)]
+pub struct Text {
+    /// Links and shared state.
+    node: Node,
+    /// Target of an instruction or name of a doctype, empty otherwise.
+    pub name: Atom,
+    /// The characters.
+    data: RefCell<String>,
+    /// Public and system identifiers of a doctype.
+    pub identifiers: Option<Box<(String, String)>>,
+}
+
+unsafe impl Trace for Text {
+    fn trace(&self, marker: &mut Marker) {
+        self.node.trace(marker);
+    }
+}
+
+/// How a document departs from the standards when it is laid out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Quirks {
+    /// Standards mode.
+    No,
+    /// Only table cells differ.
+    Limited,
+    /// Full quirks mode.
+    Yes,
+}
+
+/// Whether a document holds HTML or XML.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    /// Names are matched without case.
+    Html,
+    /// Names are matched as written.
+    Xml,
+}
+
+/// A document.
+#[repr(C)]
+pub struct Document {
+    /// Links and shared state.
+    node: Node,
+    /// Whether the document holds HTML or XML.
+    pub mode: Mode,
+    /// The quirks its doctype asked for.
+    pub quirks: Cell<Quirks>,
+    /// Grows with every change to the tree, attributes or text.
+    pub version: Cell<u64>,
+    /// The document that owns the contents of this one's templates.
+    templates: Cell<Option<NodeRef>>,
+}
+
+unsafe impl Trace for Document {
+    fn trace(&self, marker: &mut Marker) {
+        self.node.trace(marker);
+        self.templates.trace(marker);
+    }
+}
+
+impl Node {
+    /// Creates the shared part of an unlinked node.
+    fn new(kind: Kind, document: Option<NodeRef>) -> Node {
+        Node {
+            kind,
+            flags: Cell::new(0),
+            parent: Cell::new(None),
+            previous: Cell::new(None),
+            next: Cell::new(None),
+            first: Cell::new(None),
+            last: Cell::new(None),
+            document: Cell::new(document),
+            wrapper: Cell::new(None),
+        }
+    }
+
+    /// Creates an empty document.
+    pub fn document(heap: &Heap, mode: Mode) -> NodeRef {
+        let document = upcast(heap.alloc(Document {
+            node: Node::new(Kind::Document, None),
+            mode,
+            quirks: Cell::new(Quirks::No),
+            version: Cell::new(0),
+            templates: Cell::new(None),
+        }));
+        document.document.set(Some(document));
+        document
+    }
+
+    /// Creates an element without attributes. A `template` gets its contents.
+    pub fn element(
+        heap: &Heap,
+        document: NodeRef,
+        namespace: Namespace,
+        prefix: Atom,
+        local: Atom,
+    ) -> NodeRef {
+        let element = heap.alloc(Element {
+            node: Node::new(Kind::Element, Some(document)),
+            namespace,
+            prefix,
+            local,
+            id: Cell::new(Atom::EMPTY),
+            classes: RefCell::default(),
+            attributes: RefCell::default(),
+            inner: Cell::new(None),
+        });
+        if namespace == Namespace::Html && local == name::template {
+            let owner = template_document(heap, document);
+            element.inner.set(Some(Node::fragment(heap, owner)));
+        }
+        upcast(element)
+    }
+
+    /// Creates an HTML element without attributes.
+    pub fn html(heap: &Heap, document: NodeRef, local: Atom) -> NodeRef {
+        Node::element(heap, document, Namespace::Html, Atom::EMPTY, local)
+    }
+
+    /// Creates a text node.
+    pub fn text(heap: &Heap, document: NodeRef, data: impl Into<String>) -> NodeRef {
+        Node::character(heap, document, Kind::Text, Atom::EMPTY, data.into(), None)
+    }
+
+    /// Creates a comment.
+    pub fn comment(heap: &Heap, document: NodeRef, data: impl Into<String>) -> NodeRef {
+        Node::character(
+            heap,
+            document,
+            Kind::Comment,
+            Atom::EMPTY,
+            data.into(),
+            None,
+        )
+    }
+
+    /// Creates a CDATA section.
+    pub fn cdata(heap: &Heap, document: NodeRef, data: impl Into<String>) -> NodeRef {
+        Node::character(heap, document, Kind::CData, Atom::EMPTY, data.into(), None)
+    }
+
+    /// Creates a processing instruction.
+    pub fn instruction(
+        heap: &Heap,
+        document: NodeRef,
+        target: Atom,
+        data: impl Into<String>,
+    ) -> NodeRef {
+        Node::character(heap, document, Kind::Instruction, target, data.into(), None)
+    }
+
+    /// Creates a document type declaration.
+    pub fn doctype(
+        heap: &Heap,
+        document: NodeRef,
+        name: Atom,
+        public: String,
+        system: String,
+    ) -> NodeRef {
+        let identifiers = Some(Box::new((public, system)));
+        Node::character(
+            heap,
+            document,
+            Kind::Doctype,
+            name,
+            String::new(),
+            identifiers,
+        )
+    }
+
+    /// Creates a document fragment.
+    pub fn fragment(heap: &Heap, document: NodeRef) -> NodeRef {
+        heap.alloc(Node::new(Kind::Fragment, Some(document)))
+    }
+
+    /// Creates a node that carries character data.
+    fn character(
+        heap: &Heap,
+        document: NodeRef,
+        kind: Kind,
+        name: Atom,
+        data: String,
+        identifiers: Option<Box<(String, String)>>,
+    ) -> NodeRef {
+        heap.add_external(data.capacity());
+        upcast(heap.alloc(Text {
+            node: Node::new(kind, Some(document)),
+            name,
+            data: RefCell::new(data),
+            identifiers,
+        }))
+    }
+
+    /// Returns what the node is.
+    #[inline(always)]
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// Returns the parent.
+    #[inline(always)]
+    pub fn parent(&self) -> Option<NodeRef> {
+        self.parent.get()
+    }
+
+    /// Returns the sibling before this node.
+    #[inline(always)]
+    pub fn previous(&self) -> Option<NodeRef> {
+        self.previous.get()
+    }
+
+    /// Returns the sibling after this node.
+    #[inline(always)]
+    pub fn next(&self) -> Option<NodeRef> {
+        self.next.get()
+    }
+
+    /// Returns the first child.
+    #[inline(always)]
+    pub fn first(&self) -> Option<NodeRef> {
+        self.first.get()
+    }
+
+    /// Returns the last child.
+    #[inline(always)]
+    pub fn last(&self) -> Option<NodeRef> {
+        self.last.get()
+    }
+
+    /// Returns the node as an element.
+    #[inline(always)]
+    pub fn as_element(&self) -> Option<&Element> {
+        (self.kind == Kind::Element).then(|| unsafe { &*(self as *const Node).cast::<Element>() })
+    }
+
+    /// Returns the node as character data, when it is text, a CDATA section, a
+    /// comment, an instruction or a doctype.
+    #[inline(always)]
+    pub fn as_character(&self) -> Option<&Text> {
+        matches!(
+            self.kind,
+            Kind::Text | Kind::CData | Kind::Comment | Kind::Instruction | Kind::Doctype
+        )
+        .then(|| unsafe { &*(self as *const Node).cast::<Text>() })
+    }
+
+    /// Returns the characters of a text node or CDATA section.
+    #[inline]
+    pub fn as_text(&self) -> Option<Ref<'_, String>> {
+        matches!(self.kind, Kind::Text | Kind::CData)
+            .then(|| unsafe { &*(self as *const Node).cast::<Text>() }.data())
+    }
+
+    /// Returns the node as a document.
+    #[inline(always)]
+    pub fn as_document(&self) -> Option<&Document> {
+        (self.kind == Kind::Document).then(|| unsafe { &*(self as *const Node).cast::<Document>() })
+    }
+
+    /// Returns the document the node belongs to.
+    #[inline(always)]
+    pub fn owner(&self) -> NodeRef {
+        self.document.get().expect("every node has a document")
+    }
+
+    /// Reports whether the node is an HTML element with this name.
+    #[inline]
+    pub fn is_html(&self, local: Atom) -> bool {
+        self.as_element()
+            .is_some_and(|element| element.local == local && element.namespace == Namespace::Html)
+    }
+
+    /// Iterates over the children.
+    pub fn children(&self) -> Children {
+        Children::new(self.first.get())
+    }
+
+    /// Iterates over the parent, its parent and so on.
+    pub fn ancestors(&self) -> Ancestors {
+        Ancestors::new(self.parent.get())
+    }
+
+    /// Joins the text below the node.
+    pub fn text_content(&self) -> String {
+        let mut out = String::new();
+        self.push_text(&mut out);
+        out
+    }
+
+    /// Appends the text below the node to `out`.
+    fn push_text(&self, out: &mut String) {
+        let mut at = self.first.get();
+        let top = self as *const Node;
+        while let Some(node) = at {
+            if let Some(text) = node.as_text() {
+                out.push_str(&text);
+            }
+            at = node.first.get().or_else(|| {
+                let mut from = node;
+                loop {
+                    if let Some(next) = from.next.get() {
+                        return Some(next);
+                    }
+                    from = from.parent.get()?;
+                    if std::ptr::eq(from.as_ptr(), top) {
+                        return None;
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Forgets which kind of node a cell holds.
+fn upcast<T: Trace>(cell: Gc<T>) -> NodeRef {
+    unsafe { Gc::from_ptr(cell.as_ptr().cast()) }
+}
+
+/// Returns the document that owns the contents of templates in `document`.
+fn template_document(heap: &Heap, document: NodeRef) -> NodeRef {
+    let owner = document.as_document().expect("nodes belong to documents");
+    if let Some(templates) = owner.templates.get() {
+        return templates;
+    }
+    let templates = Node::document(heap, owner.mode);
+    let inner = templates.as_document().expect("just made");
+    inner.templates.set(Some(templates));
+    owner.templates.set(Some(templates));
+    templates
+}
+
+/// Tree surgery. These operations only move links; the rules of the DOM
+/// standard about what may go where are checked by the callers.
+pub trait Tree: Copy {
+    /// Adds `child` after the last child, taking it from its old parent.
+    fn append(self, child: NodeRef);
+    /// Adds `child` before `before`, or last when there is none.
+    fn insert(self, child: NodeRef, before: Option<NodeRef>);
+    /// Takes the node out of its parent.
+    fn detach(self);
+    /// Moves all children to the end of `target`.
+    fn move_children(self, target: NodeRef);
+    /// Iterates over everything below the node in document order.
+    fn descendants(self) -> Descendants;
+    /// Reports whether `other` is this node or lies below it.
+    fn contains(self, other: NodeRef) -> bool;
+    /// Copies the node, and everything below it when `deep`.
+    fn copy(self, heap: &Heap, document: NodeRef, deep: bool) -> NodeRef;
+    /// Moves the node and everything below it to another document.
+    fn adopt(self, heap: &Heap, document: NodeRef);
+}
+
+impl Tree for NodeRef {
+    fn append(self, child: NodeRef) {
+        self.insert(child, None);
+    }
+
+    fn insert(self, child: NodeRef, before: Option<NodeRef>) {
+        child.detach();
+        let previous = match before {
+            Some(before) => before.previous.replace(Some(child)),
+            None => self.last.replace(Some(child)),
+        };
+        match previous {
+            Some(previous) => previous.next.set(Some(child)),
+            None => self.first.set(Some(child)),
+        }
+        child.previous.set(previous);
+        child.next.set(before);
+        child.parent.set(Some(self));
+        self.touch();
+    }
+
+    fn detach(self) {
+        let Some(parent) = self.parent.take() else {
+            return;
+        };
+        let previous = self.previous.take();
+        let next = self.next.take();
+        match previous {
+            Some(previous) => previous.next.set(next),
+            None => parent.first.set(next),
+        }
+        match next {
+            Some(next) => next.previous.set(previous),
+            None => parent.last.set(previous),
+        }
+        parent.touch();
+    }
+
+    fn move_children(self, target: NodeRef) {
+        while let Some(child) = self.first.get() {
+            target.append(child);
+        }
+    }
+
+    fn descendants(self) -> Descendants {
+        Descendants::new(self)
+    }
+
+    fn contains(self, other: NodeRef) -> bool {
+        self == other || other.ancestors().any(|node| node == self)
+    }
+
+    fn copy(self, heap: &Heap, document: NodeRef, deep: bool) -> NodeRef {
+        let copy = copy_one(self, heap, document);
+        if !deep {
+            return copy;
+        }
+        let mut stack = gc::List::new(heap);
+        stack.push((self, copy));
+        while let Some((from, to)) = stack.pop() {
+            for child in from.children() {
+                let made = copy_one(child, heap, to.owner());
+                to.append(made);
+                stack.push((child, made));
+            }
+            let contents = from.as_element().and_then(|element| element.inner.get());
+            let target = to.as_element().and_then(|element| element.inner.get());
+            if let (Some(contents), Some(target)) = (contents, target) {
+                stack.push((contents, target));
+            }
+        }
+        copy
+    }
+
+    fn adopt(self, heap: &Heap, document: NodeRef) {
+        if self.owner() == document {
+            return;
+        }
+        self.document.set(Some(document));
+        for node in self.descendants() {
+            node.document.set(Some(document));
+        }
+        for node in std::iter::once(self).chain(self.descendants()) {
+            if !node.is_html(name::template) {
+                continue;
+            }
+            if let Some(contents) = node.as_element().and_then(|element| element.inner.get()) {
+                contents.adopt(heap, template_document(heap, document));
+            }
+        }
+    }
+}
+
+/// Copies a node without its children.
+fn copy_one(node: NodeRef, heap: &Heap, document: NodeRef) -> NodeRef {
+    if let Some(element) = node.as_element() {
+        let copy = Node::element(
+            heap,
+            document,
+            element.namespace,
+            element.prefix,
+            element.local,
+        );
+        let target = copy.as_element().expect("just made");
+        target.id.set(element.id.get());
+        *target.classes.borrow_mut() = element.classes.borrow().clone();
+        *target.attributes.borrow_mut() = element.attributes.borrow().clone();
+        return copy;
+    }
+    if let Some(text) = node.as_character() {
+        return Node::character(
+            heap,
+            document,
+            node.kind,
+            text.name,
+            text.data.borrow().clone(),
+            text.identifiers.clone(),
+        );
+    }
+    if let Some(old) = node.as_document() {
+        let copy = Node::document(heap, old.mode);
+        copy.as_document()
+            .expect("just made")
+            .quirks
+            .set(old.quirks.get());
+        return copy;
+    }
+    Node::fragment(heap, document)
+}
+
+impl Node {
+    /// Records that the document changed.
+    pub fn touch(&self) {
+        if let Some(document) = self.document.get()
+            && let Some(document) = document.as_document()
+        {
+            document.version.set(document.version.get() + 1);
+        }
+    }
+}
+
+impl Element {
+    /// Returns the `id`, empty for none.
+    #[inline(always)]
+    pub fn id(&self) -> Atom {
+        self.id.get()
+    }
+
+    /// Returns the words of the `class` attribute.
+    #[inline]
+    pub fn classes(&self) -> Ref<'_, [Atom]> {
+        Ref::map(self.classes.borrow(), |classes| &**classes)
+    }
+
+    /// Returns the attributes in source order.
+    pub fn attributes(&self) -> Ref<'_, Vec<Attribute>> {
+        self.attributes.borrow()
+    }
+
+    /// Returns the value of an attribute without a namespace.
+    pub fn attribute(&self, local: Atom) -> Option<Ref<'_, str>> {
+        self.attribute_ns(Namespace::None, local)
+    }
+
+    /// Returns the value of an attribute.
+    pub fn attribute_ns(&self, namespace: Namespace, local: Atom) -> Option<Ref<'_, str>> {
+        Ref::filter_map(self.attributes.borrow(), |attributes| {
+            attributes
+                .iter()
+                .find(|item| item.local == local && item.namespace == namespace)
+                .map(|item| &*item.value)
+        })
+        .ok()
+    }
+
+    /// Reports whether an attribute without a namespace is present.
+    pub fn has_attribute(&self, local: Atom) -> bool {
+        self.attributes
+            .borrow()
+            .iter()
+            .any(|item| item.local == local && item.namespace == Namespace::None)
+    }
+
+    /// Sets an attribute without a namespace.
+    pub fn set_attribute(&self, local: Atom, value: impl Into<Box<str>>) {
+        self.put_attribute(Attribute::new(local, value));
+    }
+
+    /// Adds an attribute, or replaces the value of the one with its name.
+    /// Returns the old value.
+    pub fn put_attribute(&self, attribute: Attribute) -> Option<Box<str>> {
+        if attribute.namespace == Namespace::None {
+            self.note_attribute(attribute.local, &attribute.value);
+        }
+        self.node.touch();
+        let mut attributes = self.attributes.borrow_mut();
+        let old = attributes
+            .iter_mut()
+            .find(|item| item.local == attribute.local && item.namespace == attribute.namespace);
+        match old {
+            Some(old) => Some(std::mem::replace(&mut old.value, attribute.value)),
+            None => {
+                attributes.push(attribute);
+                None
+            }
+        }
+    }
+
+    /// Replaces all attributes of a new element; names must be distinct.
+    pub fn init_attributes(&self, attributes: Vec<Attribute>) {
+        for attribute in &attributes {
+            if attribute.namespace == Namespace::None {
+                self.note_attribute(attribute.local, &attribute.value);
+            }
+        }
+        *self.attributes.borrow_mut() = attributes;
+    }
+
+    /// Removes an attribute and returns it.
+    pub fn remove_attribute(&self, namespace: Namespace, local: Atom) -> Option<Attribute> {
+        let mut attributes = self.attributes.borrow_mut();
+        let at = attributes
+            .iter()
+            .position(|item| item.local == local && item.namespace == namespace)?;
+        let removed = attributes.remove(at);
+        drop(attributes);
+        if namespace == Namespace::None {
+            self.note_attribute(local, "");
+        }
+        self.node.touch();
+        Some(removed)
+    }
+
+    /// Returns the tag name with its prefix.
+    pub fn qualified(&self) -> Atom {
+        qualified(self.prefix, self.local)
+    }
+
+    /// Updates what is remembered about `id` and `class`.
+    fn note_attribute(&self, local: Atom, value: &str) {
+        if local == name::id {
+            self.id.set(Atom::new(value));
+        } else if local == name::class {
+            let words = value
+                .split(['\t', '\n', '\x0c', '\r', ' '])
+                .filter(|word| !word.is_empty())
+                .map(Atom::new)
+                .collect();
+            *self.classes.borrow_mut() = words;
+        }
+    }
+}
+
+impl Text {
+    /// Returns the characters.
+    #[inline]
+    pub fn data(&self) -> Ref<'_, String> {
+        self.data.borrow()
+    }
+
+    /// Replaces the characters.
+    pub fn set_data(&self, data: impl Into<String>) {
+        *self.data.borrow_mut() = data.into();
+        self.node.touch();
+    }
+
+    /// Adds characters at the end.
+    pub fn push(&self, data: &str) {
+        self.data.borrow_mut().push_str(data);
+        self.node.touch();
+    }
+}

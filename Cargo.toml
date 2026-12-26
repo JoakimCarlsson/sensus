@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 gc = { path = "crates/gc" }
+dom = { path = "crates/dom" }
 
 [workspace.lints.rust]
 missing_docs = "warn"

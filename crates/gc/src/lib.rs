@@ -229,6 +229,14 @@ unsafe impl<T: Trace> Trace for Vec<T> {
     }
 }
 
+unsafe impl<A: Trace, B: Trace> Trace for (A, B) {
+    #[inline]
+    fn trace(&self, marker: &mut Marker) {
+        self.0.trace(marker);
+        self.1.trace(marker);
+    }
+}
+
 unsafe impl<T: Trace> Trace for Box<T> {
     #[inline]
     fn trace(&self, marker: &mut Marker) {
