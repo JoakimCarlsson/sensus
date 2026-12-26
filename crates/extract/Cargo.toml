@@ -1,0 +1,18 @@
+[package]
+name = "extract"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dom.workspace = true
+json.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+gc.workspace = true
+html.workspace = true
