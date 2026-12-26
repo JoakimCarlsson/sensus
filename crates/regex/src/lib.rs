@@ -89,6 +89,15 @@ pub struct Regex {
 /// The start and end of each group that matched, the whole match first.
 pub type Captures = Vec<Option<(usize, usize)>>;
 
+/// Checks that a pattern given as UTF-16 is valid without compiling it.
+///
+/// # Errors
+///
+/// Returns a message when it is not.
+pub fn check(pattern: &[u16], flags: Flags) -> Result<(), String> {
+    parse::parse(pattern, flags).map(|_| ())
+}
+
 impl Regex {
     /// Compiles a pattern given as UTF-16.
     ///

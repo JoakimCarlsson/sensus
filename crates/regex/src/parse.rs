@@ -604,6 +604,26 @@ impl Parser {
                 let set = self.word_characters();
                 return Ok((Node::Word { negate, set }, false));
             }
+            Some('A') if self.is_unicode() => {
+                self.at += 1;
+                return Ok((Node::Start(false), false));
+            }
+            Some('z') if self.is_unicode() => {
+                self.at += 1;
+                return Ok((Node::End(false), false));
+            }
+            Some('Z') if self.is_unicode() => {
+                self.at += 1;
+                let ending = ["\r\n", "[\\n\\r\\u2028\\u2029]", ""].join("|");
+                let units: Vec<u16> = format!("(?:{ending})$").encode_utf16().collect();
+                let node = parse(&units, Flags::default())?.node;
+                let look = Node::Look {
+                    node: Box::new(node),
+                    negate: false,
+                    behind: false,
+                };
+                return Ok((look, false));
+            }
             Some('k') if self.is_unicode() || self.has_names => {
                 self.at += 1;
                 if !self.eat('<') {
@@ -694,7 +714,13 @@ impl Parser {
                     "Script_Extensions" | "scx" => "scx",
                     _ => return Err(bad()),
                 };
-                unicode::code_points(name, Some(value))
+                if name != "gc" && matches!(value, "Unknown" | "Zzzz") {
+                    let parts =
+                        ["Cn", "Co", "Cs"].map(|part| unicode::code_points("gc", Some(part)));
+                    Some(parts.into_iter().flatten().flatten().collect())
+                } else {
+                    unicode::code_points(name, Some(value))
+                }
             }
             None => match text.as_str() {
                 "Any" => Some(vec![(0, 0x10ffff)]),

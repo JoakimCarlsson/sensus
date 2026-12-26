@@ -86,6 +86,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "js"
+version = "0.1.0"
+dependencies = [
+ "dom",
+ "gc",
+ "regex",
+ "unicode",
+]
+
+[[package]]
 name = "json"
 version = "0.1.0"
 
