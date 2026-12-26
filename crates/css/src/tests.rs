@@ -1,0 +1,164 @@
+//! Tests of selectors on small documents.
+
+use crate::{SelectorList, Specificity, query_all};
+use dom::{Atom, NodeRef};
+use gc::Heap;
+
+/// Returns the ids of the elements that match, separated by spaces.
+fn ids(document: NodeRef, selector: &str) -> String {
+    let list = SelectorList::parse(selector).unwrap_or_else(|| panic!("{selector} is invalid"));
+    let found = query_all(document, &list);
+    let ids = found
+        .iter()
+        .filter_map(|node| node.as_element())
+        .map(|element| element.id().as_str());
+    ids.collect::<Vec<_>>().join(" ")
+}
+
+/// Checks pairs of selectors and the ids they find.
+fn check(markup: &str, cases: &[(&str, &str)]) {
+    let heap = Heap::new();
+    heap.pause(|| {
+        let document = html::parse(&heap, markup, html::Options::default());
+        for (selector, wanted) in cases {
+            assert_eq!(ids(document, selector), *wanted, "{selector}");
+        }
+    });
+}
+
+#[test]
+fn combinators_and_simple_tests() {
+    check(
+        "<!DOCTYPE html><div id=a class='x y'><p id=b></p><p id=c class=x><b id=d lang=en-GB></b></p></div>\
+         <p id=e title='one two-three'></p><p id=f><!-- --></p><p id=g> </p>",
+        &[
+            ("p", "b c e f g"),
+            ("P.x", "c"),
+            ("div p", "b c"),
+            ("div > b", ""),
+            ("div b, #e", "d e"),
+            ("#b + p", "c"),
+            ("#a ~ p", "e f g"),
+            (".X", ""),
+            ("[title~=one]", "e"),
+            ("[title|='one two']", "e"),
+            ("[title^=ONE i]", "e"),
+            ("[title$=three][title*='wo-']", "e"),
+            ("[title='']", ""),
+            ("p:empty", "b e f"),
+            (":root > body > :first-child", "a"),
+            ("p:not(.x, :empty)", "g"),
+            (":is(.x, ::before, :unknown) b", "d"),
+            ("div:has(> .x)", "a"),
+            ("p:has(+ p + p)", "e"),
+            ("p:has(b)", "c"),
+            (":lang(en)", "d"),
+            (":lang('*-gb')", "d"),
+            ("*|b", "d"),
+        ],
+    );
+}
+
+#[test]
+fn places_among_siblings() {
+    check(
+        "<!DOCTYPE html><ul><li id=a><li id=b class=k><li id=c><li id=d class=k><li id=e class=k></ul><i id=f></i>",
+        &[
+            ("li:nth-child(odd)", "a c e"),
+            ("li:nth-child(2n)", "b d"),
+            ("li:nth-child(-n+2)", "a b"),
+            ("li:nth-child( n + 4 )", "d e"),
+            ("li:nth-child(3)", "c"),
+            ("li:nth-last-child(-n + 2)", "d e"),
+            ("li:nth-child(2 of .k)", "d"),
+            ("li:last-of-type", "e"),
+            ("i:only-of-type", "f"),
+            ("i:only-child", ""),
+            ("li:nth-child(+3n - 2)", "a d"),
+        ],
+    );
+}
+
+#[test]
+fn states_follow_attributes() {
+    check(
+        "<!DOCTYPE html><a id=a href=x></a><a id=b></a><input id=c checked type=checkbox><input id=d disabled>\
+         <fieldset id=e disabled><legend><input id=f></legend><input id=g required></fieldset>\
+         <p id=h dir=rtl><x-y id=i></x-y></p>",
+        &[
+            (":any-link", "a"),
+            (":checked", "c"),
+            (":disabled", "d e g"),
+            ("input:enabled", "c f"),
+            (":required", "g"),
+            (":read-write", "f"),
+            (":dir(rtl)", "h i"),
+            (":not(:defined)", "i"),
+        ],
+    );
+}
+
+#[test]
+fn invalid_selectors_are_refused() {
+    for selector in [
+        "",
+        " ",
+        ",",
+        "a,",
+        "a >",
+        "> a",
+        "a > > b",
+        "..a",
+        "#1a",
+        ".1",
+        "[a",
+        "[a=]",
+        "[a=b c]",
+        ":unknown",
+        "::unknown",
+        ":not()",
+        ":nth-child(2 n)",
+        ":nth-child(+ 2)",
+        "a::before b",
+        "x|a",
+        ":has(:has(a))",
+        ":not(::before)",
+        "a)",
+        "{}",
+        ":nth-of-type(1 of a)",
+    ] {
+        let valid = SelectorList::parse(selector).is_some();
+        assert_eq!(valid, selector == "[a", "{selector}");
+    }
+}
+
+#[test]
+fn specificity_counts_the_right_parts() {
+    let of = |text: &str| SelectorList::parse(text).unwrap().0[0].specificity;
+    let sum = |ids, classes, names| {
+        Specificity(ids * Specificity::ID.0 + classes * Specificity::CLASS.0 + names)
+    };
+    assert_eq!(of("#a .b c"), sum(1, 1, 1));
+    assert_eq!(of("*:where(#a) > :is(.b, #c)"), sum(1, 0, 0));
+    assert_eq!(of("a:hover::before"), sum(0, 1, 2));
+    assert_eq!(of(":nth-child(2 of #a)"), sum(1, 1, 0));
+    assert_eq!(of("a:not(b c)"), sum(0, 0, 3));
+}
+
+#[test]
+fn nested_selectors_stand_below_their_parent() {
+    let heap = Heap::new();
+    heap.pause(|| {
+        let markup = "<!DOCTYPE html><div class=a id=x><p id=y></p></div><p id=z></p>";
+        let document = html::parse(&heap, markup, html::Options::default());
+        let parent = SelectorList::parse(".a").unwrap();
+        for (nested, wanted) in [("p", "y"), ("& > p", "y"), ("+ p", "z"), ("&#x", "x")] {
+            let tokens: Vec<_> = crate::Tokenizer::new(nested).collect();
+            let list = SelectorList::from_tokens(&tokens, &Default::default(), Some(&parent));
+            let found = query_all(document, &list.unwrap());
+            assert_eq!(found.len(), 1, "{nested}");
+            let id = found[0].as_element().unwrap().id();
+            assert_eq!(id, Atom::new(wanted), "{nested}");
+        }
+    });
+}

@@ -1,0 +1,649 @@
+//! Testing elements against selectors.
+
+use crate::selector::{
+    AttributeTest, CaseRule, Combinator, Comparison, Compound, NamespaceRule, Nth, Selector,
+    SelectorList, Simple, State,
+};
+use dom::{Atom, Element, Kind, Mode, Namespace, NodeRef, Quirks, Tree, name};
+
+/// Knows what the tree alone does not say about elements.
+pub trait Environment {
+    /// Reports whether an element is in a state, or nothing to have it worked
+    /// out from the attributes.
+    fn state(&self, _node: NodeRef, _state: State) -> Option<bool> {
+        None
+    }
+
+    /// Reports whether a custom element set a state of its own.
+    fn has_custom_state(&self, _node: NodeRef, _name: Atom) -> bool {
+        false
+    }
+}
+
+/// An environment that knows nothing more than the tree.
+pub struct Plain;
+
+impl Environment for Plain {}
+
+/// What selectors are tested with.
+#[derive(Clone, Copy)]
+pub struct Matcher<'e> {
+    /// Knows the states of elements.
+    environment: &'e dyn Environment,
+    /// What `:scope` stands for; the root element if nothing.
+    scope: Option<NodeRef>,
+    /// What `:has()` is tested for.
+    anchor: Option<NodeRef>,
+    /// The host of the shadow tree the selectors come from.
+    host: Option<NodeRef>,
+}
+
+/// Returns a node and its ancestors, the nearest first.
+fn inclusive_ancestors(node: NodeRef) -> impl Iterator<Item = NodeRef> {
+    std::iter::once(node).chain(node.ancestors())
+}
+
+/// Returns the next element after a node.
+fn next_element(node: NodeRef) -> Option<NodeRef> {
+    std::iter::successors(node.next(), |node| node.next()).find(|node| node.kind() == Kind::Element)
+}
+
+/// Returns the element before a node.
+fn previous_element(node: NodeRef) -> Option<NodeRef> {
+    std::iter::successors(node.previous(), |node| node.previous())
+        .find(|node| node.kind() == Kind::Element)
+}
+
+/// Reports whether an element is an HTML element in an HTML document.
+fn is_plain_html(node: NodeRef, element: &Element) -> bool {
+    element.namespace == Namespace::Html
+        && node
+            .owner()
+            .as_document()
+            .is_some_and(|document| document.mode == Mode::Html)
+}
+
+/// Reports whether the document of a node is in quirks mode.
+fn in_quirks(node: NodeRef) -> bool {
+    node.owner()
+        .as_document()
+        .is_some_and(|document| document.quirks.get() == Quirks::Yes)
+}
+
+impl<'e> Matcher<'e> {
+    /// Creates a matcher.
+    pub fn new(environment: &'e dyn Environment) -> Self {
+        Matcher {
+            environment,
+            scope: None,
+            anchor: None,
+            host: None,
+        }
+    }
+
+    /// Sets what `:scope` stands for.
+    #[must_use]
+    pub fn with_scope(self, scope: NodeRef) -> Self {
+        Matcher {
+            scope: Some(scope),
+            ..self
+        }
+    }
+
+    /// Sets the host of the shadow tree the selectors come from.
+    #[must_use]
+    pub fn with_host(self, host: Option<NodeRef>) -> Self {
+        Matcher { host, ..self }
+    }
+
+    /// Reports whether an element matches any selector of a list. Selectors
+    /// for pseudo-elements match no element.
+    pub fn matches(&self, list: &SelectorList, node: NodeRef) -> bool {
+        list.0
+            .iter()
+            .any(|selector| selector.pseudo.is_none() && self.matches_one(selector, node))
+    }
+
+    /// Reports whether an element matches a selector, apart from its
+    /// pseudo-element.
+    pub fn matches_one(&self, selector: &Selector, node: NodeRef) -> bool {
+        self.matches_from(&selector.parts, node)
+    }
+
+    /// Reports whether an element matches the first of the parts, and others
+    /// match the rest.
+    fn matches_from(&self, parts: &[(Compound, Combinator)], node: NodeRef) -> bool {
+        let Some(((compound, combinator), rest)) = parts.split_first() else {
+            return true;
+        };
+        if !self.matches_compound(compound, node) {
+            return false;
+        }
+        if rest.is_empty() {
+            return true;
+        }
+        let mut at = node;
+        loop {
+            let next = match combinator {
+                Combinator::Descendant | Combinator::Child => self.parent(at),
+                Combinator::Next | Combinator::Later => previous_element(at),
+            };
+            let Some(next) = next else {
+                return false;
+            };
+            if self.matches_from(rest, next) {
+                return true;
+            }
+            if matches!(combinator, Combinator::Child | Combinator::Next) {
+                return false;
+            }
+            at = next;
+        }
+    }
+
+    /// Returns the parent element, or the host above a shadow tree the
+    /// selectors come from.
+    fn parent(&self, node: NodeRef) -> Option<NodeRef> {
+        if Some(node) == self.host {
+            return None;
+        }
+        let parent = node.parent()?;
+        match parent.kind() {
+            Kind::Element => Some(parent),
+            Kind::Shadow => self.host.filter(|host| {
+                parent
+                    .as_shadow()
+                    .is_some_and(|shadow| shadow.host == *host)
+            }),
+            Kind::Fragment if self.scope == Some(parent) || self.anchor == Some(parent) => {
+                Some(parent)
+            }
+            _ => None,
+        }
+    }
+
+    /// Reports whether an element passes all tests of a compound.
+    pub fn matches_compound(&self, compound: &Compound, node: NodeRef) -> bool {
+        let Some(element) = node.as_element() else {
+            return compound.0.iter().all(|simple| match simple {
+                Simple::Scope => self.scope == Some(node),
+                Simple::Anchor => self.anchor == Some(node),
+                _ => false,
+            });
+        };
+        if self.host == Some(node) {
+            let is_host =
+                |simple: &Simple| matches!(simple, Simple::Host(_) | Simple::HostContext(_));
+            if !compound.0.iter().any(is_host) {
+                return false;
+            }
+        }
+        compound
+            .0
+            .iter()
+            .all(|simple| self.matches_simple(simple, node, element))
+    }
+
+    /// Reports whether an element passes one test.
+    fn matches_simple(&self, simple: &Simple, node: NodeRef, element: &Element) -> bool {
+        match simple {
+            Simple::Any(namespace) => fits(*namespace, element.namespace),
+            Simple::Name(namespace, name) => {
+                (element.local == name.exact
+                    || (element.local == name.lower && is_plain_html(node, element)))
+                    && (name.exact == name.lower
+                        || element.local == name.lower
+                        || !is_plain_html(node, element))
+                    && fits(*namespace, element.namespace)
+            }
+            Simple::Id(id) => {
+                element.id() == *id
+                    || (!element.id().is_empty()
+                        && in_quirks(node)
+                        && element.id().as_str().eq_ignore_ascii_case(id.as_str()))
+            }
+            Simple::Class(class) => {
+                let classes = element.classes();
+                classes.contains(class)
+                    || (!classes.is_empty()
+                        && in_quirks(node)
+                        && classes
+                            .iter()
+                            .any(|other| other.as_str().eq_ignore_ascii_case(class.as_str())))
+            }
+            Simple::Attribute(test) => matches_attribute(test, node, element),
+            Simple::State(state) => self
+                .environment
+                .state(node, *state)
+                .unwrap_or_else(|| usual_state(node, element, *state)),
+            Simple::Root => node
+                .parent()
+                .is_some_and(|parent| parent.kind() == Kind::Document),
+            Simple::Empty => node.children().all(|child| match child.kind() {
+                Kind::Element => false,
+                Kind::Text | Kind::CData => child
+                    .as_character()
+                    .is_none_or(|text| text.data().is_empty()),
+                _ => true,
+            }),
+            Simple::Scope => match self.scope {
+                Some(scope) => scope == node,
+                None => node
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == Kind::Document),
+            },
+            Simple::Anchor => self.anchor == Some(node),
+            Simple::Nth(nth) => self.matches_nth(nth, node, element),
+            Simple::Is(list) | Simple::Where(list) => self.matches(list, node),
+            Simple::Not(list) => !self.matches(list, node),
+            Simple::Has(list) => {
+                let matcher = Matcher {
+                    anchor: Some(node),
+                    ..*self
+                };
+                list.0.iter().any(|selector| matcher.has(selector, node))
+            }
+            Simple::Lang(ranges) => {
+                let language = language(node);
+                ranges
+                    .iter()
+                    .any(|range| matches_language(range, &language))
+            }
+            Simple::Dir(rtl) => is_right_to_left(node) == *rtl,
+            Simple::Host(list) => {
+                self.host == Some(node)
+                    && list
+                        .as_ref()
+                        .is_none_or(|list| self.with_host(None).matches(list, node))
+            }
+            Simple::HostContext(list) => {
+                self.host == Some(node)
+                    && inclusive_ancestors(node)
+                        .any(|node| self.with_host(None).matches(list, node))
+            }
+            Simple::Custom(name) => self.environment.has_custom_state(node, *name),
+        }
+    }
+
+    /// Reports whether anything around `anchor` matches a selector that starts
+    /// there.
+    fn has(&self, selector: &Selector, anchor: NodeRef) -> bool {
+        let below = |top: NodeRef| {
+            top.descendants()
+                .any(|node| node.kind() == Kind::Element && self.matches_one(selector, node))
+        };
+        let Some((_, leading)) = selector.parts.iter().rev().nth(1) else {
+            return false;
+        };
+        if matches!(leading, Combinator::Descendant | Combinator::Child) {
+            return below(anchor);
+        }
+        std::iter::successors(next_element(anchor), |node| next_element(*node))
+            .any(|node| self.matches_one(selector, node) || below(node))
+    }
+
+    /// Reports whether an element has the right place among its siblings.
+    fn matches_nth(&self, nth: &Nth, node: NodeRef, element: &Element) -> bool {
+        let counts = |other: NodeRef| {
+            if nth.of_type {
+                other.as_element().is_some_and(|other| {
+                    other.local == element.local && other.namespace == element.namespace
+                })
+            } else {
+                nth.of.as_ref().is_none_or(|list| self.matches(list, other))
+            }
+        };
+        if nth.of.is_some() && !counts(node) {
+            return false;
+        }
+        let step = if nth.from_end {
+            next_element
+        } else {
+            previous_element
+        };
+        let mut index = 1;
+        let mut at = node;
+        while let Some(other) = step(at) {
+            at = other;
+            if counts(other) {
+                index += 1;
+                if nth.step == 0 && index > nth.offset {
+                    return false;
+                }
+            }
+        }
+        let distance = i64::from(index) - i64::from(nth.offset);
+        let step = i64::from(nth.step);
+        if step == 0 {
+            distance == 0
+        } else {
+            distance % step == 0 && distance / step >= 0
+        }
+    }
+
+    /// Returns the elements below `root` that match, in document order.
+    pub fn find<'m>(
+        &'m self,
+        root: NodeRef,
+        list: &'m SelectorList,
+    ) -> impl Iterator<Item = NodeRef> + 'm {
+        root.descendants()
+            .filter(move |node| node.kind() == Kind::Element && self.matches(list, *node))
+    }
+}
+
+/// Reports whether a namespace is the wanted one.
+fn fits(rule: NamespaceRule, namespace: Namespace) -> bool {
+    match rule {
+        NamespaceRule::Any => true,
+        NamespaceRule::Only(wanted) => wanted == namespace,
+    }
+}
+
+/// Reports whether HTML compares the values of an attribute without case.
+fn ignores_case(attribute: &str) -> bool {
+    matches!(
+        attribute,
+        "accept"
+            | "accept-charset"
+            | "align"
+            | "alink"
+            | "axis"
+            | "bgcolor"
+            | "charset"
+            | "checked"
+            | "clear"
+            | "codetype"
+            | "color"
+            | "compact"
+            | "declare"
+            | "defer"
+            | "dir"
+            | "direction"
+            | "disabled"
+            | "enctype"
+            | "face"
+            | "frame"
+            | "hreflang"
+            | "http-equiv"
+            | "lang"
+            | "language"
+            | "link"
+            | "media"
+            | "method"
+            | "multiple"
+            | "nohref"
+            | "noresize"
+            | "noshade"
+            | "nowrap"
+            | "readonly"
+            | "rel"
+            | "rev"
+            | "rules"
+            | "scope"
+            | "scrolling"
+            | "selected"
+            | "shape"
+            | "target"
+            | "text"
+            | "type"
+            | "valign"
+            | "valuetype"
+            | "vlink"
+    )
+}
+
+/// Reports whether an element passes a test for an attribute.
+fn matches_attribute(test: &AttributeTest, node: NodeRef, element: &Element) -> bool {
+    let html = is_plain_html(node, element);
+    let name = if html {
+        test.name.lower
+    } else {
+        test.name.exact
+    };
+    let ignore = match test.case {
+        CaseRule::Ignore => true,
+        CaseRule::Exact => false,
+        CaseRule::Usual => {
+            test.comparison != Comparison::Exists && html && ignores_case(name.as_str())
+        }
+    };
+    element.attributes().iter().any(|attribute| {
+        attribute.local == name
+            && fits(test.namespace, attribute.namespace)
+            && compare(test.comparison, &attribute.value, &test.value, ignore)
+    })
+}
+
+/// Compares the value of an attribute with the wanted one.
+fn compare(comparison: Comparison, value: &str, wanted: &str, ignore: bool) -> bool {
+    let (value, wanted) = (value.as_bytes(), wanted.as_bytes());
+    let equal = |one: &[u8], other: &[u8]| {
+        if ignore {
+            one.eq_ignore_ascii_case(other)
+        } else {
+            one == other
+        }
+    };
+    let starts = value
+        .get(..wanted.len())
+        .is_some_and(|start| equal(start, wanted));
+    match comparison {
+        Comparison::Exists => true,
+        Comparison::Equal => equal(value, wanted),
+        Comparison::Word => {
+            !wanted.is_empty()
+                && value
+                    .split(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c))
+                    .any(|word| equal(word, wanted))
+        }
+        Comparison::Dash => starts && (value.len() == wanted.len() || value[wanted.len()] == b'-'),
+        Comparison::Prefix => !wanted.is_empty() && starts,
+        Comparison::Suffix => {
+            !wanted.is_empty()
+                && value.len() >= wanted.len()
+                && equal(&value[value.len() - wanted.len()..], wanted)
+        }
+        Comparison::Substring => {
+            !wanted.is_empty()
+                && value
+                    .windows(wanted.len())
+                    .any(|window| equal(window, wanted))
+        }
+    }
+}
+
+/// Returns the language of an element, empty if unknown.
+fn language(node: NodeRef) -> String {
+    for node in inclusive_ancestors(node) {
+        let Some(element) = node.as_element() else {
+            continue;
+        };
+        let value = element
+            .attribute_ns(Namespace::Xml, name::lang)
+            .or_else(|| element.attribute(name::lang));
+        if let Some(value) = value {
+            return value.to_string();
+        }
+    }
+    String::new()
+}
+
+/// Compares a language with a range as RFC 4647 filters do.
+fn matches_language(range: &str, language: &str) -> bool {
+    if range.is_empty() || language.is_empty() {
+        return range.is_empty() && language.is_empty();
+    }
+    let mut parts = language.split('-');
+    let mut wanted = range.split('-');
+    let first = parts.next().unwrap_or_default();
+    let first_wanted = wanted.next().unwrap_or_default();
+    if first_wanted != "*" && !first.eq_ignore_ascii_case(first_wanted) {
+        return false;
+    }
+    wanted.filter(|part| *part != "*").all(|part| {
+        for other in parts.by_ref() {
+            if other.eq_ignore_ascii_case(part) {
+                return true;
+            }
+            if other.len() == 1 {
+                return false;
+            }
+        }
+        false
+    })
+}
+
+/// Reports whether the text of an element runs from right to left by its
+/// `dir` attributes.
+pub fn is_right_to_left(node: NodeRef) -> bool {
+    for node in inclusive_ancestors(node) {
+        let Some(element) = node.as_element() else {
+            continue;
+        };
+        let value = element
+            .attribute(name::dir)
+            .map(|value| value.to_ascii_lowercase());
+        match value.as_deref() {
+            Some("rtl") => return true,
+            Some("ltr") => return false,
+            Some("auto") => return starts_right_to_left(&node.text_content()),
+            _ if element.local == name::bdi => return starts_right_to_left(&node.text_content()),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Reports whether the first letter with a direction runs from right to left.
+fn starts_right_to_left(text: &str) -> bool {
+    text.chars()
+        .find(|c| c.is_alphabetic())
+        .is_some_and(|c| {
+            matches!(u32::from(c), 0x590..=0x8ff | 0xfb1d..=0xfdff | 0xfe70..=0xfeff | 0x10800..=0x10fff | 0x1e800..=0x1efff)
+        })
+}
+
+/// Reports whether an element is a form control that can be disabled.
+fn can_be_disabled(node: NodeRef) -> bool {
+    [
+        name::button,
+        name::input,
+        name::select,
+        name::textarea,
+        name::optgroup,
+        name::option,
+        name::fieldset,
+    ]
+    .iter()
+    .any(|local| node.is_html(*local))
+}
+
+/// Reports whether an element is a form control that is disabled by itself or
+/// by a group around it.
+pub fn is_disabled(node: NodeRef) -> bool {
+    let has = |node: NodeRef| {
+        node.as_element()
+            .is_some_and(|element| element.has_attribute(name::disabled))
+    };
+    if !can_be_disabled(node) {
+        return false;
+    }
+    if has(node) {
+        return true;
+    }
+    if node.is_html(name::option) {
+        return node
+            .parent()
+            .is_some_and(|parent| parent.is_html(name::optgroup) && has(parent));
+    }
+    if node.is_html(name::optgroup) {
+        return false;
+    }
+    let mut below = node;
+    for ancestor in node.ancestors() {
+        if ancestor.is_html(name::fieldset) && has(ancestor) {
+            let legend = ancestor
+                .children()
+                .find(|child| child.is_html(name::legend));
+            if legend != Some(below) {
+                return true;
+            }
+        }
+        below = ancestor;
+    }
+    false
+}
+
+/// Works out a state from the attributes of an element.
+fn usual_state(node: NodeRef, element: &Element, state: State) -> bool {
+    let has = |name: Atom| element.has_attribute(name);
+    let kind = || {
+        element
+            .attribute(name::type_)
+            .map_or_else(|| "text".to_owned(), |kind| kind.to_ascii_lowercase())
+    };
+    let is_input = node.is_html(name::input);
+    let is_text = |kind: &str| {
+        !matches!(
+            kind,
+            "hidden"
+                | "range"
+                | "color"
+                | "checkbox"
+                | "radio"
+                | "file"
+                | "submit"
+                | "image"
+                | "reset"
+                | "button"
+        )
+    };
+    let is_editable = || {
+        if (is_input && is_text(&kind())) || node.is_html(name::textarea) {
+            return !has(name::readonly) && !is_disabled(node);
+        }
+        inclusive_ancestors(node)
+            .find_map(|node| {
+                let value = node.as_element()?.attribute(name::contenteditable)?;
+                Some(!value.eq_ignore_ascii_case("false"))
+            })
+            .unwrap_or(false)
+    };
+    match state {
+        State::AnyLink | State::Link => {
+            (node.is_html(name::a) || node.is_html(name::area)) && has(name::href)
+        }
+        State::Checked => {
+            (is_input && has(name::checked) && matches!(kind().as_str(), "checkbox" | "radio"))
+                || (node.is_html(name::option) && has(name::selected))
+        }
+        State::Default => {
+            (is_input && has(name::checked) && matches!(kind().as_str(), "checkbox" | "radio"))
+                || (node.is_html(name::option) && has(name::selected))
+        }
+        State::Defined => {
+            element.namespace != Namespace::Html || !element.local.as_str().contains('-')
+        }
+        State::Disabled => is_disabled(node),
+        State::Enabled => can_be_disabled(node) && !is_disabled(node),
+        State::Open => {
+            (node.is_html(name::details) || node.is_html(name::dialog)) && has(name::open)
+        }
+        State::Required | State::Optional => {
+            let control = is_input || node.is_html(name::select) || node.is_html(name::textarea);
+            control && has(name::required) == (state == State::Required)
+        }
+        State::PlaceholderShown => {
+            let empty = if is_input {
+                !has(name::value) && is_text(&kind())
+            } else {
+                node.is_html(name::textarea) && node.text_content().is_empty()
+            };
+            empty && has(name::placeholder)
+        }
+        State::ReadWrite => is_editable(),
+        State::ReadOnly => !is_editable(),
+        _ => false,
+    }
+}

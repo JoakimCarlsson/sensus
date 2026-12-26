@@ -23,6 +23,15 @@ name = "compress"
 version = "0.1.0"
 
 [[package]]
+name = "css"
+version = "0.1.0"
+dependencies = [
+ "dom",
+ "gc",
+ "html",
+]
+
+[[package]]
 name = "dom"
 version = "0.1.0"
 dependencies = [
@@ -32,6 +41,17 @@ dependencies = [
 [[package]]
 name = "encoding"
 version = "0.1.0"
+
+[[package]]
+name = "extract"
+version = "0.1.0"
+dependencies = [
+ "dom",
+ "gc",
+ "html",
+ "json",
+ "url",
+]
 
 [[package]]
 name = "find-msvc-tools"
@@ -135,6 +155,21 @@ dependencies = [
  "ring",
  "rustls-pki-types",
  "untrusted",
+]
+
+[[package]]
+name = "sensus"
+version = "0.1.0"
+dependencies = [
+ "css",
+ "dom",
+ "encoding",
+ "extract",
+ "gc",
+ "html",
+ "json",
+ "net",
+ "url",
 ]
 
 [[package]]
