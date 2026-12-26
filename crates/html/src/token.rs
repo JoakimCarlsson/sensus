@@ -385,7 +385,7 @@ impl Tokenizer {
         match bytes[0] {
             0 => {
                 self.at += 1;
-                return Some(Token::Null);
+                return Some(Token::Text("\u{fffd}"));
             }
             b'&' if references => return self.reference(),
             b'<' => match self.closing() {
@@ -411,7 +411,7 @@ impl Tokenizer {
             0 => {
                 self.at += 1;
                 self.hyphens = 0;
-                return Some(Token::Null);
+                return Some(Token::Text("\u{fffd}"));
             }
             b'-' if self.escape != Escape::None => self.hyphens = (self.hyphens + 1).min(2),
             b'>' if self.hyphens == 2 => {

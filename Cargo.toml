@@ -9,6 +9,7 @@ license-file = "LICENSE"
 publish = false
 
 [workspace.dependencies]
+compress = { path = "crates/compress" }
 gc = { path = "crates/gc" }
 html = { path = "crates/html" }
 json = { path = "crates/json" }

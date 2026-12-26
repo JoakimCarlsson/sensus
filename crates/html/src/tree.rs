@@ -735,6 +735,14 @@ impl Builder {
         }
     }
 
+    /// Reports whether what is parsed ends up in the contents of a template.
+    fn in_template_contents(&self) -> bool {
+        self.in_open_template()
+            || self
+                .context
+                .is_some_and(|node| node.is_html(name::template))
+    }
+
     /// Reports whether a template is open.
     fn in_open_template(&self) -> bool {
         self.stack.iter().any(|node| node.is_html(name::template))
@@ -1303,6 +1311,7 @@ impl Builder {
             other => self.insert_note(heap, other, None)?,
         };
         self.insert(heap, Tag::new(name::body));
+        self.frameset_ok = true;
         self.phase = Phase::InBody;
         Some(token)
     }
@@ -1428,7 +1437,7 @@ impl Builder {
                 self.frameset_ok = false;
             }
             name::form => {
-                let template = self.in_open_template();
+                let template = self.in_template_contents();
                 if self.form.is_some() && !template {
                     return None;
                 }
@@ -1765,7 +1774,7 @@ impl Builder {
 
     /// Closes the open form.
     fn end_form(&mut self) {
-        if self.in_open_template() {
+        if self.in_template_contents() {
             self.end_scoped(name::form);
             return;
         }
@@ -1877,9 +1886,10 @@ impl Builder {
                     None
                 }
                 name::form => {
-                    if self.form.is_none() || self.in_open_template() {
+                    let template = self.in_template_contents();
+                    if self.form.is_none() || template {
                         let node = self.insert(heap, tag);
-                        if !self.in_open_template() {
+                        if !template {
                             self.form = Some(node);
                         }
                         self.stack.pop();
