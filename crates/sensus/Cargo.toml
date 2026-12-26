@@ -1,0 +1,20 @@
+[package]
+name = "sensus"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+css.workspace = true
+dom.workspace = true
+encoding.workspace = true
+extract.workspace = true
+gc.workspace = true
+html.workspace = true
+json.workspace = true
+net.workspace = true
+url.workspace = true
