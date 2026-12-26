@@ -1,6 +1,7 @@
 //! The command line.
 
 use crate::failure::Failure;
+use json::Json;
 use net::Proxy;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,6 +17,7 @@ Commands:
   links       links as JSON
   metadata    what the document says about itself as JSON
   tables      tables as JSON or CSV
+  extract     the fields that --spec names as JSON
   version     print the version
   help        show this help
 
@@ -26,6 +28,7 @@ Options:
   -j, --concurrency N     pages at the same time, 1 to 64 (4)
       --html HTML         read this markup; the URL sets its address
       --selector CSS      read only the first element that matches
+      --spec JSON         extract: selectors by field name
       --format FORMAT     tables: json (default) or csv
       --main-only         read only the main content
       --no-links          leave out where links go in Markdown
@@ -55,6 +58,8 @@ pub enum Output {
     Metadata,
     /// Tables.
     Tables,
+    /// The fields of a specification.
+    Fields,
 }
 
 /// What to do.
@@ -83,6 +88,8 @@ pub struct Arguments {
     pub html: Option<String>,
     /// The element to read.
     pub selector: Option<String>,
+    /// The fields to extract.
+    pub spec: Option<Json>,
     /// Whether tables are written as CSV.
     pub csv: bool,
     /// Whether to read only the main content.
@@ -143,6 +150,7 @@ impl Arguments {
             "links" => Command::Read(Output::Links),
             "metadata" => Command::Read(Output::Metadata),
             "tables" => Command::Read(Output::Tables),
+            "extract" => Command::Read(Output::Fields),
             other => return Err(usage(format!("unknown command {other}"))),
         };
         let mut arguments = Arguments {
@@ -152,6 +160,7 @@ impl Arguments {
             concurrency: 4,
             html: None,
             selector: None,
+            spec: None,
             csv: false,
             main_only: false,
             links: true,
@@ -200,6 +209,10 @@ impl Arguments {
                 }
                 "--html" => arguments.html = Some(value()?),
                 "--selector" => arguments.selector = Some(value()?),
+                "--spec" => {
+                    let spec = Json::parse(&value()?).map_err(|error| bad(&error.to_string()))?;
+                    arguments.spec = Some(spec);
+                }
                 "--format" => {
                     arguments.csv = match value()?.as_str() {
                         "csv" => true,
@@ -239,6 +252,9 @@ impl Arguments {
         }
         if let Some(proxy) = &mut arguments.proxy {
             Arc::make_mut(proxy).bypass = bypass;
+        }
+        if arguments.command == Command::Read(Output::Fields) && arguments.spec.is_none() {
+            return Err(usage("extract needs --spec"));
         }
         if arguments.pages.is_empty() && matches!(arguments.command, Command::Read(_)) {
             if arguments.html.is_none() {

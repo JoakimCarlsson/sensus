@@ -4,6 +4,7 @@ mod article;
 mod look;
 mod markdown;
 mod metadata;
+mod select;
 mod table;
 mod text;
 
@@ -11,6 +12,7 @@ pub use article::main_content;
 pub use look::{Defaults, Display, Look, Styles};
 pub use markdown::markdown;
 pub use metadata::metadata;
+pub use select::select;
 pub use table::{tables_csv, tables_json};
 pub use text::text;
 

@@ -9,10 +9,12 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+css.workspace = true
 dom.workspace = true
+html.workspace = true
 json.workspace = true
+regex.workspace = true
 url.workspace = true
 
 [dev-dependencies]
 gc.workspace = true
-html.workspace = true

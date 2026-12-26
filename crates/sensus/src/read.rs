@@ -8,6 +8,7 @@ use dom::NodeRef;
 use encoding::Encoding;
 use extract::{Defaults, Options};
 use gc::Heap;
+use json::Json;
 use url::Url;
 
 /// Completes an address as people type it.
@@ -144,6 +145,10 @@ fn write(
         Output::Text => extract::text(root, &Defaults),
         Output::Links => extract::links(root, &Defaults, &options).to_string(),
         Output::Metadata => extract::metadata(document, &options).to_string(),
+        Output::Fields => {
+            let spec = arguments.spec.as_ref().unwrap_or(&Json::Null);
+            extract::select(root, spec, &Defaults, &options).to_string()
+        }
         Output::Tables if arguments.csv => extract::tables_csv(root, &Defaults),
         Output::Tables => extract::tables_json(root, &Defaults).to_string(),
     };
