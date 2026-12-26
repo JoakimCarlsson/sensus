@@ -1,66 +1,21 @@
 //! The loop that runs instructions.
 
+use super::generator::Phase;
 use super::operate::function_data;
 use super::stack::{FRAMES, Frame, REGISTERS};
-use super::{Descriptor, ErrorKind, Proto, Vm};
-use crate::code::{Code, Compiled, Env, Op, Script, Surroundings, Template};
-use crate::compiler::{Goal, NONE, compile_program, compile_template};
+use super::{ArgumentsData, Descriptor, ErrorKind, Proto, Vm};
+use crate::buffer::ViewData;
+use crate::code::{Code, Compiled, Env, Op, Template};
+use crate::compiler::{NONE, compile_template};
 use crate::object::{Obj, Object};
 use crate::shape::Attributes;
 use crate::string::Str;
-use crate::symbol::{Key, Symbol, SymbolUse};
-use crate::syntax::arena::Arena;
+use crate::symbol::{Symbol, SymbolUse};
 use crate::syntax::ast::FunctionKind;
-use crate::syntax::parser::{Options, parse};
 use crate::value::{Kind, Result, Thrown, Value};
-use gc::{Gc, Marker, Trace};
-use std::cell::{Cell, OnceCell, RefCell};
+use gc::Gc;
+use std::cell::Cell;
 use std::cmp::Ordering;
-use std::rc::Rc;
-
-/// How a generator goes on.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(i32)]
-pub enum Resume {
-    /// `next`
-    Next = 0,
-    /// `throw`
-    Throw = 1,
-    /// `return`
-    Return = 2,
-}
-
-/// What a generator is doing.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Phase {
-    /// It was only called.
-    Fresh,
-    /// It waits at a `yield`.
-    Paused,
-    /// It runs.
-    Running,
-    /// It is finished.
-    Done,
-}
-
-/// The data of a generator.
-pub struct GeneratorData {
-    /// What it is doing.
-    phase: Cell<Phase>,
-    /// Whether the last yielded value is a finished result object.
-    is_raw: Cell<bool>,
-    /// The function and its registers while it does not run.
-    saved: RefCell<Option<(Frame, Vec<Value>)>>,
-}
-
-unsafe impl Trace for GeneratorData {
-    fn trace(&self, marker: &mut Marker) {
-        if let Some((frame, registers)) = &*self.saved.borrow() {
-            frame.trace(marker);
-            registers.trace(marker);
-        }
-    }
-}
 
 /// Returns the kind of an error by its number.
 fn error_kind(number: u8) -> ErrorKind {
@@ -200,107 +155,20 @@ impl Vm {
         self.fail(ErrorKind::Type, &message)
     }
 
-    /// Lets a generator go on. Returns the result object of `next` and the
-    /// like.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the generator throws or is running already.
-    pub fn resume(&self, generator: Value, how: Resume, value: Value) -> Result {
-        let object = generator.as_object();
-        let Some(data) = object
-            .as_ref()
-            .and_then(|object| object.data::<GeneratorData>())
-        else {
-            return Err(self.fail(ErrorKind::Type, "The value is not a generator"));
-        };
-        let phase = data.phase.get();
-        if phase == Phase::Running {
-            return Err(self.fail(ErrorKind::Type, "Generator is already running"));
-        }
-        if phase == Phase::Fresh && how != Resume::Next {
-            data.phase.set(Phase::Done);
-            *data.saved.borrow_mut() = None;
-        }
-        if data.phase.get() == Phase::Done {
-            return match how {
-                Resume::Next => Ok(self.new_iterator_result(Value::UNDEFINED, true).into()),
-                Resume::Throw => Err(self.throw(value)),
-                Resume::Return => Ok(self.new_iterator_result(value, true).into()),
-            };
-        }
-        self.check_stack()?;
-        let stack = &self.state.stack;
-        let saved = data.saved.borrow_mut().take();
-        let Some((mut frame, registers)) = saved else {
-            return Err(self.fail(ErrorKind::Type, "Generator is already running"));
-        };
-        let base = stack.top();
-        if base + registers.len() > REGISTERS || stack.depth() + 1 > FRAMES - 8 {
-            *data.saved.borrow_mut() = Some((frame, registers));
-            return Err(self.fail(ErrorKind::Range, "Maximum call stack size exceeded"));
-        }
-        unsafe {
-            stack
-                .register(base)
-                .copy_from(registers.as_ptr(), registers.len());
-        }
-        frame.base = base;
-        frame.old_top = base;
-        frame.is_entry = true;
-        let mut fails = false;
-        if phase == Phase::Paused {
-            let op = frame.code.ops[frame.next - 1];
-            let to = base + usize::from(op.a);
-            unsafe {
-                if op.code == Code::YieldRaw {
-                    stack.register(to).write(value);
-                    stack.register(to + 1).write(Value::int(how as i32));
-                } else if how == Resume::Throw {
-                    self.state.exception.set(value);
-                    fails = true;
-                } else {
-                    stack.register(to).write(value);
-                    frame.next += usize::from(how == Resume::Return);
-                }
-            }
-        }
-        stack.set_top(base + registers.len());
-        stack.push(frame);
-        data.phase.set(Phase::Running);
-        let before = self.state.realm.get();
-        let result = self.run(fails);
-        self.state.realm.set(before);
-        if data.phase.get() == Phase::Running {
-            data.phase.set(Phase::Done);
-            return Ok(self.new_iterator_result(result?, true).into());
-        }
-        let value = result?;
-        if data.is_raw.get() {
-            return Ok(value);
-        }
-        Ok(self.new_iterator_result(value, false).into())
-    }
-
-    /// Takes the running generator off the stack to go on later.
-    fn suspend(&self, generator: &GeneratorData, phase: Phase, is_raw: bool) {
-        let stack = &self.state.stack;
-        let base = unsafe { (*stack.frame()).base };
-        let count = stack.top() - base;
-        let registers = unsafe { std::slice::from_raw_parts(stack.register(base), count) };
-        let registers = registers.to_vec();
-        let frame = stack.pop();
-        self.heap.add_external(count * 8 + size_of::<Frame>());
-        *generator.saved.borrow_mut() = Some((frame, registers));
-        generator.phase.set(phase);
-        generator.is_raw.set(is_raw);
+    /// Fails because the host wants the program to stop. Nothing can handle
+    /// that.
+    #[cold]
+    fn fail_interrupted(&self) -> Thrown {
+        self.fail(ErrorKind::Plain, "The script was stopped")
     }
 
     /// Finds the handler for an error in the running functions up to the one
-    /// native code called. Frames without one are removed.
+    /// native code called. Frames without one are removed. The caller of an
+    /// async function gets a rejected promise, which is returned if the caller is
+    /// native code.
     #[cold]
     #[inline(never)]
-    fn unwind(&self) -> Result<()> {
+    fn unwind(&self) -> Result<Option<Value>> {
         let stack = &self.state.stack;
         loop {
             let frame = unsafe { &mut *stack.frame() };
@@ -309,15 +177,32 @@ impl Vm {
                 .code
                 .handlers
                 .iter()
-                .find(|handler| handler.start <= at && at < handler.end);
+                .find(|handler| handler.start <= at && at < handler.end)
+                .filter(|_| !self.is_interrupted());
             if let Some(handler) = handler {
                 frame.next = handler.target as usize;
                 let register = frame.base + usize::from(handler.register);
                 let error = self.state.exception.replace(Value::UNDEFINED);
                 unsafe { stack.register(register).write(error) };
-                return Ok(());
+                return Ok(None);
             }
-            if stack.pop().is_entry {
+            let done = stack.pop();
+            let template = done.code.template;
+            if template.is_async && !template.is_generator {
+                let error = self.take_exception();
+                let promise = self.async_promise(&done);
+                self.reject_promise(promise, error);
+                if done.is_entry {
+                    return Ok(Some(promise.into()));
+                }
+                unsafe {
+                    let base = (*stack.frame()).base;
+                    let to = stack.register(base + usize::from(done.to));
+                    to.write(promise.into());
+                }
+                return Ok(None);
+            }
+            if done.is_entry {
                 return Err(Thrown);
             }
         }
@@ -326,12 +211,14 @@ impl Vm {
     /// Runs the function of the last frame until it returns or pauses. With
     /// `fails` it starts by throwing the current error.
     #[allow(clippy::cognitive_complexity, unused_unsafe)]
-    fn run(&self, mut fails: bool) -> Result {
+    pub(super) fn run(&self, mut fails: bool) -> Result {
         let stack = &self.state.stack;
         'frame: loop {
             if fails {
-                self.unwind()?;
                 fails = false;
+                if let Some(value) = self.unwind()? {
+                    return Ok(value);
+                }
             }
             let frame = stack.frame();
             let code = unsafe { (*frame).code };
@@ -369,9 +256,13 @@ impl Vm {
                 }};
             }
             macro_rules! jump {
-                ($distance:expr) => {
-                    pc = unsafe { pc.offset($distance as isize) }
-                };
+                ($distance:expr) => {{
+                    let distance = $distance as isize;
+                    pc = unsafe { pc.offset(distance) };
+                    if distance < 0 && self.is_interrupted() {
+                        tri!(Err(self.fail_interrupted()))
+                    }
+                }};
             }
             macro_rules! env {
                 ($number:expr) => {
@@ -638,6 +529,14 @@ impl Vm {
                             set!(op.a, *value);
                             continue;
                         }
+                        if index.is_int() && object.kind() == Some(Kind::TypedArray) {
+                            let object = unsafe { object.cast::<Object>() };
+                            let view = unsafe { object.data_unchecked::<ViewData>() };
+                            if let Some(value) = view.get(&self.heap, index.int_bits() as usize) {
+                                set!(op.a, value);
+                                continue;
+                            }
+                        }
                         if object.is_nullish() {
                             let what = if object.is_null() {
                                 "null"
@@ -674,18 +573,22 @@ impl Vm {
                     }
                     Code::GetSuper => {
                         let key = tri!(self.to_key(r!(op.b + 1)));
-                        let start = r!(op.b).as_object().and_then(|home| home.proto());
-                        let value = match start.and_then(|start| self.find_property(start, key)) {
-                            Some(property) => {
-                                tri!(self.read_property(property, r!(op.b + 2)))
-                            }
+                        let start = match r!(op.b).as_object() {
+                            Some(home) => tri!(self.proto_of(home)),
+                            None => None,
+                        };
+                        let value = match start {
+                            Some(start) => tri!(self.get_from(start, key, r!(op.b + 2))),
                             None => Value::UNDEFINED,
                         };
                         set!(op.a, value);
                     }
                     Code::SetSuper => {
                         let key = tri!(self.to_key(r!(op.b + 1)));
-                        let start = r!(op.b).as_object().and_then(|home| home.proto());
+                        let start = match r!(op.b).as_object() {
+                            Some(home) => tri!(self.proto_of(home)),
+                            None => None,
+                        };
                         let (this, value) = (r!(op.b + 2), r!(op.b + 3));
                         let start = start.or(this.as_object());
                         let is_done = match start {
@@ -721,7 +624,7 @@ impl Vm {
                     Code::Delete => {
                         let object = tri!(self.to_object(r!(op.b)));
                         let key = tri!(self.to_key(r!(op.c)));
-                        let is_gone = self.delete(object, key);
+                        let is_gone = tri!(self.delete(object, key));
                         if !is_gone && op.x != 0 {
                             let message = format!("Cannot delete property '{}'", key.display());
                             tri!(Err(self.fail(ErrorKind::Type, &message)))
@@ -732,7 +635,7 @@ impl Vm {
                         let key = key!(op.get_wide());
                         let realm = code.template.realm;
                         let is_lexical = realm.lexicals.borrow().contains_key(&key);
-                        let is_gone = !is_lexical && self.delete(realm.global, key);
+                        let is_gone = !is_lexical && tri!(self.delete(realm.global, key));
                         set!(op.a, is_gone.into());
                     }
                     Code::In => {
@@ -742,7 +645,7 @@ impl Vm {
                             tri!(Err(self.fail(ErrorKind::Type, message)))
                         };
                         let key = tri!(self.to_key(r!(op.b)));
-                        set!(op.a, self.has_property(object, key).into());
+                        set!(op.a, tri!(self.has_property(object, key)).into());
                     }
                     Code::DefineProp => {
                         let object = unsafe { r!(op.a).cast::<Object>() };
@@ -857,7 +760,12 @@ impl Vm {
                             object.set_proto(self, proto.as_object());
                         }
                     }
-                    Code::NewRegExp => unsupported!("A regular expression"),
+                    Code::NewRegExp => {
+                        let source = tri!(self.to_str(constant!(op.b)));
+                        let flags = tri!(self.to_str(constant!(op.c)));
+                        let regexp = tri!(self.new_regexp(source, flags));
+                        set!(op.a, regexp.into());
+                    }
                     Code::TemplateObject => {
                         set!(op.a, self.template_object(code, op.get_wide() as usize));
                     }
@@ -884,7 +792,19 @@ impl Vm {
                     Code::NewArguments => {
                         let frame = unsafe { &*frame };
                         let callee = (!code.template.strict).then_some(frame.function);
-                        let object = self.new_arguments(&frame.args, callee);
+                        let shared = (op.x != 0).then(|| {
+                            let first = usize::from(op.c);
+                            let count = frame.args.len().min(code.params as usize);
+                            let slots = &code.constants[first..first + count];
+                            let slots = slots.iter().map(|slot| slot.as_int());
+                            ArgumentsData {
+                                env: some_env!(op.b),
+                                slots: slots
+                                    .map(|slot| Cell::new(slot.map(|slot| slot as u32)))
+                                    .collect(),
+                            }
+                        });
+                        let object = self.new_arguments(&frame.args, callee, shared);
                         set!(op.a, object.into());
                     }
                     Code::RestArguments => {
@@ -919,6 +839,25 @@ impl Vm {
                                 Some(op.a)
                             ));
                             continue 'frame;
+                        }
+                        if op.code == Code::CallEval && callee == code.template.realm.eval.get() {
+                            let first = if is_array {
+                                let list = unsafe { r!(op.b + 2).cast::<Object>() };
+                                list.dense().first().copied()
+                            } else {
+                                (count > 0).then(|| r!(op.b + 2))
+                            };
+                            let mut value = first.unwrap_or(Value::UNDEFINED);
+                            if let Some(text) = value.as_string() {
+                                let extra: Op = unsafe { *pc.sub(1) };
+                                let (scope, around) = code.scopes[extra.get_wide() as usize];
+                                let env = env!(extra.a);
+                                let strict = op.x & 1 != 0;
+                                let source = text.to_wtf8();
+                                value = tri!(self.eval(&source, scope, env, around, strict));
+                            }
+                            set!(op.a, value);
+                            continue;
                         }
                         if !callee
                             .as_object()
@@ -986,7 +925,10 @@ impl Vm {
                     }
                     Code::SuperConstructor => {
                         let class = r!(op.b).as_object();
-                        let parent = class.and_then(|class| class.proto());
+                        let parent = match class {
+                            Some(class) => tri!(self.proto_of(class)),
+                            None => None,
+                        };
                         let parent = parent.filter(|parent| parent.is_constructor());
                         let Some(parent) = parent else {
                             let message = "Super constructor is not a constructor";
@@ -994,7 +936,16 @@ impl Vm {
                         };
                         set!(op.a, parent.into());
                     }
-                    Code::Return => finish!(r!(op.a)),
+                    Code::Return => {
+                        let mut value = r!(op.a);
+                        if op.x != 0 {
+                            save!();
+                            let promise = self.async_promise(unsafe { &*frame });
+                            self.resolve_promise(promise, value);
+                            value = promise.into();
+                        }
+                        finish!(value);
+                    }
                     Code::ReturnDerived => {
                         let (value, this) = (r!(op.a), r!(op.b));
                         if value.is_object() {
@@ -1240,10 +1191,12 @@ impl Vm {
                         tri!(self.iterator_result(r!(op.a)));
                     }
                     Code::GetIterator => {
-                        if op.x != 0 {
-                            unsupported!("Async iteration");
-                        }
-                        let (iterator, next) = tri!(self.get_iterator(r!(op.b)));
+                        let value = r!(op.b);
+                        let (iterator, next) = tri!(if op.x != 0 {
+                            self.get_async_iterator(value)
+                        } else {
+                            self.get_iterator(value)
+                        });
                         set!(op.a, iterator);
                         set!(op.a + 1, next);
                     }
@@ -1282,7 +1235,7 @@ impl Vm {
                         set!(op.a, names);
                     }
                     Code::NextName => {
-                        if let Some(name) = self.next_name(r!(op.b)) {
+                        if let Some(name) = tri!(self.next_name(r!(op.b))) {
                             set!(op.a, name);
                             pc = unsafe { pc.add(1) };
                         }
@@ -1292,27 +1245,25 @@ impl Vm {
                         set!(op.a, result.into());
                     }
                     Code::Start => {
-                        if code.template.is_async || !code.template.is_generator {
-                            unsupported!("An async generator or module");
+                        if !code.template.is_generator {
+                            unsupported!("A module");
                         }
                         let function = unsafe { (*frame).function };
                         let proto = tri!(self.get(function, self.state.keys.prototype));
-                        let other = self.proto(Proto::Generator);
+                        let is_async = code.template.is_async;
+                        let other = self.proto(if is_async {
+                            Proto::AsyncGenerator
+                        } else {
+                            Proto::Generator
+                        });
                         let proto = proto.as_object().unwrap_or(other);
-                        let data = GeneratorData {
-                            phase: Cell::new(Phase::Fresh),
-                            is_raw: Cell::new(false),
-                            saved: RefCell::new(None),
-                        };
-                        let shape = self.root_shape(Some(proto));
-                        let generator = Object::with(self, Kind::Object, shape, data);
+                        let generator = self.new_generator(proto, is_async);
                         save!();
                         let (is_entry, to) = unsafe {
                             (*frame).generator = Some(generator);
                             ((*frame).is_entry, (*frame).to)
                         };
-                        let data = unsafe { generator.data_unchecked::<GeneratorData>() };
-                        self.suspend(data, Phase::Fresh, false);
+                        self.suspend(generator, Phase::Fresh, false);
                         if is_entry {
                             return Ok(generator.into());
                         }
@@ -1328,14 +1279,11 @@ impl Vm {
                         save!();
                         let value = r!(op.b);
                         let generator = unsafe { (*frame).generator };
-                        let data = generator
-                            .as_ref()
-                            .and_then(|generator| generator.data::<GeneratorData>());
-                        let Some(data) = data else {
-                            unsupported!("An async generator")
+                        let Some(generator) = generator else {
+                            return Ok(value);
                         };
                         let is_raw = op.code == Code::YieldRaw && op.x != 0;
-                        self.suspend(data, Phase::Paused, is_raw);
+                        self.suspend(generator, Phase::Paused, is_raw);
                         return Ok(value);
                     }
                     Code::Throw => tri!(Err(self.throw(r!(op.a)))),
@@ -1347,7 +1295,7 @@ impl Vm {
                     Code::GetBinding => {
                         let key = key!(op.c);
                         let object = tri!(self.to_object(r!(op.b)));
-                        if op.x != 0 && !self.has_property(object, key) {
+                        if op.x != 0 && !tri!(self.has_property(object, key)) {
                             let message = format!("{} is not defined", key.display());
                             tri!(Err(self.fail(ErrorKind::Reference, &message)))
                         }
@@ -1357,7 +1305,7 @@ impl Vm {
                     Code::SetBinding => {
                         let key = key!(op.c);
                         let object = tri!(self.to_object(r!(op.b)));
-                        if op.x != 0 && !self.has_property(object, key) {
+                        if op.x != 0 && !tri!(self.has_property(object, key)) {
                             let message = format!("{} is not defined", key.display());
                             tri!(Err(self.fail(ErrorKind::Reference, &message)))
                         }
@@ -1368,89 +1316,54 @@ impl Vm {
                         let name = Symbol::new(&self.heap, text, SymbolUse::Private);
                         set!(op.a, name.into());
                     }
-                    Code::Await => unsupported!("await"),
+                    Code::Await => {
+                        let promise = tri!(self.promise_of(r!(op.b)));
+                        let (is_entry, to) = unsafe { ((*frame).is_entry, (*frame).to) };
+                        let Some(result) = self.suspend_for(promise) else {
+                            return Ok(Value::UNDEFINED);
+                        };
+                        if is_entry {
+                            return Ok(result.into());
+                        }
+                        unsafe {
+                            let base = (*stack.frame()).base;
+                            let to = stack.register(base + usize::from(to));
+                            to.write(result.into());
+                        }
+                        continue 'frame;
+                    }
                     Code::Import => unsupported!("import()"),
                     Code::ImportMeta | Code::LoadImport => unsupported!("A module"),
-                    Code::AddResource | Code::Dispose => unsupported!("using"),
+                    Code::AddResource => {
+                        let list = tri!(self.add_resource(r!(op.a), r!(op.b), op.x != 0));
+                        set!(op.a, list);
+                    }
+                    Code::Dispose => {
+                        save!();
+                        let mut error = if r!(op.a + 1) == Value::TRUE {
+                            r!(op.a + 2)
+                        } else {
+                            Value::EMPTY
+                        };
+                        let mut wait = None;
+                        if op.x != 0 {
+                            self.suppress(&mut error, r!(op.b));
+                        } else {
+                            wait = self.dispose_next(r!(op.a), &mut error);
+                        }
+                        if !error.is_empty() {
+                            set!(op.a + 1, Value::TRUE);
+                            set!(op.a + 2, error);
+                        }
+                        match wait {
+                            Some(value) => set!(op.b, value),
+                            None if op.x == 0 => pc = unsafe { pc.add(1) },
+                            None => {}
+                        }
+                    }
                     Code::Debugger | Code::Extra => {}
                 }
             }
         }
-    }
-
-    /// Runs a script in the current realm and returns the value of its last
-    /// statement.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the script is not valid or throws.
-    pub fn run_script(&self, source: &[u8], name: &str) -> Result {
-        let realm = self.realm();
-        let script = Rc::new(Script {
-            source: source.to_vec(),
-            name: name.to_owned(),
-            first_line: 1,
-            lines: OnceCell::new(),
-            id: self.next_script.replace(self.next_script.get() + 1),
-        });
-        let arena = Arena::default();
-        let options = Options {
-            stack_limit: self.stack_limit,
-            ..Options::default()
-        };
-        let (program, names) = parse(&script.source, &arena, options)
-            .map_err(|error| self.fail(ErrorKind::Syntax, &error.message))?;
-        let texts = names.into_texts();
-        let top = compile_program(
-            self,
-            &program,
-            &texts,
-            script.clone(),
-            realm,
-            Goal::Script,
-            None,
-            Surroundings::default(),
-        )
-        .map_err(|(message, _)| self.fail(ErrorKind::Syntax, &message))?;
-        let function = self.new_function(top.template, None);
-        self.declare_globals(&top.globals)?;
-        self.interpret(function, realm.global.into(), &[], Value::UNDEFINED)
-    }
-
-    /// Declares the global variables of a script.
-    fn declare_globals(&self, globals: &crate::compiler::Globals) -> Result<()> {
-        let realm = self.realm();
-        let global = realm.global;
-        let clash = |key: Key| {
-            let message = format!("Identifier '{}' has already been declared", key.display());
-            self.fail(ErrorKind::Syntax, &message)
-        };
-        let is_lexical = |key: &Key| realm.lexicals.borrow().contains_key(key);
-        for (key, _) in &globals.lexicals {
-            let own = self.own_property(global, *key);
-            if is_lexical(key) || own.is_some_and(|own| !own.attributes.is_configurable()) {
-                return Err(clash(*key));
-            }
-        }
-        let vars = globals.functions.iter().chain(&globals.vars);
-        if let Some(key) = vars.clone().find(|key| is_lexical(key)) {
-            return Err(clash(*key));
-        }
-        let fixed = Attributes::ALL.without(Attributes::CONFIGURABLE);
-        let hoisted = globals.hoisted.iter().filter(|key| !is_lexical(key));
-        for key in vars.chain(hoisted) {
-            if self.own_property(global, *key).is_none() {
-                self.put(global, *key, Value::UNDEFINED, fixed);
-            }
-        }
-        for (key, is_constant) in &globals.lexicals {
-            let lexical = super::Lexical {
-                value: Value::EMPTY,
-                is_constant: *is_constant,
-            };
-            realm.lexicals.borrow_mut().insert(*key, lexical);
-            self.epoch.set(self.epoch.get().wrapping_add(1));
-        }
-        Ok(())
     }
 }

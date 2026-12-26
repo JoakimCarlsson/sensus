@@ -2,26 +2,37 @@
 
 mod convert;
 mod function;
+mod generator;
+mod namespace;
 mod operate;
 mod property;
+mod proxy;
+mod resource;
 mod run;
+mod source;
 mod stack;
 mod state;
 
 pub use convert::{Hint, parse_big};
 pub use function::{Args, BoundData, FunctionData, NativeData, NativeFn};
-pub use operate::{PrivateMethod, PrivateMethods};
-pub use property::{Descriptor, Property};
-pub use run::{GeneratorData, Resume};
+pub use generator::{GeneratorData, Resume};
+pub use operate::{IsArguments, PrivateMethod, PrivateMethods};
+pub use property::{ArgumentsData, Descriptor, Property};
+pub use proxy::ProxyData;
+pub(crate) use source::global_eval;
 pub use state::{Keys, State};
 
 use crate::object::{Obj, Object};
 use crate::shape::Shape;
 use crate::symbol::{Atoms, Key};
-use crate::value::Value;
+use crate::value::{Kind, Value};
 use dom::FastMap;
 use gc::{Gc, Heap, Marker, Trace, Weak};
+use regex::Regex;
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Bytes of native stack that programs may use.
 const STACK_SIZE: usize = 6 << 20;
@@ -46,6 +57,21 @@ pub enum ErrorKind {
     Uri,
 }
 
+impl ErrorKind {
+    /// Returns the name of the constructor.
+    pub fn name(self) -> &'static str {
+        match self {
+            ErrorKind::Plain => "Error",
+            ErrorKind::Eval => "EvalError",
+            ErrorKind::Range => "RangeError",
+            ErrorKind::Reference => "ReferenceError",
+            ErrorKind::Syntax => "SyntaxError",
+            ErrorKind::Type => "TypeError",
+            ErrorKind::Uri => "URIError",
+        }
+    }
+}
+
 /// Prototypes every realm has.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -60,7 +86,36 @@ pub enum Proto {
     AsyncGenerator,
     Iterator,
     AsyncIterator,
+    AsyncFromSyncIterator,
     Array,
+    Map,
+    Set,
+    MapIterator,
+    SetIterator,
+    WeakMap,
+    WeakSet,
+    WeakRef,
+    FinalizationRegistry,
+    StringIterator,
+    RegExpStringIterator,
+    IteratorHelper,
+    WrapForValidIterator,
+    ArrayBuffer,
+    SharedArrayBuffer,
+    DataView,
+    TypedArray,
+    Int8Array,
+    Uint8Array,
+    Uint8ClampedArray,
+    Int16Array,
+    Uint16Array,
+    Int32Array,
+    Uint32Array,
+    Float16Array,
+    Float32Array,
+    Float64Array,
+    BigInt64Array,
+    BigUint64Array,
     ArrayIterator,
     String,
     Number,
@@ -76,11 +131,13 @@ pub enum Proto {
     SyntaxError,
     TypeError,
     UriError,
+    AggregateError,
+    SuppressedError,
 }
 
 impl Proto {
     /// Number of prototypes.
-    const COUNT: usize = Proto::UriError as usize + 1;
+    const COUNT: usize = Proto::SuppressedError as usize + 1;
 
     /// Returns the prototype of errors of a kind.
     pub fn of_error(kind: ErrorKind) -> Proto {
@@ -102,14 +159,35 @@ impl Proto {
             Proto::AsyncFunction | Proto::GeneratorFunction | Proto::AsyncGeneratorFunction => {
                 Some(Proto::Function)
             }
-            Proto::Generator | Proto::ArrayIterator => Some(Proto::Iterator),
-            Proto::AsyncGenerator => Some(Proto::AsyncIterator),
+            Proto::Generator
+            | Proto::ArrayIterator
+            | Proto::MapIterator
+            | Proto::SetIterator
+            | Proto::StringIterator
+            | Proto::RegExpStringIterator
+            | Proto::IteratorHelper
+            | Proto::WrapForValidIterator => Some(Proto::Iterator),
+            Proto::Int8Array
+            | Proto::Uint8Array
+            | Proto::Uint8ClampedArray
+            | Proto::Int16Array
+            | Proto::Uint16Array
+            | Proto::Int32Array
+            | Proto::Uint32Array
+            | Proto::Float16Array
+            | Proto::Float32Array
+            | Proto::Float64Array
+            | Proto::BigInt64Array
+            | Proto::BigUint64Array => Some(Proto::TypedArray),
+            Proto::AsyncGenerator | Proto::AsyncFromSyncIterator => Some(Proto::AsyncIterator),
             Proto::EvalError
             | Proto::RangeError
             | Proto::ReferenceError
             | Proto::SyntaxError
             | Proto::TypeError
-            | Proto::UriError => Some(Proto::Error),
+            | Proto::UriError
+            | Proto::AggregateError
+            | Proto::SuppressedError => Some(Proto::Error),
             _ => Some(Proto::Object),
         }
     }
@@ -128,7 +206,36 @@ impl Proto {
             AsyncGenerator,
             Iterator,
             AsyncIterator,
+            AsyncFromSyncIterator,
             Array,
+            Map,
+            Set,
+            MapIterator,
+            SetIterator,
+            WeakMap,
+            WeakSet,
+            WeakRef,
+            FinalizationRegistry,
+            StringIterator,
+            RegExpStringIterator,
+            IteratorHelper,
+            WrapForValidIterator,
+            ArrayBuffer,
+            SharedArrayBuffer,
+            DataView,
+            TypedArray,
+            Int8Array,
+            Uint8Array,
+            Uint8ClampedArray,
+            Int16Array,
+            Uint16Array,
+            Int32Array,
+            Uint32Array,
+            Float16Array,
+            Float32Array,
+            Float64Array,
+            BigInt64Array,
+            BigUint64Array,
             ArrayIterator,
             String,
             Number,
@@ -144,6 +251,8 @@ impl Proto {
             SyntaxError,
             TypeError,
             UriError,
+            AggregateError,
+            SuppressedError,
         ]
     }
 }
@@ -163,6 +272,14 @@ pub struct Realm {
     pub global: Obj,
     /// Global variables that are no properties of the global object.
     pub lexicals: RefCell<FastMap<Key, Lexical>>,
+    /// The function that always throws, for `callee` in strict mode.
+    pub thrower: Cell<Value>,
+    /// The function `eval`, by which direct calls are known.
+    pub eval: Cell<Value>,
+    /// The first value of `RegExp.prototype.exec`.
+    pub exec: Cell<Value>,
+    /// The first value of `Iterator`.
+    pub iterator_class: Cell<Value>,
     /// The prototypes by number.
     protos: Vec<Obj>,
     /// Shapes of functions without their common properties, for the first few
@@ -188,6 +305,10 @@ impl Realm {
 unsafe impl Trace for Realm {
     fn trace(&self, marker: &mut Marker) {
         self.global.trace(marker);
+        self.thrower.trace(marker);
+        self.eval.trace(marker);
+        self.exec.trace(marker);
+        self.iterator_class.trace(marker);
         self.protos.trace(marker);
         self.lazy_shapes.trace(marker);
         for (key, lexical) in &*self.lexicals.borrow() {
@@ -218,6 +339,13 @@ impl Weak for RootShapes {
     }
 }
 
+/// Returns a different start for the random numbers of each engine.
+fn seed() -> [u64; 2] {
+    use std::hash::{BuildHasher, RandomState};
+    let state = RandomState::new();
+    [state.hash_one(1), state.hash_one(2) | 1]
+}
+
 /// An engine, used by one thread.
 pub struct Vm {
     /// Where everything lives.
@@ -234,6 +362,14 @@ pub struct Vm {
     pub epoch: Cell<u32>,
     /// The number of the next script.
     next_script: Cell<u32>,
+    /// Compiled regular expressions by their flags and pattern.
+    pub(crate) regexes: RefCell<FastMap<Vec<u16>, Rc<Regex>>>,
+    /// Whether the thread may wait for others.
+    pub can_block: Cell<bool>,
+    /// Set by another thread to stop the running program.
+    pub interrupt: Arc<AtomicBool>,
+    /// The state of the random numbers.
+    random: Cell<[u64; 2]>,
     /// The lowest address the native stack may reach.
     pub stack_limit: usize,
 }
@@ -250,6 +386,17 @@ impl Vm {
             exception: Cell::new(Value::UNDEFINED),
             realm: Cell::new(None),
             stack: stack::Stack::new(),
+            jobs: RefCell::default(),
+            rejections: RefCell::default(),
+            errors: RefCell::default(),
+            symbols: RefCell::default(),
+            big_keys: RefCell::default(),
+            joining: RefCell::default(),
+            kept: RefCell::default(),
+            registries: RefCell::default(),
+            last_match: RefCell::default(),
+            last_input: Cell::new(Value::UNDEFINED),
+            waits: RefCell::default(),
         });
         heap.add_root(move |marker| {
             marker.mark(state);
@@ -267,6 +414,10 @@ impl Vm {
             state,
             epoch: Cell::new(0),
             next_script: Cell::new(1),
+            regexes: RefCell::default(),
+            can_block: Cell::new(true),
+            interrupt: Arc::default(),
+            random: Cell::new(seed()),
             stack_limit: address.saturating_sub(STACK_SIZE),
         }
     }
@@ -279,6 +430,14 @@ impl Vm {
             for _ in 0..Proto::COUNT {
                 protos.push(Object::plain(self, self.bare_shape, 0));
             }
+            let nothing = NativeData {
+                function: |_, _| Ok(Value::UNDEFINED),
+                captures: Vec::new(),
+                realm: Cell::new(None),
+            };
+            let nothing = Object::with(self, Kind::Native, self.bare_shape, nothing);
+            nothing.set_callable(false);
+            protos[Proto::Function as usize] = nothing;
             for proto in Proto::all() {
                 let parent = proto.parent().map(|parent| protos[parent as usize]);
                 protos[proto as usize].set_proto(self, parent);
@@ -297,13 +456,36 @@ impl Vm {
             let realm = self.heap.alloc(Realm {
                 global,
                 lexicals: RefCell::default(),
+                thrower: Cell::new(Value::UNDEFINED),
+                eval: Cell::new(Value::EMPTY),
+                exec: Cell::new(Value::EMPTY),
+                iterator_class: Cell::new(Value::UNDEFINED),
                 protos,
                 lazy_shapes,
             });
+            if let Some(data) = nothing.data::<NativeData>() {
+                data.realm.set(Some(realm));
+            }
             self.state.realm.set(Some(realm));
             crate::builtins::install(self);
             realm
         })
+    }
+
+    /// Reports whether the running program should stop.
+    #[inline]
+    pub fn is_interrupted(&self) -> bool {
+        self.interrupt.load(Ordering::Relaxed)
+    }
+
+    /// Returns a random number from 0 to below 1.
+    pub fn random(&self) -> f64 {
+        let [a, b] = self.random.get();
+        let sum = a.wrapping_add(b);
+        let mixed = a ^ b;
+        let first = a.rotate_left(24) ^ mixed ^ (mixed << 16);
+        self.random.set([first, mixed.rotate_left(37)]);
+        (sum >> 11) as f64 / (1u64 << 53) as f64
     }
 
     /// Returns the current realm, which is made if there is none.
@@ -319,6 +501,15 @@ impl Vm {
     #[inline]
     pub fn proto(&self, proto: Proto) -> Obj {
         self.realm().proto(proto)
+    }
+
+    /// Returns the constructor whose instances have a prototype.
+    ///
+    /// # Errors
+    ///
+    /// Fails when somebody replaced it by a getter that does.
+    pub fn class_of(&self, proto: Proto) -> crate::value::Result {
+        self.get(self.proto(proto), self.state.keys.constructor)
     }
 
     /// Returns the shape without properties for a prototype.

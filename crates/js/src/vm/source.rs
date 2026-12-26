@@ -1,0 +1,324 @@
+//! Running source text: scripts, `eval` and functions made from text.
+
+use super::{Args, ErrorKind, Lexical, Vm};
+use crate::code::{Env, ScopeInfo, Script, Surroundings};
+use crate::compiler::{Globals, Goal, Top, compile_program};
+use crate::shape::Attributes;
+use crate::string::{Builder, Chars};
+use crate::symbol::Key;
+use crate::syntax::arena::Arena;
+use crate::syntax::lexer::SyntaxError;
+use crate::syntax::parser::{Options, parse, parse_function};
+use crate::value::{Result, Thrown, Value};
+use gc::Gc;
+use std::cell::OnceCell;
+use std::fmt::Write;
+use std::rc::Rc;
+
+/// The largest number of functions a stack trace shows.
+const SHOWN_FRAMES: usize = 10;
+
+/// `eval` when it is not called directly.
+pub(crate) fn global_eval(vm: &Vm, args: &Args) -> Result {
+    let Some(text) = args.get(0).as_string() else {
+        return Ok(args.get(0));
+    };
+    vm.eval(&text.to_wtf8(), None, None, Surroundings::default(), false)
+}
+
+impl Vm {
+    /// Returns a source as a script with a number of its own.
+    fn new_script(&self, source: Vec<u8>, name: &str, first_line: u32) -> Rc<Script> {
+        Rc::new(Script {
+            source,
+            name: name.to_owned(),
+            first_line,
+            lines: OnceCell::new(),
+            id: self.next_script.replace(self.next_script.get() + 1),
+        })
+    }
+
+    /// Fails because a source is not valid.
+    fn fail_syntax(&self, script: &Script, error: &SyntaxError) -> Thrown {
+        if error.message == crate::syntax::parser::TOO_DEEP {
+            return self.fail(ErrorKind::Range, &error.message);
+        }
+        let thrown = self.fail(ErrorKind::Syntax, &error.message);
+        if let Some(object) = self.state.exception.get().as_object() {
+            let (line, column) = script.position(error.at);
+            let text = format!(
+                "{}:{line}:{column}\nSyntaxError: {}{}",
+                script.name,
+                error.message,
+                self.stack_trace()
+            );
+            let value = self.text(&text);
+            self.put(object, self.state.keys.stack, value, Attributes::HIDDEN);
+        }
+        thrown
+    }
+
+    /// Runs a script in the current realm and returns the value of its last
+    /// statement.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the script is not valid or throws.
+    pub fn run_script(&self, source: &[u8], name: &str) -> Result {
+        self.run_script_at(source, name, 1)
+    }
+
+    /// Runs a script whose first line has another number than 1.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the script is not valid or throws.
+    pub fn run_script_at(&self, source: &[u8], name: &str, first_line: u32) -> Result {
+        let realm = self.realm();
+        let script = self.new_script(source.to_vec(), name, first_line);
+        let options = Options {
+            stack_limit: self.stack_limit,
+            ..Options::default()
+        };
+        let top = self.compile_source(&script, options, Goal::Script, None, false)?;
+        let function = self.new_function(top.template, None);
+        self.declare_globals(&top.globals)?;
+        self.interpret(function, realm.global.into(), &[], Value::UNDEFINED)
+    }
+
+    /// Reads and compiles the top of a source. With `is_function` it must be
+    /// one function expression.
+    fn compile_source(
+        &self,
+        script: &Rc<Script>,
+        options: Options,
+        goal: Goal,
+        scope: Option<Gc<ScopeInfo>>,
+        is_function: bool,
+    ) -> Result<Top> {
+        let arena = Arena::default();
+        let read = if is_function { parse_function } else { parse };
+        let (program, names) = read(&script.source, &arena, options)
+            .map_err(|error| self.fail_syntax(script, &error))?;
+        let texts = names.into_texts();
+        let surroundings = Surroundings {
+            new_target: options.in_function,
+            super_property: options.in_method,
+            super_call: options.in_derived,
+            no_arguments: options.in_field,
+            is_module: options.is_module,
+        };
+        compile_program(
+            self,
+            &program,
+            &texts,
+            script.clone(),
+            self.realm(),
+            goal,
+            scope,
+            surroundings,
+        )
+        .map_err(|(message, _)| self.fail(ErrorKind::Syntax, &message))
+    }
+
+    /// Runs the source given to `eval`. A direct call has a scope.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the source is not valid or throws.
+    pub(super) fn eval(
+        &self,
+        source: &[u8],
+        scope: Option<Gc<ScopeInfo>>,
+        env: Option<Gc<Env>>,
+        around: Surroundings,
+        strict: bool,
+    ) -> Result {
+        self.check_stack()?;
+        let mut private_names = Vec::new();
+        let mut next = scope;
+        while let Some(info) = next {
+            for binding in &info.bindings {
+                let name = binding.name.display();
+                if name.starts_with('#') {
+                    private_names.push(name.into_bytes());
+                }
+            }
+            next = info.parent;
+        }
+        let private_names: Vec<&[u8]> = private_names.iter().map(Vec::as_slice).collect();
+        let options = Options {
+            is_eval: true,
+            strict,
+            in_function: around.new_target,
+            in_method: around.super_property,
+            in_derived: around.super_call,
+            in_field: around.no_arguments,
+            private_names: &private_names,
+            stack_limit: self.stack_limit,
+            ..Options::default()
+        };
+        let script = self.new_script(source.to_vec(), "<anonymous>", 1);
+        let top = self.compile_source(&script, options, Goal::Eval, scope, false)?;
+        self.declare_eval(&top.globals)?;
+        let function = self.new_function(top.template, env);
+        let this = self.realm().global.into();
+        self.interpret(function, this, &[], Value::UNDEFINED)
+    }
+
+    /// Checks the text given to a constructor of functions, whose parts must be
+    /// valid on their own.
+    ///
+    /// # Errors
+    ///
+    /// Fails when they are not.
+    pub(crate) fn check_code(&self, prefix: &str, params: Chars, body: Chars) -> Result<()> {
+        let parts = [("", Some(params), None), ("", None, Some(body))];
+        for (_, params, body) in parts {
+            let mut text = Builder::with_capacity(64);
+            text.push_text(prefix);
+            text.push_text(" anonymous(");
+            if let Some(params) = params {
+                text.push_chars(params);
+            }
+            text.push_text("\n) {\n");
+            if let Some(body) = body {
+                text.push_chars(body);
+            }
+            text.push_text("\n}");
+            let script = self.new_script(text.build(&self.heap).to_wtf8(), "<anonymous>", 1);
+            let options = Options {
+                stack_limit: self.stack_limit,
+                ..Options::default()
+            };
+            let arena = Arena::default();
+            parse_function(&script.source, &arena, options)
+                .map_err(|error| self.fail_syntax(&script, &error))?;
+        }
+        Ok(())
+    }
+
+    /// Returns the function whose source is given.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the source is something else.
+    pub(crate) fn new_function_from(&self, source: &[u8]) -> Result {
+        let script = self.new_script(source.to_vec(), "<anonymous>", 1);
+        let options = Options {
+            stack_limit: self.stack_limit,
+            ..Options::default()
+        };
+        let top = self.compile_source(&script, options, Goal::Script, None, true)?;
+        let function = self.new_function(top.template, None);
+        self.interpret(function, Value::UNDEFINED, &[], Value::UNDEFINED)
+    }
+
+    /// Fails because a global name is taken.
+    fn fail_clash(&self, key: Key) -> Thrown {
+        let message = format!("Identifier '{}' has already been declared", key.display());
+        self.fail(ErrorKind::Syntax, &message)
+    }
+
+    /// Fails unless functions and variables can be added to the global object.
+    fn check_globals(&self, globals: &Globals) -> Result<()> {
+        let global = self.realm().global;
+        let can_extend = self.can_extend(global)?;
+        for key in &globals.functions {
+            let fits = match self.own_property(global, *key)? {
+                None => can_extend,
+                Some(own) => {
+                    let attributes = own.attributes;
+                    attributes.is_configurable()
+                        || (attributes.is_writable() && attributes.is_enumerable())
+                }
+            };
+            if !fits {
+                let message = format!("Cannot redefine global function '{}'", key.display());
+                return Err(self.fail(ErrorKind::Type, &message));
+            }
+        }
+        for key in &globals.vars {
+            if !can_extend && self.own_property(global, *key)?.is_none() {
+                let message = format!("Cannot define global variable '{}'", key.display());
+                return Err(self.fail(ErrorKind::Type, &message));
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds variables to the global object unless they exist.
+    fn add_globals(&self, globals: &Globals, attributes: Attributes) -> Result<()> {
+        let realm = self.realm();
+        let global = realm.global;
+        let is_lexical = |key: &Key| realm.lexicals.borrow().contains_key(key);
+        let hoisted = globals.hoisted.iter().filter(|key| !is_lexical(key));
+        for key in globals.vars.iter().chain(hoisted) {
+            if self.own_property(global, *key)?.is_none() && self.can_extend(global)? {
+                self.put(global, *key, Value::UNDEFINED, attributes);
+            }
+        }
+        Ok(())
+    }
+
+    /// Declares the global variables of a script.
+    fn declare_globals(&self, globals: &Globals) -> Result<()> {
+        let realm = self.realm();
+        let is_lexical = |key: &Key| realm.lexicals.borrow().contains_key(key);
+        for (key, _) in &globals.lexicals {
+            let own = self.own_property(realm.global, *key)?;
+            if is_lexical(key) || own.is_some_and(|own| !own.attributes.is_configurable()) {
+                return Err(self.fail_clash(*key));
+            }
+        }
+        let mut vars = globals.functions.iter().chain(&globals.vars);
+        if let Some(key) = vars.find(|key| is_lexical(key)) {
+            return Err(self.fail_clash(*key));
+        }
+        self.check_globals(globals)?;
+        let fixed = Attributes::ALL.without(Attributes::CONFIGURABLE);
+        self.add_globals(globals, fixed)?;
+        for (key, is_constant) in &globals.lexicals {
+            let lexical = Lexical {
+                value: Value::EMPTY,
+                is_constant: *is_constant,
+            };
+            realm.lexicals.borrow_mut().insert(*key, lexical);
+            self.epoch.set(self.epoch.get().wrapping_add(1));
+        }
+        Ok(())
+    }
+
+    /// Declares the global variables of a source given to `eval`.
+    fn declare_eval(&self, globals: &Globals) -> Result<()> {
+        let realm = self.realm();
+        let is_lexical = |key: &Key| realm.lexicals.borrow().contains_key(key);
+        let mut vars = globals.functions.iter().chain(&globals.vars);
+        if let Some(key) = vars.find(|key| is_lexical(key)) {
+            return Err(self.fail_clash(*key));
+        }
+        self.check_globals(globals)?;
+        self.add_globals(globals, Attributes::ALL)
+    }
+
+    /// Returns the running functions as text, one per line.
+    pub fn stack_trace(&self) -> String {
+        let mut text = String::new();
+        for frame in self.state.stack.frames().iter().rev().take(SHOWN_FRAMES) {
+            let template = frame.code.template;
+            let script = &template.script;
+            let offset = frame.code.offset(frame.next.saturating_sub(1) as u32);
+            let (line, column) = script.position(offset);
+            let place = format!("{}:{line}:{column}", script.name);
+            let name = template.name.display();
+            let _ = if name.is_empty() {
+                write!(text, "\n    at {place}")
+            } else if frame.instance.is_empty() {
+                write!(text, "\n    at {name} ({place})")
+            } else {
+                write!(text, "\n    at new {name} ({place})")
+            };
+        }
+        text
+    }
+}

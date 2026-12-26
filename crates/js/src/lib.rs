@@ -1,6 +1,7 @@
 //! A JavaScript engine.
 
 pub mod bigint;
+pub mod buffer;
 mod builtins;
 pub mod code;
 pub mod compiler;
@@ -12,3 +13,4 @@ pub mod symbol;
 pub mod syntax;
 pub mod value;
 pub mod vm;
+mod wait;

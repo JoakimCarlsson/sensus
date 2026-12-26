@@ -106,6 +106,11 @@ impl Stack {
         }
     }
 
+    /// Returns the frames, the running function last.
+    pub(super) fn frames(&self) -> &[Frame] {
+        unsafe { &*self.frames.get() }
+    }
+
     /// Adds a frame. There must be room for it.
     #[inline(always)]
     pub(super) fn push(&self, frame: Frame) {

@@ -28,6 +28,13 @@ impl Args<'_> {
     pub fn get(&self, index: usize) -> Value {
         self.list.get(index).copied().unwrap_or(Value::UNDEFINED)
     }
+
+    /// Returns a value the function holds on to.
+    pub fn capture(&self, index: usize) -> Value {
+        let data = self.callee.data::<NativeData>();
+        let value = data.and_then(|data| data.captures.get(index).copied());
+        value.unwrap_or(Value::UNDEFINED)
+    }
 }
 
 /// A function written in Rust.
@@ -40,7 +47,7 @@ pub struct NativeData {
     /// Values it holds on to.
     pub captures: Vec<Value>,
     /// The realm it belongs to.
-    pub realm: Gc<Realm>,
+    pub realm: Cell<Option<Gc<Realm>>>,
 }
 
 unsafe impl Trace for NativeData {
@@ -167,7 +174,7 @@ impl Vm {
         let data = NativeData {
             function,
             captures,
-            realm,
+            realm: Cell::new(Some(realm)),
         };
         let object = Object::with(self, Kind::Native, shape, data);
         object.set_callable(false);
@@ -230,17 +237,57 @@ impl Vm {
         self.invoke(callee, Value::EMPTY, list, new_target)
     }
 
+    /// Returns the prototype for objects a constructor makes. If it has none that
+    /// is one of its realm.
+    ///
+    /// # Errors
+    ///
+    /// Fails when reading the prototype does.
+    pub fn proto_for(&self, new_target: Value, other: Proto) -> Result<Obj> {
+        let Some(target) = new_target.as_object() else {
+            return Ok(self.proto(other));
+        };
+        let proto = self.get(target, self.state.keys.prototype)?;
+        let proto = proto.as_object();
+        Ok(proto.unwrap_or_else(|| self.realm_of(target).proto(other)))
+    }
+
+    /// Returns the realm of a function.
+    pub fn realm_of(&self, mut function: Obj) -> Gc<Realm> {
+        while let Some(bound) = function.data::<BoundData>() {
+            function = bound.target;
+        }
+        if let Some(data) = function.data::<FunctionData>() {
+            return data.template.realm;
+        }
+        if let Some(data) = function.data::<super::ProxyData>()
+            && let Some((target, _)) = data.parts.get()
+        {
+            return self.realm_of(target);
+        }
+        let native = function.data::<NativeData>();
+        native
+            .and_then(|data| data.realm.get())
+            .unwrap_or_else(|| self.realm())
+    }
+
+    /// Makes a plain object with a prototype of the current realm.
+    pub fn new_plain(&self, proto: Proto) -> Obj {
+        Object::plain(self, self.root_shape(Some(self.proto(proto))), 4)
+    }
+
+    /// Makes an empty object.
+    pub fn new_object(&self) -> Obj {
+        self.new_plain(Proto::Object)
+    }
+
     /// Makes a plain object whose prototype is that of a constructor.
     ///
     /// # Errors
     ///
     /// Fails when reading the prototype does.
     pub fn new_instance(&self, new_target: Value, other: Proto) -> Result<Obj> {
-        let mut proto = None;
-        if let Some(target) = new_target.as_object() {
-            proto = self.get(target, self.state.keys.prototype)?.as_object();
-        }
-        let proto = proto.unwrap_or_else(|| self.proto(other));
+        let proto = self.proto_for(new_target, other)?;
         Ok(Object::plain(self, self.root_shape(Some(proto)), 4))
     }
 
@@ -251,7 +298,7 @@ impl Vm {
             Kind::Function => self.interpret(callee, this, list, new_target),
             Kind::Native => {
                 let data = unsafe { callee.data_unchecked::<NativeData>() };
-                let before = self.state.realm.replace(Some(data.realm));
+                let before = self.state.realm.replace(data.realm.get());
                 let args = Args {
                     this,
                     new_target,
@@ -276,6 +323,7 @@ impl Vm {
                 };
                 self.construct(data.target.into(), &all, new_target)
             }
+            Kind::Proxy => self.proxy_call(callee, this, list, new_target),
             _ => Err(self.fail(ErrorKind::Type, "The value is not a function")),
         }
     }
@@ -283,9 +331,11 @@ impl Vm {
     /// Makes an error of the current realm.
     pub fn new_error(&self, kind: ErrorKind, message: &str) -> Obj {
         let proto = self.proto(Proto::of_error(kind));
-        let error = Object::plain(self, self.root_shape(Some(proto)), 2);
+        let error = self.new_error_object(proto);
+        let title = format!("{}: {message}", kind.name());
         let message = self.text(message);
         error.add(self, self.state.keys.message, message, Attributes::HIDDEN);
+        self.add_stack(error, &title);
         error
     }
 

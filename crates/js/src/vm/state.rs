@@ -3,11 +3,17 @@
 
 use super::Realm;
 use super::stack::Stack;
+use crate::builtins::promise::Job;
+use crate::builtins::regexp::LastMatch;
+use crate::object::Obj;
 use crate::string::{Chars, Str};
-use crate::symbol::{Atoms, Key, Symbol, SymbolUse};
+use crate::symbol::{Atoms, Key, Sym, Symbol, SymbolUse};
 use crate::value::Value;
+use crate::wait::AsyncWait;
+use dom::FastMap;
 use gc::{Gc, Heap, Marker, Trace};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 
 /// Declares the keys the engine uses itself.
 macro_rules! keys {
@@ -56,6 +62,11 @@ keys! {
     value = "value",
     return_ = "return",
     throw = "throw",
+    then = "then",
+    to_json = "toJSON",
+    exec = "exec",
+    last_index = "lastIndex",
+    groups = "groups",
     callee = "callee",
     raw = "raw",
     index = "index",
@@ -93,6 +104,29 @@ pub struct State {
     pub realm: Cell<Option<Gc<Realm>>>,
     /// The registers of running functions.
     pub stack: Stack,
+    /// What is to be done after the running program.
+    pub jobs: RefCell<VecDeque<Job>>,
+    /// Promises rejected before anybody looked at their error. The host decides
+    /// what to do with those still not handled after the jobs ran.
+    pub rejections: RefCell<Vec<Obj>>,
+    /// Errors of jobs that nothing else reports.
+    pub errors: RefCell<Vec<Value>>,
+    /// The symbols made by `Symbol.for`.
+    pub symbols: RefCell<FastMap<Key, Sym>>,
+    /// What stands for big integers as keys of maps, by their text.
+    pub big_keys: RefCell<FastMap<String, Value>>,
+    /// Arrays that are being joined.
+    pub joining: RefCell<Vec<Obj>>,
+    /// Values that must not vanish before the running task ends.
+    pub kept: RefCell<Vec<Value>>,
+    /// Registries that wait for objects to vanish.
+    pub registries: RefCell<Vec<Obj>>,
+    /// The last match of a regular expression.
+    pub last_match: RefCell<Option<LastMatch>>,
+    /// What a program set `RegExp.input` to.
+    pub last_input: Cell<Value>,
+    /// Promises of `Atomics.waitAsync`.
+    pub waits: RefCell<Vec<AsyncWait>>,
 }
 
 unsafe impl Trace for State {
@@ -101,5 +135,24 @@ unsafe impl Trace for State {
         self.exception.trace(marker);
         self.realm.trace(marker);
         self.stack.trace(marker);
+        self.jobs.borrow().iter().for_each(|job| job.trace(marker));
+        self.rejections.borrow().trace(marker);
+        self.errors.borrow().trace(marker);
+        for (key, symbol) in &*self.symbols.borrow() {
+            key.trace(marker);
+            symbol.trace(marker);
+        }
+        self.big_keys
+            .borrow()
+            .values()
+            .for_each(|key| key.trace(marker));
+        self.joining.borrow().trace(marker);
+        self.kept.borrow().trace(marker);
+        self.registries.borrow().trace(marker);
+        self.last_match.borrow().trace(marker);
+        self.last_input.trace(marker);
+        for wait in &*self.waits.borrow() {
+            wait.promise.trace(marker);
+        }
     }
 }

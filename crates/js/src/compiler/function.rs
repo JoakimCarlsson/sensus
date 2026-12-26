@@ -722,7 +722,8 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
             self.emit(Code::ReturnDerived, 0, register, this, 0);
             self.next = free;
         } else {
-            self.emit(Code::Return, 0, register, 0, 0);
+            let resolves = self.is_async && !self.is_generator;
+            self.emit(Code::Return, resolves.into(), register, 0, 0);
         }
         Ok(())
     }

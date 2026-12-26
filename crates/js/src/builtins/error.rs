@@ -1,0 +1,228 @@
+//! Errors.
+
+use crate::object::{Obj, Object};
+use crate::shape::Attributes;
+use crate::value::{Kind, Result, Value};
+use crate::vm::{Args, ErrorKind, NativeFn, Proto, Vm};
+
+/// Marks objects made by the constructors of errors.
+pub struct ErrorData;
+
+unsafe impl gc::Trace for ErrorData {
+    fn trace(&self, _: &mut gc::Marker) {}
+}
+
+impl Vm {
+    /// Makes an error object without properties.
+    pub fn new_error_object(&self, proto: Obj) -> Obj {
+        let shape = self.root_shape(Some(proto));
+        Object::with(self, Kind::Object, shape, ErrorData)
+    }
+
+    /// Adds the property `stack` with the running functions, after a first
+    /// line.
+    pub fn add_stack(&self, error: Obj, title: &str) {
+        let text = format!("{title}{}", self.stack_trace());
+        let keys = &self.state.keys;
+        let value = self.text(&text);
+        if error.is_extensible() && error.find(keys.stack).is_none() {
+            error.add(self, keys.stack, value, Attributes::HIDDEN);
+        }
+    }
+
+    /// Returns the name and message of an error for the first line of its stack.
+    fn error_title(&self, error: Obj) -> String {
+        let read = |key| {
+            let pending = self.state.exception.get();
+            let value = self.get(error, key);
+            self.state.exception.set(pending);
+            let value = value.ok().filter(|value| value.is_string());
+            value.map_or_else(String::new, |value| self.show(value))
+        };
+        let (name, message) = (read(self.state.keys.name), read(self.state.keys.message));
+        if message.is_empty() {
+            return name;
+        }
+        format!("{name}: {message}")
+    }
+
+    /// Adds `cause` if the options have one.
+    fn add_cause(&self, error: Obj, options: Value) -> Result<()> {
+        let key = self.state.keys.cause;
+        if let Some(options) = options.as_object()
+            && self.has_property(options, key)?
+        {
+            let cause = self.get(options, key)?;
+            self.put(error, key, cause, Attributes::HIDDEN);
+        }
+        Ok(())
+    }
+}
+
+/// Makes an error for a constructor whose message is argument `at`.
+fn new_error(vm: &Vm, args: &Args, proto: Proto, at: usize) -> Result<Obj> {
+    let target = if args.new_target.is_undefined() {
+        args.callee.into()
+    } else {
+        args.new_target
+    };
+    let error = vm.new_error_object(vm.proto_for(target, proto)?);
+    let message = args.get(at);
+    if !message.is_undefined() {
+        let message = vm.to_str(message)?;
+        let key = vm.state.keys.message;
+        vm.put(error, key, message.into(), Attributes::HIDDEN);
+    }
+    vm.add_cause(error, args.get(at + 1))?;
+    Ok(error)
+}
+
+/// Finishes an error.
+fn finish(vm: &Vm, error: Obj) -> Result {
+    let title = vm.error_title(error);
+    vm.add_stack(error, &title);
+    Ok(error.into())
+}
+
+/// `new Error()`
+fn plain(vm: &Vm, args: &Args) -> Result {
+    finish(vm, new_error(vm, args, Proto::Error, 0)?)
+}
+
+/// `new EvalError()`
+fn eval(vm: &Vm, args: &Args) -> Result {
+    finish(vm, new_error(vm, args, Proto::EvalError, 0)?)
+}
+
+/// `new RangeError()`
+fn range(vm: &Vm, args: &Args) -> Result {
+    finish(vm, new_error(vm, args, Proto::RangeError, 0)?)
+}
+
+/// `new ReferenceError()`
+fn reference(vm: &Vm, args: &Args) -> Result {
+    finish(vm, new_error(vm, args, Proto::ReferenceError, 0)?)
+}
+
+/// `new SyntaxError()`
+fn syntax(vm: &Vm, args: &Args) -> Result {
+    finish(vm, new_error(vm, args, Proto::SyntaxError, 0)?)
+}
+
+/// `new TypeError()`
+fn type_error(vm: &Vm, args: &Args) -> Result {
+    finish(vm, new_error(vm, args, Proto::TypeError, 0)?)
+}
+
+/// `new URIError()`
+fn uri(vm: &Vm, args: &Args) -> Result {
+    finish(vm, new_error(vm, args, Proto::UriError, 0)?)
+}
+
+/// `new AggregateError()`
+fn aggregate(vm: &Vm, args: &Args) -> Result {
+    let error = new_error(vm, args, Proto::AggregateError, 1)?;
+    let list = vm.new_array(&[]);
+    let (iterator, next) = vm.get_iterator(args.get(0))?;
+    while let Some(value) = vm.next_value(iterator, next)? {
+        vm.push(list, value);
+    }
+    vm.put(error, vm.key("errors"), list.into(), Attributes::HIDDEN);
+    finish(vm, error)
+}
+
+/// `new SuppressedError()`
+fn suppressed(vm: &Vm, args: &Args) -> Result {
+    let only_message = Args {
+        this: args.this,
+        new_target: args.new_target,
+        callee: args.callee,
+        list: args.list.get(..3).unwrap_or(args.list),
+    };
+    let error = new_error(vm, &only_message, Proto::SuppressedError, 2)?;
+    vm.put(error, vm.key("error"), args.get(0), Attributes::HIDDEN);
+    vm.put(error, vm.key("suppressed"), args.get(1), Attributes::HIDDEN);
+    finish(vm, error)
+}
+
+/// `Error.prototype.toString`
+fn to_string(vm: &Vm, args: &Args) -> Result {
+    let Some(error) = args.this.as_object() else {
+        let message = "Error.prototype.toString requires that 'this' be an Object";
+        return Err(vm.fail(ErrorKind::Type, message));
+    };
+    let read = |key, other: &str| {
+        let value = vm.get(error, key)?;
+        if value.is_undefined() {
+            return vm.to_str(vm.text(other));
+        }
+        vm.to_str(value)
+    };
+    let name = read(vm.state.keys.name, "Error")?;
+    let message = read(vm.state.keys.message, "")?;
+    if name.is_empty() {
+        return Ok(message.into());
+    }
+    if message.is_empty() {
+        return Ok(name.into());
+    }
+    let start = vm.concat(name, vm.to_str(vm.text(": "))?)?;
+    vm.concat(start, message).map(Value::from)
+}
+
+/// `Error.captureStackTrace`
+fn capture(vm: &Vm, args: &Args) -> Result {
+    let Some(object) = args.get(0).as_object() else {
+        return Err(vm.fail(
+            ErrorKind::Type,
+            "Invalid object passed to captureStackTrace",
+        ));
+    };
+    let title = vm.error_title(object);
+    let text = vm.text(&format!("{title}{}", vm.stack_trace()));
+    vm.put(object, vm.state.keys.stack, text, Attributes::HIDDEN);
+    Ok(Value::UNDEFINED)
+}
+
+/// `Error.isError`
+fn is_error(_: &Vm, args: &Args) -> Result {
+    let object = args.get(0).as_object();
+    Ok(object
+        .is_some_and(|object| object.data::<ErrorData>().is_some())
+        .into())
+}
+
+/// Adds the constructors and methods.
+pub(super) fn install(vm: &Vm) {
+    let kinds: [(&str, Proto, NativeFn, u32); 9] = [
+        ("Error", Proto::Error, plain, 1),
+        ("EvalError", Proto::EvalError, eval, 1),
+        ("RangeError", Proto::RangeError, range, 1),
+        ("ReferenceError", Proto::ReferenceError, reference, 1),
+        ("SyntaxError", Proto::SyntaxError, syntax, 1),
+        ("TypeError", Proto::TypeError, type_error, 1),
+        ("URIError", Proto::UriError, uri, 1),
+        ("AggregateError", Proto::AggregateError, aggregate, 2),
+        ("SuppressedError", Proto::SuppressedError, suppressed, 3),
+    ];
+    let mut base = None;
+    for (name, proto, function, length) in kinds {
+        let proto = vm.proto(proto);
+        let constructor = vm.add_constructor(name, length, function, proto);
+        let keys = &vm.state.keys;
+        vm.put(proto, keys.name, vm.text(name), Attributes::HIDDEN);
+        vm.put(proto, keys.message, vm.text(""), Attributes::HIDDEN);
+        match base {
+            Some(base) => constructor.set_proto(vm, Some(base)),
+            None => base = Some(constructor),
+        }
+    }
+    if let Some(error) = base {
+        let methods: [(&str, u32, NativeFn); 2] =
+            [("captureStackTrace", 2, capture), ("isError", 1, is_error)];
+        vm.add_methods(error, &methods);
+        let key = vm.key("stackTraceLimit");
+        vm.put(error, key, Value::int(10), Attributes::ALL);
+    }
+    vm.add_methods(vm.proto(Proto::Error), &[("toString", 0, to_string)]);
+}

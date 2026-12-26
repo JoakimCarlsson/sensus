@@ -167,7 +167,7 @@ operations! {
     NewWithArray,
     /// `r[a]` = what the class `r[b]` extends
     SuperConstructor,
-    /// Returns `r[a]`
+    /// Returns `r[a]`; with `x` the promise of an async function for it
     Return,
     /// Returns `r[a]` from the constructor of a derived class whose `this` is
     /// `r[b]`

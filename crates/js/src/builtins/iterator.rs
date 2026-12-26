@@ -1,5 +1,7 @@
 //! Generators and the iterators of arrays.
 
+use super::itself;
+use crate::builtins::promise::{Capability, Reaction};
 use crate::object::{Obj, Object};
 use crate::shape::Attributes;
 use crate::symbol::Key;
@@ -90,11 +92,6 @@ fn array_next(vm: &Vm, args: &Args) -> Result {
     Ok(vm.new_iterator_result(value, false).into())
 }
 
-/// `[Symbol.iterator]` of iterators, which are their own.
-fn itself(_: &Vm, args: &Args) -> Result {
-    Ok(args.this)
-}
-
 /// `next` of generators.
 fn generator_next(vm: &Vm, args: &Args) -> Result {
     vm.resume(args.this, Resume::Next, args.get(0))
@@ -110,6 +107,122 @@ fn generator_throw(vm: &Vm, args: &Args) -> Result {
     vm.resume(args.this, Resume::Throw, args.get(0))
 }
 
+/// `next` of async generators.
+fn async_next(vm: &Vm, args: &Args) -> Result {
+    Ok(vm.request(args.this, Resume::Next, args.get(0)).into())
+}
+
+/// `return` of async generators.
+fn async_return(vm: &Vm, args: &Args) -> Result {
+    Ok(vm.request(args.this, Resume::Return, args.get(0)).into())
+}
+
+/// `throw` of async generators.
+fn async_throw(vm: &Vm, args: &Args) -> Result {
+    Ok(vm.request(args.this, Resume::Throw, args.get(0)).into())
+}
+
+/// Makes the result of a wrapped iterator once its value is there. The capture
+/// is whether the iterator is finished.
+fn wrapped_result(vm: &Vm, args: &Args) -> Result {
+    let is_done = args.capture(0) == Value::TRUE;
+    Ok(vm.new_iterator_result(args.get(0), is_done).into())
+}
+
+/// Closes a wrapped iterator, which is the capture, because its value was a
+/// rejected promise.
+fn wrapped_failure(vm: &Vm, args: &Args) -> Result {
+    let thrown = vm.throw(args.get(0));
+    vm.close_iterator(args.capture(0), true)?;
+    Err(thrown)
+}
+
+/// Waits for the value in the result of a wrapped iterator.
+fn unwrap_result(
+    vm: &Vm,
+    iterator: Value,
+    result: Value,
+    closes: bool,
+    next: Capability,
+) -> Result<()> {
+    let result = vm.iterator_result(result)?;
+    let is_done = Vm::to_bool(vm.get(result, vm.state.keys.done)?);
+    let value = vm.get(result, vm.state.keys.value)?;
+    let closes = closes && !is_done;
+    let promise = vm.promise_of(value);
+    if promise.is_err() && closes {
+        vm.close_iterator(iterator, true)?;
+    }
+    let promise = promise?;
+    let name = vm.key("");
+    let fulfilled = vm.new_native(name, 1, wrapped_result, vec![is_done.into()]);
+    let mut rejected = Value::UNDEFINED;
+    if closes {
+        let failure = vm.new_native(name, 1, wrapped_failure, vec![iterator]);
+        rejected = failure.into();
+    }
+    let reaction = Reaction::Call {
+        fulfilled: fulfilled.into(),
+        rejected,
+        next: Some(next),
+    };
+    vm.add_reaction(promise, reaction);
+    Ok(())
+}
+
+/// Calls a method of a wrapped iterator.
+fn call_wrapped(vm: &Vm, args: &Args, how: Resume, next: Capability) -> Result<()> {
+    let this = args.this.as_object();
+    let inner = this.as_ref().and_then(|this| this.data::<(Value, Value)>());
+    let Some((iterator, method)) = inner.copied() else {
+        return Err(vm.fail(ErrorKind::Type, "The value is not a wrapped iterator"));
+    };
+    let list = &args.list[..args.list.len().min(1)];
+    let keys = &vm.state.keys;
+    let method = match how {
+        Resume::Next => Some(method),
+        Resume::Return => vm.get_method(iterator, keys.return_)?,
+        Resume::Throw => vm.get_method(iterator, keys.throw)?,
+    };
+    if let Some(method) = method {
+        let result = vm.call(method, iterator, list)?;
+        return unwrap_result(vm, iterator, result, how != Resume::Return, next);
+    }
+    if how == Resume::Throw {
+        vm.close_iterator(iterator, false)?;
+        let message = "The iterator does not provide a 'throw' method";
+        return Err(vm.fail(ErrorKind::Type, message));
+    }
+    let result = vm.new_iterator_result(args.get(0), true);
+    vm.call(next.resolve, Value::UNDEFINED, &[result.into()])
+        .map(drop)
+}
+
+/// Calls a method of a wrapped iterator and returns a promise for its result.
+fn wrapped(vm: &Vm, args: &Args, how: Resume) -> Result {
+    let next = vm.own_capability();
+    if call_wrapped(vm, args, how, next).is_err() {
+        let error = vm.take_exception();
+        vm.call(next.reject, Value::UNDEFINED, &[error])?;
+    }
+    Ok(next.promise)
+}
+
+/// `next` of wrapped iterators.
+fn wrapped_next(vm: &Vm, args: &Args) -> Result {
+    wrapped(vm, args, Resume::Next)
+}
+
+/// `return` of wrapped iterators.
+fn wrapped_return(vm: &Vm, args: &Args) -> Result {
+    wrapped(vm, args, Resume::Return)
+}
+
+/// `throw` of wrapped iterators.
+fn wrapped_throw(vm: &Vm, args: &Args) -> Result {
+    wrapped(vm, args, Resume::Throw)
+}
+
 /// Adds the methods.
 pub(super) fn install(vm: &Vm) {
     let keys_of = &vm.state.keys;
@@ -121,18 +234,9 @@ pub(super) fn install(vm: &Vm) {
     let method = vm.add_method(array, vm.key("values"), "values", 0, values);
     vm.put(array, keys_of.iterator, method.into(), Attributes::HIDDEN);
 
-    let tag = |object: Obj, name: &str| {
-        let name = vm.text(name);
-        vm.put(
-            object,
-            keys_of.to_string_tag,
-            name,
-            Attributes::CONFIGURABLE,
-        );
-    };
     let array_iterator = vm.proto(Proto::ArrayIterator);
     vm.add_methods(array_iterator, &[("next", 0, array_next)]);
-    tag(array_iterator, "Array Iterator");
+    vm.add_tag(array_iterator, "Array Iterator");
 
     let generator = vm.proto(Proto::Generator);
     vm.add_methods(
@@ -143,5 +247,27 @@ pub(super) fn install(vm: &Vm) {
             ("throw", 1, generator_throw),
         ],
     );
-    tag(generator, "Generator");
+    vm.add_tag(generator, "Generator");
+
+    let async_iterator = vm.proto(Proto::AsyncIterator);
+    let name = "[Symbol.asyncIterator]";
+    vm.add_method(async_iterator, keys_of.async_iterator, name, 0, itself);
+    let generator = vm.proto(Proto::AsyncGenerator);
+    vm.add_methods(
+        generator,
+        &[
+            ("next", 1, async_next),
+            ("return", 1, async_return),
+            ("throw", 1, async_throw),
+        ],
+    );
+    vm.add_tag(generator, "AsyncGenerator");
+    vm.add_methods(
+        vm.proto(Proto::AsyncFromSyncIterator),
+        &[
+            ("next", 1, wrapped_next),
+            ("return", 1, wrapped_return),
+            ("throw", 1, wrapped_throw),
+        ],
+    );
 }

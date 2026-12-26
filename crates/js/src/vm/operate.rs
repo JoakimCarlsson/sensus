@@ -1,6 +1,6 @@
 //! What instructions do that is too long for the loop that runs them.
 
-use super::{Descriptor, ErrorKind, FunctionData, Hint, Lexical, Proto, Vm};
+use super::{ArgumentsData, Descriptor, ErrorKind, FunctionData, Hint, Lexical, Proto, Vm};
 use crate::code::{Cache, Compiled, Env, Template, method};
 use crate::object::{Accessor, Obj, Object};
 use crate::shape::Attributes;
@@ -9,6 +9,13 @@ use crate::syntax::ast::FunctionKind;
 use crate::value::{Kind, Result, Value};
 use gc::{Gc, Marker, Trace};
 use std::cell::{Cell, RefCell};
+
+/// Marks `arguments` objects that share no variables.
+pub struct IsArguments;
+
+unsafe impl Trace for IsArguments {
+    fn trace(&self, _: &mut Marker) {}
+}
 
 /// The names a `for (in)` loop goes over.
 pub(super) struct Names {
@@ -83,14 +90,16 @@ impl Vm {
     pub(super) fn get_cached(&self, value: Value, cache: &Cache) -> Result {
         let key = cache.key;
         let start = self.lookup_start(value, key)?;
-        let property = self.find_property(start, key);
-        let Some(property) = property else {
-            return Ok(Value::UNDEFINED);
-        };
-        if !property.attributes.is_accessor() && !start.shape().is_dictionary() {
+        if !start.shape().is_dictionary() {
             let mut next = Some(start);
             while let Some(object) = next {
+                if object.kind() >= Kind::Proxy {
+                    break;
+                }
                 if let Some(place) = object.find(key) {
+                    if place.attributes.is_accessor() {
+                        break;
+                    }
                     cache.shape.set(Some(start.shape()));
                     cache.next.set(None);
                     cache.holder.set((object != start).then_some(object));
@@ -98,13 +107,13 @@ impl Vm {
                     cache.epoch.set(self.epoch.get());
                     break;
                 }
-                if object.kind() != Kind::Object && self.own_property(object, key).is_some() {
+                if object.kind() != Kind::Object && self.own_ordinary(object, key).is_some() {
                     break;
                 }
                 next = object.proto();
             }
         }
-        self.read_property(property, value)
+        self.get_from(start, key, value)
     }
 
     /// Assigns to a property and notes where it is.
@@ -119,6 +128,9 @@ impl Vm {
         let Some(object) = target.as_object() else {
             return self.set_value(target, key, value, strict);
         };
+        if object.kind() >= Kind::Proxy {
+            return self.set_value(target, key, value, strict);
+        }
         let before = object.shape();
         let is_new = object.find(key).is_none();
         let was_lazy = object.is_lazy();
@@ -157,15 +169,16 @@ impl Vm {
             return Ok(lexical.value);
         }
         let global = realm.global;
-        if let Some(property) = self.find_property(global, key) {
-            if let Some(place) = global.find(key)
-                && !place.attributes.is_accessor()
-            {
-                cache.shape.set(Some(global.shape()));
-                cache.slot.set(place.slot);
-                cache.epoch.set(self.epoch.get());
-            }
-            return self.read_property(property, global.into());
+        if let Some(place) = global.find(key)
+            && !place.attributes.is_accessor()
+        {
+            cache.shape.set(Some(global.shape()));
+            cache.slot.set(place.slot);
+            cache.epoch.set(self.epoch.get());
+            return Ok(global.load(place.slot));
+        }
+        if self.has_property(global, key)? {
+            return self.get(global, key);
         }
         if is_typeof {
             return Ok(Value::UNDEFINED);
@@ -190,7 +203,7 @@ impl Vm {
             return Ok(());
         }
         let global = realm.global;
-        if strict && !self.has_property(global, key) {
+        if strict && !self.has_property(global, key)? {
             let message = format!("{} is not defined", key.display());
             return Err(self.fail(ErrorKind::Reference, &message));
         }
@@ -211,7 +224,7 @@ impl Vm {
         if how == 3 {
             return self.set_value(global.into(), key, value, false);
         }
-        let old = self.own_property(global, key);
+        let old = self.own_property(global, key)?;
         let descriptor = if old.is_none_or(|old| old.attributes.is_configurable()) {
             let attributes = Attributes::ALL.set(Attributes::CONFIGURABLE, how == 2);
             Descriptor::data(value, attributes)
@@ -512,7 +525,7 @@ impl Vm {
             text = self.concat(self.to_str(self.text(prefix))?, text)?;
         }
         let is_class = function_data(&function).template.kind != FunctionKind::Normal;
-        let own = self.own_property(function, self.state.keys.name);
+        let own = self.own_ordinary(function, self.state.keys.name);
         if is_class
             && own.is_some_and(|own| own.value.as_string().is_none_or(|own| !own.is_empty()))
         {
@@ -539,13 +552,17 @@ impl Vm {
                 hidden.push(self.to_key(*key)?);
             }
         }
-        let keys = self.own_keys(source);
+        let keys = self.own_keys(source)?;
         for key in keys.iter().filter(|key| !hidden.contains(key)) {
-            let Some(property) = self.own_property(source, *key) else {
+            let Some(property) = self.own_property(source, *key)? else {
                 continue;
             };
             if property.attributes.is_enumerable() {
-                let value = self.read_property(property, source.into())?;
+                let value = if source.kind() == Kind::Proxy {
+                    self.get(source, *key)?
+                } else {
+                    self.read_property(property, source.into())?
+                };
                 self.define(target, *key, Descriptor::data(value, Attributes::ALL))?;
             }
         }
@@ -589,12 +606,12 @@ impl Vm {
             let message = "Function has non-object prototype in instanceof check";
             return Err(self.fail(ErrorKind::Type, message));
         };
-        let mut next = object.proto();
+        let mut next = self.proto_of(object)?;
         while let Some(object) = next {
             if object == proto {
                 return Ok(true);
             }
-            next = object.proto();
+            next = self.proto_of(object)?;
         }
         Ok(false)
     }
@@ -633,7 +650,7 @@ impl Vm {
     }
 
     /// Returns what `next` returned, which must be an object.
-    pub(super) fn iterator_result(&self, result: Value) -> Result<Obj> {
+    pub(crate) fn iterator_result(&self, result: Value) -> Result<Obj> {
         result.as_object().ok_or_else(|| {
             let message = "Iterator result is not an object";
             self.fail(ErrorKind::Type, message)
@@ -681,16 +698,16 @@ impl Vm {
             let mut seen: std::collections::HashSet<Key> = std::collections::HashSet::new();
             let mut next = Some(start);
             while let Some(object) = next {
-                for key in self.own_keys(object).iter() {
+                for key in self.own_keys(object)?.iter() {
                     if key.as_symbol().is_some() || !seen.insert(*key) {
                         continue;
                     }
-                    let own = self.own_property(object, *key);
+                    let own = self.own_property(object, *key)?;
                     if own.is_some_and(|own| own.attributes.is_enumerable()) {
                         keys.push(*key);
                     }
                 }
-                next = object.proto();
+                next = self.proto_of(object)?;
             }
         }
         let names = Names {
@@ -702,27 +719,42 @@ impl Vm {
     }
 
     /// Returns the next name of a `for (in)` loop that still exists.
-    pub(super) fn next_name(&self, names: Value) -> Option<Value> {
-        let holder = names.as_object()?;
-        let names = holder.data::<Names>()?;
-        let object = names.object?;
+    pub(super) fn next_name(&self, names: Value) -> Result<Option<Value>> {
+        let holder = names.as_object();
+        let names = holder.as_ref().and_then(|holder| holder.data::<Names>());
+        let Some((names, object)) = names.and_then(|names| Some((names, names.object?))) else {
+            return Ok(None);
+        };
         while let Some(key) = names.keys.get(names.at.get()) {
             names.at.set(names.at.get() + 1);
-            if self.has_property(object, *key) {
-                return Some(key.to_value(&self.heap));
+            if self.has_property(object, *key)? {
+                return Ok(Some(key.to_value(&self.heap)));
             }
         }
-        None
+        Ok(None)
     }
 
-    /// Makes the `arguments` object.
-    pub(super) fn new_arguments(&self, args: &[Value], callee: Option<Obj>) -> Obj {
+    /// Makes the `arguments` object, which may share variables with the
+    /// function.
+    pub(super) fn new_arguments(
+        &self,
+        args: &[Value],
+        callee: Option<Obj>,
+        shared: Option<ArgumentsData>,
+    ) -> Obj {
         let shape = self.root_shape(Some(self.proto(Proto::Object)));
-        let object = Object::plain(self, shape, 3);
+        let object = match shared {
+            Some(shared) => Object::with(self, Kind::Arguments, shape, shared),
+            None => Object::with(self, Kind::Object, shape, IsArguments),
+        };
         let keys = &self.state.keys;
         object.add(self, keys.length, args.len().into(), Attributes::HIDDEN);
         if let Some(callee) = callee {
             object.add(self, keys.callee, callee.into(), Attributes::HIDDEN);
+        } else {
+            let thrower = self.realm().thrower.get();
+            let pair = Value::cell(Accessor::new(self, thrower, thrower));
+            object.add(self, keys.callee, pair, Attributes::ACCESSOR);
         }
         let array = self.proto(Proto::Array);
         if let Some(values) = array.find(keys.iterator) {
@@ -778,7 +810,7 @@ impl Vm {
         let Some(object) = object.as_object() else {
             return Ok(false);
         };
-        if !self.has_property(object, key) {
+        if !self.has_property(object, key)? {
             return Ok(false);
         }
         let hidden = self.get(object, self.state.keys.unscopables)?;
