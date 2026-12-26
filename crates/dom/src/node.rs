@@ -204,6 +204,41 @@ unsafe impl Trace for Text {
     }
 }
 
+/// How a shadow root behaves.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct ShadowOptions {
+    /// Whether scripts reach the root through its host.
+    pub open: bool,
+    /// Whether focusing the host focuses something inside.
+    pub delegates_focus: bool,
+    /// Whether copies of the host get a copy of the root.
+    pub clonable: bool,
+    /// Whether the root may be written out as markup.
+    pub serializable: bool,
+    /// Whether scripts assign nodes to slots.
+    pub manual_slots: bool,
+    /// Whether the root came from markup.
+    pub declarative: bool,
+}
+
+/// The root of a shadow tree.
+#[repr(C)]
+pub struct Shadow {
+    /// Links and shared state.
+    node: Node,
+    /// The element the tree belongs to.
+    pub host: NodeRef,
+    /// How the root behaves.
+    pub options: Cell<ShadowOptions>,
+}
+
+unsafe impl Trace for Shadow {
+    fn trace(&self, marker: &mut Marker) {
+        self.node.trace(marker);
+        self.host.trace(marker);
+    }
+}
+
 /// How a document departs from the standards when it is laid out.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Quirks {
@@ -361,6 +396,23 @@ impl Node {
         heap.alloc(Node::new(Kind::Fragment, Some(document)))
     }
 
+    /// Gives an element a shadow root, which must not have one yet.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `host` is not an element.
+    pub fn attach_shadow(heap: &Heap, host: NodeRef, options: ShadowOptions) -> NodeRef {
+        let element = host.as_element().expect("only elements have shadow roots");
+        let shadow = upcast(heap.alloc(Shadow {
+            node: Node::new(Kind::Shadow, Some(host.owner())),
+            host,
+            options: Cell::new(options),
+        }));
+        element.inner.set(Some(shadow));
+        host.touch();
+        shadow
+    }
+
     /// Creates a node that carries character data.
     fn character(
         heap: &Heap,
@@ -437,6 +489,18 @@ impl Node {
     pub fn as_text(&self) -> Option<Ref<'_, String>> {
         matches!(self.kind, Kind::Text | Kind::CData)
             .then(|| unsafe { &*(self as *const Node).cast::<Text>() }.data())
+    }
+
+    /// Returns the node as a shadow root.
+    #[inline(always)]
+    pub fn as_shadow(&self) -> Option<&Shadow> {
+        (self.kind == Kind::Shadow).then(|| unsafe { &*(self as *const Node).cast::<Shadow>() })
+    }
+
+    /// Returns the shadow root of an element, if it has one.
+    pub fn shadow(&self) -> Option<NodeRef> {
+        let inner = self.as_element()?.inner.get()?;
+        (inner.kind == Kind::Shadow).then_some(inner)
     }
 
     /// Returns the node as a document.

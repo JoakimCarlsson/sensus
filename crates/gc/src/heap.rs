@@ -135,6 +135,9 @@ struct Class {
     unswept: RefCell<Vec<u32>>,
 }
 
+/// A callback that reports roots.
+type Root = Box<dyn Fn(&mut Marker)>;
+
 /// Counters describing a heap.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
@@ -167,7 +170,7 @@ pub struct Heap {
     /// Collections run so far.
     collections: Cell<usize>,
     /// Root callbacks.
-    roots: RefCell<Vec<Box<dyn Fn(&mut Marker)>>>,
+    roots: RefCell<Vec<Root>>,
     /// Live [`crate::List`] buffers.
     lists: RefCell<Vec<(*const (), Tracer)>>,
     /// Whether every allocation collects, to expose missing roots.

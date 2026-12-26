@@ -10,7 +10,12 @@ publish = false
 
 [workspace.dependencies]
 gc = { path = "crates/gc" }
+html = { path = "crates/html" }
+json = { path = "crates/json" }
+unicode = { path = "crates/unicode" }
+url = { path = "crates/url" }
 dom = { path = "crates/dom" }
+encoding = { path = "crates/encoding" }
 
 [workspace.lints.rust]
 missing_docs = "warn"

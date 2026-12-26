@@ -10,5 +10,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "encoding"
+version = "0.1.0"
+
+[[package]]
 name = "gc"
 version = "0.1.0"
+
+[[package]]
+name = "html"
+version = "0.1.0"
+dependencies = [
+ "dom",
+ "gc",
+ "json",
+]
+
+[[package]]
+name = "json"
+version = "0.1.0"
+
+[[package]]
+name = "unicode"
+version = "0.1.0"
+
+[[package]]
+name = "url"
+version = "0.1.0"
+dependencies = [
+ "encoding",
+ "json",
+ "unicode",
+]
