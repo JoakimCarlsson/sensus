@@ -121,8 +121,8 @@ pub fn decode_code_point(text: &[u8]) -> Option<(u32, usize)> {
     let part = |at: usize| u32::from(text.get(at).copied().unwrap_or(0)) & 63;
     Some(match first {
         0..0x80 => (first, 1),
-        0..0xe0 => ((first & 31) << 6 | part(1), 2),
-        0..0xf0 => ((first & 15) << 12 | part(1) << 6 | part(2), 3),
+        0x80..0xe0 => ((first & 31) << 6 | part(1), 2),
+        0xe0..0xf0 => ((first & 15) << 12 | part(1) << 6 | part(2), 3),
         _ => (
             (first & 7) << 18 | part(1) << 12 | part(2) << 6 | part(3),
             4,

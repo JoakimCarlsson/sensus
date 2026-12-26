@@ -182,6 +182,58 @@ pub fn parse_function<'a>(
     Ok((program, parser.names))
 }
 
+/// What is known of a function that is read again.
+#[derive(Clone, Copy, Debug)]
+pub struct Again<'o> {
+    /// What it is.
+    pub kind: FunctionKind,
+    /// Whether it is async.
+    pub is_async: bool,
+    /// Whether it is a generator.
+    pub is_generator: bool,
+    /// The name it has inside of itself.
+    pub own_name: Option<&'o [u8]>,
+    /// Offset at which to start.
+    pub read_from: u32,
+}
+
+/// Reads one function of a source that was read before.
+///
+/// # Errors
+///
+/// Fails only when the stack is used up.
+pub fn parse_again<'a>(
+    source: &'a [u8],
+    arena: &'a Arena,
+    options: Options,
+    again: Again,
+) -> Result<(&'a Function<'a>, Names<'a>)> {
+    let mut parser = Parser::new(source, arena, options)?;
+    parser.lexer.at = again.read_from as usize;
+    parser.tracker.open(ScopeKind::Top);
+    parser.advance()?;
+    let function = if again.kind == FunctionKind::Arrow {
+        parser.context.is_async = false;
+        parser.context.is_generator = false;
+        match parser.assign()?.kind {
+            ExprKind::Function(function) => function,
+            _ => return parser.unexpected(),
+        }
+    } else {
+        let name = again.own_name.map(|name| (parser.names.copy(name), 0));
+        parser.function(&function::Header {
+            name,
+            kind: again.kind,
+            is_async: again.is_async,
+            is_generator: again.is_generator,
+            start: again.read_from,
+            is_expression: name.is_some(),
+            read_from: 0,
+        })?
+    };
+    Ok((function, parser.names))
+}
+
 impl<'a> Parser<'a> {
     /// Creates a parser and reads the first token.
     fn new(source: &'a [u8], arena: &'a Arena, options: Options) -> Result<Self> {
@@ -313,6 +365,7 @@ impl<'a> Parser<'a> {
             fields: &[],
             hoisted,
             has_eval: closed.has_eval,
+            read_from: 0,
             start: 0,
             end: self.lexer.source.len() as u32,
         };

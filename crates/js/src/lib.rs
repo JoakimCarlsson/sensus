@@ -1,3 +1,13 @@
-//! The JavaScript engine.
+//! A JavaScript engine.
 
+pub mod bigint;
+pub mod code;
+pub mod compiler;
+pub mod number;
+pub mod object;
+pub mod shape;
+pub mod string;
+pub mod symbol;
 pub mod syntax;
+pub mod value;
+pub mod vm;

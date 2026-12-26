@@ -277,6 +277,8 @@ pub struct Element<'a> {
 pub enum VariableKind {
     /// `var`
     Var,
+    /// A `var` that exists because of a function in a block.
+    Hoisted,
     /// A function at the top of a function or script.
     TopFunction,
     /// A parameter.
@@ -420,6 +422,9 @@ pub struct Function<'a> {
     /// Whether the function calls `eval` directly, itself or in an arrow
     /// function.
     pub has_eval: bool,
+    /// Offset from which it can be read again: the parameters, or the first byte
+    /// of an arrow function.
+    pub read_from: u32,
     /// Offset of the first byte.
     pub start: u32,
     /// Offset after the last byte.

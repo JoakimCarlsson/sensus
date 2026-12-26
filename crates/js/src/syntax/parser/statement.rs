@@ -132,6 +132,7 @@ impl<'a> Parser<'a> {
             is_generator,
             start,
             is_expression: false,
+            read_from: 0,
         })?;
         self.tracker.add_function(function, is_plain && !is_top);
         Ok(StmtKind::Function(function))
@@ -480,11 +481,12 @@ impl<'a> Parser<'a> {
             }
             let body = self.block()?;
             let scope = self.tracker.close().scope;
-            catch = Some(&*self.arena.add(Catch {
+            let clause: &Catch = self.arena.add(Catch {
                 param,
                 scope: self.arena.add(scope),
                 body,
-            }));
+            });
+            catch = Some(clause);
         }
         let finally = if self.eat(Kind::Finally)? {
             Some(self.block()?)
@@ -621,7 +623,7 @@ impl<'a> Parser<'a> {
                 self.pending = None;
                 let is_pattern = matches!(expr.kind, ExprKind::Array(_) | ExprKind::Object(_));
                 let target = if is_pattern {
-                    self.to_pattern(&expr, false)?
+                    self.pattern_of(&expr, false)?
                 } else {
                     self.simple_target(&expr, false, "Invalid left-hand side in for-loop")?
                 };

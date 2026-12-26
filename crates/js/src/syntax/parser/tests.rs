@@ -57,7 +57,7 @@ fn variables_know_whether_they_outlive_a_call() {
             "function f(a) { eval('') }",
             "Param a*, Implicit this*, Implicit arguments*, Implicit new.target*, Implicit %home*, Implicit %function*",
         ),
-        ("function f() { { function g() {} } }", "Var g"),
+        ("function f() { { function g() {} } }", "Hoisted g"),
         ("function f(g) { { function g() {} } }", "Param g"),
     ] {
         let found = with_script(source, |main, names| {
@@ -89,7 +89,7 @@ fn names_in_parameters_belong_to_the_arrow_function() {
 fn functions_in_blocks_set_a_var_where_nothing_is_in_the_way() {
     with_script("{ function f() {} }", |main, _| {
         assert_eq!(main.hoisted.len(), 1);
-        assert_eq!(main.scope.variables[0].kind, VariableKind::Var);
+        assert_eq!(main.scope.variables[0].kind, VariableKind::Hoisted);
     });
     with_script("{ let f; { function f() {} } }", |main, _| {
         assert!(main.hoisted.is_empty());

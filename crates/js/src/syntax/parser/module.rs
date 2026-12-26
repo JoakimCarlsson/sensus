@@ -11,7 +11,8 @@ impl<'a> Parser<'a> {
     /// Reads a statement at the top of a module.
     pub(super) fn module_item(&mut self) -> Result<Stmt<'a>> {
         let at = self.token.start;
-        let kind = match { self.token.kind } {
+        let token = self.token.kind;
+        let kind = match token {
             Kind::Import if !matches!(self.peek()?.kind, Kind::ParenOpen | Kind::Dot) => {
                 self.expect(Kind::Import)?;
                 self.import()?;
@@ -210,7 +211,8 @@ impl<'a> Parser<'a> {
     /// Reads an export from after `export`.
     fn export(&mut self) -> Result<StmtKind<'a>> {
         let at = self.token.start;
-        match { self.token.kind } {
+        let kind = self.token.kind;
+        match kind {
             Kind::Default => {
                 self.expect(Kind::Default)?;
                 self.export_default()

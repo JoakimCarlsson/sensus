@@ -425,7 +425,7 @@ impl<'a> Tracker<'a> {
             }
             if kind.takes_vars() {
                 if old.is_none() {
-                    self.insert(name, VariableKind::Var, depth, false);
+                    self.insert(name, VariableKind::Hoisted, depth, false);
                 }
                 hoisted.push(place);
             } else {

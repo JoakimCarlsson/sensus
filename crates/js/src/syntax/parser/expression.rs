@@ -160,7 +160,7 @@ impl<'a> Parser<'a> {
         };
         let target = if op == AssignOp::Plain {
             self.pending = None;
-            self.to_pattern(&left, false)?
+            self.pattern_of(&left, false)?
         } else {
             self.refuse_pending()?;
             self.simple_target(&left, matches!(op, AssignOp::Logical(_)), BAD_TARGET)?
@@ -205,7 +205,7 @@ impl<'a> Parser<'a> {
 
     /// Turns an expression into a pattern. With `declares` it may only consist
     /// of names.
-    pub(super) fn to_pattern(&mut self, expr: &Expr<'a>, declares: bool) -> Result<Pattern<'a>> {
+    pub(super) fn pattern_of(&mut self, expr: &Expr<'a>, declares: bool) -> Result<Pattern<'a>> {
         match expr.kind {
             ExprKind::Array(items) => {
                 let mut elements = Vec::with_capacity(items.len());
@@ -213,7 +213,7 @@ impl<'a> Parser<'a> {
                 for (at, item) in items.iter().enumerate() {
                     match item {
                         Item::Hole => elements.push(None),
-                        Item::One(expr) => elements.push(Some(self.to_element(expr, declares)?)),
+                        Item::One(expr) => elements.push(Some(self.element_of(expr, declares)?)),
                         Item::Spread(expr) => {
                             if at + 1 != items.len() || self.comma_after_spread(expr) {
                                 return error(
@@ -221,7 +221,7 @@ impl<'a> Parser<'a> {
                                     "Rest element must be last element",
                                 );
                             }
-                            let inner = self.to_pattern(expr, declares)?;
+                            let inner = self.pattern_of(expr, declares)?;
                             rest = Some(self.arena.add(inner));
                         }
                     }
@@ -238,10 +238,10 @@ impl<'a> Parser<'a> {
                 for (at, property) in properties.iter().enumerate() {
                     match property {
                         Property::Value(key, value) => {
-                            found.push((*key, self.to_element(value, declares)?));
+                            found.push((*key, self.element_of(value, declares)?));
                         }
                         Property::Prototype(value) => {
-                            let element = self.to_element(value, declares)?;
+                            let element = self.element_of(value, declares)?;
                             found.push((Key::Name(known::PROTO), element));
                         }
                         Property::Spread(expr) => {
@@ -252,7 +252,7 @@ impl<'a> Parser<'a> {
                                 );
                             }
                             let inner = if declares {
-                                self.to_pattern(expr, true)?
+                                self.pattern_of(expr, true)?
                             } else {
                                 self.simple_target(expr, false, "`...` must be followed by an assignable reference in assignment contexts")?
                             };
@@ -290,7 +290,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Turns an expression into a pattern with a default.
-    pub(super) fn to_element(&mut self, expr: &Expr<'a>, declares: bool) -> Result<Element<'a>> {
+    pub(super) fn element_of(&mut self, expr: &Expr<'a>, declares: bool) -> Result<Element<'a>> {
         if let ExprKind::Assign(AssignOp::Plain, target, value) = expr.kind {
             if declares {
                 self.check_declares(target)?;
@@ -301,7 +301,7 @@ impl<'a> Parser<'a> {
             });
         }
         Ok(Element {
-            pattern: self.to_pattern(expr, declares)?,
+            pattern: self.pattern_of(expr, declares)?,
             default: None,
         })
     }
@@ -934,7 +934,8 @@ impl<'a> Parser<'a> {
         self.check_name(token.name, at)?;
         self.advance()?;
         if token.name == known::ASYNC && !token.escaped && !self.token.after_line {
-            match { self.token.kind } {
+            let kind = self.token.kind;
+            match kind {
                 Kind::Function => {
                     self.check_keyword()?;
                     self.advance()?;

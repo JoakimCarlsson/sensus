@@ -10,6 +10,7 @@ use crate::syntax::names::{Name, known};
 use crate::syntax::scope::ScopeKind;
 
 /// What is known of a function before its parameters.
+#[derive(Clone, Copy)]
 pub(super) struct Header {
     /// Its name and where that stands.
     pub name: Option<(Name, u32)>,
@@ -23,6 +24,8 @@ pub(super) struct Header {
     pub start: u32,
     /// Whether its name is a variable inside of it only.
     pub is_expression: bool,
+    /// Offset from which it can be read again.
+    pub read_from: u32,
 }
 
 /// The parameters of a function.
@@ -135,6 +138,7 @@ impl<'a> Parser<'a> {
             is_generator,
             start,
             is_expression: true,
+            read_from: 0,
         })?;
         Ok(ExprKind::Function(function))
     }
@@ -154,6 +158,7 @@ impl<'a> Parser<'a> {
             is_generator,
             start,
             is_expression: false,
+            read_from: 0,
         })
     }
 
@@ -216,7 +221,11 @@ impl<'a> Parser<'a> {
             _ => {}
         }
         self.context.in_params = false;
-        let function = self.function_body(header, params)?;
+        let header = Header {
+            read_from: paren.start,
+            ..*header
+        };
+        let function = self.function_body(&header, params)?;
         self.duplicate_param = duplicate;
         self.context = outer;
         self.allow_in = allow_in;
@@ -297,7 +306,8 @@ impl<'a> Parser<'a> {
         let mut body_hoisted: &[u32] = &[];
         if has_own_scope {
             let (closed, hoisted) = self.tracker.close_function(None);
-            body_scope = Some(&*self.arena.add(closed.scope));
+            let scope: &Scope = self.arena.add(closed.scope);
+            body_scope = Some(scope);
             body_hoisted = hoisted;
         }
         let own_name = header.name.filter(|_| header.is_expression);
@@ -318,6 +328,7 @@ impl<'a> Parser<'a> {
             fields: &[],
             hoisted: if has_own_scope { body_hoisted } else { hoisted },
             has_eval: closed.has_eval,
+            read_from: header.read_from,
             start: header.start,
             end,
         })
@@ -350,7 +361,7 @@ impl<'a> Parser<'a> {
             match item {
                 Item::Hole => return self.unexpected(),
                 Item::One(expr) => {
-                    let param = self.to_element(expr, true)?;
+                    let param = self.element_of(expr, true)?;
                     self.declare_pattern(&param.pattern, VariableKind::Param)?;
                     params.list.push(param);
                 }
@@ -361,7 +372,7 @@ impl<'a> Parser<'a> {
                             "Rest parameter must be last formal parameter",
                         );
                     }
-                    let pattern = self.to_pattern(expr, true)?;
+                    let pattern = self.pattern_of(expr, true)?;
                     self.declare_pattern(&pattern, VariableKind::Param)?;
                     params.rest = Some(self.arena.add(pattern));
                 }
@@ -377,6 +388,7 @@ impl<'a> Parser<'a> {
             is_generator: false,
             start: head.start,
             is_expression: false,
+            read_from: head.start,
         };
         let function = if self.token.kind == Kind::BraceOpen {
             let allow_in = std::mem::replace(&mut self.allow_in, true);
@@ -642,6 +654,7 @@ impl<'a> Parser<'a> {
             fields: self.arena.add_slice(&initializers.fields),
             hoisted: &[],
             has_eval: initializers.has_eval,
+            read_from: start,
             start,
             end,
         }))
@@ -879,6 +892,7 @@ impl<'a> Parser<'a> {
             is_generator: false,
             start,
             is_expression: false,
+            read_from: 0,
         };
         let end = self.token.end;
         let function = self.finish_function(&header, &Params::default(), &body, false, end);
