@@ -132,6 +132,12 @@ impl Agent {
                 ]
             });
             shown.set("attributes", Json::Array(list.collect()));
+            if let Some(parent) = node.parent()
+                && parent.kind() == Kind::Document
+                && let Some(window) = self.web().global_for(parent)
+            {
+                shown.set("frameId", self.frame_id(self.web().place_number(window)));
+            }
         }
         if let Some(window) = web::info::info(node).and_then(|info| info.window.get()) {
             shown.set("frameId", self.frame_id(self.web().place_number(window)));

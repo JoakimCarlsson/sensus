@@ -67,6 +67,7 @@ pub mod shadow;
 pub mod shared;
 pub mod sheets;
 pub mod shot;
+pub mod sight;
 pub mod state;
 pub mod storage;
 pub mod streams;
@@ -85,6 +86,7 @@ pub mod window;
 pub mod worker;
 pub mod xhr;
 pub mod xml;
+pub mod xpath;
 
 pub use web::{Client, Web};
 
@@ -127,6 +129,8 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     cssom::CLASSES,
     custom::CLASSES,
     observer::CLASSES,
+    sight::CLASSES,
+    xpath::CLASSES,
     range::CLASSES,
     selection::CLASSES,
     input::CLASSES,

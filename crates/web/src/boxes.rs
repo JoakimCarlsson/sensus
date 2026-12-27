@@ -31,7 +31,7 @@ type Rect = [f64; 4];
 
 /// Returns the smallest rectangle around those that are not empty, or the first
 /// one if all are.
-fn union(rects: &[Rect]) -> Rect {
+pub fn union(rects: &[Rect]) -> Rect {
     let mut full = rects.iter().filter(|rect| rect[2] != 0.0 || rect[3] != 0.0);
     let Some(first) = full.next() else {
         return rects.first().copied().unwrap_or([0.0; 4]);
@@ -45,7 +45,7 @@ fn union(rects: &[Rect]) -> Rect {
 }
 
 /// Returns the rectangles of an element in the window.
-fn element_rects(scene: &Scene, view: &View, node: NodeRef) -> Vec<Rect> {
+pub fn element_rects(scene: &Scene, view: &View, node: NodeRef) -> Vec<Rect> {
     let Some(id) = view.box_of(node) else {
         return Vec::new();
     };

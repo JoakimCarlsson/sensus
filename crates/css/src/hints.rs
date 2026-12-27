@@ -176,6 +176,40 @@ impl Hints<'_> {
         }
     }
 
+    /// Makes the rows and columns of a set of frames.
+    fn frames(&mut self) {
+        const SIDES: [(&str, Property); 2] = [
+            ("rows", Property::GRID_TEMPLATE_ROWS),
+            ("cols", Property::GRID_TEMPLATE_COLUMNS),
+        ];
+        for (name, property) in SIDES {
+            let given = self.get(name).unwrap_or_default();
+            let mut tracks = Vec::new();
+            for part in given.split(',').map(str::trim) {
+                tracks.push(match (part.strip_suffix('*'), dimension(part)) {
+                    (Some(share), _) => {
+                        let share = share.trim().parse().unwrap_or(1.0_f64).max(1.0);
+                        format!("minmax(0, {share}fr)")
+                    }
+                    (None, Some(Value::Percent(part))) => format!("{part}%"),
+                    (None, Some(size)) => {
+                        format!("minmax(0, {}px)", size.resolve(0.0).unwrap_or(0.0))
+                    }
+                    (None, None) => "minmax(0, 1fr)".to_owned(),
+                });
+            }
+            if let Some(value) = parse_longhand(property, &tracks.join(" ")) {
+                self.set(property, value);
+            }
+        }
+        let is_plain = |text: Option<String>| {
+            text.is_some_and(|text| ["0", "no"].contains(&text.to_ascii_lowercase().as_str()))
+        };
+        if is_plain(self.get("frameborder")) || is_plain(self.get("border")) {
+            self.set_all(&[Property::ROW_GAP, Property::COLUMN_GAP], Value::px(0.0));
+        }
+    }
+
     /// Sets a property to the colour in an attribute.
     fn color(&mut self, name: &str, property: Property) {
         if let Some(color) = self.get(name).and_then(|text| legacy_color(&text)) {
@@ -598,6 +632,7 @@ impl Hints<'_> {
             },
             "img" | "video" | "canvas" => self.embedded(true),
             "embed" | "iframe" | "object" => self.embedded(false),
+            "frameset" => self.frames(),
             "input" => {
                 let is_image = self
                     .get("type")

@@ -61,10 +61,17 @@ const exposure = (item, inherited) => {
   return names.reduce((sum, name) => sum | (bits[name] ?? 0), 0);
 };
 
-for (const spec of SPECS) {
+/** What browsers have and no specification that is read says. */
+const EXTRAS = `
+partial interface ShadowRoot {
+  Element? elementFromPoint(double x, double y);
+  sequence<Element> elementsFromPoint(double x, double y);
+};`;
+
+for (const spec of [...SPECS, "extras"]) {
   let source;
   try {
-    source = readFileSync(join(suite, "interfaces", `${spec}.idl`), "utf8");
+    source = spec === "extras" ? EXTRAS : readFileSync(join(suite, "interfaces", `${spec}.idl`), "utf8");
   } catch {
     console.error("missing", spec);
     continue;

@@ -118,6 +118,7 @@ impl Web {
         (task.work)(self, &held);
         self.checkpoint();
         self.notice_motion();
+        self.notice_sights();
         true
     }
 

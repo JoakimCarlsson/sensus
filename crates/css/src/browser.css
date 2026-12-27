@@ -875,9 +875,25 @@ details[open]::details-content {
   content-visibility: visible
 }
 
-frameset,
 frame {
-  display: block
+  display: block;
+  width: 100%;
+  height: 100%
+}
+
+frameset {
+  display: grid;
+  gap: 6px;
+  background: #ededed
+}
+
+html>frameset {
+  position: fixed;
+  inset: 0
+}
+
+frame {
+  background: white
 }
 
 center {

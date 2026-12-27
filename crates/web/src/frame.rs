@@ -101,6 +101,7 @@ impl Web {
                 self.plan_motion(scope.document());
             }
         }
+        self.tell_sights();
     }
 }
 

@@ -50,7 +50,7 @@ pub struct Scope {
     /// Where it comes from.
     pub origin: RefCell<crate::origin::Origin>,
     /// The document.
-    document: Cell<Option<NodeRef>>,
+    pub document: Cell<Option<NodeRef>>,
     /// How deep timers started each other.
     pub nesting: Cell<u32>,
     /// What it sees of windows and locations of other origins.
@@ -174,6 +174,8 @@ pub struct Roots {
     pub late_reactions: RefCell<Vec<NodeRef>>,
     /// Observers of mutations.
     pub observers: RefCell<Vec<Obj>>,
+    /// Observers of places and sizes.
+    pub lookers: crate::sight::Lookers,
     /// Slots whose nodes changed.
     pub slots: RefCell<Vec<NodeRef>>,
     /// Ranges that follow changes.
@@ -213,6 +215,7 @@ unsafe impl Trace for Roots {
         }
         self.late_reactions.borrow().trace(marker);
         self.observers.borrow().trace(marker);
+        self.lookers.trace(marker);
         self.slots.borrow().trace(marker);
         self.ranges.trace(marker);
         self.iterators.trace(marker);
