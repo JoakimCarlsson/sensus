@@ -281,6 +281,24 @@ impl Web {
         own.timing.borrow().at(local, is_backwards)
     }
 
+    /// Returns the state of an effect now, where the end still belongs to the
+    /// time it is active.
+    pub fn last_moment_of(&self, object: Obj) -> Moment {
+        let now = self.moment_of(object);
+        let own = effect(&object);
+        let Some(running) = own.animation.get() else {
+            return now;
+        };
+        let mut timing = own.timing.borrow().clone();
+        let local = self.current_time(running);
+        let (start, stop) = timing.bounds();
+        if now.progress.is_some() || local != Some(start) && local != Some(stop) {
+            return now;
+        }
+        timing.fill = crate::effect::Fill::Both;
+        timing.at(local, animation(&running).rate.get() < 0.0)
+    }
+
     /// Returns the name of the state an animation is in.
     pub fn play_state(&self, object: Obj) -> &'static str {
         let own = animation(&object);

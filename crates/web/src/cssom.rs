@@ -1144,6 +1144,22 @@ impl Web {
             });
             return css::Value::list(items.collect());
         }
+        if matches!(
+            property,
+            Property::ALIGN_CONTENT
+                | Property::ALIGN_ITEMS
+                | Property::ALIGN_SELF
+                | Property::JUSTIFY_CONTENT
+                | Property::JUSTIFY_ITEMS
+                | Property::JUSTIFY_SELF
+        ) {
+            let items = value.items().iter().map(|item| match item.word() {
+                Some(css::Word::FLEX_START) => css::Word::FLOW_START.into(),
+                Some(css::Word::FLEX_END) => css::Word::FLOW_END.into(),
+                _ => item.clone(),
+            });
+            return css::Value::list(items.collect());
+        }
         let name = property.name();
         if name.ends_with("color") || name.ends_with("shadow") {
             return settle_color(value, style);

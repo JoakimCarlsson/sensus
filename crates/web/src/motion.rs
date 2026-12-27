@@ -535,7 +535,10 @@ impl Web {
             let Some(what) = own.effect.get() else {
                 continue;
             };
-            let moment = self.moment_of(what);
+            let moment = match is_last {
+                true => self.last_moment_of(what),
+                false => self.moment_of(what),
+            };
             let Some(progress) = moment.progress else {
                 continue;
             };
@@ -1296,6 +1299,27 @@ impl Web {
         has_changed
     }
 
+    /// Returns the properties that animations replace at a place, so that a
+    /// change of the styles below does not show.
+    fn covered_at(&self, place: Place, flow: css::Flow) -> Vec<Target> {
+        let mut covered = Vec::new();
+        for object in self.animations_at(place) {
+            let own = animation(&object);
+            if matches!(own.origin, Origin::Transition(_)) && own.owner.get().is_some() {
+                continue;
+            }
+            let Some(what) = own.effect.get() else {
+                continue;
+            };
+            let is_active = self.moment_of(what).progress.is_some();
+            let what = effect(&what);
+            if is_active && what.composite.get() == Composite::Replace {
+                covered.extend(what.targets(flow));
+            }
+        }
+        covered
+    }
+
     /// Starts and stops transitions of an element. Reports whether anything
     /// changed.
     fn sync_transitions(
@@ -1359,6 +1383,7 @@ impl Web {
             current: after.color(),
             syntax: &syntax,
         };
+        let covered = self.covered_at(place, after.flow());
         for (number, (target, transit)) in all.iter().enumerate() {
             let is_same_group = matches!(target, Target::Known(property)
                 if old.shares_group(after, *property));
@@ -1388,6 +1413,9 @@ impl Web {
                     && (transit.allows_jumps || scene.is_smooth(*target, one, &to))
             };
             let Some(current) = current else {
+                if covered.contains(target) {
+                    continue;
+                }
                 let from = match *target {
                     Target::Known(_) => crate::cssom::settle_color(&from, &old),
                     Target::Custom(_) => from,

@@ -408,22 +408,20 @@ impl EffectData {
         if stops.last().is_none_or(|stop| stop.place < 1.0) {
             stops.push(neutral(1.0));
         }
-        if self.accumulates.get()
-            && let Some(times) = moment.iteration.filter(|times| *times > 0.0)
-        {
-            let last = stops.last().expect("there is one").value.clone();
-            for stop in &mut stops {
-                for _ in 0..(times.min(1000.0) as u32) {
-                    stop.value = scene.onto(target, &last, &stop.value, true);
-                }
+        let last = stops.last().expect("there is one").value.clone();
+        let times = moment.iteration.filter(|_| self.accumulates.get());
+        let whole = |mut value: css::Value| {
+            for _ in 0..(times.unwrap_or(0.0).min(1000.0) as u32) {
+                value = scene.onto(target, &last, &value, true);
             }
-        }
+            value
+        };
         let count_at = |place: f64| stops.iter().filter(|stop| stop.place == place).count();
         if progress < 0.0 && count_at(0.0) > 1 {
-            return Some(stops[0].value.clone());
+            return Some(whole(stops[0].value.clone()));
         }
         if progress >= 1.0 && count_at(1.0) > 1 {
-            return stops.last().map(|stop| stop.value.clone());
+            return Some(whole(last.clone()));
         }
         let from = stops
             .iter()
@@ -433,7 +431,12 @@ impl EffectData {
         let (one, other) = (&stops[from], stops.get(from + 1)?);
         let share = (progress - one.place) / (other.place - one.place);
         let share = one.easing.at(share, false);
-        Some(scene.between(target, &one.value, &other.value, share))
+        Some(whole(scene.between(
+            target,
+            &one.value,
+            &other.value,
+            share,
+        )))
     }
 }
 
@@ -1128,6 +1131,7 @@ pub const CLASSES: &[Class] = &[
                 let timing = own.timing.borrow();
                 let shown = |number: Option<f64>| number.map_or(Value::NULL, Value::from);
                 for (name, value) in [
+                    ("startTime", 0.0.into()),
                     ("endTime", timing.end().into()),
                     ("activeDuration", timing.active().into()),
                     ("localTime", shown(local)),

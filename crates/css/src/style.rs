@@ -651,6 +651,22 @@ pub fn compute(property: Property, value: &Value, basis: &Basis) -> Value {
             }
             Value::list(items)
         }
+        Property::ALIGN_CONTENT
+        | Property::ALIGN_ITEMS
+        | Property::ALIGN_SELF
+        | Property::JUSTIFY_CONTENT
+        | Property::JUSTIFY_ITEMS
+        | Property::JUSTIFY_SELF => {
+            let each = |item: &Value| match item.word() {
+                Some(Word::FLOW_START) => Word::FLEX_START.into(),
+                Some(Word::FLOW_END) => Word::FLEX_END.into(),
+                _ => item.clone(),
+            };
+            match value {
+                Value::List(items) => Value::list(items.iter().map(each).collect()),
+                value => each(value),
+            }
+        }
         Property::ANIMATION_TIMING_FUNCTION | Property::TRANSITION_TIMING_FUNCTION => {
             crate::easing::settle(&generic(value, basis))
         }
