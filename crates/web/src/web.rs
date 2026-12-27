@@ -198,6 +198,10 @@ pub struct Roots {
     pub workers: RefCell<FastMap<u32, Obj>>,
     /// What is to be done later.
     pub tasks: Tasks,
+    /// What the user does with the mouse.
+    pub hand: crate::input::Hand,
+    /// What the user does with fingers.
+    pub fingers: crate::touch::Fingers,
 }
 
 unsafe impl Trace for Roots {
@@ -233,6 +237,8 @@ unsafe impl Trace for Roots {
             port.trace(marker);
         }
         self.tasks.trace(marker);
+        self.hand.trace(marker);
+        self.fingers.trace(marker);
     }
 }
 
@@ -282,6 +288,8 @@ pub struct Web {
     pub is_writing_style: Cell<bool>,
     /// The number of the task that runs.
     pub turn: Cell<u64>,
+    /// What was copied, as texts by type.
+    pub clipboard: RefCell<Vec<(String, String)>>,
     /// Is told what happens.
     pub watcher: RefCell<Option<Rc<dyn Watcher>>>,
 }
@@ -331,6 +339,7 @@ impl Web {
             device: Cell::default(),
             is_writing_style: Cell::new(false),
             turn: Cell::new(1),
+            clipboard: RefCell::default(),
             watcher: RefCell::default(),
         });
         let this: *const Web = &*web;

@@ -104,6 +104,17 @@ impl Web {
     }
 }
 
+impl Web {
+    /// Gives a control the files a user chose and tells programs.
+    pub fn choose_files(&self, node: dom::NodeRef, files: Vec<Obj>) {
+        self.info(node).files.set(Some(self.new_file_list(files)));
+        node.touch();
+        let flags = event::flag::BUBBLES | event::flag::COMPOSED;
+        event::fire_at(self, node, "input", flags);
+        event::fire_at(self, node, "change", event::flag::BUBBLES);
+    }
+}
+
 /// Returns the milliseconds since 1970.
 pub fn wall_time() -> f64 {
     let since = std::time::SystemTime::UNIX_EPOCH.elapsed();

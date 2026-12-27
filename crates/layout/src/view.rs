@@ -611,6 +611,83 @@ impl View {
         found
     }
 
+    /// Returns the text of a spot nearest to a place in the window, as its
+    /// number and a byte of its paragraph.
+    pub fn caret_at(&self, page: &dyn Page, x: f64, y: f64, around: u32) -> Option<(u32, u32)> {
+        let mut best: Option<((f64, f64), u32, f64)> = None;
+        for number in around..self.spot(around).end {
+            let fragment = &self.spot(number).fragment;
+            let Shape::Text(part) = &fragment.shape else {
+                continue;
+            };
+            if part.start == part.end {
+                continue;
+            }
+            let place = self.place(page, number);
+            let (own_x, own_y) = match place.map {
+                None => (x - place.x, y - place.y),
+                Some(_) => place
+                    .matrix()
+                    .inverse()
+                    .and_then(|back| back_to_plane(&back, x, y))?,
+            };
+            let size = fragment.size;
+            let (width, height) = (size.width.to_f64(), size.height.to_f64());
+            let away = |own: f64, size: f64| (-own).max(own - size).max(0.0);
+            let is_vertical = fragment.axes.is_vertical;
+            let (far, near) = match is_vertical {
+                true => (away(own_x, width), away(own_y, height)),
+                false => (away(own_y, height), away(own_x, width)),
+            };
+            let along = if is_vertical { own_y } else { own_x };
+            if best.is_none_or(|(known, ..)| (far, near) < known) {
+                best = Some(((far, near), number, along));
+            }
+        }
+        let (_, number, along) = best?;
+        let fragment = &self.spot(number).fragment;
+        let Shape::Text(part) = &fragment.shape else {
+            return None;
+        };
+        let whole = fragment.axes.size(fragment.size).inline.to_f64();
+        let is_reversed = part.paragraph.items[part.item as usize].level % 2 == 1;
+        let along = if is_reversed != fragment.axes.is_rising {
+            whole - along
+        } else {
+            along
+        };
+        let text = &part.paragraph.text[part.start as usize..part.end as usize];
+        let edges = text.char_indices().map(|(at, _)| part.start + at as u32);
+        let edges = edges.chain([part.end]);
+        let distance = |at: u32| (f64::from(part.reach(at)) - along).abs();
+        let nearest = edges.min_by(|a, b| distance(*a).total_cmp(&distance(*b)));
+        nearest.map(|byte| (number, byte))
+    }
+
+    /// Returns the node a byte of the paragraph of a spot is from, and the byte
+    /// in that node.
+    pub fn origin_at(&self, number: u32, byte: u32) -> Option<(NodeRef, u32)> {
+        let Shape::Text(part) = &self.spot(number).fragment.shape else {
+            return None;
+        };
+        let origins = &part.paragraph.origins;
+        let is_own = |own: &&crate::inline::Origin| own.start <= byte && byte <= own.end;
+        let is_inside = |own: &&crate::inline::Origin| {
+            is_own(own) && own.end > part.start && own.start < part.end
+        };
+        let found = origins.iter().find(is_inside);
+        let found = found.or_else(|| origins.iter().find(is_own))?;
+        Some((found.node, found.first + byte - found.start))
+    }
+
+    /// Returns how many letters of the paragraph of a spot come before a byte.
+    pub fn letters_before(&self, number: u32, byte: u32) -> usize {
+        match &self.spot(number).fragment.shape {
+            Shape::Text(part) => part.paragraph.text[..byte as usize].chars().count(),
+            _ => 0,
+        }
+    }
+
     /// Returns the style of a spot.
     pub fn style(&self, number: u32) -> &Rc<Style> {
         let fragment = &self.spot(number).fragment;

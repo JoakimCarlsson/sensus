@@ -233,7 +233,11 @@ fn following(node: NodeRef, top: NodeRef) -> Option<NodeRef> {
 }
 
 /// Checks a place.
-fn check_point(web: &Web, node: NodeRef, offset: u32) -> Result<Point> {
+///
+/// # Errors
+///
+/// Fails when there is no such place.
+pub fn check_point(web: &Web, node: NodeRef, offset: u32) -> Result<Point> {
     if node.kind() == Kind::Doctype {
         let message = "The node provided is of type 'DocumentType'";
         return Err(web.fail_dom("InvalidNodeTypeError", message));
@@ -325,7 +329,11 @@ fn has_data(node: NodeRef) -> bool {
 }
 
 /// Copies what is in a range into a fragment and takes it out if asked to.
-fn copy_contents(web: &Web, range: &RangeData, takes: bool) -> Result<NodeRef> {
+///
+/// # Errors
+///
+/// Fails when a part of it cannot be in a fragment.
+pub fn copy_contents(web: &Web, range: &RangeData, takes: bool) -> Result<NodeRef> {
     let ((start, from), (end, to)) = (range.start.get(), range.end.get());
     let fragment = Node::fragment(&web.heap, start.owner());
     if range.start.get() == range.end.get() {
@@ -413,7 +421,7 @@ fn copy_contents(web: &Web, range: &RangeData, takes: bool) -> Result<NodeRef> {
 }
 
 /// Takes out what is in a range.
-fn delete_contents(web: &Web, range: &RangeData) {
+pub fn delete_contents(web: &Web, range: &RangeData) {
     let ((start, from), (end, to)) = (range.start.get(), range.end.get());
     if range.start.get() == range.end.get() {
         return;
@@ -456,7 +464,11 @@ fn delete_contents(web: &Web, range: &RangeData) {
 }
 
 /// Inserts a node at the start of a range.
-fn insert_node(web: &Web, range: &RangeData, node: NodeRef) -> Result<()> {
+///
+/// # Errors
+///
+/// Fails when the node cannot go there.
+pub fn insert_node(web: &Web, range: &RangeData, node: NodeRef) -> Result<()> {
     let (start, offset) = range.start.get();
     let is_bad = matches!(start.kind(), Kind::Instruction | Kind::Comment)
         || (is_text(start) && start.parent().is_none())

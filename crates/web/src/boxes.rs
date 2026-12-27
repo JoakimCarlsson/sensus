@@ -132,6 +132,108 @@ fn rect_around(web: &Web, rects: &[Rect]) -> Result {
     Ok(web.new_rect(x, y, width, height).into())
 }
 
+/// The corners of a rectangle that may be turned.
+pub type Quad = [(f64, f64); 4];
+
+impl Web {
+    /// Returns where a quad in the window of a document is in the outermost
+    /// window.
+    pub fn to_outer(&self, document: NodeRef, quad: Quad) -> Quad {
+        let (mut document, mut quad) = (document, quad);
+        while let Some(scope) = self.global_for(document).and_then(|own| self.scope_of(own))
+            && let Some(frame) = scope.window.as_ref().and_then(|own| own.frame.get())
+        {
+            document = frame.owner();
+            let Some((scene, view)) = self.view_of(document) else {
+                return quad;
+            };
+            let Some(number) = view.first_spot(frame) else {
+                return quad;
+            };
+            let inner = view.spot(number).fragment.content_box().at;
+            let (x, y) = (inner.x.to_f64(), inner.y.to_f64());
+            let place = view.place(&scene, number);
+            quad = quad.map(|own| place.corners([x + own.0, y + own.1, 0.0, 0.0])[0]);
+        }
+        quad
+    }
+
+    /// Returns the outer edges of the boxes of a node in the outermost window.
+    pub fn quads_of(&self, node: NodeRef) -> Vec<Quad> {
+        let Some((scene, view)) = self.view_of(node.owner()) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        if let Some(text) = node.as_text() {
+            for (number, rect) in view.text_rects(node, 0, text.len() as u32) {
+                found.push(view.place(&scene, number).corners(rect));
+            }
+        } else if let Some(id) = view.box_of(node) {
+            for number in view.spots_of(id) {
+                let fragment = &view.spot(number).fragment;
+                if !matches!(fragment.shape, Shape::Block | Shape::Inline(..)) {
+                    continue;
+                }
+                let whole = layout::Bounds::new(layout::Offset::default(), fragment.size);
+                let place = view.place(&scene, number);
+                found.push(place.corners(pixels(&whole)));
+            }
+        }
+        let outer = found.into_iter();
+        outer
+            .map(|quad| self.to_outer(node.owner(), quad))
+            .collect()
+    }
+
+    /// Returns the edges of the content, padding, border and margin of a node
+    /// in the outermost window, and its size.
+    pub fn model_of(&self, node: NodeRef) -> Option<([Quad; 4], (f64, f64))> {
+        let (scene, view) = self.view_of(node.owner())?;
+        let number = view.first_spot(node)?;
+        let fragment = &view.spot(number).fragment;
+        let place = view.place(&scene, number);
+        let whole = layout::Bounds::new(layout::Offset::default(), fragment.size);
+        let border = pixels(&whole);
+        let style = view.style(number);
+        let margins = sides_of(style, &MARGINS, (view.size.width.to_f64(), 0.0));
+        let rects = [
+            pixels(&fragment.content_box()),
+            pixels(&fragment.padding_box()),
+            border,
+            grow(border, margins),
+        ];
+        let quads = rects.map(|rect| self.to_outer(node.owner(), place.corners(rect)));
+        Some((quads, (border[2], border[3])))
+    }
+
+    /// Returns the size of all of a document that can be scrolled to.
+    pub fn content_size(&self, document: NodeRef) -> (f64, f64) {
+        let Some((_, view)) = self.view_of(document) else {
+            return (0.0, 0.0);
+        };
+        let fragment = &view.spot(0).fragment;
+        let all = fragment.padding_box().joined(&fragment.spill);
+        (
+            all.size.width.to_f64().ceil(),
+            all.size.height.to_f64().ceil(),
+        )
+    }
+
+    /// Returns how far the window of a document is scrolled.
+    pub fn scrolled(&self, document: NodeRef) -> (f64, f64) {
+        let _ = self.view_of(document);
+        info(document).map_or((0.0, 0.0), |info| info.scroll.get())
+    }
+}
+
+/// The outer sides of a box.
+const MARGINS: [Property; 4] = [
+    Property::MARGIN_TOP,
+    Property::MARGIN_RIGHT,
+    Property::MARGIN_BOTTOM,
+    Property::MARGIN_LEFT,
+];
+
 /// Something that can be scrolled.
 #[derive(Clone, Copy, PartialEq)]
 enum Scroller {
@@ -242,6 +344,49 @@ impl Web {
         }
         self.want_frame();
         true
+    }
+
+    /// Scrolls what is around a node by a distance, as the user does. Returns
+    /// whether anything moved.
+    pub fn scroll_from(&self, node: NodeRef, by: (f64, f64)) -> bool {
+        let Some((scene, view)) = self.view_of(node.owner()) else {
+            return false;
+        };
+        let mut around = std::iter::successors(Some(node), |node| shown_parent(self, *node));
+        let first = around.find_map(|node| view.first_spot(node));
+        let mut at = first.unwrap_or(0);
+        loop {
+            let what = match view.tree[view.spot(at).fragment.id].node {
+                _ if at == 0 => Some(Scroller::Window(node.owner())),
+                Some(own) if view.is_scroller(at) => Some(Scroller::Element(own)),
+                _ => None,
+            };
+            let style = view.style(at);
+            let is_open =
+                |axis: Property| at == 0 || matches!(style.word(axis), Word::AUTO | Word::SCROLL);
+            let own_by = (
+                if is_open(Property::OVERFLOW_X) {
+                    by.0
+                } else {
+                    0.0
+                },
+                if is_open(Property::OVERFLOW_Y) {
+                    by.1
+                } else {
+                    0.0
+                },
+            );
+            if let Some(what) = what {
+                let now = view.scroll(&scene, at);
+                if self.scroll_to(&view, what, (now.0 + own_by.0, now.1 + own_by.1)) {
+                    return true;
+                }
+            }
+            if at == 0 {
+                return false;
+            }
+            at = view.spot(at).parent;
+        }
     }
 
     /// Tells programs what was scrolled since the last picture.

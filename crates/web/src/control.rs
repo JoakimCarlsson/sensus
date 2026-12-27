@@ -925,6 +925,40 @@ fn step_by(web: &Web, this: Obj, count: f64) -> Result {
     Ok(Value::UNDEFINED)
 }
 
+/// Moves the value of a control by some steps for the user, who is told about
+/// it like about anything typed.
+pub fn step_for_user(web: &Web, node: NodeRef, count: f64) {
+    let before = value_of(node);
+    if attribute(node, name::readonly).is_some() {
+        return;
+    }
+    if step_by(web, web.wrapper(node), count).is_err() {
+        web.take_exception();
+        return;
+    }
+    if value_of(node) != before {
+        event::fire_at(web, node, "input", flag::BUBBLES | flag::COMPOSED);
+        event::fire_at(web, node, "change", flag::BUBBLES);
+    }
+}
+
+/// Moves a slider to a share between 0 and 1 for the user.
+pub fn slide_to(web: &Web, node: NodeRef, share: f64) {
+    let (min, max) = range(node, "range");
+    let (min, max) = (min.unwrap_or(0.0), max.unwrap_or(100.0));
+    let before = value_of(node);
+    let number = min + (max - min) * share;
+    if set_value(web, node, &format!("{number}")).is_err() {
+        web.take_exception();
+        return;
+    }
+    if value_of(node) != before {
+        web.info(node).is_edited.set(true);
+        event::fire_at(web, node, "input", flag::BUBBLES | flag::COMPOSED);
+        event::fire_at(web, node, "change", flag::BUBBLES);
+    }
+}
+
 /// The data of an `ElementInternals`: the element.
 struct InternalsData(NodeRef);
 

@@ -8,7 +8,8 @@ use crate::web::Web;
 use dom::{NodeRef, Tree, name};
 use layout::tree::Page;
 use paint::Surface;
-use render::{Shot, Stage};
+pub use render::Shot;
+use render::Stage;
 use std::sync::Arc;
 
 impl Stage for Scene<'_> {

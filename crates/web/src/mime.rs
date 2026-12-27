@@ -192,3 +192,45 @@ impl fmt::Display for Mime {
         Ok(())
     }
 }
+
+/// Returns the type files with a name have, or nothing if that is not known.
+pub fn kind_for_name(name: &str) -> &'static str {
+    const KINDS: [(&str, &str); 32] = [
+        ("avif", "image/avif"),
+        ("bmp", "image/bmp"),
+        ("css", "text/css"),
+        ("csv", "text/csv"),
+        ("doc", "application/msword"),
+        ("gif", "image/gif"),
+        ("gz", "application/gzip"),
+        ("htm", "text/html"),
+        ("html", "text/html"),
+        ("ico", "image/x-icon"),
+        ("jpeg", "image/jpeg"),
+        ("jpg", "image/jpeg"),
+        ("js", "text/javascript"),
+        ("json", "application/json"),
+        ("md", "text/markdown"),
+        ("mjs", "text/javascript"),
+        ("mp3", "audio/mpeg"),
+        ("mp4", "video/mp4"),
+        ("pdf", "application/pdf"),
+        ("png", "image/png"),
+        ("svg", "image/svg+xml"),
+        ("tar", "application/x-tar"),
+        ("txt", "text/plain"),
+        ("wasm", "application/wasm"),
+        ("wav", "audio/wav"),
+        ("webm", "video/webm"),
+        ("webp", "image/webp"),
+        ("woff", "font/woff"),
+        ("woff2", "font/woff2"),
+        ("xhtml", "application/xhtml+xml"),
+        ("xml", "text/xml"),
+        ("zip", "application/zip"),
+    ];
+    let end = name.rsplit_once('.').map_or("", |(_, end)| end);
+    let end = end.to_ascii_lowercase();
+    let known = KINDS.iter().find(|(known, _)| *known == end);
+    known.map_or("", |(_, kind)| kind)
+}

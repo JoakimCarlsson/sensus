@@ -93,7 +93,12 @@ pub fn run(web: &Web, node: NodeRef, object: Obj) {
         return;
     };
     match element.local {
-        name::a | name::area => web.follow_link(node),
+        name::a | name::area => {
+            let fields = data.fields.get();
+            let is_apart = data.has(flag::TRUSTED)
+                && (web.flag(fields, "ctrlKey") || web.flag(fields, "metaKey"));
+            web.follow_link(node, is_apart);
+        }
         name::summary => {
             if let Some(details) = node.parent() {
                 let is_open = details
@@ -148,6 +153,16 @@ fn run_control(web: &Web, node: NodeRef) {
 
 /// Clicks an element the way programs do.
 pub fn click(web: &Web, node: NodeRef) {
+    click_as(web, node, false);
+}
+
+/// Clicks an element because the user pressed a key.
+pub fn press(web: &Web, node: NodeRef) {
+    click_as(web, node, true);
+}
+
+/// Clicks an element, for the user or for a program.
+fn click_as(web: &Web, node: NodeRef, is_trusted: bool) {
     let realm = web.realm_for(node);
     web.in_realm(realm, || {
         let flags = flag::BUBBLES | flag::CANCELABLE | flag::COMPOSED;
@@ -155,7 +170,7 @@ pub fn click(web: &Web, node: NodeRef) {
         let window = web.realm().this();
         let fields = [("view", window), ("detail", js::value::Value::int(1))];
         let made = event::new_event(web, interface, "click", flags, &fields);
-        event::event(&made).put(flag::TRUSTED, false);
+        event::event(&made).put(flag::TRUSTED, is_trusted);
         event::dispatch_to(web, event::Target::Node(node), made, None);
     });
 }

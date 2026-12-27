@@ -65,6 +65,11 @@ pub trait Watcher {
     fn chooses_files(&self, web: &Web, node: NodeRef) -> bool {
         false
     }
+    /// An element begins to be dragged. Returns whether somebody takes care of
+    /// where it goes.
+    fn drags(&self, web: &Web, node: NodeRef, transfer: Obj) -> bool {
+        false
+    }
     /// A node was added to its parent.
     fn node_added(&self, web: &Web, node: NodeRef) {}
     /// A node was removed from a parent.

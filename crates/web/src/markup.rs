@@ -60,6 +60,11 @@ fn parse(web: &Web, around: NodeRef, markup: &str, runs: bool) -> NodeRef {
     fragment
 }
 
+/// Turns markup into nodes as if it was inside of a node.
+pub fn fragment_of(web: &Web, around: NodeRef, markup: &str) -> NodeRef {
+    parse(web, around, markup, false)
+}
+
 /// Puts what markup stands for somewhere.
 ///
 /// # Errors

@@ -7,11 +7,14 @@ use crate::form::attribute;
 use crate::idl::Interface;
 use crate::node::{is_connected, root};
 use crate::object::data;
+use crate::range::{Point, compare};
+use crate::tree::byte_at;
 use crate::web::Web;
 use dom::{Atom, Namespace, Node, NodeRef, Tree, name};
 use gc::{Marker, Trace};
 use js::object::Obj;
 use js::value::{Result, Value};
+use std::cmp::Ordering;
 use url::{Part, Url};
 
 /// The data of a `DOMStringMap`: the element.
@@ -302,12 +305,24 @@ fn is_block(node: NodeRef) -> bool {
 }
 
 /// Collects the text of a node as it is shown.
-fn collect_text(node: NodeRef, out: &mut Vec<Piece>, keeps_spaces: bool) {
+fn collect_text(
+    node: NodeRef,
+    out: &mut Vec<Piece>,
+    keeps_spaces: bool,
+    within: Option<(Point, Point)>,
+) {
+    if within.is_some_and(|within| is_outside(node, within)) {
+        return;
+    }
     if let Some(text) = node.as_text() {
+        let text = match within {
+            Some(within) => part_within(node, &text, within),
+            None => text.to_string(),
+        };
         if keeps_spaces {
-            out.push(Piece::Text(text.to_string()));
+            out.push(Piece::Text(text));
         } else {
-            out.push(Piece::Loose(text.to_string()));
+            out.push(Piece::Loose(text));
         }
         return;
     }
@@ -347,7 +362,7 @@ fn collect_text(node: NodeRef, out: &mut Vec<Piece>, keeps_spaces: bool) {
         out.push(Piece::Break(breaks));
     }
     for child in node.children() {
-        collect_text(child, out, keeps);
+        collect_text(child, out, keeps, within);
     }
     let is_cell = |node: NodeRef| node.is_html(name::td) || node.is_html(name::th);
     if is_cell(node) {
@@ -382,8 +397,52 @@ pub fn inner_text(node: NodeRef) -> String {
         .chain(node.ancestors())
         .any(|node| node.is_html(name::pre));
     for child in node.children() {
-        collect_text(child, &mut pieces, keeps);
+        collect_text(child, &mut pieces, keeps, None);
     }
+    join_pieces(pieces)
+}
+
+/// Returns the text between two places as it is shown.
+pub fn text_between(start: Point, end: Point) -> String {
+    let mut around = std::iter::once(start.0).chain(start.0.ancestors());
+    let Some(top) = around.find(|node| node.contains(end.0)) else {
+        return String::new();
+    };
+    let keeps = std::iter::once(top)
+        .chain(top.ancestors())
+        .any(|node| node.is_html(name::pre));
+    let mut pieces = Vec::new();
+    collect_text(top, &mut pieces, keeps, Some((start, end)));
+    join_pieces(pieces)
+}
+
+/// Reports whether nothing of a node is between two places.
+fn is_outside(node: NodeRef, (start, end): (Point, Point)) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let index = crate::node::index_of(node);
+    compare((parent, index + 1), start) != Ordering::Greater
+        || compare((parent, index), end) != Ordering::Less
+}
+
+/// Returns the part of a text that is between two places.
+fn part_within(node: NodeRef, text: &str, (start, end): (Point, Point)) -> String {
+    let from = if start.0 == node {
+        byte_at(text, start.1)
+    } else {
+        0
+    };
+    let to = if end.0 == node {
+        byte_at(text, end.1)
+    } else {
+        text.len()
+    };
+    text.get(from..to).unwrap_or_default().to_owned()
+}
+
+/// Joins pieces of text with the breaks between them.
+fn join_pieces(pieces: Vec<Piece>) -> String {
     let mut out = String::new();
     let (mut breaks, mut space) = (0, false);
     for piece in pieces {

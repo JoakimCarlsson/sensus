@@ -9,6 +9,7 @@ pub mod attributes;
 pub mod bind;
 pub mod boxes;
 pub mod canvas;
+pub mod caret;
 pub mod clone;
 pub mod coding;
 pub mod collection;
@@ -20,6 +21,7 @@ pub mod device;
 pub mod dialog;
 pub mod document;
 pub mod drawing;
+pub mod editing;
 pub mod effect;
 pub mod element;
 pub mod error;
@@ -37,8 +39,10 @@ pub mod html;
 pub mod http;
 pub mod idl;
 pub mod info;
+pub mod input;
 pub mod integrity;
 pub mod iterate;
+pub mod keys;
 pub mod lifecycle;
 pub mod markup;
 pub mod mime;
@@ -58,6 +62,7 @@ pub mod reflect;
 pub mod scene;
 pub mod script;
 pub mod select;
+pub mod selection;
 pub mod shadow;
 pub mod shared;
 pub mod sheets;
@@ -70,6 +75,8 @@ pub mod task;
 pub mod text;
 pub mod timing;
 pub mod tokens;
+pub mod touch;
+pub mod transfer;
 pub mod tree;
 pub mod watch;
 pub mod web;
@@ -121,6 +128,10 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     custom::CLASSES,
     observer::CLASSES,
     range::CLASSES,
+    selection::CLASSES,
+    input::CLASSES,
+    touch::CLASSES,
+    transfer::CLASSES,
     geometry::CLASSES,
     picture::CLASSES,
     pixels::CLASSES,

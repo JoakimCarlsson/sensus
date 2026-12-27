@@ -116,6 +116,8 @@ pub struct DocumentInfo {
     pub held_script: Cell<Option<NodeRef>>,
     /// Its animations.
     pub motion: crate::motion::Motion,
+    /// What is selected in it, as a `Selection`.
+    pub selection: Cell<Option<Obj>>,
 }
 
 unsafe impl Trace for DocumentInfo {
@@ -129,6 +131,7 @@ unsafe impl Trace for DocumentInfo {
         self.scroll_events.borrow().trace(marker);
         self.album.trace(marker);
         self.motion.trace(marker);
+        self.selection.trace(marker);
         if let Some(parser) = &*self.parser.borrow() {
             parser.trace(marker);
         }
@@ -204,6 +207,7 @@ impl Web {
             held_script: Cell::new(None),
             view: RefCell::default(),
             motion: crate::motion::Motion::default(),
+            selection: Cell::new(None),
             scroll: Cell::default(),
             scrolled: RefCell::default(),
             scroll_events: RefCell::default(),

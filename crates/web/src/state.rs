@@ -41,7 +41,13 @@ impl Environment for Live<'_> {
                 let known = info(node).is_some_and(|info| info.indeterminate.get());
                 known.then_some(true)
             }
-            "focus" | "focus-visible" => Some(self.focused(node) == Some(node)),
+            "focus" => Some(self.focused(node) == Some(node)),
+            "focus-visible" => {
+                let is_seen = !self.web.roots.hand.by_mouse.get() || crate::editing::is_field(node);
+                Some(is_seen && self.focused(node) == Some(node))
+            }
+            "hover" => Some(crate::input::is_hovered(self.web, node)),
+            "active" => Some(crate::input::is_pressed(self.web, node)),
             "focus-within" => {
                 let focused = self.focused(node);
                 Some(

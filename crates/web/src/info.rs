@@ -103,6 +103,10 @@ pub struct ElementInfo {
     pub selected: Cell<Selected>,
     /// Whether the user changed the value.
     pub is_edited: Cell<bool>,
+    /// The values before the changes of the user, with what was selected.
+    pub undo: RefCell<Vec<(String, Selected)>>,
+    /// The values before changes that were taken back.
+    pub redo: RefCell<Vec<(String, Selected)>>,
     /// The value when the control got the focus.
     pub noted: RefCell<Option<String>>,
     /// What a custom element said is wrong with it, as bits.

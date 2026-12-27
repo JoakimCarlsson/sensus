@@ -1095,7 +1095,7 @@ impl Web {
     }
 
     /// Goes where a link leads.
-    pub fn follow_link(&self, node: NodeRef) {
+    pub fn follow_link(&self, node: NodeRef, is_apart: bool) {
         let Some(link) = node.as_element() else {
             return;
         };
@@ -1106,7 +1106,11 @@ impl Web {
         let Some(url) = self.resolve_url(node.owner(), &href) else {
             return;
         };
-        let target = read(name::target).unwrap_or_else(|| self.base_target(node.owner()));
+        let target = if is_apart {
+            "_blank".to_owned()
+        } else {
+            read(name::target).unwrap_or_else(|| self.base_target(node.owner()))
+        };
         let rel = read(name::rel).unwrap_or_default().to_ascii_lowercase();
         let has = |word| rel.split_ascii_whitespace().any(|known| known == word);
         let is_quiet = has("noreferrer");
