@@ -1,66 +1,80 @@
 //! The command line.
 
-use crate::failure::Failure;
+use job::{Failure, Output};
 use json::Json;
-use net::Proxy;
-use std::sync::Arc;
-use std::time::Duration;
 
 /// What `help` prints.
 pub const HELP: &str = "\
 sensus COMMAND [OPTIONS] URL ...
 
 Commands:
-  html        page markup
   markdown    readable Markdown
+  html        page markup
   text        plain text
   links       links as JSON
   metadata    what the document says about itself as JSON
   tables      tables as JSON or CSV
   extract     the fields that --spec names as JSON
+  eval        what --script returns as JSON
+  screenshot  a PNG or JPEG picture
+  render      several of these at once as JSON
+  serve       an HTTP service (serve --help)
   version     print the version
   help        show this help
 
 URLs default to https:// (http:// for localhost).
 
 Options:
-  -o, --output FILE       write to a file instead of standard output
-  -j, --concurrency N     pages at the same time, 1 to 64 (4)
-      --html HTML         read this markup; the URL sets its address
-      --selector CSS      read only the first element that matches
-      --spec JSON         extract: selectors by field name
-      --format FORMAT     tables: json (default) or csv
-      --main-only         read only the main content
-      --no-links          leave out where links go in Markdown
-      --no-images         leave out images in Markdown
-      --timeout MS        give up after this time (30000)
-  -H, --header 'N: V'     send a header (repeatable)
-      --cookie N=V        send a cookie (repeatable)
-  -A, --user-agent TEXT   the User-Agent header
-      --language LIST     the Accept-Language header
-      --proxy URL         HTTP, HTTPS or SOCKS5 proxy
-      --no-proxy HOSTS    hosts that skip the proxy, separated by commas
-      --insecure          accept any certificate
-";
+  -o, --output FILE        write to a file; {n} is the number of the page
+  -j, --concurrency N      pages at the same time, 1 to 64 (4)
+      --html HTML          show this markup; the URL sets its address
+      --json               wrap results in JSON that tells more about the page
+      --timings            tell how long parts took, in microseconds
 
-/// What to read from a page.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Output {
-    /// The markup.
-    Html,
-    /// Markdown.
-    Markdown,
-    /// Plain text.
-    Text,
-    /// Links as JSON.
-    Links,
-    /// Metadata as JSON.
-    Metadata,
-    /// Tables.
-    Tables,
-    /// The fields of a specification.
-    Fields,
-}
+Reading:
+      --selector CSS       only the first element that matches
+      --main-only          only the main content
+      --no-links           leave out where links go in Markdown
+      --no-images          leave out images in Markdown
+      --spec JSON          extract: selectors by field name
+      --script JS          eval: the program
+      --format FORMAT      png or jpeg, json or csv
+      --outputs LIST       render: screenshot,markdown,html,text,data
+
+Pictures:
+      --viewport WxH       the size of the window (1280x720)
+      --width, --height N  one side of it
+      --scale N            dots for each pixel (1)
+      --full-page          all of the page
+      --quality N          of a JPEG, 1 to 100 (80)
+      --transparent        keep what is behind the page transparent
+      --animations HOW     finish (default) or run
+      --dark               prefer dark pages
+
+Waiting:
+      --wait-until WHEN    settled (default), load, domcontentloaded,
+                           networkidle0 or networkidle2
+      --wait-for CSS       an element
+      --wait-function JS   an expression that becomes true
+      --delay-ms MS        let more time pass
+      --settle-ms MS       how long a loaded page may go on (5000)
+      --timeout MS         give up after this time (30000)
+      --actions JSON       what to do before the page is read
+
+Network:
+  -H, --header 'N: V'      send a header (repeatable)
+  -b, --cookie N=V         send a cookie (repeatable)
+      --cookie-jar FILE    keep cookies in a file
+  -A, --user-agent TEXT    the User-Agent header
+      --language LIST      the Accept-Language header
+      --proxy URL          HTTP, HTTPS or SOCKS5 proxy
+      --no-proxy HOSTS     hosts that skip the proxy, separated by commas
+      --insecure           accept any certificate
+      --no-javascript      do not run scripts
+      --block KIND         image, font, style, script or media (repeatable)
+      --clock-ms MS        the date pages see, since 1970
+      --seed TEXT          what random numbers follow from
+";
 
 /// What to do.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -69,8 +83,8 @@ pub enum Command {
     Help,
     /// Print the version.
     Version,
-    /// Read pages.
-    Read(Output),
+    /// Read something from pages, or all that the options name.
+    Read(Option<Output>),
 }
 
 /// The parsed command line.
@@ -84,52 +98,94 @@ pub struct Arguments {
     pub output: Option<String>,
     /// How many pages to read at the same time.
     pub concurrency: usize,
-    /// Markup to read instead of fetching.
-    pub html: Option<String>,
-    /// The element to read.
-    pub selector: Option<String>,
-    /// The fields to extract.
-    pub spec: Option<Json>,
-    /// Whether tables are written as CSV.
-    pub csv: bool,
-    /// Whether to read only the main content.
-    pub main_only: bool,
-    /// Whether Markdown has link addresses.
-    pub links: bool,
-    /// Whether Markdown has images.
-    pub images: bool,
-    /// When to give up on a page.
-    pub timeout: Duration,
-    /// Headers to send.
-    pub headers: Vec<(String, String)>,
-    /// Cookies to send.
-    pub cookies: Vec<(String, String)>,
-    /// The `User-Agent` header.
-    pub user_agent: String,
-    /// The `Accept-Language` header.
-    pub language: String,
-    /// The proxy.
-    pub proxy: Option<Arc<Proxy>>,
-    /// Whether any certificate is accepted.
-    pub insecure: bool,
+    /// The file for cookies.
+    pub jar: Option<String>,
+    /// The rest, as a job for the HTTP service.
+    pub job: Json,
 }
 
-/// The `User-Agent` header unless another is given.
-const USER_AGENT: &str = concat!(
-    "Mozilla/5.0 (X11; Linux x86_64) sensus/",
-    env!("CARGO_PKG_VERSION")
-);
+/// How the value of an option is read.
+enum Takes {
+    /// There is none; it is this one.
+    Fixed(bool),
+    /// Text.
+    Text,
+    /// A number.
+    Number,
+    /// JSON.
+    Json,
+    /// One of several.
+    List,
+    /// A name and a value with this between them.
+    Pair(char),
+}
+
+/// The options that are fields of a job.
+const FIELDS: &[(&str, &str, Takes)] = &[
+    ("--html", "html", Takes::Text),
+    ("--json", "json", Takes::Fixed(true)),
+    ("--timings", "timings", Takes::Fixed(true)),
+    ("--selector", "selector", Takes::Text),
+    ("--main-only", "main_only", Takes::Fixed(true)),
+    ("--no-links", "links", Takes::Fixed(false)),
+    ("--no-images", "images", Takes::Fixed(false)),
+    ("--spec", "spec", Takes::Json),
+    ("--script", "script", Takes::Text),
+    ("--format", "format", Takes::Text),
+    ("--outputs", "outputs", Takes::Text),
+    ("--width", "width", Takes::Number),
+    ("--height", "height", Takes::Number),
+    ("--scale", "scale", Takes::Number),
+    ("--full-page", "full_page", Takes::Fixed(true)),
+    ("--quality", "quality", Takes::Number),
+    ("--transparent", "transparent", Takes::Fixed(true)),
+    ("--animations", "animations", Takes::Text),
+    ("--dark", "dark", Takes::Fixed(true)),
+    ("--wait-until", "wait_until", Takes::Text),
+    ("--wait-for", "wait_for", Takes::Text),
+    ("--wait-selector", "wait_for", Takes::Text),
+    ("--wait-function", "wait_function", Takes::Text),
+    ("--delay-ms", "delay_ms", Takes::Number),
+    ("--advance-ms", "advance_ms", Takes::Number),
+    ("--settle-ms", "settle_ms", Takes::Number),
+    ("--timeout", "timeout_ms", Takes::Number),
+    ("--timeout-ms", "timeout_ms", Takes::Number),
+    ("--actions", "actions", Takes::Json),
+    ("-H", "headers", Takes::Pair(':')),
+    ("--header", "headers", Takes::Pair(':')),
+    ("-b", "cookies", Takes::Pair('=')),
+    ("--cookie", "cookies", Takes::Pair('=')),
+    ("-A", "user_agent", Takes::Text),
+    ("--user-agent", "user_agent", Takes::Text),
+    ("--language", "language", Takes::Text),
+    ("--proxy", "proxy", Takes::Text),
+    ("--no-proxy", "no_proxy", Takes::Text),
+    ("--insecure", "insecure", Takes::Fixed(true)),
+    ("--no-javascript", "javascript", Takes::Fixed(false)),
+    ("--no-js", "javascript", Takes::Fixed(false)),
+    ("--block", "block", Takes::List),
+    ("--clock-ms", "clock_ms", Takes::Number),
+    ("--seed", "seed", Takes::Text),
+];
 
 /// Creates a failure about the command line.
 fn usage(message: impl Into<String>) -> Failure {
     Failure::new("bad_request", message)
 }
 
-/// Splits a text in two at a separator and trims both parts.
-fn pair(text: &str, separator: char) -> Option<(String, String)> {
+/// Adds a name and value to a text of the form that takes.
+fn add_pair(job: &mut Json, field: &str, text: &str, separator: char) -> Option<()> {
     let (name, value) = text.split_once(separator)?;
-    let name = name.trim();
-    (!name.is_empty()).then(|| (name.to_owned(), value.trim().to_owned()))
+    let (name, value) = (name.trim(), value.trim());
+    let mut all = match job.get(field) {
+        Json::Null => Json::Array(Vec::new()),
+        known => known.clone(),
+    };
+    if let Json::Array(items) = &mut all {
+        items.push(json::object! { "name": name, "value": value });
+    }
+    job.set(field, all);
+    (!name.is_empty()).then_some(())
 }
 
 impl Arguments {
@@ -144,36 +200,20 @@ impl Arguments {
         let command = match command.as_str() {
             "help" | "--help" | "-h" => Command::Help,
             "version" | "--version" | "-V" => Command::Version,
-            "html" => Command::Read(Output::Html),
-            "markdown" => Command::Read(Output::Markdown),
-            "text" => Command::Read(Output::Text),
-            "links" => Command::Read(Output::Links),
-            "metadata" => Command::Read(Output::Metadata),
-            "tables" => Command::Read(Output::Tables),
-            "extract" => Command::Read(Output::Fields),
-            other => return Err(usage(format!("unknown command {other}"))),
+            "render" => Command::Read(None),
+            other => match Output::named(other) {
+                Some(output) => Command::Read(Some(output)),
+                None => return Err(usage(format!("unknown command {other}"))),
+            },
         };
         let mut arguments = Arguments {
             command,
             pages: Vec::new(),
             output: None,
             concurrency: 4,
-            html: None,
-            selector: None,
-            spec: None,
-            csv: false,
-            main_only: false,
-            links: true,
-            images: true,
-            timeout: Duration::from_secs(30),
-            headers: Vec::new(),
-            cookies: Vec::new(),
-            user_agent: USER_AGENT.into(),
-            language: "en-US,en;q=0.9".into(),
-            proxy: None,
-            insecure: false,
+            jar: None,
+            job: Json::Object(Vec::new()),
         };
-        let mut bypass = Vec::new();
         let mut only_pages = false;
         while let Some(word) = words.next() {
             if only_pages || !word.starts_with('-') || word == "-" {
@@ -197,67 +237,68 @@ impl Arguments {
                     .ok_or_else(|| usage(format!("{option} needs a value")))
             };
             let bad = |what: &str| usage(format!("{option}: {what}"));
-            match option.as_str() {
-                "-h" | "--help" => arguments.command = Command::Help,
-                "-o" | "--output" => arguments.output = Some(value()?).filter(|path| path != "-"),
-                "-j" | "--concurrency" => {
-                    let count = value()?
-                        .parse()
-                        .ok()
-                        .filter(|count| (1..=64).contains(count));
-                    arguments.concurrency = count.ok_or_else(|| bad("needs 1 to 64"))?;
+            let field = FIELDS.iter().find(|(name, ..)| *name == option);
+            if let Some((_, field, takes)) = field {
+                let made = match takes {
+                    Takes::Fixed(flag) => Json::from(*flag),
+                    Takes::Text => value()?.into(),
+                    Takes::Number => {
+                        let number: Option<f64> = value()?.parse().ok();
+                        number.ok_or_else(|| bad("needs a number"))?.into()
+                    }
+                    Takes::Json => {
+                        Json::parse(&value()?).map_err(|error| bad(&error.to_string()))?
+                    }
+                    Takes::List => {
+                        let mut items = arguments.job.get(field).items().to_vec();
+                        items.extend(value()?.split(',').map(Json::from));
+                        Json::Array(items)
+                    }
+                    Takes::Pair(separator) => {
+                        let text = value()?;
+                        add_pair(&mut arguments.job, field, &text, *separator)
+                            .ok_or_else(|| bad(&format!("needs name{separator}value")))?;
+                        continue;
+                    }
+                };
+                arguments.job.set(field, made);
+            } else {
+                match option.as_str() {
+                    "-h" | "--help" => arguments.command = Command::Help,
+                    "-o" | "--output" => {
+                        let path = value()?;
+                        let end = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+                        if ["jpg", "jpeg"].contains(&end.as_str())
+                            && arguments.job.get("format").is_null()
+                        {
+                            arguments.job.set("format", "jpeg");
+                        }
+                        arguments.output = Some(path).filter(|path| path != "-");
+                    }
+                    "-j" | "--concurrency" => {
+                        let count = value()?.parse().ok();
+                        let count = count.filter(|count| (1..=64).contains(count));
+                        arguments.concurrency = count.ok_or_else(|| bad("needs 1 to 64"))?;
+                    }
+                    "--viewport" => {
+                        let text = value()?;
+                        let sides = text.split_once('x').and_then(|(wide, high)| {
+                            Some((wide.parse::<f64>().ok()?, high.parse::<f64>().ok()?))
+                        });
+                        let (wide, high) = sides.ok_or_else(|| bad("needs WIDTHxHEIGHT"))?;
+                        arguments.job.set("width", wide);
+                        arguments.job.set("height", high);
+                    }
+                    "--cookie-jar" => arguments.jar = Some(value()?),
+                    _ => return Err(usage(format!("unknown option {option}"))),
                 }
-                "--html" => arguments.html = Some(value()?),
-                "--selector" => arguments.selector = Some(value()?),
-                "--spec" => {
-                    let spec = Json::parse(&value()?).map_err(|error| bad(&error.to_string()))?;
-                    arguments.spec = Some(spec);
-                }
-                "--format" => {
-                    arguments.csv = match value()?.as_str() {
-                        "csv" => true,
-                        "json" => false,
-                        _ => return Err(bad("needs json or csv")),
-                    };
-                }
-                "--main-only" => arguments.main_only = true,
-                "--no-links" => arguments.links = false,
-                "--no-images" => arguments.images = false,
-                "--timeout" | "--timeout-ms" => {
-                    let time = value()?.parse().ok().filter(|time| *time > 0);
-                    let time = time.ok_or_else(|| bad("needs milliseconds"))?;
-                    arguments.timeout = Duration::from_millis(time);
-                }
-                "-H" | "--header" => {
-                    let header = pair(&value()?, ':').ok_or_else(|| bad("needs 'name: value'"))?;
-                    arguments.headers.push(header);
-                }
-                "--cookie" => {
-                    let cookie = pair(&value()?, '=').ok_or_else(|| bad("needs name=value"))?;
-                    arguments.cookies.push(cookie);
-                }
-                "-A" | "--user-agent" => arguments.user_agent = value()?,
-                "--language" => arguments.language = value()?,
-                "--proxy" => {
-                    let proxy = Proxy::parse(&value()?).ok_or_else(|| bad("needs a proxy URL"))?;
-                    arguments.proxy = Some(Arc::new(proxy));
-                }
-                "--no-proxy" => bypass = value()?.split(',').map(str::to_owned).collect(),
-                "--insecure" => arguments.insecure = true,
-                _ => return Err(usage(format!("unknown option {option}"))),
             }
             if given.is_some() {
                 return Err(bad("takes no value"));
             }
         }
-        if let Some(proxy) = &mut arguments.proxy {
-            Arc::make_mut(proxy).bypass = bypass;
-        }
-        if arguments.command == Command::Read(Output::Fields) && arguments.spec.is_none() {
-            return Err(usage("extract needs --spec"));
-        }
         if arguments.pages.is_empty() && matches!(arguments.command, Command::Read(_)) {
-            if arguments.html.is_none() {
+            if arguments.job.get("html").is_null() {
                 return Err(usage("needs a URL or --html"));
             }
             arguments.pages.push("about:blank".into());
@@ -278,12 +319,13 @@ mod tests {
 
     #[test]
     fn options_take_values_in_both_forms() {
-        let arguments = parse("markdown a -j 2 --selector=h1 --no-links b").unwrap();
-        assert_eq!(arguments.command, Command::Read(Output::Markdown));
+        let arguments =
+            parse("markdown a -j 2 --selector=h1 --no-links b -H a:b --cookie c=d").unwrap();
+        assert_eq!(arguments.command, Command::Read(Some(Output::Markdown)));
         assert_eq!(arguments.pages, ["a", "b"]);
         assert_eq!(arguments.concurrency, 2);
-        assert_eq!(arguments.selector.as_deref(), Some("h1"));
-        assert!(!arguments.links && arguments.images);
+        let wanted = r#"{"selector":"h1","links":false,"headers":[{"name":"a","value":"b"}],"cookies":[{"name":"c","value":"d"}]}"#;
+        assert_eq!(arguments.job.to_string(), wanted);
     }
 
     #[test]

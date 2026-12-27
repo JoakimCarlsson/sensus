@@ -71,7 +71,7 @@ fn settings(is_done: Arc<AtomicBool>) -> Settings {
             is_report.then(|| {
                 let kind = ("Content-Type".to_owned(), "text/javascript".to_owned());
                 let body = REPORT.as_bytes().to_vec();
-                Response::new(request.url.clone(), 200, vec![kind], body)
+                Ok(Response::new(request.url.clone(), 200, vec![kind], body))
             })
         })),
     }

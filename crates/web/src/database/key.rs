@@ -141,10 +141,7 @@ fn read_in(web: &Web, value: Value, around: &mut Vec<Obj>) -> Result<Option<Key>
     if let Some((buffer, _, _)) = web.bytes_of(value) {
         let buffer = buffer.data::<BufferData>();
         let is_there = buffer.is_some_and(|buffer| buffer.block.borrow().is_some());
-        return Ok(web
-            .copy_bytes(value)
-            .filter(|_| is_there)
-            .map(Key::Binary));
+        return Ok(web.copy_bytes(value).filter(|_| is_there).map(Key::Binary));
     }
     if object.kind() != Kind::Array || around.contains(&object) {
         return Ok(None);
@@ -496,8 +493,10 @@ fn make(web: &Web, lower: Option<(Value, bool)>, upper: Option<(Value, bool)>) -
         lower: read(lower)?,
         upper: read(upper)?,
     };
-    if let (Bound::Included(low) | Bound::Excluded(low), Bound::Included(high) | Bound::Excluded(high)) =
-        (&range.lower, &range.upper)
+    if let (
+        Bound::Included(low) | Bound::Excluded(low),
+        Bound::Included(high) | Bound::Excluded(high),
+    ) = (&range.lower, &range.upper)
     {
         let is_open = !matches!(
             (&range.lower, &range.upper),

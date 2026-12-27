@@ -26,7 +26,7 @@ const STACK_SIZE: usize = 8 * 1024 * 1024;
 /// What is written to the console, by level.
 type Console = Arc<dyn Fn(&str, &str) + Send + Sync>;
 /// Answers requests before the network is asked.
-type Answer = Arc<dyn Fn(&Request) -> Option<Response> + Send + Sync>;
+type Answer = Arc<dyn Fn(&Request) -> Option<Outcome> + Send + Sync>;
 
 /// What a page is made with.
 #[derive(Clone)]
@@ -718,8 +718,8 @@ impl Loader {
     /// Asks for something, whatever tools think of it.
     fn start(&self, ticket: u32, request: Request) {
         let given = self.settings.answer.as_ref();
-        if let Some(response) = given.and_then(|answer| answer(&request)) {
-            let delivery = Delivery::Outcome(Ok(response));
+        if let Some(outcome) = given.and_then(|answer| answer(&request)) {
+            let delivery = Delivery::Outcome(outcome);
             self.ready.borrow_mut().push_back((ticket, delivery));
             return;
         }

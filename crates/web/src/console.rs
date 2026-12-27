@@ -6,6 +6,7 @@ use js::value::{Result, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::Instant;
+use time::clock;
 
 /// What a page counts and measures with the console, by label.
 #[derive(Default)]
@@ -54,7 +55,7 @@ fn show_timer(web: &Web, args: &[Value], is_over: bool) -> Result {
     let Some(started) = started else {
         return warn(web, &format!("Timer '{label}' does not exist"));
     };
-    let time = started.elapsed().as_secs_f64() * 1000.0;
+    let time = clock::since(started).as_secs_f64() * 1000.0;
     let mut list = vec![web.text(&format!("{label}: {time} ms"))];
     list.extend(args.iter().skip(1).copied());
     log(web, if is_over { "timeEnd" } else { "log" }, &list)
@@ -117,7 +118,7 @@ pub const CLASSES: &[Class] = &[(
             let label = label(web, args);
             let mut timers = web.scope().counters.timers.borrow_mut();
             let is_new = !timers.contains_key(&label);
-            timers.entry(label.clone()).or_insert_with(Instant::now);
+            timers.entry(label.clone()).or_insert_with(clock::now);
             drop(timers);
             match is_new {
                 true => Ok(Value::UNDEFINED),

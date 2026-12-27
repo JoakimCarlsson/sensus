@@ -1,6 +1,7 @@
 //! Dates, calendars, durations and time zones.
 
 pub mod calendar;
+pub mod clock;
 pub mod duration;
 pub mod instant;
 pub mod parse;

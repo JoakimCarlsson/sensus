@@ -121,6 +121,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "job"
+version = "0.1.0"
+dependencies = [
+ "css",
+ "dom",
+ "extract",
+ "html",
+ "image",
+ "js",
+ "json",
+ "net",
+ "page",
+ "time",
+ "url",
+ "web",
+]
+
+[[package]]
 name = "js"
 version = "0.1.0"
 dependencies = [
@@ -262,17 +280,13 @@ dependencies = [
 name = "sensus"
 version = "0.1.0"
 dependencies = [
- "css",
  "devtools",
- "dom",
- "encoding",
- "extract",
- "gc",
- "html",
+ "job",
  "json",
  "net",
  "page",
  "url",
+ "web",
 ]
 
 [[package]]

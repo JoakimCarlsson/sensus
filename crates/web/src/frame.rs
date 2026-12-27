@@ -10,6 +10,7 @@ use js::object::Obj;
 use js::value::Value;
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
+use time::clock;
 
 /// How many pictures there are in a second.
 const RATE: u64 = 60;
@@ -48,15 +49,22 @@ unsafe impl Trace for DeadlineData {
 }
 
 impl Web {
+    /// Reports whether programs wait for the next picture.
+    pub fn wants_frames(&self) -> bool {
+        let globals = self.roots.globals.borrow();
+        let mut scopes = globals.iter().filter_map(|global| self.scope_of(*global));
+        scopes.any(|scope| !scope.callbacks.waiting.borrow().is_empty())
+    }
+
     /// Makes sure that there is a next picture.
     pub fn want_frame(&self) {
         if self.is_frame_due.replace(true) {
             return;
         }
         let step = 1_000_000_000 / RATE;
-        let passed = self.started.elapsed().as_nanos() as u64;
+        let passed = clock::since(self.started).as_nanos() as u64;
         let wait = Duration::from_nanos(step - passed % step);
-        self.queue_timer(wait, 0, Vec::new(), |web, _| {
+        self.queue_timer(wait, crate::task::FRAME, Vec::new(), |web, _| {
             web.is_frame_due.set(false);
             web.run_frame();
         });
@@ -108,7 +116,7 @@ impl Web {
 /// Runs a function when there is nothing else to do.
 fn queue_idle(web: &Web, this: Obj, function: Value, timeout: f64) -> u32 {
     let holder = web.new_array(&[function]);
-    let since = Instant::now();
+    let since = clock::now();
     web.queue_timer(
         Duration::from_millis(1),
         0,
@@ -120,7 +128,7 @@ fn queue_idle(web: &Web, this: Obj, function: Value, timeout: f64) -> u32 {
                 return;
             };
             web.enter(scope.realm(), || {
-                let now = Instant::now();
+                let now = clock::now();
                 let end = web.next_task().map_or(IDLE, |wait| wait.min(IDLE));
                 let is_late = timeout > 0.0
                     && (now - since).as_secs_f64() * 1000.0 >= timeout
@@ -180,7 +188,7 @@ pub const CLASSES: &[Class] = &[
         &[
             call("timeRemaining", |_, this, _| {
                 let own = data::<DeadlineData>(&this).expect("the interface was checked");
-                let left = own.end.saturating_duration_since(Instant::now());
+                let left = own.end.saturating_duration_since(clock::now());
                 Ok((left.as_secs_f64() * 1000.0).into())
             }),
             call("didTimeout", |_, this, _| {

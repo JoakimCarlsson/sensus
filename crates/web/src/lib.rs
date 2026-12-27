@@ -46,6 +46,7 @@ pub mod info;
 pub mod input;
 pub mod integrity;
 pub mod iterate;
+pub mod keyboard;
 pub mod keys;
 pub mod lifecycle;
 pub mod markup;

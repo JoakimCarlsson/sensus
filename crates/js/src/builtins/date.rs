@@ -5,7 +5,6 @@ use crate::shape::Attributes;
 use crate::value::{Kind, Result, Value};
 use crate::vm::{Args, ErrorKind, Hint, Proto, Vm};
 use std::cell::Cell;
-use std::time::SystemTime;
 use time::{civil_from_days, days_from_civil, weekday};
 
 /// Milliseconds of a day.
@@ -107,8 +106,7 @@ fn year_text(year: f64) -> String {
 impl Vm {
     /// Returns the current time in milliseconds since 1970.
     pub fn now(&self) -> f64 {
-        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-        now.map_or(0.0, |now| now.as_millis() as f64)
+        time::clock::date().as_millis() as f64
     }
 
     /// Makes a date.

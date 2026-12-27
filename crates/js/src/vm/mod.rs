@@ -524,6 +524,12 @@ impl Vm {
         self.interrupt.load(Ordering::Relaxed)
     }
 
+    /// Lets random numbers follow from a number.
+    pub fn seed_random(&self, seed: u64) {
+        let mixed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.random.set([mixed ^ (mixed >> 29), seed | 1]);
+    }
+
     /// Returns a random number from 0 to below 1.
     pub fn random(&self) -> f64 {
         let [a, b] = self.random.get();

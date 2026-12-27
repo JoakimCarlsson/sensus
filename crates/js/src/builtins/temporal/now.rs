@@ -5,15 +5,13 @@ use crate::object::Obj;
 use crate::shape::Attributes;
 use crate::value::Result;
 use crate::vm::{Args, Vm};
-use std::time::SystemTime;
 use time::calendar::Calendar;
 use time::instant::TimeZone;
 use time::plain::DateTime;
 
 /// Returns the nanoseconds since 1970.
 fn nanoseconds() -> i128 {
-    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-    now.map_or(0, |now| now.as_nanos() as i128)
+    time::clock::date().as_nanos() as i128
 }
 
 /// Returns the time zone given to a function, or the local one.

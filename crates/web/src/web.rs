@@ -22,6 +22,7 @@ use std::ops::Deref;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
+use time::clock;
 use url::Url;
 
 /// The interface of windows.
@@ -367,7 +368,7 @@ impl Web {
             import_maps: RefCell::default(),
             is_frame_due: Cell::new(false),
             is_online: Cell::new(true),
-            started: Instant::now(),
+            started: clock::now(),
             device: Cell::default(),
             is_writing_style: Cell::new(false),
             turn: Cell::new(1),
@@ -413,7 +414,7 @@ impl Web {
                     is_isolated: Cell::new(false),
                     classes: Classes::default(),
                     realm: Cell::new(None),
-                    started: Instant::now(),
+                    started: clock::now(),
                     origin_time: crate::files::wall_time(),
                     window,
                     worker,
@@ -441,6 +442,19 @@ impl Web {
         global.set_lazy(true);
         self.state.realm.set(before.or(Some(realm)));
         global
+    }
+
+    /// Keeps a cell alive until [`Web::release`].
+    pub fn keep(&self, cell: AnyGc) {
+        self.roots.others.borrow_mut().push(cell);
+    }
+
+    /// Does not keep a cell alive anymore.
+    pub fn release(&self, cell: AnyGc) {
+        let mut others = self.roots.others.borrow_mut();
+        if let Some(at) = others.iter().position(|own| *own == cell) {
+            others.swap_remove(at);
+        }
     }
 
     /// Returns a number that was not used before.
@@ -581,7 +595,7 @@ impl Web {
 
     /// Returns milliseconds since the current global was made.
     pub fn now(&self) -> f64 {
-        let passed = self.scope().started.elapsed();
+        let passed = clock::since(self.scope().started);
         (passed.as_nanos() / 5_000) as f64 / 200.0
     }
 

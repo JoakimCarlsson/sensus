@@ -126,8 +126,7 @@ impl Web {
 
 /// Returns the milliseconds since 1970.
 pub fn wall_time() -> f64 {
-    let since = std::time::SystemTime::UNIX_EPOCH.elapsed();
-    since.unwrap_or_default().as_millis() as f64
+    time::clock::date().as_millis() as f64
 }
 
 /// Joins the parts a program gives.

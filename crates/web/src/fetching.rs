@@ -1183,6 +1183,16 @@ impl Web {
         }
     }
 
+    /// Returns how many requests are under way whose answer the page can see.
+    pub fn count_requests(&self) -> usize {
+        let fetches = self.roots.fetches.borrow();
+        let matters = |waiting: &&Waiting| {
+            !["Ping", "EventSource"].contains(&waiting.request.api)
+                && waiting.request.destination != "report"
+        };
+        fetches.values().filter(matters).count()
+    }
+
     /// Reports whether something may come without a task for it.
     pub fn is_waiting(&self) -> bool {
         self.is_fetching() || self.has_busy_workers()

@@ -61,3 +61,24 @@ impl From<net::Error> for Failure {
         Failure::new(code, error.to_string())
     }
 }
+
+impl Failure {
+    /// Creates a failure from the name Chrome gives an error of the network.
+    pub fn from_name(name: &str, address: &str) -> Self {
+        let has = |parts: &[&str]| parts.iter().any(|part| name.contains(part));
+        let code = if has(&["NAME_NOT_RESOLVED"]) {
+            "dns_failed"
+        } else if has(&["TIMED_OUT"]) {
+            "timeout"
+        } else if has(&["CERT", "SSL"]) {
+            "tls_failed"
+        } else if has(&["PROXY", "TUNNEL"]) {
+            "proxy_failed"
+        } else if has(&["CONNECTION", "ADDRESS"]) {
+            "connect_failed"
+        } else {
+            "load_failed"
+        };
+        Failure::new(code, format!("{address}: {name}"))
+    }
+}

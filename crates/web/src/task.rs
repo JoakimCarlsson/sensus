@@ -5,6 +5,10 @@ use gc::{AnyGc, Marker, Trace};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
+use time::clock;
+
+/// The number of the timer for the next picture.
+pub const FRAME: u32 = u32::MAX;
 
 /// What a task does. It is given what it holds on to.
 type Work = Box<dyn FnOnce(&Web, &[AnyGc])>;
@@ -46,7 +50,7 @@ impl Tasks {
         let mut timers = self.timers.borrow_mut();
         let since = ready.front().map(|task| task.since);
         if let Some(first) = timers.first_entry()
-            && first.key().0 <= since.unwrap_or_else(Instant::now)
+            && first.key().0 <= since.unwrap_or_else(clock::now)
         {
             return Some(first.remove().task);
         }
@@ -82,7 +86,7 @@ impl Web {
         self.roots.tasks.ready.borrow_mut().push_back(Task {
             held,
             work,
-            since: Instant::now(),
+            since: clock::now(),
         });
     }
 
@@ -103,12 +107,12 @@ impl Web {
             task: Task {
                 held,
                 work: Box::new(work),
-                since: Instant::now(),
+                since: clock::now(),
             },
             number,
         };
         let mut timers = tasks.timers.borrow_mut();
-        timers.insert((Instant::now() + delay, order), timer);
+        timers.insert((clock::now() + delay, order), timer);
         number
     }
 
@@ -134,6 +138,22 @@ impl Web {
         true
     }
 
+    /// Returns how long to wait for the next task that is more than another
+    /// picture of a page whose programs do not ask for one, or nothing if there
+    /// is none.
+    pub fn next_work(&self) -> Option<Duration> {
+        if self.wants_frames() {
+            return self.next_task();
+        }
+        let tasks = &self.roots.tasks;
+        if !tasks.ready.borrow().is_empty() {
+            return Some(Duration::ZERO);
+        }
+        let timers = tasks.timers.borrow();
+        let next = timers.iter().find(|(_, timer)| timer.number != FRAME);
+        Some(next?.0.0.saturating_duration_since(clock::now()))
+    }
+
     /// Returns how long to wait for the next task, or nothing if there is none.
     pub fn next_task(&self) -> Option<Duration> {
         let tasks = &self.roots.tasks;
@@ -142,6 +162,6 @@ impl Web {
         }
         let timers = tasks.timers.borrow();
         let (time, _) = timers.first_key_value()?.0;
-        Some(time.saturating_duration_since(Instant::now()))
+        Some(time.saturating_duration_since(clock::now()))
     }
 }

@@ -19,6 +19,7 @@ use js::object::Obj;
 use js::value::{Result, Value};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use time::clock;
 use url::Url;
 
 /// How far a document is loaded.
@@ -326,7 +327,7 @@ impl Web {
         let scope = self.global_for(document).and_then(|own| self.scope_of(own));
         if let (Some(info), Some(scope)) = (info(document), scope) {
             let mut moments = info.moments.get();
-            moments[number] = scope.started.elapsed().as_secs_f64() * 1000.0;
+            moments[number] = clock::since(scope.started).as_secs_f64() * 1000.0;
             info.moments.set(moments);
         }
     }

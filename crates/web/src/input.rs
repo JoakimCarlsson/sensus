@@ -19,6 +19,7 @@ use gc::{Marker, Trace};
 use js::object::Obj;
 use js::value::Value;
 use std::cell::{Cell, RefCell};
+use time::clock;
 
 /// How far the mouse moves before something is dragged.
 const DRAG_DISTANCE: f64 = 3.0;
@@ -837,7 +838,7 @@ impl Web {
     /// Notes that the user did something, which lets the page open things.
     pub fn activate(&self) {
         let hand = &self.roots.hand;
-        hand.activated.set(Some(std::time::Instant::now()));
+        hand.activated.set(Some(clock::now()));
         hand.was_active.set(true);
     }
 
@@ -849,7 +850,7 @@ impl Web {
     /// Reports whether the user did something short ago.
     fn is_activated(&self) -> bool {
         let last = self.roots.hand.activated.get();
-        last.is_some_and(|last| last.elapsed() < ACTIVATION)
+        last.is_some_and(|last| clock::since(last) < ACTIVATION)
     }
 
     /// Uses up that the user did something short ago. Returns whether so.
