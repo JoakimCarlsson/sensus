@@ -79,6 +79,82 @@ values! {
     }
 }
 
+values! {
+    /// How lines can be broken at a character.
+    LineClass {
+        XX "XX", AI "AI", AK "AK", AL "AL", AP "AP", AS "AS", B2 "B2", BA "BA", BB "BB",
+        BK "BK", CB "CB", CJ "CJ", CL "CL", CM "CM", CP "CP", CR "CR", EB "EB", EM "EM",
+        EX "EX", GL "GL", H2 "H2", H3 "H3", HH "HH", HL "HL", HY "HY", ID "ID", IN "IN",
+        IS "IS", JL "JL", JT "JT", JV "JV", LF "LF", NL "NL", NS "NS", NU "NU", OP "OP",
+        PO "PO", PR "PR", QU "QU", RI "RI", SA "SA", SG "SG", SP "SP", SY "SY", VF "VF",
+        VI "VI", WJ "WJ", ZW "ZW", ZWJ "ZWJ",
+    }
+}
+
+values! {
+    /// How a character stands in vertical text.
+    Orientation {
+        Rotated "R", Upright "U", TransformedUpright "Tu", TransformedRotated "Tr",
+    }
+}
+
+values! {
+    /// How a character takes part in what readers see as one.
+    GraphemeClass {
+        Other "XX", CR "CR", LF "LF", Control "CN", Extend "EX", ZWJ "ZWJ", RegionalIndicator "RI",
+        Prepend "PP", SpacingMark "SM", L "L", V "V", T "T", LV "LV", LVT "LVT",
+    }
+}
+
+values! {
+    /// How a character takes part in words.
+    WordClass {
+        Other "XX", CR "CR", LF "LF", Newline "NL", Extend "Extend", ZWJ "ZWJ", Format "FO",
+        Katakana "KA", HebrewLetter "HL", ALetter "LE", SingleQuote "SQ", DoubleQuote "DQ",
+        MidNumLet "MB", MidLetter "ML", MidNum "MN", Numeric "NU", ExtendNumLet "EX",
+        WSegSpace "WSegSpace", RegionalIndicator "RI",
+    }
+}
+
+values! {
+    /// How a character takes part in sentences.
+    SentenceClass {
+        Other "XX", CR "CR", LF "LF", Extend "EX", Sep "SE", Format "FO", Sp "SP", Lower "LO",
+        Upper "UP", OLetter "LE", Numeric "NU", ATerm "AT", SContinue "SC", STerm "ST", Close "CL",
+    }
+}
+
+values! {
+    /// How a character takes part in conjuncts of Indic scripts.
+    Conjunct {
+        None "None", Linker "Linker", Consonant "Consonant", Extend "Extend",
+    }
+}
+
+/// The script a character belongs to.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Script(u8);
+
+impl Script {
+    /// Of unassigned characters.
+    pub const UNKNOWN: Script = Script(0);
+    /// Of characters used with several scripts.
+    pub const COMMON: Script = Script(1);
+    /// Of marks, which take the script of what they are on.
+    pub const INHERITED: Script = Script(2);
+
+    /// Returns the four letters of the script, such as `Latn`.
+    pub fn code(self) -> &'static str {
+        let at = usize::from(self.0) * 5;
+        &include_str!("data/scripts.txt")[at..at + 4]
+    }
+
+    /// Reports whether text around it tells the script.
+    pub fn is_open(self) -> bool {
+        self.0 < 3
+    }
+}
+
 impl Category {
     /// Reports whether this is one of the categories of marks.
     pub fn is_mark(self) -> bool {
@@ -102,6 +178,83 @@ pub fn bidi_class(c: char) -> BidiClass {
 /// Returns the joining type of a character.
 pub fn joining_type(c: char) -> JoiningType {
     JoiningType::ALL[usize::from(lookup(include_bytes!("data/joining.bin"), c))]
+}
+
+/// Returns how lines can be broken at a character.
+pub fn line_class(c: char) -> LineClass {
+    LineClass::ALL[usize::from(lookup(include_bytes!("data/line.bin"), c))]
+}
+
+/// Returns how a character stands in vertical text.
+pub fn orientation(c: char) -> Orientation {
+    Orientation::ALL[usize::from(lookup(include_bytes!("data/vertical.bin"), c))]
+}
+
+/// Returns how a character takes part in what readers see as one.
+pub fn grapheme_class(c: char) -> GraphemeClass {
+    GraphemeClass::ALL[usize::from(lookup(include_bytes!("data/grapheme.bin"), c))]
+}
+
+/// Returns how a character takes part in words.
+pub fn word_class(c: char) -> WordClass {
+    WordClass::ALL[usize::from(lookup(include_bytes!("data/word.bin"), c))]
+}
+
+/// Returns how a character takes part in sentences.
+pub fn sentence_class(c: char) -> SentenceClass {
+    SentenceClass::ALL[usize::from(lookup(include_bytes!("data/sentence.bin"), c))]
+}
+
+/// Returns how a character takes part in conjuncts.
+pub fn conjunct(c: char) -> Conjunct {
+    Conjunct::ALL[usize::from(lookup(include_bytes!("data/conjunct.bin"), c))]
+}
+
+/// Returns the script of a character.
+pub fn script(c: char) -> Script {
+    if c.is_ascii() {
+        let is_letter = c.is_ascii_alphabetic();
+        return if is_letter {
+            Script(lookup(include_bytes!("data/script.bin"), 'a'))
+        } else {
+            Script::COMMON
+        };
+    }
+    Script(lookup(include_bytes!("data/script.bin"), c))
+}
+
+/// Reports whether a character is as wide as an ideograph, or half as wide
+/// but used with them.
+pub fn is_east_asian(c: char) -> bool {
+    c >= '\u{1100}' && lookup(include_bytes!("data/wide.bin"), c) != 0
+}
+
+/// Reports whether a character is a picture or is kept for one.
+pub fn is_pictographic(c: char) -> bool {
+    c >= '\u{a9}' && lookup(include_bytes!("data/pictures.bin"), c) & 1 != 0
+}
+
+/// Reports whether a character is shown as a coloured picture by default.
+pub fn is_emoji_presentation(c: char) -> bool {
+    c >= '\u{231a}' && lookup(include_bytes!("data/pictures.bin"), c) & 2 != 0
+}
+
+/// Finds a character in a table of pairs.
+fn partner(table: &[u8], c: char) -> Option<u32> {
+    let wanted = u32::from(c);
+    let at = last_not_above(table.len() / 8, wanted, |at| word(table, at * 2));
+    (word(table, at * 2) == wanted).then(|| word(table, at * 2 + 1))
+}
+
+/// Returns the mirror image of a character, if there is one.
+pub fn mirrored(c: char) -> Option<char> {
+    partner(include_bytes!("data/mirror.bin"), c).and_then(char::from_u32)
+}
+
+/// Returns the partner of a bracket and whether the bracket closes.
+pub fn bracket(c: char) -> Option<(char, bool)> {
+    let found = partner(include_bytes!("data/brackets.bin"), c)?;
+    Some((char::from_u32(found & 0x7fff_ffff)?, found >> 31 != 0))
 }
 
 /// Returns the canonical combining class of a character, 0 for most.

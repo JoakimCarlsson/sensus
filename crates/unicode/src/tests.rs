@@ -4,6 +4,7 @@ use crate::{
     BidiClass, Category, Form, bidi_class, category, combining_class, domain_to_ascii,
     domain_to_unicode, normalize,
 };
+use crate::{LineRules, Strictness, bidi, line_breaks, segment};
 
 #[test]
 fn properties_are_found() {
@@ -76,4 +77,107 @@ fn the_normalization_suite_passes() {
         assert_eq!(normalize(source, Form::Nfkd), *nfkd, "{line}");
     }
     assert!(count > 19_000);
+}
+
+/// Returns the lines of a file of tests without comments, or nothing if the
+/// file is not there.
+fn cases(name: &str) -> Vec<String> {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/suites/ucd/");
+    let text = std::fs::read_to_string(format!("{root}{name}")).unwrap_or_default();
+    let lines = text.lines().map(|line| line.split('#').next());
+    let lines = lines.flatten().map(str::trim);
+    lines
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Checks a function that finds places in text against a file of tests.
+fn check_breaks(name: &str, find: impl Fn(&str) -> Vec<usize>) {
+    let mut wrong = Vec::new();
+    for line in cases(name) {
+        let mut text = String::new();
+        let mut wanted = Vec::new();
+        for part in line.split_whitespace() {
+            match part {
+                "÷" => wanted.push(text.len()),
+                "×" => {}
+                code => {
+                    let code = u32::from_str_radix(code, 16).expect("it is a number");
+                    text.extend(char::from_u32(code));
+                }
+            }
+        }
+        wanted.retain(|at| *at > 0 && *at < text.len());
+        let found = find(&text);
+        if found != wanted {
+            wrong.push(format!("{line}: {found:?} is not {wanted:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(12)].join("\n")
+    );
+}
+
+#[test]
+fn text_is_split() {
+    check_breaks("GraphemeBreakTest.txt", |text| {
+        let mut found = Vec::new();
+        segment::graphemes(text, |at| found.push(at));
+        found
+    });
+}
+
+#[test]
+fn lines_are_broken() {
+    let rules = LineRules {
+        strictness: Strictness::Strict,
+        ..LineRules::default()
+    };
+    check_breaks("LineBreakTest.txt", |text| {
+        let mut found = Vec::new();
+        line_breaks(text, rules, |at, _| found.push(at));
+        found
+    });
+}
+
+#[test]
+fn words_are_found() {
+    let mut found = Vec::new();
+    segment::words("Can't pay 3.50, no?", |at| found.push(at));
+    assert_eq!(found, [5, 6, 9, 10, 14, 15, 16, 18]);
+    found.clear();
+    segment::sentences("Mr. Fox ran. He won! 3.5 is so.", |at| found.push(at));
+    assert_eq!(found, [4, 13, 21]);
+}
+
+#[test]
+fn directions_are_found() {
+    let mut wrong = Vec::new();
+    for line in cases("BidiCharacterTest.txt") {
+        let fields: Vec<&str> = line.split(';').collect();
+        let codes = fields[0].split_whitespace();
+        let text: String = codes
+            .filter_map(|code| u32::from_str_radix(code, 16).ok().and_then(char::from_u32))
+            .collect();
+        let base: u8 = fields[2].parse().expect("it is a number");
+        let found = bidi::levels(&bidi::classify(&text), base);
+        let wanted = fields[3].split_whitespace();
+        let is_right = found
+            .iter()
+            .zip(wanted)
+            .all(|(level, wanted)| wanted == "x" || wanted == level.to_string());
+        if !is_right {
+            wrong.push(format!("{line}: {found:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(8)].join("\n")
+    );
 }

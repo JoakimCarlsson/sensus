@@ -24,6 +24,22 @@ CATEGORIES = (
 ).split()
 BIDI = "L R AL EN ES ET AN CS NSM BN B S WS ON LRE LRO RLE RLO PDF LRI RLI FSI PDI".split()
 JOINING = "U C D L R T".split()
+LINE = (
+    "XX AI AK AL AP AS B2 BA BB BK CB CJ CL CM CP CR EB EM EX GL H2 H3 HH HL HY ID IN IS JL JT "
+    "JV LF NL NS NU OP PO PR QU RI SA SG SP SY VF VI WJ ZW ZWJ"
+).split()
+GRAPHEME = (
+    "Other CR LF Control Extend ZWJ Regional_Indicator Prepend SpacingMark L V T LV LVT"
+).split()
+WORD = (
+    "Other CR LF Newline Extend ZWJ Format Katakana Hebrew_Letter ALetter Single_Quote "
+    "Double_Quote MidNumLet MidLetter MidNum Numeric ExtendNumLet WSegSpace Regional_Indicator"
+).split()
+SENTENCE = (
+    "Other CR LF Extend Sep Format Sp Lower Upper OLetter Numeric ATerm SContinue STerm Close"
+).split()
+VERTICAL = "R U Tu Tr".split()
+CONJUNCT = "None Linker Consonant Extend".split()
 
 
 def rows(name):
@@ -283,6 +299,62 @@ def folding():
 
 
 
+def scripts():
+    """Write the script of every code point and the names of the scripts.
+
+    `scripts.txt` has a line for each script with its four letters.
+    """
+    short = {f[2]: f[1] for f in aliases("PropertyValueAliases.txt") if f[0] == "sc"}
+    names = sorted({fields[0] for _, _, fields in rows("Scripts.txt")} - {"Common", "Inherited"})
+    names = ["Unknown", "Common", "Inherited", *names]
+    ranges("script.bin", property_table("Scripts.txt", names, "Unknown"))
+    lines = [short.get(name, "Zzzz") for name in names]
+    (TARGET / "scripts.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def pairs():
+    """Write mirrored characters and brackets.
+
+    `mirror.bin` holds each character and its mirror image. `brackets.bin`
+    holds each bracket and its partner, with bit 31 set for closing ones.
+    """
+    mirrored = [(first, int(fields[0], 16)) for first, _, fields in rows("BidiMirroring.txt")]
+    data = b"".join(struct.pack("<II", *pair) for pair in sorted(mirrored))
+    (TARGET / "mirror.bin").write_bytes(data)
+    brackets = []
+    for first, _, fields in rows("BidiBrackets.txt"):
+        if fields[1] != "n":
+            closing = 0x80000000 if fields[1] == "c" else 0
+            brackets.append((first, int(fields[0], 16) | closing))
+    data = b"".join(struct.pack("<II", *pair) for pair in sorted(brackets))
+    (TARGET / "brackets.bin").write_bytes(data)
+
+
+def segmentation():
+    """Write the classes that lines, words and sentences are split by."""
+    ranges("line.bin", property_table("LineBreak.txt", LINE, "XX"))
+    ranges("grapheme.bin", property_table("GraphemeBreakProperty.txt", GRAPHEME, "Other"))
+    ranges("word.bin", property_table("WordBreakProperty.txt", WORD, "Other"))
+    ranges("sentence.bin", property_table("SentenceBreakProperty.txt", SENTENCE, "Other"))
+    ranges("vertical.bin", property_table("VerticalOrientation.txt", VERTICAL, "R"))
+    wide = [0] * LAST
+    for first, last, fields in rows("EastAsianWidth.txt"):
+        if fields[0] in "FWH":
+            wide[first : last + 1] = [1] * (last - first + 1)
+    ranges("wide.bin", wide)
+    pictures = [0] * LAST
+    for first, last, fields in rows("emoji-data.txt"):
+        bit = {"Extended_Pictographic": 1, "Emoji_Presentation": 2}.get(fields[0], 0)
+        for point in range(first, last + 1):
+            pictures[point] |= bit
+    ranges("pictures.bin", pictures)
+    conjunct = [0] * LAST
+    for first, last, fields in rows("DerivedCoreProperties.txt"):
+        if fields[0] == "InCB":
+            conjunct[first : last + 1] = [CONJUNCT.index(fields[1])] * (last - first + 1)
+    ranges("conjunct.bin", conjunct)
+
+
 def main():
     """Write all tables."""
     TARGET.mkdir(parents=True, exist_ok=True)
@@ -298,6 +370,9 @@ def main():
     code_point_sets()
     emoji_sequences()
     folding()
+    scripts()
+    pairs()
+    segmentation()
 
 
 if __name__ == "__main__":
