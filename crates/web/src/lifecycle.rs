@@ -1,0 +1,119 @@
+//! What elements do when they come, go or change.
+
+use crate::bind::Func;
+use crate::event;
+use crate::info::info;
+use crate::node::is_connected;
+use crate::web::Web;
+use dom::{Atom, NodeRef, Tree, name};
+use js::value::Value;
+
+/// A function that does nothing, for members without effect here.
+pub const NOTHING: Func = |_, _, _| Ok(Value::UNDEFINED);
+
+impl Web {
+    /// Follows an element that came into a document.
+    pub fn element_connected(&self, node: NodeRef) {
+        if !is_connected(node) {
+            return;
+        }
+        if node.is_html(name::script) {
+            self.prepare_script(node);
+        } else if node.is_html(name::iframe) || node.is_html(name::frame) {
+            self.load_frame(node);
+        }
+    }
+
+    /// Follows an element that left a document.
+    pub fn element_disconnected(&self, node: NodeRef, _parent: NodeRef) {
+        if let Some(document) = crate::document::info(node.owner())
+            && document.focused.get() == Some(node)
+        {
+            document.focused.set(None);
+        }
+        if node.is_html(name::iframe) || node.is_html(name::frame) {
+            self.unload_frame(node);
+        }
+    }
+
+    /// Follows a change of the children of a node.
+    pub fn children_changed(&self, parent: NodeRef) {
+        if parent.is_html(name::script) && is_connected(parent) && parent.first().is_some() {
+            self.prepare_script(parent);
+        }
+    }
+
+    /// Follows a change of an attribute without a namespace.
+    pub fn attribute_follows(
+        &self,
+        node: NodeRef,
+        local: Atom,
+        old: Option<&str>,
+        new: Option<&str>,
+    ) {
+        if local.as_str().starts_with("on") {
+            event::handler_changed(self, node, local, new.is_some());
+            return;
+        }
+        if let Some(info) = info(node) {
+            info.linked
+                .borrow_mut()
+                .retain(|(known, _)| *known != local);
+        }
+        match local {
+            name::slot if self.has_shadows.get() => self.slot_wish_changed(node, old),
+            name::name if node.is_html(name::slot) && self.has_shadows.get() => {
+                let top = crate::node::root(node);
+                self.slots_moved(top, node);
+            }
+            name::src | name::srcdoc if node.is_html(name::iframe) && is_connected(node) => {
+                self.load_frame(node);
+            }
+            name::src if node.is_html(name::script) && old.is_none() && is_connected(node) => {
+                self.prepare_script(node);
+            }
+            _ => {}
+        }
+    }
+
+    /// Moves a node without taking it out of its tree.
+    pub fn move_now(&self, parent: NodeRef, node: NodeRef, child: Option<NodeRef>) {
+        let Some(old) = node.parent() else { return };
+        let (previous, next) = (node.previous(), node.next());
+        self.cut_ranges(node, old);
+        self.child_moved(old, node);
+        node.detach();
+        self.record(
+            old,
+            crate::observer::Change::Children {
+                added: &[],
+                removed: &[node],
+                previous,
+                next,
+            },
+        );
+        if let Some(child) = child {
+            self.shift_ranges(parent, crate::node::index_of(child), 1);
+        }
+        let previous = match child {
+            Some(child) => child.previous(),
+            None => parent.last(),
+        };
+        parent.insert(node, child);
+        self.child_moved(parent, node);
+        self.record(
+            parent,
+            crate::observer::Change::Children {
+                added: &[node],
+                removed: &[],
+                previous,
+                next: child,
+            },
+        );
+        if is_connected(parent) {
+            for inner in self.hold(crate::node::with_shadows(node).collect()).iter() {
+                self.tell_custom(*inner, crate::custom::Callback::Moved, &[]);
+            }
+        }
+    }
+}
