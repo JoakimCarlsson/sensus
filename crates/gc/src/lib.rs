@@ -211,6 +211,11 @@ unsafe impl Trace for AnyGc {
     }
 }
 
+unsafe impl Trace for () {
+    #[inline]
+    fn trace(&self, _: &mut Marker) {}
+}
+
 unsafe impl<T: Trace> Trace for Option<T> {
     #[inline]
     fn trace(&self, marker: &mut Marker) {
