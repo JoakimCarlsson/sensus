@@ -164,8 +164,8 @@ struct Packer<'w> {
     seen: List<'w, Obj>,
     /// Where they are.
     places: dom::FastMap<Obj, Item>,
-    /// Whether the value stays in this program.
-    is_local: bool,
+    /// Whether memory can be shared.
+    may_share: bool,
 }
 
 /// Packs a blob.
@@ -318,7 +318,7 @@ impl Packer<'_> {
             return Err(web.fail_dom("DataCloneError", message));
         };
         if buffer.is_shared {
-            if !self.is_local && !web.is_isolated() {
+            if !self.may_share {
                 return Err(self.fail(object.into()));
             }
             return Ok(Memory {
@@ -655,21 +655,21 @@ impl Message {
     ///
     /// Fails if there is something in it that cannot be copied or given away.
     pub fn pack(web: &Web, value: Value, given: &[Value]) -> Result<Message> {
-        Message::pack_for(web, value, given, false)
+        Message::pack_for(web, value, given, web.is_isolated())
     }
 
-    /// Packs a value that stays in this program if `is_local` is set.
+    /// Packs a value. Shared memory in it is only allowed if `may_share` is set.
     ///
     /// # Errors
     ///
     /// Fails if there is something in it that cannot be copied or given away.
-    pub fn pack_for(web: &Web, value: Value, given: &[Value], is_local: bool) -> Result<Message> {
+    pub fn pack_for(web: &Web, value: Value, given: &[Value], may_share: bool) -> Result<Message> {
         let mut packer = Packer {
             web,
             records: Vec::new(),
             seen: List::new(&web.heap),
             places: dom::FastMap::default(),
-            is_local,
+            may_share,
         };
         for (place, value) in given.iter().enumerate() {
             let object = value.as_object().filter(is_movable);

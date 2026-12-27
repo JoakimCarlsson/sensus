@@ -724,6 +724,19 @@ fn find_path(web: &Web, target: Target, data: &EventData) -> Vec<Stop> {
         is_closed: is_closed(target),
         is_closed_slot: false,
     });
+    let mut around = target;
+    while let Target::Object(object) = around
+        && let Some(parent) = crate::database::transaction::parent_of(object)
+    {
+        around = Target::Object(parent);
+        path.push(Stop {
+            place: around,
+            target: None,
+            related: None,
+            is_closed: false,
+            is_closed_slot: false,
+        });
+    }
     let Some(first) = target.node() else {
         return path;
     };

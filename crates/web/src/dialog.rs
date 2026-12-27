@@ -1,6 +1,7 @@
 //! Questions a page asks the user, random numbers and lists of texts.
 
 use crate::bind::{Class, call};
+use crate::database::key::{Units, show_units, units};
 use crate::exotic::Rules;
 use crate::idl::Interface;
 use crate::object::data;
@@ -32,14 +33,14 @@ fn ask(web: &Web, window: Obj, kind: Question, text: &str, given: &str) -> Optio
 }
 
 /// The data of a list of texts.
-struct TextsData(Vec<String>);
+struct TextsData(Vec<Units>);
 
 unsafe impl Trace for TextsData {
     fn trace(&self, _: &mut Marker) {}
 }
 
 /// Returns the texts of a list.
-fn texts(object: &Obj) -> &[String] {
+fn texts(object: &Obj) -> &[Units] {
     &data::<TextsData>(object)
         .expect("the interface was checked")
         .0
@@ -49,7 +50,7 @@ fn texts(object: &Obj) -> &[String] {
 static TEXTS: Rules = Rules {
     item: Some(|web, object, index| {
         let text = texts(&object).get(index as usize)?;
-        Some(web.text(text))
+        Some(show_units(web, text))
     }),
     count: Some(|_, object| texts(&object).len() as u32),
     ..Rules::NONE
@@ -57,6 +58,12 @@ static TEXTS: Rules = Rules {
 
 /// Makes a list of texts.
 pub fn new_texts(web: &Web, list: Vec<String>) -> Obj {
+    let list = list.iter().map(|text| text.encode_utf16().collect());
+    new_names(web, list.collect())
+}
+
+/// Makes a list of texts that need not be valid Unicode.
+pub fn new_names(web: &Web, list: Vec<Units>) -> Obj {
     web.new_exotic(Interface::named("DOMStringList"), &TEXTS, TextsData(list))
 }
 
@@ -147,10 +154,11 @@ pub const CLASSES: &[Class] = &[
             ),
             call("item", |web, this, args| {
                 let index = args[0].as_number().unwrap_or(0.0) as usize;
-                Ok(web.optional(texts(&this).get(index).map(String::as_str)))
+                let text = texts(&this).get(index);
+                Ok(text.map_or(Value::NULL, |text| show_units(web, text)))
             }),
-            call("contains", |web, this, args| {
-                Ok(texts(&this).contains(&web.string(args[0])).into())
+            call("contains", |_, this, args| {
+                Ok(texts(&this).contains(&units(args[0])).into())
             }),
         ],
     ),

@@ -32,6 +32,8 @@ pub enum Note {
     Thrown(u32, Failure),
     /// A worker ended.
     Ended(u32),
+    /// Something happened to a database.
+    Database(u32, crate::database::base::Nudge),
 }
 
 /// Where other threads leave notes for an engine.
@@ -153,6 +155,8 @@ pub struct Shared {
     pub areas: Mutex<crate::storage::Areas>,
     /// What pages may do.
     pub grants: Mutex<crate::grants::Grants>,
+    /// The databases of pages.
+    pub bases: Mutex<crate::database::base::Bases>,
 }
 
 impl Web {
@@ -168,6 +172,9 @@ impl Web {
                 Note::Failed(number) => worker::failed(self, number),
                 Note::Thrown(number, failure) => worker::thrown(self, number, failure),
                 Note::Ended(number) => worker::ended(self, number),
+                Note::Database(number, nudge) => {
+                    crate::database::factory::notify(self, number, nudge);
+                }
             }
         }
     }

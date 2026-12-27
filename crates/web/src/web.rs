@@ -194,6 +194,10 @@ pub struct Roots {
     pub flows: RefCell<FastMap<u32, crate::fetching::Flow>>,
     /// Web sockets by number.
     pub sockets: RefCell<FastMap<u32, Obj>>,
+    /// Open databases and requests to open some, by number.
+    pub databases: RefCell<FastMap<u32, Obj>>,
+    /// Transactions made by the program that runs.
+    pub new_transactions: RefCell<Vec<Obj>>,
     /// Sources of events that are not closed.
     pub sources: RefCell<Vec<Obj>>,
     /// Modules by window, kind and address.
@@ -232,6 +236,10 @@ unsafe impl Trace for Roots {
         for socket in self.sockets.borrow().values() {
             socket.trace(marker);
         }
+        for database in self.databases.borrow().values() {
+            database.trace(marker);
+        }
+        self.new_transactions.borrow().trace(marker);
         self.sources.borrow().trace(marker);
         for module in self.modules.borrow().values() {
             module.trace(marker);
@@ -283,6 +291,8 @@ pub struct Web {
     pub next_port: Cell<u32>,
     /// Whether the page is being told about an error.
     pub is_reporting: Cell<bool>,
+    /// How many programs of the page failed.
+    pub failures: Cell<u32>,
     /// The import maps by the address of their window.
     pub import_maps: RefCell<Vec<(usize, ImportMap)>>,
     /// Whether there will be another picture.
@@ -344,6 +354,7 @@ impl Web {
             mailbox,
             next_port: Cell::new(0),
             is_reporting: Cell::new(false),
+            failures: Cell::new(0),
             import_maps: RefCell::default(),
             is_frame_due: Cell::new(false),
             is_online: Cell::new(true),
@@ -468,6 +479,7 @@ impl Web {
             let result = body();
             if result.is_err() {
                 let error = self.take_exception();
+                self.failures.set(self.failures.get().wrapping_add(1));
                 crate::error::report(self, error);
             }
             result.ok()
@@ -546,6 +558,7 @@ impl Web {
         self.depth.set(0);
         self.is_flushing.set(false);
         self.state.kept.borrow_mut().clear();
+        crate::database::transaction::settle_new(self);
         crate::error::report_rejections(self);
     }
 

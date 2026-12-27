@@ -715,6 +715,19 @@ impl Web {
         Ok(made.into())
     }
 
+    /// Converts the first argument of a method that takes any value the way
+    /// another method of an interface does.
+    ///
+    /// # Errors
+    ///
+    /// Fails when it cannot be converted.
+    pub(crate) fn options_of(&self, interface: Interface, method: &str, value: Value) -> Result {
+        let member = interface.members_named(method.as_bytes()).next();
+        let signature = member.expect("the method is known").signature();
+        let converted = self.convert_arguments(signature, &[value], method)?;
+        Ok(converted.first().copied().unwrap_or(Value::UNDEFINED))
+    }
+
     /// Returns a member of a dictionary, or `undefined`.
     pub fn field(&self, dictionary: Value, name: &str) -> Value {
         let found = dictionary.as_object().and_then(|object| {

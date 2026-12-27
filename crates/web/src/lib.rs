@@ -19,6 +19,7 @@ pub mod control;
 pub mod convert;
 pub mod cssom;
 pub mod custom;
+pub mod database;
 pub mod device;
 pub mod dialog;
 pub mod document;
@@ -105,6 +106,10 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     boxes::CLASSES,
     navigation::CLASSES,
     storage::CLASSES,
+    database::factory::CLASSES,
+    database::key::CLASSES,
+    database::store::CLASSES,
+    database::transaction::CLASSES,
     frame::CLASSES,
     animation::CLASSES,
     effect::CLASSES,

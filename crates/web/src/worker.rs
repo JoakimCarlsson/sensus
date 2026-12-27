@@ -540,6 +540,7 @@ impl Web {
         self.stop_workers(None);
         self.drop_ports(self.realm().global);
         self.drop_sockets(self.realm().global);
+        self.drop_databases(self.realm().global);
         self.drop_sources(self.realm().global, false);
         let parent = &self.scope().worker().parent;
         parent.0.put(Note::Ended(parent.1));

@@ -16,6 +16,8 @@ pub struct Task {
     held: Vec<AnyGc>,
     /// What to do.
     work: Work,
+    /// When it was asked for.
+    since: Instant,
 }
 
 /// A task that waits for a time.
@@ -38,6 +40,19 @@ pub struct Tasks {
 }
 
 impl Tasks {
+    /// Returns the task that has waited longest, timers from when they are due.
+    fn next(&self) -> Option<Task> {
+        let mut ready = self.ready.borrow_mut();
+        let mut timers = self.timers.borrow_mut();
+        let since = ready.front().map(|task| task.since);
+        if let Some(first) = timers.first_entry()
+            && first.key().0 <= since.unwrap_or_else(Instant::now)
+        {
+            return Some(first.remove().task);
+        }
+        ready.pop_front()
+    }
+
     /// Forgets what belongs to a window: all that holds on to it first.
     pub fn drop_for(&self, global: js::object::Obj) {
         let is_other = |task: &Task| task.held.first() != Some(&global.erase());
@@ -64,11 +79,11 @@ impl Web {
     /// the heap other than those given.
     pub fn queue_task(&self, held: Vec<AnyGc>, work: impl FnOnce(&Web, &[AnyGc]) + 'static) {
         let work = Box::new(work);
-        self.roots
-            .tasks
-            .ready
-            .borrow_mut()
-            .push_back(Task { held, work });
+        self.roots.tasks.ready.borrow_mut().push_back(Task {
+            held,
+            work,
+            since: Instant::now(),
+        });
     }
 
     /// Runs a function after some time. Returns the number that stops it if
@@ -88,6 +103,7 @@ impl Web {
             task: Task {
                 held,
                 work: Box::new(work),
+                since: Instant::now(),
             },
             number,
         };
@@ -106,13 +122,9 @@ impl Web {
     pub fn run_task(&self) -> bool {
         self.read_notes();
         let tasks = &self.roots.tasks;
-        let ready = tasks.ready.borrow_mut().pop_front();
-        let task = ready.or_else(|| {
-            let mut timers = tasks.timers.borrow_mut();
-            let first = timers.first_entry()?;
-            (first.key().0 <= Instant::now()).then(|| first.remove().task)
-        });
-        let Some(task) = task else { return false };
+        let Some(task) = tasks.next() else {
+            return false;
+        };
         self.turn.set(self.turn.get() + 1);
         let held = gc::List::from_vec(&self.heap, task.held);
         (task.work)(self, &held);
