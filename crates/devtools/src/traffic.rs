@@ -1,0 +1,1348 @@
+//! What a page does with the network: the `Network` and `Fetch` domains.
+
+use crate::agent::{Agent, Command, Session, Topic};
+use crate::message::{
+    Answer, Failure, fail, invalid, is_set, nothing, text, timestamp, unknown, wall_time,
+};
+use json::{Json, object};
+use net::websocket::to_base64;
+use net::{Head, Headers, Timing, Version};
+use page::fits;
+use page::tap::Login;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+use std::time::Instant;
+use url::Url;
+use web::fetching::{Mode, Redirect, Request, Response, referrer_for};
+use web::shared::lock;
+
+/// How much memory bodies may take.
+const MOST_KEPT: usize = 100 * 1024 * 1024;
+
+/// A request as clients know it.
+struct Call {
+    /// Its name.
+    id: String,
+    /// The place of the frame.
+    place: u32,
+    /// The kind of thing it asks for.
+    kind: &'static str,
+    /// The response to the last hop, if that leads elsewhere.
+    redirect: Option<Json>,
+    /// Whether clients know the response.
+    is_answered: bool,
+    /// How many bytes came.
+    size: usize,
+    /// Whether it is counted among those of its frame.
+    is_counted: bool,
+}
+
+/// What a client wants to hold.
+struct Pattern {
+    /// The address, where `*` and `?` stand for anything.
+    address: String,
+    /// The kind of thing, if it matters.
+    kind: Option<String>,
+    /// Whether the response is held instead of the request.
+    is_response: bool,
+}
+
+/// What a client holds.
+struct Paused {
+    /// The number of the request.
+    ticket: u32,
+    /// The client.
+    session: Rc<Session>,
+    /// Others that want to hold it.
+    others: Vec<Rc<Session>>,
+    /// Whether it is the response.
+    is_response: bool,
+    /// Whether the client is asked for a name and password.
+    is_login: bool,
+    /// The status of the response.
+    status: u16,
+    /// Its headers.
+    headers: Vec<(String, String)>,
+}
+
+/// What is known about requests.
+#[derive(Default)]
+pub struct Traffic {
+    /// The requests under way.
+    calls: RefCell<HashMap<u32, Call>>,
+    /// Bodies by the name of the request, the oldest first.
+    bodies: RefCell<VecDeque<(String, Vec<u8>)>>,
+    /// The size of them all.
+    kept: Cell<usize>,
+    /// What sessions hold, by their number, and whether they know passwords.
+    patterns: RefCell<HashMap<u32, (Vec<Pattern>, bool)>>,
+    /// What is held.
+    paused: RefCell<HashMap<String, Paused>>,
+    /// The number of the last one of those.
+    last: Cell<u32>,
+    /// Clients to ask once a response that is held is complete.
+    parked: RefCell<Vec<(u32, i64, Rc<Session>)>>,
+    /// The addresses of web sockets.
+    sockets: RefCell<HashMap<u32, u32>>,
+}
+
+/// Returns headers as an object, those with the same name in one text.
+fn show_headers<'h>(headers: impl Iterator<Item = (&'h str, &'h str)>) -> Json {
+    let mut shown: Vec<(String, String)> = Vec::new();
+    for (name, value) in headers {
+        let known = shown
+            .iter_mut()
+            .find(|(known, _)| known.eq_ignore_ascii_case(name));
+        match known {
+            Some((_, text)) => {
+                text.push('\n');
+                text.push_str(value);
+            }
+            None => shown.push((name.to_owned(), value.to_owned())),
+        }
+    }
+    let shown = shown.into_iter();
+    Json::Object(shown.map(|(name, value)| (name, value.into())).collect())
+}
+
+/// Returns headers as a list.
+fn list_headers(headers: &[(String, String)]) -> Json {
+    let headers = headers.iter().map(|(name, value)| {
+        object! { "name": name.clone(), "value": value.clone() }
+    });
+    Json::Array(headers.collect())
+}
+
+/// Reads headers from a list.
+fn read_headers(given: &Json) -> Vec<(String, String)> {
+    let read = |header: &Json| {
+        let name = header.get("name").as_str()?;
+        let value = header.get("value").as_str()?;
+        Some((name.to_owned(), value.to_owned()))
+    };
+    given.items().iter().filter_map(read).collect()
+}
+
+/// Returns what clients call the kind of thing a request asks for.
+fn kind_of(request: &Request) -> &'static str {
+    if request.is_preflight {
+        return "Preflight";
+    }
+    match request.destination {
+        "document" | "iframe" | "frame" => "Document",
+        "style" => "Stylesheet",
+        "image" => "Image",
+        "font" => "Font",
+        "script" | "worker" | "sharedworker" => "Script",
+        "audio" | "video" => "Media",
+        "track" => "TextTrack",
+        "manifest" => "Manifest",
+        "" => request.api,
+        _ => "Other",
+    }
+}
+
+/// Describes a request.
+fn show_request(agent: &Agent, request: &Request) -> Json {
+    let agent_name = web::Client::user_agent(agent.loader());
+    let referrer = referrer_for(request);
+    let mut headers: Vec<(&str, &str)> = request
+        .headers
+        .iter()
+        .filter(|(name, _)| !name.eq_ignore_ascii_case("accept") || request.api != "Fetch")
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let overrides = agent.loader().overrides.borrow();
+    for (name, value) in &overrides.headers {
+        headers.retain(|(known, _)| !known.eq_ignore_ascii_case(name));
+        headers.push((name, value));
+    }
+    let has = |headers: &[(&str, &str)], name: &str| {
+        headers
+            .iter()
+            .any(|(known, _)| known.eq_ignore_ascii_case(name))
+    };
+    if !has(&headers, "user-agent") {
+        headers.push(("User-Agent", &agent_name));
+    }
+    if let Some(referrer) = &referrer
+        && !has(&headers, "referer")
+    {
+        headers.push(("Referer", referrer));
+    }
+    let mut url = request.url.clone();
+    let fragment = url.fragment().map(|text| format!("#{text}"));
+    url.set_raw_fragment(None);
+    let mut shown = object! {
+        "url": url.to_string(),
+        "method": request.method.clone(),
+        "headers": show_headers(headers.into_iter()),
+        "mixedContentType": "none",
+        "initialPriority": if request.mode == Mode::Navigate { "VeryHigh" } else { "High" },
+        "referrerPolicy": match request.policy.as_str() {
+            "" => "strict-origin-when-cross-origin",
+            policy => policy,
+        },
+        "isSameSite": true,
+    };
+    if let Some(fragment) = fragment {
+        shown.set("urlFragment", fragment);
+    }
+    if let Some(body) = &request.body {
+        shown.set("hasPostData", true);
+        shown.set("postData", String::from_utf8_lossy(body).into_owned());
+        let entry = object! { "bytes": to_base64(body) };
+        shown.set("postDataEntries", Json::Array(vec![entry]));
+    }
+    shown
+}
+
+/// Returns the type a response has without parameters, and its encoding.
+fn mime_of(headers: &Headers) -> (String, String) {
+    let given = headers.get("content-type").unwrap_or("").to_owned();
+    let mut parts = given.split(';');
+    let mime = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    let charset = parts.find_map(|part| {
+        let (name, value) = part.split_once('=')?;
+        let is_charset = name.trim().eq_ignore_ascii_case("charset");
+        is_charset.then(|| value.trim().trim_matches('"').to_owned())
+    });
+    (mime, charset.unwrap_or_default())
+}
+
+/// Describes when things happened.
+fn show_timing(timing: &Timing) -> Json {
+    let begin = timing.queued;
+    let now = timestamp()
+        - Instant::now()
+            .saturating_duration_since(begin)
+            .as_secs_f64();
+    let since = |at: Instant| at.saturating_duration_since(begin).as_secs_f64() * 1000.0;
+    let both = |pair: Option<(Instant, Instant)>| {
+        pair.map_or((-1.0, -1.0), |(from, to)| (since(from), since(to)))
+    };
+    let (dns, connect) = (both(timing.lookup), both(timing.connect));
+    let secure = timing.secure.map_or(-1.0, since);
+    let secure_end = if timing.secure.is_some() {
+        connect.1
+    } else {
+        -1.0
+    };
+    object! {
+        "requestTime": now,
+        "proxyStart": -1, "proxyEnd": -1,
+        "dnsStart": dns.0, "dnsEnd": dns.1,
+        "connectStart": connect.0, "connectEnd": connect.1,
+        "sslStart": secure, "sslEnd": secure_end,
+        "workerStart": -1, "workerReady": -1,
+        "workerFetchStart": -1, "workerRespondWithSettled": -1,
+        "sendStart": since(timing.sent), "sendEnd": since(timing.sent),
+        "pushStart": 0, "pushEnd": 0,
+        "receiveHeadersStart": since(timing.answered),
+        "receiveHeadersEnd": since(timing.answered),
+    }
+}
+
+/// Describes a response.
+fn show_response(url: &Url, head: &Head) -> Json {
+    let (mime, charset) = mime_of(&head.headers);
+    let mut url = url.clone();
+    url.set_raw_fragment(None);
+    let is_safe = head.tls.is_some();
+    let mut shown = object! {
+        "url": url.to_string(),
+        "status": u32::from(head.status),
+        "statusText": head.reason.clone(),
+        "headers": show_headers(head.headers.iter()),
+        "mimeType": mime,
+        "charset": charset,
+        "connectionReused": head.connection.1,
+        "connectionId": head.connection.0 as f64,
+        "fromDiskCache": false,
+        "fromServiceWorker": false,
+        "fromPrefetchCache": false,
+        "encodedDataLength": head.size,
+        "responseTime": wall_time() * 1000.0,
+        "protocol": match head.version {
+            Version::Http10 => "http/1.0",
+            Version::Http11 => "http/1.1",
+            Version::Http2 => "h2",
+        },
+        "alternateProtocolUsage": "unspecifiedReason",
+        "securityState": if is_safe { "secure" } else { "neutral" },
+    };
+    if let Some(remote) = head.remote {
+        let ip = remote.ip().to_string();
+        let ip = if remote.is_ipv6() {
+            format!("[{ip}]")
+        } else {
+            ip
+        };
+        shown.set("remoteIPAddress", ip);
+        shown.set("remotePort", u32::from(remote.port()));
+    }
+    if let Some(timing) = &head.timing {
+        shown.set("timing", show_timing(timing));
+    }
+    if let Some(tls) = &head.tls {
+        let own = tls.certificates.first();
+        let own = own.and_then(|bytes| crate::certificate::read(bytes));
+        let own = own.unwrap_or_default();
+        let (names, from, to) = (own.names, own.from, own.to);
+        let details = object! {
+            "protocol": tls.protocol.clone(),
+            "keyExchange": "",
+            "keyExchangeGroup": tls.group.clone(),
+            "cipher": tls.cipher.clone(),
+            "certificateId": 0,
+            "subjectName": own.subject,
+            "sanList": Json::Array(names.into_iter().map(Json::from).collect()),
+            "issuer": own.issuer,
+            "validFrom": from,
+            "validTo": to,
+            "signedCertificateTimestampList": Json::Array(Vec::new()),
+            "certificateTransparencyCompliance": "unknown",
+            "encryptedClientHello": false,
+        };
+        shown.set("securityDetails", details);
+    }
+    shown
+}
+
+impl Agent {
+    /// Returns the name of a request.
+    fn call_id(&self, ticket: u32, request: &Request) -> String {
+        match request.mode == Mode::Navigate {
+            true => self.loader_id(ticket),
+            false => format!("{}.{ticket}", self.engine),
+        }
+    }
+
+    /// Notes a request. Returns whether a client holds it.
+    pub fn asks(&self, ticket: u32, request: &Request) -> bool {
+        let place = request.place;
+        let id = self.call_id(ticket, request);
+        let kind = kind_of(request);
+        let before = {
+            let mut calls = self.traffic.calls.borrow_mut();
+            let before = calls.remove(&ticket);
+            let redirect = before.and_then(|call| {
+                if call.is_counted {
+                    self.count(call.place, false);
+                }
+                call.redirect
+            });
+            let is_counted = request.mode != Mode::Navigate;
+            let call = Call {
+                id: id.clone(),
+                place,
+                kind,
+                redirect: None,
+                is_answered: false,
+                size: 0,
+                is_counted,
+            };
+            calls.insert(ticket, call);
+            redirect
+        };
+        if request.mode != Mode::Navigate {
+            self.count(place, true);
+        }
+        let listeners = self.listeners(place, Topic::Network);
+        if !listeners.is_empty() {
+            let loader = match request.mode == Mode::Navigate {
+                true => ticket,
+                false => self.frame(place, |frame| frame.ticket).unwrap_or(0),
+            };
+            let page = match request.mode == Mode::Navigate {
+                true => request.url.to_string(),
+                false => self.address_at(place),
+            };
+            let initiator = match kind {
+                "Document" | "Fetch" | "XHR" | "EventSource" => "script",
+                "Preflight" => "preflight",
+                _ => "parser",
+            };
+            for session in listeners {
+                let mut params = object! {
+                    "requestId": id.clone(),
+                    "loaderId": self.loader_id(loader),
+                    "documentURL": page.clone(),
+                    "request": show_request(self, request),
+                    "timestamp": timestamp(),
+                    "wallTime": wall_time(),
+                    "initiator": object! { "type": initiator },
+                    "redirectHasExtraInfo": before.is_some(),
+                    "type": kind,
+                    "frameId": self.frame_id(place),
+                    "hasUserGesture": false,
+                };
+                if let Some(before) = &before {
+                    params.set("redirectResponse", before.clone());
+                }
+                session.send("Network.requestWillBeSent", params);
+            }
+        }
+        self.pause(ticket, request, place, kind, None)
+    }
+
+    /// Returns the address of the document at a place.
+    fn address_at(&self, place: u32) -> String {
+        let window = self.window_at(place);
+        let scope = window.and_then(|window| self.web().scope_of(window));
+        let own = scope.and_then(|scope| web::document::info(scope.document()));
+        own.map(|own| own.url.borrow().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Counts a request of a frame that begins or ends.
+    fn count(&self, place: u32, begins: bool) {
+        self.frame(place, |frame| {
+            if begins {
+                frame.loads += 1;
+            } else {
+                frame.loads = frame.loads.saturating_sub(1);
+                frame.quiet_since = Instant::now();
+            }
+        });
+    }
+
+    /// Lets clients hold a request or a response. Returns whether one does.
+    fn pause(
+        &self,
+        ticket: u32,
+        request: &Request,
+        place: u32,
+        kind: &'static str,
+        head: Option<&Head>,
+    ) -> bool {
+        let top = self.top_of(place);
+        let address = request.url.to_string();
+        let mut wanting: Vec<Rc<Session>> = {
+            let patterns = self.traffic.patterns.borrow();
+            if patterns.is_empty() {
+                return false;
+            }
+            let wants = |session: &&Rc<Session>| {
+                let own = patterns.get(&session.number);
+                session.place == top
+                    && own.is_some_and(|(own, _)| {
+                        own.iter().any(|pattern| {
+                            pattern.is_response == head.is_some()
+                                && pattern.kind.as_deref().is_none_or(|known| known == kind)
+                                && matches(&pattern.address, &address)
+                        })
+                    })
+            };
+            let sessions = self.sessions.borrow();
+            sessions.iter().filter(wants).cloned().collect()
+        };
+        if wanting.is_empty() {
+            return false;
+        }
+        let first = wanting.remove(0);
+        let headers = head.map(|head| {
+            let headers = head.headers.iter();
+            headers
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect()
+        });
+        self.hold(
+            request,
+            Paused {
+                ticket,
+                session: first,
+                others: wanting,
+                is_response: head.is_some(),
+                is_login: false,
+                status: head.map_or(0, |head| head.status),
+                headers: headers.unwrap_or_default(),
+            },
+            head.map(|head| head.reason.as_str()),
+        );
+        true
+    }
+
+    /// Tells a client that it holds something.
+    fn hold(&self, request: &Request, paused: Paused, reason: Option<&str>) {
+        let number = self.traffic.last.get() + 1;
+        self.traffic.last.set(number);
+        let name = format!("interception-job-{number}.0");
+        let kind = kind_of(request);
+        let mut params = object! {
+            "requestId": name.clone(),
+            "request": show_request(self, request),
+            "frameId": self.frame_id(request.place),
+            "resourceType": kind,
+            "networkId": self.call_id(paused.ticket, request),
+        };
+        let method = match paused.is_login {
+            true => "Fetch.authRequired",
+            false => "Fetch.requestPaused",
+        };
+        if paused.is_login {
+            let is_proxy = paused.status == 407;
+            let given = paused.headers.iter().find(|(name, _)| {
+                name.eq_ignore_ascii_case(match is_proxy {
+                    true => "proxy-authenticate",
+                    false => "www-authenticate",
+                })
+            });
+            let given = given.map_or("", |(_, value)| value.as_str());
+            let realm = given.split("realm=\"").nth(1);
+            let realm = realm.and_then(|rest| rest.split('"').next()).unwrap_or("");
+            let challenge = object! {
+                "source": if is_proxy { "Proxy" } else { "Server" },
+                "origin": web::origin::Origin::of(&request.url)
+                    .map_or_else(String::new, |origin| origin.text().to_owned()),
+                "scheme": "basic",
+                "realm": realm,
+            };
+            params.set("authChallenge", challenge);
+        } else if paused.is_response {
+            params.set("responseStatusCode", u32::from(paused.status));
+            params.set("responseStatusText", reason.unwrap_or(""));
+            params.set("responseHeaders", list_headers(&paused.headers));
+        }
+        let session = Rc::clone(&paused.session);
+        self.traffic.paused.borrow_mut().insert(name, paused);
+        session.send(method, params);
+    }
+
+    /// Notes what a server is sent.
+    pub fn sent(&self, ticket: u32, request: &Request, headers: &Headers) {
+        let host = match (request.url.hostname(), request.url.port()) {
+            (host, Some(port)) => format!("{host}:{port}"),
+            (host, None) => host,
+        };
+        self.emit(
+            request.place,
+            Topic::Network,
+            "Network.requestWillBeSentExtraInfo",
+            || {
+                let all = std::iter::once(("Host", host.as_str())).chain(headers.iter());
+                object! {
+                    "requestId": self.call_id(ticket, request),
+                    "associatedCookies": Json::Array(Vec::new()),
+                    "headers": show_headers(all),
+                    "connectTiming": object! { "requestTime": timestamp() },
+                }
+            },
+        );
+    }
+
+    /// Notes the start of a response. Returns whether a client holds it.
+    pub fn answered(&self, ticket: u32, request: &Request, head: &Head) -> bool {
+        let kind = kind_of(request);
+        if self.pause(ticket, request, request.place, kind, Some(head)) {
+            return true;
+        }
+        self.tell_answer(ticket, request, head);
+        false
+    }
+
+    /// Tells clients about the start of a response.
+    fn tell_answer(&self, ticket: u32, request: &Request, head: &Head) {
+        let is_followed = matches!(head.status, 301 | 302 | 303 | 307 | 308)
+            && head.headers.contains("location")
+            && request.redirect == Redirect::Follow;
+        let place = request.place;
+        let listeners = self.listeners(place, Topic::Network);
+        let shown = (!listeners.is_empty()).then(|| show_response(&request.url, head));
+        let known = {
+            let mut calls = self.traffic.calls.borrow_mut();
+            let Some(call) = calls.get_mut(&ticket) else {
+                return;
+            };
+            if call.is_answered {
+                return;
+            }
+            call.is_answered = true;
+            if is_followed {
+                call.redirect = Some(shown.clone().unwrap_or(Json::Null));
+            }
+            (call.id.clone(), call.kind)
+        };
+        let Some(shown) = shown else { return };
+        let (id, kind) = known;
+        let loader = match request.mode == Mode::Navigate {
+            true => ticket,
+            false => self.frame(place, |frame| frame.ticket).unwrap_or(0),
+        };
+        for session in listeners {
+            let extra = object! {
+                "requestId": id.clone(),
+                "blockedCookies": Json::Array(Vec::new()),
+                "headers": show_headers(head.headers.iter()),
+                "resourceIPAddressSpace": "Loopback",
+                "statusCode": u32::from(head.status),
+            };
+            session.send("Network.responseReceivedExtraInfo", extra);
+            if is_followed {
+                continue;
+            }
+            let params = object! {
+                "requestId": id.clone(),
+                "loaderId": self.loader_id(loader),
+                "timestamp": timestamp(),
+                "type": kind,
+                "response": shown.clone(),
+                "hasExtraInfo": true,
+                "frameId": self.frame_id(place),
+            };
+            session.send("Network.responseReceived", params);
+        }
+    }
+
+    /// Notes a part of a body.
+    pub fn received(&self, ticket: u32, count: usize) {
+        let known = {
+            let mut calls = self.traffic.calls.borrow_mut();
+            let Some(call) = calls.get_mut(&ticket) else {
+                return;
+            };
+            call.size += count;
+            (call.id.clone(), call.place, call.redirect.is_some())
+        };
+        let (id, place, is_followed) = known;
+        if !is_followed {
+            self.emit(place, Topic::Network, "Network.dataReceived", || {
+                object! {
+                    "requestId": id.clone(),
+                    "timestamp": timestamp(),
+                    "dataLength": count,
+                    "encodedDataLength": count,
+                }
+            });
+        }
+    }
+
+    /// Notes that all of a response came.
+    pub fn finished(&self, ticket: u32, request: &Request, body: &[u8], size: usize) {
+        let is_followed = {
+            let calls = self.traffic.calls.borrow();
+            let call = calls.get(&ticket);
+            call.is_some_and(|call| call.redirect.is_some())
+        };
+        if is_followed {
+            return;
+        }
+        let call = self.traffic.calls.borrow_mut().remove(&ticket);
+        let Some(call) = call else { return };
+        if call.is_counted {
+            self.count(call.place, false);
+        }
+        if self.listeners(call.place, Topic::Network).is_empty() {
+            return;
+        }
+        if !call.is_answered {
+            let head = Head {
+                status: 200,
+                reason: "OK".to_owned(),
+                headers: Headers::default(),
+                version: Version::Http11,
+                remote: None,
+                connection: (0, false),
+                tls: None,
+                timing: None,
+                size: 0,
+            };
+            let id = call.id.clone();
+            self.emit(
+                call.place,
+                Topic::Network,
+                "Network.responseReceived",
+                || {
+                    object! {
+                        "requestId": id.clone(),
+                        "loaderId": self.loader_id(ticket),
+                        "timestamp": timestamp(),
+                        "type": call.kind,
+                        "response": show_response(&request.url, &head),
+                        "hasExtraInfo": false,
+                        "frameId": self.frame_id(call.place),
+                    }
+                },
+            );
+        }
+        self.keep_body(&call.id, body);
+        self.emit(
+            call.place,
+            Topic::Network,
+            "Network.loadingFinished",
+            || {
+                object! {
+                    "requestId": call.id.clone(),
+                    "timestamp": timestamp(),
+                    "encodedDataLength": size,
+                }
+            },
+        );
+    }
+
+    /// Keeps a body for clients that ask for it.
+    fn keep_body(&self, id: &str, body: &[u8]) {
+        let traffic = &self.traffic;
+        let mut bodies = traffic.bodies.borrow_mut();
+        let mut kept = traffic.kept.get() + body.len();
+        bodies.push_back((id.to_owned(), body.to_vec()));
+        while kept > MOST_KEPT && bodies.len() > 1 {
+            kept -= bodies.pop_front().map_or(0, |(_, body)| body.len());
+        }
+        traffic.kept.set(kept);
+    }
+
+    /// Notes that there will be no response.
+    pub fn failed(&self, ticket: u32, why: &str) {
+        let call = self.traffic.calls.borrow_mut().remove(&ticket);
+        self.traffic
+            .paused
+            .borrow_mut()
+            .retain(|_, paused| paused.ticket != ticket);
+        let Some(call) = call else { return };
+        if call.is_counted {
+            self.count(call.place, false);
+        }
+        let blocked = match why {
+            "net::ERR_BLOCKED_BY_CLIENT" => Some("inspector"),
+            "net::ERR_BLOCKED_BY_RESPONSE" => Some("other"),
+            _ => None,
+        };
+        self.emit(call.place, Topic::Network, "Network.loadingFailed", || {
+            let mut params = object! {
+                "requestId": call.id.clone(),
+                "timestamp": timestamp(),
+                "type": call.kind,
+                "errorText": why,
+                "canceled": why == "net::ERR_ABORTED",
+            };
+            if let Some(blocked) = blocked {
+                params.set("blockedReason", blocked);
+            }
+            params
+        });
+    }
+
+    /// Returns what to do about a server that wants a name and password.
+    pub fn asks_login(&self, ticket: u32, request: &Request, head: &Head) -> Login {
+        let top = self.top_of(request.place);
+        let sessions = self.sessions.borrow().clone();
+        let session = sessions.iter().find(|session| {
+            let patterns = self.traffic.patterns.borrow();
+            let own = patterns.get(&session.number);
+            session.place == top && own.is_some_and(|(_, knows)| *knows)
+        });
+        let Some(session) = session else {
+            return Login::Decline;
+        };
+        let headers = head.headers.iter();
+        let headers = headers.map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let paused = Paused {
+            ticket,
+            session: Rc::clone(session),
+            others: Vec::new(),
+            is_response: true,
+            is_login: true,
+            status: head.status,
+            headers: headers.collect(),
+        };
+        self.hold(request, paused, None);
+        Login::Wait
+    }
+
+    /// Answers those who asked for the body of a response that is held.
+    pub fn parked(&self, ticket: u32) {
+        let waiting: Vec<_> = {
+            let mut parked = self.traffic.parked.borrow_mut();
+            parked
+                .extract_if(.., |(known, ..)| *known == ticket)
+                .collect()
+        };
+        for (_, id, session) in waiting {
+            let answer = self.loader().parked_body(ticket);
+            self.answer(&session, id, show_parked(answer));
+        }
+    }
+
+    /// Tells clients that a web socket is opened.
+    pub fn socket_opened(&self, ticket: u32, place: u32, url: &str) {
+        self.traffic.sockets.borrow_mut().insert(ticket, place);
+        self.emit(place, Topic::Network, "Network.webSocketCreated", || {
+            object! { "requestId": self.socket_id(ticket), "url": url }
+        });
+    }
+
+    /// Returns the name of a web socket.
+    fn socket_id(&self, ticket: u32) -> String {
+        format!("{}.s{ticket}", self.engine)
+    }
+
+    /// Returns the place of the frame with a web socket.
+    fn socket_place(&self, ticket: u32) -> u32 {
+        let sockets = self.traffic.sockets.borrow();
+        sockets.get(&ticket).copied().unwrap_or(0)
+    }
+
+    /// Tells clients what a server answered to a web socket.
+    pub fn socket_answered(&self, ticket: u32, head: &Head, headers: &Headers) {
+        let place = self.socket_place(ticket);
+        let id = self.socket_id(ticket);
+        let begin = "Network.webSocketWillSendHandshakeRequest";
+        self.emit(place, Topic::Network, begin, || {
+            object! {
+                "requestId": id.clone(),
+                "timestamp": timestamp(),
+                "wallTime": wall_time(),
+                "request": object! { "headers": show_headers(headers.iter()) },
+            }
+        });
+        let end = "Network.webSocketHandshakeResponseReceived";
+        self.emit(place, Topic::Network, end, || {
+            object! {
+                "requestId": id.clone(),
+                "timestamp": timestamp(),
+                "response": object! {
+                    "status": u32::from(head.status),
+                    "statusText": head.reason.clone(),
+                    "headers": show_headers(head.headers.iter()),
+                    "requestHeaders": show_headers(headers.iter()),
+                },
+            }
+        });
+    }
+
+    /// Tells clients about a message over a web socket.
+    pub fn socket_message(&self, ticket: u32, is_text: bool, data: &[u8], is_sent: bool) {
+        let place = self.socket_place(ticket);
+        let method = match is_sent {
+            true => "Network.webSocketFrameSent",
+            false => "Network.webSocketFrameReceived",
+        };
+        self.emit(place, Topic::Network, method, || {
+            let shown = match is_text {
+                true => String::from_utf8_lossy(data).into_owned(),
+                false => to_base64(data),
+            };
+            object! {
+                "requestId": self.socket_id(ticket),
+                "timestamp": timestamp(),
+                "response": object! {
+                    "opcode": if is_text { 1 } else { 2 },
+                    "mask": is_sent,
+                    "payloadData": shown,
+                },
+            }
+        });
+    }
+
+    /// Tells clients that a web socket ended.
+    pub fn socket_closed(&self, ticket: u32, why: Option<&str>) {
+        let place = self.socket_place(ticket);
+        let id = self.socket_id(ticket);
+        if let Some(why) = why {
+            self.emit(place, Topic::Network, "Network.webSocketFrameError", || {
+                object! {
+                    "requestId": id.clone(), "timestamp": timestamp(), "errorMessage": why,
+                }
+            });
+        }
+        self.emit(place, Topic::Network, "Network.webSocketClosed", || {
+            object! { "requestId": id.clone(), "timestamp": timestamp() }
+        });
+        self.traffic.sockets.borrow_mut().remove(&ticket);
+    }
+
+    /// Lets go of everything a session holds.
+    pub fn let_go(&self, session: &Session) {
+        self.traffic.patterns.borrow_mut().remove(&session.number);
+        let held: Vec<String> = {
+            let paused = self.traffic.paused.borrow();
+            let own = paused
+                .iter()
+                .filter(|(_, paused)| paused.session.number == session.number);
+            own.map(|(name, _)| name.clone()).collect()
+        };
+        for name in held {
+            let paused = self.traffic.paused.borrow_mut().remove(&name);
+            if let Some(paused) = paused {
+                self.go_on(paused, |_| {});
+            }
+        }
+    }
+
+    /// Lets something that was held go on, to others who want to hold it
+    /// first.
+    fn go_on(&self, mut paused: Paused, change: impl FnOnce(&mut Request)) {
+        let ticket = paused.ticket;
+        if paused.is_response {
+            self.resume(ticket);
+            return;
+        }
+        if paused.others.is_empty() {
+            self.loader().send_held(ticket, change);
+            return;
+        }
+        if let Some(mut request) = self.loader().held(ticket) {
+            change(&mut request);
+            let next = paused.others.remove(0);
+            self.hold(
+                &request,
+                Paused {
+                    session: next,
+                    ..paused
+                },
+                None,
+            );
+            self.loader().change_held(ticket, request);
+        }
+    }
+
+    /// Lets a response that was held go on.
+    fn resume(&self, ticket: u32) {
+        if let Some((request, head)) = self.loader().parked_head(ticket) {
+            self.tell_answer(ticket, &request, &head);
+        }
+        self.loader().resume(ticket);
+    }
+}
+
+/// Reports whether an address fits a pattern where `*` stands for anything and
+/// `?` for one character.
+fn matches(pattern: &str, address: &str) -> bool {
+    if !pattern.contains(['?', '\\']) {
+        return fits(pattern, address);
+    }
+    let (pattern, address) = (pattern.as_bytes(), address.as_bytes());
+    let (mut p, mut a) = (0, 0);
+    let mut star = None;
+    while a < address.len() {
+        let is_escaped = pattern.get(p) == Some(&b'\\') && p + 1 < pattern.len();
+        let here = pattern.get(p + usize::from(is_escaped));
+        if !is_escaped && here == Some(&b'*') {
+            star = Some((p, a));
+            p += 1;
+        } else if here == Some(&address[a]) || !is_escaped && here == Some(&b'?') {
+            p += 1 + usize::from(is_escaped);
+            a += 1;
+        } else if let Some((at, from)) = star {
+            p = at + 1;
+            a = from + 1;
+            star = Some((at, from + 1));
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|byte| *byte == b'*')
+}
+
+/// Returns bytes from the text that stands for them.
+///
+/// # Errors
+///
+/// Fails when the text is something else.
+pub fn from_base64(text: &str) -> Result<Vec<u8>, Failure> {
+    match web::coding::from_base64(text.as_bytes()) {
+        Some(bytes) => Ok(bytes),
+        None => invalid("Invalid parameters: Failed to deserialize base64"),
+    }
+}
+
+/// Describes a body, as text if it is one.
+fn show_body(body: &[u8]) -> Json {
+    match std::str::from_utf8(body) {
+        Ok(text) if !body.contains(&0) => object! { "body": text, "base64Encoded": false },
+        _ => object! { "body": to_base64(body), "base64Encoded": true },
+    }
+}
+
+/// Describes the body of a response that is held.
+fn show_parked(body: Option<Result<Vec<u8>, String>>) -> Answer {
+    match body {
+        Some(Ok(body)) => Ok(object! { "body": to_base64(&body), "base64Encoded": true }),
+        Some(Err(why)) => fail(why),
+        None => fail("Can only get response body on requests captured after headers received."),
+    }
+}
+
+/// Runs a command of the `Network` domain.
+pub fn run(agent: &Agent, session: &Rc<Session>, name: &str, params: &Json) -> Answer {
+    match name {
+        "enable" | "disable" => {
+            session.follow(Topic::Network, name == "enable");
+            Ok(nothing())
+        }
+        "getResponseBody" => {
+            let id = text(params, "requestId")?;
+            let bodies = agent.traffic.bodies.borrow();
+            match bodies.iter().rev().find(|(known, _)| known == id) {
+                Some((_, body)) => Ok(show_body(body)),
+                None => fail("No resource with given identifier found"),
+            }
+        }
+        "setExtraHTTPHeaders" => {
+            let given = params.get("headers").members().iter();
+            let read =
+                |(name, value): &(String, Json)| Some((name.clone(), value.as_str()?.to_owned()));
+            agent.loader().overrides.borrow_mut().headers = given.filter_map(read).collect();
+            Ok(nothing())
+        }
+        "setUserAgentOverride" => crate::emulation::set_agent(agent, params),
+        "emulateNetworkConditions" => {
+            let is_offline = is_set(params, "offline");
+            agent.set_offline(is_offline);
+            Ok(nothing())
+        }
+        "emulateNetworkConditionsByRule" | "overrideNetworkState" => {
+            let is_offline = is_set(params, "offline")
+                || params
+                    .get("matchedNetworkConditions")
+                    .items()
+                    .iter()
+                    .any(|rule| is_set(rule, "offline"));
+            agent.set_offline(is_offline);
+            Ok(object! { "ruleIds": Json::Array(Vec::new()) })
+        }
+        "setBlockedURLs" => {
+            let given = params.get("urls").items().iter();
+            let given = given.filter_map(|url| url.as_str().map(str::to_owned));
+            agent.loader().overrides.borrow_mut().blocked = given.collect();
+            Ok(nothing())
+        }
+        "getCookies" => {
+            let given = params.get("urls").items().iter();
+            let mut urls: Vec<Url> = given
+                .filter_map(|url| Url::parse(url.as_str()?, None))
+                .collect();
+            if urls.is_empty() {
+                let places: Vec<u32> = {
+                    let frames = agent.kept.frames.borrow();
+                    frames.iter().map(|frame| frame.place).collect()
+                };
+                let own = places
+                    .into_iter()
+                    .filter(|place| agent.top_of(*place) == session.place);
+                urls = own
+                    .filter_map(|place| Url::parse(&agent.address_at(place), None))
+                    .collect();
+            }
+            let jar = lock(&agent.loader().jar);
+            let known = jar.all().into_iter();
+            let fits = known.filter(|cookie| urls.iter().any(|url| cookie.is_for(url)));
+            let shown = fits.map(crate::cookies::describe).collect();
+            Ok(object! { "cookies": Json::Array(shown) })
+        }
+        "getAllCookies" => crate::cookies::run(&agent.loader().jar, "getCookies", params)
+            .unwrap_or_else(|| unknown("Network.getAllCookies")),
+        "setCookie" => {
+            let page = Url::parse(&agent.address_at(session.place), None);
+            let cookie = crate::cookies::read(params, page.as_ref())?;
+            let is_stored = lock(&agent.loader().jar).store(cookie, false);
+            Ok(object! { "success": is_stored })
+        }
+        "setCookies" => {
+            let page = Url::parse(&agent.address_at(session.place), None);
+            let given = params.get("cookies").items().iter();
+            let made: Result<Vec<_>, _> = given
+                .map(|cookie| crate::cookies::read(cookie, page.as_ref()))
+                .collect();
+            let mut jar = lock(&agent.loader().jar);
+            for cookie in made? {
+                jar.store(cookie, false);
+            }
+            Ok(nothing())
+        }
+        "deleteCookies" => {
+            let wanted = text(params, "name")?;
+            let url = params.get("url").as_str();
+            let url = url.and_then(|url| Url::parse(url, None));
+            let page = Url::parse(&agent.address_at(session.place), None);
+            let domain = params.get("domain").as_str();
+            let host = match domain {
+                Some(domain) => Some(domain.trim_start_matches('.').to_owned()),
+                None => url.or(page).map(|url| url.hostname()),
+            };
+            let path = params.get("path").as_str();
+            lock(&agent.loader().jar).remove(|cookie| {
+                cookie.name == wanted
+                    && host.as_ref().is_none_or(|host| cookie.domain == *host)
+                    && path.is_none_or(|path| cookie.path == path)
+            });
+            Ok(nothing())
+        }
+        "clearBrowserCookies" => {
+            lock(&agent.loader().jar).remove(|_| true);
+            Ok(nothing())
+        }
+        "getRequestPostData" => fail("No resource with given id was found"),
+        "canClearBrowserCache" | "canClearBrowserCookies" | "canEmulateNetworkConditions" => {
+            Ok(object! { "result": true })
+        }
+        "setCacheDisabled"
+        | "clearBrowserCache"
+        | "setBypassServiceWorker"
+        | "setAttachDebugStack"
+        | "setAcceptedEncodings"
+        | "clearAcceptedEncodingsOverride"
+        | "enableReportingApi"
+        | "configureDurableMessages" => Ok(nothing()),
+        _ => unknown(&format!("Network.{name}")),
+    }
+}
+
+/// Runs a command of the `Fetch` domain. Returns nothing if the answer comes
+/// later.
+pub fn run_fetch(
+    agent: &Agent,
+    session: &Rc<Session>,
+    name: &str,
+    command: &Command,
+) -> Option<Answer> {
+    let params = &command.params;
+    let answer = match name {
+        "enable" => {
+            let given = params.get("patterns").items();
+            let read = |given: &Json| Pattern {
+                address: given.get("urlPattern").as_str().unwrap_or("*").to_owned(),
+                kind: given.get("resourceType").as_str().map(str::to_owned),
+                is_response: given.get("requestStage").as_str() == Some("Response"),
+            };
+            let mut patterns: Vec<Pattern> = given.iter().map(read).collect();
+            if patterns.is_empty() {
+                patterns.push(read(&nothing()));
+            }
+            let knows = is_set(params, "handleAuthRequests");
+            let mut all = agent.traffic.patterns.borrow_mut();
+            all.insert(session.number, (patterns, knows));
+            Ok(nothing())
+        }
+        "disable" => {
+            agent.let_go(session);
+            Ok(nothing())
+        }
+        "getResponseBody" => {
+            let ticket = match find_paused(agent, params, |paused| paused.ticket) {
+                Ok(ticket) => ticket,
+                Err(failure) => return Some(Err(failure)),
+            };
+            match agent.loader().parked_body(ticket) {
+                None if agent.loader().parked_head(ticket).is_some() => {
+                    let waiting = (ticket, command.id, Rc::clone(session));
+                    agent.traffic.parked.borrow_mut().push(waiting);
+                    return None;
+                }
+                body => show_parked(body),
+            }
+        }
+        "continueRequest" => go_on(agent, params),
+        "continueResponse" => change_response(agent, params),
+        "continueWithAuth" => log_in(agent, params),
+        "fulfillRequest" => fulfill(agent, params),
+        "failRequest" => refuse(agent, params),
+        _ => unknown(&command.method),
+    };
+    Some(answer)
+}
+
+/// Looks at something that is held.
+fn find_paused<R>(
+    agent: &Agent,
+    params: &Json,
+    look: impl FnOnce(&Paused) -> R,
+) -> Result<R, Failure> {
+    let name = text(params, "requestId")?;
+    match agent.traffic.paused.borrow().get(name) {
+        Some(paused) => Ok(look(paused)),
+        None => invalid("Invalid InterceptionId."),
+    }
+}
+
+/// Takes something that is held.
+fn take_paused(agent: &Agent, params: &Json) -> Result<Paused, Failure> {
+    let name = text(params, "requestId")?;
+    match agent.traffic.paused.borrow_mut().remove(name) {
+        Some(paused) => Ok(paused),
+        None => invalid("Invalid InterceptionId."),
+    }
+}
+
+/// Lets something go on, perhaps with changes.
+fn go_on(agent: &Agent, params: &Json) -> Answer {
+    let url = match params.get("url").as_str() {
+        Some(url) => match Url::parse(url, None) {
+            Some(url) => Some(url),
+            None => return invalid("Invalid URL"),
+        },
+        None => None,
+    };
+    let method = params.get("method").as_str();
+    let body = params
+        .get("postData")
+        .as_str()
+        .map(from_base64)
+        .transpose()?;
+    let headers = params.get("headers");
+    let headers = (!headers.is_null()).then(|| read_headers(headers));
+    let paused = take_paused(agent, params)?;
+    agent.go_on(paused, |request| {
+        if let Some(url) = url {
+            request.url = url;
+        }
+        if let Some(method) = method {
+            method.clone_into(&mut request.method);
+        }
+        if let Some(body) = body {
+            request.body = Some(body);
+        }
+        if let Some(headers) = headers {
+            request.headers = headers;
+        }
+    });
+    Ok(nothing())
+}
+
+/// Lets a response go on with another status or headers.
+fn change_response(agent: &Agent, params: &Json) -> Answer {
+    let paused = take_paused(agent, params)?;
+    let status = params.get("responseCode").as_i64();
+    let headers = params.get("responseHeaders");
+    let phrase = params.get("responsePhrase").as_str();
+    agent.loader().change_parked(paused.ticket, |head| {
+        if let Some(status) = status.and_then(|status| u16::try_from(status).ok()) {
+            head.status = status;
+        }
+        if let Some(phrase) = phrase {
+            phrase.clone_into(&mut head.reason);
+        }
+        if !headers.is_null() {
+            let mut made = Headers::default();
+            for (name, value) in read_headers(headers) {
+                made.push(name, value);
+            }
+            head.headers = made;
+        }
+    });
+    agent.resume(paused.ticket);
+    Ok(nothing())
+}
+
+/// Answers a server that wants a name and password.
+fn log_in(agent: &Agent, params: &Json) -> Answer {
+    let paused = take_paused(agent, params)?;
+    let given = params.get("authChallengeResponse");
+    match given.get("response").as_str() {
+        Some("ProvideCredentials") => {
+            let user = given.get("username").as_str().unwrap_or("");
+            let password = given.get("password").as_str().unwrap_or("");
+            agent.loader().log_in(paused.ticket, user, password);
+        }
+        Some("CancelAuth" | "Default") => agent.resume(paused.ticket),
+        _ => return invalid("Unrecognized authChallengeResponse"),
+    }
+    Ok(nothing())
+}
+
+/// Returns the usual text for a status.
+fn phrase_for(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        410 => "Gone",
+        418 => "I'm a teapot",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "",
+    }
+}
+
+/// Answers a request without a server.
+fn fulfill(agent: &Agent, params: &Json) -> Answer {
+    let status = crate::message::number(params, "responseCode")? as u16;
+    let body = params.get("body").as_str().map(from_base64).transpose()?;
+    let body = body.unwrap_or_default();
+    let mut headers = read_headers(params.get("responseHeaders"));
+    if headers.is_empty()
+        && let Some(packed) = params.get("binaryResponseHeaders").as_str()
+    {
+        let packed = String::from_utf8_lossy(&from_base64(packed)?).into_owned();
+        let split = packed.split('\0').filter_map(|line| line.split_once(':'));
+        headers = split
+            .map(|(name, value)| (name.trim().to_owned(), value.trim().to_owned()))
+            .collect();
+    }
+    let phrase = params.get("responsePhrase").as_str();
+    let phrase = phrase.unwrap_or_else(|| phrase_for(status)).to_owned();
+    let paused = take_paused(agent, params)?;
+    let ticket = paused.ticket;
+    let request = agent.loader().held(ticket);
+    let request = request.or_else(|| Some(agent.loader().parked_head(ticket)?.0));
+    let Some(request) = request else {
+        return Ok(nothing());
+    };
+    let mut made = Headers::default();
+    for (name, value) in &headers {
+        made.push(name.as_str(), value.as_str());
+    }
+    let head = Head {
+        status,
+        reason: phrase.clone(),
+        headers: made,
+        version: Version::Http11,
+        remote: None,
+        connection: (0, false),
+        tls: None,
+        timing: None,
+        size: 0,
+    };
+    agent.tell_answer(ticket, &request, &head);
+    let mut response = Response::new(request.url, status, headers, body);
+    response.status_text = phrase;
+    agent.loader().answer_held(ticket, Ok(response));
+    Ok(nothing())
+}
+
+/// Lets a request fail.
+fn refuse(agent: &Agent, params: &Json) -> Answer {
+    let why = match text(params, "errorReason")? {
+        "Aborted" => "net::ERR_ABORTED",
+        "TimedOut" => "net::ERR_TIMED_OUT",
+        "AccessDenied" => "net::ERR_ACCESS_DENIED",
+        "ConnectionClosed" => "net::ERR_CONNECTION_CLOSED",
+        "ConnectionReset" => "net::ERR_CONNECTION_RESET",
+        "ConnectionRefused" => "net::ERR_CONNECTION_REFUSED",
+        "ConnectionAborted" => "net::ERR_CONNECTION_ABORTED",
+        "ConnectionFailed" => "net::ERR_CONNECTION_FAILED",
+        "NameNotResolved" => "net::ERR_NAME_NOT_RESOLVED",
+        "InternetDisconnected" => "net::ERR_INTERNET_DISCONNECTED",
+        "AddressUnreachable" => "net::ERR_ADDRESS_UNREACHABLE",
+        "BlockedByClient" => "net::ERR_BLOCKED_BY_CLIENT",
+        "BlockedByResponse" => "net::ERR_BLOCKED_BY_RESPONSE",
+        "Failed" => "net::ERR_FAILED",
+        _ => return invalid("Unknown errorReason"),
+    };
+    let paused = take_paused(agent, params)?;
+    agent
+        .loader()
+        .answer_held(paused.ticket, Err(why.to_owned()));
+    Ok(nothing())
+}

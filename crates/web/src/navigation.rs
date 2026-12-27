@@ -159,6 +159,14 @@ impl Place {
 /// Where one document is shown after another: a window or a frame.
 #[derive(Default)]
 pub struct Place {
+    /// Tells it from others for as long as the page runs.
+    pub id: u32,
+    /// The number of the last request for a document.
+    pub visit: Cell<u32>,
+    /// What it shows once it does not have to wait anymore.
+    held: RefCell<Option<Held>>,
+    /// Whether it has to wait.
+    is_held: Cell<bool>,
     /// Tells it from others in the history.
     key: PlaceKey,
     /// The history.
@@ -176,6 +184,9 @@ pub struct Place {
     /// Whether it is about to be closed.
     is_closing: Cell<bool>,
 }
+
+/// What a window that waits shows first: a request and the window it is from.
+type Held = Option<(Request, Obj)>;
 
 /// What becomes of the document that is shown.
 #[derive(Clone)]
@@ -286,6 +297,7 @@ impl Web {
     /// Makes the place of a new frame or window.
     fn new_place(&self, key: PlaceKey, session: Rc<Session>) -> Rc<Place> {
         Rc::new(Place {
+            id: self.next_number(),
             key,
             session,
             is_fresh: Cell::new(true),
@@ -349,6 +361,7 @@ impl Web {
         if place.session.find(place.key).is_none() {
             place.session.replace(place.key, None, &entry);
         }
+        self.tell(|watcher| watcher.window_shown(self, global, None));
     }
 
     /// Returns what is known about the document of a window.
@@ -508,6 +521,7 @@ impl Web {
         let url = entry.url.clone();
         (*own.url.borrow_mut()).clone_from(&url);
         self.find_target(scope.document(), &url);
+        self.tell(|watcher| watcher.moved_inside(self, global, false));
         self.in_realm(scope.realm(), || {
             self.load_state(global, entry);
             if tells {
@@ -569,7 +583,13 @@ impl Web {
     /// Gives up what a window is about to show.
     pub fn stop_visit(&self, global: Obj) {
         let place = self.place(global);
-        self.stop_fetch(place.ticket.take());
+        let ticket = place.ticket.take();
+        self.stop_fetch(ticket);
+        if ticket != 0 {
+            self.tell(|watcher| {
+                watcher.visit_ended(self, global, ticket, Some("net::ERR_ABORTED"))
+            });
+        }
         let scope = self.scope_of(global).expect("the object is a window");
         self.let_go(&place, scope.window().frame.get());
     }
@@ -592,7 +612,11 @@ impl Web {
         if scope.window().is_closed.get() {
             return;
         }
-        self.stop_fetch(place.ticket.take());
+        let old = place.ticket.take();
+        self.stop_fetch(old);
+        if old != 0 {
+            self.tell(|watcher| watcher.visit_ended(self, global, old, Some("net::ERR_ABORTED")));
+        }
         if let Some(frame) = frame
             && !place.is_holding.replace(true)
         {
@@ -619,6 +643,12 @@ impl Web {
             };
             web.show(global, outcome, &entry, how);
         };
+        let mut request = request;
+        request.place = place.id;
+        let ticket = self.next_ticket.get();
+        place.ticket.set(ticket);
+        place.visit.set(ticket);
+        self.tell(|watcher| watcher.visit_began(self, global, ticket, &request));
         let ticket = match given {
             Some(text) => {
                 let kind = "text/html;charset=utf-8".to_owned();
@@ -691,14 +721,22 @@ impl Web {
         let scope = self.scope_of(global).expect("the object is a window");
         let place = self.place(global);
         let frame = scope.window().frame.get();
-        place.ticket.set(0);
+        let ticket = place.ticket.take();
         if scope.window().is_closed.get() {
             self.let_go(&place, frame);
             return;
         }
         let is_nothing =
             |response: &Response| [204, 205].contains(&response.status) || is_download(response);
-        if outcome.as_ref().is_ok_and(is_nothing) {
+        if let Ok(response) = outcome.as_ref()
+            && is_nothing(response)
+        {
+            if is_download(response) {
+                let request = &asked.request;
+                self.tell(|watcher| watcher.downloads(self, global, request, response, ""));
+            }
+            let why = Some("net::ERR_ABORTED");
+            self.tell(|watcher| watcher.visit_ended(self, global, ticket, why));
             self.let_go(&place, frame);
             return;
         }
@@ -708,6 +746,9 @@ impl Web {
         {
             let message = format!("Failed to load {}: {message}", asked.url);
             self.client.console("error", &message);
+        }
+        if let Some(message) = &failure {
+            self.tell(|watcher| watcher.visit_ended(self, global, ticket, Some(message)));
         }
         let response =
             outcome.unwrap_or_else(|_| Response::new(asked.url.clone(), 0, Vec::new(), Vec::new()));
@@ -764,6 +805,7 @@ impl Web {
         self.describe(global, &response, &asked.request);
         let scope = self.scope_of(global).expect("just made");
         self.in_realm(scope.realm(), || self.load_state(global, &entry));
+        self.tell(|watcher| watcher.window_shown(self, global, Some(&response)));
         let kind = response.header("content-type").unwrap_or("text/html");
         let (text, encoding) = read_text(&response, kind);
         own.encoding.set(encoding);
@@ -808,7 +850,7 @@ impl Web {
     }
 
     /// Asks the documents of a window whether they can be left.
-    fn ask_to_leave(&self, global: Obj) {
+    pub fn ask_to_leave(&self, global: Obj) {
         let scope = self.scope_of(global).expect("the object is a window");
         self.in_realm(scope.realm(), || {
             let interface = Interface::named("BeforeUnloadEvent");
@@ -862,12 +904,13 @@ impl Web {
             self.leave(global);
             own.window.set(None);
             self.destroy_window(global);
+            self.tell(|watcher| watcher.frame_gone(self, global));
             self.let_go(&place, Some(node));
         }
     }
 
     /// Moves along the history of a window.
-    fn traverse(&self, global: Obj, delta: i32) {
+    pub fn traverse(&self, global: Obj, delta: i32) {
         let outer = self.outer_of(global).as_object().expect("windows have one");
         self.queue_task(vec![outer.erase()], move |web, held| {
             let global = web.inner_of(object_of(held[0]));
@@ -937,7 +980,7 @@ impl Web {
     }
 
     /// Returns the windows in the frames of a window and those in them.
-    fn windows_in(&self, global: Obj) -> Vec<Obj> {
+    pub fn windows_in(&self, global: Obj) -> Vec<Obj> {
         let mut found = vec![global];
         let scope = self.scope_of(global).expect("the object is a window");
         for frame in self.frames(scope.document()) {
@@ -999,15 +1042,56 @@ impl Web {
         if !name.eq_ignore_ascii_case("_blank") && !how.is_apart {
             name.clone_into(&mut scope.window().name.borrow_mut());
         }
-        match request {
-            Some(request) if request.url.to_string() != "about:blank" => {
-                self.visit(made, from, request, None, How::Replace);
-            }
-            _ => self.queue_task(vec![made.erase()], |web, held| {
+        let first = request.filter(|request| request.url.to_string() != "about:blank");
+        let url = first.as_ref().map(|request| request.url.to_string());
+        let url = url.unwrap_or_default();
+        let first = first.map(|request| (request, from));
+        if self.ask_watcher(|watcher| watcher.opened(self, made, from, &url, how)) {
+            let place = self.place(made);
+            place.is_held.set(true);
+            *place.held.borrow_mut() = Some(first);
+        } else {
+            self.show_first(made, first);
+        }
+        Some((made, true))
+    }
+
+    /// Shows what a new window is for.
+    fn show_first(&self, global: Obj, first: Held) {
+        match first {
+            Some((request, from)) => self.visit(global, from, request, None, How::Replace),
+            None => self.queue_task(vec![global.erase()], |web, held| {
                 web.tell_loaded(object_of(held[0]));
             }),
         }
-        Some((made, true))
+    }
+
+    /// Lets a new window that waits show what it is for.
+    pub fn release_window(&self, global: Obj) {
+        let place = self.place(global);
+        if place.is_held.replace(false) {
+            let first = place.held.borrow_mut().take();
+            self.show_first(global, first.flatten());
+        }
+    }
+
+    /// Reports whether a window waits before it shows anything.
+    pub fn is_held(&self, global: Obj) -> bool {
+        self.place(global).is_held.get()
+    }
+
+    /// Returns the addresses in the history of a window, with the number of the
+    /// one that is shown.
+    pub fn history(&self, global: Obj) -> (usize, Vec<(u32, String)>) {
+        let place = self.place(global);
+        let steps = place.session.steps.borrow();
+        let shown = steps.iter().map(|step| {
+            let entry = step.iter().find(|(key, _)| *key == place.key);
+            entry.map_or((0, String::new()), |(_, entry)| {
+                (entry.document, entry.url.to_string())
+            })
+        });
+        (place.session.at.get(), shown.collect())
     }
 
     /// Goes where a link leads.
@@ -1077,6 +1161,7 @@ impl Web {
         self.stop_visit(global);
         self.destroy_window(global);
         self.roots.tops.borrow_mut().retain(|top| *top != outer);
+        self.tell(|watcher| watcher.closed(self, outer));
     }
 }
 
@@ -1262,6 +1347,7 @@ fn set_state(web: &Web, this: Obj, args: &[Value], how: How) -> Result {
     };
     web.note(global, &made, how);
     *own.url.borrow_mut() = url;
+    web.tell(|watcher| watcher.moved_inside(web, global, true));
     let scope = web.scope_of(global).expect("the object is a window");
     web.in_realm(scope.realm(), || web.load_state(global, &made));
     Ok(Value::UNDEFINED)
@@ -1418,6 +1504,7 @@ impl Web {
             let shown = event::new_event(self, interface, "pageshow", flags, &fields);
             event::dispatch_to(self, target, shown, named);
         });
+        self.tell(|watcher| watcher.became(self, global, Ready::Complete));
         if let Some(frame) = scope.window().frame.get() {
             event::fire_at(self, frame, "load", 0);
             self.let_go(&self.place(global), Some(frame));

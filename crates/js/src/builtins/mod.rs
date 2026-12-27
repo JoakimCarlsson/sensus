@@ -10,6 +10,7 @@ mod error;
 mod function;
 mod helper;
 mod hosted;
+pub(crate) mod inspect;
 mod iterator;
 mod json;
 mod math;

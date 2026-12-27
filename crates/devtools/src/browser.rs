@@ -1,0 +1,798 @@
+//! The browser around pages: the `Browser` and `Target` domains, and who
+//! follows which page.
+
+use crate::agent::{Agent, Command, Host, Link, Note};
+use crate::frames::Eyes;
+use crate::message::{
+    self, Answer, Sink, fail, frame_name, invalid, is_set, nothing, text, unknown, write_answer,
+    write_event,
+};
+use json::{Json, object};
+use net::{Client, Jar};
+use page::{Page, Settings};
+use std::rc::Rc;
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex, Weak};
+use url::Url;
+use web::random;
+use web::shared::{Shared, lock};
+
+/// The size of the stack of a page.
+const STACK_SIZE: usize = 16 * 1024 * 1024;
+/// The version clients are told.
+pub const VERSION: &str = "151.0.7922.108";
+
+/// Pages that share cookies and storage.
+struct Group {
+    /// Its name.
+    name: String,
+    /// The cookies.
+    jar: Arc<Mutex<Jar>>,
+    /// What pages stored.
+    shared: Arc<Shared>,
+    /// How its pages are made.
+    settings: Settings,
+}
+
+/// A window clients can follow.
+struct Target {
+    /// Its name.
+    name: String,
+    /// The number of the page.
+    engine: u32,
+    /// The place in it.
+    place: u32,
+    /// Leads to the page.
+    link: Arc<Link>,
+    /// The name of its group.
+    group: String,
+    /// The window that opened it.
+    opener: Option<String>,
+    /// What it shows.
+    url: String,
+    /// The title of that.
+    title: String,
+}
+
+/// Which new targets a session follows.
+#[derive(Clone, Copy)]
+struct Auto {
+    /// Whether they wait until it is ready.
+    waits: bool,
+}
+
+/// What a client follows: the browser or a target.
+struct Session {
+    /// Its name; that of the first one of a connection is empty.
+    name: String,
+    /// The number of the connection.
+    connection: u32,
+    /// The name of the session that made it.
+    parent: String,
+    /// The target, if it is not the browser.
+    target: Option<String>,
+    /// Whether it is told about targets.
+    discovers: bool,
+    /// Which targets it follows on its own.
+    auto: Option<Auto>,
+}
+
+/// A connection of a client.
+struct Connection {
+    /// Its number.
+    number: u32,
+    /// Where messages go.
+    sink: Sink,
+}
+
+/// All that changes.
+#[derive(Default)]
+struct State {
+    /// The groups; the first one is the default.
+    groups: Vec<Group>,
+    /// The targets.
+    targets: Vec<Target>,
+    /// The sessions.
+    sessions: Vec<Session>,
+    /// The connections.
+    connections: Vec<Connection>,
+    /// The number of the last page or connection.
+    last: u32,
+}
+
+/// The browser.
+pub struct Browser {
+    /// Itself, for the threads of pages.
+    this: Weak<Browser>,
+    /// Tells it from others.
+    pub id: String,
+    /// The connections of all pages.
+    client: Arc<Client>,
+    /// What changes.
+    state: Mutex<State>,
+}
+
+impl State {
+    /// Sends an event to a session.
+    fn send(&self, session: &Session, method: &str, params: Json) {
+        let mut connections = self.connections.iter();
+        if let Some(to) = connections.find(|to| to.number == session.connection) {
+            (to.sink)(write_event(method, params, &session.name));
+        }
+    }
+
+    /// Describes a target.
+    fn describe(&self, target: &Target) -> Json {
+        let is_attached = self
+            .sessions
+            .iter()
+            .any(|session| session.target.as_ref() == Some(&target.name));
+        let mut shown = object! {
+            "targetId": target.name.clone(),
+            "type": "page",
+            "title": target.title.clone(),
+            "url": target.url.clone(),
+            "attached": is_attached,
+            "canAccessOpener": target.opener.is_some(),
+            "browserContextId": target.group.clone(),
+        };
+        if let Some(opener) = &target.opener {
+            shown.set("openerId", opener.clone());
+            shown.set("openerFrameId", opener.clone());
+        }
+        shown
+    }
+
+    /// Returns the target with a name.
+    fn target(&self, name: &str) -> Option<&Target> {
+        self.targets.iter().find(|target| target.name == name)
+    }
+
+    /// Tells those who are interested about a target.
+    fn announce(&self, method: &str, target: &Target) {
+        for session in self.sessions.iter().filter(|session| session.discovers) {
+            let shown = self.describe(target);
+            self.send(session, method, object! { "targetInfo": shown });
+        }
+    }
+
+    /// Lets a session follow a target. Returns the name of the new session.
+    fn attach(&mut self, parent: &str, connection: u32, target: &str, waits: bool) -> String {
+        let name = random::uuid().replace('-', "").to_uppercase();
+        self.sessions.push(Session {
+            name: name.clone(),
+            connection,
+            parent: parent.to_owned(),
+            target: Some(target.to_owned()),
+            discovers: false,
+            auto: None,
+        });
+        let found = self.target(target).expect("the target is there");
+        let sink = self
+            .connections
+            .iter()
+            .find(|known| known.number == connection);
+        if let Some(to) = sink {
+            found.link.put(Note::Attach {
+                session: name.clone(),
+                place: found.place,
+                sink: Arc::clone(&to.sink),
+            });
+        }
+        let params = object! {
+            "sessionId": name.clone(),
+            "targetInfo": self.describe(found),
+            "waitingForDebugger": waits,
+        };
+        let mut sessions = self.sessions.iter();
+        let above = sessions.find(|above| above.name == parent && above.connection == connection);
+        if let Some(above) = above {
+            self.send(above, "Target.attachedToTarget", params);
+        }
+        name
+    }
+
+    /// Lets everybody who wants to follow a new target. Returns whether it has
+    /// to wait.
+    fn attach_all(&mut self, target: &str) -> bool {
+        let followers: Vec<(String, u32, Auto)> = self
+            .sessions
+            .iter()
+            .filter(|session| session.target.is_none())
+            .filter_map(|session| Some((session.name.clone(), session.connection, session.auto?)))
+            .collect();
+        let mut waits = false;
+        for (name, connection, auto) in followers {
+            self.attach(&name, connection, target, auto.waits);
+            waits |= auto.waits;
+        }
+        waits
+    }
+
+    /// Ends a session.
+    fn detach(&mut self, name: &str) {
+        let Some(at) = self
+            .sessions
+            .iter()
+            .position(|session| session.name == name && !name.is_empty())
+        else {
+            return;
+        };
+        let gone = self.sessions.remove(at);
+        let mut params = object! { "sessionId": gone.name.clone() };
+        if let Some(target) = &gone.target {
+            params.set("targetId", target.clone());
+            if let Some(target) = self.target(target) {
+                target.link.put(Note::Detach(gone.name.clone()));
+            }
+        }
+        let mut sessions = self.sessions.iter();
+        let above =
+            sessions.find(|above| above.name == gone.parent && above.connection == gone.connection);
+        if let Some(above) = above {
+            self.send(above, "Target.detachedFromTarget", params);
+        }
+    }
+
+    /// Forgets a target.
+    fn remove(&mut self, name: &str) {
+        let followers = self
+            .sessions
+            .iter()
+            .filter(|session| session.target.as_deref() == Some(name));
+        let followers: Vec<String> = followers.map(|session| session.name.clone()).collect();
+        for follower in followers {
+            self.detach(&follower);
+        }
+        self.targets.retain(|target| target.name != name);
+        for session in self.sessions.iter().filter(|session| session.discovers) {
+            let params = object! { "targetId": name };
+            self.send(session, "Target.targetDestroyed", params);
+        }
+    }
+}
+
+impl Browser {
+    /// Makes a browser without pages.
+    pub fn new(settings: Settings) -> Arc<Browser> {
+        let client = Arc::new(Client::new(settings.config.clone()));
+        let group = Group {
+            name: random::uuid().replace('-', "").to_uppercase(),
+            jar: Arc::default(),
+            shared: Arc::default(),
+            settings,
+        };
+        Arc::new_cyclic(|this| Browser {
+            this: Weak::clone(this),
+            id: random::uuid(),
+            client,
+            state: Mutex::new(State {
+                groups: vec![group],
+                ..State::default()
+            }),
+        })
+    }
+
+    /// Adds a connection of a client. Returns its number.
+    pub fn connect(&self, sink: Sink) -> u32 {
+        let mut state = lock(&self.state);
+        state.last += 1;
+        let number = state.last;
+        state.connections.push(Connection { number, sink });
+        state.sessions.push(Session {
+            name: String::new(),
+            connection: number,
+            parent: String::new(),
+            target: None,
+            discovers: false,
+            auto: None,
+        });
+        number
+    }
+
+    /// Forgets a connection.
+    pub fn disconnect(&self, number: u32) {
+        let mut state = lock(&self.state);
+        state.connections.retain(|known| known.number != number);
+        let gone: Vec<Session> = state
+            .sessions
+            .extract_if(.., |session| session.connection == number)
+            .collect();
+        for session in gone {
+            if let Some(target) = session.target.and_then(|name| state.target(&name)) {
+                target.link.put(Note::Detach(session.name));
+            }
+        }
+    }
+
+    /// Lets a connection follow a target directly, without a session of the
+    /// browser. Returns whether there is such a target.
+    pub fn follow(&self, connection: u32, target: &str) -> bool {
+        let mut state = lock(&self.state);
+        let State {
+            sessions,
+            targets,
+            connections,
+            ..
+        } = &mut *state;
+        let Some(target) = targets.iter().find(|known| known.name == target) else {
+            return false;
+        };
+        let own = sessions
+            .iter_mut()
+            .find(|session| session.connection == connection);
+        if let Some(own) = own {
+            own.target = Some(target.name.clone());
+            own.name = format!("direct-{connection}");
+        }
+        let to = connections.iter().find(|to| to.number == connection);
+        if let Some(to) = to {
+            target.link.put(Note::Attach {
+                session: format!("direct-{connection}"),
+                place: target.place,
+                sink: Arc::clone(&to.sink),
+            });
+        }
+        true
+    }
+
+    /// Returns what the browser calls itself.
+    pub fn user_agent(&self) -> String {
+        lock(&self.state).groups[0].settings.user_agent.clone()
+    }
+
+    /// Describes all targets.
+    pub fn list(&self) -> Vec<Json> {
+        let state = lock(&self.state);
+        let targets = state.targets.iter();
+        targets.map(|target| state.describe(target)).collect()
+    }
+
+    /// Takes a message of a client.
+    pub fn receive(&self, connection: u32, message: &str) {
+        let Ok(message) = Json::parse(message) else {
+            return;
+        };
+        let id = message.get("id").as_i64().unwrap_or(0);
+        let given = message.get("sessionId").as_str().unwrap_or("").to_owned();
+        let method = message.get("method").as_str().unwrap_or("").to_owned();
+        let params = match message.get("params") {
+            Json::Null => nothing(),
+            params => params.clone(),
+        };
+        let (sink, target) = {
+            let state = lock(&self.state);
+            let to = state
+                .connections
+                .iter()
+                .find(|known| known.number == connection);
+            let Some(to) = to else { return };
+            let sink = Arc::clone(&to.sink);
+            let session = state
+                .sessions
+                .iter()
+                .find(|session| session.connection == connection && session.name == given);
+            let Some(session) = session else {
+                drop(state);
+                let gone = object! {
+                    "id": id,
+                    "error": object! {
+                        "code": -32001, "message": "Session with given id not found.",
+                    },
+                };
+                return sink(gone.to_string());
+            };
+            (sink, session.target.clone())
+        };
+        let (domain, name) = method.split_once('.').unwrap_or_default();
+        let is_ours = matches!(domain, "Browser" | "Target" | "SystemInfo");
+        if let Some(target) = &target
+            && !is_ours
+        {
+            let state = lock(&self.state);
+            if let Some(target) = state.target(target) {
+                target.link.put(Note::Command(Command {
+                    id,
+                    session: given,
+                    method,
+                    params,
+                }));
+            }
+            return;
+        }
+        let answer = match domain {
+            "Browser" => self.browser(name, &params, target.as_deref()),
+            "Target" => self.target(name, &params, connection, &given, target.as_deref()),
+            "Storage" => self.storage(name, &params),
+            _ => unknown(&method),
+        };
+        sink(write_answer(id, answer, &given));
+        if method == "Browser.close" {
+            std::process::exit(0);
+        }
+    }
+
+    /// Runs a command of the `Browser` domain.
+    fn browser(&self, name: &str, params: &Json, target: Option<&str>) -> Answer {
+        match name {
+            "getVersion" => {
+                let state = lock(&self.state);
+                Ok(object! {
+                    "protocolVersion": "1.3",
+                    "product": format!("HeadlessChrome/{VERSION}"),
+                    "revision": "@sensus",
+                    "userAgent": state.groups[0].settings.user_agent.clone(),
+                    "jsVersion": "15.1",
+                })
+            }
+            "getWindowForTarget" => {
+                let given = params.get("targetId").as_str().or(target);
+                let state = lock(&self.state);
+                let mut targets = state.targets.iter();
+                match targets.position(|known| Some(known.name.as_str()) == given) {
+                    Some(at) => Ok(object! { "windowId": at + 1, "bounds": bounds() }),
+                    None => fail("No web contents for the given target id"),
+                }
+            }
+            "getWindowBounds" => Ok(object! { "bounds": bounds() }),
+            "close"
+            | "setWindowBounds"
+            | "setDownloadBehavior"
+            | "grantPermissions"
+            | "resetPermissions"
+            | "setPermission"
+            | "cancelDownload"
+            | "setContentsSize" => Ok(nothing()),
+            _ => unknown(&format!("Browser.{name}")),
+        }
+    }
+
+    /// Runs a command of the `Target` domain.
+    fn target(
+        &self,
+        name: &str,
+        params: &Json,
+        connection: u32,
+        session: &str,
+        own: Option<&str>,
+    ) -> Answer {
+        let is_this =
+            |known: &&mut Session| known.connection == connection && known.name == session;
+        match name {
+            "setDiscoverTargets" => {
+                let is_on = is_set(params, "discover");
+                let mut state = lock(&self.state);
+                if let Some(known) = state.sessions.iter_mut().find(is_this) {
+                    known.discovers = is_on;
+                }
+                if is_on {
+                    let known = state
+                        .sessions
+                        .iter()
+                        .find(|known| known.connection == connection && known.name == session);
+                    for target in &state.targets {
+                        if let Some(known) = known {
+                            let shown = state.describe(target);
+                            let shown = object! { "targetInfo": shown };
+                            state.send(known, "Target.targetCreated", shown);
+                        }
+                    }
+                }
+                Ok(nothing())
+            }
+            "setAutoAttach" => {
+                let is_on = is_set(params, "autoAttach");
+                let auto = Auto {
+                    waits: is_set(params, "waitForDebuggerOnStart"),
+                };
+                let mut state = lock(&self.state);
+                if let Some(known) = state.sessions.iter_mut().find(is_this) {
+                    known.auto = is_on.then_some(auto);
+                }
+                if is_on && own.is_none() {
+                    let followed: Vec<String> = state
+                        .sessions
+                        .iter()
+                        .filter(|known| known.connection == connection && known.parent == session)
+                        .filter_map(|known| known.target.clone())
+                        .collect();
+                    let names: Vec<String> = state
+                        .targets
+                        .iter()
+                        .map(|target| target.name.clone())
+                        .filter(|name| !followed.contains(name))
+                        .collect();
+                    for name in names {
+                        state.attach(session, connection, &name, false);
+                    }
+                }
+                Ok(nothing())
+            }
+            "createBrowserContext" => self.add_group(params),
+            "disposeBrowserContext" => self.remove_group(text(params, "browserContextId")?),
+            "getBrowserContexts" => {
+                let state = lock(&self.state);
+                let names = state.groups.iter().skip(1);
+                let names = names.map(|group| Json::from(group.name.clone())).collect();
+                Ok(object! { "browserContextIds": Json::Array(names) })
+            }
+            "getTargets" => Ok(object! { "targetInfos": Json::Array(self.list()) }),
+            "getTargetInfo" => {
+                let state = lock(&self.state);
+                match params.get("targetId").as_str().or(own) {
+                    Some(name) => match state.target(name) {
+                        Some(target) => Ok(object! { "targetInfo": state.describe(target) }),
+                        None => fail("No target with given id found"),
+                    },
+                    None => Ok(object! { "targetInfo": object! {
+                        "targetId": self.id.clone(),
+                        "type": "browser",
+                        "title": "",
+                        "url": "",
+                        "attached": true,
+                        "canAccessOpener": false,
+                    } }),
+                }
+            }
+            "createTarget" => {
+                let group = params.get("browserContextId").as_str();
+                let made = self.open(text(params, "url")?, group)?;
+                Ok(object! { "targetId": made })
+            }
+            "attachToTarget" => {
+                let name = text(params, "targetId")?;
+                let mut state = lock(&self.state);
+                if state.target(name).is_none() {
+                    return invalid("No target with given id found");
+                }
+                let made = state.attach(session, connection, name, false);
+                Ok(object! { "sessionId": made })
+            }
+            "attachToBrowserTarget" => {
+                let made = random::uuid().replace('-', "").to_uppercase();
+                let mut state = lock(&self.state);
+                state.sessions.push(Session {
+                    name: made.clone(),
+                    connection,
+                    parent: session.to_owned(),
+                    target: None,
+                    discovers: false,
+                    auto: None,
+                });
+                Ok(object! { "sessionId": made })
+            }
+            "detachFromTarget" => {
+                let given = params.get("sessionId").as_str().unwrap_or(session);
+                lock(&self.state).detach(given);
+                Ok(nothing())
+            }
+            "closeTarget" => {
+                let state = lock(&self.state);
+                match state.target(text(params, "targetId")?) {
+                    Some(target) => {
+                        target.link.put(Note::Close(target.place));
+                        Ok(object! { "success": true })
+                    }
+                    None => fail("No target with given id found"),
+                }
+            }
+            "activateTarget" | "setRemoteLocations" | "exposeDevToolsProtocol" => Ok(nothing()),
+            _ => unknown(&format!("Target.{name}")),
+        }
+    }
+
+    /// Runs a command of the `Storage` domain.
+    fn storage(&self, name: &str, params: &Json) -> Answer {
+        let state = lock(&self.state);
+        let wanted = params.get("browserContextId").as_str();
+        let mut groups = state.groups.iter();
+        let group = match wanted {
+            Some(wanted) => groups.find(|group| group.name == wanted),
+            None => groups.next(),
+        };
+        let Some(group) = group else {
+            return fail("Browser context not found");
+        };
+        crate::cookies::run(&group.jar, name, params)
+            .unwrap_or_else(|| unknown(&format!("Storage.{name}")))
+    }
+
+    /// Adds a group of pages.
+    fn add_group(&self, params: &Json) -> Answer {
+        let mut state = lock(&self.state);
+        let mut settings = state.groups[0].settings.clone();
+        if let Some(server) = params.get("proxyServer").as_str() {
+            let hosts = params.get("proxyBypassList").as_str().unwrap_or("");
+            match net::Proxy::parse(server) {
+                Some(mut proxy) => {
+                    proxy.bypass = split_hosts(hosts);
+                    settings.proxy = Some(Arc::new(proxy));
+                }
+                None => return invalid("Invalid proxy server"),
+            }
+        }
+        let name = random::uuid().replace('-', "").to_uppercase();
+        state.groups.push(Group {
+            name: name.clone(),
+            jar: Arc::default(),
+            shared: Arc::default(),
+            settings,
+        });
+        Ok(object! { "browserContextId": name })
+    }
+
+    /// Closes the pages of a group and forgets it.
+    fn remove_group(&self, name: &str) -> Answer {
+        let mut state = lock(&self.state);
+        let Some(at) = state.groups.iter().position(|group| group.name == name) else {
+            return fail(format!("Failed to find context with id {name}"));
+        };
+        if at == 0 {
+            return fail("The default context cannot be disposed");
+        }
+        state.groups.remove(at);
+        let targets = state.targets.iter().filter(|target| target.group == name);
+        let targets: Vec<String> = targets.map(|target| target.name.clone()).collect();
+        for target in targets {
+            if let Some(target) = state.target(&target) {
+                target.link.put(Note::Quit);
+            }
+            state.remove(&target);
+        }
+        Ok(nothing())
+    }
+
+    /// Opens a page. Returns the name of its target.
+    ///
+    /// # Errors
+    ///
+    /// Fails when there is no such group or the address is not valid.
+    pub fn open(&self, address: &str, group: Option<&str>) -> Result<String, message::Failure> {
+        let address = if address.is_empty() {
+            "about:blank"
+        } else {
+            address
+        };
+        let Some(url) = Url::parse(address, None) else {
+            return fail("Failed to open a new tab");
+        };
+        let link = Arc::<Link>::default();
+        let (engine, settings, jar, shared, group) = {
+            let mut state = lock(&self.state);
+            state.last += 1;
+            let engine = state.last;
+            let mut groups = state.groups.iter();
+            let found = match group {
+                Some(name) => groups.find(|known| known.name == name),
+                None => groups.next(),
+            };
+            let Some(found) = found else {
+                return fail("Failed to find browser context with id");
+            };
+            (
+                engine,
+                found.settings.clone(),
+                Arc::clone(&found.jar),
+                Arc::clone(&found.shared),
+                found.name.clone(),
+            )
+        };
+        let host: Arc<dyn Host> = self.this.upgrade().expect("the browser is there");
+        let (sender, receiver) = channel();
+        let (client, own) = (Arc::clone(&self.client), Arc::clone(&link));
+        let start = (address != "about:blank").then_some(url);
+        let work = move || {
+            let page = Page::with(settings, client, jar, shared);
+            let agent = Agent::new(page, engine, own, host);
+            *agent.start.borrow_mut() = start;
+            let eyes = Rc::new(Eyes(Rc::downgrade(&agent)));
+            agent.web().watch(Some(eyes.clone()));
+            *agent.loader().tap.borrow_mut() = Some(eyes);
+            let place = agent.kept.frames.borrow()[0].place;
+            let _ = sender.send(place);
+            agent.run();
+            agent.web().watch(None);
+            *agent.loader().tap.borrow_mut() = None;
+        };
+        let thread = std::thread::Builder::new()
+            .name(format!("page-{engine}"))
+            .stack_size(STACK_SIZE);
+        if thread.spawn(work).is_err() {
+            return fail("There are too many pages");
+        }
+        let Ok(place) = receiver.recv() else {
+            return fail("The page did not start");
+        };
+        let name = frame_name(engine, place);
+        let mut state = lock(&self.state);
+        state.targets.push(Target {
+            name: name.clone(),
+            engine,
+            place,
+            link: Arc::clone(&link),
+            group,
+            opener: None,
+            url: "about:blank".to_owned(),
+            title: "about:blank".to_owned(),
+        });
+        let made = state.target(&name).expect("just added");
+        state.announce("Target.targetCreated", made);
+        if !state.attach_all(&name) {
+            link.put(Note::Release(place));
+        }
+        Ok(name)
+    }
+}
+
+/// Returns the hosts of a list that skip the proxy.
+pub fn split_hosts(text: &str) -> Vec<String> {
+    let hosts = text.split([',', ';']).map(str::trim);
+    hosts
+        .filter(|host| !host.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Describes the size of a window.
+fn bounds() -> Json {
+    object! {
+        "left": 0, "top": 0, "width": 1280, "height": 720, "windowState": "normal",
+    }
+}
+
+impl Host for Browser {
+    fn opened(&self, engine: u32, place: u32, opener: u32, url: &str) -> bool {
+        let mut state = lock(&self.state);
+        let opener = frame_name(engine, opener);
+        let Some(from) = state.target(&opener) else {
+            return false;
+        };
+        let name = frame_name(engine, place);
+        let made = Target {
+            name: name.clone(),
+            engine,
+            place,
+            link: Arc::clone(&from.link),
+            group: from.group.clone(),
+            opener: Some(opener),
+            url: url.to_owned(),
+            title: url.to_owned(),
+        };
+        state.targets.push(made);
+        let made = state.target(&name).expect("just added");
+        state.announce("Target.targetCreated", made);
+        state.attach_all(&name)
+    }
+
+    fn changed(&self, engine: u32, place: u32, title: &str, url: &str) {
+        let mut state = lock(&self.state);
+        let name = frame_name(engine, place);
+        let Some(target) = state.targets.iter_mut().find(|target| target.name == name) else {
+            return;
+        };
+        let title = if title.is_empty() { url } else { title };
+        if target.title == title && target.url == url {
+            return;
+        }
+        title.clone_into(&mut target.title);
+        url.clone_into(&mut target.url);
+        let changed = state.target(&name).expect("it was found");
+        state.announce("Target.targetInfoChanged", changed);
+    }
+
+    fn closed(&self, engine: u32, place: u32) {
+        lock(&self.state).remove(&frame_name(engine, place));
+    }
+
+    fn ended(&self, engine: u32) {
+        let mut state = lock(&self.state);
+        let gone = state
+            .targets
+            .iter()
+            .filter(|target| target.engine == engine);
+        let gone: Vec<String> = gone.map(|target| target.name.clone()).collect();
+        for name in gone {
+            state.remove(&name);
+        }
+    }
+}

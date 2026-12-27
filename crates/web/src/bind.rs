@@ -4,6 +4,7 @@
 use crate::exotic::Rules;
 use crate::idl::{COUNT, Interface, Member, MemberKind, tag};
 use crate::object::{Head, Platform, head, is_a};
+use crate::watch::main_of;
 use crate::web::{Scope, Web};
 use crate::{event, iterate, reflect};
 use gc::{List, Marker, Trace};
@@ -193,7 +194,10 @@ fn resolve(vm: &Vm, object: Obj, key: Key) {
     let web = Web::of(vm);
     let realm = match object.data::<ProtoData>() {
         Some(data) => Some(data.realm),
-        None => web.scope_of(object).map(Scope::realm),
+        None => match crate::object::data::<crate::watch::Twin>(&object) {
+            Some(twin) => twin.realm.get(),
+            None => web.scope_of(object).map(Scope::realm),
+        },
     };
     if let Some(realm) = realm {
         web.in_realm(realm, || resolve_here(web, object, key));
@@ -666,10 +670,10 @@ impl Web {
     fn receiver(&self, value: Value, interface: Interface, member: Member) -> Result<Obj> {
         let object = match value.as_object() {
             Some(object) if matches!(object.kind(), Kind::Outer | Kind::Host) => {
-                self.reach_behind(object, member.name())?
+                main_of(self.reach_behind(object, member.name())?)
             }
             Some(object) => object,
-            None if value.is_nullish() => self.realm().global,
+            None if value.is_nullish() => main_of(self.realm().global),
             None => return Err(self.fail_receiver()),
         };
         if is_a(object, interface) {

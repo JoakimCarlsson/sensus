@@ -15,5 +15,6 @@ pub mod value;
 pub mod vm;
 mod wait;
 
+pub use builtins::inspect::{Nature, Spot};
 pub use builtins::promise::{Held, Job, PromiseData, PromiseState, Reactor};
 pub use builtins::typed::DataViewData;

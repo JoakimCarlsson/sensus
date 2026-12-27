@@ -1212,7 +1212,13 @@ pub const CLASSES: &[Class] = &[
                 let found = id.and_then(|id| crate::text::by_id(root(node), &id));
                 Ok(web.wrap_or_null(found.filter(|found| found.is_html(name::datalist))))
             }),
-            call("showPicker", crate::lifecycle::NOTHING),
+            call("showPicker", |web, this, _| {
+                let node = web.node(this);
+                if control_type(node) == "file" {
+                    web.ask_watcher(|watcher| watcher.chooses_files(web, node));
+                }
+                Ok(Value::UNDEFINED)
+            }),
             both(
                 "files",
                 |web, this, _| {

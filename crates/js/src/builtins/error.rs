@@ -16,6 +16,13 @@ pub struct ErrorData {
     frames: RefCell<Vec<Place>>,
 }
 
+impl ErrorData {
+    /// Returns the functions that ran when it was made, the innermost first.
+    pub fn places(&self) -> Vec<Place> {
+        self.frames.borrow().clone()
+    }
+}
+
 unsafe impl gc::Trace for ErrorData {
     fn trace(&self, marker: &mut gc::Marker) {
         self.frames

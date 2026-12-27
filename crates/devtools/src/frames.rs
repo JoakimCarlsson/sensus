@@ -1,0 +1,732 @@
+//! Frames and their documents: the `Page` domain.
+
+use crate::agent::{Agent, Command, Frame, Preload, Session, Topic};
+use crate::message::{self, Answer, fail, invalid, is_set, nothing, text, timestamp, unknown};
+use js::object::Obj;
+use js::value::Value;
+use json::{Json, object};
+use net::{Head, Headers};
+use page::Tap;
+use page::tap::Login;
+use std::rc::Rc;
+use std::time::Instant;
+use url::Url;
+use web::Web;
+use web::dialog::Question;
+use web::document::Ready;
+use web::fetching::{Mode, Request, Response};
+use web::navigation::{How, Opening};
+use web::watch::Watcher;
+use web::worker::Failure;
+
+/// Runs a command. Returns nothing if the answer comes later.
+pub fn run(
+    agent: &Rc<Agent>,
+    session: &Rc<Session>,
+    name: &str,
+    command: &Command,
+) -> Option<Answer> {
+    let params = &command.params;
+    let answer = match name {
+        "enable" => {
+            session.follow(Topic::Page, true);
+            Ok(nothing())
+        }
+        "disable" => {
+            session.follow(Topic::Page, false);
+            Ok(nothing())
+        }
+        "setLifecycleEventsEnabled" => {
+            follow_lifecycle(agent, session, is_set(params, "enabled"));
+            Ok(nothing())
+        }
+        "getFrameTree" => Ok(object! { "frameTree": tree(agent, session.place) }),
+        "getResourceTree" => {
+            let mut tree = tree(agent, session.place);
+            tree.set("resources", Json::Array(Vec::new()));
+            Ok(object! { "frameTree": tree })
+        }
+        "navigate" => return navigate(agent, session, command).transpose(),
+        "reload" => {
+            if let Some(window) = agent.window_at(session.place) {
+                agent.web().reload(window);
+            }
+            Ok(nothing())
+        }
+        "stopLoading" => {
+            for place in inside(agent, session.place) {
+                if let Some(window) = agent.window_at(place) {
+                    agent.web().stop_visit(window);
+                }
+            }
+            Ok(nothing())
+        }
+        "getNavigationHistory" => history(agent, session),
+        "navigateToHistoryEntry" => visit_entry(agent, session, params),
+        "resetNavigationHistory" => Ok(nothing()),
+        "addScriptToEvaluateOnNewDocument" => add_script(agent, session, params),
+        "removeScriptToEvaluateOnNewDocument" => text(params, "identifier").map(|name| {
+            let mut scripts = session.scripts.borrow_mut();
+            scripts.retain(|script| script.name != name);
+            nothing()
+        }),
+        "createIsolatedWorld" => create_world(agent, session, params),
+        "setDocumentContent" => set_content(agent, session, params),
+        "handleJavaScriptDialog" => fail("No dialog is showing"),
+        "close" => {
+            agent.close(session.place);
+            Ok(nothing())
+        }
+        "bringToFront"
+        | "setInterceptFileChooserDialog"
+        | "setBypassCSP"
+        | "setFontFamilies"
+        | "setFontSizes"
+        | "setWebLifecycleState"
+        | "setAdBlockingEnabled"
+        | "setPrerenderingAllowed"
+        | "clearCompilationCache"
+        | "setRPHRegistrationMode"
+        | "setSPCTransactionMode" => Ok(nothing()),
+        _ => unknown(&command.method),
+    };
+    Some(answer)
+}
+
+/// Returns the places of a frame and those in it, outer ones first.
+fn inside(agent: &Agent, place: u32) -> Vec<u32> {
+    let mut found = vec![place];
+    let mut at = 0;
+    while at < found.len() {
+        let frames = agent.kept.frames.borrow();
+        let inner = frames
+            .iter()
+            .filter(|frame| frame.parent == Some(found[at]));
+        let inner: Vec<u32> = inner.map(|frame| frame.place).collect();
+        found.extend(inner);
+        at += 1;
+    }
+    found
+}
+
+/// Tells a session how far documents are from now on, and how far they are.
+fn follow_lifecycle(agent: &Agent, session: &Session, is_on: bool) {
+    if !session.follow(Topic::Lifecycle, is_on) || !is_on {
+        return;
+    }
+    for place in inside(agent, session.place) {
+        let known = agent.frame(place, |frame| (frame.ticket, frame.states.clone()));
+        let Some((ticket, states)) = known else {
+            continue;
+        };
+        for (state, time) in states {
+            let shown = agent.lifecycle(place, ticket, state, time);
+            session.send("Page.lifecycleEvent", shown);
+        }
+    }
+}
+
+/// Describes a frame.
+fn describe(agent: &Agent, place: u32) -> Json {
+    let known = agent.frame(place, |frame| {
+        (frame.window, frame.parent, frame.ticket, frame.mime.clone())
+    });
+    let Some((window, parent, ticket, mime)) = known else {
+        return nothing();
+    };
+    let web = agent.web();
+    let scope = web.scope_of(window).expect("frames are windows");
+    let own = web::document::info(scope.document());
+    let url = own.map(|own| own.url.borrow().clone());
+    let fragment = url.as_ref().and_then(|url| url.fragment());
+    let fragment = fragment.map(|fragment| format!("#{fragment}"));
+    let address = url.as_ref().map(address_of).unwrap_or_default();
+    let origin = scope.origin.borrow().text().to_owned();
+    let mut shown = object! {
+        "id": agent.frame_id(place),
+        "loaderId": agent.loader_id(ticket),
+        "url": address,
+        "domainAndRegistry": "",
+        "securityOrigin": if origin == "null" { "://".to_owned() } else { origin },
+        "mimeType": mime,
+        "adFrameStatus": object! { "adFrameType": "none" },
+        "secureContextType": if scope.is_secure.get() { "Secure" } else { "InsecureScheme" },
+        "crossOriginIsolatedContextType": match scope.is_isolated.get() {
+            true => "Isolated",
+            false => "NotIsolated",
+        },
+        "gatedAPIFeatures": Json::Array(Vec::new()),
+    };
+    if let Some(fragment) = fragment {
+        shown.set("urlFragment", fragment);
+    }
+    if let Some(parent) = parent {
+        shown.set("parentId", agent.frame_id(parent));
+        let name = scope.window().name.borrow().clone();
+        let id = scope.window().frame.get().and_then(|frame| {
+            let element = frame.as_element()?;
+            let id = element.attribute(dom::name::id)?;
+            Some(id.to_string())
+        });
+        let name = match name.is_empty() {
+            true => id.unwrap_or_default(),
+            false => name,
+        };
+        shown.set("name", name);
+    }
+    shown
+}
+
+/// Returns an address without its fragment.
+fn address_of(url: &Url) -> String {
+    let mut url = url.clone();
+    url.set_raw_fragment(None);
+    url.to_string()
+}
+
+/// Describes a frame and those in it.
+fn tree(agent: &Agent, place: u32) -> Json {
+    let mut shown = object! { "frame": describe(agent, place) };
+    let inner: Vec<u32> = {
+        let frames = agent.kept.frames.borrow();
+        let inner = frames.iter().filter(|frame| frame.parent == Some(place));
+        inner.map(|frame| frame.place).collect()
+    };
+    if !inner.is_empty() {
+        let inner = inner.into_iter().map(|place| tree(agent, place));
+        shown.set("childFrames", Json::Array(inner.collect()));
+    }
+    shown
+}
+
+/// Goes to an address.
+fn navigate(
+    agent: &Agent,
+    session: &Rc<Session>,
+    command: &Command,
+) -> Result<Option<Json>, message::Failure> {
+    let params = &command.params;
+    let place = agent.place_in(session, params)?;
+    let address = text(params, "url")?;
+    let Some(url) = Url::parse(address, None) else {
+        return fail("Cannot navigate to invalid URL");
+    };
+    let window = agent.window_at(place).expect("the place was checked");
+    let web = agent.web();
+    let mut request = Request::get(url, "document");
+    request.mode = Mode::Navigate;
+    if let Some(referrer) = params.get("referrer").as_str() {
+        request.referrer = Url::parse(referrer, None);
+        "unsafe-url".clone_into(&mut request.policy);
+    }
+    let before = current_ticket(web, window);
+    web.send(window, window, request, How::Push);
+    let ticket = current_ticket(web, window);
+    let mut shown = object! { "frameId": agent.frame_id(place) };
+    if ticket == before {
+        return Ok(Some(shown));
+    }
+    shown.set("loaderId", agent.loader_id(ticket));
+    let visit = (ticket, command.id, Rc::clone(session));
+    agent.visits.borrow_mut().push(visit);
+    Ok(None)
+}
+
+/// Returns the number of the last request for a document of a window.
+fn current_ticket(web: &Web, window: Obj) -> u32 {
+    let scope = web.scope_of(window).expect("the object is a window");
+    scope.window().place.visit.get()
+}
+
+/// Lists what a window showed.
+fn history(agent: &Agent, session: &Session) -> Answer {
+    let Some(window) = agent.window_at(session.place) else {
+        return fail("Not attached to an active page");
+    };
+    let (at, entries) = agent.web().history(window);
+    let shown = entries.iter().enumerate().map(|(index, (_, url))| {
+        object! {
+            "id": index,
+            "url": url.clone(),
+            "userTypedURL": url.clone(),
+            "title": "",
+            "transitionType": "typed",
+        }
+    });
+    Ok(object! { "currentIndex": at, "entries": Json::Array(shown.collect()) })
+}
+
+/// Goes to something a window showed.
+fn visit_entry(agent: &Agent, session: &Session, params: &Json) -> Answer {
+    let Some(window) = agent.window_at(session.place) else {
+        return fail("Not attached to an active page");
+    };
+    let wanted = message::number(params, "entryId")?;
+    let (at, entries) = agent.web().history(window);
+    if wanted < 0.0 || wanted as usize >= entries.len() {
+        return invalid("No entry with passed id");
+    }
+    agent
+        .web()
+        .traverse(window, wanted as i32 - i32::try_from(at).unwrap_or(0));
+    Ok(nothing())
+}
+
+/// Adds a program for new documents.
+fn add_script(agent: &Agent, session: &Session, params: &Json) -> Answer {
+    let source = text(params, "source")?.to_owned();
+    let world = params.get("worldName").as_str();
+    let world = world.filter(|name| !name.is_empty()).map(str::to_owned);
+    let name = agent.next().to_string();
+    let script = Preload {
+        name: name.clone(),
+        source,
+        world,
+    };
+    if is_set(params, "runImmediately") {
+        for place in inside(agent, session.place) {
+            if let Some(window) = agent.window_at(place) {
+                agent.preload(window, &script.source, script.world.as_deref());
+            }
+        }
+    }
+    session.scripts.borrow_mut().push(script);
+    Ok(object! { "identifier": name })
+}
+
+/// Makes a world of its own in a frame.
+fn create_world(agent: &Agent, session: &Session, params: &Json) -> Answer {
+    let place = agent.place_in(session, params)?;
+    let window = agent.window_at(place).expect("the place was checked");
+    let name = params.get("worldName").as_str().unwrap_or("");
+    let id = agent.add_context(window, Some(name));
+    Ok(object! { "executionContextId": id })
+}
+
+/// Replaces the content of a document.
+fn set_content(agent: &Agent, session: &Session, params: &Json) -> Answer {
+    let place = agent.place_in(session, params)?;
+    let window = agent.window_at(place).expect("the place was checked");
+    let html = text(params, "html")?;
+    let web = agent.web();
+    let realm = web.realm_of_window(window);
+    let written = web.probe(realm, || {
+        let source = "(html) => { document.open(); document.write(html); document.close(); }";
+        let function = web.run_script(source.as_bytes(), "")?;
+        web.call(function, Value::UNDEFINED, &[web.text(html)])
+    });
+    match written {
+        Ok(_) => Ok(nothing()),
+        Err(error) => fail(web.show(error)),
+    }
+}
+
+impl Agent {
+    /// Closes a window soon.
+    fn close(&self, place: u32) {
+        if let Some(window) = self.window_at(place) {
+            let outer = self.web().outer_of(window).as_object();
+            let outer = outer.expect("windows have one");
+            self.web().queue_task(vec![outer.erase()], |web, held| {
+                let outer: Obj = unsafe { gc::Gc::from_ptr(held[0].as_ptr().cast()) };
+                web.close_top(outer);
+            });
+        }
+    }
+
+    /// Notes the frame of a window.
+    pub fn add_frame(&self, window: Obj) {
+        let web = self.web();
+        let place = web.place_number(window);
+        let scope = web.scope_of(window).expect("frames are windows");
+        let parent = scope.window().parent.get();
+        let frame = Frame {
+            place,
+            parent: parent.map(|parent| web.place_number(parent)),
+            window,
+            ticket: 0,
+            states: Vec::new(),
+            loads: 0,
+            quiet_since: Instant::now(),
+            mime: "text/html".to_owned(),
+        };
+        self.kept.frames.borrow_mut().push(frame);
+    }
+
+    /// Runs a program of a client in a document that is new.
+    fn preload(&self, window: Obj, source: &str, world: Option<&str>) {
+        let web = self.web();
+        let realm = match world {
+            Some(name) => {
+                self.add_context(window, Some(name));
+                web.world(window, name)
+            }
+            None => web.realm_of_window(window),
+        };
+        web.nested(|| web.enter(realm, || web.run_script(source.as_bytes(), "")));
+    }
+
+    /// Runs all programs of clients in a document that is new.
+    fn preload_all(&self, window: Obj, place: u32) {
+        let top = self.top_of(place);
+        let sessions = self.sessions.borrow().clone();
+        for session in sessions.iter().filter(|session| session.place == top) {
+            let scripts: Vec<(String, Option<String>)> = {
+                let scripts = session.scripts.borrow();
+                let copied = scripts
+                    .iter()
+                    .map(|script| (script.source.clone(), script.world.clone()));
+                copied.collect()
+            };
+            for (source, world) in scripts {
+                self.preload(window, &source, world.as_deref());
+            }
+        }
+    }
+
+    /// Answers the commands that asked for a document.
+    fn visited(&self, place: u32, ticket: u32, why: Option<&str>) {
+        let done: Vec<_> = {
+            let mut visits = self.visits.borrow_mut();
+            visits
+                .extract_if(.., |(known, ..)| *known == ticket)
+                .collect()
+        };
+        for (_, id, session) in done {
+            let mut shown = object! {
+                "frameId": self.frame_id(place),
+                "loaderId": self.loader_id(ticket),
+            };
+            if let Some(why) = why {
+                shown.set("errorText", why);
+            }
+            self.answer(&session, id, Ok(shown));
+        }
+    }
+
+    /// Tells the browser what a window shows.
+    fn tell_target(&self, place: u32) {
+        let Some(window) = self.window_at(place) else {
+            return;
+        };
+        let scope = self.web().scope_of(window).expect("frames are windows");
+        let Some(own) = web::document::info(scope.document()) else {
+            return;
+        };
+        let title = web::document::title_of(scope.document());
+        self.host
+            .changed(self.engine, place, &title, &own.url.borrow().to_string());
+    }
+}
+
+/// Follows a page for its agent.
+pub struct Eyes(pub std::rc::Weak<Agent>);
+
+impl Eyes {
+    /// Does something with the agent as long as it is there.
+    fn with<R: Default>(&self, body: impl FnOnce(&Agent) -> R) -> R {
+        self.0
+            .upgrade()
+            .map_or_else(R::default, |agent| body(&agent))
+    }
+}
+
+impl Watcher for Eyes {
+    fn window_shown(&self, web: &Web, global: Obj, response: Option<&Response>) {
+        self.with(|agent| {
+            let place = web.place_number(global);
+            let ticket = current_ticket(web, global);
+            let is_new = agent.window_at(place).is_none();
+            if is_new {
+                agent.add_frame(global);
+                let parent = agent.frame(place, |frame| frame.parent).flatten();
+                if let Some(parent) = parent {
+                    agent.emit(place, Topic::Page, "Page.frameAttached", || {
+                        object! {
+                            "frameId": agent.frame_id(place),
+                            "parentFrameId": agent.frame_id(parent),
+                        }
+                    });
+                }
+            }
+            agent.frame(place, |frame| {
+                frame.window = global;
+                frame.ticket = ticket;
+                frame.states.clear();
+                if let Some(response) = response {
+                    let mime = response.header("content-type").unwrap_or("text/html");
+                    let mime = mime.split(';').next().unwrap_or("").trim();
+                    mime.clone_into(&mut frame.mime);
+                }
+            });
+            if response.is_some() {
+                agent.reach(place, "init");
+                agent.emit(place, Topic::Page, "Page.frameNavigated", || {
+                    object! { "frame": describe(agent, place), "type": "Navigation" }
+                });
+                agent.reach(place, "commit");
+                agent.visited(place, ticket, None);
+            }
+            agent.add_context(global, None);
+            agent.preload_all(global, place);
+            if agent.top_of(place) == place {
+                agent.tell_target(place);
+            }
+        });
+    }
+
+    fn window_gone(&self, web: &Web, global: Obj) {
+        self.with(|agent| {
+            agent.drop_contexts(global);
+            let place = web.place_number(global);
+            if agent.top_of(place) == place {
+                agent.emit(
+                    place,
+                    Topic::Runtime,
+                    "Runtime.executionContextsCleared",
+                    nothing,
+                );
+            }
+        });
+    }
+
+    fn frame_gone(&self, web: &Web, global: Obj) {
+        self.with(|agent| {
+            let place = web.place_number(global);
+            let mut gone = inside(agent, place);
+            gone.reverse();
+            for place in gone {
+                agent.emit(place, Topic::Page, "Page.frameDetached", || {
+                    object! { "frameId": agent.frame_id(place), "reason": "remove" }
+                });
+                let mut frames = agent.kept.frames.borrow_mut();
+                frames.retain(|frame| frame.place != place);
+            }
+        });
+    }
+
+    fn visit_began(&self, web: &Web, global: Obj, ticket: u32, request: &Request) {
+        self.with(|agent| {
+            let place = web.place_number(global);
+            let url = request.url.to_string();
+            agent.emit(place, Topic::Page, "Page.frameStartedNavigating", || {
+                object! {
+                    "frameId": agent.frame_id(place),
+                    "url": url.clone(),
+                    "loaderId": agent.loader_id(ticket),
+                    "navigationType": "differentDocument",
+                }
+            });
+            agent.emit(place, Topic::Page, "Page.frameStartedLoading", || {
+                object! { "frameId": agent.frame_id(place) }
+            });
+        });
+    }
+
+    fn visit_ended(&self, web: &Web, global: Obj, ticket: u32, why: Option<&str>) {
+        self.with(|agent| {
+            let place = web.place_number(global);
+            agent.visited(place, ticket, why);
+            if why == Some("net::ERR_ABORTED") {
+                agent.emit(place, Topic::Page, "Page.frameStoppedLoading", || {
+                    object! { "frameId": agent.frame_id(place) }
+                });
+            }
+        });
+    }
+
+    fn moved_inside(&self, web: &Web, global: Obj, by_history: bool) {
+        self.with(|agent| {
+            let place = web.place_number(global);
+            let scope = web.scope_of(global).expect("the object is a window");
+            let own = web::document::info(scope.document());
+            let url = own.map(|own| own.url.borrow().to_string());
+            let url = url.unwrap_or_default();
+            agent.emit(place, Topic::Page, "Page.navigatedWithinDocument", || {
+                object! {
+                    "frameId": agent.frame_id(place),
+                    "url": url.clone(),
+                    "navigationType": if by_history { "historyApi" } else { "fragment" },
+                }
+            });
+            if agent.top_of(place) == place {
+                agent.tell_target(place);
+            }
+        });
+    }
+
+    fn became(&self, web: &Web, global: Obj, ready: Ready) {
+        self.with(|agent| {
+            let place = web.place_number(global);
+            let is_top = agent.top_of(place) == place;
+            let (state, method) = match ready {
+                Ready::Interactive => ("DOMContentLoaded", "Page.domContentEventFired"),
+                Ready::Complete => ("load", "Page.loadEventFired"),
+                Ready::Loading => return,
+            };
+            if is_top {
+                agent.emit(place, Topic::Page, method, || {
+                    object! { "timestamp": timestamp() }
+                });
+            }
+            agent.reach(place, state);
+            if ready == Ready::Complete {
+                agent.frame(place, |frame| frame.quiet_since = Instant::now());
+                agent.emit(place, Topic::Page, "Page.frameStoppedLoading", || {
+                    object! { "frameId": agent.frame_id(place) }
+                });
+            }
+            if is_top {
+                agent.tell_target(place);
+            }
+        });
+    }
+
+    fn opened(&self, web: &Web, global: Obj, from: Obj, url: &str, how: Opening) -> bool {
+        self.with(|agent| {
+            let place = web.place_number(global);
+            let opener = agent.top_of(web.place_number(from));
+            agent.emit(opener, Topic::Page, "Page.windowOpen", || {
+                object! {
+                    "url": url,
+                    "windowName": "",
+                    "windowFeatures": Json::Array(Vec::new()),
+                    "userGesture": !how.is_popup,
+                }
+            });
+            agent.host.opened(agent.engine, place, opener, url)
+        })
+    }
+
+    fn closed(&self, web: &Web, outer: Obj) {
+        self.with(|agent| {
+            let place = web.place_number(web.inner_of(outer));
+            for place in inside(agent, place) {
+                let mut frames = agent.kept.frames.borrow_mut();
+                frames.retain(|frame| frame.place != place);
+            }
+            agent.host.closed(agent.engine, place);
+        });
+    }
+
+    fn logged(&self, _: &Web, level: &str, args: &[Value]) {
+        self.with(|agent| agent.tell_logged(level, args));
+    }
+
+    fn threw(&self, _: &Web, error: Value, failure: &Failure, promise: Option<Obj>) {
+        self.with(|agent| agent.tell_thrown(error, failure, promise));
+    }
+
+    fn called(&self, _: &Web, global: Obj, name: &str, payload: &str) {
+        self.with(|agent| agent.tell_called(global, name, payload));
+    }
+}
+
+impl Tap for Eyes {
+    fn asks(&self, ticket: u32, request: &Request) -> bool {
+        self.with(|agent| agent.asks(ticket, request))
+    }
+
+    fn sent(&self, ticket: u32, request: &Request, headers: &Headers) {
+        self.with(|agent| agent.sent(ticket, request, headers));
+    }
+
+    fn answered(&self, ticket: u32, request: &Request, head: &Head) -> bool {
+        self.with(|agent| agent.answered(ticket, request, head))
+    }
+
+    fn received(&self, ticket: u32, count: usize) {
+        self.with(|agent| agent.received(ticket, count));
+    }
+
+    fn finished(&self, ticket: u32, request: &Request, body: &[u8], size: usize) {
+        self.with(|agent| agent.finished(ticket, request, body, size));
+    }
+
+    fn failed(&self, ticket: u32, _: &Request, why: &str) {
+        self.with(|agent| agent.failed(ticket, why));
+    }
+
+    fn stopped(&self, ticket: u32, _: &Request) {
+        self.with(|agent| agent.failed(ticket, "net::ERR_ABORTED"));
+    }
+
+    fn parked(&self, ticket: u32) {
+        self.with(|agent| agent.parked(ticket));
+    }
+
+    fn asks_login(&self, ticket: u32, request: &Request, head: &Head) -> Login {
+        let agent = self.0.upgrade();
+        agent.map_or(Login::Decline, |agent| {
+            agent.asks_login(ticket, request, head)
+        })
+    }
+
+    fn socket_opened(&self, ticket: u32, opening: &web::websocket::Opening) {
+        self.with(|agent| {
+            agent.socket_opened(ticket, opening.place, &opening.url.to_string());
+        });
+    }
+
+    fn socket_answered(&self, ticket: u32, head: &Head, headers: &Headers) {
+        self.with(|agent| agent.socket_answered(ticket, head, headers));
+    }
+
+    fn socket_message(&self, ticket: u32, is_text: bool, data: &[u8], is_sent: bool) {
+        self.with(|agent| agent.socket_message(ticket, is_text, data, is_sent));
+    }
+
+    fn socket_closed(&self, ticket: u32, why: Option<&str>) {
+        self.with(|agent| agent.socket_closed(ticket, why));
+    }
+
+    fn asks_user(&self, kind: Question, text: &str, given: &str) -> Option<String> {
+        self.with(|agent| agent.ask(kind, text, given))
+    }
+}
+
+impl Agent {
+    /// Asks clients what to answer a page. Nobody there means no.
+    pub fn ask(&self, kind: Question, message: &str, given: &str) -> Option<String> {
+        let global = self.web().realm().global;
+        let place = self.web().place_number(global);
+        let top = self.top_of(place);
+        let listeners = self.listeners(top, Topic::Page);
+        if listeners.is_empty() {
+            return None;
+        }
+        let name = match kind {
+            Question::Alert => "alert",
+            Question::Confirm => "confirm",
+            Question::Prompt => "prompt",
+            Question::Leave => "beforeunload",
+        };
+        let url = describe(self, place).get("url").clone();
+        for session in &listeners {
+            let params = object! {
+                "url": url.clone(),
+                "frameId": self.frame_id(place),
+                "message": message,
+                "type": name,
+                "hasBrowserHandler": false,
+                "defaultPrompt": given,
+            };
+            session.send("Page.javascriptDialogOpening", params);
+        }
+        let command = self.wait_for_command(top, "Page.handleJavaScriptDialog")?;
+        let is_accepted = is_set(&command.params, "accept");
+        let answer = command.params.get("promptText").as_str().unwrap_or("");
+        if let Some(session) = self.session(&command.session) {
+            self.answer(&session, command.id, Ok(nothing()));
+        }
+        for session in &listeners {
+            let params = object! {
+                "frameId": self.frame_id(place),
+                "result": is_accepted,
+                "userInput": answer,
+            };
+            session.send("Page.javascriptDialogClosed", params);
+        }
+        is_accepted.then(|| answer.to_owned())
+    }
+}

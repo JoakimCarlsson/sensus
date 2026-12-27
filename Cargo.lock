@@ -33,6 +33,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "devtools"
+version = "0.1.0"
+dependencies = [
+ "css",
+ "dom",
+ "gc",
+ "image",
+ "js",
+ "json",
+ "layout",
+ "net",
+ "page",
+ "paint",
+ "render",
+ "url",
+ "web",
+]
+
+[[package]]
 name = "dom"
 version = "0.1.0"
 dependencies = [
@@ -244,6 +263,7 @@ name = "sensus"
 version = "0.1.0"
 dependencies = [
  "css",
+ "devtools",
  "dom",
  "encoding",
  "extract",
@@ -251,6 +271,7 @@ dependencies = [
  "html",
  "json",
  "net",
+ "page",
  "url",
 ]
 

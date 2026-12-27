@@ -75,6 +75,9 @@ unsafe impl Trace for ArrayData {
     fn trace(&self, _: &mut Marker) {}
 }
 
+/// Tells objects from other cells of the heap.
+pub const OBJECT: u8 = 1;
+
 /// A getter and setter.
 #[repr(C)]
 pub struct Accessor {
@@ -731,6 +734,10 @@ impl Object {
 }
 
 unsafe impl Trace for Object {
+    fn tag() -> u8 {
+        OBJECT
+    }
+
     fn trace(&self, marker: &mut Marker) {
         let shape = self.shape();
         marker.mark(shape);
@@ -749,6 +756,10 @@ unsafe impl Trace for Object {
 }
 
 unsafe impl<T: Trace> Trace for With<T> {
+    fn tag() -> u8 {
+        OBJECT
+    }
+
     fn trace(&self, marker: &mut Marker) {
         self.object.trace(marker);
         self.data.trace(marker);

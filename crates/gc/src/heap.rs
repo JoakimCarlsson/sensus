@@ -1,7 +1,7 @@
 //! Blocks, allocation and sweeping.
 
 use crate::list::Tracer;
-use crate::{Gc, HEADER, Info, InfoOf, Marker, Trace, stack, sys};
+use crate::{AnyGc, Gc, HEADER, Info, InfoOf, Marker, Trace, stack, sys};
 use std::cell::{Cell, RefCell};
 use std::ptr;
 
@@ -428,6 +428,34 @@ impl Heap {
         self.queue_sweep();
         self.collections.set(self.collections.get() + 1);
         self.paused.set(self.paused.get() - 1);
+    }
+
+    /// Finds everything reachable and hands over the cells with a tag.
+    pub fn each_live(&self, tag: u8, mut visit: impl FnMut(AnyGc)) {
+        self.collect();
+        let mut found = Vec::new();
+        for (number, usage) in self.uses.borrow().iter().enumerate() {
+            if !matches!(usage, Use::Small | Use::Large(_)) {
+                continue;
+            }
+            let start = self.address(number as u32);
+            let block = unsafe { &*(start as *const Block) };
+            let mut at = start + FIRST;
+            while at < block.end {
+                let cell = at as *mut u8;
+                if block.is_marked(at) {
+                    let info = unsafe { cell.cast::<*const Info>().read().as_ref() };
+                    if info.is_some_and(|info| (info.tag)() == tag) {
+                        found.push(unsafe { AnyGc::from_ptr(cell.add(HEADER)) });
+                    }
+                }
+                if matches!(usage, Use::Large(_)) {
+                    break;
+                }
+                at += block.cell_size;
+            }
+        }
+        found.into_iter().for_each(&mut visit);
     }
 
     /// Returns the value whose cell contains the address `word`, if any.

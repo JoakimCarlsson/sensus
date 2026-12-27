@@ -8,6 +8,7 @@ use crate::range::WeakList;
 use crate::script::{ImportMap, Modules};
 use crate::shared::{Mailbox, Shared, Waker};
 use crate::task::Tasks;
+use crate::watch::{Twin, Watcher};
 use crate::window::Window;
 use css::SelectorList;
 use dom::{FastMap, NodeRef};
@@ -149,6 +150,9 @@ pub trait Client {
     fn ask(&self, kind: crate::dialog::Question, text: &str, given: &str) -> Option<String>;
     /// Returns what the browser calls itself.
     fn user_agent(&self) -> String;
+
+    /// Returns the languages the user reads as servers are told.
+    fn language(&self) -> String;
     /// Returns a function that ends the wait for something new.
     fn waker(&self) -> Waker;
     /// Starts a thread for a worker: makes its engine with
@@ -268,6 +272,8 @@ pub struct Web {
     pub import_maps: RefCell<Vec<(usize, ImportMap)>>,
     /// Whether there will be another picture.
     pub is_frame_due: Cell<bool>,
+    /// Whether there is a network as far as programs know.
+    pub is_online: Cell<bool>,
     /// When the engine was made.
     pub started: Instant,
     /// What pages are shown on.
@@ -276,6 +282,8 @@ pub struct Web {
     pub is_writing_style: Cell<bool>,
     /// The number of the task that runs.
     pub turn: Cell<u64>,
+    /// Is told what happens.
+    pub watcher: RefCell<Option<Rc<dyn Watcher>>>,
 }
 
 impl Deref for Web {
@@ -318,10 +326,12 @@ impl Web {
             is_reporting: Cell::new(false),
             import_maps: RefCell::default(),
             is_frame_due: Cell::new(false),
+            is_online: Cell::new(true),
             started: Instant::now(),
             device: Cell::default(),
             is_writing_style: Cell::new(false),
             turn: Cell::new(1),
+            watcher: RefCell::default(),
         });
         let this: *const Web = &*web;
         web.extra.set(this.cast());
@@ -397,7 +407,11 @@ impl Web {
     /// Returns the data of a global object.
     #[inline]
     pub fn scope_of(&self, global: Obj) -> Option<&Scope> {
-        let scope: *const Scope = data::<Scope>(&global)?;
+        let scope = match data::<Scope>(&global) {
+            Some(scope) => scope,
+            None => data::<Scope>(&data::<Twin>(&global)?.main)?,
+        };
+        let scope: *const Scope = scope;
         Some(unsafe { &*scope })
     }
 
@@ -436,6 +450,14 @@ impl Web {
         });
         self.depth.set(self.depth.get() - 1);
         self.checkpoint();
+        result
+    }
+
+    /// Runs a function during which no microtasks run.
+    pub fn nested<R>(&self, body: impl FnOnce() -> R) -> R {
+        self.depth.set(self.depth.get() + 1);
+        let result = body();
+        self.depth.set(self.depth.get() - 1);
         result
     }
 

@@ -44,6 +44,8 @@ pub struct Window {
     pub state: Cell<Value>,
     /// Whether it shares nothing with other origins of its site.
     pub is_keyed: Cell<bool>,
+    /// The global objects of worlds of their own.
+    pub worlds: RefCell<Vec<Obj>>,
 }
 
 unsafe impl Trace for Window {
@@ -55,6 +57,7 @@ unsafe impl Trace for Window {
         self.frame.trace(marker);
         self.opener.trace(marker);
         self.state.trace(marker);
+        self.worlds.borrow().trace(marker);
     }
 }
 
@@ -73,6 +76,7 @@ impl Window {
             place,
             state: Cell::new(Value::NULL),
             is_keyed: Cell::new(false),
+            worlds: RefCell::default(),
         }
     }
 
@@ -211,6 +215,7 @@ impl Web {
         scope.window().document.set(Some(document));
         scope.set_document(document);
         self.in_realm(scope.realm(), || self.add_unforgeable(global, WINDOW));
+        self.tell(|watcher| watcher.window_made(self, global));
     }
 
     /// Replaces what a window shows. Returns the new global object and
@@ -267,6 +272,7 @@ impl Web {
             info.ordered.borrow_mut().clear();
         }
         window.is_closed.set(true);
+        self.tell(|watcher| watcher.window_gone(self, global));
         self.roots
             .globals
             .borrow_mut()
@@ -488,6 +494,7 @@ fn log(web: &Web, level: &str, args: &[Value]) -> Result {
         })
         .collect();
     web.client.console(level, &parts.join(" "));
+    web.tell(|watcher| watcher.logged(web, level, args));
     Ok(Value::UNDEFINED)
 }
 
@@ -664,19 +671,26 @@ pub const CLASSES: &[Class] = &[
             call("vendor", |web, _, _| Ok(web.text("Google Inc."))),
             call("vendorSub", |web, _, _| Ok(web.text(""))),
             call("platform", |web, _, _| Ok(web.text("Linux x86_64"))),
-            call("language", |web, _, _| Ok(web.text("en-US"))),
+            call("language", |web, _, _| {
+                let languages = web.languages();
+                Ok(web.text(languages.first().map_or("", String::as_str)))
+            }),
             call("languages", |web, this, _| {
                 web.kept(this, "languages", || {
-                    let list = web.new_array(&[web.text("en-US"), web.text("en")]);
+                    let names = web.languages();
+                    let names: Vec<Value> = names.iter().map(|name| web.text(name)).collect();
+                    let list = web.new_array(&names);
                     web.freeze(list);
                     Ok(list)
                 })
             }),
-            call("onLine", |_, _, _| Ok(Value::TRUE)),
+            call("onLine", |web, _, _| Ok(web.is_online.get().into())),
             call("cookieEnabled", |_, _, _| Ok(Value::TRUE)),
             call("webdriver", |_, _, _| Ok(Value::FALSE)),
             call("pdfViewerEnabled", |_, _, _| Ok(Value::FALSE)),
-            call("maxTouchPoints", |_, _, _| Ok(Value::ZERO)),
+            call("maxTouchPoints", |web, _, _| {
+                Ok(u32::from(web.device.get().is_touch).into())
+            }),
             call("hardwareConcurrency", |_, _, _| {
                 let count = std::thread::available_parallelism().map_or(1, |count| count.get());
                 Ok((count as u32).into())

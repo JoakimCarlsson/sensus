@@ -1,0 +1,684 @@
+//! The part of the protocol that runs next to a page: it takes commands of
+//! clients between the tasks of the page and tells them what happens.
+
+use crate::message::{self, Answer, Sink, fail, frame_name, invalid, loader_name, unknown};
+use crate::remote::Handles;
+use dom::NodeRef;
+use gc::{Gc, Marker, Trace};
+use js::object::Obj;
+use js::value::Value;
+use js::vm::Realm;
+use json::{Json, object};
+use page::{Loader, Page};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use web::Web;
+use web::shared::{Waker, lock};
+
+/// How long to wait for something that may never come.
+const LONGEST: Duration = Duration::from_secs(3600);
+/// How long nothing is loaded before the network counts as idle.
+const IDLE: Duration = Duration::from_millis(500);
+
+/// A command of a client.
+#[derive(Clone, Debug)]
+pub struct Command {
+    /// The number the client gave it.
+    pub id: i64,
+    /// The name of the session.
+    pub session: String,
+    /// What to do.
+    pub method: String,
+    /// More about it.
+    pub params: Json,
+}
+
+/// Something for a page to take care of.
+pub enum Note {
+    /// A client follows the window at a place.
+    Attach {
+        /// The name of the session.
+        session: String,
+        /// The place.
+        place: u32,
+        /// Where its messages go.
+        sink: Sink,
+    },
+    /// A client does not follow it anymore.
+    Detach(String),
+    /// A client wants something.
+    Command(Command),
+    /// A window that waits can go on.
+    Release(u32),
+    /// A window is to be closed.
+    Close(u32),
+    /// The page is to end.
+    Quit,
+}
+
+/// Leads from other threads to the one of a page.
+#[derive(Default)]
+pub struct Link {
+    /// What the page did not see yet.
+    notes: Mutex<VecDeque<Note>>,
+    /// Told about new notes, for a page that waits for the user.
+    news: Condvar,
+    /// Ends the wait of the page for the network.
+    waker: Mutex<Option<Waker>>,
+}
+
+impl Link {
+    /// Leaves something for the page.
+    pub fn put(&self, note: Note) {
+        lock(&self.notes).push_back(note);
+        self.news.notify_all();
+        if let Some(wake) = &*lock(&self.waker) {
+            wake();
+        }
+    }
+
+    /// Returns the next thing.
+    fn take(&self) -> Option<Note> {
+        lock(&self.notes).pop_front()
+    }
+
+    /// Waits for something that fits and returns it. The rest stays.
+    fn wait_for(&self, fits: impl Fn(&Note) -> bool) -> Note {
+        let mut notes = lock(&self.notes);
+        loop {
+            if let Some(at) = notes.iter().position(&fits) {
+                return notes.remove(at).expect("it was found");
+            }
+            notes = self
+                .news
+                .wait(notes)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// What a page tells the browser around it.
+pub trait Host: Send + Sync {
+    /// A window was opened by another one. Returns whether it has to wait until
+    /// clients are ready.
+    fn opened(&self, engine: u32, place: u32, opener: u32, url: &str) -> bool;
+    /// A window shows something else.
+    fn changed(&self, engine: u32, place: u32, title: &str, url: &str);
+    /// A window was closed.
+    fn closed(&self, engine: u32, place: u32);
+    /// The page ended.
+    fn ended(&self, engine: u32);
+}
+
+/// What a session wants to be told about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Topic {
+    /// Frames and their documents.
+    Page,
+    /// How far documents are.
+    Lifecycle,
+    /// Contexts, the console and errors.
+    Runtime,
+    /// Requests.
+    Network,
+    /// Messages of the browser.
+    Log,
+    /// Nodes.
+    Dom,
+}
+
+/// A client that follows a window.
+pub struct Session {
+    /// Its name.
+    pub name: String,
+    /// Tells it from others in this page.
+    pub number: u32,
+    /// The place of the window.
+    pub place: u32,
+    /// Where messages go.
+    sink: Sink,
+    /// What it is told about.
+    topics: RefCell<HashSet<Topic>>,
+    /// Functions of the client by name, with the world they are for.
+    pub bindings: RefCell<Vec<(String, Option<String>)>>,
+    /// Programs for new documents.
+    pub scripts: RefCell<Vec<Preload>>,
+}
+
+impl Session {
+    /// Sends an event.
+    pub fn send(&self, method: &str, params: Json) {
+        (self.sink)(message::write_event(method, params, &self.name));
+    }
+
+    /// Reports whether it wants to be told about something.
+    pub fn wants(&self, topic: Topic) -> bool {
+        self.topics.borrow().contains(&topic)
+    }
+
+    /// Begins or ends to tell it about something. Returns whether that is new.
+    pub fn follow(&self, topic: Topic, is_on: bool) -> bool {
+        match is_on {
+            true => self.topics.borrow_mut().insert(topic),
+            false => self.topics.borrow_mut().remove(&topic),
+        }
+    }
+}
+
+/// A program that runs in every new document before its own.
+pub struct Preload {
+    /// Its name.
+    pub name: String,
+    /// The source.
+    pub source: String,
+    /// The world it runs in, if not that of the page.
+    pub world: Option<String>,
+}
+
+/// Where programs of clients run: a window or a world in it.
+pub struct Context {
+    /// The number.
+    pub id: u32,
+    /// The place of the window.
+    pub place: u32,
+    /// The global object of the window.
+    pub window: Obj,
+    /// The realm.
+    pub realm: Gc<Realm>,
+    /// The name of the world; none for that of the page.
+    pub world: Option<String>,
+}
+
+/// What clients know about a frame.
+pub struct Frame {
+    /// The place.
+    pub place: u32,
+    /// The place around it.
+    pub parent: Option<u32>,
+    /// The global object.
+    pub window: Obj,
+    /// The number of the request its document came from.
+    pub ticket: u32,
+    /// How far the document is and when it got there.
+    pub states: Vec<(&'static str, f64)>,
+    /// How many requests are under way.
+    pub loads: u32,
+    /// When the last request ended.
+    pub quiet_since: Instant,
+    /// The type of the document.
+    pub mime: String,
+}
+
+/// An answer that comes once a promise is settled.
+pub struct Awaited {
+    /// The promise.
+    pub promise: Obj,
+    /// The number of the context.
+    pub context: u32,
+    /// The session.
+    pub session: Rc<Session>,
+    /// The number of the command.
+    pub id: i64,
+    /// Whether the value is copied.
+    pub by_value: bool,
+    /// Whether the first members are shown.
+    pub has_preview: bool,
+    /// The group of the value.
+    pub group: String,
+}
+
+/// Values the heap keeps for clients.
+#[derive(Default)]
+pub struct Kept {
+    /// The contexts.
+    pub contexts: RefCell<Vec<Context>>,
+    /// The frames.
+    pub frames: RefCell<Vec<Frame>>,
+    /// Promises somebody waits for.
+    pub awaited: RefCell<Vec<Awaited>>,
+    /// Nodes by number.
+    pub nodes: RefCell<Vec<NodeRef>>,
+    /// The numbers of nodes by address.
+    pub numbers: RefCell<HashMap<usize, u32>>,
+}
+
+impl Kept {
+    /// Marks everything.
+    fn trace(&self, marker: &mut Marker) {
+        for context in &*self.contexts.borrow() {
+            context.window.trace(marker);
+            context.realm.trace(marker);
+        }
+        for frame in &*self.frames.borrow() {
+            frame.window.trace(marker);
+        }
+        for awaited in &*self.awaited.borrow() {
+            awaited.promise.trace(marker);
+        }
+        for node in &*self.nodes.borrow() {
+            node.trace(marker);
+        }
+    }
+}
+
+/// Runs next to a page.
+pub struct Agent {
+    /// The page.
+    pub page: Page,
+    /// The number of the page in the browser.
+    pub engine: u32,
+    /// Where other threads leave notes.
+    link: Arc<Link>,
+    /// The browser.
+    pub host: Arc<dyn Host>,
+    /// The clients.
+    pub sessions: RefCell<Vec<Rc<Session>>>,
+    /// The values clients hold on to.
+    pub handles: Rc<Handles>,
+    /// What the heap keeps.
+    pub kept: Rc<Kept>,
+    /// The number of the last context, session, script or error.
+    last: Cell<u32>,
+    /// Where the first window goes once clients are ready.
+    pub start: RefCell<Option<url::Url>>,
+    /// Commands to go to an address, by the number of the request.
+    pub visits: RefCell<Vec<(u32, i64, Rc<Session>)>>,
+    /// What is known about requests.
+    pub traffic: crate::traffic::Traffic,
+    /// What clients pretend.
+    pub pretence: RefCell<crate::emulation::Pretence>,
+    /// Whether the page is to end.
+    is_over: Cell<bool>,
+}
+
+impl Agent {
+    /// Makes an agent for a page.
+    pub fn new(page: Page, engine: u32, link: Arc<Link>, host: Arc<dyn Host>) -> Rc<Agent> {
+        let kept = Rc::new(Kept::default());
+        let roots = Rc::clone(&kept);
+        page.web.heap.add_root(move |marker| roots.trace(marker));
+        *lock(&link.waker) = Some(web::Client::waker(&*page.loader));
+        let agent = Rc::new(Agent {
+            handles: Handles::new(&page.web),
+            page,
+            engine,
+            link,
+            host,
+            sessions: RefCell::default(),
+            kept,
+            last: Cell::new(0),
+            start: RefCell::default(),
+            visits: RefCell::default(),
+            traffic: crate::traffic::Traffic::default(),
+            pretence: RefCell::default(),
+            is_over: Cell::new(false),
+        });
+        if let Some(main) = agent.web().main_window() {
+            agent.add_frame(main);
+            agent.add_context(main, None);
+        }
+        agent
+    }
+
+    /// Takes the network away or gives it back.
+    pub fn set_offline(&self, is_offline: bool) {
+        let mut overrides = self.loader().overrides.borrow_mut();
+        let was_offline = std::mem::replace(&mut overrides.is_offline, is_offline);
+        drop(overrides);
+        if was_offline != is_offline {
+            self.web().tell_online(!is_offline);
+        }
+    }
+
+    /// Returns the engine.
+    pub fn web(&self) -> &Web {
+        &self.page.web
+    }
+
+    /// Returns the network.
+    pub fn loader(&self) -> &Loader {
+        &self.page.loader
+    }
+
+    /// Returns a number that was not used before.
+    pub fn next(&self) -> u32 {
+        self.last.set(self.last.get() + 1);
+        self.last.get()
+    }
+
+    /// Returns the name of the frame at a place.
+    pub fn frame_id(&self, place: u32) -> String {
+        frame_name(self.engine, place)
+    }
+
+    /// Returns the name of what a request for a document loads.
+    pub fn loader_id(&self, ticket: u32) -> String {
+        loader_name(self.engine, ticket)
+    }
+
+    /// Returns the place of the outermost window around a frame.
+    pub fn top_of(&self, place: u32) -> u32 {
+        let frames = self.kept.frames.borrow();
+        let mut at = place;
+        while let Some(parent) = frames
+            .iter()
+            .find(|frame| frame.place == at)
+            .and_then(|frame| frame.parent)
+        {
+            at = parent;
+        }
+        at
+    }
+
+    /// Looks at a frame.
+    pub fn frame<R>(&self, place: u32, look: impl FnOnce(&mut Frame) -> R) -> Option<R> {
+        let mut frames = self.kept.frames.borrow_mut();
+        frames
+            .iter_mut()
+            .find(|frame| frame.place == place)
+            .map(look)
+    }
+
+    /// Returns the window at a place.
+    pub fn window_at(&self, place: u32) -> Option<Obj> {
+        self.frame(place, |frame| frame.window)
+    }
+
+    /// Returns the sessions that follow the window around a place and want to
+    /// be told about something.
+    pub fn listeners(&self, place: u32, topic: Topic) -> Vec<Rc<Session>> {
+        let sessions = self.sessions.borrow();
+        if sessions.is_empty() {
+            return Vec::new();
+        }
+        let top = self.top_of(place);
+        let fits = |session: &&Rc<Session>| session.place == top && session.wants(topic);
+        sessions.iter().filter(fits).cloned().collect()
+    }
+
+    /// Tells sessions about something, which is described only if there are
+    /// any.
+    pub fn emit(&self, place: u32, topic: Topic, method: &str, params: impl Fn() -> Json) {
+        for session in self.listeners(place, topic) {
+            session.send(method, params());
+        }
+    }
+
+    /// Answers a command later than right away.
+    pub fn answer(&self, session: &Session, id: i64, answer: Answer) {
+        (session.sink)(message::write_answer(id, answer, &session.name));
+    }
+
+    /// Returns the session with a name.
+    pub fn session(&self, name: &str) -> Option<Rc<Session>> {
+        let sessions = self.sessions.borrow();
+        sessions.iter().find(|known| known.name == name).cloned()
+    }
+
+    /// Runs the page and commands until it is to end.
+    pub fn run(self: &Rc<Self>) {
+        while !self.is_over.get() {
+            while let Some(note) = self.link.take() {
+                self.take(note);
+                self.settle();
+            }
+            if self.is_over.get() {
+                break;
+            }
+            let wait = self.settle_network();
+            if !self.page.step(wait) {
+                self.loader().deliver(self.web(), wait);
+            }
+            self.settle();
+        }
+        self.host.ended(self.engine);
+    }
+
+    /// Takes care of a note.
+    fn take(self: &Rc<Self>, note: Note) {
+        match note {
+            Note::Attach {
+                session,
+                place,
+                sink,
+            } => {
+                let session = Rc::new(Session {
+                    name: session,
+                    number: self.next(),
+                    place,
+                    sink,
+                    topics: RefCell::default(),
+                    bindings: RefCell::default(),
+                    scripts: RefCell::default(),
+                });
+                self.sessions.borrow_mut().push(session);
+            }
+            Note::Detach(name) => {
+                if let Some(session) = self.session(&name) {
+                    let number = session.number;
+                    self.handles.release_all(|held| held.session == number);
+                    self.let_go(&session);
+                    self.sessions
+                        .borrow_mut()
+                        .retain(|known| known.name != name);
+                }
+            }
+            Note::Command(command) => self.command(&command),
+            Note::Release(place) => self.release(place),
+            Note::Close(place) => {
+                if let Some(window) = self.window_at(place) {
+                    let outer = self.web().outer_of(window).as_object();
+                    self.web().close_top(outer.expect("windows have one"));
+                }
+            }
+            Note::Quit => self.is_over.set(true),
+        }
+    }
+
+    /// Lets a new window go on.
+    pub fn release(&self, place: u32) {
+        let Some(window) = self.window_at(place) else {
+            return;
+        };
+        if self.web().is_held(window) {
+            self.web().release_window(window);
+        } else if let Some(url) = self.start.borrow_mut().take() {
+            self.page.navigate(url);
+        }
+    }
+
+    /// Runs a command and answers it unless the answer comes later.
+    fn command(self: &Rc<Self>, command: &Command) {
+        let Some(session) = self.session(&command.session) else {
+            return;
+        };
+        if let Some(answer) = self.dispatch(&session, command) {
+            self.answer(&session, command.id, answer);
+        }
+    }
+
+    /// Runs a command. Returns nothing if the answer comes later.
+    fn dispatch(self: &Rc<Self>, session: &Rc<Session>, command: &Command) -> Option<Answer> {
+        let (domain, name) = command.method.split_once('.').unwrap_or_default();
+        match domain {
+            "Runtime" => crate::runtime::run(self, session, name, command),
+            "Page" => crate::frames::run(self, session, name, command),
+            "Network" => Some(crate::traffic::run(self, session, name, &command.params)),
+            "Fetch" => crate::traffic::run_fetch(self, session, name, command),
+            "Emulation" => {
+                let answer = crate::emulation::run(self, session, name, &command.params);
+                Some(answer)
+            }
+            "Security" | "Performance" | "Audits" | "HeapProfiler" | "Profiler" | "Inspector"
+            | "ServiceWorker" | "WebAuthn" | "Overlay"
+                if matches!(name, "enable" | "disable" | "setIgnoreCertificateErrors") =>
+            {
+                Some(Ok(message::nothing()))
+            }
+            "Log" => Some(match name {
+                "enable" | "disable" => {
+                    session.follow(Topic::Log, name == "enable");
+                    Ok(message::nothing())
+                }
+                "clear" | "startViolationsReport" | "stopViolationsReport" => {
+                    Ok(message::nothing())
+                }
+                _ => unknown(&command.method),
+            }),
+            _ => Some(unknown(&command.method)),
+        }
+    }
+
+    /// Waits for a command to answer a question of the page.
+    pub fn wait_for_command(&self, place: u32, method: &str) -> Option<Command> {
+        let note = self.link.wait_for(|note| match note {
+            Note::Command(command) => {
+                command.method == method
+                    && self
+                        .session(&command.session)
+                        .is_some_and(|session| session.place == place)
+            }
+            Note::Close(closed) => *closed == place,
+            Note::Quit => true,
+            _ => false,
+        });
+        match note {
+            Note::Command(command) => Some(command),
+            Note::Close(_) | Note::Quit => {
+                self.link.put(note);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Answers commands whose promises are settled.
+    fn settle(&self) {
+        if self.web().main_window().is_none() {
+            self.is_over.set(true);
+        }
+        let is_done = |awaited: &Awaited| {
+            let data = awaited.promise.data::<js::PromiseData>();
+            data.is_none_or(|data| data.state() != js::PromiseState::Pending)
+        };
+        loop {
+            let found = {
+                let mut awaited = self.kept.awaited.borrow_mut();
+                let at = awaited.iter().position(is_done);
+                at.map(|at| awaited.remove(at))
+            };
+            let Some(found) = found else { return };
+            crate::runtime::settled(self, &found);
+        }
+    }
+
+    /// Notes which documents have a quiet network. Returns how long it takes
+    /// until that can be for another one.
+    fn settle_network(&self) -> Duration {
+        let now = Instant::now();
+        let mut wait = LONGEST;
+        let mut quiet = Vec::new();
+        for frame in &*self.kept.frames.borrow() {
+            let has = |name: &str| frame.states.iter().any(|(known, _)| *known == name);
+            if !has("load") || has("networkIdle") || frame.loads > 0 {
+                continue;
+            }
+            let left = (frame.quiet_since + IDLE).saturating_duration_since(now);
+            if left.is_zero() {
+                quiet.push(frame.place);
+            } else {
+                wait = wait.min(left);
+            }
+        }
+        for place in quiet {
+            self.reach(place, "networkAlmostIdle");
+            self.reach(place, "networkIdle");
+        }
+        wait
+    }
+
+    /// Notes that a document got further.
+    pub fn reach(&self, place: u32, state: &'static str) {
+        let now = message::timestamp();
+        let ticket = self.frame(place, |frame| {
+            frame.states.push((state, now));
+            frame.ticket
+        });
+        let Some(ticket) = ticket else { return };
+        self.emit(place, Topic::Lifecycle, "Page.lifecycleEvent", || {
+            self.lifecycle(place, ticket, state, now)
+        });
+    }
+
+    /// Describes how far a document is.
+    pub fn lifecycle(&self, place: u32, ticket: u32, state: &str, time: f64) -> Json {
+        object! {
+            "frameId": self.frame_id(place),
+            "loaderId": self.loader_id(ticket),
+            "name": state,
+            "timestamp": time,
+        }
+    }
+
+    /// Returns the place a parameter names, or that of the session's window.
+    ///
+    /// # Errors
+    ///
+    /// Fails when there is no such frame.
+    pub fn place_in(&self, session: &Session, params: &Json) -> Result<u32, message::Failure> {
+        let Some(name) = params.get("frameId").as_str() else {
+            return Ok(session.place);
+        };
+        let place = message::place_named(self.engine, name);
+        match place.filter(|place| self.window_at(*place).is_some()) {
+            Some(place) => Ok(place),
+            None => invalid("No frame for given id found"),
+        }
+    }
+
+    /// Returns the context with a number.
+    ///
+    /// # Errors
+    ///
+    /// Fails when it is gone.
+    pub fn context(&self, id: u32) -> Result<(Obj, Gc<Realm>), message::Failure> {
+        let contexts = self.kept.contexts.borrow();
+        match contexts.iter().find(|context| context.id == id) {
+            Some(context) => Ok((context.window, context.realm)),
+            None => fail("Cannot find context with specified id"),
+        }
+    }
+
+    /// Returns the number of the context of a window or of a world in it.
+    pub fn context_of(&self, place: u32, world: Option<&str>) -> Option<u32> {
+        let contexts = self.kept.contexts.borrow();
+        let fits = |context: &&Context| context.place == place && context.world.as_deref() == world;
+        contexts.iter().find(fits).map(|context| context.id)
+    }
+
+    /// Returns the number of the context whose programs run.
+    pub fn running_context(&self) -> Option<u32> {
+        let global = self.web().realm().global;
+        let contexts = self.kept.contexts.borrow();
+        let found = contexts
+            .iter()
+            .find(|context| context.realm.global == global);
+        found.map(|context| context.id)
+    }
+
+    /// Shows a value of a context to a client.
+    pub fn show(&self, session: &Session, context: u32, value: Value, has_preview: bool) -> Json {
+        let look = crate::remote::Look {
+            by_value: false,
+            has_preview,
+            group: "console",
+            context,
+            session: session.number,
+        };
+        crate::remote::show(self.web(), &self.handles, value, look)
+            .unwrap_or_else(|_| object! { "type": "undefined" })
+    }
+}

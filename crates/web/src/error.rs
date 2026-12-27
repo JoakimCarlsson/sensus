@@ -89,6 +89,11 @@ pub fn copy(web: &Web, name: Value, message: Value) -> Result<Obj> {
     make(web, web.proto_of_interface(EXCEPTION), name, message)
 }
 
+/// Reports whether an object is an exception of the platform.
+pub fn is_exception(object: Obj) -> bool {
+    data::<ExceptionData>(&object).is_some()
+}
+
 /// Reports whether a value is an exception with a name.
 pub fn is_named(value: Value, name: &str) -> bool {
     value
@@ -259,6 +264,7 @@ pub fn report_failure(web: &Web, failure: &Failure, error: Value) {
         name: name.clone(),
         place: (*line, *column),
     };
+    web.tell(|watcher| watcher.threw(web, error, failure, None));
     if !web.tell_maker(copy) {
         let text = format!("{message}\n    at {name}:{line}:{column}");
         web.client.console("error", &text);
@@ -288,8 +294,14 @@ pub fn report_rejections(web: &Web) {
             let made = event::new_event(web, interface, "unhandledrejection", 2, &fields);
             let global = web.realm().global;
             if event::dispatch(web, global, made) {
-                let (message, ..) = describe(web, error);
+                let (message, name, line, column) = describe(web, error);
                 let text = format!("Uncaught (in promise) {message}");
+                let failure = Failure {
+                    message: text.clone(),
+                    name,
+                    place: (line, column),
+                };
+                web.tell(|watcher| watcher.threw(web, error, &failure, Some(promise)));
                 web.client.console("error", &text);
             }
         }

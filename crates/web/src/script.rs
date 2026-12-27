@@ -452,6 +452,9 @@ impl Web {
         self.queue_task(vec![document.erase()], |web, held| {
             let document: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
             event::fire_at(web, document, "DOMContentLoaded", event::flag::BUBBLES);
+            if let Some(global) = web.global_for(document) {
+                web.tell(|watcher| watcher.became(web, global, Ready::Interactive));
+            }
             web.finish_load(document);
         });
     }

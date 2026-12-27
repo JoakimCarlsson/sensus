@@ -33,6 +33,8 @@ pub struct Opening {
     pub protocols: Vec<String>,
     /// The origin that asks.
     pub origin: String,
+    /// The number of the place whose document asks, or 0.
+    pub place: u32,
 }
 
 /// A message.
@@ -157,10 +159,13 @@ fn new_socket(web: &Web, proto: Obj, args: &[Value]) -> Result {
         });
     } else {
         let origin = web.origin_of(global);
+        let scope = web.scope_of(global);
+        let window = scope.and_then(|scope| scope.window.as_ref().map(|own| own.place.id));
         let opening = Opening {
             url: sent,
             protocols,
             origin,
+            place: window.unwrap_or(0),
         };
         web.client.open_socket(ticket, opening);
     }

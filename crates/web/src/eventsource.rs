@@ -171,6 +171,7 @@ fn connect(web: &Web, object: Obj) {
         return;
     };
     let mut request = web.request(scope.document(), own.url.clone(), "");
+    request.api = "EventSource";
     request.origin = web.origin_of(own.global);
     request.mode = Mode::Cors;
     request.credentials = if own.with_credentials {

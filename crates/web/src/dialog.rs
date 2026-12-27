@@ -110,7 +110,10 @@ pub const CLASSES: &[Class] = &[
                 let answer = ask(web, Question::Prompt, &web.string(args[0]), &given);
                 Ok(web.optional(answer.as_deref()))
             }),
-            call("print", |_, _, _| Ok(Value::UNDEFINED)),
+            call("print", |web, this, _| {
+                web.tell(|watcher| watcher.printed(web, this));
+                Ok(Value::UNDEFINED)
+            }),
         ],
     ),
     (

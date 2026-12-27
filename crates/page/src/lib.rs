@@ -1,15 +1,20 @@
 //! A page: the engine with a network, and the loop that drives both.
 
 mod loader;
+pub mod tap;
 
-pub use loader::{Loader, Settings};
+pub use loader::{Loader, Overrides, Settings, fits};
+pub use tap::Tap;
 
+use net::{Client, Jar};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use url::Url;
 use web::Web;
 use web::fetching::{Mode, Request};
 use web::navigation::{How, Opening};
+use web::shared::{Mailbox, Shared};
 
 /// How long to wait for something that may never come.
 const LONGEST: Duration = Duration::from_secs(3600);
@@ -27,6 +32,22 @@ impl Page {
     pub fn new(settings: Settings) -> Page {
         let loader = Rc::new(Loader::new(settings));
         let web = Web::new(loader.clone());
+        web.new_top(None, Opening::default());
+        Page { web, loader }
+    }
+
+    /// Makes an empty page that shares connections, cookies and storage with
+    /// others.
+    pub fn with(
+        settings: Settings,
+        client: Arc<Client>,
+        jar: Arc<Mutex<Jar>>,
+        shared: Arc<Shared>,
+    ) -> Page {
+        let loader = Rc::new(Loader::with(settings, client, jar));
+        let mailbox = Arc::<Mailbox>::default();
+        mailbox.set_waker(web::Client::waker(&*loader));
+        let web = Web::with(loader.clone(), mailbox, shared);
         web.new_top(None, Opening::default());
         Page { web, loader }
     }

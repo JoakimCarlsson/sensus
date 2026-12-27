@@ -195,6 +195,7 @@ impl Web {
             self.adopt(*node, parent.owner());
             parent.insert(*node, child);
             self.child_moved(parent, *node);
+            self.tell(|watcher| watcher.node_added(self, *node));
         }
         if self.has_shadows.get() {
             let top = root(parent);
@@ -248,6 +249,7 @@ impl Web {
         if let Some(top) = top {
             self.slots_moved(top, node);
         }
+        self.tell(|watcher| watcher.node_removed(self, node, parent));
         self.children_changed(parent);
         if !was_connected {
             return;
@@ -392,6 +394,7 @@ impl Web {
             ];
             self.tell_custom(node, Callback::Attribute, &list);
         }
+        self.tell(|watcher| watcher.attribute_changed(self, node, local.as_str(), new));
         if namespace == dom::Namespace::None {
             self.attribute_follows(node, local, old, new);
         }

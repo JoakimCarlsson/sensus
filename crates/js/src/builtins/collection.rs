@@ -64,6 +64,13 @@ pub struct TableData {
     is_map: bool,
 }
 
+impl TableData {
+    /// Reports whether it is a map.
+    pub fn is_map(&self) -> bool {
+        self.is_map
+    }
+}
+
 unsafe impl Trace for TableData {
     fn trace(&self, marker: &mut Marker) {
         for entry in &self.table.borrow().entries {
@@ -438,7 +445,7 @@ fn map_group_by(vm: &Vm, args: &Args) -> Result {
 }
 
 /// The data of an iterator of a map or set.
-struct TableIterator {
+pub(super) struct TableIterator {
     /// The map or set, or nothing once it is finished.
     object: Cell<Option<Obj>>,
     /// Where it is.
@@ -820,6 +827,13 @@ pub struct WeakData {
     table: Gc<WeakTable>,
     /// Whether it is a map.
     is_map: bool,
+}
+
+impl WeakData {
+    /// Reports whether it is a map.
+    pub fn is_map(&self) -> bool {
+        self.is_map
+    }
 }
 
 unsafe impl Trace for WeakData {

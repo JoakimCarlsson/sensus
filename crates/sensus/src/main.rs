@@ -1,6 +1,7 @@
 //! The sensus browser on the command line.
 
 mod arguments;
+mod chrome;
 mod failure;
 mod fetch;
 mod read;
@@ -18,7 +19,11 @@ type Slot = Option<Result<Vec<u8>, Failure>>;
 
 /// Runs the command and returns its exit code.
 fn main() -> ExitCode {
-    let arguments = match Arguments::parse(std::env::args().skip(1)) {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    if chrome::is_wanted(&words) {
+        return chrome::run(&words);
+    }
+    let arguments = match Arguments::parse(words.into_iter()) {
         Ok(arguments) => arguments,
         Err(failure) => return report(&failure),
     };

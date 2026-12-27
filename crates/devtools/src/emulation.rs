@@ -1,0 +1,138 @@
+//! Pretending to be another device: the `Emulation` domain.
+
+use crate::agent::{Agent, Session};
+use crate::message::{Answer, is_set, nothing, text, unknown};
+use json::{Json, object};
+
+/// What a client pretends beyond what the engine knows.
+#[derive(Clone, Default)]
+pub struct Pretence {
+    /// The size of the window, if a client chose one.
+    pub size: Option<(f64, f64)>,
+    /// The color behind pages, if a client chose one.
+    pub base: Option<[u8; 4]>,
+    /// The media features a client chose.
+    pub features: Vec<(String, String)>,
+}
+
+/// Changes what the browser calls itself.
+pub fn set_agent(agent: &Agent, params: &Json) -> Answer {
+    let name = text(params, "userAgent")?;
+    let mut overrides = agent.loader().overrides.borrow_mut();
+    overrides.user_agent = Some(name.to_owned()).filter(|name| !name.is_empty());
+    if let Some(language) = params.get("acceptLanguage").as_str() {
+        overrides.language = Some(language.to_owned()).filter(|text| !text.is_empty());
+    }
+    Ok(nothing())
+}
+
+/// Runs a command.
+pub fn run(agent: &Agent, session: &Session, name: &str, params: &Json) -> Answer {
+    let web = agent.web();
+    match name {
+        "setDeviceMetricsOverride" => {
+            let read = |name: &str| params.get(name).as_f64().filter(|size| *size > 0.0);
+            let (width, height) = (read("width"), read("height"));
+            let mut device = web.device.get();
+            device.width = width.unwrap_or(1280.0);
+            device.height = height.unwrap_or(720.0);
+            device.screen_width = read("screenWidth").unwrap_or(device.width);
+            device.screen_height = read("screenHeight").unwrap_or(device.height);
+            device.ratio = read("deviceScaleFactor").unwrap_or(1.0);
+            web.set_device(device);
+            agent.pretence.borrow_mut().size = width.zip(height);
+            Ok(nothing())
+        }
+        "clearDeviceMetricsOverride" => {
+            let fresh = css::media::Device::default();
+            let mut device = web.device.get();
+            device.width = fresh.width;
+            device.height = fresh.height;
+            device.screen_width = fresh.screen_width;
+            device.screen_height = fresh.screen_height;
+            device.ratio = fresh.ratio;
+            web.set_device(device);
+            agent.pretence.borrow_mut().size = None;
+            Ok(nothing())
+        }
+        "setEmulatedMedia" => {
+            let mut device = web.device.get();
+            if let Some(media) = params.get("media").as_str() {
+                device.is_print = media == "print";
+            }
+            let given = params.get("features").items();
+            let read = |name: &str| {
+                let mut given = given.iter();
+                let found = given.find(|feature| feature.get("name").as_str() == Some(name));
+                found.and_then(|feature| feature.get("value").as_str())
+            };
+            if !params.get("features").is_null() {
+                device.is_dark = read("prefers-color-scheme") == Some("dark");
+                device.is_still = read("prefers-reduced-motion") == Some("reduce");
+                device.has_contrast = read("prefers-contrast") == Some("more");
+                device.has_forced_colors = read("forced-colors") == Some("active");
+            }
+            web.set_device(device);
+            Ok(nothing())
+        }
+        "setTouchEmulationEnabled" => {
+            let mut device = web.device.get();
+            device.is_touch = is_set(params, "enabled");
+            web.set_device(device);
+            Ok(nothing())
+        }
+        "setScriptExecutionDisabled" => {
+            let mut device = web.device.get();
+            device.has_scripts = !is_set(params, "value");
+            web.set_device(device);
+            Ok(nothing())
+        }
+        "setUserAgentOverride" => set_agent(agent, params),
+        "setDefaultBackgroundColorOverride" => {
+            let given = params.get("color");
+            let read = |name: &str| given.get(name).as_f64().unwrap_or(0.0);
+            let alpha = given.get("a").as_f64().unwrap_or(1.0);
+            let base = [
+                read("r") as u8,
+                read("g") as u8,
+                read("b") as u8,
+                (alpha * 255.0).round() as u8,
+            ];
+            let base = (!given.is_null()).then_some(base);
+            agent.pretence.borrow_mut().base = base;
+            Ok(nothing())
+        }
+        "setTimezoneOverride" => {
+            let zone = text(params, "timezoneId")?;
+            match zone.is_empty() || web.set_zone(zone) {
+                true => Ok(nothing()),
+                false => crate::message::fail("Invalid timezone ID"),
+            }
+        }
+        "canEmulate" => Ok(object! { "result": true }),
+        "setFocusEmulationEnabled"
+        | "setLocaleOverride"
+        | "setGeolocationOverride"
+        | "clearGeolocationOverride"
+        | "setCPUThrottlingRate"
+        | "setHardwareConcurrencyOverride"
+        | "setIdleOverride"
+        | "clearIdleOverride"
+        | "setEmulatedVisionDeficiency"
+        | "setEmulatedOSTextScale"
+        | "setEmitTouchEventsForMouse"
+        | "setScrollbarsHidden"
+        | "setDocumentCookieDisabled"
+        | "setAutomationOverride"
+        | "setPageScaleFactor"
+        | "resetPageScaleFactor"
+        | "setVisibleSize"
+        | "setSafeAreaInsetsOverride"
+        | "setAutoDarkModeOverride"
+        | "setDisabledImageTypes" => {
+            let _ = session;
+            Ok(nothing())
+        }
+        _ => unknown(&format!("Emulation.{name}")),
+    }
+}

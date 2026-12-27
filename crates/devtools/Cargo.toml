@@ -1,0 +1,24 @@
+[package]
+name = "devtools"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+css = { workspace = true }
+dom = { workspace = true }
+gc = { workspace = true }
+image = { workspace = true }
+js = { workspace = true }
+json = { workspace = true }
+layout = { workspace = true }
+net = { workspace = true }
+page = { workspace = true }
+paint = { workspace = true }
+render = { workspace = true }
+url = { workspace = true }
+web = { workspace = true }
+
+[lints]
+workspace = true

@@ -74,6 +74,7 @@ impl Web {
                     self.tell_scrolls(scope.document());
                     Ok(())
                 });
+                self.tell_queries(global);
                 self.run_motion(scope.document());
             }
             let calls = &scope.callbacks;

@@ -194,6 +194,7 @@ fn open(web: &Web, this: Obj, args: &[Value]) -> Result {
     web.stop_timer(own.timer.get());
     own.turn.set(own.turn.get() + 1);
     let mut request = web.request(document, url, "");
+    request.api = "XHR";
     request.method = method;
     request.mode = Mode::Cors;
     *own.request.borrow_mut() = Some(request);

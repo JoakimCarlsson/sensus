@@ -32,6 +32,15 @@ use std::ptr::NonNull;
 /// `trace` must report every [`Gc`] the value holds, and `Drop` must not read
 /// through any of them, because their targets may already be freed.
 pub unsafe trait Trace: 'static {
+    /// Returns a number that tells kinds of cells apart for
+    /// [`Heap::each_live`].
+    fn tag() -> u8
+    where
+        Self: Sized,
+    {
+        0
+    }
+
     /// Reports every cell this value refers to.
     fn trace(&self, marker: &mut Marker);
 }
@@ -44,6 +53,8 @@ pub(crate) struct Info {
     pub(crate) drop: Option<unsafe fn(*mut u8)>,
     /// Identifies the stored type.
     pub(crate) type_id: TypeId,
+    /// The tag of the stored type.
+    pub(crate) tag: fn() -> u8,
 }
 
 /// Carries the type information of `T` as a constant.
@@ -59,6 +70,7 @@ impl<T: Trace> InfoOf<T> {
             None
         },
         type_id: TypeId::of::<T>(),
+        tag: T::tag,
     };
 }
 

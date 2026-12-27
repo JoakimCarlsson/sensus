@@ -124,6 +124,8 @@ pub struct Request {
     pub body: Option<Vec<u8>>,
     /// What it is for, as `Sec-Fetch-Dest` names it.
     pub destination: &'static str,
+    /// What tools call the kind of request if it is not for an element.
+    pub api: &'static str,
     /// Who may see the response.
     pub mode: Mode,
     /// When cookies are sent.
@@ -142,6 +144,10 @@ pub struct Request {
     pub sends_cookies: bool,
     /// Whether the server is always asked for permission first.
     pub is_careful: bool,
+    /// The number of the place whose document asks, or 0.
+    pub place: u32,
+    /// Whether it only asks a server for permission.
+    pub is_preflight: bool,
 }
 
 impl Request {
@@ -155,6 +161,7 @@ impl Request {
             in_pieces: false,
             body: None,
             destination,
+            api: "Fetch",
             mode: Mode::NoCors,
             credentials: Credentials::Include,
             redirect: Redirect::Follow,
@@ -164,6 +171,8 @@ impl Request {
             cache: "default".to_owned(),
             sends_cookies: true,
             is_careful: false,
+            place: 0,
+            is_preflight: false,
         }
     }
 
@@ -521,6 +530,7 @@ impl Waiting {
                 let name = "Access-Control-Request-Headers".to_owned();
                 request.headers.push((name, names.join(",")));
             }
+            request.is_preflight = true;
             request.method = "OPTIONS".to_owned();
             request.body = None;
             request.sends_cookies = false;
@@ -649,6 +659,10 @@ impl Web {
         let mut request = Request::get(url, destination);
         if let Some(global) = self.global_for(document) {
             request.origin = self.origin_of(global);
+            let scope = self.scope_of(global);
+            if let Some(window) = scope.and_then(|scope| scope.window.as_ref()) {
+                request.place = window.place.id;
+            }
         }
         if let Some(info) = crate::document::info(document) {
             request.referrer = Some(self.referrer_url(document));

@@ -134,6 +134,9 @@ fn run_control(web: &Web, node: NodeRef) {
                 form::submit(web, form, Some(node));
             }
         }
+        "file" => {
+            web.ask_watcher(|watcher| watcher.chooses_files(web, node));
+        }
         "reset" => {
             if let Some(form) = owner_of(node) {
                 form::reset(web, form);
