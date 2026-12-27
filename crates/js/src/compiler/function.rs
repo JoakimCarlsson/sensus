@@ -348,7 +348,9 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
                     || matches!(
                         binding.kind,
                         VariableKind::BlockFunction | VariableKind::Import
-                    );
+                    )
+                    || (info.usage == ScopeUse::Params
+                        && binding.kind != VariableKind::FunctionName);
                 if clashes && is_optional {
                     return Ok(());
                 }
@@ -411,7 +413,11 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
         };
         self.open_with(
             function.scope.variables,
-            ScopeUse::Function,
+            if params_run {
+                ScopeUse::Params
+            } else {
+                ScopeUse::Function
+            },
             params_run,
             |variable| {
                 let is_param = variable.kind == VariableKind::Param;
@@ -428,6 +434,13 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
         );
         self.locals = self.next;
         self.implicits(function)?;
+        if function.kind == FunctionKind::Constructor {
+            let free = self.next;
+            let class = self.temp();
+            self.emit(Code::LoadCallee, 0, class, 0, 0);
+            self.emit(Code::RunFields, 0, 0, class, 0);
+            self.next = free;
+        }
         if function.simple_params {
             for variable in function.scope.variables {
                 if variable.kind == VariableKind::Param

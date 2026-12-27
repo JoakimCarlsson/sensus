@@ -21,6 +21,7 @@ pub use module::{Host, Load, Module};
 pub use operate::{IsArguments, PrivateMethod, PrivateMethods};
 pub use property::{ArgumentsData, Descriptor, Property};
 pub use proxy::ProxyData;
+pub use source::Place;
 pub(crate) use source::global_eval;
 pub use state::{Keys, State};
 
@@ -74,11 +75,26 @@ impl ErrorKind {
     }
 }
 
-/// Prototypes every realm has.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(u8)]
-#[allow(missing_docs)]
-pub enum Proto {
+/// Declares the prototypes.
+macro_rules! protos {
+    ($($name:ident,)*) => {
+        /// Prototypes every realm has.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        #[repr(u8)]
+        #[allow(missing_docs)]
+        pub enum Proto {
+            $($name,)*
+        }
+
+        impl Proto {
+            /// All prototypes. Those with a parent other than `Object` come
+            /// after it.
+            const ALL: &[Proto] = &[$(Proto::$name,)*];
+        }
+    };
+}
+
+protos! {
     Object,
     Function,
     AsyncFunction,
@@ -126,6 +142,9 @@ pub enum Proto {
     BigInt,
     RegExp,
     Promise,
+    Date,
+    DisposableStack,
+    AsyncDisposableStack,
     Error,
     EvalError,
     RangeError,
@@ -138,9 +157,6 @@ pub enum Proto {
 }
 
 impl Proto {
-    /// Number of prototypes.
-    const COUNT: usize = Proto::SuppressedError as usize + 1;
-
     /// Returns the prototype of errors of a kind.
     pub fn of_error(kind: ErrorKind) -> Proto {
         match kind {
@@ -193,70 +209,6 @@ impl Proto {
             _ => Some(Proto::Object),
         }
     }
-
-    /// Returns all prototypes, parents of others first where they are listed
-    /// first.
-    fn all() -> [Proto; Proto::COUNT] {
-        use Proto::*;
-        [
-            Object,
-            Function,
-            AsyncFunction,
-            GeneratorFunction,
-            AsyncGeneratorFunction,
-            Generator,
-            AsyncGenerator,
-            Iterator,
-            AsyncIterator,
-            AsyncFromSyncIterator,
-            Array,
-            Map,
-            Set,
-            MapIterator,
-            SetIterator,
-            WeakMap,
-            WeakSet,
-            WeakRef,
-            FinalizationRegistry,
-            StringIterator,
-            RegExpStringIterator,
-            IteratorHelper,
-            WrapForValidIterator,
-            ArrayBuffer,
-            SharedArrayBuffer,
-            DataView,
-            TypedArray,
-            Int8Array,
-            Uint8Array,
-            Uint8ClampedArray,
-            Int16Array,
-            Uint16Array,
-            Int32Array,
-            Uint32Array,
-            Float16Array,
-            Float32Array,
-            Float64Array,
-            BigInt64Array,
-            BigUint64Array,
-            ArrayIterator,
-            String,
-            Number,
-            Boolean,
-            Symbol,
-            BigInt,
-            RegExp,
-            Promise,
-            Error,
-            EvalError,
-            RangeError,
-            ReferenceError,
-            SyntaxError,
-            TypeError,
-            UriError,
-            AggregateError,
-            SuppressedError,
-        ]
-    }
 }
 
 /// A global variable made by `let`, `const` or a class.
@@ -282,6 +234,10 @@ pub struct Realm {
     pub exec: Cell<Value>,
     /// The first value of `Iterator`.
     pub iterator_class: Cell<Value>,
+    /// The functions of the library that are written in the language.
+    pub(crate) hosted: Cell<Option<Obj>>,
+    /// The first constructors of the prototypes.
+    classes: RefCell<Vec<Value>>,
     /// Its modules by the number of their script.
     modules: module::Modules,
     /// The objects `import.meta` by the number of the script.
@@ -311,6 +267,8 @@ impl Realm {
 unsafe impl Trace for Realm {
     fn trace(&self, marker: &mut Marker) {
         self.global.trace(marker);
+        self.classes.borrow().trace(marker);
+        self.hosted.trace(marker);
         self.modules
             .borrow()
             .values()
@@ -388,6 +346,11 @@ pub struct Vm {
     next_load: Cell<u32>,
     /// The number of the next module that waits.
     next_wait: Cell<u32>,
+    /// The local time zone.
+    pub zone: RefCell<Arc<time::Zone>>,
+    /// The first second, the end and the milliseconds from universal time of the
+    /// span of local time that was used last.
+    pub(crate) zone_span: Cell<(i64, i64, f64)>,
     /// The state of the random numbers.
     random: Cell<[u64; 2]>,
     /// The lowest address the native stack may reach.
@@ -441,6 +404,8 @@ impl Vm {
             host: RefCell::default(),
             next_load: Cell::new(1),
             next_wait: Cell::new(1),
+            zone: RefCell::new(time::Zone::local()),
+            zone_span: Cell::new((0, 0, 0.0)),
             random: Cell::new(seed()),
             stack_limit: address.saturating_sub(STACK_SIZE),
         }
@@ -450,8 +415,8 @@ impl Vm {
     /// the current one.
     pub fn new_realm(&self) -> Gc<Realm> {
         self.heap.pause(|| {
-            let mut protos: Vec<Obj> = Vec::with_capacity(Proto::COUNT);
-            for _ in 0..Proto::COUNT {
+            let mut protos: Vec<Obj> = Vec::with_capacity(Proto::ALL.len());
+            for _ in 0..Proto::ALL.len() {
                 protos.push(Object::plain(self, self.bare_shape, 0));
             }
             let nothing = NativeData {
@@ -462,9 +427,15 @@ impl Vm {
             let nothing = Object::with(self, Kind::Native, self.bare_shape, nothing);
             nothing.set_callable(false);
             protos[Proto::Function as usize] = nothing;
-            for proto in Proto::all() {
+            let empty = self.text("");
+            protos[Proto::String as usize] =
+                Object::with(self, Kind::StringObject, self.bare_shape, empty);
+            for (proto, value) in [(Proto::Number, Value::ZERO), (Proto::Boolean, Value::FALSE)] {
+                protos[proto as usize] = Object::with(self, Kind::Object, self.bare_shape, value);
+            }
+            for proto in Proto::ALL {
                 let parent = proto.parent().map(|parent| protos[parent as usize]);
-                protos[proto as usize].set_proto(self, parent);
+                protos[*proto as usize].set_proto(self, parent);
             }
             let root = self.root_shape(Some(protos[Proto::Object as usize]));
             let global = Object::plain(self, root, 0);
@@ -480,6 +451,8 @@ impl Vm {
             let realm = self.heap.alloc(Realm {
                 global,
                 lexicals: RefCell::default(),
+                hosted: Cell::new(None),
+                classes: RefCell::default(),
                 modules: RefCell::default(),
                 metas: RefCell::default(),
                 thrower: Cell::new(Value::UNDEFINED),
@@ -494,6 +467,12 @@ impl Vm {
             }
             self.state.realm.set(Some(realm));
             crate::builtins::install(self);
+            let constructor = self.state.keys.constructor;
+            let classes = realm.protos.iter().map(|proto| {
+                let own = self.own_ordinary(*proto, constructor);
+                own.map_or(Value::UNDEFINED, |own| own.value)
+            });
+            *realm.classes.borrow_mut() = classes.collect();
             realm
         })
     }
@@ -530,12 +509,13 @@ impl Vm {
     }
 
     /// Returns the constructor whose instances have a prototype.
-    ///
-    /// # Errors
-    ///
-    /// Fails when somebody replaced it by a getter that does.
-    pub fn class_of(&self, proto: Proto) -> crate::value::Result {
-        self.get(self.proto(proto), self.state.keys.constructor)
+    pub fn class_of(&self, proto: Proto) -> Value {
+        let realm = self.realm();
+        let classes = realm.classes.borrow();
+        classes
+            .get(proto as usize)
+            .copied()
+            .unwrap_or(Value::UNDEFINED)
     }
 
     /// Returns the shape without properties for a prototype.

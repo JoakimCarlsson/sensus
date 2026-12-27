@@ -278,6 +278,13 @@ fn install(vm: &Vm) -> Obj {
             ("gc", 0, collect),
         ],
     );
+    let masked = vm.new_masked(|_, _| Ok(Value::NULL));
+    vm.put(
+        host,
+        vm.key("IsHTMLDDA"),
+        masked.into(),
+        js::shape::Attributes::HIDDEN,
+    );
     let agent = vm.object_with(&[]);
     vm.add_methods(
         agent,
@@ -343,6 +350,17 @@ impl Loader {
                 vm.new_value_module(vm.parse_json(text)?)
             }
             "text" => vm.new_value_module(js::string::Str::from_wtf8(&vm.heap, &source).into()),
+            "bytes" => {
+                let made = vm.new_buffer_of(&source)?;
+                let view = js::buffer::ViewData {
+                    buffer: vm.freeze_buffer(made),
+                    element: js::buffer::Element::Uint8,
+                    offset: 0,
+                    fixed: Some(source.len()),
+                };
+                let array = vm.new_typed(js::buffer::Element::Uint8, view, None);
+                vm.new_value_module(array.into())
+            }
             kind => {
                 let message = format!("Modules of type '{kind}' are not supported");
                 return Err(vm.fail(ErrorKind::Type, &message));
@@ -438,6 +456,10 @@ impl Suite {
                 }
             }
             flag.store(true, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_secs(5));
+            if !finished.lock().is_ok_and(|done| *done) {
+                std::process::abort();
+            }
         });
         let result = self.check(&vm, path, source, meta, strict);
         if let Ok(mut done) = done.lock() {

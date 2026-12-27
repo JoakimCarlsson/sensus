@@ -1,6 +1,7 @@
 //! Generators and the iterators of arrays.
 
 use super::itself;
+use crate::buffer::ViewData;
 use crate::builtins::promise::{Capability, Reaction};
 use crate::object::{Obj, Object};
 use crate::shape::Attributes;
@@ -38,7 +39,7 @@ unsafe impl Trace for ArrayIterator {
 }
 
 /// Makes an iterator of the array-like object `this`.
-fn new_array_iterator(vm: &Vm, this: Value, part: Part) -> Result {
+pub(super) fn new_array_iterator(vm: &Vm, this: Value, part: Part) -> Result {
     let array = vm.to_object(this)?;
     let data = ArrayIterator {
         array: Cell::new(Some(array)),
@@ -75,7 +76,16 @@ fn array_next(vm: &Vm, args: &Args) -> Result {
         return Ok(vm.new_iterator_result(Value::UNDEFINED, true).into());
     };
     let index = data.next.get();
-    let length = vm.to_integer(vm.get(array, vm.state.keys.length)?)?;
+    let length = if array.kind() == Kind::TypedArray {
+        let view = unsafe { array.data_unchecked::<ViewData>() };
+        let Some(length) = view.len() else {
+            let message = "Cannot iterate over a typed array whose buffer is detached";
+            return Err(vm.fail(ErrorKind::Type, message));
+        };
+        length as f64
+    } else {
+        vm.length_of(array)?
+    };
     if f64::from(index) >= length {
         data.array.set(None);
         return Ok(vm.new_iterator_result(Value::UNDEFINED, true).into());

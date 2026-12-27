@@ -2,31 +2,88 @@
 
 use crate::object::{Obj, Object};
 use crate::shape::Attributes;
+use crate::symbol::Key;
 use crate::value::{Kind, Result, Value};
-use crate::vm::{Args, ErrorKind, NativeFn, Proto, Vm};
+use crate::vm::{Args, Descriptor, ErrorKind, NativeFn, Place, Proto, Vm};
+use std::cell::RefCell;
 
-/// Marks objects made by the constructors of errors.
-pub struct ErrorData;
+/// The data of an error.
+#[derive(Default)]
+pub struct ErrorData {
+    /// The first line of its stack.
+    title: RefCell<String>,
+    /// The functions that ran when it was made.
+    frames: RefCell<Vec<Place>>,
+}
 
 unsafe impl gc::Trace for ErrorData {
-    fn trace(&self, _: &mut gc::Marker) {}
+    fn trace(&self, marker: &mut gc::Marker) {
+        self.frames
+            .borrow()
+            .iter()
+            .for_each(|place| place.trace(marker));
+    }
+}
+
+/// Returns the stack of an error as text.
+fn read_stack(vm: &Vm, args: &Args) -> Result {
+    let Some(object) = args.this.as_object() else {
+        let message = "Error.prototype.stack was read from something that is no object";
+        return Err(vm.fail(ErrorKind::Type, message));
+    };
+    let Some(data) = object.data::<ErrorData>() else {
+        return Ok(Value::UNDEFINED);
+    };
+    let trace = Place::list(&data.frames.borrow());
+    Ok(vm.text(&format!("{}{trace}", data.title.borrow())))
+}
+
+/// Gives an object a stack of its own.
+fn write_stack(vm: &Vm, args: &Args) -> Result {
+    let Some(object) = args.this.as_object() else {
+        let message = "Error.prototype.stack was set on something that is no object";
+        return Err(vm.fail(ErrorKind::Type, message));
+    };
+    if !args.get(0).is_string() {
+        return Err(vm.fail(ErrorKind::Type, "The stack must be a string"));
+    }
+    vm.set_beside_proto(object, Proto::Error, vm.state.keys.stack, args.get(0))
 }
 
 impl Vm {
+    /// Sets a property as if the object did not inherit it from a prototype,
+    /// which itself cannot be changed.
+    pub(super) fn set_beside_proto(
+        &self,
+        object: Obj,
+        proto: Proto,
+        key: Key,
+        value: Value,
+    ) -> Result {
+        if object == self.proto(proto) {
+            let message = format!("Cannot assign to '{}' of this prototype", key.display());
+            return Err(self.fail(ErrorKind::Type, &message));
+        }
+        if self.own_property(object, key)?.is_none() {
+            let wanted = Descriptor::data(value, Attributes::ALL);
+            self.define_or_fail(object, key, wanted)?;
+        } else {
+            self.set_value(object.into(), key, value, true)?;
+        }
+        Ok(Value::UNDEFINED)
+    }
+
     /// Makes an error object without properties.
     pub fn new_error_object(&self, proto: Obj) -> Obj {
         let shape = self.root_shape(Some(proto));
-        Object::with(self, Kind::Object, shape, ErrorData)
+        Object::with(self, Kind::Object, shape, ErrorData::default())
     }
 
-    /// Adds the property `stack` with the running functions, after a first
-    /// line.
+    /// Notes the running functions and the first line of the stack.
     pub fn add_stack(&self, error: Obj, title: &str) {
-        let text = format!("{title}{}", self.stack_trace());
-        let keys = &self.state.keys;
-        let value = self.text(&text);
-        if error.is_extensible() && error.find(keys.stack).is_none() {
-            error.add(self, keys.stack, value, Attributes::HIDDEN);
+        if let Some(data) = error.data::<ErrorData>() {
+            title.clone_into(&mut data.title.borrow_mut());
+            *data.frames.borrow_mut() = self.places();
         }
     }
 
@@ -179,7 +236,7 @@ fn capture(vm: &Vm, args: &Args) -> Result {
         ));
     };
     let title = vm.error_title(object);
-    let text = vm.text(&format!("{title}{}", vm.stack_trace()));
+    let text = vm.text(&format!("{title}{}", Place::list(&vm.places())));
     vm.put(object, vm.state.keys.stack, text, Attributes::HIDDEN);
     Ok(Value::UNDEFINED)
 }
@@ -224,5 +281,8 @@ pub(super) fn install(vm: &Vm) {
         let key = vm.key("stackTraceLimit");
         vm.put(error, key, Value::int(10), Attributes::ALL);
     }
-    vm.add_methods(vm.proto(Proto::Error), &[("toString", 0, to_string)]);
+    let proto = vm.proto(Proto::Error);
+    vm.add_methods(proto, &[("toString", 0, to_string)]);
+    let key = vm.state.keys.stack;
+    vm.add_accessor_at(proto, key, "stack", read_stack, write_stack);
 }

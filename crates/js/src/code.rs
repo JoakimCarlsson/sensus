@@ -83,6 +83,8 @@ operations! {
     SetIndex,
     /// `r[a]` = property `r[b+1]` of the prototype of `r[b]` for `r[b+2]`
     GetSuper,
+    /// `r[a]` = the prototype of the object `r[b]`, or `null`
+    SuperBase,
     /// Property `r[b+1]` of the prototype of `r[b]` for `r[b+2]` =
     /// `r[b+3]`; `x` is strict mode
     SetSuper,
@@ -493,6 +495,8 @@ pub enum ScopeUse {
     Plain,
     /// It belongs to a function, with its own `this`.
     Function,
+    /// It belongs to the parameters of a function whose body has another one.
+    Params,
     /// Slot 0 holds the object of a `with`.
     With,
     /// Slot 0 holds an object for variables that `eval` declares.

@@ -12,7 +12,10 @@ use std::cell::{Cell, RefCell};
 /// Returns a value that is the same bits for all keys that count as equal.
 pub(super) fn hash_key(vm: &Vm, value: Value) -> Value {
     if let Some(string) = value.as_string() {
-        return vm.atoms.key(&vm.heap, string).to_value(&vm.heap);
+        let key = vm.atoms.key(&vm.heap, string);
+        return key
+            .as_index()
+            .map_or_else(|| key.to_value(&vm.heap), Value::lazy);
     }
     if let Some(number) = value.as_number() {
         return Value::number(if number == 0.0 { 0.0 } else { number });

@@ -152,7 +152,10 @@ impl Vm {
     fn fail_class(&self, template: Gc<Template>) -> Thrown {
         let name = template.name.display();
         let message = format!("Class constructor {name} cannot be invoked without 'new'");
-        self.fail(ErrorKind::Type, &message)
+        let before = self.state.realm.replace(Some(template.realm));
+        let thrown = self.fail(ErrorKind::Type, &message);
+        self.state.realm.set(before);
+        thrown
     }
 
     /// Fails because the host wants the program to stop. Nothing can handle
@@ -563,30 +566,30 @@ impl Vm {
                         let key = tri!(self.to_key(index));
                         tri!(self.set_value(target, key, value, op.x != 0));
                     }
-                    Code::GetSuper => {
-                        let key = tri!(self.to_key(r!(op.b + 1)));
-                        let start = match r!(op.b).as_object() {
+                    Code::SuperBase => {
+                        let proto = match r!(op.b).as_object() {
                             Some(home) => tri!(self.proto_of(home)),
                             None => None,
                         };
-                        let value = match start {
-                            Some(start) => tri!(self.get_from(start, key, r!(op.b + 2))),
-                            None => Value::UNDEFINED,
+                        set!(op.a, proto.map_or(Value::NULL, Value::from));
+                    }
+                    Code::GetSuper => {
+                        let Some(start) = r!(op.b).as_object() else {
+                            let message = "Cannot read properties of null";
+                            tri!(Err(self.fail(ErrorKind::Type, message)))
                         };
+                        let key = tri!(self.to_key(r!(op.b + 1)));
+                        let value = tri!(self.get_from(start, key, r!(op.b + 2)));
                         set!(op.a, value);
                     }
                     Code::SetSuper => {
+                        let Some(start) = r!(op.b).as_object() else {
+                            let message = "Cannot set properties of null";
+                            tri!(Err(self.fail(ErrorKind::Type, message)))
+                        };
                         let key = tri!(self.to_key(r!(op.b + 1)));
-                        let start = match r!(op.b).as_object() {
-                            Some(home) => tri!(self.proto_of(home)),
-                            None => None,
-                        };
                         let (this, value) = (r!(op.b + 2), r!(op.b + 3));
-                        let start = start.or(this.as_object());
-                        let is_done = match start {
-                            Some(start) => tri!(self.set(start, key, value, this)),
-                            None => false,
-                        };
+                        let is_done = tri!(self.set(start, key, value, this));
                         if !is_done && op.x != 0 {
                             let message = "Cannot assign to read only property of 'super'";
                             tri!(Err(self.fail(ErrorKind::Type, message)))
@@ -921,12 +924,7 @@ impl Vm {
                             Some(class) => tri!(self.proto_of(class)),
                             None => None,
                         };
-                        let parent = parent.filter(|parent| parent.is_constructor());
-                        let Some(parent) = parent else {
-                            let message = "Super constructor is not a constructor";
-                            tri!(Err(self.fail(ErrorKind::Type, message)))
-                        };
-                        set!(op.a, parent.into());
+                        set!(op.a, parent.map_or(Value::NULL, Value::from));
                     }
                     Code::Return => {
                         let mut value = r!(op.a);
@@ -1291,17 +1289,23 @@ impl Vm {
                     Code::GetBinding => {
                         let key = key!(op.c);
                         let object = tri!(self.to_object(r!(op.b)));
-                        if op.x != 0 && !tri!(self.has_property(object, key)) {
+                        let is_there = tri!(self.has_property(object, key));
+                        if op.x != 0 && !is_there {
                             let message = format!("{} is not defined", key.display());
                             tri!(Err(self.fail(ErrorKind::Reference, &message)))
                         }
-                        let value = tri!(self.get(object, key));
+                        let value = if is_there {
+                            tri!(self.get(object, key))
+                        } else {
+                            Value::UNDEFINED
+                        };
                         set!(op.a, value);
                     }
                     Code::SetBinding => {
                         let key = key!(op.c);
                         let object = tri!(self.to_object(r!(op.b)));
-                        if op.x != 0 && !tri!(self.has_property(object, key)) {
+                        let is_there = tri!(self.has_property(object, key));
+                        if op.x != 0 && !is_there {
                             let message = format!("{} is not defined", key.display());
                             tri!(Err(self.fail(ErrorKind::Reference, &message)))
                         }

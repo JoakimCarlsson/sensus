@@ -1035,7 +1035,7 @@ impl Vm {
         let mut stack = Vec::new();
         match self.evaluate_inner(module, &mut stack, &mut 0) {
             Ok(()) => {
-                if module.order.get() == Order::Unset {
+                if !matches!(module.order.get(), Order::Number(_)) {
                     self.resolve_promise(promise, Value::UNDEFINED);
                 }
             }

@@ -47,6 +47,8 @@ pub enum Kind {
     Namespace,
     /// An object of the host with behaviour of its own.
     Host,
+    /// A function that pretends to be `undefined`, like `document.all`.
+    Masked,
 }
 
 /// A value. Pointers are stored as they are, so that the collector finds them

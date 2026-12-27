@@ -4,6 +4,7 @@ use super::object::apply;
 use crate::object::{Obj, Object};
 use crate::shape::Attributes;
 use crate::string::Builder;
+use crate::syntax::ast::FunctionKind;
 use crate::value::{Kind, Result, Value};
 use crate::vm::{Args, BoundData, Descriptor, ErrorKind, FunctionData, Proto, Vm};
 
@@ -146,8 +147,18 @@ fn construct_async_generator(vm: &Vm, args: &Args) -> Result {
     from_text(vm, args, "async function*", Proto::AsyncGeneratorFunction)
 }
 
-/// Fails, for `callee` and the like in strict mode.
-fn throw_type_error(vm: &Vm, _: &Args) -> Result {
+/// Fails, for `callee` and the like in strict mode. For `caller` of functions
+/// that are not strict it returns the function that called them.
+fn throw_type_error(vm: &Vm, args: &Args) -> Result {
+    if let Some(function) = args.this.as_object()
+        && let Some(data) = function.data::<FunctionData>()
+        && !data.template.strict
+        && data.template.kind == FunctionKind::Normal
+        && !data.template.is_async
+        && !data.template.is_generator
+    {
+        return Ok(vm.caller_of(function));
+    }
     let message = "'caller', 'callee', and 'arguments' properties may not be accessed on strict \
                    mode functions or the arguments objects for calls to them";
     Err(vm.fail(ErrorKind::Type, message))

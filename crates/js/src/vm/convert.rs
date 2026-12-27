@@ -96,7 +96,8 @@ impl Vm {
                 .is_some_and(|number| number != 0.0 && !number.is_nan()),
             Type::String => value.as_string().is_some_and(|string| !string.is_empty()),
             Type::BigInt => !big(&value).is_zero(),
-            Type::Boolean | Type::Symbol | Type::Object => true,
+            Type::Boolean | Type::Symbol => true,
+            Type::Object => value.kind() != Some(Kind::Masked),
         }
     }
 
@@ -341,7 +342,9 @@ impl Vm {
             return Ok(Self::strict_equals(a, b));
         }
         if a.is_nullish() || b.is_nullish() {
-            return Ok(a.is_nullish() && b.is_nullish());
+            let is_nothing =
+                |value: Value| value.is_nullish() || value.kind() == Some(Kind::Masked);
+            return Ok(is_nothing(a) && is_nothing(b));
         }
         match (first, second) {
             (Type::Object, _) => {
@@ -411,6 +414,7 @@ impl Vm {
             Type::String => "string",
             Type::Symbol => "symbol",
             Type::BigInt => "bigint",
+            Type::Object if value.kind() == Some(Kind::Masked) => "undefined",
             Type::Object if value.as_object().is_some_and(|object| object.is_callable()) => {
                 "function"
             }

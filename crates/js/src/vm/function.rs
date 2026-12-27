@@ -249,26 +249,49 @@ impl Vm {
         };
         let proto = self.get(target, self.state.keys.prototype)?;
         let proto = proto.as_object();
-        Ok(proto.unwrap_or_else(|| self.realm_of(target).proto(other)))
+        match proto {
+            Some(proto) => Ok(proto),
+            None => Ok(self.realm_of(target)?.proto(other)),
+        }
     }
 
     /// Returns the realm of a function.
-    pub fn realm_of(&self, mut function: Obj) -> Gc<Realm> {
+    ///
+    /// # Errors
+    ///
+    /// Fails for a proxy that was revoked.
+    pub fn realm_of(&self, mut function: Obj) -> Result<Gc<Realm>> {
         while let Some(bound) = function.data::<BoundData>() {
             function = bound.target;
         }
         if let Some(data) = function.data::<FunctionData>() {
-            return data.template.realm;
+            return Ok(data.template.realm);
         }
-        if let Some(data) = function.data::<super::ProxyData>()
-            && let Some((target, _)) = data.parts.get()
-        {
+        if let Some(data) = function.data::<super::ProxyData>() {
+            let Some((target, _)) = data.parts.get() else {
+                let message = "Cannot use a proxy that has been revoked";
+                return Err(self.fail(ErrorKind::Type, message));
+            };
             return self.realm_of(target);
         }
         let native = function.data::<NativeData>();
-        native
+        Ok(native
             .and_then(|data| data.realm.get())
-            .unwrap_or_else(|| self.realm())
+            .unwrap_or_else(|| self.realm()))
+    }
+
+    /// Returns the function that called another one which runs, or `null`.
+    pub(crate) fn caller_of(&self, function: Obj) -> Value {
+        let frames = self.state.stack.frames();
+        let Some(at) = frames.iter().rposition(|frame| frame.function == function) else {
+            return Value::NULL;
+        };
+        let is_function = |frame: &&super::stack::Frame| frame.code.template.read_from != 0;
+        let caller = frames[..at].iter().rev().find(is_function);
+        match caller {
+            Some(frame) if !frame.code.template.strict => frame.function.into(),
+            _ => Value::NULL,
+        }
     }
 
     /// Makes a plain object with a prototype of the current realm.
@@ -296,7 +319,7 @@ impl Vm {
         self.check_stack()?;
         match callee.kind() {
             Kind::Function => self.interpret(callee, this, list, new_target),
-            Kind::Native => {
+            Kind::Native | Kind::Masked => {
                 let data = unsafe { callee.data_unchecked::<NativeData>() };
                 let before = self.state.realm.replace(data.realm.get());
                 let args = Args {
@@ -326,6 +349,19 @@ impl Vm {
             Kind::Proxy => self.proxy_call(callee, this, list, new_target),
             _ => Err(self.fail(ErrorKind::Type, "The value is not a function")),
         }
+    }
+
+    /// Makes a function that pretends to be `undefined`.
+    pub fn new_masked(&self, function: NativeFn) -> Obj {
+        let data = NativeData {
+            function,
+            captures: Vec::new(),
+            realm: Cell::new(Some(self.realm())),
+        };
+        let shape = self.root_shape(Some(self.proto(Proto::Object)));
+        let object = Object::with(self, Kind::Masked, shape, data);
+        object.set_callable(false);
+        object
     }
 
     /// Makes an error of the current realm.

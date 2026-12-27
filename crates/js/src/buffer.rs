@@ -93,6 +93,8 @@ pub struct BufferData {
     pub max: Option<usize>,
     /// Whether several threads may use it.
     pub is_shared: bool,
+    /// Whether its bytes can never change.
+    pub is_immutable: bool,
 }
 
 unsafe impl Trace for BufferData {

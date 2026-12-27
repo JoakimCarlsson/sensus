@@ -933,6 +933,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
             _ => {}
         }
         self.read(known::HOME, start, false)?;
+        self.emit(Code::SuperBase, 0, start, start, 0);
         Ok(start)
     }
 
@@ -1457,8 +1458,8 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
         let finished = self.jump(Code::Jump, 0);
         self.land(goes_on)?;
         if is_async {
-            self.emit(Code::Unpack, 2, call, result, 0);
-            self.emit(Code::Jump, 0, 0, 0, 0);
+            let vm = self.unit.vm;
+            self.get(call, result, vm.state.keys.value)?;
             self.emit(Code::YieldRaw, 0, received, call, 0);
             let others = self.emit(Code::JumpIfInt, 0, mode, 2, 1);
             self.jump_back(start);

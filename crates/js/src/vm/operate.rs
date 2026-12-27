@@ -347,6 +347,10 @@ impl Vm {
             let message = "Cannot initialize private members twice on the same object";
             return Err(self.fail(ErrorKind::Type, message));
         }
+        if !object.is_extensible() {
+            let message = "Cannot define a private member on an object that is not extensible";
+            return Err(self.fail(ErrorKind::Type, message));
+        }
         self.complete_function(object);
         object.add(self, key, value, attributes);
         Ok(())

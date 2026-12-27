@@ -1,11 +1,15 @@
 //! The standard library.
 
 mod array;
+pub(crate) mod bytes;
 mod collate;
 mod collection;
+mod date;
+mod dispose;
 mod error;
 mod function;
 mod helper;
+mod hosted;
 mod iterator;
 mod json;
 mod math;
@@ -135,6 +139,12 @@ fn class_name(object: Obj) -> &'static str {
     if object.kind() == Kind::StringObject {
         return "String";
     }
+    if object.data::<date::DateData>().is_some() {
+        return "Date";
+    }
+    if object.data::<regexp::RegExpData>().is_some() {
+        return "RegExp";
+    }
     if object.data::<error::ErrorData>().is_some() {
         return "Error";
     }
@@ -161,7 +171,7 @@ pub(crate) fn install(vm: &Vm) {
     }
     let key = vm.key("globalThis");
     vm.put(global, key, global.into(), Attributes::HIDDEN);
-    let install: [fn(&Vm); 14] = [
+    let install: [fn(&Vm); 18] = [
         object::install,
         function::install,
         error::install,
@@ -176,6 +186,10 @@ pub(crate) fn install(vm: &Vm) {
         json::install,
         typed::install,
         helper::install,
+        date::install,
+        dispose::install,
+        bytes::install,
+        hosted::install,
     ];
     install.iter().for_each(|install| install(vm));
     vm.add_methods(global, &[("eval", 1, crate::vm::global_eval)]);

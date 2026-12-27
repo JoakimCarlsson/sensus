@@ -373,12 +373,17 @@ impl Vm {
                     at += 1.0;
                 }
             } else {
-                let keys = self.own_keys(object)?;
-                for key in keys.iter().filter(|key| key.as_symbol().is_none()) {
-                    let own = self.own_property(object, *key)?;
-                    if !own.is_some_and(|own| own.attributes.is_enumerable()) {
+                let mut keys = gc::List::new(&self.heap);
+                for key in self.own_keys(object)?.iter() {
+                    if key.as_symbol().is_some() {
                         continue;
                     }
+                    let own = self.own_property(object, *key)?;
+                    if own.is_some_and(|own| own.attributes.is_enumerable()) {
+                        keys.push(*key);
+                    }
+                }
+                for key in keys.iter() {
                     let source = match source {
                         Some(Source::Object(list)) => list
                             .iter()

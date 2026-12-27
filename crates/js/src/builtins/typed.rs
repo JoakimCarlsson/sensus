@@ -1,6 +1,7 @@
 //! `ArrayBuffer`, `SharedArrayBuffer`, typed arrays, `DataView` and `Atomics`.
 
 use super::array::{merge_sort, order_function};
+use super::iterator::{Part, new_array_iterator};
 use crate::bigint::BigInt;
 use crate::buffer::{Block, BufferData, Element, LARGEST, ViewData};
 use crate::object::{Obj, Object};
@@ -65,6 +66,19 @@ impl Vm {
         Ok(self.buffer_from(proto, Arc::new(block), max, is_shared))
     }
 
+    /// Turns a buffer into one that never changes. The old one is given away.
+    pub fn freeze_buffer(&self, buffer: Obj) -> Obj {
+        let block = buffer_data(&buffer).block.borrow_mut().take();
+        let data = BufferData {
+            block: RefCell::new(block),
+            max: None,
+            is_shared: false,
+            is_immutable: true,
+        };
+        let shape = self.root_shape(Some(self.proto(Proto::ArrayBuffer)));
+        Object::with(self, Kind::Object, shape, data)
+    }
+
     /// Makes a buffer around memory.
     pub fn buffer_from(
         &self,
@@ -78,6 +92,7 @@ impl Vm {
             block: RefCell::new(Some(block)),
             max,
             is_shared,
+            is_immutable: false,
         };
         Object::with(self, Kind::Object, self.root_shape(Some(proto)), data)
     }
@@ -129,6 +144,9 @@ impl Vm {
     }
 }
 
+/// What programs are told that try to change a buffer that never changes.
+const IMMUTABLE: &str = "Cannot change an immutable ArrayBuffer";
+
 /// Returns the prototype of a kind of typed array.
 fn proto_of(element: Element) -> Proto {
     match element {
@@ -170,6 +188,73 @@ fn this_buffer(vm: &Vm, this: Value, is_shared: bool) -> Result<Obj> {
         "ArrayBuffer"
     };
     object.ok_or_else(|| vm.fail_receiver(class, "method"))
+}
+
+/// Returns the buffer a method was called on if it may be changed or given
+/// away.
+fn mutable_buffer(vm: &Vm, this: Value) -> Result<Obj> {
+    let buffer = this_buffer(vm, this, false)?;
+    if buffer_data(&buffer).is_immutable {
+        return Err(vm.fail(ErrorKind::Type, IMMUTABLE));
+    }
+    Ok(buffer)
+}
+
+/// Makes a buffer that never changes out of some bytes and zeros after them.
+fn immutable_buffer(vm: &Vm, bytes: &[u8], length: usize) -> Result {
+    let made = vm.new_buffer(length)?;
+    let start = buffer_data(&made).start();
+    let count = bytes.len().min(length);
+    if count > 0 {
+        unsafe { start.copy_from(bytes.as_ptr(), count) };
+    }
+    Ok(vm.freeze_buffer(made).into())
+}
+
+/// `ArrayBuffer.prototype.immutable`
+fn immutable(vm: &Vm, args: &Args) -> Result {
+    let buffer = this_buffer(vm, args.this, false)?;
+    Ok(buffer_data(&buffer).is_immutable.into())
+}
+
+/// `ArrayBuffer.prototype.transferToImmutable`
+fn transfer_immutable(vm: &Vm, args: &Args) -> Result {
+    let buffer = this_buffer(vm, args.this, false)?;
+    let data = buffer_data(&buffer);
+    let length = if args.get(0).is_undefined() {
+        data.len()
+    } else {
+        vm.to_index(args.get(0))?
+    };
+    if data.is_detached() {
+        return Err(vm.fail_detached("ArrayBuffer.prototype.transferToImmutable"));
+    }
+    let buffer = mutable_buffer(vm, args.this)?;
+    let made = immutable_buffer(vm, unsafe { buffer_data(&buffer).bytes() }, length)?;
+    data.block.borrow_mut().take();
+    Ok(made)
+}
+
+/// `ArrayBuffer.prototype.sliceToImmutable`
+fn slice_immutable(vm: &Vm, args: &Args) -> Result {
+    let buffer = this_buffer(vm, args.this, false)?;
+    let data = buffer_data(&buffer);
+    let method = "ArrayBuffer.prototype.sliceToImmutable";
+    if data.is_detached() {
+        return Err(vm.fail_detached(method));
+    }
+    let length = data.len() as f64;
+    let start = vm.relative(args.get(0), length, 0.0)? as usize;
+    let end = vm.relative(args.get(1), length, length)? as usize;
+    if data.is_detached() {
+        return Err(vm.fail_detached(method));
+    }
+    if data.len() < end {
+        return Err(vm.fail(ErrorKind::Range, "The buffer became too small"));
+    }
+    let bytes = unsafe { data.bytes() };
+    let bytes = bytes.get(start..end).unwrap_or_default();
+    immutable_buffer(vm, bytes, bytes.len())
 }
 
 /// Makes a buffer for a constructor.
@@ -248,7 +333,7 @@ fn resizable(vm: &Vm, args: &Args) -> Result {
 
 /// `ArrayBuffer.prototype.resize`
 fn resize(vm: &Vm, args: &Args) -> Result {
-    let buffer = this_buffer(vm, args.this, false)?;
+    let buffer = mutable_buffer(vm, args.this)?;
     let data = buffer_data(&buffer);
     let Some(max) = data.max else {
         return Err(vm.fail_receiver("ArrayBuffer", "resize"));
@@ -283,12 +368,15 @@ fn slice_buffer(vm: &Vm, args: &Args, is_shared: bool) -> Result {
     } else {
         Proto::ArrayBuffer
     };
-    let class = vm.species(buffer, vm.class_of(proto)?)?;
+    let class = vm.species(buffer, vm.class_of(proto))?;
     let made = vm.construct(class, &[count.into()], class)?;
     let made = this_buffer(vm, made, is_shared)?;
     let target = buffer_data(&made);
     if target.is_detached() {
         return Err(vm.fail_detached(method));
+    }
+    if target.is_immutable {
+        return Err(vm.fail(ErrorKind::Type, IMMUTABLE));
     }
     let same_memory = target.start() == data.start() && !data.start().is_null();
     if made == buffer || (is_shared && same_memory) {
@@ -332,6 +420,7 @@ fn move_buffer(vm: &Vm, args: &Args, keeps_max: bool) -> Result {
     if data.is_detached() {
         return Err(vm.fail_detached("ArrayBuffer.prototype.transfer"));
     }
+    mutable_buffer(vm, args.this)?;
     let max = data.max.filter(|_| keeps_max);
     if max.is_some_and(|max| length > max) {
         return Err(vm.fail(ErrorKind::Range, "Invalid array buffer length"));
@@ -402,9 +491,10 @@ fn install_buffers(vm: &Vm) {
     let class = vm.add_constructor("ArrayBuffer", 1, array_buffer, proto);
     vm.add_methods(class, &[("isView", 1, is_view)]);
     vm.add_getter(class, keys.species, "[Symbol.species]", super::itself);
-    let getters: [(&str, NativeFn); 4] = [
+    let getters: [(&str, NativeFn); 5] = [
         ("byteLength", byte_length),
         ("detached", detached),
+        ("immutable", immutable),
         ("maxByteLength", max_byte_length),
         ("resizable", resizable),
     ];
@@ -416,8 +506,10 @@ fn install_buffers(vm: &Vm) {
         &[
             ("resize", 1, resize),
             ("slice", 2, array_buffer_slice),
+            ("sliceToImmutable", 2, slice_immutable),
             ("transfer", 0, transfer),
             ("transferToFixedLength", 0, transfer_fixed),
+            ("transferToImmutable", 0, transfer_immutable),
         ],
     );
     vm.add_tag(proto, "ArrayBuffer");
@@ -441,6 +533,24 @@ fn install_buffers(vm: &Vm) {
 
 /// Returns the typed array a method was called on with its length.
 fn this_array(vm: &Vm, args: &Args, method: &str) -> Result<(Obj, usize)> {
+    check_array(vm, args.this, method)
+}
+
+/// Fails if the elements of a typed array can never change.
+fn check_mutable(vm: &Vm, array: &Obj) -> Result<()> {
+    if view(array).buffer().is_immutable {
+        return Err(vm.fail(ErrorKind::Type, IMMUTABLE));
+    }
+    Ok(())
+}
+
+/// Returns the typed array a method was called on to change it, with its
+/// length.
+fn writable_array(vm: &Vm, args: &Args, method: &str) -> Result<(Obj, usize)> {
+    let found = args.this.as_object();
+    if let Some(array) = found.filter(|object| object.kind() == Kind::TypedArray) {
+        check_mutable(vm, &array)?;
+    }
     check_array(vm, args.this, method)
 }
 
@@ -640,8 +750,9 @@ fn create(vm: &Vm, class: Value, list: &[Value], method: &str) -> Result<Obj> {
 /// Makes a typed array for the result of a method called on another one.
 fn species_typed(vm: &Vm, original: Obj, list: &[Value], method: &str) -> Result<Obj> {
     let element = view(&original).element;
-    let class = vm.species(original, vm.class_of(proto_of(element))?)?;
+    let class = vm.species(original, vm.class_of(proto_of(element)))?;
     let made = create(vm, class, list, method)?;
+    check_mutable(vm, &made)?;
     if view(&made).element.is_big() != element.is_big() {
         return Err(vm.fail(ErrorKind::Type, "Content type mismatch"));
     }
@@ -697,6 +808,7 @@ fn from(vm: &Vm, args: &Args) -> Result {
             values.push(value);
         }
         let made = create(vm, class, &[values.len().into()], "from")?;
+        check_mutable(vm, &made)?;
         for (at, value) in values.iter().enumerate() {
             let value = convert(*value, at)?;
             vm.set_value(made.into(), Key::index(at as u32), value, true)?;
@@ -706,6 +818,7 @@ fn from(vm: &Vm, args: &Args) -> Result {
     let source = vm.to_object(args.get(0))?;
     let count = vm.length_of(source)? as usize;
     let made = create(vm, class, &[count.into()], "from")?;
+    check_mutable(vm, &made)?;
     for at in 0..count {
         let key = vm.index_key(at as f64);
         let value = convert(vm.get(source, key)?, at)?;
@@ -718,6 +831,7 @@ fn from(vm: &Vm, args: &Args) -> Result {
 fn of(vm: &Vm, args: &Args) -> Result {
     let class = this_class(vm, args)?;
     let made = create(vm, class, &[args.list.len().into()], "of")?;
+    check_mutable(vm, &made)?;
     for (at, value) in args.list.iter().enumerate() {
         vm.set_value(made.into(), Key::index(at as u32), *value, true)?;
     }
@@ -782,7 +896,7 @@ fn at(vm: &Vm, args: &Args) -> Result {
 
 /// `%TypedArray%.prototype.copyWithin`
 fn copy_within(vm: &Vm, args: &Args) -> Result {
-    let (array, length) = this_array(vm, args, "copyWithin")?;
+    let (array, length) = writable_array(vm, args, "copyWithin")?;
     let size = length as f64;
     let to = vm.relative(args.get(0), size, 0.0)?;
     let from = vm.relative(args.get(1), size, 0.0)?;
@@ -883,7 +997,7 @@ fn map(vm: &Vm, args: &Args) -> Result {
 
 /// `%TypedArray%.prototype.fill`
 fn fill(vm: &Vm, args: &Args) -> Result {
-    let (array, length) = this_array(vm, args, "fill")?;
+    let (array, length) = writable_array(vm, args, "fill")?;
     let bytes = vm.encode_element(view(&array).element, args.get(0))?;
     let size = length as f64;
     let start = vm.relative(args.get(1), size, 0.0)? as usize;
@@ -1076,7 +1190,7 @@ fn reverse_elements(vm: &Vm, array: Obj, length: usize) -> Result<()> {
 
 /// `%TypedArray%.prototype.reverse`
 fn reverse(vm: &Vm, args: &Args) -> Result {
-    let (array, length) = this_array(vm, args, "reverse")?;
+    let (array, length) = writable_array(vm, args, "reverse")?;
     reverse_elements(vm, array, length)?;
     Ok(args.this)
 }
@@ -1099,6 +1213,7 @@ fn to_reversed(vm: &Vm, args: &Args) -> Result {
 /// `%TypedArray%.prototype.set`
 fn set(vm: &Vm, args: &Args) -> Result {
     let array = getter_view(vm, args, "set")?;
+    check_mutable(vm, &array)?;
     let offset = vm.to_integer(args.get(1))?;
     if offset < 0.0 {
         return Err(vm.fail(ErrorKind::Range, "offset is out of bounds"));
@@ -1198,7 +1313,7 @@ fn sort_elements(vm: &Vm, array: Obj, length: usize, function: Value) -> Result<
 /// `%TypedArray%.prototype.sort`
 fn sort(vm: &Vm, args: &Args) -> Result {
     let function = order_function(vm, args.get(0))?;
-    let (array, length) = this_array(vm, args, "sort")?;
+    let (array, length) = writable_array(vm, args, "sort")?;
     sort_elements(vm, array, length, function)?;
     Ok(args.this)
 }
@@ -1225,7 +1340,7 @@ fn subarray(vm: &Vm, args: &Args) -> Result {
     if !follows {
         list.push((end - start).max(0.0).into());
     }
-    let class = vm.species(array, vm.class_of(proto_of(data.element))?)?;
+    let class = vm.species(array, vm.class_of(proto_of(data.element)))?;
     let made = create(vm, class, &list, "subarray")?;
     if view(&made).element.is_big() != data.element.is_big() {
         return Err(vm.fail(ErrorKind::Type, "Content type mismatch"));
@@ -1252,8 +1367,29 @@ fn with(vm: &Vm, args: &Args) -> Result {
     }
     let made = vm.new_typed_of(view(&array).element, length, None)?;
     copy_elements(vm, view(&array), 0, view(&made), 0, length.min(now))?;
+    for missing in now..length {
+        store(vm, made, missing, Value::UNDEFINED)?;
+    }
     store(vm, made, at as usize, value)?;
     Ok(made.into())
+}
+
+/// `%TypedArray%.prototype.keys`
+fn keys(vm: &Vm, args: &Args) -> Result {
+    this_array(vm, args, "keys")?;
+    new_array_iterator(vm, args.this, Part::Keys)
+}
+
+/// `%TypedArray%.prototype.values`
+fn values(vm: &Vm, args: &Args) -> Result {
+    this_array(vm, args, "values")?;
+    new_array_iterator(vm, args.this, Part::Values)
+}
+
+/// `%TypedArray%.prototype.entries`
+fn entries(vm: &Vm, args: &Args) -> Result {
+    this_array(vm, args, "entries")?;
+    new_array_iterator(vm, args.this, Part::Entries)
 }
 
 /// The constructors of typed arrays.
@@ -1297,6 +1433,7 @@ fn install_typed(vm: &Vm) {
         &[
             ("at", 1, at),
             ("copyWithin", 2, copy_within),
+            ("entries", 0, entries),
             ("every", 1, every),
             ("fill", 1, fill),
             ("filter", 1, filter),
@@ -1308,6 +1445,7 @@ fn install_typed(vm: &Vm) {
             ("includes", 1, includes),
             ("indexOf", 1, index_of),
             ("join", 1, join),
+            ("keys", 0, self::keys),
             ("lastIndexOf", 1, last_index_of),
             ("map", 1, map),
             ("reduce", 1, reduce),
@@ -1324,6 +1462,8 @@ fn install_typed(vm: &Vm) {
             ("with", 2, with),
         ],
     );
+    let method = vm.add_method(proto, vm.key("values"), "values", 0, values);
+    vm.put(proto, keys.iterator, method.into(), Attributes::HIDDEN);
     let shared = vm.own_ordinary(vm.proto(Proto::Array), keys.to_string);
     if let Some(shared) = shared {
         vm.put(proto, keys.to_string, shared.value, Attributes::HIDDEN);
@@ -1454,6 +1594,9 @@ fn read_view(vm: &Vm, args: &Args, element: Element) -> Result {
 /// Writes a value to a data view.
 fn write_view(vm: &Vm, args: &Args, element: Element) -> Result {
     let object = this_view(vm, args, "set")?;
+    if view_data(&object).buffer().is_immutable {
+        return Err(vm.fail(ErrorKind::Type, IMMUTABLE));
+    }
     let at = vm.to_index(args.get(0))?;
     let mut bytes = vm.encode_element(element, args.get(1))?;
     let is_little = Vm::to_bool(args.get(2));
@@ -1507,6 +1650,27 @@ fn install_view(vm: &Vm) {
     vm.add_tag(proto, "DataView");
 }
 
+/// Returns the array and index a function of `Atomics` was called with to
+/// change an element.
+fn atomic_target(vm: &Vm, args: &Args) -> Result<(Obj, usize)> {
+    let array = args.get(0).as_object();
+    if let Some(array) = array.filter(|array| array.kind() == Kind::TypedArray) {
+        check_mutable(vm, &array)?;
+    }
+    atomic_place(vm, args, false)
+}
+
+/// Checks again that an element is there after programs could run.
+fn atomic_check(vm: &Vm, array: Obj, at: usize) -> Result<()> {
+    match view(&array).len() {
+        None => Err(vm.fail_detached("Atomics operation")),
+        Some(length) if at >= length => {
+            Err(vm.fail(ErrorKind::Range, "Invalid atomic access index"))
+        }
+        Some(_) => Ok(()),
+    }
+}
+
 /// Returns the array and index a function of `Atomics` was called with.
 fn atomic_place(vm: &Vm, args: &Args, waits: bool) -> Result<(Obj, usize)> {
     let object = args
@@ -1541,6 +1705,7 @@ fn atomic_place(vm: &Vm, args: &Args, waits: bool) -> Result<(Obj, usize)> {
 /// it. Returns the old value.
 fn atomic_update(vm: &Vm, array: Obj, at: usize, change: impl Fn(u64) -> u64) -> Result {
     use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering::SeqCst};
+    atomic_check(vm, array, at)?;
     let view = view(&array);
     let Some(place) = view.place(at) else {
         return Err(vm.fail_detached("Atomics operation"));
@@ -1583,7 +1748,7 @@ fn operand(vm: &Vm, element: Element, value: Value) -> Result<(u64, Value)> {
 
 /// Runs an operation with one operand.
 fn atomic(vm: &Vm, args: &Args, change: fn(u64, u64) -> u64) -> Result {
-    let (array, at) = atomic_place(vm, args, false)?;
+    let (array, at) = atomic_target(vm, args)?;
     let (bits, _) = operand(vm, view(&array).element, args.get(2))?;
     atomic_update(vm, array, at, |old| change(old, bits))
 }
@@ -1626,7 +1791,7 @@ fn atomic_load(vm: &Vm, args: &Args) -> Result {
 
 /// `Atomics.store`
 fn atomic_store(vm: &Vm, args: &Args) -> Result {
-    let (array, at) = atomic_place(vm, args, false)?;
+    let (array, at) = atomic_target(vm, args)?;
     let (bits, value) = operand(vm, view(&array).element, args.get(2))?;
     atomic_update(vm, array, at, |_| bits)?;
     Ok(value)
@@ -1634,7 +1799,7 @@ fn atomic_store(vm: &Vm, args: &Args) -> Result {
 
 /// `Atomics.compareExchange`
 fn atomic_compare(vm: &Vm, args: &Args) -> Result {
-    let (array, at) = atomic_place(vm, args, false)?;
+    let (array, at) = atomic_target(vm, args)?;
     let element = view(&array).element;
     let (expected, _) = operand(vm, element, args.get(2))?;
     let (new, _) = operand(vm, element, args.get(3))?;

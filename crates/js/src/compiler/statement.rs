@@ -143,7 +143,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
                     Some(value) => self.to(value, register)?,
                     None => self.load(register, Value::UNDEFINED),
                 }
-                if self.is_async && self.is_generator {
+                if self.is_async && self.is_generator && value.is_some() {
                     self.emit(Code::Await, 0, register, register, 0);
                 }
                 self.leave(Exit::Return, register)?;
@@ -694,6 +694,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
         let saved = self.completion.map(|completion| {
             let saved = self.temp();
             self.copy(saved, completion);
+            self.load(completion, Value::UNDEFINED);
             (completion, saved)
         });
         body(self)?;

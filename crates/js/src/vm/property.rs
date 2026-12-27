@@ -225,7 +225,11 @@ impl Vm {
                 };
                 Ok(self.typed_element(object, typed).map(|value| Property {
                     value,
-                    attributes: Attributes::ALL,
+                    attributes: if Self::view(&object).buffer().is_immutable {
+                        Attributes::ENUMERABLE
+                    } else {
+                        Attributes::ALL
+                    },
                 }))
             }
             Kind::Arguments => {
@@ -452,6 +456,9 @@ impl Vm {
                 Kind::Namespace => return Ok(false),
                 Kind::TypedArray => {
                     if let Some(typed) = self.typed_key(key) {
+                        if Self::view(&object).buffer().is_immutable {
+                            return Ok(false);
+                        }
                         if receiver == object.into() {
                             self.set_typed(object, typed, value)?;
                             return Ok(true);
@@ -548,6 +555,10 @@ impl Vm {
                 let Some(typed) = self.typed_key(key) else {
                     return self.define_ordinary(object, key, wanted);
                 };
+                if Self::view(&object).buffer().is_immutable {
+                    let own = self.own_property(object, key)?;
+                    return Ok(own.is_some_and(|own| Self::may_change(own, &wanted)));
+                }
                 let is_wrong = [wanted.configurable, wanted.enumerable, wanted.writable]
                     .contains(&Some(false));
                 if self.typed_element(object, typed).is_none() || is_wrong || wanted.is_accessor() {

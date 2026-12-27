@@ -6,6 +6,7 @@ mod module;
 mod statement;
 
 use super::arena::Arena;
+use super::ast::ImportPhase;
 use super::ast::{
     Export, Expr, ExprKind, Function, FunctionKind, Import, Item, ModuleRequest, Program, Stmt,
     StmtKind,
@@ -326,7 +327,7 @@ impl<'a> Parser<'a> {
             }
             let import = self.imports.iter().find(|import| import.local == local);
             self.exports.push(match import {
-                Some(import) if import.name.is_some() => Export::Indirect {
+                Some(import) if self.is_forwarded(import) => Export::Indirect {
                     name,
                     request: import.request,
                     import: import.name,
@@ -377,6 +378,13 @@ impl<'a> Parser<'a> {
             imports: self.arena.add_slice(&self.imports),
             exports: self.arena.add_slice(&self.exports),
         })
+    }
+
+    /// Reports whether exporting an import leads to the other module instead of
+    /// a variable of this one.
+    fn is_forwarded(&self, import: &Import) -> bool {
+        let request = &self.requests[import.request as usize];
+        import.name.is_some() || request.phase == ImportPhase::Evaluation
     }
 
     /// Moves on by one token and returns the one before.

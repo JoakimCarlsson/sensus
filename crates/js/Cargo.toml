@@ -12,4 +12,5 @@ workspace = true
 dom.workspace = true
 gc.workspace = true
 regex.workspace = true
+time.workspace = true
 unicode.workspace = true

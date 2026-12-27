@@ -575,7 +575,7 @@ unsafe impl Trace for MatchIterator {
 fn match_all(vm: &Vm, args: &Args) -> Result {
     let object = this_object(vm, args, "[Symbol.matchAll]")?;
     let text = vm.to_str(args.get(0))?;
-    let class = vm.species(object, vm.class_of(Proto::RegExp)?)?;
+    let class = vm.species(object, vm.class_of(Proto::RegExp))?;
     let flags = vm.to_str(vm.get(object, vm.key("flags"))?)?;
     let copy = vm.construct(class, &[object.into(), flags.into()], class)?;
     let copy = vm.to_object(copy)?;
@@ -936,7 +936,7 @@ fn expand_with(
 fn split(vm: &Vm, args: &Args) -> Result {
     let object = this_object(vm, args, "[Symbol.split]")?;
     let text = vm.to_str(args.get(0))?;
-    let own = vm.class_of(Proto::RegExp)?;
+    let own = vm.class_of(Proto::RegExp);
     let class = vm.species(object, own)?;
     let flags = flags_text(vm, object)?;
     let is_unicode = flags.contains(['u', 'v']);
@@ -1069,7 +1069,7 @@ fn escape(vm: &Vm, args: &Args) -> Result {
 
 /// Returns a part of the last match for an old static property.
 fn from_last(vm: &Vm, args: &Args, pick: impl Fn(&LastMatch) -> Option<(usize, usize)>) -> Result {
-    if args.this != vm.class_of(Proto::RegExp)? {
+    if args.this != vm.class_of(Proto::RegExp) {
         return Err(vm.fail(ErrorKind::Type, "The receiver is not RegExp"));
     }
     let last = vm.state.last_match.borrow().clone();

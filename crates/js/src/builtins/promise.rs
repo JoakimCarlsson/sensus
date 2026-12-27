@@ -2,6 +2,7 @@
 
 use crate::object::{Obj, Object};
 use crate::shape::Attributes;
+use crate::symbol::Key;
 use crate::value::{Kind, Result, Value};
 use crate::vm::{Args, ErrorKind, Proto, Realm, Resume, Vm};
 use gc::{Gc, Marker, Trace};
@@ -260,7 +261,7 @@ impl Vm {
     pub(crate) fn promise_of(&self, value: Value) -> Result<Obj> {
         let constructor = self.state.keys.constructor;
         if let Some(promise) = as_promise(value) {
-            let own = self.get(self.proto(Proto::Promise), constructor)?;
+            let own = self.class_of(Proto::Promise);
             if self.get(promise, constructor)? == own {
                 return Ok(promise);
             }
@@ -372,7 +373,7 @@ impl Vm {
     ///
     /// Fails when the constructor does.
     pub fn new_capability(&self, constructor: Value) -> Result<Capability> {
-        let own = self.get(self.proto(Proto::Promise), self.state.keys.constructor)?;
+        let own = self.class_of(Proto::Promise);
         if constructor == own {
             return Ok(self.own_capability());
         }
@@ -506,7 +507,7 @@ fn then(vm: &Vm, args: &Args) -> Result {
         let message = "Promise.prototype.then was called on something that is no promise";
         return Err(vm.fail(ErrorKind::Type, message));
     };
-    let own = vm.get(vm.proto(Proto::Promise), vm.state.keys.constructor)?;
+    let own = vm.class_of(Proto::Promise);
     let constructor = vm.species(promise, own)?;
     let next = vm.new_capability(constructor)?;
     let reaction = Reaction::Call {
@@ -535,7 +536,7 @@ fn finally(vm: &Vm, args: &Args) -> Result {
         let message = "Promise.prototype.finally was called on something that is no object";
         return Err(vm.fail(ErrorKind::Type, message));
     };
-    let own = vm.get(vm.proto(Proto::Promise), vm.state.keys.constructor)?;
+    let own = vm.class_of(Proto::Promise);
     let constructor = vm.species(promise, own)?;
     let handler = args.get(0);
     if callable(handler).is_undefined() {
@@ -616,15 +617,14 @@ fn try_(vm: &Vm, args: &Args) -> Result {
     if !args.this.is_object() {
         return Err(vm.fail(ErrorKind::Type, "Promise.try was called on a non-object"));
     }
-    let capability = vm.new_capability(args.this)?;
     let list = args.list.get(1..).unwrap_or_default();
-    match vm.call(args.get(0), Value::UNDEFINED, list) {
-        Ok(value) => vm.call(capability.resolve, Value::UNDEFINED, &[value])?,
-        Err(_) => {
-            let error = vm.take_exception();
-            vm.call(capability.reject, Value::UNDEFINED, &[error])?
-        }
-    };
+    let result = vm.call(args.get(0), Value::UNDEFINED, list);
+    if let Ok(value) = result {
+        return resolve_with(vm, args.this, value);
+    }
+    let error = vm.take_exception();
+    let capability = vm.new_capability(args.this)?;
+    vm.call(capability.reject, Value::UNDEFINED, &[error])?;
     Ok(capability.promise)
 }
 
@@ -651,12 +651,17 @@ struct Collected {
     join: Join,
     /// The promise for all of them.
     capability: Capability,
+    /// The names of the results, or nothing for a list.
+    keys: Option<RefCell<Vec<Key>>>,
 }
 
 unsafe impl Trace for Collected {
     fn trace(&self, marker: &mut Marker) {
         self.results.trace(marker);
         self.capability.trace(marker);
+        if let Some(keys) = &self.keys {
+            keys.borrow().trace(marker);
+        }
     }
 }
 
@@ -666,7 +671,15 @@ fn finish_collecting(vm: &Vm, collected: &Collected) -> Result<()> {
     if collected.missing.get() > 0 {
         return Ok(());
     }
-    let results = vm.new_array(collected.results.dense());
+    let results = if let Some(keys) = &collected.keys {
+        let object = Object::plain(vm, vm.bare_shape, 4);
+        for (key, value) in keys.borrow().iter().zip(collected.results.dense()) {
+            vm.put(object, *key, *value, Attributes::ALL);
+        }
+        object
+    } else {
+        vm.new_array(collected.results.dense())
+    };
     if collected.join != Join::Any {
         let resolve = collected.capability.resolve;
         return vm
@@ -715,67 +728,81 @@ fn collect(vm: &Vm, args: &Args) -> Result {
     Ok(Value::UNDEFINED)
 }
 
-/// Joins everything an iterator returns.
+/// Where the promises to join come from.
+enum Source {
+    /// An iterator with its method `next`.
+    Iterator(Value, Value),
+    /// The properties of an object.
+    Object(Obj),
+}
+
+/// Joins promises.
 fn join_all(
     vm: &Vm,
     constructor: Value,
-    (iterator, next): (Value, Value),
+    resolve: Value,
+    source: Source,
     join: Join,
     capability: Capability,
 ) -> Result {
-    let resolve = vm.get_value(constructor, vm.key("resolve"));
-    let resolve = resolve.and_then(|resolve| {
-        if callable(resolve).is_undefined() {
-            return Err(vm.fail(ErrorKind::Type, "Promise resolve is not a function"));
-        }
-        Ok(resolve)
-    });
-    let resolve = match resolve {
-        Ok(resolve) => resolve,
-        Err(thrown) => {
-            vm.close_iterator(iterator, true)?;
-            return Err(thrown);
-        }
-    };
+    let is_keyed = matches!(source, Source::Object(_));
     let collected = Collected {
         results: vm.new_array(&[]),
         missing: Cell::new(1),
         join,
         capability,
+        keys: is_keyed.then(RefCell::default),
     };
     let shared = Object::with(vm, Kind::Object, vm.bare_shape, collected);
     let collected = unsafe { shared.data_unchecked::<Collected>() };
     let mut index = 0;
-    while let Some(value) = vm.next_value(iterator, next)? {
-        let mut add = || -> Result<()> {
-            let promise = vm.call(resolve, constructor, &[value])?;
-            if join == Join::Race {
-                let list = [capability.resolve, capability.reject];
-                return call_then(vm, promise, &list).map(drop);
-            }
-            collected.results.push_dense(vm, Value::UNDEFINED);
-            let taken = Object::with(vm, Kind::Object, vm.bare_shape, Cell::new(Value::FALSE));
-            let collector = |is_error: bool| -> Value {
-                let captures = vec![
-                    shared.into(),
-                    Value::int(index),
-                    taken.into(),
-                    is_error.into(),
-                ];
-                vm.new_native(vm.key(""), 1, collect, captures).into()
-            };
-            let list = match join {
-                Join::All => [collector(false), capability.reject],
-                Join::Any => [capability.resolve, collector(true)],
-                _ => [collector(false), collector(true)],
-            };
-            index += 1;
-            collected.missing.set(collected.missing.get() + 1);
-            call_then(vm, promise, &list).map(drop)
+    let mut add = |value: Value| -> Result<()> {
+        let promise = vm.call(resolve, constructor, &[value])?;
+        if join == Join::Race {
+            let list = [capability.resolve, capability.reject];
+            return call_then(vm, promise, &list).map(drop);
+        }
+        collected.results.push_dense(vm, Value::UNDEFINED);
+        let taken = Object::with(vm, Kind::Object, vm.bare_shape, Cell::new(Value::FALSE));
+        let collector = |is_error: bool| -> Value {
+            let captures = vec![
+                shared.into(),
+                Value::int(index),
+                taken.into(),
+                is_error.into(),
+            ];
+            vm.new_native(vm.key(""), 1, collect, captures).into()
         };
-        if let Err(thrown) = add() {
-            vm.close_iterator(iterator, true)?;
-            return Err(thrown);
+        let list = match join {
+            Join::All => [collector(false), capability.reject],
+            Join::Any => [capability.resolve, collector(true)],
+            _ => [collector(false), collector(true)],
+        };
+        index += 1;
+        collected.missing.set(collected.missing.get() + 1);
+        call_then(vm, promise, &list).map(drop)
+    };
+    match source {
+        Source::Iterator(iterator, next) => {
+            while let Some(value) = vm.next_value(iterator, next)? {
+                if let Err(thrown) = add(value) {
+                    vm.close_iterator(iterator, true)?;
+                    return Err(thrown);
+                }
+            }
+        }
+        Source::Object(object) => {
+            for key in vm.own_keys(object)?.iter() {
+                let own = vm.own_property(object, *key)?;
+                if !own.is_some_and(|own| own.attributes.is_enumerable()) {
+                    continue;
+                }
+                let value = vm.get(object, *key)?;
+                if let Some(keys) = &collected.keys {
+                    keys.borrow_mut().push(*key);
+                }
+                add(value)?;
+            }
         }
     }
     if join != Join::Race {
@@ -785,36 +812,60 @@ fn join_all(
 }
 
 /// Runs one of the functions that join promises.
-fn joined(vm: &Vm, args: &Args, join: Join) -> Result {
+fn joined(vm: &Vm, args: &Args, join: Join, is_keyed: bool) -> Result {
     let capability = vm.new_capability(args.this)?;
-    let result = vm
-        .get_iterator(args.get(0))
-        .and_then(|iterator| join_all(vm, args.this, iterator, join, capability));
-    if result.is_err() {
+    let run = || {
+        let resolve = vm.get_value(args.this, vm.key("resolve"))?;
+        if callable(resolve).is_undefined() {
+            return Err(vm.fail(ErrorKind::Type, "Promise resolve is not a function"));
+        }
+        let source = if is_keyed {
+            let Some(object) = args.get(0).as_object() else {
+                let message = format!("{} is not an object", vm.show(args.get(0)));
+                return Err(vm.fail(ErrorKind::Type, &message));
+            };
+            Source::Object(object)
+        } else {
+            let (iterator, next) = vm.get_iterator(args.get(0))?;
+            Source::Iterator(iterator, next)
+        };
+        join_all(vm, args.this, resolve, source, join, capability)
+    };
+    if run().is_err() {
         let error = vm.take_exception();
         vm.call(capability.reject, Value::UNDEFINED, &[error])?;
     }
     Ok(capability.promise)
 }
 
+/// `Promise.allKeyed`
+fn all_keyed(vm: &Vm, args: &Args) -> Result {
+    joined(vm, args, Join::All, true)
+}
+
+/// `Promise.allSettledKeyed`
+fn all_settled_keyed(vm: &Vm, args: &Args) -> Result {
+    joined(vm, args, Join::Settled, true)
+}
+
 /// `Promise.all`
 fn all(vm: &Vm, args: &Args) -> Result {
-    joined(vm, args, Join::All)
+    joined(vm, args, Join::All, false)
 }
 
 /// `Promise.allSettled`
 fn all_settled(vm: &Vm, args: &Args) -> Result {
-    joined(vm, args, Join::Settled)
+    joined(vm, args, Join::Settled, false)
 }
 
 /// `Promise.any`
 fn any(vm: &Vm, args: &Args) -> Result {
-    joined(vm, args, Join::Any)
+    joined(vm, args, Join::Any, false)
 }
 
 /// `Promise.race`
 fn race(vm: &Vm, args: &Args) -> Result {
-    joined(vm, args, Join::Race)
+    joined(vm, args, Join::Race, false)
 }
 
 /// Adds the constructor and its methods.
@@ -825,7 +876,9 @@ pub(super) fn install(vm: &Vm) {
         promise,
         &[
             ("all", 1, all),
+            ("allKeyed", 1, all_keyed),
             ("allSettled", 1, all_settled),
+            ("allSettledKeyed", 1, all_settled_keyed),
             ("any", 1, any),
             ("race", 1, race),
             ("reject", 1, reject),

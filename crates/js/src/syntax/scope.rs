@@ -413,7 +413,12 @@ impl<'a> Tracker<'a> {
             let fits = match old {
                 None => true,
                 Some(_) if is_own && !kind.takes_vars() => true,
-                Some(VariableKind::Var | VariableKind::TopFunction | VariableKind::Catch) => true,
+                Some(
+                    VariableKind::Var
+                    | VariableKind::Hoisted
+                    | VariableKind::TopFunction
+                    | VariableKind::Catch,
+                ) => true,
                 Some(_) => false,
             };
             let hits_param = kind == ScopeKind::Body

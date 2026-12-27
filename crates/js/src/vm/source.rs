@@ -1,7 +1,7 @@
 //! Running source text: scripts, `eval` and functions made from text.
 
 use super::{Args, ErrorKind, Lexical, Vm};
-use crate::code::{Env, ScopeInfo, Script, Surroundings};
+use crate::code::{Compiled, Env, ScopeInfo, Script, Surroundings};
 use crate::compiler::{Globals, Goal, Top, compile_program};
 use crate::shape::Attributes;
 use crate::string::{Builder, Chars};
@@ -10,7 +10,7 @@ use crate::syntax::arena::Arena;
 use crate::syntax::lexer::SyntaxError;
 use crate::syntax::parser::{Options, parse, parse_function};
 use crate::value::{Result, Thrown, Value};
-use gc::Gc;
+use gc::{Gc, Marker, Trace};
 use std::cell::OnceCell;
 use std::fmt::Write;
 use std::rc::Rc;
@@ -46,14 +46,11 @@ impl Vm {
         let thrown = self.fail(ErrorKind::Syntax, &error.message);
         if let Some(object) = self.state.exception.get().as_object() {
             let (line, column) = script.position(error.at);
-            let text = format!(
-                "{}:{line}:{column}\nSyntaxError: {}{}",
-                script.name,
-                error.message,
-                self.stack_trace()
+            let title = format!(
+                "{}:{line}:{column}\nSyntaxError: {}",
+                script.name, error.message
             );
-            let value = self.text(&text);
-            self.put(object, self.state.keys.stack, value, Attributes::HIDDEN);
+            self.add_stack(object, &title);
         }
         thrown
     }
@@ -301,22 +298,61 @@ impl Vm {
         self.add_globals(globals, Attributes::ALL)
     }
 
-    /// Returns the running functions as text, one per line.
-    pub fn stack_trace(&self) -> String {
+    /// Returns where the running functions are, the last one first.
+    pub fn places(&self) -> Vec<Place> {
+        let frames = self.state.stack.frames().iter().rev();
+        let frames = frames.filter(|frame| frame.code.template.script.name != "native");
+        frames
+            .take(SHOWN_FRAMES)
+            .map(|frame| Place {
+                code: frame.code,
+                next: frame.next,
+                is_new: !frame.instance.is_empty(),
+            })
+            .collect()
+    }
+}
+
+/// A place in a function that runs or ran.
+#[derive(Clone, Copy)]
+pub struct Place {
+    /// The function.
+    code: Gc<Compiled>,
+    /// The next instruction.
+    next: usize,
+    /// Whether it was called with `new`.
+    is_new: bool,
+}
+
+unsafe impl Trace for Place {
+    fn trace(&self, marker: &mut Marker) {
+        self.code.trace(marker);
+    }
+}
+
+impl Place {
+    /// Returns the name of the function, the script, and the line and column,
+    /// which count from 1.
+    pub fn describe(&self) -> (String, Rc<Script>, u32, u32) {
+        let template = self.code.template;
+        let offset = self.code.offset(self.next.saturating_sub(1) as u32);
+        let (line, column) = template.script.position(offset);
+        let name = template.name.display();
+        (name, template.script.clone(), line, column)
+    }
+
+    /// Returns places as text, one per line.
+    pub fn list(places: &[Place]) -> String {
         let mut text = String::new();
-        for frame in self.state.stack.frames().iter().rev().take(SHOWN_FRAMES) {
-            let template = frame.code.template;
-            let script = &template.script;
-            let offset = frame.code.offset(frame.next.saturating_sub(1) as u32);
-            let (line, column) = script.position(offset);
-            let place = format!("{}:{line}:{column}", script.name);
-            let name = template.name.display();
+        for place in places {
+            let (name, script, line, column) = place.describe();
+            let at = format!("{}:{line}:{column}", script.name);
             let _ = if name.is_empty() {
-                write!(text, "\n    at {place}")
-            } else if frame.instance.is_empty() {
-                write!(text, "\n    at {name} ({place})")
+                write!(text, "\n    at {at}")
+            } else if place.is_new {
+                write!(text, "\n    at new {name} ({at})")
             } else {
-                write!(text, "\n    at new {name} ({place})")
+                write!(text, "\n    at {name} ({at})")
             };
         }
         text

@@ -631,7 +631,7 @@ unsafe impl Trace for Wrapped {
 /// `Iterator.from`
 fn from(vm: &Vm, args: &Args) -> Result {
     let inner = vm.flattenable(args.get(0), true)?;
-    let class = vm.class_of(Proto::Iterator)?;
+    let class = vm.class_of(Proto::Iterator);
     if let Some(class) = class.as_object()
         && vm.has_instance(class, inner.0)?
     {
@@ -871,17 +871,7 @@ fn write_protected(vm: &Vm, args: &Args, key: crate::symbol::Key) -> Result {
     let Some(this) = args.this.as_object() else {
         return Err(vm.fail(ErrorKind::Type, "The receiver is not an object"));
     };
-    if this == vm.proto(Proto::Iterator) {
-        let message = "Cannot assign to this property of Iterator.prototype";
-        return Err(vm.fail(ErrorKind::Type, message));
-    }
-    if vm.own_property(this, key)?.is_none() {
-        let wanted = crate::vm::Descriptor::data(args.get(0), Attributes::ALL);
-        vm.define_or_fail(this, key, wanted)?;
-    } else {
-        vm.set_value(args.this, key, args.get(0), true)?;
-    }
-    Ok(Value::UNDEFINED)
+    vm.set_beside_proto(this, Proto::Iterator, key, args.get(0))
 }
 
 /// Sets `Iterator.prototype[Symbol.toStringTag]`.

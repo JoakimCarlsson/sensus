@@ -43,13 +43,32 @@ unsafe impl Trace for Resources {
 }
 
 impl Vm {
+    /// Makes an empty list of resources.
+    pub(crate) fn new_resources(&self) -> Value {
+        let data = Resources::default();
+        Object::with(self, Kind::Object, self.bare_shape, data).into()
+    }
+
+    /// Adds a function to a list that is called without a value.
+    pub(crate) fn add_disposer(&self, list: Value, method: Value, is_async: bool) {
+        if let Some(list) = list.as_object() {
+            let resources = unsafe { list.data_unchecked::<Resources>() };
+            resources.list.borrow_mut().push(Resource {
+                value: Value::UNDEFINED,
+                method,
+                is_async,
+                ignores_result: false,
+            });
+        }
+    }
+
     /// Adds a resource to a list, which is made for the first one. Returns the
     /// list.
     ///
     /// # Errors
     ///
     /// Fails when the value cannot be disposed of.
-    pub(super) fn add_resource(&self, list: Value, value: Value, is_async: bool) -> Result {
+    pub(crate) fn add_resource(&self, list: Value, value: Value, is_async: bool) -> Result {
         let list: Obj = match list.as_object() {
             Some(list) => list,
             None => {
@@ -95,7 +114,7 @@ impl Vm {
     /// Disposes of the last resources of a list until there is something to
     /// wait for, which is returned. `error` is the error to throw at the end,
     /// or empty.
-    pub(super) fn dispose_next(&self, list: Value, error: &mut Value) -> Option<Value> {
+    pub(crate) fn dispose_next(&self, list: Value, error: &mut Value) -> Option<Value> {
         let list = list.as_object()?;
         let resources = unsafe { list.data_unchecked::<Resources>() };
         let must_wait = || {
@@ -140,7 +159,7 @@ impl Vm {
     }
 
     /// Replaces the error of a block by a later one that remembers it.
-    pub(super) fn suppress(&self, error: &mut Value, later: Value) {
+    pub(crate) fn suppress(&self, error: &mut Value, later: Value) {
         if error.is_empty() {
             *error = later;
             return;

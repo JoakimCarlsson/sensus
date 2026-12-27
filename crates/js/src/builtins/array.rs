@@ -82,7 +82,7 @@ impl Vm {
         let mut constructor = self.get(original, keys.constructor)?;
         if let Some(object) = constructor.as_object() {
             if object.is_constructor() {
-                let realm = self.realm_of(object);
+                let realm = self.realm_of(object)?;
                 if realm != self.realm() {
                     let own = self.get(realm.proto(Proto::Array), keys.constructor)?;
                     if own == constructor {
