@@ -2,7 +2,7 @@
 
 use net::{Head, Headers};
 use web::dialog::Question;
-use web::fetching::Request;
+use web::fetching::{Outcome, Request};
 use web::websocket::Opening;
 use web::worker::Start;
 
@@ -25,6 +25,10 @@ pub trait Tap {
     fn asks(&self, ticket: u32, request: &Request) -> bool {
         false
     }
+    /// A service worker is asked for something instead of the network.
+    fn passes(&self, ticket: u32, request: &Request) {}
+    /// A service worker answered, or failed to.
+    fn served(&self, ticket: u32, request: &Request, outcome: &Outcome) {}
     /// A request goes to a server with these headers.
     fn sent(&self, ticket: u32, request: &Request, headers: &Headers) {}
     /// A server began to answer. Returns whether to wait with the response until

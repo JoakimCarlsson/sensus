@@ -53,6 +53,8 @@ pub struct Scope {
     pub origin: RefCell<crate::origin::Origin>,
     /// The document.
     pub document: Cell<Option<NodeRef>>,
+    /// The number service workers know it by, or 0.
+    pub visitor: Cell<u32>,
     /// How deep timers started each other.
     pub nesting: Cell<u32>,
     /// What it sees of windows and locations of other origins.
@@ -162,6 +164,10 @@ pub trait Client {
     /// Starts a thread for a worker: makes its engine with
     /// [`Web::new_worker`] and runs it until it is over.
     fn spawn(&self, start: crate::worker::Start);
+    /// A service worker is asked for something instead of the network.
+    fn passes(&self, ticket: u32, request: &Request);
+    /// The service worker answered, or failed to.
+    fn served(&self, ticket: u32, request: &Request, outcome: &crate::fetching::Outcome);
 }
 
 /// Everything cells of the heap are kept alive for by the page itself.
@@ -212,6 +218,8 @@ pub struct Roots {
     pub hand: crate::input::Hand,
     /// What the user does with fingers.
     pub fingers: crate::touch::Fingers,
+    /// What is known of service workers.
+    pub services: crate::service::container::Services,
 }
 
 unsafe impl Trace for Roots {
@@ -254,6 +262,7 @@ unsafe impl Trace for Roots {
         self.tasks.trace(marker);
         self.hand.trace(marker);
         self.fingers.trace(marker);
+        self.services.trace(marker);
     }
 }
 
@@ -390,6 +399,7 @@ impl Web {
         let exposure = match interface.name() {
             "Window" => 1,
             "SharedWorkerGlobalScope" => 4,
+            "ServiceWorkerGlobalScope" => 8,
             _ => 2,
         };
         let before = self.state.realm.get();
@@ -409,6 +419,7 @@ impl Web {
                     worker,
                     origin: RefCell::default(),
                     document: Cell::new(None),
+                    visitor: Cell::new(0),
                     nesting: Cell::new(0),
                     strangers: RefCell::default(),
                     callbacks: crate::frame::Callbacks::default(),

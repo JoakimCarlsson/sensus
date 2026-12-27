@@ -14,7 +14,7 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::time::Instant;
 use url::Url;
-use web::fetching::{Mode, Redirect, Request, Response, referrer_for};
+use web::fetching::{Mode, Outcome, Redirect, Request, Response, referrer_for};
 use web::shared::lock;
 
 /// How much memory bodies may take.
@@ -40,6 +40,8 @@ struct Call {
     head_size: usize,
     /// Whether it is counted among those of its frame.
     is_counted: bool,
+    /// Whether a service worker is asked first.
+    is_passed: bool,
 }
 
 /// What a client wants to hold.
@@ -359,6 +361,52 @@ impl Agent {
 
     /// Notes a request. Returns whether a client holds it.
     pub fn asks(&self, ticket: u32, request: &Request) -> bool {
+        let is_known = {
+            let mut calls = self.traffic.calls.borrow_mut();
+            let call = calls.get_mut(&ticket);
+            call.is_some_and(|call| std::mem::replace(&mut call.is_passed, false))
+        };
+        if !is_known {
+            self.announce(ticket, request);
+        }
+        self.pause(ticket, request, request.place, kind_of(request), None)
+    }
+
+    /// Notes a request a service worker is asked for.
+    pub fn passes(&self, ticket: u32, request: &Request) {
+        self.announce(ticket, request);
+        if let Some(call) = self.traffic.calls.borrow_mut().get_mut(&ticket) {
+            call.is_passed = true;
+        }
+    }
+
+    /// Notes what a service worker answered.
+    pub fn served(&self, ticket: u32, request: &Request, outcome: &Outcome) {
+        let response = match outcome {
+            Ok(response) => response,
+            Err(_) => return self.failed(ticket, "net::ERR_FAILED"),
+        };
+        let mut headers = Headers::default();
+        for (name, value) in &response.headers {
+            headers.push(name.as_str(), value.as_str());
+        }
+        let head = Head {
+            status: response.status,
+            reason: response.status_text.clone(),
+            headers,
+            version: Version::Http11,
+            remote: None,
+            connection: (0, false),
+            tls: None,
+            timing: None,
+            size: 0,
+        };
+        self.tell_answer(ticket, request, &head, true);
+        self.finished(ticket, request, &response.body, 0);
+    }
+
+    /// Tells clients about a request.
+    fn announce(&self, ticket: u32, request: &Request) {
         let place = request.place;
         let id = self.call_id(ticket, request);
         let kind = kind_of(request);
@@ -382,6 +430,7 @@ impl Agent {
                 size: 0,
                 head_size: 0,
                 is_counted,
+                is_passed: false,
             };
             calls.insert(ticket, call);
             redirect
@@ -426,7 +475,6 @@ impl Agent {
                 session.send("Network.requestWillBeSent", params);
             }
         }
-        self.pause(ticket, request, place, kind, None)
     }
 
     /// Returns the address of the document at a place.
@@ -583,19 +631,24 @@ impl Agent {
         if self.pause(ticket, request, request.place, kind, Some(head)) {
             return true;
         }
-        self.tell_answer(ticket, request, head);
+        self.tell_answer(ticket, request, head, false);
         false
     }
 
     /// Tells clients about the start of a response.
-    fn tell_answer(&self, ticket: u32, request: &Request, head: &Head) {
+    fn tell_answer(&self, ticket: u32, request: &Request, head: &Head, is_served: bool) {
         let is_followed = matches!(head.status, 301 | 302 | 303 | 307 | 308)
             && head.headers.contains("location")
             && request.redirect == Redirect::Follow;
         let place = request.place;
         let listeners = self.listeners(place, Topic::Network);
-        let shown = (!listeners.is_empty()).then(|| show_response(&request.url, head));
-        let text = (!listeners.is_empty()).then(|| head_text(head)).flatten();
+        let shown = (!listeners.is_empty()).then(|| {
+            let mut shown = show_response(&request.url, head);
+            shown.set("fromServiceWorker", is_served);
+            shown
+        });
+        let text = (!listeners.is_empty() && !is_served).then(|| head_text(head));
+        let text = text.flatten();
         let known = {
             let mut calls = self.traffic.calls.borrow_mut();
             let Some(call) = calls.get_mut(&ticket) else {
@@ -634,7 +687,9 @@ impl Agent {
             if let Some(text) = &text {
                 extra.set("headersText", text.clone());
             }
-            session.send("Network.responseReceivedExtraInfo", extra);
+            if !is_served {
+                session.send("Network.responseReceivedExtraInfo", extra);
+            }
             if is_followed {
                 continue;
             }
@@ -644,7 +699,7 @@ impl Agent {
                 "timestamp": timestamp(),
                 "type": kind,
                 "response": shown.clone(),
-                "hasExtraInfo": true,
+                "hasExtraInfo": !is_served,
                 "frameId": self.frame_id(place),
             };
             session.send("Network.responseReceived", params);
@@ -962,7 +1017,7 @@ impl Agent {
     /// Lets a response that was held go on.
     fn resume(&self, ticket: u32) {
         if let Some((request, head)) = self.loader().parked_head(ticket) {
-            self.tell_answer(ticket, &request, &head);
+            self.tell_answer(ticket, &request, &head, false);
         }
         self.loader().resume(ticket);
     }
@@ -1385,7 +1440,7 @@ fn fulfill(agent: &Agent, params: &Json) -> Answer {
         timing: None,
         size: 0,
     };
-    agent.tell_answer(ticket, &request, &head);
+    agent.tell_answer(ticket, &request, &head, false);
     let mut response = Response::new(request.url, status, headers, body);
     response.status_text = phrase;
     agent.loader().answer_held(ticket, Ok(response));

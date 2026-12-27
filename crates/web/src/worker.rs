@@ -8,6 +8,8 @@ use crate::idl::Interface;
 use crate::object::data;
 use crate::origin::Origin;
 use crate::port::{self, End};
+use crate::service::registry::{Seen, Shown, Version, open};
+use crate::service::scope as service;
 use crate::shared::{Mailbox, Note, Shared, SharedWorker, lock};
 use crate::web::{Client, Web};
 use encoding::Encoding;
@@ -32,8 +34,8 @@ pub struct Start {
     is_shared: bool,
     /// Whether cookies are sent for a module.
     credentials: Credentials,
-    /// The first port that is connected to it.
-    port: End,
+    /// The first port that is connected to it, unless it is a service worker.
+    port: Option<End>,
     /// Its mailbox.
     mailbox: Arc<Mailbox>,
     /// The mailbox of the engine that made it and its number there.
@@ -50,6 +52,10 @@ pub struct Start {
     is_secure: bool,
     /// Whether its maker can share memory.
     is_isolated: bool,
+    /// The number service workers know its maker by.
+    client: u32,
+    /// What it is as a service worker, with its registration.
+    service: Option<(Arc<Version>, Shown)>,
 }
 
 impl Start {
@@ -66,6 +72,11 @@ impl Start {
     /// Reports whether several pages use it.
     pub fn is_shared(&self) -> bool {
         self.is_shared
+    }
+
+    /// Reports whether it is a service worker.
+    pub fn is_service(&self) -> bool {
+        self.service.is_some()
     }
 }
 
@@ -89,11 +100,16 @@ pub struct Scope {
     is_closing: Cell<bool>,
     /// The mailbox of the engine that made it and its number there.
     parent: (Arc<Mailbox>, u32),
+    /// What only service workers have.
+    pub service: Option<service::Own>,
 }
 
 unsafe impl Trace for Scope {
     fn trace(&self, marker: &mut Marker) {
         self.port.trace(marker);
+        if let Some(service) = &self.service {
+            service.trace(marker);
+        }
     }
 }
 
@@ -225,7 +241,7 @@ fn construct(web: &Web, proto: Obj, args: &[Value], is_shared: bool) -> Result {
         is_module,
         is_shared,
         credentials,
-        port: far,
+        port: Some(far),
         mailbox,
         parent: (Arc::clone(&web.mailbox), number),
         shared: Arc::clone(&web.shared),
@@ -234,8 +250,35 @@ fn construct(web: &Web, proto: Obj, args: &[Value], is_shared: bool) -> Result {
         policy: info.map_or_else(String::new, |info| info.policy.borrow().clone()),
         is_secure: scope.is_secure.get(),
         is_isolated: scope.is_isolated.get(),
+        client: scope.visitor.get(),
+        service: None,
     });
     Ok(object.into())
+}
+
+/// Starts a service worker on behalf of the current program.
+pub fn spawn_service(web: &Web, version: Arc<Version>, shown: Shown) {
+    let scope = web.scope();
+    let info = crate::document::info(scope.document());
+    let origin = scope.origin.borrow().clone();
+    web.client.spawn(Start {
+        url: version.url.clone(),
+        name: String::new(),
+        is_module: version.is_module,
+        is_shared: false,
+        credentials: Credentials::SameOrigin,
+        port: None,
+        mailbox: Arc::clone(&version.mailbox),
+        parent: (Arc::clone(&web.mailbox), 0),
+        shared: Arc::clone(&web.shared),
+        origin,
+        referrer: web.referrer_url(scope.document()),
+        policy: info.map_or_else(String::new, |info| info.policy.borrow().clone()),
+        is_secure: true,
+        is_isolated: false,
+        client: 0,
+        service: Some((version, shown)),
+    });
 }
 
 /// Forgets a worker and stops it if nobody else uses it.
@@ -323,11 +366,18 @@ impl Web {
             Arc::clone(&start.shared),
         );
         web.mailbox.set_interrupt(Arc::clone(&web.interrupt));
-        web.can_block.set(!start.is_shared);
-        let interface = Interface::named(if start.is_shared {
+        let is_service = start.service.is_some();
+        web.can_block.set(!start.is_shared && !is_service);
+        let interface = Interface::named(if is_service {
+            "ServiceWorkerGlobalScope"
+        } else if start.is_shared {
             "SharedWorkerGlobalScope"
         } else {
             "DedicatedWorkerGlobalScope"
+        });
+        let service = start.service.map(|(version, shown)| {
+            web.roots.services.note(&shown);
+            service::Own::new(version)
         });
         let own = Scope {
             name: start.name,
@@ -339,6 +389,7 @@ impl Web {
             is_ready: Cell::new(false),
             is_closing: Cell::new(false),
             parent: start.parent,
+            service,
         };
         let global = web.new_scope(interface, None, Some(own));
         let scope = web.scope_of(global).expect("just made");
@@ -355,18 +406,36 @@ impl Web {
         info.global.set(Some(global));
         scope.set_document(document);
         let own = scope.worker();
-        if start.is_shared {
-            own.waiting.borrow_mut().push(start.port);
-        } else {
-            let port = port::attach(&web, start.port);
-            port::redirect(port, global);
-            own.port.set(Some(port));
+        if let Some(end) = start.port {
+            if start.is_shared {
+                own.waiting.borrow_mut().push(end);
+            } else {
+                let port = port::attach(&web, end);
+                port::redirect(port, global);
+                own.port.set(Some(port));
+            }
         }
-        let destination = if start.is_shared {
-            "sharedworker"
-        } else {
-            "worker"
+        let (destination, kind) = match (is_service, start.is_shared) {
+            (true, _) => ("serviceworker", ""),
+            (_, true) => ("sharedworker", "sharedworker"),
+            _ => ("worker", "worker"),
         };
+        if !is_service {
+            let is_local = start.url.scheme() == "blob";
+            let above = open(&web.shared.services)
+                .controller(start.client)
+                .map(|own| own.registration);
+            let seen = Seen {
+                number: 0,
+                id: crate::random::uuid(),
+                url: start.url.clone(),
+                kind,
+                frame: "none",
+                is_focused: false,
+                around: Vec::new(),
+            };
+            web.enter_visitor(global, seen, above.filter(|_| is_local));
+        }
         let mut request = Request::get(start.url, destination);
         start.origin.text().clone_into(&mut request.origin);
         request.referrer = Some(start.referrer);
@@ -377,6 +446,10 @@ impl Web {
         } else {
             request.mode = Mode::SameOrigin;
             request.credentials = Credentials::SameOrigin;
+        }
+        request.client = start.client;
+        if is_service {
+            service::dress(&mut request);
         }
         *scope.worker().first.borrow_mut() = Some(request);
         web
@@ -404,9 +477,17 @@ impl Web {
 
     /// Runs the script of a worker.
     fn run_worker(&self, outcome: Outcome) {
-        let response = match outcome {
-            Ok(response) if is_script(&response) => response,
-            _ => return self.fail_worker(),
+        let is_service = self.scope().worker().service.is_some();
+        let response = if is_service {
+            match service::check_script(self, outcome) {
+                Some(response) => response,
+                None => return,
+            }
+        } else {
+            match outcome {
+                Ok(response) if is_script(&response) => response,
+                _ => return self.fail_worker(),
+            }
         };
         let scope = self.scope();
         let name = response.url.to_string();
@@ -424,7 +505,11 @@ impl Web {
         }
         match self.read_script(text.as_bytes(), &name, 1) {
             Ok(program) => {
+                let before = self.failures.get();
                 self.enter(scope.realm(), || self.run_program(&program));
+                if is_service && self.failures.get() != before {
+                    return self.fail_worker();
+                }
                 self.worker_ready();
             }
             Err(_) => {
@@ -451,10 +536,12 @@ impl Web {
                     web.take_exception();
                     return web.fail_worker();
                 }
-                web.enter(web.realm(), || {
-                    web.evaluate(module);
-                    Ok(())
-                });
+                let promise = web.enter(web.realm(), || Ok(web.evaluate(module)));
+                let promise = promise.and_then(|own| Some(own.data::<js::PromiseData>()?.state()));
+                let is_service = web.scope().worker().service.is_some();
+                if is_service && promise == Some(js::PromiseState::Rejected) {
+                    return web.fail_worker();
+                }
                 web.worker_ready();
             });
             Ok(Value::UNDEFINED)
@@ -473,6 +560,10 @@ impl Web {
     fn fail_worker(&self) {
         let own = self.scope().worker();
         own.is_closing.set(true);
+        if own.service.is_some() {
+            let why = "ServiceWorker script evaluation failed";
+            return service::refuse(self, "TypeError", why);
+        }
         if !own.is_shared {
             return own.parent.0.put(Note::Failed(own.parent.1));
         }
@@ -497,6 +588,9 @@ impl Web {
             self.connect(end);
         }
         self.tell(|watcher| watcher.worker_ready(self));
+        if own.service.is_some() {
+            service::evaluated(self);
+        }
     }
 
     /// Tells a shared worker about a page that wants to use it.
@@ -541,6 +635,8 @@ impl Web {
         self.drop_ports(self.realm().global);
         self.drop_sockets(self.realm().global);
         self.drop_databases(self.realm().global);
+        service::end(self);
+        self.drop_services(self.realm().global);
         self.drop_sources(self.realm().global, false);
         let parent = &self.scope().worker().parent;
         parent.0.put(Note::Ended(parent.1));
@@ -562,9 +658,19 @@ impl Web {
     /// Reports whether a worker does something that may lead to a message.
     pub fn has_busy_workers(&self) -> bool {
         let workers = self.roots.workers.borrow();
-        workers
+        let is_busy = workers
             .values()
-            .any(|object| !worker(object).mailbox.is_resting())
+            .any(|object| !worker(object).mailbox.is_resting());
+        if is_busy || !self.shared.has_services() {
+            return is_busy;
+        }
+        let globals = self.roots.globals.borrow();
+        let registry = open(&self.shared.services);
+        let mut globals = globals.iter().filter(|global| {
+            let scope = self.scope_of(**global);
+            scope.is_some_and(|scope| scope.window.is_some() && scope.visitor.get() != 0)
+        });
+        globals.any(|global| registry.is_working(&self.storage_key(*global)))
     }
 
     /// Tells the maker of a worker about an error its program did not handle.
@@ -602,11 +708,18 @@ fn import_scripts(web: &Web, _: Obj, args: &[Value]) -> Result {
             let message = format!("The script at '{url}' failed to load.");
             web.fail_dom("NetworkError", &message)
         };
-        let request = web.request(document, url.clone(), "script");
-        let response = match web.fetch_now(request) {
-            Ok(response) if is_script(&response) => response,
-            _ => return Err(fail()),
+        let response = match service::imported(web, &url) {
+            Err(()) => return Err(fail()),
+            Ok(Some(known)) => known,
+            Ok(None) => {
+                let request = web.request(document, url.clone(), "script");
+                match web.fetch_now(request) {
+                    Ok(response) if is_script(&response) => response,
+                    _ => return Err(fail()),
+                }
+            }
         };
+        service::remember(web, &url, &response);
         let text = encoding::decode(&response.body, Encoding::UTF_8);
         let name = response.url.to_string();
         let result = web.run_script(text.as_bytes(), &name);

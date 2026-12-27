@@ -2,9 +2,13 @@
 //! what may be asked for and seen is decided here.
 
 use crate::mime::{Mime, split_list};
+use crate::origin::Origin;
+use crate::service::registry::{Answer, Asked, News, Version, open, tell};
 use crate::web::Web;
 use dom::NodeRef;
 use gc::{AnyGc, List};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use url::Url;
 
 /// How often a request follows the server to another address.
@@ -148,6 +152,9 @@ pub struct Request {
     pub place: u32,
     /// Whether it only asks a server for permission.
     pub is_preflight: bool,
+    /// The number service workers know the window or worker by that asks, or
+    /// 0 if none is to answer.
+    pub client: u32,
 }
 
 impl Request {
@@ -173,6 +180,7 @@ impl Request {
             is_careful: false,
             place: 0,
             is_preflight: false,
+            client: 0,
         }
     }
 
@@ -225,6 +233,8 @@ pub struct Response {
     pub is_redirected: bool,
     /// Whether the body comes later, in pieces.
     pub is_partial: bool,
+    /// Whether a service worker returned it.
+    pub is_served: bool,
 }
 
 /// A part of a response.
@@ -273,6 +283,7 @@ impl Response {
             tainting: Tainting::Basic,
             is_redirected: false,
             is_partial: false,
+            is_served: false,
         }
     }
 
@@ -325,6 +336,10 @@ pub struct Waiting {
     is_allowed: bool,
     /// Whether the page waits and nothing else happens meanwhile.
     is_blocking: bool,
+    /// Whether no service worker is asked anymore.
+    is_passed: bool,
+    /// The service worker that is being asked.
+    server: Option<Arc<Version>>,
 }
 
 /// Reports whether a header can be sent to anybody.
@@ -542,17 +557,7 @@ impl Waiting {
             }
         };
         let is_quiet = ["GET", "HEAD"].contains(&&*self.request.method);
-        add(
-            "Accept",
-            match request.destination {
-                "document" | "iframe" | "frame" => {
-                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"
-                }
-                "image" => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-                "style" => "text/css,*/*;q=0.1",
-                _ => "*/*",
-            },
-        );
+        add("Accept", accept_of(request.destination));
         if !self.is_asking {
             for (name, value) in &self.request.own_headers {
                 add(name, value);
@@ -651,6 +656,8 @@ enum Next {
     Send(Request),
     /// It is over.
     Done(Outcome),
+    /// Ask a service worker.
+    Serve(Arc<Version>, Box<Asked>),
 }
 
 impl Web {
@@ -660,6 +667,9 @@ impl Web {
         if let Some(global) = self.global_for(document) {
             request.origin = self.origin_of(global);
             let scope = self.scope_of(global);
+            if let Some(scope) = scope {
+                request.client = scope.visitor.get();
+            }
             if let Some(window) = scope.and_then(|scope| scope.window.as_ref()) {
                 request.place = window.place.id;
             }
@@ -789,6 +799,10 @@ impl Web {
         let ticket = self.start(request, Vec::new(), work, true);
         self.advance(ticket);
         while result.borrow().is_none() {
+            if let Some(answer) = self.mailbox.take_answer(ticket) {
+                self.answered(ticket, answer);
+                continue;
+            }
             match self.client.wait(ticket) {
                 Some(outcome) => self.handle(ticket, outcome),
                 None if self.mailbox.is_stopped() => {
@@ -815,6 +829,8 @@ impl Web {
             is_asking: false,
             is_allowed: false,
             is_blocking,
+            is_passed: false,
+            server: None,
         };
         self.roots.fetches.borrow_mut().insert(ticket, waiting);
         ticket
@@ -822,9 +838,13 @@ impl Web {
 
     /// Forgets a request.
     pub fn stop_fetch(&self, ticket: u32) {
-        let was_asked = self.roots.fetches.borrow_mut().remove(&ticket).is_some();
+        let asked = self.roots.fetches.borrow_mut().remove(&ticket);
         let was_coming = self.roots.flows.borrow_mut().remove(&ticket).is_some();
-        if was_asked || was_coming {
+        if let Some(server) = asked.as_ref().and_then(|asked| asked.server.as_ref()) {
+            let reply = (Arc::clone(&self.mailbox), ticket);
+            tell(&server.mailbox, News::GiveUp(reply));
+        }
+        if asked.is_some() || was_coming {
             self.client.stop(ticket);
         }
     }
@@ -836,10 +856,18 @@ impl Web {
             let Some(waiting) = fetches.get_mut(&ticket) else {
                 return;
             };
-            self.next_step(waiting)
+            self.next_step(ticket, waiting)
         };
         match next {
             Next::Send(request) => self.client.fetch(ticket, request),
+            Next::Serve(version, asked) => {
+                self.client.passes(ticket, &asked.request);
+                if version.give(News::Ask(asked)).is_err() {
+                    let why = "the service worker ended".to_owned();
+                    let news = News::Answer(ticket, Answer::Fail(why));
+                    tell(&self.mailbox, news);
+                }
+            }
             Next::Done(outcome) => {
                 let is_blocking = {
                     let fetches = self.roots.fetches.borrow();
@@ -855,7 +883,7 @@ impl Web {
     }
 
     /// Finds out what to do for a request.
-    fn next_step(&self, waiting: &mut Waiting) -> Next {
+    fn next_step(&self, ticket: u32, waiting: &mut Waiting) -> Next {
         let url = waiting.request.url.clone();
         let request = &waiting.request;
         let fail = |message: &str| Next::Done(Err(message.to_owned()));
@@ -880,6 +908,11 @@ impl Web {
             "blob" => return self.read_blob_url(request, local),
             _ => return fail("nobody knows the scheme of the address"),
         }
+        if let Some((version, asked)) = self.serve(ticket, waiting) {
+            waiting.server = Some(Arc::clone(&version));
+            return Next::Serve(version, asked);
+        }
+        let request = &waiting.request;
         if is_blocked_port(&url) {
             return fail("the port is not allowed");
         }
@@ -901,6 +934,98 @@ impl Web {
             }
         }
         Next::Send(waiting.packed())
+    }
+
+    /// Returns the service worker that is to answer a request, with what it is
+    /// asked, if there is one.
+    fn serve(&self, ticket: u32, waiting: &Waiting) -> Option<(Arc<Version>, Box<Asked>)> {
+        if !self.shared.has_services() || waiting.is_passed || waiting.is_asking {
+            return None;
+        }
+        let request = &waiting.request;
+        let is_document = request.mode == Mode::Navigate;
+        let is_worker = ["worker", "sharedworker"].contains(&request.destination);
+        let mut resulting = String::new();
+        let mut preload = None;
+        let mut registry = open(&self.shared.services);
+        let version = if is_document || is_worker {
+            let global = match is_document {
+                true => self.window_at(request.place)?,
+                false => self.realm().global,
+            };
+            let key = match is_document {
+                true => self.storage_key_of(&Origin::of(&request.url)?, self.parent_of(global)),
+                false => self.storage_key(global),
+            };
+            let is_apart = is_document && self.is_apart(global);
+            let found = registry.find(&key, &request.url).filter(|_| !is_apart);
+            let found = found.filter(|own| own.active().is_some());
+            let id = found.map(|own| own.id);
+            if is_document {
+                resulting = self.reserve_visitor(global, id);
+            } else {
+                let number = self.scope().visitor.get();
+                resulting = registry.seen(number).map(|own| own.id.clone())?;
+                registry.control(number, id);
+            }
+            let own = registry.registration(id?)?;
+            if is_document && own.preload.0 {
+                preload = Some(own.preload.1.clone());
+            }
+            own.active()?.clone()
+        } else {
+            registry.controller(request.client)?.clone()
+        };
+        if !version.handles_fetch.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut request = request.clone();
+        let has = |(name, _): &(String, String)| name.eq_ignore_ascii_case("accept");
+        if !request.headers.iter().any(has) {
+            let accept = accept_of(request.destination).to_owned();
+            request.headers.push(("Accept".to_owned(), accept));
+        }
+        if is_document {
+            request.redirect = Redirect::Manual;
+        }
+        let client = registry.seen(request.client);
+        let client = client.map(|own| own.id.clone()).unwrap_or_default();
+        let asked = Asked {
+            reply: (Arc::clone(&self.mailbox), ticket),
+            request,
+            client,
+            resulting,
+            preload,
+        };
+        Some((version, Box::new(asked)))
+    }
+
+    /// Goes on with a request a service worker answered or let pass.
+    pub fn answered(&self, ticket: u32, answer: Answer) {
+        let (outcome, request) = {
+            let mut fetches = self.roots.fetches.borrow_mut();
+            let Some(waiting) = fetches.get_mut(&ticket) else {
+                return;
+            };
+            waiting.server = None;
+            let outcome = match answer {
+                Answer::Pass => {
+                    waiting.is_passed = true;
+                    None
+                }
+                Answer::Give(response) => judge_served(waiting, *response),
+                Answer::Fail(why) => Some(Err(why)),
+            };
+            (outcome, waiting.request.clone())
+        };
+        match outcome {
+            Some(outcome) => {
+                self.client.served(ticket, &request, &outcome);
+                self.finish(ticket, outcome);
+            }
+            None => self.advance(ticket),
+        }
+        self.checkpoint();
     }
 
     /// Returns what is behind the address of a `Blob`.
@@ -1000,6 +1125,68 @@ impl Web {
         !self.roots.fetches.borrow().is_empty()
             || !self.roots.flows.borrow().is_empty()
             || !self.roots.sockets.borrow().is_empty()
+    }
+}
+
+/// Decides about what a service worker returned. Returns nothing if another
+/// request is needed.
+fn judge_served(waiting: &mut Waiting, mut response: Response) -> Option<Outcome> {
+    let fail = |message: &str| Some(Err(message.to_owned()));
+    let request = &waiting.request;
+    let is_document = request.mode == Mode::Navigate;
+    let follows = request.redirect == Redirect::Follow && !is_document;
+    response.is_served = true;
+    match response.tainting {
+        Tainting::Opaque if request.mode != Mode::NoCors => {
+            return fail("the service worker returned a response nobody may look into");
+        }
+        Tainting::Cors if request.mode == Mode::SameOrigin => {
+            return fail("the service worker returned a response of another origin");
+        }
+        Tainting::Redirect if !is_document && request.redirect != Redirect::Manual => {
+            return fail("the service worker returned a redirect that was not followed");
+        }
+        Tainting::Redirect if !is_document => return Some(Ok(response)),
+        _ if response.is_redirected && !follows => {
+            return fail("the service worker returned a response that was redirected");
+        }
+        _ => {}
+    }
+    let is_redirect = [301, 302, 303, 307, 308].contains(&response.status);
+    if is_redirect && response.tainting != Tainting::Opaque {
+        match waiting.request.redirect {
+            Redirect::Error => return fail("there is a redirect"),
+            Redirect::Manual => {
+                response.tainting = Tainting::Redirect;
+                return Some(Ok(response));
+            }
+            Redirect::Follow => {}
+        }
+        if let Some(location) = response.header("location").map(str::to_owned) {
+            return match waiting.follow(&response, &location) {
+                Ok(()) => None,
+                Err(message) => fail(message),
+            };
+        }
+    }
+    if response.tainting == Tainting::Redirect {
+        response.tainting = Tainting::Basic;
+    }
+    if is_document {
+        response.url = waiting.request.url.clone();
+    }
+    Some(Ok(response))
+}
+
+/// Returns the types of content that are wanted for something.
+fn accept_of(destination: &str) -> &'static str {
+    match destination {
+        "document" | "iframe" | "frame" => {
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"
+        }
+        "image" => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+        "style" => "text/css,*/*;q=0.1",
+        _ => "*/*",
     }
 }
 

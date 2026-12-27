@@ -9,6 +9,7 @@ use crate::fetching::{Mode, Outcome, Request, Response};
 use crate::idl::Interface;
 use crate::mime::Mime;
 use crate::origin::Origin;
+use crate::service::registry::{News, Reply, Seen, tell};
 use crate::web::Web;
 use dom::{NodeRef, Tree, name};
 use gc::{AnyGc, Gc};
@@ -184,6 +185,11 @@ pub struct Place {
     is_leaving: Cell<bool>,
     /// Whether it is about to be closed.
     is_closing: Cell<bool>,
+    /// What service workers know the next document by, with the registration
+    /// that is for it.
+    reserved: RefCell<Option<(String, Option<u32>)>>,
+    /// The service worker that waits until the next document is there.
+    follower: RefCell<Option<Reply>>,
 }
 
 /// What a window that waits shows first: a request and the window it is from.
@@ -784,6 +790,111 @@ impl Web {
         });
     }
 
+    /// Returns the window at a place.
+    pub fn window_at(&self, place: u32) -> Option<Obj> {
+        let globals = self.roots.globals.borrow();
+        let mut globals = globals.iter().copied();
+        globals.find(|global| {
+            let window = self
+                .scope_of(*global)
+                .and_then(|scope| scope.window.as_ref());
+            window.is_some_and(|window| window.place.id == place)
+        })
+    }
+
+    /// Reports whether a frame keeps its documents apart from their origin.
+    pub fn is_apart(&self, global: Obj) -> bool {
+        let scope = self.scope_of(global);
+        let frame = scope.and_then(|scope| scope.window.as_ref()?.frame.get());
+        let allowed = frame.and_then(|frame| crate::form::attribute(frame, name::sandbox));
+        allowed.is_some_and(|allowed| {
+            !allowed
+                .split_ascii_whitespace()
+                .any(|word| word.eq_ignore_ascii_case("allow-same-origin"))
+        })
+    }
+
+    /// Returns the window around another one.
+    pub fn parent_of(&self, global: Obj) -> Option<Obj> {
+        self.scope_of(global)?.window.as_ref()?.parent.get()
+    }
+
+    /// Chooses what service workers know the next document of a window by,
+    /// which a registration may be for.
+    pub fn reserve_visitor(&self, global: Obj, registration: Option<u32>) -> String {
+        let id = crate::random::uuid();
+        let place = self.place(global);
+        *place.reserved.borrow_mut() = Some((id.clone(), registration));
+        id
+    }
+
+    /// Lets service workers know a new window.
+    pub fn enter_window(&self, global: Obj) {
+        let scope = self.scope_of(global).expect("the object is a window");
+        let window = scope.window();
+        let url = self.shown_in(global).url.borrow().clone();
+        let is_remote = ["http", "https"].contains(&url.scheme());
+        let above = window.parent.get().or_else(|| {
+            let opener = window.opener.get()?;
+            Some(self.inner_of(opener))
+        });
+        let above = above.and_then(|above| self.scope_of(above));
+        let reserved = match is_remote {
+            true => window.place.reserved.take(),
+            false => None,
+        };
+        let (id, registration) = reserved.unwrap_or_else(|| {
+            let registry = crate::service::registry::open(&self.shared.services);
+            let known = above.filter(|_| !is_remote);
+            let known = known.and_then(|above| registry.controller(above.visitor.get()));
+            (crate::random::uuid(), known.map(|own| own.registration))
+        });
+        let parent = |global: &Obj| self.parent_of(*global);
+        let around = std::iter::successors(window.parent.get(), parent);
+        let seen = Seen {
+            number: 0,
+            id,
+            url,
+            kind: "window",
+            frame: match (window.parent.get(), window.opener.get()) {
+                (Some(_), _) => "nested",
+                (_, Some(_)) => "auxiliary",
+                _ => "top-level",
+            },
+            is_focused: window.parent.get().is_none(),
+            around: around.map(|own| self.origin_of(own)).collect(),
+        };
+        self.enter_visitor(global, seen, registration);
+    }
+
+    /// Takes a window to an address on behalf of a service worker.
+    pub fn go_for(&self, global: Obj, url: Url, reply: Reply) {
+        *self.place(global).follower.borrow_mut() = Some(reply);
+        self.queue_task(vec![global.erase()], move |web, held| {
+            let global = object_of(held[0]);
+            web.go(global, global, url, How::Push);
+            if web.place(global).ticket.get() == 0 {
+                web.tell_follower(global, true);
+            }
+        });
+    }
+
+    /// Tells the service worker that took a window elsewhere that it is there.
+    fn tell_follower(&self, global: Obj, is_fine: bool) {
+        let Some((mailbox, ticket)) = self.place(global).follower.take() else {
+            return;
+        };
+        let scope = self.scope_of(global).expect("the object is a window");
+        let seen = crate::service::registry::open(&self.shared.services)
+            .seen(scope.visitor.get())
+            .cloned();
+        let result = match is_fine {
+            true => Ok(seen),
+            false => Err("Cannot navigate to the URL.".to_owned()),
+        };
+        tell(&mailbox, News::Went(ticket, result));
+    }
+
     /// Shows what came back in a window.
     fn show(&self, global: Obj, outcome: Outcome, asked: &Rc<Entry>, how: How) {
         let scope = self.scope_of(global).expect("the object is a window");
@@ -877,6 +988,7 @@ impl Web {
         let scope = self.scope_of(global).expect("just made");
         self.in_realm(scope.realm(), || self.load_state(global, &entry));
         self.tell(|watcher| watcher.window_shown(self, global, Some(&response)));
+        self.tell_follower(global, failure.is_none());
         let kind = response.header("content-type").unwrap_or("text/html");
         let (text, encoding) = read_text(&response, kind);
         own.encoding.set(encoding);

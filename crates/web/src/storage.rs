@@ -201,11 +201,17 @@ impl Web {
     pub fn storage_key(&self, global: Obj) -> String {
         let scope = self.scope_of(global).expect("the object is a global");
         let own = scope.origin.borrow().clone();
+        self.storage_key_of(&own, Some(global))
+    }
+
+    /// Returns what tells apart the things an origin stores in a window, which
+    /// depends on the site of the page around it.
+    pub fn storage_key_of(&self, own: &crate::origin::Origin, global: Option<Obj>) -> String {
         let parent = |global: &Obj| self.scope_of(*global)?.window.as_ref()?.parent.get();
-        let top = std::iter::successors(Some(global), parent).last();
+        let top = std::iter::successors(global, parent).last();
         let top = top.and_then(|top| Some(self.scope_of(top)?.origin.borrow().clone()));
         match top {
-            Some(top) if !top.is_same_site(&own) => format!("{} {}", own.key(), top.site()),
+            Some(top) if !top.is_same_site(own) => format!("{} {}", own.key(), top.site()),
             _ => own.key().to_string(),
         }
     }

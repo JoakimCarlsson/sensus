@@ -463,6 +463,7 @@ impl Web {
             event::fire_at(web, document, "DOMContentLoaded", event::flag::BUBBLES);
             web.note_moment(document, 2);
             if let Some(global) = web.global_for(document) {
+                crate::service::container::document_read(web, global);
                 web.tell(|watcher| watcher.became(web, global, Ready::Interactive));
             }
             web.finish_load(document);

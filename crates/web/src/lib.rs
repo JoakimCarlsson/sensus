@@ -67,6 +67,7 @@ pub mod scene;
 pub mod script;
 pub mod select;
 pub mod selection;
+pub mod service;
 pub mod shadow;
 pub mod shapes;
 pub mod shared;
@@ -110,6 +111,9 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     database::key::CLASSES,
     database::store::CLASSES,
     database::transaction::CLASSES,
+    service::cache::CLASSES,
+    service::container::CLASSES,
+    service::scope::CLASSES,
     frame::CLASSES,
     animation::CLASSES,
     effect::CLASSES,

@@ -270,8 +270,20 @@ fn deliver(web: &Web, object: Obj) {
 /// Tells an object about a message in the current realm.
 pub fn hand_over(web: &Web, target: Obj, message: &Message, origin: &str, source: Value) {
     let interface = Interface::named("MessageEvent");
+    let made = message_event(web, interface, message, origin, source);
+    event::dispatch(web, target, made);
+}
+
+/// Makes the event for a message, or for one that cannot be read.
+pub fn message_event(
+    web: &Web,
+    interface: Interface,
+    message: &Message,
+    origin: &str,
+    source: Value,
+) -> Obj {
     let origin = ("origin", web.text(origin));
-    let made = match message.unpack(web) {
+    match message.unpack(web) {
         Ok((value, ports)) => {
             let fields = [origin, ("source", source), ("ports", ports.into())];
             let made = event::new_event(web, interface, "message", 0, &fields);
@@ -285,8 +297,7 @@ pub fn hand_over(web: &Web, target: Obj, message: &Message, origin: &str, source
             let fields = [origin, ("source", source)];
             event::new_event(web, interface, "messageerror", 0, &fields)
         }
-    };
-    event::dispatch(web, target, made);
+    }
 }
 
 /// Copies a value and tells a window about it later.

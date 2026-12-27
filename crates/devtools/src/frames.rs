@@ -770,6 +770,14 @@ impl Tap for Eyes {
         self.with(|agent| agent.asks(ticket, request))
     }
 
+    fn passes(&self, ticket: u32, request: &Request) {
+        self.with(|agent| agent.passes(ticket, request));
+    }
+
+    fn served(&self, ticket: u32, request: &Request, outcome: &web::fetching::Outcome) {
+        self.with(|agent| agent.served(ticket, request, outcome));
+    }
+
     fn sent(&self, ticket: u32, request: &Request, headers: &Headers) {
         self.with(|agent| agent.sent(ticket, request, headers));
     }

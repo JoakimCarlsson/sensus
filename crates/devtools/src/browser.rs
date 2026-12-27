@@ -906,7 +906,7 @@ impl Browser {
         if at == 0 {
             return fail("The default context cannot be disposed");
         }
-        state.groups.remove(at);
+        state.groups.remove(at).shared.close();
         let targets = state.targets.iter().filter(|target| target.group == name);
         let targets: Vec<String> = targets.map(|target| target.name.clone()).collect();
         for target in targets {
@@ -1037,11 +1037,16 @@ impl Host for Browser {
         let Some(group) = state.target(&above).map(|above| above.group.clone()) else {
             return;
         };
-        let (is_shared, name) = (start.is_shared(), frame_name(engine, 0));
+        let is_service = start.is_service();
+        let (is_apart, name) = (start.is_shared() || is_service, frame_name(engine, 0));
         state.targets.push(Target {
-            kind: if is_shared { "shared_worker" } else { "worker" },
-            parent: (!is_shared).then_some(above),
-            frame: (!is_shared).then(|| owner.clone()),
+            kind: match (is_service, is_apart) {
+                (true, _) => "service_worker",
+                (_, true) => "shared_worker",
+                _ => "worker",
+            },
+            parent: (!is_apart).then_some(above),
+            frame: (!is_apart).then(|| owner.clone()),
             name: name.clone(),
             engine,
             place: 0,
@@ -1049,7 +1054,10 @@ impl Host for Browser {
             group,
             opener: None,
             url: start.url().to_string(),
-            title: start.name().to_owned(),
+            title: match is_service {
+                true => format!("Service Worker {}", start.url()),
+                false => start.name().to_owned(),
+            },
         });
         state.share_all_holds(&name);
         let made = state.target(&name).expect("just added");

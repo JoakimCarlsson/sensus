@@ -976,10 +976,12 @@ impl web::Client for Loader {
                 return Some(outcome);
             }
             match self.receiver.recv() {
-                Ok(News::Wake) => match self.tap() {
-                    Some(tap) => tap.woken(),
-                    None => return None,
-                },
+                Ok(News::Wake) => {
+                    if let Some(tap) = self.tap() {
+                        tap.woken();
+                    }
+                    return None;
+                }
                 Ok(news) => self.take(news),
                 Err(_) => return Some(Err("the network is gone".to_owned())),
             }
@@ -1027,6 +1029,18 @@ impl web::Client for Loader {
             .spawn(move || crate::run_worker(twin(), start));
         if let Err(error) = made {
             self.console("error", &format!("Failed to start a worker: {error}"));
+        }
+    }
+
+    fn passes(&self, ticket: u32, request: &Request) {
+        if let Some(tap) = self.tap() {
+            tap.passes(ticket, request);
+        }
+    }
+
+    fn served(&self, ticket: u32, request: &Request, outcome: &Outcome) {
+        if let Some(tap) = self.tap() {
+            tap.served(ticket, request, outcome);
         }
     }
 

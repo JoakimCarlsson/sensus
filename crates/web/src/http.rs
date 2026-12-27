@@ -19,12 +19,12 @@ use js::object::Obj;
 use js::value::{Result, Value};
 use js::vm::ErrorKind;
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::sync::Arc;
 use url::Url;
 
 /// Which changes of headers are possible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Guard {
+pub enum Guard {
     /// All.
     None,
     /// None.
@@ -216,7 +216,7 @@ fn new_headers(web: &Web, list: Vec<(String, String)>, guard: Guard) -> Obj {
 #[derive(Default)]
 struct Body {
     /// The bytes, if they are known.
-    bytes: RefCell<Option<Rc<Vec<u8>>>>,
+    bytes: RefCell<Option<Arc<Vec<u8>>>>,
     /// The stream, once somebody asked for it or if a program gave one.
     stream: Cell<Option<Obj>>,
     /// Whether somebody read it without a stream.
@@ -233,7 +233,7 @@ impl Body {
     /// Makes a body with bytes.
     fn new(bytes: Vec<u8>) -> Body {
         Body {
-            bytes: RefCell::new(Some(Rc::new(bytes))),
+            bytes: RefCell::new(Some(Arc::new(bytes))),
             ..Body::default()
         }
     }
@@ -439,6 +439,8 @@ struct ResponseData {
     headers: Obj,
     /// The body.
     body: Body,
+    /// The response behind it if programs may not look inside.
+    hidden: Option<Arc<fetching::Response>>,
 }
 
 unsafe impl Trace for ResponseData {
@@ -649,7 +651,7 @@ fn new_request(web: &Web, proto: Obj, args: &[Value]) -> Result<Obj> {
         } else {
             body.stream.set(old.stream.take());
             old.is_used.set(true);
-            *old.bytes.borrow_mut() = Some(Rc::default());
+            *old.bytes.borrow_mut() = Some(Arc::default());
         }
     }
     let made = RequestData {
@@ -710,6 +712,7 @@ fn new_response(
         status_text,
         headers: list,
         body: made,
+        hidden: None,
     };
     let interface = Interface::named("Response");
     Ok(web.new_platform_with(proto, interface, made).into())
@@ -749,7 +752,7 @@ pub fn visible_headers(response: &fetching::Response, with_cookies: bool) -> Vec
 /// The body is empty if it comes later.
 fn show_response(
     web: &Web,
-    found: fetching::Response,
+    mut found: fetching::Response,
     with_cookies: bool,
     is_head: bool,
 ) -> (Obj, Option<Obj>) {
@@ -759,6 +762,7 @@ fn show_response(
     } else {
         visible_headers(&found, with_cookies)
     };
+    let hidden = is_hidden.then(|| Arc::new(found.clone()));
     let mut controller = None;
     let body = if is_hidden || is_bodiless(found.status) || is_head {
         Body::default()
@@ -775,7 +779,7 @@ fn show_response(
             ..Body::default()
         }
     } else {
-        Body::new(found.body)
+        Body::new(std::mem::take(&mut found.body))
     };
     let made = ResponseData {
         kind: match found.tainting {
@@ -794,6 +798,7 @@ fn show_response(
         },
         headers: new_headers(web, list, Guard::Immutable),
         body,
+        hidden,
     };
     let shown = web.new_platform(Interface::named("Response"), made);
     (shown, controller)
@@ -826,7 +831,7 @@ fn fetch(web: &Web, _: Obj, args: &[Value]) -> Result {
     if given.body.is_some() && given.body.bytes.borrow().is_none() {
         return consume(web, object, |web, object, bytes| {
             let body = &request(&object).body;
-            *body.bytes.borrow_mut() = Some(Rc::new(bytes.to_vec()));
+            *body.bytes.borrow_mut() = Some(Arc::new(bytes.to_vec()));
             send(web, object)
         });
     }
@@ -881,8 +886,12 @@ fn take_piece(web: &Web, held: &[AnyGc], piece: Piece, with_cookies: bool, is_he
     });
 }
 
-/// Sends a request whose body is known.
-fn send(web: &Web, object: Obj) -> Result {
+/// Sends a request whose body is known. Returns the promise for its response.
+///
+/// # Errors
+///
+/// Never fails, but has the form of other functions programs call.
+pub fn send(web: &Web, object: Obj) -> Result {
     let given = request(&object);
     let mut asked = given.inner.clone();
     asked.headers = headers(&given.headers).list.borrow().clone();
@@ -906,7 +915,8 @@ fn send(web: &Web, object: Obj) -> Result {
         stopper.erase(),
         ticket.erase(),
     ];
-    if integrity.is_empty() {
+    let is_hidden = asked.mode == Mode::NoCors && asked.url.origin() != asked.origin;
+    if integrity.is_empty() && !is_hidden {
         let number = web.fetch_pieces(asked, held, move |web, held, piece| {
             take_piece(web, held, piece, with_cookies, is_head);
         });
@@ -919,6 +929,9 @@ fn send(web: &Web, object: Obj) -> Result {
         abort::remove_algorithm(object(2), object(3).into());
         web.in_realm(realm, || {
             let outcome = outcome.and_then(|found| {
+                if integrity.is_empty() {
+                    return Ok(found);
+                }
                 let is_right = crate::integrity::is_intact(&integrity, &found.body);
                 if is_right && !matches!(found.tainting, Tainting::Opaque) {
                     Ok(found)
@@ -994,6 +1007,175 @@ fn clone_body(web: &Web, body: &Body) -> Result<Body> {
 fn clone_headers(web: &Web, object: Obj) -> Obj {
     let old = headers(&object);
     new_headers(web, old.list.borrow().clone(), old.guard.get())
+}
+
+/// A response without its objects. It can go to other threads.
+#[derive(Clone, Debug)]
+pub struct Packed {
+    /// The type as programs see it.
+    kind: &'static str,
+    /// The address, unless it is unknown.
+    url: Option<Url>,
+    /// Whether the server named another address on the way.
+    is_redirected: bool,
+    /// The status.
+    pub status: u16,
+    /// The text of the status.
+    status_text: String,
+    /// The headers.
+    pub headers: Vec<(String, String)>,
+    /// The body, if there is one.
+    body: Option<Arc<Vec<u8>>>,
+    /// The response behind it if programs may not look inside.
+    hidden: Option<Arc<fetching::Response>>,
+}
+
+impl Packed {
+    /// Returns the response as if a server had answered a request with it, or
+    /// nothing for one that stands for a failure.
+    pub fn into_response(self, url: &Url) -> Option<fetching::Response> {
+        let tainting = match self.kind {
+            "error" => return None,
+            "cors" => Tainting::Cors,
+            "opaque" => Tainting::Opaque,
+            "opaqueredirect" => Tainting::Redirect,
+            _ => Tainting::Basic,
+        };
+        if let Some(hidden) = self.hidden {
+            let mut response = Arc::unwrap_or_clone(hidden);
+            response.is_partial = false;
+            response.tainting = tainting;
+            return Some(response);
+        }
+        let body = self.body.map(Arc::unwrap_or_clone).unwrap_or_default();
+        let url = self.url.unwrap_or_else(|| url.clone());
+        let mut response = fetching::Response::new(url, self.status, self.headers, body);
+        response.status_text = self.status_text;
+        response.is_redirected = self.is_redirected;
+        response.tainting = tainting;
+        Some(response)
+    }
+}
+
+/// Reports whether a value is a `Response`.
+pub fn is_response(value: Value) -> bool {
+    let object = value.as_object();
+    object.is_some_and(|object| data::<ResponseData>(&object).is_some())
+}
+
+/// Returns the status and headers of a `Response` as they came, even if
+/// programs may not look inside.
+pub fn head_of(object: Obj) -> (u16, Vec<(String, String)>) {
+    let own = response(&object);
+    (own.status, headers(&own.headers).list.borrow().clone())
+}
+
+/// Fails if the body of a `Response` was read or somebody is about to.
+///
+/// # Errors
+///
+/// Fails with a `TypeError`.
+pub fn check_unused(web: &Web, object: Obj) -> Result<()> {
+    response(&object).body.check(web)
+}
+
+/// Reads the body of a `Response`. Returns the promise for its bytes as an
+/// `ArrayBuffer`, or for `null` if there is no body.
+pub fn read_body(web: &Web, object: Obj) -> Obj {
+    if !response(&object).body.is_some() {
+        return web.resolved(Value::NULL);
+    }
+    web.settled(consume(web, object, |web, _, bytes| web.new_bytes(bytes)))
+}
+
+/// Returns a `Response` without its objects, with what [`read_body`] returned.
+pub fn pack(web: &Web, object: Obj, body: Value) -> Packed {
+    let own = response(&object);
+    Packed {
+        kind: own.kind,
+        url: own.url.clone(),
+        is_redirected: own.is_redirected,
+        status: own.status,
+        status_text: own.status_text.clone(),
+        headers: headers(&own.headers).list.borrow().clone(),
+        body: web.copy_bytes(body).map(Arc::new),
+        hidden: own.hidden.clone(),
+    }
+}
+
+/// Makes a `Response` for one that was packed.
+pub fn unpack(web: &Web, packed: &Packed) -> Obj {
+    let made = ResponseData {
+        kind: packed.kind,
+        url: packed.url.clone(),
+        is_redirected: packed.is_redirected,
+        status: packed.status,
+        status_text: packed.status_text.clone(),
+        headers: new_headers(web, packed.headers.clone(), Guard::Immutable),
+        body: Body {
+            bytes: RefCell::new(packed.body.clone()),
+            ..Body::default()
+        },
+        hidden: packed.hidden.clone(),
+    };
+    web.new_platform(Interface::named("Response"), made)
+}
+
+/// Returns the request a program means by a `Request` or an address, with its
+/// headers.
+///
+/// # Errors
+///
+/// Fails if the address is broken.
+pub fn request_for(web: &Web, value: Value) -> Result<fetching::Request> {
+    let object = new_request_object(web, value)?;
+    let own = request(&object);
+    let mut inner = own.inner.clone();
+    inner.headers = headers(&own.headers).list.borrow().clone();
+    Ok(inner)
+}
+
+/// Returns the `Request` a program means by one or an address.
+///
+/// # Errors
+///
+/// Fails if the address is broken.
+pub fn new_request_object(web: &Web, value: Value) -> Result<Obj> {
+    let object = value.as_object();
+    if let Some(object) = object.filter(|object| data::<RequestData>(object).is_some()) {
+        return Ok(object);
+    }
+    let proto = web.proto_of_interface(Interface::named("Request"));
+    new_request(web, proto, &[value, Value::UNDEFINED])
+}
+
+/// Makes a `Request` for one of the engine, whose headers are changed the way a
+/// guard says.
+///
+/// # Errors
+///
+/// Fails if no signal can be made.
+pub fn show_request(web: &Web, mut inner: fetching::Request, guard: Guard) -> Result<Obj> {
+    let sources = web.new_array(&[]);
+    let signal = web.to_object(abort::any(web, sources, &[sources.into()])?)?;
+    let list = std::mem::take(&mut inner.headers);
+    let body = inner.body.take().map(Body::new).unwrap_or_default();
+    let referrer = fetching::referrer_for(&inner).unwrap_or_default();
+    let made = RequestData {
+        inner,
+        headers: new_headers(web, list, guard),
+        body,
+        signal,
+        referrer,
+        integrity: String::new(),
+        keepalive: false,
+    };
+    Ok(web.new_platform(Interface::named("Request"), made))
+}
+
+/// Returns what stops a `Request`.
+pub fn signal_of(object: Obj) -> Obj {
+    request(&object).signal
 }
 
 /// The members.
@@ -1198,6 +1380,7 @@ pub const CLASSES: &[Class] = &[
                     status_text: String::new(),
                     headers: new_headers(web, Vec::new(), Guard::Immutable),
                     body: Body::default(),
+                    hidden: None,
                 };
                 Ok(web.new_platform(Interface::named("Response"), made).into())
             }),
@@ -1220,6 +1403,7 @@ pub const CLASSES: &[Class] = &[
                     status_text: String::new(),
                     headers: new_headers(web, location, Guard::Immutable),
                     body: Body::default(),
+                    hidden: None,
                 };
                 Ok(web.new_platform(Interface::named("Response"), made).into())
             }),
@@ -1262,6 +1446,7 @@ pub const CLASSES: &[Class] = &[
                     status_text: old.status_text.clone(),
                     headers: clone_headers(web, old.headers),
                     body: clone_body(web, &old.body)?,
+                    hidden: old.hidden.clone(),
                 };
                 Ok(web.new_platform(Interface::named("Response"), made).into())
             }),

@@ -192,15 +192,7 @@ impl Web {
             || url.hostname().ends_with(".localhost")
             || url.scheme() == "about" && source.is_none_or(|source| source.is_secure);
         scope.is_secure.set(is_secure);
-        let frame = scope.window().frame.get();
-        let is_apart = frame.is_some_and(|frame| {
-            let allowed = crate::form::attribute(frame, name::sandbox);
-            allowed.is_some_and(|allowed| {
-                !allowed
-                    .split_ascii_whitespace()
-                    .any(|word| word.eq_ignore_ascii_case("allow-same-origin"))
-            })
-        });
+        let is_apart = self.is_apart(global);
         *scope.origin.borrow_mut() = if is_apart || is_broken {
             Origin::opaque()
         } else {
@@ -216,6 +208,7 @@ impl Web {
         scope.set_document(document);
         self.in_realm(scope.realm(), || self.add_unforgeable(global, WINDOW));
         self.add_mobile_members(global);
+        self.enter_window(global);
         self.tell(|watcher| watcher.window_made(self, global));
     }
 
@@ -282,6 +275,7 @@ impl Web {
         self.drop_ports(global);
         self.drop_sockets(global);
         self.drop_databases(global);
+        self.drop_services(global);
         self.drop_sources(global, false);
         self.stop_workers(Some(global));
     }

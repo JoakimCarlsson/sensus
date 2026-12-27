@@ -34,6 +34,8 @@ pub enum Note {
     Ended(u32),
     /// Something happened to a database.
     Database(u32, crate::database::base::Nudge),
+    /// Something happened to a service worker.
+    Service(crate::service::registry::News),
 }
 
 /// Where other threads leave notes for an engine.
@@ -47,6 +49,8 @@ pub struct Mailbox {
     is_resting: AtomicBool,
     /// Whether the engine is to end.
     is_stopped: AtomicBool,
+    /// Whether nobody reads notes anymore.
+    is_closed: AtomicBool,
     /// Wakes the thread of the engine, once it runs.
     waker: OnceLock<Waker>,
     /// Stops the program that runs in the engine.
@@ -82,6 +86,41 @@ impl Mailbox {
         self.is_resting.store(false, Ordering::Release);
         drop(notes);
         self.wake();
+    }
+
+    /// Leaves a note unless nobody reads it, in which case it is returned.
+    pub fn offer(&self, note: Note) -> Result<(), Note> {
+        {
+            let mut notes = lock(&self.notes);
+            if self.is_closed.load(Ordering::Acquire) {
+                return Err(note);
+            }
+            notes.push_back(note);
+            self.has_notes.store(true, Ordering::Release);
+            self.is_resting.store(false, Ordering::Release);
+        }
+        self.wake();
+        Ok(())
+    }
+
+    /// Notes that nobody reads notes anymore. Returns those that are there.
+    pub fn close(&self) -> VecDeque<Note> {
+        let mut notes = lock(&self.notes);
+        self.is_closed.store(true, Ordering::Release);
+        std::mem::take(&mut notes)
+    }
+
+    /// Returns the answer of a service worker to a request, if it came.
+    pub fn take_answer(&self, ticket: u32) -> Option<crate::service::registry::Answer> {
+        use crate::service::registry::News;
+        let mut notes = lock(&self.notes);
+        let is_it =
+            |note: &Note| matches!(note, Note::Service(News::Answer(own, _)) if *own == ticket);
+        let place = notes.iter().position(is_it)?;
+        match notes.remove(place) {
+            Some(Note::Service(News::Answer(_, answer))) => Some(answer),
+            _ => None,
+        }
     }
 
     /// Returns all notes.
@@ -157,6 +196,29 @@ pub struct Shared {
     pub grants: Mutex<crate::grants::Grants>,
     /// The databases of pages.
     pub bases: Mutex<crate::database::base::Bases>,
+    /// The responses programs keep.
+    pub caches: Mutex<crate::service::cache::Caches>,
+    /// The service workers.
+    pub services: Mutex<crate::service::registry::Registry>,
+    /// Whether there were any.
+    has_services: AtomicBool,
+}
+
+impl Shared {
+    /// Notes that there is a service worker.
+    pub fn use_services(&self) {
+        self.has_services.store(true, Ordering::Release);
+    }
+
+    /// Reports whether there was ever a service worker.
+    pub fn has_services(&self) -> bool {
+        self.has_services.load(Ordering::Acquire)
+    }
+
+    /// Stops what runs without a page.
+    pub fn close(&self) {
+        lock(&self.services).close();
+    }
 }
 
 impl Web {
@@ -175,6 +237,7 @@ impl Web {
                 Note::Database(number, nudge) => {
                     crate::database::factory::notify(self, number, nudge);
                 }
+                Note::Service(news) => crate::service::container::follow(self, news),
             }
         }
     }
