@@ -108,6 +108,8 @@ pub struct DocumentInfo {
     pub scrolled: RefCell<Vec<NodeRef>>,
     /// What was scrolled since programs were told last.
     pub scroll_events: RefCell<Vec<NodeRef>>,
+    /// What the user changed in elements that can be edited.
+    pub changes: crate::changes::Changes,
     /// Pictures that were loaded for it.
     pub album: crate::picture::Album,
     /// How many style sheets scripts wait for.
@@ -129,6 +131,7 @@ unsafe impl Trace for DocumentInfo {
         self.held_script.trace(marker);
         self.scrolled.borrow().trace(marker);
         self.scroll_events.borrow().trace(marker);
+        self.changes.trace(marker);
         self.album.trace(marker);
         self.motion.trace(marker);
         self.selection.trace(marker);
@@ -211,6 +214,7 @@ impl Web {
             scroll: Cell::default(),
             scrolled: RefCell::default(),
             scroll_events: RefCell::default(),
+            changes: crate::changes::Changes::default(),
         };
         let made = self.heap.alloc(made);
         document_of(document).info.set(Some(made.erase()));

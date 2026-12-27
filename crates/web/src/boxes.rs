@@ -47,7 +47,8 @@ pub fn union(rects: &[Rect]) -> Rect {
 /// Returns the rectangles of an element in the window.
 pub fn element_rects(scene: &Scene, view: &View, node: NodeRef) -> Vec<Rect> {
     let Some(id) = view.box_of(node) else {
-        return Vec::new();
+        let shape = crate::shapes::rect_of(scene, view, node);
+        return shape.into_iter().collect();
     };
     let mut rects = Vec::new();
     for number in view.spots_of(id) {
@@ -60,6 +61,23 @@ pub fn element_rects(scene: &Scene, view: &View, node: NodeRef) -> Vec<Rect> {
         rects.push(place.bounds(pixels(&whole)));
     }
     rects
+}
+
+/// Returns the rectangles of an element in the window, or of what is in it if it
+/// has no box.
+fn shown_rects(scene: &Scene, view: &View, node: NodeRef) -> Vec<Rect> {
+    let own = match node.as_text() {
+        Some(_) => text_rects(scene, view, node, 0, crate::node::length_of(node)),
+        None => element_rects(scene, view, node),
+    };
+    if !own.is_empty() || node.as_element().is_none() {
+        return own;
+    }
+    let children = crate::scene::shown_children(scene.web, node);
+    children
+        .into_iter()
+        .flat_map(|child| shown_rects(scene, view, child))
+        .collect()
 }
 
 /// Returns the rectangles of a part of a text in the window.
@@ -178,6 +196,14 @@ impl Web {
                 let place = view.place(&scene, number);
                 found.push(place.corners(pixels(&whole)));
             }
+        } else if let Some(quad) = crate::shapes::quad_of(&scene, &view, node) {
+            found.push(quad);
+        } else if scene.style(node).get(Property::DISPLAY).is(Word::CONTENTS) {
+            let children = crate::scene::shown_children(self, node);
+            return children
+                .into_iter()
+                .flat_map(|child| self.quads_of(child))
+                .collect();
         }
         let outer = found.into_iter();
         outer
@@ -418,7 +444,16 @@ impl Web {
         let Some((scene, view)) = self.view_of(document) else {
             return;
         };
-        let Some(first) = view.first_spot(node) else {
+        let first = view
+            .first_spot(node)
+            .or_else(|| match crate::shapes::root_of(&view, node) {
+                Some(root) => view.first_spot(root),
+                None => {
+                    let mut inner = Tree::descendants(node);
+                    inner.find_map(|child| view.first_spot(child))
+                }
+            });
+        let Some(first) = first else {
             return;
         };
         let mut chain = Vec::new();
@@ -431,7 +466,7 @@ impl Web {
         }
         let margins = sides_of(view.style(first), &SCROLL_MARGINS, (0.0, 0.0));
         for number in chain {
-            let own = union(&element_rects(&scene, &view, node));
+            let own = union(&shown_rects(&scene, &view, node));
             let own = grow(own, margins);
             let fragment = &view.spot(number).fragment;
             let port = pixels(&fragment.padding_box());
@@ -811,7 +846,7 @@ fn elements_at(web: &Web, this: Obj, args: &[Value], most: usize) -> Vec<NodeRef
         return Vec::new();
     }
     let mut found: Vec<NodeRef> = Vec::new();
-    for node in view.nodes_at(&scene, x, y) {
+    for node in crate::shapes::nodes_at(&scene, &view, x, y) {
         let seen = event::retarget(web, Target::Node(node), Target::Node(top));
         let Some(seen) = seen.node() else { continue };
         if !found.contains(&seen) {
@@ -836,7 +871,7 @@ fn check_visibility(web: &Web, this: Obj, args: &[Value]) -> Result {
     let Some((scene, view)) = web.view_of(node.owner()) else {
         return Ok(Value::FALSE);
     };
-    if view.box_of(node).is_none() {
+    if view.box_of(node).is_none() && crate::shapes::traced(&scene, &view, node).is_none() {
         return Ok(Value::FALSE);
     }
     let is = |names: [&str; 2]| names.iter().any(|name| web.flag(args[0], name));
@@ -866,13 +901,7 @@ pub fn offset_in(web: &Web, node: NodeRef, x: f64, y: f64) -> (f64, f64) {
     };
     let place = view.place(&scene, number);
     let border = view.spot(number).fragment.padding_box().at;
-    let own = match place.matrix().inverse() {
-        Some(back) => {
-            let [x, y, _, w] = back.apply([x, y, 0.0, 1.0]);
-            if w == 0.0 { (x, y) } else { (x / w, y / w) }
-        }
-        None => (x, y),
-    };
+    let own = View::point_in(&place, x, y).unwrap_or((x, y));
     (own.0 - border.x.to_f64(), own.1 - border.y.to_f64())
 }
 

@@ -712,7 +712,9 @@ impl Builder<'_> {
         }
         self.count(node, &style, display.is_item);
         if display.outer == Outer::Contents {
-            if matches!(content, Content::Children) {
+            let is_button =
+                matches!(&content, Content::Control(own) if matches!(**own, Control::Button));
+            if is_button || matches!(content, Content::Children) {
                 self.counters.enter();
                 self.contents(parent, node, &style);
                 self.counters.leave();

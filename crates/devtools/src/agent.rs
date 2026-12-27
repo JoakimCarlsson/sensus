@@ -59,6 +59,9 @@ pub enum Note {
     Quit,
 }
 
+/// How long clients of a new window have to say something.
+const PATIENCE: Duration = Duration::from_secs(2);
+
 /// Leads from other threads to the one of a page.
 #[derive(Default)]
 pub struct Link {
@@ -83,6 +86,20 @@ impl Link {
     /// Returns the next thing.
     fn take(&self) -> Option<Note> {
         lock(&self.notes).pop_front()
+    }
+
+    /// Waits some time for something that fits and returns it. The rest stays.
+    fn wait_briefly(&self, time: Duration, fits: impl Fn(&Note) -> bool) -> Option<Note> {
+        let end = Instant::now() + time;
+        let mut notes = lock(&self.notes);
+        loop {
+            if let Some(at) = notes.iter().position(&fits) {
+                return notes.remove(at);
+            }
+            let rest = end.checked_duration_since(Instant::now())?;
+            let waited = self.news.wait_timeout(notes, rest);
+            notes = waited.unwrap_or_else(std::sync::PoisonError::into_inner).0;
+        }
     }
 
     /// Waits for something that fits and returns it. The rest stays.
@@ -537,6 +554,25 @@ impl Agent {
                 _ => unknown(&command.method),
             }),
             _ => Some(unknown(&command.method)),
+        }
+    }
+
+    /// Takes care of clients of a new window as long as it waits for them.
+    pub fn greet(self: &Rc<Self>, place: u32) {
+        let is_held = || {
+            self.window_at(place)
+                .is_some_and(|window| self.web().is_held(window))
+        };
+        while is_held() {
+            let note = self.link.wait_briefly(PATIENCE, |note| match note {
+                Note::Attach { place: other, .. } | Note::Release(other) => *other == place,
+                Note::Command(command) => self
+                    .session(&command.session)
+                    .is_some_and(|session| session.place == place),
+                _ => false,
+            });
+            let Some(note) = note else { return };
+            self.take(note);
         }
     }
 

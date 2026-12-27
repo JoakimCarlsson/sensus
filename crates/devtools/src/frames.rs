@@ -429,7 +429,7 @@ pub struct Eyes(pub std::rc::Weak<Agent>);
 
 impl Eyes {
     /// Does something with the agent as long as it is there.
-    fn with<R: Default>(&self, body: impl FnOnce(&Agent) -> R) -> R {
+    fn with<R: Default>(&self, body: impl FnOnce(&Rc<Agent>) -> R) -> R {
         self.0
             .upgrade()
             .map_or_else(R::default, |agent| body(&agent))
@@ -737,10 +737,11 @@ impl Tap for Eyes {
 
 impl Agent {
     /// Asks clients what to answer a page. Nobody there means no.
-    pub fn ask(&self, kind: Question, message: &str, given: &str) -> Option<String> {
+    pub fn ask(self: &Rc<Self>, kind: Question, message: &str, given: &str) -> Option<String> {
         let global = self.web().realm().global;
         let place = self.web().place_number(global);
         let top = self.top_of(place);
+        self.greet(top);
         let listeners = self.listeners(top, Topic::Page);
         if listeners.is_empty() {
             return None;

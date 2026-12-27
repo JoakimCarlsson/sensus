@@ -666,6 +666,10 @@ impl<'a> Engine<'a> {
         let (_, (size, least, _)) = size_names(self.axes(id));
         let value = self.style(id).get(size);
         let known = self.block_of(id, value, space, frame);
+        let content = match self.quirky_height(id, space) {
+            Some(least) if value.is(Word::AUTO) => content.max(least),
+            _ => content,
+        };
         let known = known.or_else(|| {
             let is_open = matches!(value, Value::Word(_) | Value::Percent(_) | Value::Calc(_));
             let is_content = matches!(
@@ -689,6 +693,20 @@ impl<'a> Engine<'a> {
         let (min, max) = self.block_limits(id, space, frame, content);
         let size = known.unwrap_or(content);
         max.map_or(size, |max| size.min(max)).max(min)
+    }
+
+    /// Returns the least size of the outermost boxes of a page made for old
+    /// browsers, which fill the window.
+    fn quirky_height(&self, id: BoxId, space: &Space) -> Option<Len> {
+        let own = &self.tree[id];
+        let is_filling = self.tree.is_quirky
+            && own.is(flag::ROOT | flag::BODY)
+            && !own.is(flag::OUT | flag::FLOATS);
+        if !is_filling {
+            return None;
+        }
+        let margins = self.plain_margins(id, self.axes(id), space.base);
+        Some(space.height.or(space.percent.block)? - margins.block())
     }
 
     /// Returns the size of the content of a box whose content must not matter.

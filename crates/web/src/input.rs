@@ -232,7 +232,7 @@ impl Web {
             };
             let document = scope.document();
             let first = self.view_of(document).and_then(|(scene, view)| {
-                let nodes = view.nodes_at(&scene, x, y);
+                let nodes = crate::shapes::nodes_at(&scene, &view, x, y);
                 nodes.first().copied()
             });
             let node = first.or_else(|| crate::document::root_element(document));

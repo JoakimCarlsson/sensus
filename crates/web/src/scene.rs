@@ -19,6 +19,8 @@ use gc::Gc;
 use layout::View;
 use layout::counters::CounterStyles;
 use layout::tree::{Content, Control, Natural, Page, Picture};
+use render::trace::Traced;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 /// The size of frames, videos and drawings that say nothing about it.
@@ -38,6 +40,8 @@ pub struct Kept {
     device: Device,
     /// The boxes.
     view: Rc<View>,
+    /// The shapes of its drawings that were asked for.
+    pub traces: RefCell<FastMap<NodeRef, Rc<Vec<Traced>>>>,
 }
 
 /// A document as layout sees it.
@@ -166,7 +170,14 @@ fn input_content(node: NodeRef) -> Content {
     let given = || attribute(node, name::value);
     let control = match kind.as_str() {
         "hidden" => return Content::Nothing,
-        "image" => return image_content(node),
+        "image" => {
+            let has_text = attribute(node, Atom::new("alt")).is_some_and(|text| !text.is_empty());
+            let is_plain = attribute(node, name::src).is_none();
+            return match is_plain && !has_text {
+                true => Content::Text("Submit".to_owned()),
+                false => image_content(node),
+            };
+        }
         "checkbox" => {
             let is_open = element_info(node).is_some_and(|info| info.indeterminate.get());
             Control::Check((!is_open).then(|| is_checked(node)))
@@ -517,6 +528,7 @@ impl Web {
             motion,
             device,
             view: view.clone(),
+            traces: RefCell::default(),
         });
         self.limit_scrolls(&scene, &view);
         ask_for_pictures(&scene, &view);

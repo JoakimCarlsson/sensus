@@ -1308,7 +1308,7 @@ pub const CLASSES: &[Class] = &[
         &[
             call("select", |web, this, _| {
                 let node = web.node(this);
-                if has_selection(node) || control_type(node) == "email" {
+                if crate::editing::is_field(node) {
                     select_range(web, node, 0, u32::MAX, 0);
                 }
                 Ok(Value::UNDEFINED)

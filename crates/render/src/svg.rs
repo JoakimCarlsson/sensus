@@ -21,12 +21,52 @@ pub(crate) struct Scope {
     /// The style of what is around it, if that is not its parent.
     around: Option<Rc<Style>>,
     /// The size percentages are of.
-    view: (f64, f64),
+    pub(crate) view: (f64, f64),
     /// How many elements referred to others so far.
     depth: u32,
 }
 
 impl Scope {
+    /// Reports whether elements with a name are shown this deep.
+    pub(crate) fn is_shown(&self, name: &str) -> bool {
+        self.depth <= DEEPEST
+            && !matches!(
+                name,
+                "defs"
+                    | "clipPath"
+                    | "mask"
+                    | "linearGradient"
+                    | "radialGradient"
+                    | "pattern"
+                    | "marker"
+                    | "symbol"
+                    | "title"
+                    | "desc"
+                    | "style"
+                    | "script"
+                    | "metadata"
+                    | "filter"
+                    | "stop"
+            )
+    }
+
+    /// Returns the one for what is in an element with a style.
+    pub(crate) fn inside(&self, style: &Rc<Style>) -> Scope {
+        Scope {
+            around: self.around.as_ref().map(|_| style.clone()),
+            ..self.clone()
+        }
+    }
+
+    /// Returns the one for what an element with a style refers to.
+    pub(crate) fn deeper(&self, style: &Rc<Style>) -> Scope {
+        Scope {
+            around: Some(style.clone()),
+            view: self.view,
+            depth: self.depth + 1,
+        }
+    }
+
     /// Makes one for something in a room.
     pub(crate) fn new(view: (f64, f64)) -> Scope {
         Scope {
@@ -46,7 +86,7 @@ pub fn attribute(node: NodeRef, name: &str) -> Option<String> {
 }
 
 /// Returns the address an element refers to.
-fn link(node: NodeRef) -> Option<String> {
+pub(crate) fn link(node: NodeRef) -> Option<String> {
     let element = node.as_element()?;
     let attributes = element.attributes();
     let mut old = None;
@@ -103,7 +143,7 @@ pub fn numbers(text: &str) -> Vec<f64> {
 }
 
 /// Reads a length. `whole` is what percentages are of.
-fn measure(text: &str, whole: f64, font_size: f64) -> Option<f64> {
+pub(crate) fn measure(text: &str, whole: f64, font_size: f64) -> Option<f64> {
     let text = text.trim();
     let end = text
         .find(|c: char| c == '%' || c.is_ascii_alphabetic() && !matches!(c, 'e' | 'E'))
@@ -128,7 +168,7 @@ fn measure(text: &str, whole: f64, font_size: f64) -> Option<f64> {
 }
 
 /// Returns a map that moves everything.
-fn shift(x: f64, y: f64) -> Matrix {
+pub(crate) fn shift(x: f64, y: f64) -> Matrix {
     Matrix {
         dx: x as f32,
         dy: y as f32,
@@ -146,7 +186,7 @@ fn scale(x: f64, y: f64) -> Matrix {
 }
 
 /// Returns the map `transform` stands for.
-fn transform(style: &Style, bounds: Option<&Rect>, view: (f64, f64)) -> Matrix {
+pub(crate) fn transform(style: &Style, bounds: Option<&Rect>, view: (f64, f64)) -> Matrix {
     if !layout::tree::is_transformed(style) {
         return Matrix::IDENTITY;
     }
@@ -225,7 +265,7 @@ fn append(outline: &mut Outline, mut other: Outline, matrix: &Matrix) {
 }
 
 /// Returns the rectangle around an outline.
-fn bounds(outline: &Outline) -> Option<Rect> {
+pub(crate) fn bounds(outline: &Outline) -> Option<Rect> {
     let (low, high) = outline.bounds()?;
     Some(Rect::new(low.x, low.y, high.x - low.x, high.y - low.y))
 }
@@ -407,7 +447,7 @@ struct Cursor {
 
 impl Painter<'_> {
     /// Returns the style of an element of a drawing.
-    fn look(&self, node: NodeRef, scope: &Scope) -> Rc<Style> {
+    pub(crate) fn look(&self, node: NodeRef, scope: &Scope) -> Rc<Style> {
         match &scope.around {
             Some(around) => self.stage.style_in(node, around),
             None => self.stage.style(node),
@@ -444,27 +484,7 @@ impl Painter<'_> {
             return;
         };
         let name = element.local.as_str();
-        if element.namespace != Namespace::Svg
-            || scope.depth > DEEPEST
-            || matches!(
-                name,
-                "defs"
-                    | "clipPath"
-                    | "mask"
-                    | "linearGradient"
-                    | "radialGradient"
-                    | "pattern"
-                    | "marker"
-                    | "symbol"
-                    | "title"
-                    | "desc"
-                    | "style"
-                    | "script"
-                    | "metadata"
-                    | "filter"
-                    | "stop"
-            )
-        {
+        if element.namespace != Namespace::Svg || !scope.is_shown(name) {
             return;
         }
         let style = self.look(node, scope);
@@ -560,7 +580,7 @@ impl Painter<'_> {
     }
 
     /// Returns what an element is cut to.
-    fn svg_clip(
+    pub(crate) fn svg_clip(
         &self,
         node: NodeRef,
         style: &Style,
@@ -725,7 +745,12 @@ impl Painter<'_> {
     }
 
     /// Returns the rectangle around an element, without its own map.
-    fn bounds_of(&self, node: NodeRef, style: &Rc<Style>, scope: &Scope) -> Option<Rect> {
+    pub(crate) fn bounds_of(
+        &self,
+        node: NodeRef,
+        style: &Rc<Style>,
+        scope: &Scope,
+    ) -> Option<Rect> {
         let element = node.as_element()?;
         if let Some(own) = outline(node, style, scope.view) {
             return bounds(&own);
@@ -1304,7 +1329,7 @@ impl Painter<'_> {
     }
 
     /// Returns the pen lines of a style are drawn with.
-    fn pen(&self, node: NodeRef, style: &Style, own: &Outline, scope: &Scope) -> Stroke {
+    pub(crate) fn pen(&self, node: NodeRef, style: &Style, own: &Outline, scope: &Scope) -> Stroke {
         let whole = scope.view.0.hypot(scope.view.1) / std::f64::consts::SQRT_2;
         let read = |value: &Value| {
             let number = value.number().or_else(|| value.resolve(whole));

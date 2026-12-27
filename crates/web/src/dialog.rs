@@ -24,9 +24,11 @@ pub enum Question {
 }
 
 /// Asks the user something. Returns the answer, or nothing for no.
-fn ask(web: &Web, kind: Question, text: &str, given: &str) -> Option<String> {
+fn ask(web: &Web, window: Obj, kind: Question, text: &str, given: &str) -> Option<String> {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    web.client.ask(kind, &text, given)
+    web.in_realm(web.realm_of_window(window), || {
+        web.client.ask(kind, &text, given)
+    })
 }
 
 /// The data of a list of texts.
@@ -94,20 +96,20 @@ pub const CLASSES: &[Class] = &[
     (
         "Window",
         &[
-            call("alert", |web, _, args| {
+            call("alert", |web, this, args| {
                 let text = args
                     .first()
                     .map_or_else(String::new, |text| web.string(*text));
-                ask(web, Question::Alert, &text, "");
+                ask(web, this, Question::Alert, &text, "");
                 Ok(Value::UNDEFINED)
             }),
-            call("confirm", |web, _, args| {
-                let answer = ask(web, Question::Confirm, &web.string(args[0]), "");
+            call("confirm", |web, this, args| {
+                let answer = ask(web, this, Question::Confirm, &web.string(args[0]), "");
                 Ok(answer.is_some().into())
             }),
-            call("prompt", |web, _, args| {
+            call("prompt", |web, this, args| {
                 let given = web.string(args[1]);
-                let answer = ask(web, Question::Prompt, &web.string(args[0]), &given);
+                let answer = ask(web, this, Question::Prompt, &web.string(args[0]), &given);
                 Ok(web.optional(answer.as_deref()))
             }),
             call("print", |web, this, _| {

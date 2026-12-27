@@ -10,6 +10,7 @@ pub mod bind;
 pub mod boxes;
 pub mod canvas;
 pub mod caret;
+pub mod changes;
 pub mod clone;
 pub mod coding;
 pub mod collection;
@@ -64,6 +65,7 @@ pub mod script;
 pub mod select;
 pub mod selection;
 pub mod shadow;
+pub mod shapes;
 pub mod shared;
 pub mod sheets;
 pub mod shot;
@@ -129,6 +131,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     cssom::CLASSES,
     custom::CLASSES,
     observer::CLASSES,
+    shapes::CLASSES,
     sight::CLASSES,
     xpath::CLASSES,
     range::CLASSES,

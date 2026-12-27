@@ -76,8 +76,24 @@ impl Web {
         host_of(focus.0).map(Place::Content)
     }
 
+    /// Asks a page whether an element that can be edited may be changed. If so,
+    /// notes how it is now.
+    fn may_change(&self, host: NodeRef, kind: &str, data: Option<&str>) -> bool {
+        let may = self.tell_input(host, true, kind, data);
+        if may {
+            self.note_change(host, kind == "insertText");
+        }
+        may
+    }
+
     /// Asks a page whether its text may be changed, or tells it that it was.
-    fn tell_input(&self, node: NodeRef, is_before: bool, kind: &str, data: Option<&str>) -> bool {
+    pub fn tell_input(
+        &self,
+        node: NodeRef,
+        is_before: bool,
+        kind: &str,
+        data: Option<&str>,
+    ) -> bool {
         self.in_realm(self.realm_for(node), || {
             let fields = [
                 ("view", self.realm().this()),
@@ -179,7 +195,7 @@ impl Web {
                 self.change_control(node, (start, end), text, kind, Some(text))
             }
             Some(Place::Content(host)) => {
-                if !self.tell_input(host, true, kind, Some(text)) {
+                if !self.may_change(host, kind, Some(text)) {
                     return false;
                 }
                 for (at, line) in text.replace("\r\n", "\n").split('\n').enumerate() {
@@ -187,6 +203,9 @@ impl Web {
                         self.break_line(document, host, true);
                     }
                     self.put_text(document, host, line);
+                }
+                if kind == "insertText" {
+                    self.note_typed(host);
                 }
                 self.tell_input(host, false, kind, Some(text));
                 true
@@ -424,7 +443,7 @@ impl Web {
                 } else {
                     "insertParagraph"
                 };
-                if !self.tell_input(host, true, kind, None) {
+                if !self.may_change(host, kind, None) {
                     return false;
                 }
                 self.break_line(document, host, !is_soft);
@@ -464,7 +483,7 @@ impl Web {
                 start != end && self.change_control(node, (start, end), "", kind, None)
             }
             Some(Place::Content(host)) => {
-                if !self.tell_input(host, true, kind, None) {
+                if !self.may_change(host, kind, None) {
                     return false;
                 }
                 self.erase_content(document, host, forward, unit);
@@ -631,7 +650,7 @@ impl Web {
                     self.change_control(node, (start, end), "", "deleteByCut", None);
                 }
                 Some(Place::Content(host)) => {
-                    if self.tell_input(host, true, "deleteByCut", None) {
+                    if self.may_change(host, "deleteByCut", None) {
                         self.erase_content(document, host, false, Unit::Letter);
                         self.tell_input(host, false, "deleteByCut", None);
                     }
@@ -721,8 +740,14 @@ pub fn can_run(web: &Web, document: NodeRef, name: &str) -> bool {
         "selectall" | "unselect" => true,
         "copy" => !web.selected_text(document).is_empty(),
         "cut" => place.is_some() && !web.selected_text(document).is_empty(),
-        "undo" | "redo" => matches!(place, Some(Place::Control(node))
-            if !web.info(node).undo.borrow().is_empty() || !web.info(node).redo.borrow().is_empty()),
+        "undo" | "redo" => match place {
+            Some(Place::Control(node)) => {
+                let own = web.info(node);
+                !own.undo.borrow().is_empty() || !own.redo.borrow().is_empty()
+            }
+            Some(Place::Content(host)) => web.has_changes(host),
+            None => false,
+        },
         name => knows(name) && place.is_some(),
     }
 }
@@ -755,10 +780,7 @@ pub fn run_command(web: &Web, document: NodeRef, name: &str, value: &str) -> boo
         "cut" => return web.copy(document, true),
         "paste" => return web.paste(document),
         "undo" | "redo" => {
-            let Some(Place::Control(node)) = web.editing_place(document) else {
-                return false;
-            };
-            return web.undo_control(node, name == "redo");
+            return undo(web, document, name == "redo");
         }
         "inserttext" => return web.type_text(document, value, "insertText"),
         "insertparagraph" => return web.type_line(document, false),
@@ -783,7 +805,7 @@ fn insert_html(web: &Web, document: NodeRef, source: &str) -> bool {
     let Some(Place::Content(host)) = web.editing_place(document) else {
         return web.type_text(document, source, "insertText");
     };
-    if !web.tell_input(host, true, "insertHTML", None) {
+    if !web.may_change(host, "insertHTML", None) {
         return false;
     }
     let at = web.cut_selected(document, host);
@@ -816,6 +838,7 @@ fn wrap(web: &Web, document: NodeRef, tag: dom::Atom, address: Option<&str>) -> 
         Ordering::Greater => (focus, anchor),
         _ => (anchor, focus),
     };
+    web.note_change(host, false);
     let around = web.in_realm(web.realm_for(document), || web.new_range(start, end));
     let Ok(contents) = crate::range::copy_contents(web, range(&around), true) else {
         return false;
@@ -837,6 +860,7 @@ fn wrap(web: &Web, document: NodeRef, tag: dom::Atom, address: Option<&str>) -> 
 pub fn undo(web: &Web, document: NodeRef, again: bool) -> bool {
     match web.editing_place(document) {
         Some(Place::Control(node)) => web.undo_control(node, again),
-        _ => false,
+        Some(Place::Content(host)) => web.undo_content(host, again),
+        None => false,
     }
 }

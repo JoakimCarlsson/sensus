@@ -410,16 +410,7 @@ impl Engine<'_> {
             Some(rows) => frame.start() + rows + frame.end(),
             None => end + frame.end(),
         };
-        let mut size = self.block_size(id, space, &frame, inline, content);
-        if self.tree.is_quirky
-            && own.is(flag::ROOT | flag::BODY)
-            && !own.is(flag::OUT | flag::FLOATS)
-            && let Some(height) = space.height
-            && own.style.get(Property::HEIGHT).is(Word::AUTO)
-        {
-            let margins = self.plain_margins(id, axes, space.base);
-            size = size.max(height - margins.block());
-        }
+        let size = self.block_size(id, space, &frame, inline, content);
         let free = size - content;
         let line = filling.placed.iter().find_map(|placed| match &placed.what {
             What::Fragment(own, true) => own.baseline.map(|own| placed.start + own),

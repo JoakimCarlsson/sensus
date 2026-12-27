@@ -932,6 +932,14 @@ impl View {
         })
     }
 
+    /// Returns where a place in the window is in a spot that is somewhere.
+    pub fn point_in(place: &Place, x: f64, y: f64) -> Option<(f64, f64)> {
+        match &place.map {
+            None => Some((x - place.x, y - place.y)),
+            Some(_) => back_to_plane(&place.matrix().inverse()?, x, y),
+        }
+    }
+
     /// Returns the nodes at a place in the window, the one in front first.
     pub fn nodes_at(&self, page: &dyn Page, x: f64, y: f64) -> Vec<NodeRef> {
         let places = self.places(page);
@@ -939,25 +947,26 @@ impl View {
         let mut found: Vec<NodeRef> = Vec::new();
         let hits = |number: u32, rect: [f64; 4], corners: Option<&Fragment>| {
             let place = &places[number as usize];
-            let (own_x, own_y) = match &place.map {
-                None => (x - place.x, y - place.y),
-                Some(_) => match place.matrix().inverse() {
-                    Some(back) => {
-                        let Some(point) = back_to_plane(&back, x, y) else {
-                            return false;
-                        };
-                        point
-                    }
-                    None => return false,
-                },
+            let Some((own_x, own_y)) = Self::point_in(place, x, y) else {
+                return false;
             };
-            let is_in = own_x >= rect[0]
-                && own_x < rect[0] + rect[2]
-                && own_y >= rect[1]
-                && own_y < rect[1] + rect[3];
+            let (right, bottom) = (rect[0] + rect[2], rect[1] + rect[3]);
+            let is_in = if place.map.is_none() {
+                let (left, top) = (x.floor() - place.x, y.floor() - place.y);
+                rect[2] > 0.0
+                    && rect[3] > 0.0
+                    && rect[0] < left + 1.0
+                    && right > left
+                    && rect[1] < top + 1.0
+                    && bottom > top
+            } else {
+                own_x >= rect[0] && own_x < right && own_y >= rect[1] && own_y < bottom
+            };
             is_in
                 && corners.is_none_or(|fragment| {
-                    crate::shape::is_in_corners(self, fragment, own_x, own_y)
+                    let x = own_x.clamp(rect[0], right);
+                    let y = own_y.clamp(rect[1], bottom);
+                    crate::shape::is_in_corners(self, fragment, x, y)
                 })
         };
         for step in self.steps() {
@@ -985,7 +994,10 @@ impl View {
                         continue;
                     }
                     let node = if is_text {
-                        self.element_of(fragment.id)
+                        let around = own.node.and_then(|text| text.parent());
+                        around
+                            .filter(|node| node.as_element().is_some())
+                            .or_else(|| self.element_of(fragment.id))
                     } else {
                         own.node.filter(|node| node.as_element().is_some())
                     };

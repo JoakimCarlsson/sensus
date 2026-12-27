@@ -10,6 +10,7 @@ mod painter;
 pub mod plane;
 pub mod svg;
 mod text;
+pub mod trace;
 
 use dom::NodeRef;
 use layout::View;
