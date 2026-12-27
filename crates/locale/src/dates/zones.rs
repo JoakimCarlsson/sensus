@@ -34,6 +34,9 @@ fn known(name: &str) -> Option<(&'static str, &'static str)> {
 /// Returns the group of zones with the same names that a zone belongs to at a
 /// second.
 fn group(name: &str, second: i64) -> Option<&'static str> {
+    if second < 0 {
+        return None;
+    }
     let mut spans = find("meta", name)?.split('\t');
     spans.find_map(|span| match span.split_once(' ') {
         Some((group, until)) => {
@@ -70,9 +73,9 @@ impl ZoneNames {
         }
     }
 
-    /// Writes an offset in seconds, such as `GMT+5:30`.
-    fn offset(&self, seconds: i64, is_long: bool) -> String {
-        if seconds == 0 {
+    /// Writes an offset in seconds, such as `GMT+5:30`, for a letter of a pattern.
+    fn offset(&self, seconds: i64, letter: char, is_long: bool) -> String {
+        if seconds == 0 && letter == 'z' {
             return self.table.get("zero").unwrap_or("GMT").to_owned();
         }
         let formats = self.table.get("hour").unwrap_or("+HH:mm;-HH:mm");
@@ -135,7 +138,7 @@ impl ZoneNames {
     pub(super) fn name(&self, zone: &TimeZone, second: i64, letter: char, count: usize) -> String {
         let is_long = count >= 4;
         let offset = zone.offset_at(i128::from(second) * 1_000_000_000) / 1_000_000_000;
-        let by_offset = || self.offset(offset, is_long);
+        let by_offset = || self.offset(offset, letter, is_long);
         let TimeZone::Named(own) = zone else {
             return by_offset();
         };
@@ -153,8 +156,8 @@ impl ZoneNames {
             self.get(name, group, width, kind)
         } else {
             let changes = is_summer || own.at(second - NEAR).is_dst || own.at(second + NEAR).is_dst;
-            let standard = || self.get(name, group, width, "standard");
-            let generic = || self.get(name, group, width, "generic");
+            let named = |kind| self.get(name, Some(group?), width, kind);
+            let (standard, generic) = (|| named("standard"), || named("generic"));
             let usual = if changes { None } else { standard() };
             usual.or_else(generic).or_else(|| self.place(code, name))
         };

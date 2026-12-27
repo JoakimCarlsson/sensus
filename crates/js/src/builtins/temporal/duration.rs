@@ -1,5 +1,6 @@
 //! `Temporal.Duration`.
 
+use super::super::intl::duration_to_locale;
 use super::options::{Group, Precision, UnitOption};
 use super::{Getters, Slot, slot};
 use crate::object::Obj;
@@ -21,7 +22,7 @@ impl Vm {
     }
 
     /// Returns the duration a value stands for.
-    pub(super) fn to_duration(&self, value: Value) -> Result<Duration> {
+    pub(in crate::builtins) fn to_duration(&self, value: Value) -> Result<Duration> {
         if let Some(Slot::Duration(duration)) = slot(value) {
             return Ok(duration);
         }
@@ -231,6 +232,11 @@ fn to_json(vm: &Vm, args: &Args) -> Result {
     Ok(vm.text(&duration.to_string()))
 }
 
+/// `Temporal.Duration.prototype.toLocaleString`
+fn to_locale_string(vm: &Vm, args: &Args) -> Result {
+    duration_to_locale(vm, args, &vm.this_duration(args)?)
+}
+
 /// Returns a part of the duration a getter was called on.
 fn part<const UNIT: usize>(vm: &Vm, args: &Args) -> Result {
     Ok(Value::number(vm.this_duration(args)?.0[UNIT]))
@@ -270,7 +276,7 @@ pub(super) fn install(vm: &Vm, space: Obj) {
             ("round", 1, round),
             ("subtract", 1, subtract),
             ("toJSON", 0, to_json),
-            ("toLocaleString", 0, to_json),
+            ("toLocaleString", 0, to_locale_string),
             ("toString", 0, to_string),
             ("total", 1, total),
             ("with", 1, with),

@@ -192,6 +192,24 @@ impl Skeleton {
         found
     }
 
+    /// Returns the fields as ranges use them: numbers have no width, and offsets
+    /// are left out.
+    pub(super) fn plain(&self) -> Skeleton {
+        let mut found = self.clone();
+        for (letter, count) in found.fields.iter_mut().flatten() {
+            if matches!(letter, 'M' | 'L') && *count < 3 || matches!(letter, 'd' | 'm' | 's') {
+                *count = 1;
+            }
+            if matches!(letter, 'h' | 'H' | 'k' | 'K' | 'B' | 'z') {
+                *count = 1;
+            }
+        }
+        if matches!(found.fields[ZONE], Some(('O', _))) {
+            found.fields[ZONE] = None;
+        }
+        found
+    }
+
     /// Returns the bits of the kinds there are.
     pub(super) fn mask(&self) -> u32 {
         let kinds = self.fields.iter().enumerate();
@@ -354,7 +372,7 @@ impl Generator {
                     (wanted, own) => distance += (wanted - own).abs(),
                 }
             }
-            if distance < least {
+            if distance <= least {
                 least = distance;
                 best = Some((entry, missing, has_extra));
             }
@@ -480,7 +498,7 @@ pub(super) fn interval_distance(wanted: &Skeleton, own: &Skeleton) -> Option<usi
         match (wanted.fields[kind], own.fields[kind]) {
             (None, None) => {}
             (Some((one, width)), Some((two, own))) => {
-                if kind == HOUR && one != two {
+                if kind == HOUR && one != two || kind == MONTH && width == 5 && own != 5 {
                     return None;
                 }
                 let is_same = kind != MONTH || (width < 3) == (own < 3);
@@ -506,10 +524,12 @@ pub(super) fn widen(pattern: &str, wanted: &Skeleton, own: &Skeleton) -> Vec<Pie
             } else {
                 (wide, usual)
             };
-            if *count == usual && wide > usual || kind == WEEKDAY && *count < 4 && wide > 3 {
+            if kind != ZONE && *count == usual && wide > usual
+                || kind == WEEKDAY && *count < 4 && wide > 3
+            {
                 *count = wide;
             }
-            if matches!(kind, ZONE | PERIOD) {
+            if matches!(kind, ZONE | PERIOD) || name == 'r' {
                 *letter = name;
             }
         }

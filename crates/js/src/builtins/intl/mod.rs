@@ -3,6 +3,7 @@
 mod case;
 mod collator;
 mod date;
+mod duration;
 mod locale;
 mod names;
 mod number;
@@ -11,6 +12,7 @@ mod segment;
 mod words;
 
 pub(super) use date::{Fields, temporal_to_locale};
+pub(super) use duration::duration_to_locale;
 
 use crate::object::{Obj, Object};
 use crate::shape::Attributes;
@@ -384,6 +386,7 @@ pub(super) fn install(vm: &Vm) {
     locale::install(vm, space);
     number::install(vm, space);
     date::install(vm, space);
+    duration::install(vm, space);
     plural::install(vm, space);
     collator::install(vm, space);
     words::install(vm, space);

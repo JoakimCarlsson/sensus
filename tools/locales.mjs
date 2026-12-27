@@ -64,6 +64,13 @@ const WIDTHS = { abbreviated: "a", wide: "w", narrow: "n", short: "s" };
 const DAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 const LENGTHS = ["full", "long", "medium", "short"];
 
+/** The symbols of CLDR's root that the packages leave out. All languages share
+ * them unless they have their own. */
+const ROOT_SYMBOLS = {
+  arab: { decimal: "\u066b", group: "\u066c", percent: "\u066a\u061c", plus: "\u061c+", minus: "\u061c-", exponent: "\u0623\u0633", mille: "\u0609" },
+  arabext: { decimal: "\u066b", group: "\u066c", percent: "\u066a", plus: "\u200e+\u200e", minus: "\u200e-\u200e", exponent: "\u00d7\u06f1\u06f0^", mille: "\u0609" },
+};
+
 /** Collects how numbers are written. */
 const numbers = (tag, out) => {
   const all = about("numbers", tag, "numbers")?.numbers;
@@ -86,6 +93,7 @@ const numbers = (tag, out) => {
     currencyDecimal: "decimal/currency",
     currencyGroup: "group/currency",
   };
+  for (const [system, symbols] of Object.entries(ROOT_SYMBOLS)) each(symbols, (key, value) => (out[`${system}/${key}`] = value));
   for (const [name, part] of Object.entries(all)) {
     const [, kind, system] = name.match(/^(\w+?)-numberSystem-(\w+)$/) ?? [];
     if (kind === "symbols") {
@@ -231,7 +239,8 @@ const otherDates = (tag, out) => {
     for (const [key, value] of Object.entries(own)) {
       const generic = out[`generic/${key.slice(name.length + 1)}`];
       const isRecent = !key.includes("/era/") || name !== "japanese" || Number(key.split("/").pop()) >= 232;
-      if (value !== generic && isRecent) out[key] = value;
+      const isMoon = name === "chinese" || name === "dangi";
+      if ((isMoon || value !== generic) && isRecent) out[key] = value;
     }
   }
 };

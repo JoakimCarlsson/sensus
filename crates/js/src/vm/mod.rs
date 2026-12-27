@@ -167,6 +167,7 @@ protos! {
     Locale,
     NumberFormat,
     DateTimeFormat,
+    DurationFormat,
     PluralRules,
     Collator,
     ListFormat,

@@ -148,6 +148,7 @@ const PARTS: [Part; 8] = [
             Proto::Locale,
             Proto::NumberFormat,
             Proto::DateTimeFormat,
+            Proto::DurationFormat,
             Proto::PluralRules,
             Proto::Collator,
             Proto::ListFormat,

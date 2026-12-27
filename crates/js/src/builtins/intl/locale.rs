@@ -204,7 +204,7 @@ fn get_time_zones(vm: &Vm, args: &Args) -> Result {
         return Ok(Value::UNDEFINED);
     };
     let region = region.to_ascii_lowercase();
-    let lines = shared("zones").lines();
+    let lines = shared("zone/ids").lines();
     let names = lines.filter_map(|line| {
         let (id, names) = line.split_once('\t')?;
         let is_there = id.len() == 5 && id.starts_with(&region);

@@ -3,9 +3,9 @@
 mod skeleton;
 mod zones;
 
-use crate::data::{Table, find, shared};
+use crate::data::{Table, find};
 use crate::negotiate::folder;
-use crate::number::figures;
+use crate::number::{figures, symbol};
 use crate::part::{Part, push};
 use crate::tag::Tag;
 use skeleton::{
@@ -97,6 +97,12 @@ fn data_name(calendar: Calendar) -> Option<&'static str> {
     })
 }
 
+/// Reports whether a calendar follows the moon and has patterns of its own for
+/// everything.
+fn is_moon(name: &str) -> bool {
+    matches!(name, "chinese" | "dangi")
+}
+
 /// The entries for how dates of a calendar are written.
 struct Data {
     /// Those of the Gregorian calendar, which hold for others too.
@@ -110,7 +116,8 @@ impl Data {
     fn get(&self, key: &str) -> Option<&str> {
         let own = self.own.as_ref().and_then(|(table, name)| {
             let own = table.get(&format!("{name}/{key}"));
-            own.or_else(|| table.get(&format!("generic/{key}")))
+            let generic = || table.get(&format!("generic/{key}"));
+            own.or_else(|| if is_moon(name) { None } else { generic() })
         });
         own.or_else(|| self.table.get(key))
     }
@@ -130,10 +137,9 @@ impl Data {
         let Some((table, name)) = &self.own else {
             return self.table.under(prefix).map(copy).collect();
         };
-        let mut found: Vec<_> = table
-            .under(&format!("generic/{prefix}"))
-            .map(copy)
-            .collect();
+        let general = format!("generic/{prefix}");
+        let generic = table.under(&general);
+        let mut found: Vec<_> = generic.filter(|_| !is_moon(name)).map(copy).collect();
         found.extend(table.under(&format!("{name}/{prefix}")).map(copy));
         found
     }
@@ -229,7 +235,17 @@ fn hebrew(number: u32) -> String {
     }
     match letters.pop() {
         Some(last) if letters.is_empty() => format!("{last}׳"),
-        Some(last) => format!("{letters}״{last}"),
+        Some(last) => {
+            let last = match last {
+                'כ' => 'ך',
+                'מ' => 'ם',
+                'נ' => 'ן',
+                'פ' => 'ף',
+                'צ' => 'ץ',
+                other => other,
+            };
+            format!("{letters}״{last}")
+        }
         None => letters,
     }
 }
@@ -343,10 +359,7 @@ impl DateFormatter {
         cycle: Cycle,
     ) -> DateFormatter {
         let folder = folder(tag);
-        let numbers = Table::load("numbers", &folder);
-        let decimal = numbers
-            .get(&format!("{system}/decimal"))
-            .or_else(|| numbers.get("latn/decimal"));
+        let decimal = symbol(tag, system, "decimal");
         DateFormatter {
             data: Data {
                 table: Table::load("dates", &folder),
@@ -354,7 +367,7 @@ impl DateFormatter {
             },
             words: Table::load("words", &folder),
             figures: figures(system).unwrap_or_else(|| ('0'..='9').collect()),
-            decimal: decimal.unwrap_or(".").to_owned(),
+            decimal: decimal.unwrap_or_else(|| ".".into()),
             tag: tag.clone(),
             calendar,
             zone,
@@ -723,7 +736,10 @@ impl DateFormatter {
             Change::Second => skeleton.get('s').is_some(),
             Change::Fraction(places) => places > 0,
             Change::Minute => skeleton.get('m').is_some() || skeleton.get('s').is_some(),
-            _ => true,
+            Change::Half | Change::Hour => !skeleton.only("hms").is_empty(),
+            Change::Day => !skeleton.only("Edhms").is_empty(),
+            Change::Month => !skeleton.only("MEdhms").is_empty(),
+            Change::Era | Change::Year => true,
         }
     }
 
@@ -734,8 +750,13 @@ impl DateFormatter {
         if let Some((_, count)) = wanted.get('h') {
             wanted.set(if self.cycle.is_half() { 'h' } else { 'H' }, count);
         }
-        if let Some((_, count)) = wanted.get('v') {
-            wanted.set('v', count);
+        let is_moon = self
+            .data
+            .own
+            .as_ref()
+            .is_some_and(|(_, name)| is_moon(name));
+        if is_moon && let Some((_, count)) = wanted.get('y') {
+            wanted.set('r', count);
         }
         let is_plain_half = wanted.get('a').is_some_and(|(letter, _)| letter == 'a');
         if is_plain_half || !self.cycle.is_half() {
@@ -811,35 +832,40 @@ impl DateFormatter {
         let Some(change) = change.filter(|change| Self::shows(&skeleton, *change)) else {
             return self.format(pattern, one);
         };
+        let skeleton = skeleton.plain();
+        let (original, pattern) = (pattern, &self.pattern(&skeleton));
         let (date, time) = (skeleton.masked(DATE_KINDS), skeleton.masked(TIME_KINDS));
         if change <= Change::Day {
             let mut wider = skeleton.clone();
+            if time.is_empty() {
+                if let Some(found) = self.interval(&date, change) {
+                    return self.write_interval(pattern, &found, one, two);
+                }
+                let is_open = date.get('E').is_none() && date.get('y').is_none();
+                if is_open && change <= Change::Month && date.get('M').is_none() {
+                    wider.set('M', 1);
+                }
+                if is_open && change <= Change::Year {
+                    wider.set('y', 1);
+                }
+                let found = self.interval(&wider, change);
+                return match found.filter(|_| wider != skeleton) {
+                    Some(found) => self.write_interval(pattern, &found, one, two),
+                    None => self.both(pattern, one, two),
+                };
+            }
             let fields = [
                 ('d', Change::Day),
                 ('M', Change::Month),
                 ('y', Change::Year),
             ];
-            if date.is_empty() {
-                fields.iter().for_each(|(letter, _)| wider.set(*letter, 1));
-                return self.both(&self.pattern(&wider), one, two);
-            }
-            if time.is_empty()
-                && let Some(found) = self.interval(&date, change)
-            {
-                return self.write_interval(pattern, &found, one, two);
-            }
             for (letter, own) in fields {
-                if change <= own && wider.get(letter).is_none() {
+                if (change <= own || date.is_empty()) && wider.get(letter).is_none() {
                     wider.set(letter, 1);
                 }
             }
             if wider == skeleton {
-                return self.both(pattern, one, two);
-            }
-            if time.is_empty()
-                && let Some(found) = self.interval(&wider, change)
-            {
-                return self.write_interval(pattern, &found, one, two);
+                return self.both(original, one, two);
             }
             return self.both(&self.pattern(&wider), one, two);
         }
@@ -861,7 +887,8 @@ impl DateFormatter {
 
     /// Puts the date before or after a range of times.
     fn join(&self, date: &Skeleton, times: &[Part], moment: &Moment) -> Vec<Part> {
-        let glue = self.glue("medium").replace('\'', "");
+        let glue = self.data.get("both/medium").unwrap_or("{1} {0}");
+        let glue = glue.replace('\'', "");
         let date = self.pattern(date);
         crate::part::fill(&glue, |at| {
             if at == 0 {
@@ -871,9 +898,4 @@ impl DateFormatter {
             }
         })
     }
-}
-
-/// Returns the names of all calendars that dates can be written in.
-pub fn calendars() -> impl Iterator<Item = &'static str> {
-    shared("values/calendar").lines()
 }

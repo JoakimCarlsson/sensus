@@ -323,6 +323,14 @@ pub fn native_system(tag: &Tag) -> Option<String> {
     table.get("system/native").map(str::to_owned)
 }
 
+/// Returns a symbol of a numbering system in a language, such as `decimal`.
+pub fn symbol(tag: &Tag, system: &str, key: &str) -> Option<String> {
+    let table = Table::load("numbers", &folder(tag));
+    let own = table.get(&format!("{system}/{key}"));
+    let found = own.or_else(|| table.get(&format!("latn/{key}")));
+    found.map(str::to_owned)
+}
+
 /// Returns the digits after the point that amounts of a currency have.
 pub fn currency_digits(code: &str) -> usize {
     let digits = find("fractions", code).or_else(|| find("fractions", "DEFAULT"));
