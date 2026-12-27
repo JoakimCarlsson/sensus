@@ -47,6 +47,18 @@ impl<T: Display> Display for Condition<T> {
 }
 
 impl<T> Condition<T> {
+    /// Reports whether all of it is known, given what that is for tests.
+    pub fn is_known(&self, test: &dyn Fn(&T) -> bool) -> bool {
+        match self {
+            Condition::Test(inner) => test(inner),
+            Condition::Not(inner) | Condition::Group(inner) => inner.is_known(test),
+            Condition::And(list) | Condition::Or(list) => {
+                list.iter().all(|part| part.is_known(test))
+            }
+            Condition::Unknown(_) => false,
+        }
+    }
+
     /// Works out whether it holds, where nothing is known about some tests.
     pub fn holds(&self, test: &dyn Fn(&T) -> Option<bool>) -> Option<bool> {
         match self {
@@ -82,7 +94,7 @@ impl<T> Condition<T> {
 
 /// Reads a single test, up to but not beyond its last token. It is given the
 /// tokens at the opening parenthesis or function.
-pub type ReadTest<T> = dyn Fn(&mut Input) -> Option<T>;
+pub type ReadTest<'a, T> = dyn Fn(&mut Input) -> Option<T> + 'a;
 
 /// How deep conditions can be.
 const MOST_DEPTH: usize = 64;
@@ -99,7 +111,7 @@ fn eat(input: &mut Input, word: &str) -> bool {
 }
 
 /// Reads a condition. `or` is only allowed if `has_or` is set.
-pub fn read<T>(input: &mut Input, has_or: bool, test: &ReadTest<T>) -> Option<Condition<T>> {
+pub fn read<T>(input: &mut Input, has_or: bool, test: &ReadTest<'_, T>) -> Option<Condition<T>> {
     read_deep(input, has_or, test, 0)
 }
 
@@ -107,7 +119,7 @@ pub fn read<T>(input: &mut Input, has_or: bool, test: &ReadTest<T>) -> Option<Co
 fn read_deep<T>(
     input: &mut Input,
     has_or: bool,
-    test: &ReadTest<T>,
+    test: &ReadTest<'_, T>,
     depth: usize,
 ) -> Option<Condition<T>> {
     if depth > MOST_DEPTH {
@@ -139,7 +151,7 @@ fn read_deep<T>(
 }
 
 /// Reads a test or a condition in parentheses.
-fn read_part<T>(input: &mut Input, test: &ReadTest<T>, depth: usize) -> Option<Condition<T>> {
+fn read_part<T>(input: &mut Input, test: &ReadTest<'_, T>, depth: usize) -> Option<Condition<T>> {
     input.skip_space();
     let mark = input.mark();
     let start = input.offset();

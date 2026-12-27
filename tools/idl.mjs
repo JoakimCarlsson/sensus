@@ -69,6 +69,20 @@ partial interface ShadowRoot {
 };
 partial interface Navigator {
   readonly attribute boolean webdriver;
+};
+dictionary SnapEventInit : EventInit {
+  Node? snapTargetBlock = null;
+  Node? snapTargetInline = null;
+};
+[Exposed=Window]
+interface SnapEvent : Event {
+  constructor(DOMString type, optional SnapEventInit eventInitDict = {});
+  readonly attribute Node? snapTargetBlock;
+  readonly attribute Node? snapTargetInline;
+};
+partial interface mixin GlobalEventHandlers {
+  attribute EventHandler onscrollsnapchange;
+  attribute EventHandler onscrollsnapchanging;
 };`;
 
 for (const spec of [...SPECS, "extras"]) {

@@ -74,6 +74,7 @@ pub mod shared;
 pub mod sheets;
 pub mod shot;
 pub mod sight;
+pub mod snap;
 pub mod state;
 pub mod storage;
 pub mod streams;

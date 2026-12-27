@@ -6,7 +6,7 @@ use crate::property::Property;
 use crate::shorthand;
 use crate::value::{Raw, Value, write_name};
 use dom::Atom;
-use std::cell::{Ref, RefCell, RefMut};
+use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -375,6 +375,8 @@ pub struct LazyBlock {
     block: RefCell<Block>,
     /// Whether they are those of a keyframe, which takes fewer of them.
     is_keyframe: bool,
+    /// What its values depend on, once somebody asked.
+    units: Cell<Option<u8>>,
 }
 
 /// The source of a style sheet.
@@ -405,6 +407,7 @@ impl LazyBlock {
             source: RefCell::new(Some((source, range))),
             block: RefCell::default(),
             is_keyframe: false,
+            units: Cell::new(None),
         }
     }
 
@@ -445,9 +448,30 @@ impl LazyBlock {
         self.block.borrow()
     }
 
+    /// Returns what the values depend on, as the bits of [`units`].
+    pub fn units(&self) -> u8 {
+        let known = self.units.get().unwrap_or_else(|| {
+            let mut found = 0;
+            for declaration in &self.get().list {
+                let own = units::of(&declaration.value);
+                if matches!(declaration.target, Target::Custom(_)) {
+                    units::note(own);
+                }
+                found |= own;
+            }
+            self.units.set(Some(found));
+            found
+        });
+        match known & units::CUSTOM {
+            0 => known,
+            _ => known | units::noted(),
+        }
+    }
+
     /// Returns the declarations to change them.
     pub fn get_mut(&self) -> RefMut<'_, Block> {
         self.load();
+        self.units.set(None);
         self.block.borrow_mut()
     }
 }
@@ -458,6 +482,81 @@ impl From<Block> for LazyBlock {
             source: RefCell::default(),
             block: RefCell::new(block),
             is_keyframe: false,
+            units: Cell::new(None),
+        }
+    }
+}
+
+/// What values can depend on besides the size of the font.
+pub mod units {
+    use crate::token::Token;
+    use crate::value::{Unit, Value};
+    use std::cell::Cell;
+
+    /// The size of containers.
+    pub const CONTAINER: u8 = 1;
+    /// The letters of the font and the height of lines.
+    pub const FONT: u8 = 2;
+    /// Properties of the page.
+    pub const CUSTOM: u8 = 4;
+
+    thread_local! {
+        static NOTED: Cell<u8> = const { Cell::new(0) };
+    }
+
+    /// Notes what a property of a page depends on.
+    pub(super) fn note(bits: u8) {
+        NOTED.set(NOTED.get() | bits);
+    }
+
+    /// Returns what properties of pages depended on so far.
+    pub(super) fn noted() -> u8 {
+        NOTED.get()
+    }
+
+    /// Returns what a number with a unit depends on.
+    fn of_unit(unit: Unit) -> u8 {
+        match unit {
+            Unit::Cqw | Unit::Cqh | Unit::Cqi | Unit::Cqb | Unit::Cqmin | Unit::Cqmax => CONTAINER,
+            Unit::Ex
+            | Unit::Rex
+            | Unit::Ch
+            | Unit::Rch
+            | Unit::Cap
+            | Unit::Rcap
+            | Unit::Ic
+            | Unit::Ric
+            | Unit::Lh
+            | Unit::Rlh => FONT,
+            _ => 0,
+        }
+    }
+
+    /// Returns what a value depends on.
+    pub fn of(value: &Value) -> u8 {
+        match value {
+            Value::Size(_, unit) => of_unit(*unit),
+            Value::List(items) => items.iter().fold(0, |all, item| all | of(item)),
+            Value::Function(function) => function.items.iter().fold(0, |all, item| all | of(item)),
+            Value::Calc(calc) => {
+                let found = Cell::new(0);
+                let _ = calc.map(&|leaf| {
+                    found.set(found.get() | of(leaf));
+                    leaf.clone()
+                });
+                found.get()
+            }
+            Value::Raw(raw) | Value::Part(_, raw) => {
+                let pieces = crate::parse::split(&raw.text);
+                pieces.iter().fold(0, |all, piece| {
+                    all | match &piece.token {
+                        Token::Dimension(_, _, unit) => Unit::find(unit).map_or(0, of_unit),
+                        Token::Function(_) => CUSTOM,
+                        _ => 0,
+                    }
+                })
+            }
+            _ => 0,
         }
     }
 }

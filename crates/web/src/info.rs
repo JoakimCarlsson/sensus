@@ -143,6 +143,8 @@ pub struct ElementInfo {
     pub window: Cell<Option<Obj>>,
     /// How far the content is scrolled.
     pub scroll: Cell<(f64, f64)>,
+    /// The sides it was scrolled towards last, clockwise from the top.
+    pub scrolled_to: Cell<[bool; 4]>,
     /// How often the content of the element was asked for.
     pub ticket: Cell<u32>,
     /// The style sheet of the element.

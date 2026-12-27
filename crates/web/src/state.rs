@@ -1,6 +1,7 @@
 //! States of elements that selectors ask for.
 
 use crate::info::info;
+use crate::sheets::Seen;
 use crate::web::Web;
 use css::block::LazyBlock;
 use css::cascade::PseudoKey;
@@ -13,6 +14,8 @@ use std::rc::Rc;
 pub struct Live<'w> {
     /// The engine.
     pub web: &'w Web,
+    /// The document whose fonts styles use.
+    pub document: NodeRef,
     /// Whether animations are left out.
     pub is_calm: bool,
 }
@@ -84,6 +87,25 @@ impl Environment for Live<'_> {
         self.web.inline_block(node)
     }
 
+    fn fonts(&self, style: &Style) -> css::style::FontSizes {
+        let book = crate::document::info(self.document).and_then(|info| {
+            let scope = self.web.scope_of(info.global.get()?)?;
+            Some(scope.book.clone())
+        });
+        match book {
+            Some(book) => book.set(&Rc::new(style.clone())).sizes(),
+            None => css::style::FontSizes::guess(style.font_size()),
+        }
+    }
+
+    fn container_size(&self, node: NodeRef) -> Option<(f64, f64)> {
+        self.seen(node).map(|seen| seen.size)
+    }
+
+    fn scroll_state(&self, node: NodeRef) -> Option<css::container::ScrollState> {
+        self.seen(node).map(|seen| seen.scroll)
+    }
+
     fn is_moving(&self, node: NodeRef, pseudo: Option<PseudoKey>) -> bool {
         !self.is_calm && self.web.is_moving(node, pseudo)
     }
@@ -101,11 +123,21 @@ impl Environment for Live<'_> {
 
 impl<'w> Live<'w> {
     /// Answers for pages as they are shown.
-    pub fn new(web: &'w Web) -> Live<'w> {
+    pub fn new(web: &'w Web, node: NodeRef) -> Live<'w> {
         Live {
             web,
+            document: node.owner(),
             is_calm: false,
         }
+    }
+
+    /// Returns how a container was laid out.
+    fn seen(&self, node: NodeRef) -> Option<Seen> {
+        let info = crate::document::info(node.owner())?;
+        let looks = info.looks.borrow().clone()?;
+        looks.asks.set(true);
+        let seen = looks.seen.borrow().get(&node).copied();
+        seen
     }
 
     /// Returns the focused element of a node's document.

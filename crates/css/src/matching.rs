@@ -8,6 +8,7 @@ use crate::selector::{
     SelectorList, Simple, State,
 };
 use crate::style::{FontSizes, Style};
+use crate::container::ScrollState;
 use crate::token::preprocess;
 use dom::{Atom, Element, Kind, Mode, Namespace, NodeRef, Quirks, Tree, name};
 use std::rc::Rc;
@@ -59,6 +60,11 @@ pub trait Environment {
 
     /// Returns the size of the content of an element that is a container.
     fn container_size(&self, _node: NodeRef) -> Option<(f64, f64)> {
+        None
+    }
+
+    /// Returns how an element that is a container is scrolled.
+    fn scroll_state(&self, _node: NodeRef) -> Option<ScrollState> {
         None
     }
 

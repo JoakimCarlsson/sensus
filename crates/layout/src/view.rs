@@ -863,6 +863,13 @@ impl View {
         place
     }
 
+    /// Returns the sides a box with `position: sticky` is held at, clockwise
+    /// from the top.
+    pub fn stuck(&self, page: &dyn Page, number: u32) -> [bool; 4] {
+        let (x, y) = self.sticky_shift(page, number);
+        [y > 0.0, x < 0.0, y < 0.0, x > 0.0]
+    }
+
     /// Returns how far a box with `position: sticky` moves to stay in view.
     fn sticky_shift(&self, page: &dyn Page, number: u32) -> (f64, f64) {
         let none = (0.0, 0.0);

@@ -1035,11 +1035,13 @@ impl Builder<'_> {
             if style.word(Property::COLUMN_SPAN) == Word::ALL && own.is_in_flow() {
                 flags |= flag::SPANS | flag::CONTEXT;
             }
-            if let Some(size) = style.get(Property::CONTAINER_TYPE).word()
-                && matches!(size, Word::SIZE | Word::INLINE_SIZE)
-            {
+            let is_kind = |word: Word| {
+                let items = style.get(Property::CONTAINER_TYPE).items();
+                items.iter().any(|item| item.is(word))
+            };
+            if is_kind(Word::SIZE) || is_kind(Word::INLINE_SIZE) {
                 flags |= flag::SIZED_INLINE | flag::CONTEXT;
-                if size == Word::SIZE {
+                if is_kind(Word::SIZE) {
                     flags |= flag::SIZED_BLOCK;
                 }
             }

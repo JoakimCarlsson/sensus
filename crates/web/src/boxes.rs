@@ -8,13 +8,15 @@ use crate::idl::Interface;
 use crate::node::is_text;
 use crate::range::{compare, range};
 use crate::scene::{Scene, shown_parent};
-use crate::sheets::is_quirky;
+use crate::sheets::{Seen, is_quirky};
+use crate::snap::Way;
 use crate::tree::byte_at;
 use crate::web::Web;
 use css::cascade::PseudoKey;
+use css::container::ScrollState;
 use css::style::Style;
 use css::{Property, Word};
-use dom::{Kind, NodeRef, Tree, name};
+use dom::{FastMap, Kind, NodeRef, Tree, name};
 use js::object::Obj;
 use js::value::{Result, Value};
 use layout::tree::{Kind as BoxKind, Page, flag};
@@ -24,7 +26,7 @@ use std::cmp::Ordering;
 use std::rc::Rc;
 
 /// A rectangle: its place, width and height.
-type Rect = [f64; 4];
+pub type Rect = [f64; 4];
 
 /// Returns the smallest rectangle around those that are not empty, or the first
 /// one if all are.
@@ -264,7 +266,7 @@ const MARGINS: [Property; 4] = [
 
 /// Something that can be scrolled.
 #[derive(Clone, Copy, PartialEq)]
-enum Scroller {
+pub enum Scroller {
     /// The window of a document.
     Window(NodeRef),
     /// The content of an element.
@@ -293,7 +295,7 @@ fn scroller_of(node: NodeRef, view: &View) -> Option<Scroller> {
 }
 
 /// Returns how far something can be scrolled at least and at most.
-fn limits(view: &View, number: u32) -> [(f64, f64); 2] {
+pub fn limits(view: &View, number: u32) -> [(f64, f64); 2] {
     let fragment = &view.spot(number).fragment;
     let port = fragment.padding_box();
     let spill = &fragment.spill;
@@ -319,6 +321,76 @@ fn limited(view: &View, number: u32, to: (f64, f64)) -> (f64, f64) {
     )
 }
 
+/// Reports whether the size of a box can be kept apart from what is in it.
+fn can_contain(own: &layout::tree::LayoutBox) -> bool {
+    !matches!(own.kind, BoxKind::Inline | BoxKind::Cell)
+        && !matches!(
+            own.style.word(Property::DISPLAY),
+            Word::TABLE | Word::INLINE_TABLE
+        )
+}
+
+impl Web {
+    /// Returns how the containers of a document were laid out.
+    pub fn measure_containers(&self, scene: &Scene, view: &View) -> FastMap<NodeRef, Seen> {
+        let mut found = FastMap::default();
+        for own in &view.tree.boxes {
+            let kind = own.style.get(Property::CONTAINER_TYPE);
+            let is_asked = |node: &NodeRef| node.kind() == Kind::Element && !kind.is(Word::NORMAL);
+            let Some(node) = own.node.filter(is_asked) else {
+                continue;
+            };
+            let number = view.first_spot(node);
+            let Some(number) = number.filter(|_| can_contain(own)) else {
+                continue;
+            };
+            if found.contains_key(&node) {
+                continue;
+            }
+            let [_, _, width, height] = pixels(&view.spot(number).fragment.content_box());
+            let mut scroll = ScrollState::default();
+            if kind.items().iter().any(|item| item.is(Word::SCROLL_STATE)) {
+                let is_root = root_element(scene.document) == Some(node);
+                let port = if is_root { 0 } else { number };
+                let can_scroll =
+                    |axis: Property| matches!(own.style.word(axis), Word::AUTO | Word::SCROLL);
+                let is_moved = can_scroll(Property::OVERFLOW_X) || can_scroll(Property::OVERFLOW_Y);
+                let is_still = matches!(
+                    own.style.word(Property::OVERFLOW_Y),
+                    Word::HIDDEN | Word::CLIP
+                );
+                if is_root && !is_still || is_moved && view.is_scroller(port) {
+                    let (x, y) = view.scroll(scene, port);
+                    let [across, down] = limits(view, port);
+                    let is_open = |axis: Property| !is_root && !can_scroll(axis);
+                    let [across, down] = [
+                        if is_open(Property::OVERFLOW_X) {
+                            (x, x)
+                        } else {
+                            across
+                        },
+                        if is_open(Property::OVERFLOW_Y) {
+                            (y, y)
+                        } else {
+                            down
+                        },
+                    ];
+                    scroll.scrollable = [y > down.0, x < across.1, y < down.1, x > across.0];
+                }
+                scroll.stuck = view.stuck(scene, number);
+                scroll.snapped = self.is_snapped(node);
+                scroll.scrolled = match is_root {
+                    true => scene.info().scrolled_to.get(),
+                    false => self.info(node).scrolled_to.get(),
+                };
+            }
+            let size = (width, height);
+            found.insert(node, Seen { size, scroll });
+        }
+        found
+    }
+}
+
 impl Web {
     /// Brings everything that is scrolled further than it can be back.
     pub fn limit_scrolls(&self, scene: &Scene, view: &View) {
@@ -337,35 +409,65 @@ impl Web {
         });
     }
 
-    /// Scrolls something to a place. Returns whether that changed anything.
-    fn scroll_to(&self, view: &View, what: Scroller, to: (f64, f64)) -> bool {
-        let (document, target) = match what {
-            Scroller::Window(document) => {
-                let info = info(document).expect("a window shows it");
-                let to = limited(view, 0, to);
-                if info.scroll.replace(to) == to {
-                    return false;
+    /// Notes how far something is scrolled now. Returns how far it was.
+    pub fn put_scroll(&self, what: Scroller, to: (f64, f64)) -> (f64, f64) {
+        match what {
+            Scroller::Window(document) => info(document).map_or(to, |info| info.scroll.replace(to)),
+            Scroller::Element(node) => {
+                if let Some(info) = info(node.owner()) {
+                    let mut scrolled = info.scrolled.borrow_mut();
+                    if to != (0.0, 0.0) && !scrolled.contains(&node) {
+                        scrolled.push(node);
+                    }
                 }
-                (document, document)
+                self.info(node).scroll.replace(to)
             }
+        }
+    }
+
+    /// Scrolls something to a place. Returns whether that changed anything.
+    fn scroll_to(
+        &self,
+        scene: &Scene,
+        view: &View,
+        what: Scroller,
+        to: (f64, f64),
+        way: Way,
+    ) -> bool {
+        let (target, number) = match what {
+            Scroller::Window(document) => (document, 0),
             Scroller::Element(node) => {
                 let number = view.first_spot(node);
                 let Some(number) = number.filter(|number| view.is_scroller(*number)) else {
                     return false;
                 };
-                let to = limited(view, number, to);
-                if self.info(node).scroll.replace(to) == to {
-                    return false;
-                }
-                let info = info(node.owner()).expect("a window shows it");
-                let mut scrolled = info.scrolled.borrow_mut();
-                if !scrolled.contains(&node) {
-                    scrolled.push(node);
-                }
-                (node.owner(), node)
+                (node, number)
             }
         };
-        let info = info(document).expect("a window shows it");
+        let to = self.snap(scene, view, number, what, limited(view, number, to), way);
+        let from = self.put_scroll(what, to);
+        if from == to {
+            return false;
+        }
+        let info = scene.info();
+        if way == Way::By {
+            let sides = match what {
+                Scroller::Window(_) => &info.scrolled_to,
+                Scroller::Element(node) => &self.info(node).scrolled_to,
+            };
+            let mut now = sides.get();
+            if to.0 != from.0 {
+                (now[1], now[3]) = (to.0 > from.0, to.0 < from.0);
+            }
+            if to.1 != from.1 {
+                (now[0], now[2]) = (to.1 < from.1, to.1 > from.1);
+            }
+            sides.set(now);
+        }
+        let looks = info.looks.borrow().clone();
+        if looks.is_some_and(|looks| looks.asks.get()) {
+            crate::info::bump();
+        }
         let mut waiting = info.scroll_events.borrow_mut();
         if !waiting.contains(&target) {
             waiting.push(target);
@@ -406,7 +508,13 @@ impl Web {
             );
             if let Some(what) = what {
                 let now = view.scroll(&scene, at);
-                if self.scroll_to(&view, what, (now.0 + own_by.0, now.1 + own_by.1)) {
+                if self.scroll_to(
+                    &scene,
+                    &view,
+                    what,
+                    (now.0 + own_by.0, now.1 + own_by.1),
+                    Way::By,
+                ) {
                     return true;
                 }
             }
@@ -435,6 +543,9 @@ impl Web {
                     0
                 };
                 event::fire_at(self, *target, kind, flags);
+            }
+            if kind == "scroll" {
+                targets.iter().for_each(|target| self.tell_snap(*target));
             }
         }
     }
@@ -489,13 +600,14 @@ impl Web {
                 _ => Scroller::Window(document),
             };
             let now = view.scroll(&scene, number);
-            self.scroll_to(&view, what, (now.0 + move_by.0, now.1 + move_by.1));
+            let to = (now.0 + move_by.0, now.1 + move_by.1);
+            self.scroll_to(&scene, &view, what, to, Way::To);
         }
     }
 }
 
 /// The properties that keep things away from the edges of what is seen.
-const SCROLL_MARGINS: [Property; 4] = [
+pub const SCROLL_MARGINS: [Property; 4] = [
     Property::SCROLL_MARGIN_TOP,
     Property::SCROLL_MARGIN_RIGHT,
     Property::SCROLL_MARGIN_BOTTOM,
@@ -503,7 +615,7 @@ const SCROLL_MARGINS: [Property; 4] = [
 ];
 
 /// The properties that make what is seen smaller.
-const SCROLL_PADDINGS: [Property; 4] = [
+pub const SCROLL_PADDINGS: [Property; 4] = [
     Property::SCROLL_PADDING_TOP,
     Property::SCROLL_PADDING_RIGHT,
     Property::SCROLL_PADDING_BOTTOM,
@@ -511,7 +623,7 @@ const SCROLL_PADDINGS: [Property; 4] = [
 ];
 
 /// Returns lengths for all sides, clockwise from the top.
-fn sides_of(style: &Style, names: &[Property; 4], whole: (f64, f64)) -> [f64; 4] {
+pub fn sides_of(style: &Style, names: &[Property; 4], whole: (f64, f64)) -> [f64; 4] {
     let read = |at: usize| {
         let whole = if at % 2 == 0 { whole.1 } else { whole.0 };
         style.get(names[at]).resolve(whole).unwrap_or(0.0)
@@ -520,7 +632,7 @@ fn sides_of(style: &Style, names: &[Property; 4], whole: (f64, f64)) -> [f64; 4]
 }
 
 /// Returns a rectangle with its sides moved out.
-fn grow(rect: Rect, sides: [f64; 4]) -> Rect {
+pub fn grow(rect: Rect, sides: [f64; 4]) -> Rect {
     let [top, right, bottom, left] = sides;
     [
         rect[0] - left,
@@ -615,14 +727,23 @@ fn wanted(web: &Web, args: &[Value], now: (f64, f64), is_relative: bool) -> (f64
     (settle(x, now.0), settle(y, now.1))
 }
 
+/// Returns whether a program scrolls to a place or by a distance.
+fn way_of(is_relative: bool) -> Way {
+    match is_relative {
+        true => Way::By,
+        false => Way::To,
+    }
+}
+
 /// Scrolls an element to a place, or by a distance.
 fn scroll_element(web: &Web, this: Obj, args: &[Value], is_relative: bool) -> Result {
     let node = web.node(this);
-    if let Some((_, view)) = web.view_of(node.owner())
+    if let Some((scene, view)) = web.view_of(node.owner())
         && let Some(what) = scroller_of(node, &view)
     {
         let now = scroll_place(web, what);
-        web.scroll_to(&view, what, wanted(web, args, now, is_relative));
+        let to = wanted(web, args, now, is_relative);
+        web.scroll_to(&scene, &view, what, to, way_of(is_relative));
     }
     Ok(Value::UNDEFINED)
 }
@@ -630,10 +751,11 @@ fn scroll_element(web: &Web, this: Obj, args: &[Value], is_relative: bool) -> Re
 /// Scrolls a window to a place, or by a distance.
 fn scroll_window(web: &Web, this: Obj, args: &[Value], is_relative: bool) -> Result {
     let document = web.scope_of(this).expect("it is a window").document();
-    if let Some((_, view)) = web.view_of(document) {
+    if let Some((scene, view)) = web.view_of(document) {
         let what = Scroller::Window(document);
         let now = scroll_place(web, what);
-        web.scroll_to(&view, what, wanted(web, args, now, is_relative));
+        let to = wanted(web, args, now, is_relative);
+        web.scroll_to(&scene, &view, what, to, way_of(is_relative));
     }
     Ok(Value::UNDEFINED)
 }
@@ -658,13 +780,13 @@ fn element_scroll(web: &Web, this: Obj) -> (f64, f64) {
 /// Scrolls an element along one axis.
 fn set_element_scroll(web: &Web, this: Obj, value: Value, is_down: bool) -> Result {
     let node = web.node(this);
-    if let Some((_, view)) = web.view_of(node.owner())
+    if let Some((scene, view)) = web.view_of(node.owner())
         && let Some(what) = scroller_of(node, &view)
     {
         let mut to = scroll_place(web, what);
         let own = value.as_number().unwrap_or(0.0);
         *(if is_down { &mut to.1 } else { &mut to.0 }) = own;
-        web.scroll_to(&view, what, to);
+        web.scroll_to(&scene, &view, what, to, Way::To);
     }
     Ok(Value::UNDEFINED)
 }

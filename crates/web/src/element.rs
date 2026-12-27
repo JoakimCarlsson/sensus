@@ -403,7 +403,7 @@ fn toggle_attribute(web: &Web, this: Obj, args: &[Value]) -> Result {
 fn closest(web: &Web, this: Obj, args: &[Value]) -> Result {
     let node = web.node(this);
     let list = web.selectors(&web.string(args[0]))?;
-    let environment = crate::state::Live::new(web);
+    let environment = crate::state::Live::new(web, node);
     let matcher = Matcher::new(&environment).with_scope(node);
     let mut around = std::iter::once(node).chain(node.ancestors());
     let found = around.find(|node| node.kind() == Kind::Element && matcher.matches(&list, *node));
@@ -704,7 +704,7 @@ pub const CLASSES: &[Class] = &[
             call("matches", |web, this, args| {
                 let node = web.node(this);
                 let list = web.selectors(&web.string(args[0]))?;
-                let environment = crate::state::Live::new(web);
+                let environment = crate::state::Live::new(web, node);
                 let matcher = Matcher::new(&environment).with_scope(node);
                 Ok(matcher.matches(&list, node).into())
             }),
@@ -813,7 +813,7 @@ pub const CLASSES: &[Class] = &[
             call("querySelector", |web, this, args| {
                 let node = web.node(this);
                 let list = web.selectors(&web.string(args[0]))?;
-                let environment = crate::state::Live::new(web);
+                let environment = crate::state::Live::new(web, node);
                 let matcher = Matcher::new(&environment).with_scope(node);
                 let found = matcher.find(node, &list).next();
                 Ok(web.wrap_or_null(found))
@@ -821,7 +821,7 @@ pub const CLASSES: &[Class] = &[
             call("querySelectorAll", |web, this, args| {
                 let node = web.node(this);
                 let list = web.selectors(&web.string(args[0]))?;
-                let environment = crate::state::Live::new(web);
+                let environment = crate::state::Live::new(web, node);
                 let matcher = Matcher::new(&environment).with_scope(node);
                 let found: Vec<NodeRef> = matcher.find(node, &list).collect();
                 Ok(collection::fixed(web, found).into())

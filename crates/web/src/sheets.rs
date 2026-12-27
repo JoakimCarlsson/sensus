@@ -13,7 +13,7 @@ use css::cascade::{PseudoKey, Styles};
 use css::media::{Device, MediaList};
 use css::sheet::{Rule, RuleKind, Sheet};
 use css::style::Style;
-use dom::{NodeRef, Quirks, Tree, name};
+use dom::{FastMap, NodeRef, Quirks, Tree, name};
 use encoding::Encoding;
 use gc::Gc;
 use js::object::Obj;
@@ -34,7 +34,6 @@ pub struct Owned {
 }
 
 /// The styles of a document and when they were worked out.
-#[derive(Default)]
 pub struct Looks {
     /// The styles.
     pub styles: Styles,
@@ -48,6 +47,52 @@ pub struct Looks {
     is_stale: Cell<bool>,
     /// The ways to write counters.
     pub counters: RefCell<Rc<layout::counters::CounterStyles>>,
+    /// Whether styles depend on how containers are laid out.
+    pub asks: Cell<bool>,
+    /// What was found out about the containers.
+    pub seen: RefCell<FastMap<NodeRef, Seen>>,
+    /// The boxes that was found out from.
+    pub fitted: Cell<*const layout::View>,
+}
+
+impl Default for Looks {
+    fn default() -> Looks {
+        Looks {
+            styles: Styles::default(),
+            version: Cell::default(),
+            states: Cell::default(),
+            motion: Cell::default(),
+            is_stale: Cell::default(),
+            counters: RefCell::default(),
+            asks: Cell::default(),
+            seen: RefCell::default(),
+            fitted: Cell::new(std::ptr::null()),
+        }
+    }
+}
+
+/// How a container was laid out.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Seen {
+    /// The size of its content.
+    pub size: (f64, f64),
+    /// How it is scrolled.
+    pub scroll: css::container::ScrollState,
+}
+
+/// Reports whether the rules of a sheet depend on how containers are laid out.
+fn asks_containers(sheet: &Sheet) -> bool {
+    let source = sheet.source.borrow();
+    let bytes = source.text.as_bytes();
+    let mut places = source.text.match_indices(['@', 'c', 'C']);
+    places.any(|(at, _)| {
+        let starts = |word: &[u8]| {
+            let own = bytes.get(at..at + word.len());
+            own.is_some_and(|own| own.eq_ignore_ascii_case(word))
+        };
+        let is_unit = at > 0 && bytes[at - 1].is_ascii_digit();
+        starts(b"@container") || is_unit && starts(b"cq")
+    })
 }
 
 /// Reports whether an element is a style sheet in its own text.
@@ -183,6 +228,9 @@ impl Web {
             for sheet in &adopted {
                 self.read_motion(document, sheet);
             }
+            for sheet in sheets.iter().chain(&adopted) {
+                looks.asks.set(looks.asks.get() || asks_containers(sheet));
+            }
             sheets.extend(adopted);
             if !sheets.is_empty() {
                 styles.set_sheets(top, &sheets);
@@ -193,18 +241,40 @@ impl Web {
         *looks.counters.borrow_mut() = Rc::new(counters);
     }
 
+    /// Finds out what the styles of a document depend on, before they are read.
+    fn settle_styles(&self, document: NodeRef) {
+        if info(document).is_some() && self.looks(document).asks.get() {
+            let _ = self.view_of(document);
+        } else {
+            self.flush_motion(document);
+        }
+    }
+
+    /// Reads a style, again if it turns out to depend on containers.
+    fn read_style<R>(&self, document: NodeRef, read: impl Fn(&Styles) -> R) -> R {
+        self.settle_styles(document);
+        let looks = self.looks(document);
+        let had_asked = looks.asks.get();
+        let found = read(&looks.styles);
+        if had_asked || !looks.asks.get() {
+            return found;
+        }
+        self.settle_styles(document);
+        read(&self.looks(document).styles)
+    }
+
     /// Returns the style of an element that is shown.
     pub fn style_of(&self, node: NodeRef) -> Rc<Style> {
-        self.flush_motion(node.owner());
-        let looks = self.looks(node.owner());
-        looks.styles.style(node, &Live::new(self))
+        self.read_style(node.owner(), |styles| {
+            styles.style(node, &Live::new(self, node))
+        })
     }
 
     /// Returns the style of a pseudo-element, if rules are for it.
     pub fn pseudo_style(&self, node: NodeRef, key: PseudoKey) -> Option<Rc<Style>> {
-        self.flush_motion(node.owner());
-        let looks = self.looks(node.owner());
-        looks.styles.pseudo(node, key, &Live::new(self))
+        self.read_style(node.owner(), |styles| {
+            styles.pseudo(node, key, &Live::new(self, node))
+        })
     }
 
     /// Returns the declarations in the `style` attribute.

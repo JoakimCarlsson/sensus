@@ -12,6 +12,7 @@ use crate::object::data;
 use crate::sheets::Looks;
 use crate::web::Web;
 use dom::{Atom, Attribute, Document, Kind, Mode, Namespace, Node, NodeRef, Quirks, Tree, name};
+use encoding::Encoding;
 use gc::{Gc, Marker, Trace};
 use html::Parser;
 use js::object::Obj;
@@ -104,10 +105,14 @@ pub struct DocumentInfo {
     pub view: RefCell<Option<crate::scene::Kept>>,
     /// How far the window is scrolled.
     pub scroll: Cell<(f64, f64)>,
+    /// The sides it was scrolled towards last, clockwise from the top.
+    pub scrolled_to: Cell<[bool; 4]>,
     /// The elements that are scrolled.
     pub scrolled: RefCell<Vec<NodeRef>>,
     /// What was scrolled since programs were told last.
     pub scroll_events: RefCell<Vec<NodeRef>>,
+    /// What scroll containers in it came to rest at.
+    pub snaps: RefCell<Vec<crate::snap::Snap>>,
     /// What the user changed in elements that can be edited.
     pub changes: crate::changes::Changes,
     /// Pictures that were loaded for it.
@@ -135,6 +140,10 @@ unsafe impl Trace for DocumentInfo {
         self.held_script.trace(marker);
         self.scrolled.borrow().trace(marker);
         self.scroll_events.borrow().trace(marker);
+        self.snaps
+            .borrow()
+            .iter()
+            .for_each(|snap| snap.trace(marker));
         self.changes.trace(marker);
         self.album.trace(marker);
         self.motion.trace(marker);
@@ -218,8 +227,10 @@ impl Web {
             moments: Cell::default(),
             script_line: Cell::new(0),
             scroll: Cell::default(),
+            scrolled_to: Cell::default(),
             scrolled: RefCell::default(),
             scroll_events: RefCell::default(),
+            snaps: RefCell::default(),
             changes: crate::changes::Changes::default(),
         };
         let made = self.heap.alloc(made);
@@ -273,8 +284,26 @@ impl Web {
         url
     }
 
+    /// Returns the encoding queries of addresses in a document are written in.
+    pub fn encoding_in(&self, document: NodeRef) -> Encoding {
+        let name = info(document).map_or("UTF-8", |info| info.encoding.get());
+        match name {
+            "UTF-8" => Encoding::UTF_8,
+            name => Encoding::for_label(name)
+                .unwrap_or(Encoding::UTF_8)
+                .output(),
+        }
+    }
+
     /// Returns the address a text in a document stands for.
     pub fn resolve_url(&self, document: NodeRef, text: &str) -> Option<Url> {
+        let encoding = self.encoding_in(document);
+        Url::parse_encoded(text, Some(&self.base_url(document)), encoding)
+    }
+
+    /// Returns the address a text stands for no matter what the encoding of the
+    /// document is.
+    pub fn resolve_plain_url(&self, document: NodeRef, text: &str) -> Option<Url> {
         Url::parse(text, Some(&self.base_url(document)))
     }
 

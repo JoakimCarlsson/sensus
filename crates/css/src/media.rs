@@ -80,7 +80,7 @@ pub enum Sign {
 
 impl Sign {
     /// Compares two numbers.
-    fn compare(self, one: f64, other: f64) -> bool {
+    pub fn compare(self, one: f64, other: f64) -> bool {
         match self {
             Sign::Less => one < other,
             Sign::AtMost => one <= other,
@@ -91,7 +91,7 @@ impl Sign {
     }
 
     /// Returns how it is written.
-    fn text(self) -> &'static str {
+    pub fn text(self) -> &'static str {
         match self {
             Sign::Less => "<",
             Sign::AtMost => "<=",
@@ -321,6 +321,11 @@ fn read_query_from(input: &mut Input) -> Option<Query> {
         kind: Some(kind),
         condition,
     })
+}
+
+/// Reads a comparison if it is the very next thing.
+pub fn read_sign_here(input: &mut Input) -> Option<Sign> {
+    matches!(input.peek(), Some(Token::Delim('<' | '>' | '='))).then(|| read_sign(input))?
 }
 
 /// Reads a comparison.
@@ -655,21 +660,26 @@ pub fn number_of(value: &Value, device: &Device) -> Option<f64> {
     }
 }
 
-/// Compares a number with what a feature is tested for.
-pub fn compare(feature: &Feature, own: f64, device: &Device) -> Option<bool> {
+/// Compares a number with what a feature is tested for, whose values stand for
+/// the numbers a function returns.
+pub fn compare(
+    feature: &Feature,
+    own: f64,
+    number: &dyn Fn(&Value) -> Option<f64>,
+) -> Option<bool> {
     let (sign, _) = split_name(&feature.name);
     Some(match &feature.test {
         Test::Exists => own != 0.0,
         Test::Is(value) => sign
             .unwrap_or(Sign::Same)
-            .compare(own, number_of(value, device)?),
+            .compare(own, number(value)?),
         Test::Range(low, high) => {
             let is_above = match low {
-                Some((value, sign)) => sign.compare(number_of(value, device)?, own),
+                Some((value, sign)) => sign.compare(number(value)?, own),
                 None => true,
             };
             let is_below = match high {
-                Some((sign, value)) => sign.compare(own, number_of(value, device)?),
+                Some((sign, value)) => sign.compare(own, number(value)?),
                 None => true,
             };
             is_above && is_below
@@ -734,5 +744,5 @@ fn evaluate(feature: &Feature, device: &Device) -> Option<bool> {
             return Some(compare_word(feature, word));
         }
     };
-    compare(feature, own, device)
+    compare(feature, own, &|value| number_of(value, device))
 }

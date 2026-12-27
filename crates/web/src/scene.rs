@@ -240,16 +240,18 @@ fn input_content(node: NodeRef) -> Content {
 
 impl Page for Scene<'_> {
     fn style(&self, node: NodeRef) -> Rc<Style> {
-        self.looks.styles.style(node, &Live::new(self.web))
+        self.looks.styles.style(node, &Live::new(self.web, node))
     }
 
     fn style_in(&self, node: NodeRef, around: &Rc<Style>) -> Rc<Style> {
-        let live = Live::new(self.web);
+        let live = Live::new(self.web, node);
         self.looks.styles.style_in(node, around, &live)
     }
 
     fn pseudo(&self, node: NodeRef, key: PseudoKey) -> Option<Rc<Style>> {
-        self.looks.styles.pseudo(node, key, &Live::new(self.web))
+        self.looks
+            .styles
+            .pseudo(node, key, &Live::new(self.web, node))
     }
 
     fn children(&self, node: NodeRef) -> Vec<NodeRef> {
@@ -504,7 +506,38 @@ impl Web {
 
     /// Returns the boxes of a document as it is now, if a window shows it.
     pub fn view_of(&self, document: NodeRef) -> Option<(Scene<'_>, Rc<View>)> {
+        self.fit_containers(document);
         self.flush_motion(document);
+        self.fit_containers(document);
+        self.lay_out(document)
+    }
+
+    /// Lays a document out until the styles that depend on the size of
+    /// containers do not change anymore.
+    fn fit_containers(&self, document: NodeRef) {
+        const MOST_ROUNDS: usize = 12;
+        let Some(info) = info(document) else { return };
+        for _ in 0..MOST_ROUNDS {
+            if info.global.get().is_none() || !self.looks(document).asks.get() {
+                return;
+            }
+            let Some((scene, view)) = self.lay_out(document) else {
+                return;
+            };
+            if scene.looks.fitted.replace(Rc::as_ptr(&view)) == Rc::as_ptr(&view) {
+                return;
+            }
+            let seen = self.measure_containers(&scene, &view);
+            if *scene.looks.seen.borrow() == seen {
+                return;
+            }
+            *scene.looks.seen.borrow_mut() = seen;
+            crate::info::bump();
+        }
+    }
+
+    /// Lays a document out if it changed since that was done last.
+    fn lay_out(&self, document: NodeRef) -> Option<(Scene<'_>, Rc<View>)> {
         let scene = self.scene(document)?;
         let motion = crate::motion::version();
         let version = crate::document::document_of(document).version.get();
@@ -531,6 +564,7 @@ impl Web {
             traces: RefCell::default(),
         });
         self.limit_scrolls(&scene, &view);
+        self.snap_again(&scene, &view);
         ask_for_pictures(&scene, &view);
         if let Some(scope) = scene
             .info

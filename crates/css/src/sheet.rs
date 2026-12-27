@@ -2,7 +2,8 @@
 
 use crate::block::{Block, LazyBlock, Source};
 use crate::condition::{self, Condition, Support};
-use crate::media::{Feature, MediaList, read_feature};
+use crate::container::{ContainerQuery, read_containers};
+use crate::media::MediaList;
 use crate::parse::{Context, Input, address, split};
 use crate::selector::{Namespaces, SelectorList};
 use crate::token::{Token, Tokenizer};
@@ -41,36 +42,6 @@ pub struct Rule {
 
 /// The name and values of a rule that describes something, such as a font.
 pub type Descriptors = RefCell<Vec<(Box<str>, Box<str>)>>;
-
-/// A condition on a container.
-#[derive(Clone, PartialEq, Debug)]
-pub enum ContainerTest {
-    /// The size.
-    Size(Feature),
-    /// A value of a property, as it was written.
-    Style(String),
-    /// The state of scrolling.
-    Scroll(String),
-}
-
-impl std::fmt::Display for ContainerTest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ContainerTest::Size(feature) => write!(f, "{feature}"),
-            ContainerTest::Style(text) => write!(f, "style({text})"),
-            ContainerTest::Scroll(text) => write!(f, "scroll-state({text})"),
-        }
-    }
-}
-
-/// The name and condition of `@container`.
-#[derive(Clone, PartialEq, Debug)]
-pub struct ContainerQuery {
-    /// The name of the container.
-    pub name: Option<Atom>,
-    /// What must hold.
-    pub condition: Option<Condition<ContainerTest>>,
-}
 
 /// What a rule is.
 #[derive(Debug)]
@@ -1054,78 +1025,6 @@ pub fn page_selector(text: &str) -> Option<String> {
     Some(out.join(", "))
 }
 
-/// Reads the names and conditions of `@container`.
-fn read_containers(text: &str) -> Option<Vec<ContainerQuery>> {
-    let pieces = split(text);
-    let mut input = Input::new(text, &pieces);
-    let mut queries = Vec::new();
-    loop {
-        input.skip_space();
-        let mark = input.mark();
-        let mut name = None;
-        if let Some(Token::Ident(word)) = input.next()
-            && !["not", "and", "or"]
-                .iter()
-                .any(|taken| word.eq_ignore_ascii_case(taken))
-        {
-            let is_taken = crate::Word::find(word).is_some_and(|word| {
-                word.is_global() || matches!(word, crate::Word::NONE | crate::Word::DEFAULT)
-            });
-            if is_taken {
-                return None;
-            }
-            name = Some(Atom::new(word));
-        } else {
-            input.back(mark);
-        }
-        input.skip_space();
-        let mut condition = None;
-        if !input.is_done() && input.peek() != Some(&Token::Comma) {
-            condition = Some(condition::read(&mut input, true, &read_container_test)?);
-        }
-        if name.is_none() && condition.is_none() {
-            return None;
-        }
-        queries.push(ContainerQuery { name, condition });
-        input.skip_space();
-        if input.is_done() {
-            return Some(queries);
-        }
-        if !input.eat(&Token::Comma) {
-            return None;
-        }
-    }
-}
-
-/// Reads a test of a container.
-fn read_container_test(input: &mut Input) -> Option<ContainerTest> {
-    if let Some(Token::Function(name)) = input.peek() {
-        let is_style = name.eq_ignore_ascii_case("style");
-        if !is_style && !name.eq_ignore_ascii_case("scroll-state") {
-            return None;
-        }
-        input.next();
-        let from = input.offset();
-        let end = input.skip_group();
-        let text = input.between(from, end).trim().to_owned();
-        return Some(if is_style {
-            ContainerTest::Style(text)
-        } else {
-            ContainerTest::Scroll(text)
-        });
-    }
-    let feature = read_feature(input)?;
-    let base = feature
-        .name
-        .trim_start_matches("min-")
-        .trim_start_matches("max-");
-    let is_size = matches!(
-        base,
-        "width" | "height" | "inline-size" | "block-size" | "aspect-ratio" | "orientation"
-    );
-    is_size.then_some(ContainerTest::Size(feature))
-}
-
 /// Reads a declaration up to and with its semicolon, and adds what it sets.
 /// Reports whether it is valid.
 fn read_declaration(scanner: &mut Scanner, context: Context, block: &mut Block) -> bool {
@@ -1462,23 +1361,6 @@ fn write_block(out: &mut String, block: &LazyBlock) {
         out.push(' ');
     }
     out.push('}');
-}
-
-impl ContainerQuery {
-    /// Writes the name and condition.
-    pub fn text(&self) -> String {
-        let mut out = String::new();
-        if let Some(name) = self.name {
-            write_name(&mut out, name.as_str());
-        }
-        if let Some(condition) = &self.condition {
-            if !out.is_empty() {
-                out.push(' ');
-            }
-            let _ = write!(out, "{condition}");
-        }
-        out
-    }
 }
 
 /// Writes the places of a keyframe.

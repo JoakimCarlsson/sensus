@@ -1035,9 +1035,10 @@ impl Web {
     /// Looks at the styles of all elements that are shown.
     fn walk_styles(&self, document: NodeRef, looks: &Rc<Looks>, motion: &Motion) {
         let styles = &looks.styles;
-        let live = Live::new(self);
+        let live = Live::new(self, document);
         let calm = Live {
             web: self,
+            document,
             is_calm: true,
         };
         let before = motion.before.take();
@@ -1355,6 +1356,7 @@ impl Web {
             }
             let calm = Live {
                 web: self,
+                document: place.0.owner(),
                 is_calm: true,
             };
             let style = looks.styles.starting(place.0, place.1, &calm)?;

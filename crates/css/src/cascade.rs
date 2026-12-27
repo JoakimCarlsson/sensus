@@ -1,15 +1,18 @@
 //! Finding the rules for elements and picking the values that win.
 
-use crate::block::{LazyBlock, Target};
+use crate::block::{LazyBlock, Target, units};
+use crate::container::{
+    ContainerQuery, ContainerTest, Needs, StyleTest, amount_of, base_name, read_size,
+};
 use crate::generated::LONGHANDS;
 use crate::hints;
 use crate::matching::{Environment, Matcher, Moved};
-use crate::media::{self, Device, compare, compare_word};
+use crate::media::{self, Device, Feature, compare, compare_word, number_of};
 use crate::parse;
 use crate::property::Property;
 use crate::register::{Registration, Registry, work_out};
 use crate::selector::{Combinator, Compound, PseudoElement, Selector, SelectorList, Simple, State};
-use crate::sheet::{ContainerTest, Rule, RuleKind, Sheet};
+use crate::sheet::{Rule, RuleKind, Sheet};
 use crate::style::{Basis, Custom, FontSizes, Style, compute, compute_font_size};
 use crate::substitute::{Values, substitute};
 use crate::value::{Raw, Value};
@@ -677,6 +680,9 @@ pub struct Styles {
     root: Cell<(f64, FontSizes, f64)>,
     /// Whether the rules of `@starting-style` are used now.
     is_starting: Cell<bool>,
+    /// Whether rules for a pseudo-element are collected, whose element can be
+    /// its container.
+    is_inside: Cell<bool>,
     /// Styles without what animations change.
     calm: RefCell<FastMap<NodeRef, Rc<Style>>>,
 }
@@ -848,6 +854,96 @@ impl Values for Resolver<'_> {
     }
 }
 
+/// Answers with the values of an element that is a container.
+struct Contained<'a> {
+    /// Its style.
+    style: &'a Style,
+    /// What knows its attributes.
+    inner: Resolver<'a>,
+}
+
+impl Values for Contained<'_> {
+    fn custom(&mut self, name: Atom) -> Option<Rc<str>> {
+        self.style.custom.get(name)
+    }
+
+    fn attribute(&mut self, name: &str) -> Option<String> {
+        self.inner.attribute(name)
+    }
+
+    fn siblings(&mut self, is_count: bool) -> usize {
+        self.inner.siblings(is_count)
+    }
+
+    fn holds(&mut self, condition: &str) -> bool {
+        self.inner.holds(condition)
+    }
+}
+
+impl Contained<'_> {
+    /// Reports whether a test of the values of the container holds.
+    fn fits(&mut self, test: &StyleTest) -> bool {
+        match test {
+            StyleTest::Exists(name) => {
+                let own = self.style.custom.get(*name);
+                let usual = self
+                    .inner
+                    .registration(*name)
+                    .map(|own| own.initial.clone());
+                own.is_some() && Some(own) != usual
+            }
+            StyleTest::Is(name, value) => {
+                let own = self.style.custom.get(*name);
+                let known = self.inner.registration(*name).cloned();
+                let initial = known.as_ref().and_then(|known| known.initial.clone());
+                let word = Word::find(value).filter(|word| word.is_global());
+                let is_inherited = known.as_ref().is_none_or(|known| known.is_inherited);
+                let around = self.inner.parent.get(*name).or_else(|| initial.clone());
+                let wanted = match word {
+                    Some(Word::INITIAL) => initial,
+                    Some(Word::INHERIT) => around,
+                    Some(_) if is_inherited => around,
+                    Some(_) => initial,
+                    None => {
+                        let Some(text) = substitute(value, self) else {
+                            return false;
+                        };
+                        let made = match (&known, &self.inner.basis) {
+                            (Some(known), Some(basis)) => work_out(&known.syntax, &text, basis),
+                            _ => Some(text.as_str().into()),
+                        };
+                        if made.is_none() {
+                            return false;
+                        }
+                        made
+                    }
+                };
+                own.as_deref().map(str::trim) == wanted.as_deref().map(str::trim)
+            }
+            StyleTest::Range(parts, signs) => {
+                let amounts: Option<Vec<(u8, f64)>> =
+                    parts.iter().map(|part| self.amount(part)).collect();
+                amounts.is_some_and(|amounts| {
+                    amounts.windows(2).zip(signs).all(|(pair, sign)| {
+                        (pair[0].0 == pair[1].0 || pair.contains(&(0, 0.0)))
+                            && sign.compare(pair[0].1, pair[1].1)
+                    })
+                })
+            }
+        }
+    }
+
+    /// Returns what a side of a comparison measures and how much.
+    fn amount(&mut self, part: &str) -> Option<(u8, f64)> {
+        let is_name = part.starts_with("--") && !part.contains(char::is_whitespace);
+        let text = match is_name {
+            true => self.style.custom.get(Atom::new(part))?.to_string(),
+            false => substitute(part, self)?,
+        };
+        amount_of(&text, self.inner.basis.as_ref()?)
+    }
+}
+
 /// Returns the parent of a node in the tree that is shown: the slot it is in,
 /// or the host above a shadow tree.
 pub fn shown_parent(node: NodeRef, environment: &dyn Environment) -> Option<NodeRef> {
@@ -890,6 +986,7 @@ impl Default for Styles {
             root: Cell::new((16.0, FontSizes::guess(16.0), 18.0)),
             is_starting: Cell::new(false),
             calm: RefCell::default(),
+            is_inside: Cell::new(false),
         }
     }
 }
@@ -1145,75 +1242,133 @@ impl Styles {
         let RuleKind::Container(queries) = &rule.kind else {
             return true;
         };
-        queries.iter().any(|query| {
-            let Some(condition) = &query.condition else {
-                return self
-                    .container(node, query.name, false, environment)
-                    .is_some();
-            };
-            let holds = condition.holds(&|test| match test {
-                ContainerTest::Size(feature) => {
-                    let container = self.container(node, query.name, true, environment)?;
-                    let (width, height) = environment.container_size(container)?;
-                    let style = self.style(container, environment);
-                    let is_vertical = style.flow().is_vertical;
-                    let device = self.device.get();
-                    let base = feature
-                        .name
-                        .trim_start_matches("min-")
-                        .trim_start_matches("max-");
-                    let own = match base {
-                        "width" => width,
-                        "height" => height,
-                        "inline-size" if is_vertical => height,
-                        "inline-size" => width,
-                        "block-size" if is_vertical => width,
-                        "block-size" => height,
-                        "aspect-ratio" => width / height,
-                        "orientation" => {
-                            let word = if width > height {
-                                "landscape"
-                            } else {
-                                "portrait"
-                            };
-                            return Some(compare_word(feature, word));
-                        }
-                        _ => return None,
-                    };
-                    compare(feature, own, &device)
-                }
-                ContainerTest::Style(text) => {
-                    let container = self.container(node, query.name, false, environment)?;
-                    let style = self.style(container, environment);
-                    Some(fits_style(&style, text))
-                }
-                ContainerTest::Scroll(_) => Some(false),
-            });
-            holds == Some(true)
-        })
+        queries
+            .iter()
+            .any(|query| self.fits_query(query, node, environment))
     }
 
-    /// Returns the nearest container with a name.
+    /// Returns what the values of an element are worked out with.
+    fn basis_of<'a>(
+        &self,
+        node: NodeRef,
+        style: &Style,
+        device: &'a Device,
+        environment: &dyn Environment,
+    ) -> Basis<'a> {
+        let font = environment.fonts(style);
+        let (root_size, root_font, root_line) = self.root_letters(node, environment);
+        Basis {
+            font_size: style.font_size(),
+            font,
+            line_height: style.line_height().unwrap_or(font.line),
+            root_size,
+            root_font,
+            root_line,
+            container: self.container_sizes(node, false, environment),
+            device,
+            is_dark: style.is_dark(device),
+            is_vertical: style.flow().is_vertical,
+        }
+    }
+
+    /// Returns the size of the font of the root element with the sizes of its
+    /// letters and the height of its lines.
+    fn root_letters(&self, node: NodeRef, environment: &dyn Environment) -> (f64, FontSizes, f64) {
+        let (size, ..) = self.root.get();
+        let mut nodes = node.owner().children();
+        let root = nodes.find(|node| node.as_element().is_some());
+        let style = root.and_then(|root| self.cache.borrow().get(&root).cloned());
+        let Some(style) = style else {
+            return self.root.get();
+        };
+        let font = environment.fonts(&style);
+        (size, font, style.line_height().unwrap_or(font.line))
+    }
+
+    /// Reports whether the nearest container a query is for is as it asks.
+    fn fits_query(
+        &self,
+        query: &ContainerQuery,
+        node: NodeRef,
+        environment: &dyn Environment,
+    ) -> bool {
+        let needs = query.needs();
+        let Some(found) = self.container(node, query.name, needs, environment) else {
+            return false;
+        };
+        let Some(condition) = &query.condition else {
+            return true;
+        };
+        if !query.is_known() {
+            return false;
+        }
+        let style = self.style(found, environment);
+        let device = self.device.get();
+        let basis = self.basis_of(found, &style, &device, environment);
+        let registries = self.registry.borrow();
+        let rules = self.scopes.borrow().get(&root_of(found)).cloned();
+        let mut lists: Vec<&Registry> = vec![&registries];
+        if let Some(rules) = &rules {
+            lists.push(&rules.registry);
+        }
+        let around = shown_parent(found, environment);
+        let around = around.map(|around| self.style(around, environment).custom.clone());
+        let values = RefCell::new(Contained {
+            style: &style,
+            inner: Resolver {
+                node: found,
+                declared: FastMap::default(),
+                open: Vec::new(),
+                broken: Vec::new(),
+                done: FastMap::default(),
+                parent: around.unwrap_or_default(),
+                registry: &lists,
+                basis: Some(basis),
+            },
+        });
+        let size = |feature: &Feature| {
+            let own = environment.container_size(found)?;
+            fits_size(feature, own, basis.is_vertical, &basis)
+        };
+        let holds = condition.holds(&|test| match test {
+            ContainerTest::Size(feature) => size(feature),
+            ContainerTest::Late(text) => {
+                let text = substitute(text, &mut *values.borrow_mut())?;
+                size(&read_size(&text)?)
+            }
+            ContainerTest::Style(inner) => {
+                inner.holds(&|test| Some(values.borrow_mut().fits(test)))
+            }
+            ContainerTest::Scroll(inner) => {
+                let state = environment.scroll_state(found)?;
+                inner.holds(&|test| Some(test.holds(&state, style.flow())))
+            }
+        });
+        holds == Some(true)
+    }
+
+    /// Returns the nearest container with a name that can be asked for
+    /// something.
     fn container(
         &self,
         node: NodeRef,
         name: Option<Atom>,
-        needs_size: bool,
+        needs: Needs,
         environment: &dyn Environment,
     ) -> Option<NodeRef> {
-        let mut at = shown_parent(node, environment);
+        let mut at = match self.is_inside.get() {
+            true => Some(node),
+            false => shown_parent(node, environment),
+        };
         while let Some(node) = at {
             let style = self.style(node, environment);
-            let is_sized = style
-                .get(Property::CONTAINER_TYPE)
-                .items()
-                .iter()
-                .any(|item| item.is(Word::SIZE) || item.is(Word::INLINE_SIZE));
+            let is_vertical = style.flow().is_vertical;
+            let is_fitting = needs.fit(style.get(Property::CONTAINER_TYPE), is_vertical);
             let is_named = name.is_none_or(|name| {
                 let names = style.get(Property::CONTAINER_NAME).items();
                 names.iter().any(|own| *own == Value::Name(name))
             });
-            if (is_sized || !needs_size) && is_named {
+            if is_fitting && is_named {
                 return Some(node);
             }
             at = shown_parent(node, environment);
@@ -1228,6 +1383,7 @@ impl Styles {
         key: Option<PseudoKey>,
         environment: &dyn Environment,
     ) -> Vec<Match> {
+        let was_inside = self.is_inside.replace(key.is_some());
         let mut out = Vec::with_capacity(16);
         let matcher = Matcher::new(environment);
         let level = |origin, context| Level {
@@ -1329,6 +1485,7 @@ impl Styles {
             }
             self.collect_parts(node, depth, &scopes, &matcher, &mut out, &context);
         }
+        self.is_inside.set(was_inside);
         out
     }
 
@@ -1497,18 +1654,25 @@ impl Styles {
         Some(style)
     }
 
-    /// Returns the size of the nearest container on each side.
-    fn container_sizes(&self, node: NodeRef, environment: &dyn Environment) -> (f64, f64) {
+    /// Returns the size of the nearest container on each side, which can be the
+    /// element itself for its pseudo-elements.
+    fn container_sizes(
+        &self,
+        node: NodeRef,
+        is_inside: bool,
+        environment: &dyn Environment,
+    ) -> (f64, f64) {
         let device = self.device.get();
         let (mut width, mut height) = (None, None);
-        let mut at = shown_parent(node, environment);
+        let mut at = match is_inside {
+            true => Some(node),
+            false => shown_parent(node, environment),
+        };
         while let Some(node) = at {
             if width.is_some() && height.is_some() {
                 break;
             }
-            let Some(style) = self.cache.borrow().get(&node).cloned() else {
-                break;
-            };
+            let style = self.style(node, environment);
             let kind = style.get(Property::CONTAINER_TYPE).items();
             let is_size = kind.iter().any(|item| item.is(Word::SIZE));
             let is_inline = kind.iter().any(|item| item.is(Word::INLINE_SIZE));
@@ -1607,6 +1771,21 @@ impl Styles {
             device: &device,
             is_dark: false,
             is_vertical: style.flow().is_vertical,
+        };
+        let moving = moved.animations.iter().chain(&moved.transitions);
+        let blocks = matches.iter().map(|each| &each.block).chain(moving);
+        let units = blocks.fold(0, |all, block| all | block.units());
+        let has_letters = units & units::FONT != 0;
+        if units & units::CONTAINER != 0 {
+            basis.container = self.container_sizes(node, key.is_some(), environment);
+        }
+        if has_letters && !is_root {
+            (basis.root_size, basis.root_font, basis.root_line) =
+                self.root_letters(node, environment);
+        }
+        let letters = |style: &Style| match has_letters {
+            true => environment.fonts(style),
+            false => FontSizes::guess(style.font_size()),
         };
         let registries = self.registry.borrow();
         let own_rules = self.scopes.borrow().get(&root_of(node)).cloned();
@@ -1716,7 +1895,7 @@ impl Styles {
                 Some((_, Some(Word::INITIAL))) => 16.0,
                 Some((_, Some(word))) if word.is_global() => parent.font_size(),
                 Some((value, _)) => {
-                    basis.font = environment.fonts(parent);
+                    basis.font = letters(parent);
                     basis.line_height = parent.line_height().unwrap_or(basis.font.line);
                     compute_font_size(value, parent.font_size(), now_mono, &basis)
                 }
@@ -1752,7 +1931,7 @@ impl Styles {
                 style.set(property, made);
             }
         }
-        basis.font = environment.fonts(&style);
+        basis.font = letters(&style);
         if is_root {
             basis.root_font = basis.font;
         }
@@ -1773,11 +1952,7 @@ impl Styles {
             self.root
                 .set((basis.root_size, basis.root_font, basis.root_line));
         }
-        let moving = moved.animations.iter().chain(&moved.transitions);
-        let blocks = matches.iter().map(|each| &each.block).chain(moving);
-        if { blocks }.any(|block| uses_containers(block)) {
-            basis.container = self.container_sizes(node, environment);
-        }
+
         if needs_custom {
             resolver.done.clear();
             resolver.broken.clear();
@@ -1854,50 +2029,38 @@ impl Styles {
     }
 }
 
-/// Reports whether declarations mention the size of containers.
-fn uses_containers(block: &LazyBlock) -> bool {
-    fn has(value: &Value) -> bool {
-        match value {
-            Value::Size(_, unit) => unit.name().starts_with("cq"),
-            Value::List(items) => items.iter().any(has),
-            Value::Function(function) => function.items.iter().any(has),
-            Value::Calc(calc) => {
-                let found = Cell::new(false);
-                let _ = calc.map(&|leaf| {
-                    found.set(found.get() || has(leaf));
-                    leaf.clone()
-                });
-                found.get()
-            }
-            Value::Raw(raw) | Value::Part(_, raw) => raw.text.contains("cq"),
-            _ => false,
+/// Reports whether a container with a size is what a feature asks for.
+fn fits_size(
+    feature: &Feature,
+    (width, height): (f64, f64),
+    is_vertical: bool,
+    basis: &Basis,
+) -> Option<bool> {
+    let own = match base_name(&feature.name) {
+        "width" => width,
+        "height" => height,
+        "inline-size" if is_vertical => height,
+        "inline-size" => width,
+        "block-size" if is_vertical => width,
+        "block-size" => height,
+        "aspect-ratio" => width / height,
+        "orientation" => {
+            let word = match width > height {
+                true => "landscape",
+                false => "portrait",
+            };
+            return Some(compare_word(feature, word));
         }
-    }
-    block
-        .get()
-        .list
-        .iter()
-        .any(|declaration| has(&declaration.value))
-}
-
-/// Reports whether a style has the value a container is asked for.
-fn fits_style(style: &Style, text: &str) -> bool {
-    let (name, value) = match text.split_once(':') {
-        Some((name, value)) => (name.trim(), Some(value.trim())),
-        None => (text.trim(), None),
+        _ => return None,
     };
-    if name.starts_with("--") {
-        let own = style.custom.get(Atom::new(name));
-        return match value {
-            Some(value) => own.is_some_and(|own| own.trim() == value),
-            None => own.is_some(),
-        };
-    }
-    let (Some(property), Some(value)) = (Property::find(name), value) else {
-        return false;
+    let number = |value: &Value| match value {
+        Value::Size(..) | Value::Calc(_) => {
+            let made = compute(Property::CONTENT, value, basis);
+            made.resolve(0.0).or_else(|| made.number())
+        }
+        other => number_of(other, basis.device),
     };
-    !property.is_shorthand()
-        && parse::parse_longhand(property, value).is_some_and(|value| value == *style.get(property))
+    compare(feature, own, &number)
 }
 
 /// Returns the weight that is bolder than another one.
