@@ -2,7 +2,7 @@
 //! end.
 
 use crate::block::{Filling, Flow, Room, static_edge};
-use crate::engine::{Engine, Range, Space, length};
+use crate::engine::{Engine, Range, length};
 use crate::fonts::{FontSet, Used};
 use crate::fragment::{Edge, Fragment};
 use crate::geometry::{Axes, Edges, Len, Logical};
@@ -1226,7 +1226,6 @@ impl Engine<'_> {
                         break;
                     }
                     line.items.push(part);
-                    has_content = true;
                     cursor.item += 1;
                     cursor.at = 0;
                     self.end_line(paragraph, &mut line, width, false);

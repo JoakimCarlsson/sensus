@@ -4,7 +4,7 @@
 use crate::block::Room;
 use crate::engine::{Engine, length};
 use crate::fragment::{Child, Edge, Fragment, Out, Shape, TextPart};
-use crate::geometry::{Axes, Edges, Len, Logical, Offset, Sides, Size};
+use crate::geometry::{Axes, Edges, Len, Logical};
 use crate::inline::{ItemKind, Line, LineItem, Paragraph, is_central, other_fonts};
 use crate::tree::{BoxId, Kind, flag};
 use css::value::Value;

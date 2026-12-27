@@ -1284,16 +1284,7 @@ impl<'a> Engine<'a> {
 
     /// Reports whether what sticks out of a fragment cannot be seen.
     pub fn hides_spill(&self, fragment: &Fragment) -> bool {
-        if !matches!(fragment.shape, Shape::Block) {
-            return false;
-        }
-        let own = &self.tree[fragment.id];
-        let style = &own.style;
-        let is_line_part = own.is_inline_box();
-        !is_line_part
-            && !own.is(flag::ANONYMOUS)
-            && (style.word(Property::OVERFLOW_X) != Word::VISIBLE
-                || crate::tree::contains(style, Word::PAINT))
+        matches!(fragment.shape, Shape::Block) && self.tree[fragment.id].is(flag::HIDES)
     }
 }
 

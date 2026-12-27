@@ -1,0 +1,917 @@
+//! A page that was laid out: where everything is in the window, and in which
+//! order it is painted.
+
+use crate::engine::{Engine, INSETS, Space, length};
+use crate::fragment::{Fragment, Shape};
+use crate::geometry::{Bounds, Len, Offset, Size};
+use crate::tree::{BoxId, Page, Tree, build, flag, is_transformed};
+use css::style::Style;
+use css::transform::Matrix;
+use css::value::Value;
+use css::{Property, Word};
+use dom::NodeRef;
+use std::cell::OnceCell;
+use std::rc::Rc;
+
+/// A fragment with its place in the one around it.
+#[derive(Debug)]
+pub struct Spot {
+    /// The fragment.
+    pub fragment: Rc<Fragment>,
+    /// Its place from the corner of the one around it, moved as it is shown.
+    pub at: Offset,
+    /// The number of the one around it.
+    pub parent: u32,
+    /// The number after the last one in it.
+    pub end: u32,
+}
+
+/// A step of painting. Numbers are those of spots.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Step {
+    /// Paints the background and borders of a box.
+    Decor(u32),
+    /// Paints text, or a picture or control.
+    Content(u32),
+    /// Lets only what is inside of a box be seen from here on.
+    Clip(u32),
+    /// Undoes the last clip.
+    Unclip,
+    /// Starts something that is painted as a whole.
+    Enter(u32),
+    /// Ends it.
+    Leave(u32),
+    /// Paints the outline of a box.
+    Outline(u32),
+}
+
+/// A page that was laid out.
+pub struct View {
+    /// The boxes.
+    pub tree: Tree,
+    /// The size of the window.
+    pub size: Size,
+    /// All fragments, those around others first.
+    pub spots: Vec<Spot>,
+    /// The numbers of spots by box, sorted.
+    by_box: Vec<(BoxId, u32)>,
+    /// The steps of painting.
+    steps: OnceCell<Vec<Step>>,
+}
+
+/// Where something is: a place, moved by a map if there is one.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Place {
+    /// To the right.
+    pub x: f64,
+    /// Down.
+    pub y: f64,
+    /// The map from there to the window.
+    pub map: Option<Matrix>,
+}
+
+impl Place {
+    /// Returns the map from the thing to the window.
+    pub fn matrix(&self) -> Matrix {
+        let moved = Matrix::translation(self.x, self.y, 0.0);
+        match &self.map {
+            Some(map) => map.after(&moved),
+            None => moved,
+        }
+    }
+
+    /// Returns the corners of a rectangle in the thing, as they are in the
+    /// window.
+    pub fn corners(&self, rect: [f64; 4]) -> [(f64, f64); 4] {
+        let [x, y, width, height] = rect;
+        let (x, y) = (x + self.x, y + self.y);
+        let corners = [
+            (x, y),
+            (x + width, y),
+            (x + width, y + height),
+            (x, y + height),
+        ];
+        match &self.map {
+            Some(map) => corners.map(|(x, y)| {
+                let [x, y, _, w] = map.apply([x, y, 0.0, 1.0]);
+                if w == 0.0 { (x, y) } else { (x / w, y / w) }
+            }),
+            None => corners,
+        }
+    }
+
+    /// Returns the rectangle around one in the thing, as `x`, `y`, width and
+    /// height.
+    pub fn bounds(&self, rect: [f64; 4]) -> [f64; 4] {
+        if self.map.is_none() {
+            return [rect[0] + self.x, rect[1] + self.y, rect[2], rect[3]];
+        }
+        let corners = self.corners(rect);
+        let reach = |pick: fn(&(f64, f64)) -> f64| {
+            let values = corners.iter().map(pick);
+            values.fold((f64::MAX, f64::MIN), |(low, high), own| {
+                (low.min(own), high.max(own))
+            })
+        };
+        let ((left, right), (top, bottom)) = (reach(|own| own.0), reach(|own| own.1));
+        [left, top, right - left, bottom - top]
+    }
+}
+
+/// Returns a rectangle in pixels.
+pub fn pixels(bounds: &Bounds) -> [f64; 4] {
+    [
+        bounds.at.x.to_f64(),
+        bounds.at.y.to_f64(),
+        bounds.size.width.to_f64(),
+        bounds.size.height.to_f64(),
+    ]
+}
+
+/// Returns the place two values stand for in a box, as `transform-origin`
+/// writes them.
+pub fn origin(value: &Value, size: (f64, f64)) -> (f64, f64, f64) {
+    let items = value.items();
+    let read = |at: usize, whole: f64| match items.get(at) {
+        Some(Value::Word(Word::LEFT | Word::TOP)) => 0.0,
+        Some(Value::Word(Word::RIGHT | Word::BOTTOM)) => whole,
+        Some(Value::Word(_)) | None => whole / 2.0,
+        Some(other) => other.resolve(whole).unwrap_or(0.0),
+    };
+    let depth = items.get(2).and_then(|own| own.resolve(0.0));
+    (read(0, size.0), read(1, size.1), depth.unwrap_or(0.0))
+}
+
+/// Returns the map `transform` and the properties like it stand for, without
+/// its origin.
+pub fn own_transform(style: &Style, size: (f64, f64)) -> Matrix {
+    let mut own = Matrix::IDENTITY;
+    let value = style.get(Property::TRANSLATE);
+    if !value.is(Word::NONE) {
+        let items = value.items();
+        let read = |at: usize, whole: f64| {
+            let own = items.get(at).and_then(|own| own.resolve(whole));
+            own.unwrap_or(0.0)
+        };
+        own = own.after(&Matrix::translation(
+            read(0, size.0),
+            read(1, size.1),
+            read(2, 0.0),
+        ));
+    }
+    let value = style.get(Property::ROTATE);
+    if !value.is(Word::NONE) {
+        let items = value.items();
+        let numbers: Vec<f64> = items.iter().filter_map(Value::number).collect();
+        let angle = items.iter().find_map(|item| match item {
+            Value::Size(..) | Value::Calc(_) => item.canonical(),
+            _ => None,
+        });
+        let axis = if items.iter().any(|item| item.is(Word::X)) {
+            [1.0, 0.0, 0.0]
+        } else if items.iter().any(|item| item.is(Word::Y)) {
+            [0.0, 1.0, 0.0]
+        } else if let [x, y, z] = numbers[..] {
+            [x, y, z]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        let [x, y, z] = axis;
+        own = own.after(&Matrix::rotation(x, y, z, angle.unwrap_or(0.0)));
+    }
+    let value = style.get(Property::SCALE);
+    if !value.is(Word::NONE) {
+        let items = value.items();
+        let read = |at: usize| items.get(at).and_then(Value::share);
+        let x = read(0).unwrap_or(1.0);
+        own = own.after(&Matrix::scaling(
+            x,
+            read(1).unwrap_or(x),
+            read(2).unwrap_or(1.0),
+        ));
+    }
+    let value = style.get(Property::TRANSFORM);
+    if let Some(map) = Matrix::read(value, size) {
+        own = own.after(&map);
+    }
+    own
+}
+
+/// Reports whether a box is painted as a whole.
+fn is_context(tree: &Tree, id: BoxId) -> bool {
+    let own = &tree[id];
+    let style = &own.style;
+    if own.is(flag::ANONYMOUS) || own.node.is_none() {
+        return id == BoxId::VIEW;
+    }
+    if own.is(flag::ROOT) {
+        return true;
+    }
+    let position = style.word(Property::POSITION);
+    if matches!(position, Word::FIXED | Word::STICKY) {
+        return true;
+    }
+    let has_index = !style.get(Property::Z_INDEX).is(Word::AUTO);
+    if has_index && (position != Word::STATIC || own.is(flag::ITEM)) {
+        return true;
+    }
+    if style.number(Property::OPACITY) < 1.0 {
+        return true;
+    }
+    let is = |property: Property, usual: Word| style.get(property).is(usual);
+    if !own.is_inline_box() {
+        let is_moved = is_transformed(style)
+            || !is(Property::TRANSFORM_STYLE, Word::FLAT)
+            || crate::tree::contains(style, Word::LAYOUT)
+            || crate::tree::contains(style, Word::PAINT);
+        if is_moved {
+            return true;
+        }
+    }
+    !is(Property::FILTER, Word::NONE)
+        || !is(Property::BACKDROP_FILTER, Word::NONE)
+        || !is(Property::MIX_BLEND_MODE, Word::NORMAL)
+        || !is(Property::ISOLATION, Word::AUTO)
+        || !is(Property::CLIP_PATH, Word::NONE)
+        || !is(Property::MASK_IMAGE, Word::NONE)
+        || own.is(flag::WILL_STACK)
+}
+
+/// Writes the steps of painting.
+struct Order<'v> {
+    /// The page.
+    view: &'v View,
+    /// What was written.
+    steps: Vec<Step>,
+}
+
+/// Something that is painted at its own turn.
+struct Layer {
+    /// Its spot.
+    spot: u32,
+    /// Its `z-index`.
+    index: i64,
+    /// Whether it is painted as a whole.
+    is_whole: bool,
+}
+
+impl Order<'_> {
+    /// Returns the numbers of the spots directly in another one.
+    fn children(&self, spot: u32) -> Vec<u32> {
+        let spots = &self.view.spots;
+        let end = spots[spot as usize].end;
+        let mut at = spot + 1;
+        let mut found = Vec::new();
+        while at < end {
+            found.push(at);
+            at = spots[at as usize].end;
+        }
+        found
+    }
+
+    /// Returns the box of a spot.
+    fn id(&self, spot: u32) -> BoxId {
+        self.view.spots[spot as usize].fragment.id
+    }
+
+    /// Reports whether a spot is that of a box, not a line or text.
+    fn is_box(&self, spot: u32) -> bool {
+        !matches!(
+            self.view.spots[spot as usize].fragment.shape,
+            Shape::Text(_) | Shape::Line(_)
+        )
+    }
+
+    /// Reports whether a box has its own turn.
+    fn is_apart(&self, spot: u32) -> bool {
+        if !self.is_box(spot) {
+            return false;
+        }
+        let id = self.id(spot);
+        let own = &self.view.tree[id];
+        let is_placed = !own.is(flag::ANONYMOUS)
+            && own.node.is_some()
+            && own.style.word(Property::POSITION) != Word::STATIC;
+        is_placed || is_context(&self.view.tree, id)
+    }
+
+    /// Collects what has its own turn in a box painted as a whole.
+    fn gather(&self, spot: u32, layers: &mut Vec<Layer>) {
+        for child in self.children(spot) {
+            if !self.is_apart(child) {
+                self.gather(child, layers);
+                continue;
+            }
+            let id = self.id(child);
+            let own = &self.view.tree[id];
+            let is_whole = is_context(&self.view.tree, id);
+            let is_placed = own.style.word(Property::POSITION) != Word::STATIC;
+            let index = if is_placed || own.is(flag::ITEM) {
+                own.style.number(Property::Z_INDEX) as i64
+            } else {
+                0
+            };
+            layers.push(Layer {
+                spot: child,
+                index,
+                is_whole,
+            });
+            if !is_whole {
+                self.gather(child, layers);
+            }
+        }
+    }
+
+    /// Starts the clips of boxes between something and what it is painted in.
+    /// Returns how many there are.
+    fn open_clips(&mut self, spot: u32, whole: u32) -> usize {
+        let mut chain = Vec::new();
+        let mut at = self.view.spots[spot as usize].parent;
+        while at != whole {
+            if self.view.is_clipping(at) {
+                chain.push(at);
+            }
+            at = self.view.spots[at as usize].parent;
+        }
+        for clip in chain.iter().rev() {
+            self.steps.push(Step::Clip(*clip));
+        }
+        chain.len()
+    }
+
+    /// Ends some clips.
+    fn close_clips(&mut self, count: usize) {
+        for _ in 0..count {
+            self.steps.push(Step::Unclip);
+        }
+    }
+
+    /// Paints a layer.
+    fn layer(&mut self, layer: &Layer, whole: u32) {
+        let count = self.open_clips(layer.spot, whole);
+        if layer.is_whole {
+            self.whole(layer.spot);
+        } else {
+            self.apart(layer.spot);
+        }
+        self.close_clips(count);
+    }
+
+    /// Paints a box as a whole, with everything in it.
+    fn whole(&mut self, spot: u32) {
+        self.steps.push(Step::Enter(spot));
+        self.steps.push(Step::Decor(spot));
+        let mut layers = Vec::new();
+        self.gather(spot, &mut layers);
+        layers.sort_by_key(|layer| layer.index);
+        let is_clipping = self.view.is_clipping(spot);
+        if is_clipping {
+            self.steps.push(Step::Clip(spot));
+        }
+        let first = layers.partition_point(|layer| layer.index < 0);
+        for layer in &layers[..first] {
+            self.layer(layer, spot);
+        }
+        self.inside(spot);
+        for layer in &layers[first..] {
+            self.layer(layer, spot);
+        }
+        if is_clipping {
+            self.steps.push(Step::Unclip);
+        }
+        self.steps.push(Step::Outline(spot));
+        self.steps.push(Step::Leave(spot));
+    }
+
+    /// Paints a box at once, but not what has its own turn.
+    fn apart(&mut self, spot: u32) {
+        self.steps.push(Step::Decor(spot));
+        let is_clipping = self.view.is_clipping(spot);
+        if is_clipping {
+            self.steps.push(Step::Clip(spot));
+        }
+        self.inside(spot);
+        if is_clipping {
+            self.steps.push(Step::Unclip);
+        }
+        self.steps.push(Step::Outline(spot));
+    }
+
+    /// Paints what is in a box: blocks, then what floats, then lines.
+    fn inside(&mut self, spot: u32) {
+        let is_inline = matches!(
+            self.view.spots[spot as usize].fragment.shape,
+            Shape::Inline(..)
+        );
+        if !is_inline {
+            self.blocks(spot);
+            self.floats(spot);
+        }
+        self.content(spot);
+    }
+
+    /// Reports whether a box is painted at once in a line or among items.
+    fn is_atom(&self, spot: u32) -> bool {
+        let own = &self.view.tree[self.id(spot)];
+        let shape = &self.view.spots[spot as usize].fragment.shape;
+        matches!(shape, Shape::Block)
+            && (own.is(flag::ITEM) || own.is_inline_level() && !own.is(flag::FLOATS))
+    }
+
+    /// Calls a function for a child that clips, with its clip around.
+    fn clipped(&mut self, spot: u32, paint: impl FnOnce(&mut Self)) {
+        let is_clipping = self.view.is_clipping(spot);
+        if !is_clipping {
+            paint(self);
+            return;
+        }
+        let before = self.steps.len();
+        self.steps.push(Step::Clip(spot));
+        paint(self);
+        if self.steps.len() == before + 1 {
+            self.steps.pop();
+        } else {
+            self.steps.push(Step::Unclip);
+        }
+    }
+
+    /// Paints the backgrounds of blocks.
+    fn blocks(&mut self, spot: u32) {
+        for child in self.children(spot) {
+            let is_block = matches!(self.view.spots[child as usize].fragment.shape, Shape::Block);
+            let own = &self.view.tree[self.id(child)];
+            if !is_block || own.is(flag::FLOATS) || self.is_apart(child) || self.is_atom(child) {
+                continue;
+            }
+            self.steps.push(Step::Decor(child));
+            self.clipped(child, |order| order.blocks(child));
+        }
+    }
+
+    /// Paints what floats.
+    fn floats(&mut self, spot: u32) {
+        for child in self.children(spot) {
+            if self.is_apart(child) || self.is_box(child) && self.is_atom(child) {
+                continue;
+            }
+            if self.is_box(child) && self.view.tree[self.id(child)].is(flag::FLOATS) {
+                self.apart(child);
+                continue;
+            }
+            self.clipped(child, |order| order.floats(child));
+        }
+    }
+
+    /// Paints lines and pictures.
+    fn content(&mut self, spot: u32) {
+        let view = self.view;
+        let own = &view.tree[self.id(spot)];
+        if self.is_box(spot) && (own.is_replaced() || own.control.is_some()) {
+            self.steps.push(Step::Content(spot));
+        }
+        for child in self.children(spot) {
+            if self.is_apart(child) {
+                continue;
+            }
+            match view.spots[child as usize].fragment.shape {
+                Shape::Text(_) => self.steps.push(Step::Content(child)),
+                Shape::Line(_) => self.content(child),
+                Shape::Inline(..) => {
+                    self.steps.push(Step::Decor(child));
+                    self.content(child);
+                    self.steps.push(Step::Outline(child));
+                }
+                Shape::Block => {
+                    if view.tree[self.id(child)].is(flag::FLOATS) {
+                        continue;
+                    }
+                    if self.is_atom(child) {
+                        self.apart(child);
+                        continue;
+                    }
+                    self.clipped(child, |order| order.content(child));
+                    self.steps.push(Step::Outline(child));
+                }
+            }
+        }
+    }
+}
+
+impl View {
+    /// Lays out a page.
+    pub fn new(page: &dyn Page, root: Option<NodeRef>) -> View {
+        let tree = build(page, root);
+        let device = page.device();
+        let size = Size::new(Len::px(device.width), Len::px(device.height));
+        let mut spots = Vec::new();
+        {
+            let engine = Engine::new(&tree, page);
+            let axes = engine.axes(BoxId::VIEW);
+            let logical = axes.size(size);
+            let mut space = Space::of(logical.inline, Some(logical.block));
+            space.fixed.inline = Some(logical.inline);
+            space.fixed.block = Some(logical.block);
+            space.is_definite = true;
+            let fragment = engine.layout(BoxId::VIEW, &space);
+            add_spots(&mut spots, &fragment, Offset::default(), 0);
+        }
+        let numbered = spots.iter().enumerate();
+        let mut by_box: Vec<(BoxId, u32)> = numbered
+            .map(|(number, spot)| (spot.fragment.id, number as u32))
+            .collect();
+        by_box.sort_unstable();
+        View {
+            tree,
+            size,
+            spots,
+            by_box,
+            steps: OnceCell::new(),
+        }
+    }
+
+    /// Returns the numbers of the spots of a box.
+    pub fn spots_of(&self, id: BoxId) -> impl Iterator<Item = u32> + '_ {
+        let start = self.by_box.partition_point(|(own, _)| *own < id);
+        let own = self.by_box[start..].iter();
+        own.take_while(move |(own, _)| *own == id)
+            .map(|(_, spot)| *spot)
+    }
+
+    /// Returns the box of a node.
+    pub fn box_of(&self, node: NodeRef) -> Option<BoxId> {
+        self.tree.by_node.get(&node).copied()
+    }
+
+    /// Returns the first spot of a node.
+    pub fn first_spot(&self, node: NodeRef) -> Option<u32> {
+        self.spots_of(self.box_of(node)?).next()
+    }
+
+    /// Returns a spot.
+    pub fn spot(&self, number: u32) -> &Spot {
+        &self.spots[number as usize]
+    }
+
+    /// Returns the style of a spot.
+    pub fn style(&self, number: u32) -> &Rc<Style> {
+        &self.tree[self.spot(number).fragment.id].style
+    }
+
+    /// Reports whether what sticks out of a spot is not seen.
+    pub fn is_clipping(&self, number: u32) -> bool {
+        let fragment = &self.spot(number).fragment;
+        matches!(fragment.shape, Shape::Block) && self.tree[fragment.id].is(flag::HIDES)
+    }
+
+    /// Reports whether the content of a spot can be scrolled.
+    pub fn is_scroller(&self, number: u32) -> bool {
+        let fragment = &self.spot(number).fragment;
+        number != 0
+            && matches!(fragment.shape, Shape::Block)
+            && self.tree[fragment.id].is(flag::CLIPS)
+    }
+
+    /// Returns how far the content of a spot is scrolled.
+    pub fn scroll(&self, page: &dyn Page, number: u32) -> (f64, f64) {
+        if number == 0 {
+            return page.window_scroll();
+        }
+        if !self.is_scroller(number) {
+            return (0.0, 0.0);
+        }
+        let node = self.tree[self.spot(number).fragment.id].node;
+        node.map_or((0.0, 0.0), |node| page.scroll(node))
+    }
+
+    /// Reports whether a spot stays where it is when the window is scrolled.
+    fn is_fixed(&self, number: u32) -> bool {
+        let own = &self.tree[self.spot(number).fragment.id];
+        own.is(flag::OUT) && own.style.word(Property::POSITION) == Word::FIXED
+    }
+
+    /// Returns the map of a box that is turned or made larger, with its origin.
+    pub fn transform(&self, number: u32) -> Option<Matrix> {
+        let fragment = &self.spot(number).fragment;
+        let own = &self.tree[fragment.id];
+        let has_map = own.is(flag::HOLDS_FIXED)
+            && !own.is_inline_box()
+            && matches!(fragment.shape, Shape::Block)
+            && is_transformed(&own.style);
+        if !has_map {
+            return None;
+        }
+        let size = (fragment.size.width.to_f64(), fragment.size.height.to_f64());
+        let map = own_transform(&own.style, size);
+        if map == Matrix::IDENTITY {
+            return None;
+        }
+        let (x, y, z) = origin(own.style.get(Property::TRANSFORM_ORIGIN), size);
+        let back = Matrix::translation(-x, -y, -z);
+        Some(Matrix::translation(x, y, z).after(&map).after(&back))
+    }
+
+    /// Returns the map a box has for what is in it because of `perspective`.
+    fn perspective(&self, number: u32) -> Option<Matrix> {
+        let fragment = &self.spot(number).fragment;
+        let own = &self.tree[fragment.id];
+        if !matches!(fragment.shape, Shape::Block) {
+            return None;
+        }
+        let distance = own.style.get(Property::PERSPECTIVE).resolve(0.0)?;
+        let size = (fragment.size.width.to_f64(), fragment.size.height.to_f64());
+        let (x, y, _) = origin(own.style.get(Property::PERSPECTIVE_ORIGIN), size);
+        let back = Matrix::translation(-x, -y, 0.0);
+        let map = Matrix::perspective(distance.max(1.0));
+        Some(Matrix::translation(x, y, 0.0).after(&map).after(&back))
+    }
+
+    /// Returns where a spot is in the window, given where the one around it is.
+    fn step_down(&self, page: &dyn Page, number: u32, around: &Place) -> Place {
+        let spot = self.spot(number);
+        let mut place = *around;
+        if number != 0 {
+            let scroll = if spot.parent == 0 && self.is_fixed(number) {
+                (0.0, 0.0)
+            } else {
+                self.scroll(page, spot.parent)
+            };
+            if let Some(map) = self.perspective(spot.parent) {
+                place = Place {
+                    x: 0.0,
+                    y: 0.0,
+                    map: Some(place.matrix().after(&map)),
+                };
+            }
+            let shift = self.sticky_shift(page, number);
+            place.x += spot.at.x.to_f64() - scroll.0 + shift.0;
+            place.y += spot.at.y.to_f64() - scroll.1 + shift.1;
+        }
+        if let Some(map) = self.transform(number) {
+            place = Place {
+                x: 0.0,
+                y: 0.0,
+                map: Some(place.matrix().after(&map)),
+            };
+        }
+        place
+    }
+
+    /// Returns where a spot is in the window.
+    pub fn place(&self, page: &dyn Page, number: u32) -> Place {
+        let mut chain = vec![number];
+        let mut at = number;
+        while at != 0 {
+            at = self.spot(at).parent;
+            chain.push(at);
+        }
+        let start = Place {
+            x: 0.0,
+            y: 0.0,
+            map: None,
+        };
+        chain
+            .iter()
+            .rev()
+            .fold(start, |place, number| self.step_down(page, *number, &place))
+    }
+
+    /// Returns where all spots are in the window.
+    pub fn places(&self, page: &dyn Page) -> Vec<Place> {
+        let start = Place {
+            x: 0.0,
+            y: 0.0,
+            map: None,
+        };
+        let mut places: Vec<Place> = Vec::with_capacity(self.spots.len());
+        for (number, spot) in self.spots.iter().enumerate() {
+            let around = if number == 0 {
+                start
+            } else {
+                places[spot.parent as usize]
+            };
+            places.push(self.step_down(page, number as u32, &around));
+        }
+        places
+    }
+
+    /// Returns where a spot is on the page if nothing is scrolled or turned.
+    pub fn page_place(&self, number: u32) -> Offset {
+        let mut at = number;
+        let mut place = Offset::default();
+        while at != 0 {
+            let spot = self.spot(at);
+            place += spot.at;
+            at = spot.parent;
+        }
+        place
+    }
+
+    /// Returns how far a box with `position: sticky` moves to stay in view.
+    fn sticky_shift(&self, page: &dyn Page, number: u32) -> (f64, f64) {
+        let none = (0.0, 0.0);
+        let spot = self.spot(number);
+        let own = &self.tree[spot.fragment.id];
+        let is_sticky = own.style.word(Property::POSITION) == Word::STICKY
+            && !own.is(flag::ANONYMOUS)
+            && matches!(spot.fragment.shape, Shape::Block);
+        if !is_sticky {
+            return none;
+        }
+        let mut place = spot.at;
+        let mut scroller = spot.parent;
+        while scroller != 0 && !self.is_scroller(scroller) {
+            place += self.spot(scroller).at;
+            scroller = self.spot(scroller).parent;
+        }
+        let view = &self.spot(scroller).fragment;
+        let port = view.padding_box();
+        let scroll = self.scroll(page, scroller);
+        let holder = &self.spot(spot.parent).fragment;
+        let room = holder.content_box();
+        let shift = |sides: (usize, usize),
+                     at: Len,
+                     size: Len,
+                     port: (Len, Len),
+                     scroll: f64,
+                     own: Len,
+                     room: (Len, Len)| {
+            let whole = Some(port.1 - port.0);
+            let inset = |side: usize| length(own_style(self, number).get(INSETS[side]), whole);
+            let at = at.to_f64() - scroll;
+            let (low, high) = (port.0.to_f64(), port.1.to_f64());
+            let mut move_by = 0.0;
+            if let Some(last) = inset(sides.1) {
+                let limit = high - last.to_f64() - size.to_f64();
+                if at > limit {
+                    let most = (own - room.0).to_f64().max(0.0);
+                    move_by = (limit - at).max(-most);
+                }
+            }
+            if let Some(first) = inset(sides.0) {
+                let limit = low + first.to_f64();
+                if at < limit {
+                    let most = (room.1 - own - size).to_f64().max(0.0);
+                    move_by = (limit - at).min(most);
+                }
+            }
+            move_by
+        };
+        let size = spot.fragment.size;
+        (
+            shift(
+                (3, 1),
+                place.x,
+                size.width,
+                (port.at.x, port.right()),
+                scroll.0,
+                spot.at.x,
+                (room.at.x, room.right()),
+            ),
+            shift(
+                (0, 2),
+                place.y,
+                size.height,
+                (port.at.y, port.bottom()),
+                scroll.1,
+                spot.at.y,
+                (room.at.y, room.bottom()),
+            ),
+        )
+    }
+
+    /// Returns the steps of painting.
+    pub fn steps(&self) -> &[Step] {
+        self.steps.get_or_init(|| {
+            let mut order = Order {
+                view: self,
+                steps: Vec::with_capacity(self.spots.len() * 2),
+            };
+            order.whole(0);
+            order.steps
+        })
+    }
+
+    /// Returns the nodes at a place in the window, the one in front first.
+    pub fn nodes_at(&self, page: &dyn Page, x: f64, y: f64) -> Vec<NodeRef> {
+        let places = self.places(page);
+        let mut clips: Vec<bool> = Vec::new();
+        let mut found: Vec<NodeRef> = Vec::new();
+        let hits = |number: u32, rect: [f64; 4], corners: Option<&Fragment>| {
+            let place = &places[number as usize];
+            let (own_x, own_y) = match &place.map {
+                None => (x - place.x, y - place.y),
+                Some(_) => match place.matrix().inverse() {
+                    Some(back) => {
+                        let Some(point) = back_to_plane(&back, x, y) else {
+                            return false;
+                        };
+                        point
+                    }
+                    None => return false,
+                },
+            };
+            let is_in = own_x >= rect[0]
+                && own_x < rect[0] + rect[2]
+                && own_y >= rect[1]
+                && own_y < rect[1] + rect[3];
+            is_in
+                && corners.is_none_or(|fragment| {
+                    crate::shape::is_in_corners(self, fragment, own_x, own_y)
+                })
+        };
+        for step in self.steps() {
+            match *step {
+                Step::Clip(number) => {
+                    let fragment = &self.spot(number).fragment;
+                    let is_seen = clips.last().copied().unwrap_or(true)
+                        && (number == 0 || hits(number, pixels(&fragment.padding_box()), None));
+                    clips.push(is_seen);
+                }
+                Step::Unclip => {
+                    clips.pop();
+                }
+                Step::Decor(number) | Step::Content(number) => {
+                    if !clips.last().copied().unwrap_or(true) {
+                        continue;
+                    }
+                    let fragment = &self.spot(number).fragment;
+                    let own = &self.tree[fragment.id];
+                    let is_text = matches!(fragment.shape, Shape::Text(_));
+                    let style = &own.style;
+                    if style.word(Property::VISIBILITY) != Word::VISIBLE
+                        || style.word(Property::POINTER_EVENTS) == Word::NONE
+                    {
+                        continue;
+                    }
+                    let node = if is_text {
+                        self.element_of(fragment.id)
+                    } else {
+                        own.node.filter(|node| node.as_element().is_some())
+                    };
+                    let Some(node) = node else { continue };
+                    let whole = Bounds::new(Offset::default(), fragment.size);
+                    let corners = (!is_text).then_some(&**fragment);
+                    if hits(number, pixels(&whole), corners) {
+                        found.retain(|own| *own != node);
+                        found.push(node);
+                    }
+                }
+                _ => {}
+            }
+        }
+        found.reverse();
+        found
+    }
+
+    /// Returns the element a text belongs to.
+    pub fn element_of(&self, id: BoxId) -> Option<NodeRef> {
+        let mut at = id;
+        loop {
+            let own = &self.tree[at];
+            if let Some(node) = own.node.filter(|node| node.as_element().is_some()) {
+                return Some(node);
+            }
+            if at == BoxId::VIEW {
+                return None;
+            }
+            at = own.parent;
+        }
+    }
+}
+
+/// Returns the style of a spot.
+fn own_style(view: &View, number: u32) -> &Rc<Style> {
+    view.style(number)
+}
+
+/// Returns the point of a turned plane that is seen at a place.
+fn back_to_plane(back: &Matrix, x: f64, y: f64) -> Option<(f64, f64)> {
+    let near = back.apply([x, y, 0.0, 1.0]);
+    let far = back.apply([x, y, 1.0, 1.0]);
+    let slope = far[2] - near[2];
+    let share = if near[2] == 0.0 {
+        0.0
+    } else if slope == 0.0 {
+        return None;
+    } else {
+        -near[2] / slope
+    };
+    let mix = |at: usize| near[at] + (far[at] - near[at]) * share;
+    let w = mix(3);
+    (w > 0.0).then(|| (mix(0) / w, mix(1) / w))
+}
+
+/// Adds a fragment with all in it.
+fn add_spots(spots: &mut Vec<Spot>, fragment: &Rc<Fragment>, at: Offset, parent: u32) {
+    let number = spots.len() as u32;
+    spots.push(Spot {
+        fragment: fragment.clone(),
+        at,
+        parent,
+        end: 0,
+    });
+    for child in &fragment.children {
+        add_spots(spots, &child.fragment, child.place(), number);
+    }
+    spots[number as usize].end = spots.len() as u32;
+}

@@ -11,7 +11,6 @@ use css::value::Value;
 use css::{Property, Unit, Word};
 use dom::Atom;
 use std::ops::Range as Span;
-use std::rc::Rc;
 
 /// The largest number of rows or columns.
 const MOST: i32 = 10_000;

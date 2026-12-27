@@ -135,6 +135,9 @@ pub trait Page {
     /// Returns how far the content of an element is scrolled.
     fn scroll(&self, node: NodeRef) -> (f64, f64);
 
+    /// Returns how far the window is scrolled.
+    fn window_scroll(&self) -> (f64, f64);
+
     /// Reports whether the page is shown as old browsers did.
     fn is_quirky(&self) -> bool;
 }
@@ -267,6 +270,10 @@ pub mod flag {
     pub const WAS_INLINE: u32 = 1 << 21;
     /// Its content is not shown.
     pub const SKIPS: u32 = 1 << 22;
+    /// What sticks out of it is not seen.
+    pub const HIDES: u32 = 1 << 23;
+    /// It is painted as a whole because that may change soon.
+    pub const WILL_STACK: u32 = 1 << 24;
 }
 
 /// A box.
@@ -527,6 +534,8 @@ struct Builder<'p> {
     styles: Rc<CounterStyles>,
     /// The styles of blocks no element made, by that around them.
     plain: RefCell<FastMap<usize, (Rc<Style>, Rc<Style>)>>,
+    /// The element whose `overflow` is that of the window.
+    passes: Option<NodeRef>,
 }
 
 /// Builds the boxes of a page.
@@ -534,11 +543,25 @@ pub fn build(page: &dyn Page, root: Option<NodeRef>) -> Tree {
     let mut style = Style::child_of(&Style::initial());
     style.set(Property::DISPLAY, Word::BLOCK.into());
     let root_style = root.map(|root| page.style(root));
+    let root_node = root;
+    let mut passes = root;
     if let Some(root) = &root_style {
-        let body = root_body(page);
-        let source = body.as_ref().unwrap_or(root);
+        let body = root_body(page, root_node.expect("it has a style"), root);
+        passes = body.as_ref().map_or(root_node, |own| Some(own.0));
+        let source = body.as_ref().map_or(root, |own| &own.1);
         for property in [Property::WRITING_MODE, Property::DIRECTION] {
             style.set(property, source.get(property).clone());
+        }
+        let scroller = match &body {
+            Some((_, body)) if is_overflow_visible(root) => body,
+            _ => {
+                passes = root_node;
+                root
+            }
+        };
+        for property in [Property::OVERFLOW_X, Property::OVERFLOW_Y] {
+            let value = scroller.get(property).clone();
+            style.set(property, value);
         }
     }
     let mut builder = Builder {
@@ -551,6 +574,7 @@ pub fn build(page: &dyn Page, root: Option<NodeRef>) -> Tree {
         quotes: 0,
         styles: page.counter_styles(),
         plain: RefCell::default(),
+        passes,
     };
     builder.tree.boxes.push(LayoutBox {
         kind: Kind::Block,
@@ -560,7 +584,12 @@ pub fn build(page: &dyn Page, root: Option<NodeRef>) -> Tree {
         pseudo: None,
         parent: BoxId::VIEW,
         children: Vec::new(),
-        flags: flag::HOLDS_OUT | flag::HOLDS_FIXED | flag::CONTEXT | flag::ANONYMOUS,
+        flags: flag::HOLDS_OUT
+            | flag::HOLDS_FIXED
+            | flag::CONTEXT
+            | flag::ANONYMOUS
+            | flag::CLIPS
+            | flag::HIDES,
         control: None,
         marker: None,
     });
@@ -571,9 +600,23 @@ pub fn build(page: &dyn Page, root: Option<NodeRef>) -> Tree {
     builder.tree
 }
 
-/// Returns the style of `body` where that decides how the view runs.
-fn root_body(_page: &dyn Page) -> Option<Rc<Style>> {
-    None
+/// Returns the `body` of a page with its style, if that decides how the view
+/// runs.
+fn root_body(page: &dyn Page, node: NodeRef, root: &Style) -> Option<(NodeRef, Rc<Style>)> {
+    let is_open = |style: &Style| style.get(Property::CONTAIN).is(Word::NONE);
+    if !node.is_html(name::html) || !is_open(root) {
+        return None;
+    }
+    let body = node.children().find(|child| child.is_html(name::body))?;
+    let style = page.style(body);
+    let is_shown = !style.get(Property::DISPLAY).is(Word::NONE);
+    (is_shown && is_open(&style)).then_some((body, style))
+}
+
+/// Reports whether what sticks out of a box is seen.
+fn is_overflow_visible(style: &Style) -> bool {
+    style.word(Property::OVERFLOW_X) == Word::VISIBLE
+        && style.word(Property::OVERFLOW_Y) == Word::VISIBLE
 }
 
 impl Builder<'_> {
@@ -911,8 +954,16 @@ impl Builder<'_> {
             }
             let is_open =
                 |property: Property| matches!(style.word(property), Word::VISIBLE | Word::CLIP);
-            if !is_open(Property::OVERFLOW_X) || !is_open(Property::OVERFLOW_Y) {
-                flags |= flag::CLIPS | flag::CONTEXT;
+            if node.is_none() || node != self.passes {
+                if !is_open(Property::OVERFLOW_X) || !is_open(Property::OVERFLOW_Y) {
+                    flags |= flag::CLIPS | flag::CONTEXT;
+                }
+                if !is_overflow_visible(&style) {
+                    flags |= flag::HIDES;
+                }
+            }
+            if contains(&style, Word::PAINT) {
+                flags |= flag::HIDES;
             }
             let has_columns = has(&style, Property::COLUMN_COUNT, Word::AUTO)
                 || has(&style, Property::COLUMN_WIDTH, Word::AUTO);
@@ -946,6 +997,27 @@ impl Builder<'_> {
             {
                 flags |= flag::CONTEXT;
             }
+        }
+        let stacks = [
+            "opacity",
+            "transform",
+            "translate",
+            "rotate",
+            "scale",
+            "perspective",
+            "filter",
+            "backdrop-filter",
+            "z-index",
+            "position",
+            "clip-path",
+            "mask",
+            "mask-image",
+            "mix-blend-mode",
+            "isolation",
+            "contain",
+        ];
+        if stacks.into_iter().any(will) {
+            flags |= flag::WILL_STACK;
         }
         if has_filter && !is_root {
             flags |= flag::HOLDS_FIXED;
