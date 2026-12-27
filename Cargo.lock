@@ -150,6 +150,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "paint"
+version = "0.1.0"
+dependencies = [
+ "font",
+ "image",
+]
+
+[[package]]
 name = "regex"
 version = "0.1.0"
 dependencies = [

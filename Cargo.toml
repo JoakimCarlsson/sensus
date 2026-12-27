@@ -11,12 +11,15 @@ publish = false
 [workspace.dependencies]
 compress = { path = "crates/compress" }
 css = { path = "crates/css" }
+font = { path = "crates/font" }
 extract = { path = "crates/extract" }
 gc = { path = "crates/gc" }
 html = { path = "crates/html" }
+image = { path = "crates/image" }
 js = { path = "crates/js" }
 json = { path = "crates/json" }
 net = { path = "crates/net" }
+paint = { path = "crates/paint" }
 regex = { path = "crates/regex" }
 ring = "0.17.14"
 time = { path = "crates/time" }
