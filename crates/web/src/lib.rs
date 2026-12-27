@@ -18,6 +18,7 @@ pub mod document;
 pub mod element;
 pub mod error;
 pub mod event;
+pub mod eventsource;
 pub mod exotic;
 pub mod fetching;
 pub mod files;
@@ -57,6 +58,7 @@ pub mod timing;
 pub mod tokens;
 pub mod tree;
 pub mod web;
+pub mod websocket;
 pub mod window;
 pub mod worker;
 pub mod xhr;
@@ -92,6 +94,8 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     formdata::CLASSES,
     http::CLASSES,
     xhr::CLASSES,
+    websocket::CLASSES,
+    eventsource::CLASSES,
     shadow::CLASSES,
     markup::CLASSES,
     cssom::CLASSES,

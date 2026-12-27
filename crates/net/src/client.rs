@@ -616,6 +616,14 @@ impl Driver {
                                 wire.send(&bytes);
                                 Some(*at)
                             }
+                            Phase::Two(wire, http2, jobs) => {
+                                let mut found = jobs.iter().filter(|(_, job)| job.id == id);
+                                let stream = found.next().map(|(stream, _)| *stream)?;
+                                let mut out = Vec::new();
+                                http2.write(&mut out, stream, &bytes);
+                                wire.send(&out);
+                                Some(*at)
+                            }
                             _ => None,
                         });
                 if let Some(at) = found {
@@ -640,7 +648,10 @@ impl Driver {
     }
 
     /// Finds or makes a connection for a request.
-    fn start(&mut self, job: Box<Job>) {
+    fn start(&mut self, mut job: Box<Job>) {
+        if job.key.upgrade && self.can_connect(&job.key) {
+            job.key.upgrade = false;
+        }
         let key = job.key.clone();
         let group = self.groups.entry(key.clone()).or_default();
         let place = group
@@ -650,6 +661,23 @@ impl Driver {
             .unwrap_or(group.waiting.len());
         group.waiting.insert(place, job);
         self.serve(&key);
+    }
+
+    /// Reports whether a connection for other requests can also carry one that
+    /// switches its protocol.
+    fn can_connect(&self, key: &Key) -> bool {
+        let key = Key {
+            upgrade: false,
+            ..key.clone()
+        };
+        let connections = self.groups.get(&key).map(|group| group.connections.iter());
+        connections.into_iter().flatten().any(|id| {
+            let connection = self.connections.get(id);
+            connection.is_some_and(|connection| match &connection.phase {
+                Phase::Two(_, http2, _) => http2.connects && http2.has_room(),
+                _ => false,
+            })
+        })
     }
 
     /// Hands waiting requests to connections and makes more of them.
@@ -684,9 +712,19 @@ impl Driver {
                         .is_some_and(Connection::is_starting)
                 })
                 .count();
-            let wanted = if group.http2 { 1 } else { group.waiting.len() };
-            if starting >= wanted || group.connections.len() >= PER_HOST {
-                return;
+            if key.upgrade {
+                let is_raw = |id: &u64| {
+                    let connection = self.connections.get(id);
+                    connection.is_some_and(|it| matches!(it.phase, Phase::Raw(..)))
+                };
+                if !group.connections.iter().all(is_raw) {
+                    return;
+                }
+            } else {
+                let wanted = if group.http2 { 1 } else { group.waiting.len() };
+                if starting >= wanted || group.connections.len() >= PER_HOST {
+                    return;
+                }
             }
             self.open(key.clone());
         }
@@ -1096,6 +1134,7 @@ impl Driver {
         }
         connection.phase = match phase {
             Phase::One(wire, Some((_, job))) if job.request.upgrade && job.answered => {
+                free = true;
                 Phase::Raw(wire, job)
             }
             other => other,

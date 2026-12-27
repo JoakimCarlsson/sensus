@@ -116,6 +116,10 @@ pub struct Request {
     pub method: String,
     /// The headers.
     pub headers: Vec<(String, String)>,
+    /// Headers of the browser itself, which need nobody's permission.
+    pub own_headers: Vec<(String, String)>,
+    /// Whether the response is handed over in pieces.
+    pub in_pieces: bool,
     /// The body.
     pub body: Option<Vec<u8>>,
     /// What it is for, as `Sec-Fetch-Dest` names it.
@@ -147,6 +151,8 @@ impl Request {
             url,
             method: "GET".to_owned(),
             headers: Vec::new(),
+            own_headers: Vec::new(),
+            in_pieces: false,
             body: None,
             destination,
             mode: Mode::NoCors,
@@ -208,6 +214,42 @@ pub struct Response {
     pub tainting: Tainting,
     /// Whether the server named another address on the way.
     pub is_redirected: bool,
+    /// Whether the body comes later, in pieces.
+    pub is_partial: bool,
+}
+
+/// A part of a response.
+#[derive(Clone, Debug)]
+pub enum Piece {
+    /// All but the body.
+    Start(Response),
+    /// A part of the body.
+    Data(Vec<u8>),
+    /// The body is complete.
+    End,
+    /// There is no response, or it broke off.
+    Failed(String),
+}
+
+/// Follows a response that comes in pieces.
+pub struct Flow {
+    /// Cells that must stay alive.
+    pub held: Vec<AnyGc>,
+    /// What to do with a piece.
+    work: std::rc::Rc<dyn Fn(&Web, &[AnyGc], Piece)>,
+}
+
+/// Reports whether an address has a port no page may use.
+pub fn is_blocked_port(url: &Url) -> bool {
+    const PORTS: [u16; 83] = [
+        0, 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95,
+        101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179,
+        389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601,
+        636, 989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566,
+        6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+    ];
+    url.port()
+        .is_some_and(|port| PORTS.binary_search(&port).is_ok())
 }
 
 impl Response {
@@ -221,6 +263,7 @@ impl Response {
             body,
             tainting: Tainting::Basic,
             is_redirected: false,
+            is_partial: false,
         }
     }
 
@@ -500,6 +543,11 @@ impl Waiting {
                 _ => "*/*",
             },
         );
+        if !self.is_asking {
+            for (name, value) in &self.request.own_headers {
+                add(name, value);
+            }
+        }
         if is_cors || !is_quiet {
             let is_hidden = !is_cors
                 && match self.request.policy.as_str() {
@@ -643,6 +691,65 @@ impl Web {
         ticket
     }
 
+    /// Asks for something and does something with each part of the response.
+    /// Returns the number of the request.
+    pub fn fetch_pieces(
+        &self,
+        mut request: Request,
+        held: Vec<AnyGc>,
+        work: impl Fn(&Web, &[AnyGc], Piece) + 'static,
+    ) -> u32 {
+        request.in_pieces = true;
+        let number = std::rc::Rc::new(std::cell::Cell::new(0));
+        let inner = number.clone();
+        let begin = move |web: &Web, _: &[AnyGc], outcome: Outcome| {
+            let ticket = inner.get();
+            let mut response = match outcome {
+                Ok(response) => response,
+                Err(why) => {
+                    web.client.stop(ticket);
+                    return web.piece(ticket, Piece::Failed(why));
+                }
+            };
+            let is_partial = response.is_partial;
+            let body = std::mem::take(&mut response.body);
+            web.piece(ticket, Piece::Start(response));
+            if !is_partial {
+                web.piece(ticket, Piece::Data(body));
+                web.piece(ticket, Piece::End);
+            }
+        };
+        let flow = Flow {
+            held: held.clone(),
+            work: std::rc::Rc::new(work),
+        };
+        let ticket = self.start(request, held, Box::new(begin), false);
+        number.set(ticket);
+        self.roots.flows.borrow_mut().insert(ticket, flow);
+        self.advance(ticket);
+        ticket
+    }
+
+    /// Hands over a part of a response.
+    pub fn piece(&self, ticket: u32, piece: Piece) {
+        let is_last = matches!(piece, Piece::End | Piece::Failed(_));
+        let found = {
+            let mut flows = self.roots.flows.borrow_mut();
+            let found = flows
+                .get(&ticket)
+                .map(|flow| (flow.held.clone(), flow.work.clone()));
+            if is_last {
+                flows.remove(&ticket);
+            }
+            found
+        };
+        if let Some((held, work)) = found {
+            let held = List::from_vec(&self.heap, held);
+            work(self, &held, piece);
+            self.checkpoint();
+        }
+    }
+
     /// Hands over an answer that is there already as if it was fetched.
     pub fn answer(
         &self,
@@ -699,7 +806,9 @@ impl Web {
 
     /// Forgets a request.
     pub fn stop_fetch(&self, ticket: u32) {
-        if self.roots.fetches.borrow_mut().remove(&ticket).is_some() {
+        let was_asked = self.roots.fetches.borrow_mut().remove(&ticket).is_some();
+        let was_coming = self.roots.flows.borrow_mut().remove(&ticket).is_some();
+        if was_asked || was_coming {
             self.client.stop(ticket);
         }
     }
@@ -754,6 +863,9 @@ impl Web {
             }
             "blob" => return self.read_blob_url(request, local),
             _ => return fail("nobody knows the scheme of the address"),
+        }
+        if is_blocked_port(&url) {
+            return fail("the port is not allowed");
         }
         let is_free = request.mode == Mode::Navigate;
         if is_free || (!waiting.is_cross() && waiting.tainting == Tainting::Basic) {
@@ -870,6 +982,8 @@ impl Web {
     /// Reports whether anything is still to come.
     pub fn is_fetching(&self) -> bool {
         !self.roots.fetches.borrow().is_empty()
+            || !self.roots.flows.borrow().is_empty()
+            || !self.roots.sockets.borrow().is_empty()
     }
 }
 

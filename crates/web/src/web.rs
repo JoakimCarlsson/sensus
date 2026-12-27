@@ -128,6 +128,14 @@ pub trait Client {
     fn fetch(&self, ticket: u32, request: Request);
     /// Something is not needed anymore.
     fn stop(&self, ticket: u32);
+    /// Opens a web socket; [`Web::socket_event`] is told what happens to it.
+    fn open_socket(&self, ticket: u32, opening: crate::websocket::Opening);
+    /// Sends a message over a socket.
+    fn send(&self, ticket: u32, message: crate::websocket::Message);
+    /// Ends a socket the way both sides agree on, with a code and a reason.
+    fn close_socket(&self, ticket: u32, end: Option<(u16, String)>);
+    /// Forgets a socket.
+    fn drop_socket(&self, ticket: u32);
     /// Waits for what a request returns, which [`Client::fetch`] was told
     /// about. Returns nothing if it was woken up before.
     fn wait(&self, ticket: u32) -> Option<crate::fetching::Outcome>;
@@ -170,6 +178,12 @@ pub struct Roots {
     pub others: RefCell<Vec<AnyGc>>,
     /// What was asked for and is not there yet.
     pub fetches: RefCell<FastMap<u32, Waiting>>,
+    /// Who follows responses that come in pieces.
+    pub flows: RefCell<FastMap<u32, crate::fetching::Flow>>,
+    /// Web sockets by number.
+    pub sockets: RefCell<FastMap<u32, Obj>>,
+    /// Sources of events that are not closed.
+    pub sources: RefCell<Vec<Obj>>,
     /// Modules by window, kind and address.
     pub modules: RefCell<FastMap<(usize, String, String), Gc<Module>>>,
     /// Open ports and channels by number.
@@ -195,6 +209,13 @@ unsafe impl Trace for Roots {
         for waiting in self.fetches.borrow().values() {
             waiting.held.trace(marker);
         }
+        for flow in self.flows.borrow().values() {
+            flow.held.trace(marker);
+        }
+        for socket in self.sockets.borrow().values() {
+            socket.trace(marker);
+        }
+        self.sources.borrow().trace(marker);
         for module in self.modules.borrow().values() {
             module.trace(marker);
         }

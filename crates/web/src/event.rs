@@ -1010,6 +1010,9 @@ fn call_listener(web: &Web, object: Obj, owner: Obj, listener: &Listener, place:
 
 /// Calls a handler such as `onclick` and does what its result asks for.
 fn call_handler(web: &Web, object: Obj, callback: Value, this: Value) {
+    if !callback.as_object().is_some_and(|it| it.is_callable()) {
+        return;
+    }
     let data = event(&object);
     let interface = head(&object).map(|head| head.interface.get());
     let is_error = interface == Some(Interface::named("ErrorEvent"))

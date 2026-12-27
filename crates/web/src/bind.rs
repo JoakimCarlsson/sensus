@@ -239,7 +239,7 @@ fn resolve_here(web: &Web, object: Obj, key: Key) {
 fn resolve_all(vm: &Vm, object: Obj) {
     let web = Web::of(vm);
     let store = |name: &str| {
-        if !name.is_empty() {
+        if !name.is_empty() && object.find(vm.key(name)).is_none() {
             resolve(vm, object, vm.key(name));
         }
     };
@@ -255,7 +255,9 @@ fn resolve_all(vm: &Vm, object: Obj) {
         }
         let keys = &vm.state.keys;
         for key in [keys.iterator, keys.async_iterator, keys.unscopables] {
-            resolve(vm, object, key);
+            if object.find(key).is_none() {
+                resolve(vm, object, key);
+            }
         }
         return;
     }

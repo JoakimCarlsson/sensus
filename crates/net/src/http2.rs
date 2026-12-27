@@ -53,6 +53,8 @@ struct Stream {
     body: Option<(Arc<[u8]>, usize)>,
     /// Whether the headers of the response came.
     answered: bool,
+    /// What is to be sent on a stream that stays open for another protocol.
+    tail: Option<Vec<u8>>,
 }
 
 /// One side of a connection.
@@ -81,6 +83,8 @@ pub(crate) struct Http2 {
     partial: Option<(u32, u8, Vec<u8>)>,
     /// Whether the server takes no more requests.
     pub(crate) leaving: bool,
+    /// Whether streams can switch to another protocol.
+    pub(crate) connects: bool,
 }
 
 /// Appends a frame header.
@@ -129,6 +133,7 @@ impl Http2 {
             most_streams: 100,
             partial: None,
             leaving: false,
+            connects: false,
         }
     }
 
@@ -146,13 +151,22 @@ impl Http2 {
         let target = request.url.request_target();
         let host = request.url.host_and_port();
         let host = request.headers.get("host").unwrap_or(&host);
+        let method = if request.upgrade {
+            "CONNECT"
+        } else {
+            request.method.as_str()
+        };
         for (name, value) in [
-            (":method", request.method.as_str()),
+            (":method", method),
             (":authority", host),
             (":scheme", request.url.scheme()),
             (":path", &target),
         ] {
             self.encoder.encode(&mut block, name, value);
+        }
+        if request.upgrade {
+            let protocol = request.headers.get("upgrade").unwrap_or_default();
+            self.encoder.encode(&mut block, ":protocol", protocol);
         }
         if needs_length(request) {
             let length = request.body.len().to_string();
@@ -163,7 +177,8 @@ impl Http2 {
             if matches!(
                 name.as_str(),
                 "host" | "connection" | "keep-alive" | "transfer-encoding" | "upgrade"
-            ) {
+            ) || (request.upgrade && name == "sec-websocket-key")
+            {
                 continue;
             }
             if name == "cookie" {
@@ -174,7 +189,7 @@ impl Http2 {
                 self.encoder.encode(&mut block, &name, value);
             }
         }
-        let ends = if request.body.is_empty() {
+        let ends = if request.body.is_empty() && !request.upgrade {
             END_STREAM
         } else {
             0
@@ -198,10 +213,20 @@ impl Http2 {
                 received: 0,
                 body,
                 answered: false,
+                tail: request.upgrade.then(Vec::new),
             },
         );
         self.send_bodies(out);
         id
+    }
+
+    /// Sends bytes on a stream that switched to another protocol.
+    pub(crate) fn write(&mut self, out: &mut Vec<u8>, id: u32, bytes: &[u8]) {
+        let stream = self.streams.get_mut(&id);
+        if let Some(tail) = stream.and_then(|stream| stream.tail.as_mut()) {
+            tail.extend_from_slice(bytes);
+        }
+        self.send_bodies(out);
     }
 
     /// Gives up a request.
@@ -231,6 +256,17 @@ impl Http2 {
                 if size == left {
                     stream.body = None;
                 }
+            }
+            while let Some(tail) = stream.tail.as_mut().filter(|tail| !tail.is_empty()) {
+                let room = self.window.min(stream.window).max(0) as usize;
+                let size = tail.len().min(room).min(self.most_frame);
+                if size == 0 {
+                    break;
+                }
+                write_frame(out, size, DATA, 0, *id);
+                out.extend(tail.drain(..size));
+                self.window -= size as i64;
+                stream.window -= size as i64;
             }
         }
     }
@@ -464,6 +500,7 @@ impl Http2 {
                     }
                 }
                 5 => self.most_frame = (value as usize).clamp(MOST_FRAME, 1 << 20),
+                8 => self.connects = value == 1,
                 _ => {}
             }
         }

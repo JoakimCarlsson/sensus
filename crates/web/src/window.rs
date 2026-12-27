@@ -273,6 +273,8 @@ impl Web {
             .retain(|known| *known != global);
         self.roots.tasks.drop_for(global);
         self.drop_ports(global);
+        self.drop_sockets(global);
+        self.drop_sources(global, false);
         self.stop_workers(Some(global));
     }
 

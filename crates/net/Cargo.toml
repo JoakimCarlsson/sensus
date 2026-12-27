@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 compress.workspace = true
+ring.workspace = true
 rustls = { version = "0.23.49", default-features = false, features = [
   "ring",
   "std",

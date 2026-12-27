@@ -1315,6 +1315,7 @@ pub const CLASSES: &[Class] = &[
             call("stop", |web, this, _| {
                 for global in web.windows_in(this) {
                     web.stop_visit(global);
+                    web.drop_sources(global, true);
                 }
                 Ok(Value::UNDEFINED)
             }),

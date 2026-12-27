@@ -563,9 +563,9 @@ impl Web {
                 Err(self.fail(ErrorKind::Type, &message))
             }
             tag::CALLBACK => {
-                reader.byte();
+                let takes_any = reader.byte() == 1;
                 match value.as_object() {
-                    Some(object) if object.is_callable() => Ok(value),
+                    Some(object) if takes_any || object.is_callable() => Ok(value),
                     _ => Err(self.fail_type(name, "Function")),
                 }
             }

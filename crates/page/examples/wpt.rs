@@ -21,6 +21,8 @@ const LIMIT: Duration = Duration::from_secs(5);
 const HOST: &str = "http://web-platform.test:8000";
 /// The address of tests that need a safe one.
 const SECURE_HOST: &str = "https://web-platform.test:8443";
+/// The address of tests that need HTTP/2.
+const HTTP2_HOST: &str = "https://web-platform.test:9000";
 /// Replaces the script that shows results.
 const REPORT: &str = "
 setup({ output: false });
@@ -72,7 +74,10 @@ fn settings(is_done: Arc<AtomicBool>) -> Settings {
 
 /// Runs one test in this process.
 fn run_one(path: &str) {
-    let host = if path.contains(".https.") || path.contains(".serviceworker.") {
+    let is_safe = [".https.", ".serviceworker.", "wpt_flags=https"];
+    let host = if path.contains(".h2.") || path.contains("wpt_flags=h2") {
+        HTTP2_HOST
+    } else if is_safe.iter().any(|mark| path.contains(mark)) {
         SECURE_HOST
     } else {
         HOST

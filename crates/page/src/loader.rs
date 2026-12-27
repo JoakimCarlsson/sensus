@@ -1,18 +1,21 @@
 //! What a page gets from the network, with its cookies.
 
+use net::websocket::{Frame, Reader, check_answer, opening_headers, to_base64};
 use net::{
     ACCEPT_ENCODING, Client, Config, Cookie, Event, Handle, Head, Headers, Jar, Proxy, SiteContext,
     decode_body,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use url::Url;
 use web::Web;
-use web::fetching::{Mode, Outcome, Request, Response};
+use web::fetching::{Mode, Outcome, Piece, Request, Response};
+use web::random;
 use web::shared::lock;
+use web::websocket::{Message, Opening, SocketEvent};
 
 /// The largest response.
 const MOST_BYTES: usize = 512 * 1024 * 1024;
@@ -48,6 +51,8 @@ pub struct Settings {
 
 /// A request that is under way.
 struct Transfer {
+    /// Tells it from others with the same number.
+    turn: u32,
     /// The request, to give it up.
     handle: Handle,
     /// What was asked for.
@@ -58,10 +63,76 @@ struct Transfer {
     body: Vec<u8>,
 }
 
+/// A web socket.
+struct Socket {
+    /// The connection.
+    handle: Handle,
+    /// What the page asked for.
+    opening: Opening,
+    /// The key the server must answer.
+    key: String,
+    /// Reads what comes.
+    reader: Reader,
+    /// Whether the server agreed.
+    is_open: bool,
+    /// Whether the page ended it.
+    is_closing: bool,
+}
+
+impl Socket {
+    /// Sends something to the server.
+    fn write(&self, frame: &Frame) {
+        let mut mask = [0; 4];
+        random::fill(&mut mask);
+        self.handle.write(frame.write(Some(mask)));
+    }
+
+    /// Takes what came from the server. Returns what the page is told, and
+    /// whether the socket is over.
+    fn read(&mut self, bytes: &[u8]) -> (Vec<SocketEvent>, bool) {
+        let (mut frames, mut out) = (Vec::new(), Vec::new());
+        let result = self.reader.feed(bytes, &mut frames);
+        for frame in frames {
+            match frame {
+                Frame::Text(text) => out.push(SocketEvent::Message(Message::Text(text))),
+                Frame::Binary(bytes) => out.push(SocketEvent::Message(Message::Binary(bytes))),
+                Frame::Ping(bytes) => self.write(&Frame::Pong(bytes)),
+                Frame::Pong(_) => {}
+                Frame::Close(end) => {
+                    if !self.is_closing {
+                        self.write(&Frame::Close(end.clone()));
+                        out.push(SocketEvent::Closing);
+                    }
+                    let (code, reason) = end.unwrap_or((1005, String::new()));
+                    out.push(SocketEvent::Closed(code, reason));
+                    return (out, true);
+                }
+            }
+        }
+        if let Err(code) = result {
+            self.write(&Frame::Close(Some((code, String::new()))));
+            out.push(SocketEvent::Failed("the server broke the rules".to_owned()));
+        }
+        (out, result.is_err())
+    }
+}
+
+/// Something for the page.
+enum Delivery {
+    /// A response.
+    Outcome(Outcome),
+    /// A part of one.
+    Piece(Piece),
+    /// News of a web socket.
+    Socket(SocketEvent),
+}
+
 /// What a page waits for.
 enum News {
-    /// Something happened to a request.
-    Net(u32, Event),
+    /// Something happened to a request, in its turn.
+    Net(u32, u32, Event),
+    /// Something happened to a web socket.
+    Socket(u32, Event),
     /// Another thread left a note.
     Wake,
 }
@@ -81,7 +152,11 @@ pub struct Loader {
     /// What is under way.
     transfers: RefCell<HashMap<u32, Transfer>>,
     /// What is there but was not handed over.
-    ready: RefCell<VecDeque<(u32, Outcome)>>,
+    ready: RefCell<VecDeque<(u32, Delivery)>>,
+    /// The web sockets.
+    sockets: RefCell<HashMap<u32, Socket>>,
+    /// The number of the next turn.
+    turns: Cell<u32>,
 }
 
 impl Loader {
@@ -102,6 +177,8 @@ impl Loader {
             receiver,
             transfers: RefCell::default(),
             ready: RefCell::default(),
+            sockets: RefCell::default(),
+            turns: Cell::new(0),
         }
     }
 
@@ -112,8 +189,12 @@ impl Loader {
         let mut is_new = false;
         loop {
             let ready = self.ready.borrow_mut().pop_front();
-            if let Some((ticket, outcome)) = ready {
-                web.fetched(ticket, outcome);
+            if let Some((ticket, delivery)) = ready {
+                match delivery {
+                    Delivery::Outcome(outcome) => web.fetched(ticket, outcome),
+                    Delivery::Piece(piece) => web.piece(ticket, piece),
+                    Delivery::Socket(event) => web.socket_event(ticket, event),
+                }
                 return true;
             }
             let event = if wait.is_zero() {
@@ -121,24 +202,119 @@ impl Loader {
             } else {
                 self.receiver.recv_timeout(wait).ok()
             };
-            let (ticket, event) = match event {
+            match event {
                 None => return is_new,
                 Some(News::Wake) => return true,
-                Some(News::Net(ticket, event)) => (ticket, event),
-            };
+                Some(news) => self.take(news),
+            }
             is_new = true;
             wait = Duration::ZERO;
-            if let Some(outcome) = self.note(ticket, event) {
-                self.ready.borrow_mut().push_back((ticket, outcome));
-            }
         }
     }
 
+    /// Notes what happened and puts what the page must know with the rest.
+    fn take(&self, news: News) {
+        match news {
+            News::Net(ticket, turn, event) => {
+                if let Some(delivery) = self.note(ticket, turn, event) {
+                    self.ready.borrow_mut().push_back((ticket, delivery));
+                }
+            }
+            News::Socket(ticket, event) => {
+                for event in self.note_socket(ticket, event) {
+                    let delivery = Delivery::Socket(event);
+                    self.ready.borrow_mut().push_back((ticket, delivery));
+                }
+            }
+            News::Wake => {}
+        }
+    }
+
+    /// Notes what happened to a web socket. Returns what the page is told.
+    fn note_socket(&self, ticket: u32, event: Event) -> Vec<SocketEvent> {
+        let mut sockets = self.sockets.borrow_mut();
+        let Some(socket) = sockets.get_mut(&ticket) else {
+            return Vec::new();
+        };
+        let fail = |why: &str| vec![SocketEvent::Failed(why.to_owned())];
+        let (events, is_over) = match event {
+            Event::Head(head) => {
+                for text in head.headers.all("set-cookie") {
+                    let page = Url::parse(&socket.opening.origin, None);
+                    let context = SiteContext::new(page.as_ref(), &socket.opening.url, false);
+                    if let Some(cookie) = Cookie::parse(text, &socket.opening.url, false, context) {
+                        lock(&self.jar).store(cookie, false);
+                    }
+                }
+                match check_answer(&head, &socket.key, &socket.opening.protocols) {
+                    Ok(protocol) => {
+                        socket.is_open = true;
+                        (vec![SocketEvent::Open(protocol)], false)
+                    }
+                    Err(why) => (fail(why), true),
+                }
+            }
+            Event::Data(bytes) if socket.is_open => socket.read(&bytes),
+            Event::Data(_) => (Vec::new(), false),
+            Event::End => (fail("the server went away"), true),
+            Event::Failed(error) => (fail(error.name()), true),
+        };
+        if is_over && let Some(socket) = sockets.remove(&ticket) {
+            socket.handle.cancel();
+        }
+        events
+    }
+
+    /// Returns a request with what the browser adds to all of them.
+    fn dress(&self, method: &str, url: Url, mut headers: Headers) -> net::Request {
+        for (name, value) in &self.settings.headers {
+            headers.set(name, value.as_str());
+        }
+        headers.set_default("User-Agent", self.settings.user_agent.as_str());
+        headers.set_default("Accept-Language", self.settings.language.as_str());
+        if url.has_credentials() {
+            let part = |text: &str| url::percent_decode(text.as_bytes());
+            let pair = [part(url.username()), part(url.password())].join(&b':');
+            headers.set_default("Authorization", format!("Basic {}", to_base64(&pair)));
+        }
+        let mut sent = net::Request::new(method, url);
+        sent.headers = headers;
+        sent.proxy.clone_from(&self.settings.proxy);
+        sent.insecure = self.settings.insecure;
+        sent.private = self.settings.private;
+        sent
+    }
+
     /// Notes what happened to a request. Returns the response once it is
-    /// complete.
-    fn note(&self, ticket: u32, event: Event) -> Option<Outcome> {
+    /// complete, or its parts if they are asked for.
+    fn note(&self, ticket: u32, turn: u32, event: Event) -> Option<Delivery> {
         let mut transfers = self.transfers.borrow_mut();
-        let transfer = transfers.get_mut(&ticket)?;
+        let transfer = transfers
+            .get_mut(&ticket)
+            .filter(|transfer| transfer.turn == turn)?;
+        if transfer.request.in_pieces {
+            let has_begun = transfer.head.is_some();
+            let delivery = match event {
+                Event::Head(head) => {
+                    if transfer.request.sends_cookies {
+                        self.keep_cookies(&transfer.request, &head);
+                    }
+                    let mut response = start_of(&transfer.request, &head, Vec::new());
+                    response.is_partial = true;
+                    transfer.head = Some(*head);
+                    return Some(Delivery::Outcome(Ok(response)));
+                }
+                Event::Data(data) => return Some(Delivery::Piece(Piece::Data(data))),
+                Event::Failed(error) if has_begun => {
+                    Delivery::Piece(Piece::Failed(error.name().to_owned()))
+                }
+                Event::Failed(error) => Delivery::Outcome(Err(error.name().to_owned())),
+                Event::End => Delivery::Piece(Piece::End),
+            };
+            transfers.remove(&ticket);
+            return Some(delivery);
+        }
+        let fail = |why: &str| Some(Delivery::Outcome(Err(why.to_owned())));
         match event {
             Event::Head(head) => {
                 if transfer.request.sends_cookies {
@@ -156,27 +332,23 @@ impl Loader {
                 if transfer.body.len() > MOST_BYTES {
                     transfer.handle.cancel();
                     transfers.remove(&ticket);
-                    return Some(Err("the response is too large".to_owned()));
+                    return fail("the response is too large");
                 }
                 None
             }
             Event::Failed(error) => {
                 transfers.remove(&ticket);
-                Some(Err(error.name().to_owned()))
+                fail(error.name())
             }
             Event::End => {
                 let transfer = transfers.remove(&ticket)?;
                 let head = transfer.head?;
                 let body = match decode_body(&head.headers, transfer.body, MOST_BYTES) {
                     Ok(body) => body,
-                    Err(error) => return Some(Err(error.name().to_owned())),
+                    Err(error) => return fail(error.name()),
                 };
-                let headers = head.headers.iter();
-                let headers = headers.map(|(name, value)| (name.to_owned(), value.to_owned()));
-                let headers = headers.collect();
-                let mut response = Response::new(transfer.request.url, head.status, headers, body);
-                response.status_text = head.reason;
-                Some(Ok(response))
+                let response = start_of(&transfer.request, &head, body);
+                Some(Delivery::Outcome(Ok(response)))
             }
         }
     }
@@ -213,6 +385,16 @@ impl Loader {
     }
 }
 
+/// Returns the response to a request.
+fn start_of(request: &Request, head: &Head, body: Vec<u8>) -> Response {
+    let headers = head.headers.iter();
+    let headers = headers.map(|(name, value)| (name.to_owned(), value.to_owned()));
+    let url = request.url.clone();
+    let mut response = Response::new(url, head.status, headers.collect(), body);
+    response.status_text.clone_from(&head.reason);
+    response
+}
+
 /// Returns the type of a file by its name.
 fn kind_of(path: &str) -> &'static str {
     let end = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
@@ -241,25 +423,22 @@ impl web::Client for Loader {
     fn fetch(&self, ticket: u32, request: Request) {
         let given = self.settings.answer.as_ref();
         if let Some(response) = given.and_then(|answer| answer(&request)) {
-            self.ready.borrow_mut().push_back((ticket, Ok(response)));
+            let delivery = Delivery::Outcome(Ok(response));
+            self.ready.borrow_mut().push_back((ticket, delivery));
             return;
         }
         if request.url.scheme() == "file" {
-            let outcome = Loader::read_file(&request);
-            self.ready.borrow_mut().push_back((ticket, outcome));
+            let delivery = Delivery::Outcome(Loader::read_file(&request));
+            self.ready.borrow_mut().push_back((ticket, delivery));
             return;
         }
-        let mut sent = net::Request::new(&request.method, request.url.clone());
         let mut headers = Headers::default();
         for (name, value) in &request.headers {
             headers.push(name.as_str(), value.as_str());
         }
-        for (name, value) in &self.settings.headers {
-            headers.set(name, value.as_str());
+        if !request.in_pieces {
+            headers.set_default("Accept-Encoding", ACCEPT_ENCODING);
         }
-        headers.set_default("User-Agent", self.settings.user_agent.as_str());
-        headers.set_default("Accept-Language", self.settings.language.as_str());
-        headers.set_default("Accept-Encoding", ACCEPT_ENCODING);
         if request.sends_cookies {
             let context = Loader::context(&request);
             let cookies = lock(&self.jar).header(&request.url, false, context);
@@ -267,24 +446,77 @@ impl web::Client for Loader {
                 headers.push("Cookie", cookies);
             }
         }
-        sent.headers = headers;
+        let mut sent = self.dress(&request.method, request.url.clone(), headers);
         if let Some(body) = &request.body {
             sent.body = body.as_slice().into();
         }
-        sent.proxy.clone_from(&self.settings.proxy);
-        sent.insecure = self.settings.insecure;
-        sent.private = self.settings.private;
+        let turn = self.turns.get() + 1;
+        self.turns.set(turn);
         let sender = self.sender.clone();
         let handle = self.client.start(sent, move |event| {
-            let _ = sender.send(News::Net(ticket, event));
+            let _ = sender.send(News::Net(ticket, turn, event));
         });
         let transfer = Transfer {
+            turn,
             handle,
             request,
             head: None,
             body: Vec::new(),
         };
-        self.transfers.borrow_mut().insert(ticket, transfer);
+        let old = self.transfers.borrow_mut().insert(ticket, transfer);
+        if let Some(old) = old {
+            old.handle.cancel();
+        }
+    }
+
+    fn open_socket(&self, ticket: u32, opening: Opening) {
+        let mut key = [0; 16];
+        random::fill(&mut key);
+        let key = to_base64(&key);
+        let mut headers = opening_headers(&key, &opening.origin, &opening.protocols);
+        let page = Url::parse(&opening.origin, None);
+        let context = SiteContext::new(page.as_ref(), &opening.url, false);
+        let cookies = lock(&self.jar).header(&opening.url, false, context);
+        if !cookies.is_empty() {
+            headers.push("Cookie", cookies);
+        }
+        let mut sent = self.dress("GET", opening.url.clone(), headers);
+        sent.upgrade = true;
+        let sender = self.sender.clone();
+        let handle = self.client.start(sent, move |event| {
+            let _ = sender.send(News::Socket(ticket, event));
+        });
+        let socket = Socket {
+            handle,
+            opening,
+            key,
+            reader: Reader::default(),
+            is_open: false,
+            is_closing: false,
+        };
+        self.sockets.borrow_mut().insert(ticket, socket);
+    }
+
+    fn send(&self, ticket: u32, message: Message) {
+        if let Some(socket) = self.sockets.borrow().get(&ticket) {
+            socket.write(&match message {
+                Message::Text(text) => Frame::Text(text),
+                Message::Binary(bytes) => Frame::Binary(bytes),
+            });
+        }
+    }
+
+    fn close_socket(&self, ticket: u32, end: Option<(u16, String)>) {
+        if let Some(socket) = self.sockets.borrow_mut().get_mut(&ticket) {
+            socket.is_closing = true;
+            socket.write(&Frame::Close(end));
+        }
+    }
+
+    fn drop_socket(&self, ticket: u32) {
+        if let Some(socket) = self.sockets.borrow_mut().remove(&ticket) {
+            socket.handle.cancel();
+        }
     }
 
     fn stop(&self, ticket: u32) {
@@ -303,16 +535,13 @@ impl web::Client for Loader {
                 let place = ready.iter().position(|(known, _)| *known == ticket);
                 place.and_then(|at| ready.remove(at))
             };
-            if let Some((_, outcome)) = found {
+            if let Some((_, Delivery::Outcome(outcome))) = found {
                 return Some(outcome);
             }
-            let (number, event) = match self.receiver.recv() {
-                Ok(News::Net(number, event)) => (number, event),
+            match self.receiver.recv() {
                 Ok(News::Wake) => return None,
+                Ok(news) => self.take(news),
                 Err(_) => return Some(Err("the network is gone".to_owned())),
-            };
-            if let Some(outcome) = self.note(number, event) {
-                self.ready.borrow_mut().push_back((number, outcome));
             }
         }
     }

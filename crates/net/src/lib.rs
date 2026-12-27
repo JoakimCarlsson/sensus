@@ -13,6 +13,7 @@ mod http2;
 mod proxy;
 mod sys;
 mod tls;
+pub mod websocket;
 
 pub use client::{Client, Config, Handle};
 pub use coding::{ACCEPT_ENCODING, decode_body};
