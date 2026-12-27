@@ -691,6 +691,8 @@ pub struct Styles {
     pseudos: RefCell<FastMap<(NodeRef, PseudoKey), Option<Rc<Style>>>>,
     /// Styles by what they were made from, with the parent to keep it alive.
     shared: RefCell<FastMap<ShareKey, (Rc<Style>, Rc<Style>)>>,
+    /// The declarations attributes stand for, for elements that share them.
+    hints: RefCell<Vec<Rc<LazyBlock>>>,
     /// What the page is shown on.
     pub device: Cell<Device>,
     /// Properties that scripts registered.
@@ -1003,6 +1005,7 @@ impl Default for Styles {
             cache: RefCell::default(),
             pseudos: RefCell::default(),
             shared: RefCell::default(),
+            hints: RefCell::default(),
             device: Cell::new(Device::default()),
             registry: RefCell::default(),
             root: Cell::new((16.0, FontSizes::guess(16.0), 18.0)),
@@ -1020,6 +1023,7 @@ impl Styles {
         self.cache.borrow_mut().clear();
         self.pseudos.borrow_mut().clear();
         self.shared.borrow_mut().clear();
+        self.hints.borrow_mut().clear();
         self.calm.borrow_mut().clear();
         self.marks.borrow_mut().clear();
     }
@@ -1601,6 +1605,20 @@ impl Styles {
         }
     }
 
+    /// Returns the kept declarations that equal those of an element's
+    /// attributes, and whether they stay as long as shared styles do.
+    fn keep_hints(&self, block: Rc<LazyBlock>) -> (Rc<LazyBlock>, bool) {
+        let mut kept = self.hints.borrow_mut();
+        if let Some(same) = kept.iter().find(|own| *own.get() == *block.get()) {
+            return (same.clone(), true);
+        }
+        let has_room = kept.len() < 64;
+        if has_room {
+            kept.push(block.clone());
+        }
+        (block, has_room)
+    }
+
     /// Works out the style of an element or pseudo-element.
     fn compute(
         &self,
@@ -1632,7 +1650,8 @@ impl Styles {
                 });
             }
             if let Some(block) = hints::of(node, environment) {
-                can_share = false;
+                let (block, is_shared) = self.keep_hints(block);
+                can_share &= is_shared;
                 matches.push(Match {
                     level: Level {
                         origin: Origin::Hint,
