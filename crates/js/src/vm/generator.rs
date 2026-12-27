@@ -3,10 +3,10 @@
 use super::stack::{FRAMES, Frame, REGISTERS};
 use super::{ErrorKind, Proto, Vm};
 use crate::builtins::promise::Reaction;
-use crate::code::Code;
+use crate::code::{Code, Env};
 use crate::object::{Obj, Object};
 use crate::value::{Kind, Result, Thrown, Value};
-use gc::{Marker, Trace};
+use gc::{Gc, Marker, Trace};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 
@@ -122,6 +122,32 @@ impl Vm {
         self.new_paused(Some(proto), receiver)
     }
 
+    /// Makes the object for a module that starts.
+    pub(super) fn new_module_body(&self, is_async: bool) -> Obj {
+        let receiver = if is_async {
+            Receiver::Promise(self.new_promise())
+        } else {
+            Receiver::Caller
+        };
+        self.new_paused(None, receiver)
+    }
+
+    /// Returns the environment of a module that did not start yet.
+    pub(super) fn module_env(body: Obj) -> Option<Gc<Env>> {
+        let saved = body.data::<GeneratorData>()?.saved.borrow();
+        let (frame, registers) = saved.as_ref()?;
+        let op = frame.code.ops[frame.next.checked_sub(1)?];
+        (op.code == Code::Start).then(|| unsafe { registers[usize::from(op.a)].cast::<Env>() })
+    }
+
+    /// Returns the promise of a paused async function.
+    pub(super) fn promise_of_paused(body: Obj) -> Option<Obj> {
+        match &body.data::<GeneratorData>()?.receiver {
+            Receiver::Promise(promise) => Some(*promise),
+            _ => None,
+        }
+    }
+
     /// Returns the promise of the async function that runs. Before its first
     /// `await` it has none, and one is made that nobody knows yet.
     pub(super) fn async_promise(&self, frame: &Frame) -> Obj {
@@ -170,7 +196,7 @@ impl Vm {
 
     /// Puts a paused function back on the stack and runs it until it pauses
     /// again or ends. Its phase tells which of them happened.
-    fn go_on(&self, object: Obj, how: Resume, value: Value) -> Result {
+    pub(super) fn go_on(&self, object: Obj, how: Resume, value: Value) -> Result {
         self.check_stack()?;
         let data = data(&object);
         let phase = data.phase.get();

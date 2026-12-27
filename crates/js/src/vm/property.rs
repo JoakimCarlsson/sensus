@@ -300,7 +300,7 @@ impl Vm {
                         return Ok(self.typed_element(object, typed).is_some());
                     }
                 }
-                Kind::Namespace => return Ok(self.namespace_has(object, key)),
+                Kind::Namespace => return self.namespace_has(object, key),
                 _ => {}
             }
             if self.own_property(object, key)?.is_some() {
@@ -751,7 +751,7 @@ impl Vm {
     pub fn delete(&self, object: Obj, key: Key) -> Result<bool> {
         match object.kind() {
             Kind::Proxy => return self.proxy_delete(object, key),
-            Kind::Namespace => return Ok(!self.namespace_has(object, key)),
+            Kind::Namespace => return Ok(!self.namespace_has(object, key)?),
             Kind::TypedArray => {
                 if let Some(typed) = self.typed_key(key) {
                     return Ok(self.typed_element(object, typed).is_none());
@@ -789,7 +789,7 @@ impl Vm {
         let mut has_length = object.kind() == Kind::Array;
         match object.kind() {
             Kind::Proxy => return self.proxy_keys(object),
-            Kind::Namespace => self.namespace_keys(object, &mut keys),
+            Kind::Namespace => self.namespace_keys(object, &mut keys)?,
             Kind::TypedArray => {
                 let count = Self::view(&object).len().unwrap_or(0);
                 keys.extend((0..count as u32).map(Key::index));

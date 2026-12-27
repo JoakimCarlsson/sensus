@@ -101,6 +101,11 @@ impl PromiseData {
         self.result.get()
     }
 
+    /// Notes that somebody looked at the error.
+    pub(crate) fn set_handled(&self) {
+        self.is_handled.set(true);
+    }
+
     /// Reports whether somebody looks at an error.
     pub fn is_handled(&self) -> bool {
         self.is_handled.get()

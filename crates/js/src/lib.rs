@@ -14,3 +14,5 @@ pub mod syntax;
 pub mod value;
 pub mod vm;
 mod wait;
+
+pub use builtins::promise::{PromiseData, PromiseState};

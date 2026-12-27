@@ -299,7 +299,8 @@ operations! {
     NextName,
     /// `r[a]` = `{ value: r[b], done: x }`
     IteratorResult,
-    /// Pauses a generator that was only called
+    /// Pauses a generator that was only called, or a module whose environment
+    /// is `r[a]`
     Start,
     /// Pauses a generator with `r[b]`. `r[a]` is what it is resumed with;
     /// skips the next instruction if it should return that

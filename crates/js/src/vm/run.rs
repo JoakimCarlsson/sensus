@@ -366,14 +366,6 @@ impl Vm {
                     continue 'frame;
                 }};
             }
-            macro_rules! unsupported {
-                ($what:literal) => {
-                    tri!(Err(self.fail(
-                        ErrorKind::Plain,
-                        concat!($what, " is not supported yet")
-                    )))
-                };
-            }
 
             loop {
                 let op: Op = unsafe { *pc };
@@ -1246,7 +1238,11 @@ impl Vm {
                     }
                     Code::Start => {
                         if !code.template.is_generator {
-                            unsupported!("A module");
+                            let body = self.new_module_body(code.template.is_async);
+                            save!();
+                            unsafe { (*frame).generator = Some(body) };
+                            self.suspend(body, Phase::Fresh, false);
+                            return Ok(body.into());
                         }
                         let function = unsafe { (*frame).function };
                         let proto = tri!(self.get(function, self.state.keys.prototype));
@@ -1332,8 +1328,20 @@ impl Vm {
                         }
                         continue 'frame;
                     }
-                    Code::Import => unsupported!("import()"),
-                    Code::ImportMeta | Code::LoadImport => unsupported!("A module"),
+                    Code::Import => {
+                        let options = if op.c == NONE {
+                            Value::UNDEFINED
+                        } else {
+                            r!(op.c)
+                        };
+                        save!();
+                        let script = &code.template.script;
+                        set!(op.a, self.import(script, r!(op.b), options, op.x));
+                    }
+                    Code::ImportMeta => {
+                        set!(op.a, self.import_meta(&code.template.script));
+                    }
+                    Code::LoadImport => set!(op.a, Self::load_import(r!(op.b))),
                     Code::AddResource => {
                         let list = tri!(self.add_resource(r!(op.a), r!(op.b), op.x != 0));
                         set!(op.a, list);

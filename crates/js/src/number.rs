@@ -202,8 +202,11 @@ pub fn to_precision(value: f64, count: usize) -> String {
     out
 }
 
-/// Returns a finite number in another base.
+/// Returns a number in another base.
 pub fn to_radix(value: f64, radix: u32) -> String {
+    if !value.is_finite() {
+        return to_string(value);
+    }
     let digit = |digit: u32| char::from_digit(digit, radix).unwrap_or('0');
     let base = f64::from(radix);
     let mut whole = value.abs().trunc();

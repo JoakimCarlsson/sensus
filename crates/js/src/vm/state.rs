@@ -1,8 +1,8 @@
 //! What all programs of an engine share: common keys, symbols and the value
 //! that was thrown last.
 
-use super::Realm;
 use super::stack::Stack;
+use super::{Load, Realm};
 use crate::builtins::promise::Job;
 use crate::builtins::regexp::LastMatch;
 use crate::object::Obj;
@@ -127,6 +127,8 @@ pub struct State {
     pub last_input: Cell<Value>,
     /// Promises of `Atomics.waitAsync`.
     pub waits: RefCell<Vec<AsyncWait>>,
+    /// What the host loads modules for, by ticket.
+    pub loads: RefCell<FastMap<u32, Load>>,
 }
 
 unsafe impl Trace for State {
@@ -151,6 +153,10 @@ unsafe impl Trace for State {
         self.registries.borrow().trace(marker);
         self.last_match.borrow().trace(marker);
         self.last_input.trace(marker);
+        self.loads
+            .borrow()
+            .values()
+            .for_each(|load| load.trace(marker));
         for wait in &*self.waits.borrow() {
             wait.promise.trace(marker);
         }

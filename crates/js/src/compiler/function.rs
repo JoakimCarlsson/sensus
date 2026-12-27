@@ -308,7 +308,8 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
             self.next = free;
         }
         if is_module {
-            self.emit(Code::Start, 0, 0, 0, 0);
+            let env = self.env();
+            self.emit(Code::Start, 0, env, 0, 0);
         }
         self.is_script = goal == Goal::Script;
         self.statements(main.body)?;

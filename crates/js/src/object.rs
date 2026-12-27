@@ -600,7 +600,7 @@ impl Object {
                     unsafe { self.elements.get().add(index as usize).write(value) };
                     return;
                 }
-                let is_near = index - count < 1024 || index / 8 <= count;
+                let is_near = index - count < 1024 || (index < 1 << 24 && index / 8 <= count);
                 if is_near || (index < length && index < 1 << 25) {
                     if index > count {
                         let wanted = (index as usize + 1).max(length.min(1 << 25) as usize);

@@ -28,7 +28,7 @@ pub(crate) fn global_eval(vm: &Vm, args: &Args) -> Result {
 
 impl Vm {
     /// Returns a source as a script with a number of its own.
-    fn new_script(&self, source: Vec<u8>, name: &str, first_line: u32) -> Rc<Script> {
+    pub(super) fn new_script(&self, source: Vec<u8>, name: &str, first_line: u32) -> Rc<Script> {
         Rc::new(Script {
             source,
             name: name.to_owned(),
@@ -39,7 +39,7 @@ impl Vm {
     }
 
     /// Fails because a source is not valid.
-    fn fail_syntax(&self, script: &Script, error: &SyntaxError) -> Thrown {
+    pub(super) fn fail_syntax(&self, script: &Script, error: &SyntaxError) -> Thrown {
         if error.message == crate::syntax::parser::TOO_DEEP {
             return self.fail(ErrorKind::Range, &error.message);
         }

@@ -3,6 +3,7 @@
 mod convert;
 mod function;
 mod generator;
+mod module;
 mod namespace;
 mod operate;
 mod property;
@@ -16,6 +17,7 @@ mod state;
 pub use convert::{Hint, parse_big};
 pub use function::{Args, BoundData, FunctionData, NativeData, NativeFn};
 pub use generator::{GeneratorData, Resume};
+pub use module::{Host, Load, Module};
 pub use operate::{IsArguments, PrivateMethod, PrivateMethods};
 pub use property::{ArgumentsData, Descriptor, Property};
 pub use proxy::ProxyData;
@@ -280,6 +282,10 @@ pub struct Realm {
     pub exec: Cell<Value>,
     /// The first value of `Iterator`.
     pub iterator_class: Cell<Value>,
+    /// Its modules by the number of their script.
+    modules: module::Modules,
+    /// The objects `import.meta` by the number of the script.
+    metas: RefCell<FastMap<u32, Obj>>,
     /// The prototypes by number.
     protos: Vec<Obj>,
     /// Shapes of functions without their common properties, for the first few
@@ -305,6 +311,14 @@ impl Realm {
 unsafe impl Trace for Realm {
     fn trace(&self, marker: &mut Marker) {
         self.global.trace(marker);
+        self.modules
+            .borrow()
+            .values()
+            .for_each(|module| module.trace(marker));
+        self.metas
+            .borrow()
+            .values()
+            .for_each(|meta| meta.trace(marker));
         self.thrower.trace(marker);
         self.eval.trace(marker);
         self.exec.trace(marker);
@@ -368,6 +382,12 @@ pub struct Vm {
     pub can_block: Cell<bool>,
     /// Set by another thread to stop the running program.
     pub interrupt: Arc<AtomicBool>,
+    /// What loads modules.
+    pub host: RefCell<Option<Rc<dyn Host>>>,
+    /// The number of the next module to load.
+    next_load: Cell<u32>,
+    /// The number of the next module that waits.
+    next_wait: Cell<u32>,
     /// The state of the random numbers.
     random: Cell<[u64; 2]>,
     /// The lowest address the native stack may reach.
@@ -397,6 +417,7 @@ impl Vm {
             last_match: RefCell::default(),
             last_input: Cell::new(Value::UNDEFINED),
             waits: RefCell::default(),
+            loads: RefCell::default(),
         });
         heap.add_root(move |marker| {
             marker.mark(state);
@@ -417,6 +438,9 @@ impl Vm {
             regexes: RefCell::default(),
             can_block: Cell::new(true),
             interrupt: Arc::default(),
+            host: RefCell::default(),
+            next_load: Cell::new(1),
+            next_wait: Cell::new(1),
             random: Cell::new(seed()),
             stack_limit: address.saturating_sub(STACK_SIZE),
         }
@@ -456,6 +480,8 @@ impl Vm {
             let realm = self.heap.alloc(Realm {
                 global,
                 lexicals: RefCell::default(),
+                modules: RefCell::default(),
+                metas: RefCell::default(),
                 thrower: Cell::new(Value::UNDEFINED),
                 eval: Cell::new(Value::EMPTY),
                 exec: Cell::new(Value::EMPTY),

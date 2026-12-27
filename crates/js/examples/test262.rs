@@ -6,14 +6,17 @@
 //! test only.
 
 use js::buffer::Block;
+use js::code::Script;
 use js::object::Obj;
+use js::string::JsStr;
 use js::value::{Result, Value};
-use js::vm::{Args, Vm};
+use js::vm::{Args, ErrorKind, Host, Module, Vm};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -314,6 +317,84 @@ fn describe(vm: &Vm, error: Value) -> (String, String) {
     (name, read(object, "message"))
 }
 
+/// Loads modules from the folder of a test.
+struct Loader {
+    /// The folder with all tests.
+    root: PathBuf,
+    /// Modules by path and type.
+    known: Rc<RefCell<HashMap<(PathBuf, String), gc::Gc<Module>>>>,
+}
+
+impl Loader {
+    /// Finds a module.
+    fn find(&self, vm: &Vm, path: PathBuf, kind: String) -> Result<gc::Gc<Module>> {
+        let key = (path, kind);
+        if let Some(module) = self.known.borrow().get(&key) {
+            return Ok(*module);
+        }
+        let source = std::fs::read(self.root.join(&key.0)).map_err(|_| {
+            let message = format!("Cannot find module '{}'", key.0.display());
+            vm.fail(ErrorKind::Type, &message)
+        })?;
+        let module = match key.1.as_str() {
+            "" => vm.parse_module(&source, &key.0.display().to_string(), 1)?,
+            "json" => {
+                let text = js::string::Str::from_wtf8(&vm.heap, &source);
+                vm.new_value_module(vm.parse_json(text)?)
+            }
+            "text" => vm.new_value_module(js::string::Str::from_wtf8(&vm.heap, &source).into()),
+            kind => {
+                let message = format!("Modules of type '{kind}' are not supported");
+                return Err(vm.fail(ErrorKind::Type, &message));
+            }
+        };
+        self.known.borrow_mut().insert(key, module);
+        Ok(module)
+    }
+}
+
+impl Host for Loader {
+    fn load(
+        &self,
+        vm: &Vm,
+        referrer: &Script,
+        specifier: JsStr,
+        attributes: &[(JsStr, JsStr)],
+        ticket: u32,
+    ) {
+        let folder = Path::new(&referrer.name).parent().unwrap_or(Path::new(""));
+        let name = specifier.to_string();
+        let path = folder.join(name.trim_start_matches("./"));
+        let kind = attributes
+            .first()
+            .map_or_else(String::new, |(_, value)| value.to_string());
+        let found = self.find(vm, path, kind);
+        vm.finish_load(ticket, found.map_err(|_| vm.take_exception()));
+    }
+
+    fn fill_meta(&self, _: &Vm, _: &Script, _: Obj) {}
+}
+
+/// Runs a test that is a module. Returns the error it fails with.
+fn run_module(vm: &Vm, loader: &Loader, path: &Path) -> Option<Value> {
+    let module = match loader.find(vm, path.to_owned(), String::new()) {
+        Ok(module) => module,
+        Err(_) => return Some(vm.take_exception()),
+    };
+    let failed = |promise: Obj| {
+        vm.run_jobs();
+        let data = promise.data::<js::PromiseData>()?;
+        (data.state() == js::PromiseState::Rejected).then(|| data.result())
+    };
+    if let Some(error) = failed(vm.load_requests(module)) {
+        return Some(error);
+    }
+    if vm.link(module).is_err() {
+        return Some(vm.take_exception());
+    }
+    failed(vm.evaluate(module))
+}
+
 /// The harness and the suite.
 struct Suite {
     /// The folder of the suite.
@@ -388,8 +469,23 @@ impl Suite {
                 }
             }
         }
+        let known = Rc::<RefCell<HashMap<_, gc::Gc<Module>>>>::default();
+        let roots = known.clone();
+        vm.heap.add_root(move |marker| {
+            for module in roots.borrow().values() {
+                marker.mark(*module);
+            }
+        });
+        let loader = Rc::new(Loader {
+            root: self.root.join("test"),
+            known,
+        });
+        *vm.host.borrow_mut() = Some(loader.clone());
         let name = path.display().to_string();
-        let result = if strict {
+        let is_module = has("module");
+        let result = if is_module {
+            Ok(Value::UNDEFINED)
+        } else if strict {
             let mut text = b"\"use strict\";\n".to_vec();
             text.extend_from_slice(source);
             vm.run_script_at(&text, &name, 0)
@@ -397,6 +493,9 @@ impl Suite {
             vm.run_script(source, &name)
         };
         let mut error = result.is_err().then(|| vm.take_exception());
+        if is_module {
+            error = run_module(vm, &loader, path);
+        }
         loop {
             vm.run_jobs();
             let waits = vm.poll_waits();
@@ -567,7 +666,7 @@ fn main() {
     let queue = Mutex::new(VecDeque::from(paths));
     let results = Mutex::new(Vec::new());
     let start_time = Instant::now();
-    let threads = std::thread::available_parallelism().map_or(4, usize::from);
+    let threads = std::thread::available_parallelism().map_or(4, |count| count.get().min(12));
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
