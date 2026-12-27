@@ -1,0 +1,21 @@
+[package]
+name = "web"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+css = { workspace = true }
+dom = { workspace = true }
+encoding = { workspace = true }
+gc = { workspace = true }
+html = { workspace = true }
+js = { workspace = true }
+json = { workspace = true }
+time = { workspace = true }
+unicode = { workspace = true }
+url = { workspace = true }
+
+[lints]
+workspace = true

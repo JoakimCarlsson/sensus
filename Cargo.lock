@@ -234,6 +234,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
+name = "web"
+version = "0.1.0"
+dependencies = [
+ "css",
+ "dom",
+ "encoding",
+ "gc",
+ "html",
+ "js",
+ "json",
+ "time",
+ "unicode",
+ "url",
+]
+
+[[package]]
 name = "webpki-roots"
 version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"

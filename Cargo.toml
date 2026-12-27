@@ -14,6 +14,7 @@ css = { path = "crates/css" }
 extract = { path = "crates/extract" }
 gc = { path = "crates/gc" }
 html = { path = "crates/html" }
+js = { path = "crates/js" }
 json = { path = "crates/json" }
 net = { path = "crates/net" }
 regex = { path = "crates/regex" }
@@ -22,6 +23,7 @@ unicode = { path = "crates/unicode" }
 url = { path = "crates/url" }
 dom = { path = "crates/dom" }
 encoding = { path = "crates/encoding" }
+web = { path = "crates/web" }
 
 [workspace.lints.rust]
 missing_docs = "warn"
