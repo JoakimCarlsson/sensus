@@ -87,7 +87,7 @@ fn pipe(object: &Obj) -> &Pipe {
 /// # Errors
 ///
 /// Fails if one of the streams is locked.
-fn start(web: &Web, from: Obj, to: Obj, options: Value) -> Result<Obj> {
+pub fn start(web: &Web, from: Obj, to: Obj, options: Value) -> Result<Obj> {
     if readable::stream(&from).reader.get().is_some()
         || writable::stream(&to).writer.get().is_some()
     {

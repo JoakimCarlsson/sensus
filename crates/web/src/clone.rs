@@ -1,0 +1,714 @@
+//! Values packed so that another window or thread can have a copy.
+
+use crate::error::ExceptionData;
+use crate::files::{Blob, BlobData, FileListData, blob_of};
+use crate::object::data;
+use crate::port::End;
+use crate::web::Web;
+use gc::List;
+use js::DataViewData;
+use js::bigint::{BigInt, Number};
+use js::buffer::{Block, BufferData, Element, ViewData};
+use js::object::Obj;
+use js::shape::Attributes;
+use js::string::JsStr;
+use js::symbol::Key;
+use js::value::{Kind, Result, Thrown, Value};
+use js::vm::{Descriptor, Proto, Vm};
+use std::sync::Arc;
+
+/// A packed value.
+#[derive(Clone, Debug)]
+enum Item {
+    /// `undefined`
+    Undefined,
+    /// `null`
+    Null,
+    /// A truth value.
+    Bool(bool),
+    /// A number.
+    Number(f64),
+    /// A string.
+    Text(Vec<u8>),
+    /// A big integer.
+    Big(Number),
+    /// An object, by its place.
+    Object(u32),
+    /// Something given away, by its place.
+    Moved(u32),
+}
+
+/// The memory of a buffer.
+#[derive(Clone)]
+struct Memory {
+    /// The bytes.
+    block: Arc<Block>,
+    /// The largest number of bytes it can have, if it can grow.
+    max: Option<usize>,
+    /// Whether several threads may use it.
+    is_shared: bool,
+}
+
+/// A packed file.
+#[derive(Clone)]
+struct PackedBlob {
+    /// The content.
+    blob: Blob,
+    /// The name and time of a file.
+    file: Option<(String, f64)>,
+}
+
+/// A packed error.
+#[derive(Clone)]
+struct PackedError {
+    /// The constructor.
+    proto: Proto,
+    /// The message.
+    message: Option<Vec<u8>>,
+    /// The cause.
+    cause: Option<Item>,
+    /// The stack.
+    stack: String,
+}
+
+/// Named values.
+type Fields = Vec<(Vec<u8>, Item)>;
+
+/// A packed object.
+#[derive(Clone)]
+enum Record {
+    /// One that is not packed yet.
+    Open,
+    /// An object around another value.
+    Wrapped(Item),
+    /// A date.
+    Date(f64),
+    /// A regular expression with its flags.
+    RegExp(Vec<u8>, Vec<u8>),
+    /// A buffer.
+    Buffer(Memory),
+    /// A typed array, or a data view if there is no type.
+    View {
+        /// The buffer.
+        buffer: Item,
+        /// The type of the elements.
+        element: Option<Element>,
+        /// The first byte.
+        offset: usize,
+        /// The number of elements, if it does not follow the buffer.
+        fixed: Option<usize>,
+    },
+    /// A map.
+    Map(Vec<(Item, Item)>),
+    /// A set.
+    Set(Vec<Item>),
+    /// An error.
+    Error(PackedError),
+    /// An array with its length.
+    Array(u32, Fields),
+    /// Any other object.
+    Plain(Fields),
+    /// A `Blob` or `File`.
+    Blob(PackedBlob),
+    /// A `FileList`.
+    Files(Vec<PackedBlob>),
+    /// An exception of the platform: its name and message.
+    Exception(Vec<u8>, Vec<u8>),
+}
+
+/// Something that was given away.
+enum Moved {
+    /// The memory of a buffer.
+    Buffer(Memory),
+    /// A port.
+    Port(End),
+    /// A stream that is read, with the port its chunks come from.
+    Readable(End),
+    /// A stream that is written, with the port its chunks go to.
+    Writable(End),
+    /// Both ends of a transformation.
+    Transform(End, End),
+}
+
+/// A packed value with everything it needs.
+pub struct Message {
+    /// The value.
+    root: Item,
+    /// The objects.
+    records: Vec<Record>,
+    /// What was given away with it.
+    moved: Vec<Moved>,
+}
+
+/// Packs values.
+struct Packer<'w> {
+    /// The engine.
+    web: &'w Web,
+    /// The objects.
+    records: Vec<Record>,
+    /// The objects that were seen, which keeps them alive.
+    seen: List<'w, Obj>,
+    /// Where they are.
+    places: dom::FastMap<Obj, Item>,
+    /// Whether the value stays in this program.
+    is_local: bool,
+}
+
+/// Packs a blob.
+fn pack_blob(object: Obj, given: &BlobData) -> PackedBlob {
+    let is_file = crate::object::is_a(object, crate::idl::Interface::named("File"));
+    PackedBlob {
+        blob: given.blob.clone(),
+        file: is_file.then(|| (given.name.clone(), given.modified)),
+    }
+}
+
+/// Returns the names of errors that keep their type.
+const ERRORS: [(&str, Proto); 6] = [
+    ("EvalError", Proto::EvalError),
+    ("RangeError", Proto::RangeError),
+    ("ReferenceError", Proto::ReferenceError),
+    ("SyntaxError", Proto::SyntaxError),
+    ("TypeError", Proto::TypeError),
+    ("URIError", Proto::UriError),
+];
+
+impl Packer<'_> {
+    /// Fails because a value cannot be copied.
+    fn fail(&self, value: Value) -> Thrown {
+        let shown = match value.as_symbol() {
+            Some(_) => "The symbol".to_owned(),
+            None => self.web.show(value),
+        };
+        let message = format!("{shown} could not be cloned.");
+        self.web.fail_dom("DataCloneError", &message)
+    }
+
+    /// Packs a value.
+    fn pack(&mut self, value: Value) -> Result<Item> {
+        if let Some(number) = value.as_number() {
+            return Ok(Item::Number(number));
+        }
+        if let Some(text) = value.as_string() {
+            return Ok(Item::Text(text.to_wtf8()));
+        }
+        if let Some(big) = BigInt::of(value) {
+            return Ok(Item::Big(big.number.clone()));
+        }
+        let Some(object) = value.as_object() else {
+            return match value {
+                Value::UNDEFINED => Ok(Item::Undefined),
+                Value::NULL => Ok(Item::Null),
+                Value::TRUE => Ok(Item::Bool(true)),
+                Value::FALSE => Ok(Item::Bool(false)),
+                _ => Err(self.fail(value)),
+            };
+        };
+        if let Some(known) = self.places.get(&object) {
+            return Ok(known.clone());
+        }
+        self.web.check_stack()?;
+        let place = self.records.len();
+        self.records.push(Record::Open);
+        self.seen.push(object);
+        let item = Item::Object(place as u32);
+        self.places.insert(object, item.clone());
+        self.records[place] = self.pack_object(object)?;
+        Ok(item)
+    }
+
+    /// Packs an object.
+    fn pack_object(&mut self, object: Obj) -> Result<Record> {
+        let web = self.web;
+        if object.is_callable() {
+            return Err(self.fail(object.into()));
+        }
+        match object.kind() {
+            Kind::Array => return self.pack_array(object),
+            Kind::Arguments => return self.pack_fields(object).map(Record::Plain),
+            Kind::TypedArray | Kind::Object | Kind::StringObject => {}
+            Kind::Platform | Kind::Host => return self.pack_platform(object),
+            _ => return Err(self.fail(object.into())),
+        }
+        if object.is_plain() {
+            return self.pack_fields(object).map(Record::Plain);
+        }
+        if let Some(inner) = object.data::<Value>() {
+            return self.pack(*inner).map(Record::Wrapped);
+        }
+        if let Some(time) = Vm::date_of(object.into()) {
+            return Ok(Record::Date(time));
+        }
+        if let Some((source, flags)) = Vm::regexp_parts(object) {
+            return Ok(Record::RegExp(source.to_wtf8(), flags.to_wtf8()));
+        }
+        if let Some(buffer) = object.data::<BufferData>() {
+            return self.pack_buffer(object, buffer).map(Record::Buffer);
+        }
+        if let Some(view) = object.data::<ViewData>() {
+            return self.pack_view(object, view, Some(view.element));
+        }
+        if let Some(view) = object.data::<DataViewData>() {
+            return self.pack_view(object, &view.0, None);
+        }
+        if let Some((is_map, entries)) = web.collection_entries(object) {
+            if !is_map {
+                let values: Result<Vec<Item>> =
+                    entries.iter().map(|(key, _)| self.pack(*key)).collect();
+                return values.map(Record::Set);
+            }
+            let mut packed = Vec::with_capacity(entries.len());
+            for (key, value) in entries.iter() {
+                packed.push((self.pack(*key)?, self.pack(*value)?));
+            }
+            return Ok(Record::Map(packed));
+        }
+        match Vm::stack_of(object) {
+            Some(stack) => self.pack_error(object, stack).map(Record::Error),
+            None => Err(self.fail(object.into())),
+        }
+    }
+
+    /// Packs an array.
+    fn pack_array(&mut self, array: Obj) -> Result<Record> {
+        let length = self.web.get(array, self.web.key("length"))?;
+        let length = length.as_number().unwrap_or(0.0) as u32;
+        Ok(Record::Array(length, self.pack_fields(array)?))
+    }
+
+    /// Packs the properties programs see when they list them.
+    fn pack_fields(&mut self, object: Obj) -> Result<Fields> {
+        let web = self.web;
+        let mut fields = Vec::new();
+        for key in web.own_keys(object)?.iter() {
+            if key.as_symbol().is_some() {
+                continue;
+            }
+            let there = web.own_property(object, *key)?;
+            if !there.is_some_and(|there| there.attributes.is_enumerable()) {
+                continue;
+            }
+            let value = web.get(object, *key)?;
+            let name = key.to_value(&web.heap).as_string();
+            let name = name.expect("the key is no symbol").to_wtf8();
+            fields.push((name, self.pack(value)?));
+        }
+        Ok(fields)
+    }
+
+    /// Packs a buffer.
+    fn pack_buffer(&self, object: Obj, buffer: &BufferData) -> Result<Memory> {
+        let web = self.web;
+        let Some(block) = buffer.block.borrow().clone() else {
+            let message = "An ArrayBuffer is detached and could not be cloned.";
+            return Err(web.fail_dom("DataCloneError", message));
+        };
+        if buffer.is_shared {
+            if !self.is_local && !web.is_isolated() {
+                return Err(self.fail(object.into()));
+            }
+            return Ok(Memory {
+                block,
+                max: buffer.max,
+                is_shared: true,
+            });
+        }
+        let length = block.len();
+        let Some(copy) = Block::new(length, buffer.max.unwrap_or(length)) else {
+            let message = "There is not enough memory to clone an ArrayBuffer.";
+            return Err(web.fail_dom("DataCloneError", message));
+        };
+        unsafe {
+            copy.start().copy_from_nonoverlapping(block.start(), length);
+        };
+        Ok(Memory {
+            block: Arc::new(copy),
+            max: buffer.max,
+            is_shared: false,
+        })
+    }
+
+    /// Packs a typed array or data view.
+    fn pack_view(
+        &mut self,
+        object: Obj,
+        view: &ViewData,
+        element: Option<Element>,
+    ) -> Result<Record> {
+        if view.count().is_none() {
+            return Err(self.fail(object.into()));
+        }
+        Ok(Record::View {
+            buffer: self.pack(view.buffer.into())?,
+            element,
+            offset: view.offset,
+            fixed: view.fixed,
+        })
+    }
+
+    /// Packs an error.
+    fn pack_error(&mut self, object: Obj, stack: String) -> Result<PackedError> {
+        let web = self.web;
+        let name = web.get(object, web.key("name"))?;
+        let name = if name.is_undefined() {
+            "Error".to_owned()
+        } else {
+            web.to_str(name)?.to_string()
+        };
+        let known = ERRORS.iter().find(|(known, _)| *known == name);
+        let own = |name: &str| -> Result<Option<Value>> {
+            let there = web.own_property(object, web.key(name))?;
+            Ok(there.and_then(|there| there.data_value()))
+        };
+        let message = match own("message")? {
+            Some(message) => Some(web.to_str(message)?.to_wtf8()),
+            None => None,
+        };
+        let cause = match own("cause")? {
+            Some(cause) => Some(self.pack(cause)?),
+            None => None,
+        };
+        Ok(PackedError {
+            proto: known.map_or(Proto::Error, |(_, proto)| *proto),
+            message,
+            cause,
+            stack,
+        })
+    }
+
+    /// Packs an object of the platform.
+    fn pack_platform(&self, object: Obj) -> Result<Record> {
+        if let Some(given) = blob_of(&object) {
+            return Ok(Record::Blob(pack_blob(object, given)));
+        }
+        if let Some(files) = data::<FileListData>(&object) {
+            let files = files.0.iter();
+            let files = files.filter_map(|file| blob_of(file).map(|given| pack_blob(*file, given)));
+            return Ok(Record::Files(files.collect()));
+        }
+        if let Some(error) = data::<ExceptionData>(&object) {
+            let (name, message) = (error.name.to_wtf8(), error.message.to_wtf8());
+            return Ok(Record::Exception(name, message));
+        }
+        Err(self.fail(object.into()))
+    }
+}
+
+/// Unpacks values.
+struct Unpacker<'w, 'm> {
+    /// The engine.
+    web: &'w Web,
+    /// The packed objects.
+    records: &'m [Record],
+    /// The objects, or nothing for those that were not made yet.
+    made: List<'w, Option<Obj>>,
+    /// What was given away.
+    moved: List<'w, Obj>,
+}
+
+impl Unpacker<'_, '_> {
+    /// Returns a string.
+    fn text(&self, text: &[u8]) -> JsStr {
+        js::string::Str::from_wtf8(&self.web.heap, text)
+    }
+
+    /// Returns the copy of a value.
+    fn unpack(&mut self, item: &Item) -> Result {
+        Ok(match item {
+            Item::Undefined => Value::UNDEFINED,
+            Item::Null => Value::NULL,
+            Item::Bool(is) => (*is).into(),
+            Item::Number(number) => Value::number(*number),
+            Item::Text(text) => self.text(text).into(),
+            Item::Big(number) => BigInt::alloc(&self.web.heap, number.clone()),
+            Item::Moved(place) => self.moved[*place as usize].into(),
+            Item::Object(place) => {
+                let place = *place as usize;
+                if let Some(object) = self.made[place] {
+                    return Ok(object.into());
+                }
+                self.web.check_stack()?;
+                self.unpack_object(place)?.into()
+            }
+        })
+    }
+
+    /// Stores the properties of an object.
+    fn unpack_fields(&mut self, object: Obj, fields: &Fields) -> Result<()> {
+        for (name, value) in fields {
+            let value = self.unpack(value)?;
+            let key: Key = self.web.key_of(self.text(name));
+            let wanted = Descriptor::data(value, Attributes::ALL);
+            self.web.define(object, key, wanted)?;
+        }
+        Ok(())
+    }
+
+    /// Makes the copy of an object.
+    fn unpack_object(&mut self, place: usize) -> Result<Obj> {
+        let web = self.web;
+        let records = self.records;
+        let object = match &records[place] {
+            Record::Open => unreachable!("packing ended"),
+            Record::Wrapped(inner) => {
+                let inner = self.unpack(inner)?;
+                web.to_object(inner)?
+            }
+            Record::Date(time) => web.new_date(*time),
+            Record::RegExp(source, flags) => web.new_regexp(self.text(source), self.text(flags))?,
+            Record::Buffer(memory) => unpack_buffer(web, memory),
+            Record::View {
+                buffer,
+                element,
+                offset,
+                fixed,
+            } => {
+                let buffer = self.unpack(buffer)?.as_object();
+                let view = ViewData {
+                    buffer: buffer.expect("views have buffers"),
+                    element: element.unwrap_or(Element::Uint8),
+                    offset: *offset,
+                    fixed: *fixed,
+                };
+                match element {
+                    Some(element) => web.new_typed(*element, view, None),
+                    None => web.new_data_view(view),
+                }
+            }
+            Record::Map(entries) => {
+                let map = web.new_collection(true);
+                self.made[place] = Some(map);
+                for (key, value) in entries {
+                    let key = self.unpack(key)?;
+                    let value = self.unpack(value)?;
+                    web.add_entry(map, key, value);
+                }
+                map
+            }
+            Record::Set(values) => {
+                let set = web.new_collection(false);
+                self.made[place] = Some(set);
+                for value in values {
+                    let value = self.unpack(value)?;
+                    web.add_entry(set, value, value);
+                }
+                set
+            }
+            Record::Error(packed) => {
+                let error = web.new_error_object(web.proto(packed.proto));
+                self.made[place] = Some(error);
+                if let Some(message) = &packed.message {
+                    let message = self.text(message).into();
+                    web.put(error, web.key("message"), message, Attributes::HIDDEN);
+                }
+                if let Some(cause) = &packed.cause {
+                    let cause = self.unpack(cause)?;
+                    web.put(error, web.key("cause"), cause, Attributes::HIDDEN);
+                }
+                Vm::set_stack(error, &packed.stack);
+                error
+            }
+            Record::Array(length, fields) => {
+                let array = web.new_array(&[]);
+                self.made[place] = Some(array);
+                self.unpack_fields(array, fields)?;
+                let length = Value::from(*length);
+                web.set(array, web.key("length"), length, array.into())?;
+                array
+            }
+            Record::Plain(fields) => {
+                let object = web.new_object();
+                self.made[place] = Some(object);
+                self.unpack_fields(object, fields)?;
+                object
+            }
+            Record::Blob(packed) => unpack_blob(web, packed),
+            Record::Files(files) => {
+                let mut list = List::new(&web.heap);
+                list.extend(files.iter().map(|file| unpack_blob(web, file)));
+                web.new_file_list(list.to_vec())
+            }
+            Record::Exception(name, message) => {
+                let (name, message) = (self.text(name).into(), self.text(message).into());
+                crate::error::copy(web, name, message)?
+            }
+        };
+        self.made[place] = Some(object);
+        Ok(object)
+    }
+}
+
+/// Makes a buffer around packed memory.
+fn unpack_buffer(web: &Web, memory: &Memory) -> Obj {
+    let proto = if memory.is_shared {
+        Proto::SharedArrayBuffer
+    } else {
+        Proto::ArrayBuffer
+    };
+    let block = memory.block.clone();
+    web.buffer_from(web.proto(proto), block, memory.max, memory.is_shared)
+}
+
+/// Makes a `Blob` or `File`.
+fn unpack_blob(web: &Web, packed: &PackedBlob) -> Obj {
+    match &packed.file {
+        Some((name, modified)) => web.new_file_of(packed.blob.clone(), name, *modified),
+        None => web.new_blob(packed.blob.clone()),
+    }
+}
+
+/// Reports whether an object can be given away.
+fn is_movable(object: &Obj) -> bool {
+    let buffer = object.data::<BufferData>();
+    buffer.is_some_and(|buffer| !buffer.is_shared && !buffer.is_immutable)
+        || crate::port::is_port(object)
+        || crate::streams::cross::is_stream(object)
+}
+
+/// Gives an object away.
+fn give(web: &Web, object: Obj) -> Result<Moved> {
+    let gone = || {
+        let message = "Value at index 0 of the transfer list is already detached.";
+        web.fail_dom("DataCloneError", message)
+    };
+    if let Some(buffer) = object.data::<BufferData>() {
+        let block = buffer.block.borrow_mut().take().ok_or_else(gone)?;
+        return Ok(Moved::Buffer(Memory {
+            block,
+            max: buffer.max,
+            is_shared: false,
+        }));
+    }
+    if crate::port::is_port(&object) {
+        let end = crate::port::detach(web, object).ok_or_else(gone)?;
+        return Ok(Moved::Port(end));
+    }
+    let mut ends = crate::streams::cross::give(web, object)?.into_iter();
+    let mut end = || ends.next().expect("streams have an end or two");
+    let name = crate::object::head(&object).map_or("", |head| head.interface.get().name());
+    Ok(match name {
+        "ReadableStream" => Moved::Readable(end()),
+        "WritableStream" => Moved::Writable(end()),
+        _ => Moved::Transform(end(), end()),
+    })
+}
+
+impl Message {
+    /// Packs a value and gives away what is listed.
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is something in it that cannot be copied or given away.
+    pub fn pack(web: &Web, value: Value, given: &[Value]) -> Result<Message> {
+        Message::pack_for(web, value, given, false)
+    }
+
+    /// Packs a value that stays in this program if `is_local` is set.
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is something in it that cannot be copied or given away.
+    pub fn pack_for(web: &Web, value: Value, given: &[Value], is_local: bool) -> Result<Message> {
+        let mut packer = Packer {
+            web,
+            records: Vec::new(),
+            seen: List::new(&web.heap),
+            places: dom::FastMap::default(),
+            is_local,
+        };
+        for (place, value) in given.iter().enumerate() {
+            let object = value.as_object().filter(is_movable);
+            let Some(object) = object else {
+                let message = "A value of the transfer list is not transferable.";
+                return Err(web.fail_dom("DataCloneError", message));
+            };
+            let item = Item::Moved(place as u32);
+            if packer.places.insert(object, item).is_some() {
+                let message = "The transfer list contains an object twice.";
+                return Err(web.fail_dom("DataCloneError", message));
+            }
+        }
+        let root = packer.pack(value)?;
+        let mut moved = Vec::with_capacity(given.len());
+        for value in given {
+            let object = value.as_object().expect("it was checked");
+            moved.push(give(web, object)?);
+        }
+        Ok(Message {
+            root,
+            records: packer.records,
+            moved,
+        })
+    }
+
+    /// Packs text.
+    pub fn text(text: &str) -> Message {
+        Message {
+            root: Item::Text(text.as_bytes().to_vec()),
+            records: Vec::new(),
+            moved: Vec::new(),
+        }
+    }
+
+    /// Makes the copy in the current realm. Returns it with the ports that
+    /// were given away.
+    ///
+    /// # Errors
+    ///
+    /// Fails when there is not enough memory.
+    pub fn unpack(&self, web: &Web) -> Result<(Value, Obj)> {
+        let mut made = List::new(&web.heap);
+        made.extend(self.records.iter().map(|_| None));
+        let mut unpacker = Unpacker {
+            web,
+            records: &self.records,
+            made,
+            moved: List::new(&web.heap),
+        };
+        let ports = web.new_array(&[]);
+        for moved in &self.moved {
+            let object = match moved {
+                Moved::Buffer(memory) => unpack_buffer(web, memory),
+                Moved::Port(end) => {
+                    let port = crate::port::attach(web, end.clone());
+                    web.push(ports, port.into());
+                    port
+                }
+                Moved::Readable(end) => crate::streams::cross::readable(web, end.clone())?,
+                Moved::Writable(end) => crate::streams::cross::writable(web, end.clone())?,
+                Moved::Transform(input, output) => {
+                    crate::streams::cross::transform(web, input.clone(), output.clone())?
+                }
+            };
+            unpacker.moved.push(object);
+        }
+        let value = unpacker.unpack(&self.root)?;
+        Ok((value, ports))
+    }
+}
+
+/// Returns the objects to give away from what a program passed: a list or a
+/// dictionary with one.
+pub fn given_in(web: &Web, options: Value) -> Vec<Value> {
+    let Some(object) = options.as_object() else {
+        return Vec::new();
+    };
+    let list = if object.kind() == Kind::Array {
+        Some(object)
+    } else {
+        web.field(options, "transfer").as_object()
+    };
+    list.map_or_else(Vec::new, |list| list.dense().to_vec())
+}
+
+impl Web {
+    /// Copies a value for the running program.
+    ///
+    /// # Errors
+    ///
+    /// Fails if it cannot be copied.
+    pub fn clone_value(&self, value: Value) -> Result {
+        let packed = Message::pack_for(self, value, &[], true)?;
+        packed.unpack(self).map(|(value, _)| value)
+    }
+}

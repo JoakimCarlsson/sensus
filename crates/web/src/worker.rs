@@ -1,0 +1,648 @@
+//! Workers: programs without a document that run in threads of their own.
+
+use crate::bind::{Class, NEW, call};
+use crate::clone::{Message, given_in};
+use crate::event;
+use crate::fetching::{Credentials, Mode, Outcome, Request};
+use crate::idl::Interface;
+use crate::object::data;
+use crate::origin::Origin;
+use crate::port::{self, End};
+use crate::shared::{Mailbox, Note, Shared, SharedWorker, lock};
+use crate::web::{Client, Web};
+use encoding::Encoding;
+use gc::{Gc, Marker, Trace};
+use js::object::Obj;
+use js::value::{Result, Value};
+use js::vm::{ErrorKind, Module};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
+use url::Url;
+
+/// What a worker is made with.
+pub struct Start {
+    /// The address of its script.
+    url: Url,
+    /// Its name.
+    name: String,
+    /// Whether the script is a module.
+    is_module: bool,
+    /// Whether several pages use it.
+    is_shared: bool,
+    /// Whether cookies are sent for a module.
+    credentials: Credentials,
+    /// The first port that is connected to it.
+    port: End,
+    /// Its mailbox.
+    mailbox: Arc<Mailbox>,
+    /// The mailbox of the engine that made it and its number there.
+    parent: (Arc<Mailbox>, u32),
+    /// What all workers of a page share.
+    shared: Arc<Shared>,
+    /// The origin of its maker.
+    origin: Origin,
+    /// The address of its maker.
+    referrer: Url,
+    /// How much others are told about that address.
+    policy: String,
+    /// Whether its maker is safe from others.
+    is_secure: bool,
+    /// Whether its maker can share memory.
+    is_isolated: bool,
+}
+
+/// What only the global object of a worker has.
+pub struct Scope {
+    /// Its name.
+    name: String,
+    /// Whether its script is a module.
+    is_module: bool,
+    /// Whether several pages use it.
+    is_shared: bool,
+    /// The port of its maker, which it does not see itself.
+    port: Cell<Option<Obj>>,
+    /// Ports that connect once the script ran.
+    waiting: RefCell<Vec<End>>,
+    /// Whether the script ran.
+    is_ready: Cell<bool>,
+    /// Whether it wants to end.
+    is_closing: Cell<bool>,
+    /// The mailbox of the engine that made it and its number there.
+    parent: (Arc<Mailbox>, u32),
+}
+
+unsafe impl Trace for Scope {
+    fn trace(&self, marker: &mut Marker) {
+        self.port.trace(marker);
+    }
+}
+
+/// What went wrong in a worker.
+pub struct Failure {
+    /// The message.
+    pub message: String,
+    /// The script.
+    pub name: String,
+    /// The line and column.
+    pub place: (u32, u32),
+}
+
+/// The data of a `Worker` or `SharedWorker`.
+struct WorkerData {
+    /// Its number.
+    number: u32,
+    /// The mailbox of the worker.
+    mailbox: Arc<Mailbox>,
+    /// The port that is connected to it.
+    port: Obj,
+    /// The global object it was made in.
+    global: Obj,
+}
+
+unsafe impl Trace for WorkerData {
+    fn trace(&self, marker: &mut Marker) {
+        self.port.trace(marker);
+        self.global.trace(marker);
+    }
+}
+
+/// Returns the data of a worker.
+fn worker(object: &Obj) -> &WorkerData {
+    data::<WorkerData>(object).expect("the object is a worker")
+}
+
+/// Reads the options of a constructor: the name, whether it is a module and
+/// whether cookies are sent.
+fn read_options(web: &Web, options: Value) -> (String, bool, Credentials) {
+    if options.is_string() {
+        return (web.string(options), false, Credentials::SameOrigin);
+    }
+    let read = |name: &str| web.string_field(options, name).unwrap_or_default();
+    let credentials = match read("credentials").as_str() {
+        "omit" => Credentials::Omit,
+        "include" => Credentials::Include,
+        _ => Credentials::SameOrigin,
+    };
+    (read("name"), read("type") == "module", credentials)
+}
+
+/// Makes a `Worker` or `SharedWorker`.
+fn construct(web: &Web, proto: Obj, args: &[Value], is_shared: bool) -> Result {
+    let text = web.string(args[0]);
+    let document = web.document();
+    let Some(url) = web.resolve_url(document, &text) else {
+        let message = format!("The script address '{text}' is not valid.");
+        return Err(web.fail_dom("SyntaxError", &message));
+    };
+    let (name, is_module, credentials) = read_options(web, args[1]);
+    let scope = web.scope();
+    let origin = scope.origin.borrow().clone();
+    let is_own = ["data", "blob"].contains(&url.scheme()) || origin.text() == url.origin();
+    if !is_own && !(url.scheme() == "file" && origin.text() == "file://") {
+        let message = format!("Script at '{url}' cannot be accessed from another origin.");
+        return Err(web.fail_dom("SecurityError", &message));
+    }
+    let number = web.next_port.get() + 1;
+    web.next_port.set(number);
+    let (near, far) = End::pair();
+    let port = port::attach(web, near);
+    let known = is_shared.then(|| SharedWorker {
+        key: (origin.key(), url.to_string(), name.clone()),
+        options: (
+            is_module,
+            credentials,
+            web.flag(args[1], "extendedLifetime"),
+        ),
+        mailbox: Arc::default(),
+        clients: vec![(Arc::clone(&web.mailbox), number)],
+    });
+    let mut mailbox = Arc::<Mailbox>::default();
+    let mut is_known = false;
+    let mut is_wrong = false;
+    if let Some(mut made) = known {
+        let mut all = lock(&web.shared.workers);
+        all.retain(|one| !one.mailbox.is_stopped());
+        match all.iter_mut().find(|one| one.key == made.key) {
+            Some(one) => {
+                is_known = true;
+                is_wrong = one.options != made.options;
+                mailbox = Arc::clone(&one.mailbox);
+                if !is_wrong {
+                    one.clients.append(&mut made.clients);
+                }
+            }
+            None => {
+                made.mailbox = Arc::clone(&mailbox);
+                all.push(made);
+            }
+        }
+    }
+    let made = WorkerData {
+        number,
+        mailbox: Arc::clone(&mailbox),
+        port,
+        global: web.realm().global,
+    };
+    let interface = Interface::named(if is_shared { "SharedWorker" } else { "Worker" });
+    let object = web.new_platform_with(proto, interface, made);
+    web.roots.workers.borrow_mut().insert(number, object);
+    if is_wrong {
+        failed(web, number);
+        return Ok(object.into());
+    }
+    if is_known {
+        mailbox.put(Note::Connect(far));
+        return Ok(object.into());
+    }
+    if !is_shared {
+        port::redirect(port, object);
+        port::start(web, port);
+    }
+    let info = crate::document::info(document);
+    web.client.spawn(Start {
+        url,
+        name,
+        is_module,
+        is_shared,
+        credentials,
+        port: far,
+        mailbox,
+        parent: (Arc::clone(&web.mailbox), number),
+        shared: Arc::clone(&web.shared),
+        origin,
+        referrer: web.referrer_url(document),
+        policy: info.map_or_else(String::new, |info| info.policy.borrow().clone()),
+        is_secure: scope.is_secure.get(),
+        is_isolated: scope.is_isolated.get(),
+    });
+    Ok(object.into())
+}
+
+/// Forgets a worker and stops it if nobody else uses it.
+fn release(web: &Web, object: Obj) {
+    let own = worker(&object);
+    web.roots.workers.borrow_mut().remove(&own.number);
+    port::close(web, own.port);
+    let mut all = lock(&web.shared.workers);
+    let known = all
+        .iter_mut()
+        .find(|one| Arc::ptr_eq(&one.mailbox, &own.mailbox));
+    if let Some(known) = known {
+        let is_mine = |client: &(Arc<Mailbox>, u32)| {
+            client.1 == own.number && Arc::ptr_eq(&client.0, &web.mailbox)
+        };
+        known.clients.retain(|client| !is_mine(client));
+        if !known.clients.is_empty() || known.options.2 {
+            return;
+        }
+    }
+    own.mailbox.stop();
+}
+
+/// Tells a worker object in a task that its script is broken or missing.
+pub fn failed(web: &Web, number: u32) {
+    tell(web, number, |web, object| {
+        release(web, object);
+        event::fire(web, object, "error", 0);
+    });
+}
+
+/// Does something with a worker object in a task.
+fn tell(web: &Web, number: u32, work: impl FnOnce(&Web, Obj) + 'static) {
+    let object = web.roots.workers.borrow().get(&number).copied();
+    let Some(object) = object else { return };
+    let held = vec![worker(&object).global.erase(), object.erase()];
+    web.queue_task(held, move |web, held| {
+        let object: Obj = unsafe { Gc::from_ptr(held[1].as_ptr().cast()) };
+        let realm = web.realm_of_window(worker(&object).global);
+        web.in_realm(realm, || work(web, object));
+    });
+}
+
+/// Tells a worker object about an error its program did not handle.
+pub fn thrown(web: &Web, number: u32, failure: Failure) {
+    tell(web, number, move |web, object| {
+        let fields = [
+            ("message", web.text(&failure.message)),
+            ("filename", web.text(&failure.name)),
+            ("lineno", failure.place.0.into()),
+            ("colno", failure.place.1.into()),
+            ("error", Value::NULL),
+        ];
+        let interface = Interface::named("ErrorEvent");
+        let made = event::new_event(web, interface, "error", 2, &fields);
+        if event::dispatch(web, object, made) {
+            crate::error::report_failure(web, &failure, Value::NULL);
+        }
+    });
+}
+
+/// Forgets a worker that ended.
+pub fn ended(web: &Web, number: u32) {
+    let object = web.roots.workers.borrow_mut().remove(&number);
+    if let Some(object) = object {
+        port::close(web, worker(&object).port);
+    }
+}
+
+/// Reports whether a response is a script that may run in a worker.
+fn is_script(response: &crate::fetching::Response) -> bool {
+    let is_remote = ["http", "https"].contains(&response.url.scheme());
+    let is_script = response.mime().is_some_and(|mime| mime.is_script());
+    response.is_ok() && (is_script || !is_remote)
+}
+
+impl Web {
+    /// Makes the engine of a worker, which starts to load its script.
+    pub fn new_worker(client: Rc<dyn Client>, start: Start) -> Rc<Web> {
+        start.mailbox.set_waker(client.waker());
+        let web = Web::with(
+            client,
+            Arc::clone(&start.mailbox),
+            Arc::clone(&start.shared),
+        );
+        web.mailbox.set_interrupt(Arc::clone(&web.interrupt));
+        web.can_block.set(!start.is_shared);
+        let interface = Interface::named(if start.is_shared {
+            "SharedWorkerGlobalScope"
+        } else {
+            "DedicatedWorkerGlobalScope"
+        });
+        let own = Scope {
+            name: start.name,
+            is_module: start.is_module,
+            is_shared: start.is_shared,
+            port: Cell::new(None),
+            waiting: RefCell::default(),
+            is_ready: Cell::new(false),
+            is_closing: Cell::new(false),
+            parent: start.parent,
+        };
+        let global = web.new_scope(interface, None, Some(own));
+        let scope = web.scope_of(global).expect("just made");
+        let origin = if start.url.scheme() == "data" {
+            Origin::opaque()
+        } else {
+            start.origin.clone()
+        };
+        *scope.origin.borrow_mut() = origin;
+        scope.is_secure.set(start.is_secure);
+        scope.is_isolated.set(start.is_isolated);
+        let document = web.new_document(dom::Mode::Html, start.url.clone(), "text/html");
+        let info = crate::document::info(document).expect("just made");
+        info.global.set(Some(global));
+        scope.set_document(document);
+        let own = scope.worker();
+        if start.is_shared {
+            own.waiting.borrow_mut().push(start.port);
+        } else {
+            let port = port::attach(&web, start.port);
+            port::redirect(port, global);
+            own.port.set(Some(port));
+        }
+        let destination = if start.is_shared {
+            "sharedworker"
+        } else {
+            "worker"
+        };
+        let mut request = Request::get(start.url, destination);
+        start.origin.text().clone_into(&mut request.origin);
+        request.referrer = Some(start.referrer);
+        request.policy = start.policy;
+        if start.is_module {
+            request.mode = Mode::Cors;
+            request.credentials = start.credentials;
+        } else {
+            request.mode = Mode::SameOrigin;
+            request.credentials = Credentials::SameOrigin;
+        }
+        web.fetch(request, Vec::new(), |web, _, outcome| {
+            web.run_worker(outcome);
+        });
+        web
+    }
+
+    /// Runs the script of a worker.
+    fn run_worker(&self, outcome: Outcome) {
+        let response = match outcome {
+            Ok(response) if is_script(&response) => response,
+            _ => return self.fail_worker(),
+        };
+        let scope = self.scope();
+        let name = response.url.to_string();
+        if let Some(info) = crate::document::info(scope.document()) {
+            if let Some(policy) = response.header("referrer-policy") {
+                let mut last = policy.split(',').map(str::trim);
+                let last = last.rfind(|policy| crate::fetching::is_policy(policy));
+                last.unwrap_or("").clone_into(&mut info.policy.borrow_mut());
+            }
+            *info.url.borrow_mut() = response.url;
+        }
+        let text = encoding::decode(&response.body, Encoding::UTF_8);
+        if scope.worker().is_module {
+            return self.run_worker_module(&text, &name);
+        }
+        match self.read_script(text.as_bytes(), &name, 1) {
+            Ok(program) => {
+                self.enter(scope.realm(), || self.run_program(&program));
+                self.worker_ready();
+            }
+            Err(_) => {
+                self.take_exception();
+                self.fail_worker();
+            }
+        }
+    }
+
+    /// Loads what the module of a worker needs and runs it.
+    fn run_worker_module(&self, text: &str, name: &str) {
+        let Ok(module) = self.parse_module(text.as_bytes(), name, 1) else {
+            self.take_exception();
+            return self.fail_worker();
+        };
+        let loaded = self.load_requests(module);
+        let captures = vec![Value::cell(module)];
+        let done: js::vm::NativeFn = |vm, args| {
+            let web = Web::of(vm);
+            let module = unsafe { args.capture(0).cast::<Module>() };
+            web.queue_task(vec![module.erase()], |web, held| {
+                let module: Gc<Module> = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
+                if web.link(module).is_err() {
+                    web.take_exception();
+                    return web.fail_worker();
+                }
+                web.enter(web.realm(), || {
+                    web.evaluate(module);
+                    Ok(())
+                });
+                web.worker_ready();
+            });
+            Ok(Value::UNDEFINED)
+        };
+        let failed: js::vm::NativeFn = |vm, _| {
+            Web::of(vm).fail_worker();
+            Ok(Value::UNDEFINED)
+        };
+        let done = self.new_native(self.key(""), 0, done, captures);
+        let failed = self.new_native(self.key(""), 1, failed, Vec::new());
+        self.then(loaded, done.into(), failed.into());
+        self.checkpoint();
+    }
+
+    /// Ends a worker whose script cannot run.
+    fn fail_worker(&self) {
+        let own = self.scope().worker();
+        own.is_closing.set(true);
+        if !own.is_shared {
+            return own.parent.0.put(Note::Failed(own.parent.1));
+        }
+        self.mailbox.stop();
+        for one in lock(&self.shared.workers).iter() {
+            if Arc::ptr_eq(&one.mailbox, &self.mailbox) {
+                for (mailbox, number) in &one.clients {
+                    mailbox.put(Note::Failed(*number));
+                }
+            }
+        }
+    }
+
+    /// Hands over messages that came while the script of a worker ran.
+    fn worker_ready(&self) {
+        let own = self.scope().worker();
+        own.is_ready.set(true);
+        if let Some(port) = own.port.get() {
+            port::start(self, port);
+        }
+        for end in own.waiting.take() {
+            self.connect(end);
+        }
+    }
+
+    /// Tells a shared worker about a page that wants to use it.
+    pub fn connect(&self, end: End) {
+        let scope = self.scope();
+        let own = scope.worker();
+        if !own.is_ready.get() {
+            return own.waiting.borrow_mut().push(end);
+        }
+        let port = port::attach(self, end);
+        self.queue_task(vec![scope.global().erase(), port.erase()], |web, held| {
+            let port: Obj = unsafe { Gc::from_ptr(held[1].as_ptr().cast()) };
+            let ports = web.new_array(&[port.into()]);
+            let fields = [
+                ("data", web.text("")),
+                ("source", port.into()),
+                ("ports", ports.into()),
+            ];
+            let interface = Interface::named("MessageEvent");
+            let made = event::new_event(web, interface, "connect", 0, &fields);
+            event::dispatch(web, web.realm().global, made);
+        });
+    }
+
+    /// Reports whether a worker is to end.
+    pub fn is_over(&self) -> bool {
+        self.mailbox.is_stopped() || self.scope().worker().is_closing.get()
+    }
+
+    /// Notes that a worker has nothing to do until somebody tells it
+    /// something.
+    pub fn rest(&self) {
+        if self.mailbox.rest() {
+            self.scope().worker().parent.0.wake();
+        }
+    }
+
+    /// Stops what a worker started and tells its maker that it ended.
+    pub fn end_worker(&self) {
+        self.mailbox.stop();
+        self.stop_workers(None);
+        self.drop_ports(self.realm().global);
+        let parent = &self.scope().worker().parent;
+        parent.0.put(Note::Ended(parent.1));
+        self.interrupt
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Stops the workers of a window, or all if there is none.
+    pub fn stop_workers(&self, global: Option<Obj>) {
+        let all: Vec<Obj> = self.roots.workers.borrow().values().copied().collect();
+        let all = gc::List::from_vec(&self.heap, all);
+        for object in all.iter() {
+            if global.is_none_or(|global| worker(object).global == global) {
+                release(self, *object);
+            }
+        }
+    }
+
+    /// Reports whether a worker does something that may lead to a message.
+    pub fn has_busy_workers(&self) -> bool {
+        let workers = self.roots.workers.borrow();
+        workers
+            .values()
+            .any(|object| !worker(object).mailbox.is_resting())
+    }
+
+    /// Tells the maker of a worker about an error its program did not handle.
+    /// Returns whether there is a maker who wants to know.
+    pub fn tell_maker(&self, failure: Failure) -> bool {
+        let Some(own) = &self.scope().worker else {
+            return false;
+        };
+        if own.is_shared {
+            return false;
+        }
+        own.parent.0.put(Note::Thrown(own.parent.1, failure));
+        true
+    }
+}
+
+/// Runs scripts in a worker one after another.
+fn import_scripts(web: &Web, _: Obj, args: &[Value]) -> Result {
+    if web.scope().worker().is_module {
+        let message = "Module scripts don't support importScripts().";
+        return Err(web.fail(ErrorKind::Type, message));
+    }
+    let document = web.document();
+    let mut urls = Vec::with_capacity(args.len());
+    for text in args {
+        let text = web.string(*text);
+        let Some(url) = web.resolve_url(document, &text) else {
+            let message = format!("The URL '{text}' is invalid.");
+            return Err(web.fail_dom("SyntaxError", &message));
+        };
+        urls.push(url);
+    }
+    for url in urls {
+        let fail = || {
+            let message = format!("The script at '{url}' failed to load.");
+            web.fail_dom("NetworkError", &message)
+        };
+        let request = web.request(document, url.clone(), "script");
+        let response = match web.fetch_now(request) {
+            Ok(response) if is_script(&response) => response,
+            _ => return Err(fail()),
+        };
+        let text = encoding::decode(&response.body, Encoding::UTF_8);
+        let name = response.url.to_string();
+        let result = web.run_script(text.as_bytes(), &name);
+        let is_hidden = response.tainting == crate::fetching::Tainting::Opaque;
+        if result.is_err() && is_hidden && !web.is_interrupted() {
+            web.take_exception();
+            return Err(fail());
+        }
+        result?;
+    }
+    Ok(Value::UNDEFINED)
+}
+
+/// Sends a message to the other side of a worker.
+fn post(web: &Web, port: Obj, args: &[Value]) -> Result {
+    let given = given_in(web, args[1]);
+    let message = Message::pack(web, args[0], &given)?;
+    port::post(web, port, message);
+    Ok(Value::UNDEFINED)
+}
+
+/// Ends the worker that asks for it.
+fn close(web: &Web, _: Obj, _: &[Value]) -> Result {
+    web.scope().worker().is_closing.set(true);
+    Ok(Value::UNDEFINED)
+}
+
+/// The members.
+pub const CLASSES: &[Class] = &[
+    (
+        "Worker",
+        &[
+            call(NEW, |web, proto, args| construct(web, proto, args, false)),
+            call("postMessage", |web, this, args| {
+                post(web, worker(&this).port, args)
+            }),
+            call("terminate", |web, this, _| {
+                release(web, this);
+                Ok(Value::UNDEFINED)
+            }),
+        ],
+    ),
+    (
+        "SharedWorker",
+        &[
+            call(NEW, |web, proto, args| construct(web, proto, args, true)),
+            call("port", |_, this, _| Ok(worker(&this).port.into())),
+        ],
+    ),
+    (
+        "WorkerGlobalScope",
+        &[
+            call("self", |_, this, _| Ok(this.into())),
+            call("importScripts", import_scripts),
+            call("location", |web, this, _| {
+                web.kept(this, "location", || {
+                    let made = crate::origin::LocationData(this);
+                    Ok(web.new_platform(Interface::named("WorkerLocation"), made))
+                })
+            }),
+            call("navigator", |web, this, _| {
+                web.kept(this, "navigator", || {
+                    Ok(web.new_platform(Interface::named("WorkerNavigator"), ()))
+                })
+            }),
+        ],
+    ),
+    (
+        "DedicatedWorkerGlobalScope SharedWorkerGlobalScope",
+        &[
+            call("name", |web, _, _| Ok(web.text(&web.scope().worker().name))),
+            call("close", close),
+        ],
+    ),
+    (
+        "DedicatedWorkerGlobalScope",
+        &[call("postMessage", |web, _, args| {
+            let port = web.scope().worker().port.get();
+            post(web, port.expect("dedicated workers have a port"), args)
+        })],
+    ),
+];

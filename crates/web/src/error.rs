@@ -5,6 +5,7 @@ use crate::event;
 use crate::idl::Interface;
 use crate::object::data;
 use crate::web::Web;
+use crate::worker::Failure;
 use gc::{Marker, Trace};
 use js::PromiseData;
 use js::object::Obj;
@@ -75,6 +76,15 @@ pub fn new_exception(web: &Web, name: &str, message: &str) -> Obj {
     let proto = web.proto_of_interface(EXCEPTION);
     let made = make(web, proto, web.text(name), web.text(message));
     made.expect("both are strings")
+}
+
+/// Makes an exception of the current realm from strings of a program.
+///
+/// # Errors
+///
+/// Fails if they are no strings.
+pub fn copy(web: &Web, name: Value, message: Value) -> Result<Obj> {
+    make(web, web.proto_of_interface(EXCEPTION), name, message)
 }
 
 /// Reports whether a value is an exception with a name.
@@ -151,23 +161,51 @@ fn place_in(stack: &str) -> Option<(String, u32, u32)> {
 /// Tells the page about an error nobody handled, and the console if the page
 /// does not care.
 pub fn report(web: &Web, error: Value) {
+    if web.is_interrupted() {
+        return;
+    }
     let (message, name, line, column) = describe(web, error);
-    let text = format!("Uncaught {message}");
+    let failure = Failure {
+        message: format!("Uncaught {message}"),
+        name,
+        place: (line, column),
+    };
+    report_failure(web, &failure, error);
+}
+
+/// Tells the page about an error that was described, and the console if the
+/// page does not care.
+pub fn report_failure(web: &Web, failure: &Failure, error: Value) {
+    let Failure {
+        message,
+        name,
+        place: (line, column),
+    } = failure;
     let global = web.realm().global;
-    let handled = web.scope_of(global).is_some() && {
+    let is_told = web.is_reporting.replace(true);
+    let handled = !is_told && web.scope_of(global).is_some() && {
         let fields = [
-            ("message", web.text(&text)),
-            ("filename", web.text(&name)),
-            ("lineno", line.into()),
-            ("colno", column.into()),
+            ("message", web.text(message)),
+            ("filename", web.text(name)),
+            ("lineno", (*line).into()),
+            ("colno", (*column).into()),
             ("error", error),
         ];
         let made = event::new_event(web, Interface::named("ErrorEvent"), "error", 2, &fields);
         !event::dispatch(web, global, made)
     };
-    if !handled {
-        web.client
-            .console("error", &format!("{text}\n    at {name}:{line}:{column}"));
+    web.is_reporting.set(is_told);
+    if handled {
+        return;
+    }
+    let copy = Failure {
+        message: message.clone(),
+        name: name.clone(),
+        place: (*line, *column),
+    };
+    if !web.tell_maker(copy) {
+        let text = format!("{message}\n    at {name}:{line}:{column}");
+        web.client.console("error", &text);
     }
 }
 

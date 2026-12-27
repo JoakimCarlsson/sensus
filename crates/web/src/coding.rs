@@ -153,7 +153,6 @@ impl DecoderData {
     }
 
     /// Decodes some bytes.
-
     /// # Errors
     ///
     /// Fails for bytes that are no text if errors throw.

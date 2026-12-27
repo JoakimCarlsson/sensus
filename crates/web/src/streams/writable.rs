@@ -199,9 +199,8 @@ fn controller(object: &Obj) -> &Controller {
     data::<Controller>(object).expect("the object is a controller")
 }
 
-impl Stream {
-    /// Makes the data of a stream without a controller.
-    pub fn new() -> Stream {
+impl Default for Stream {
+    fn default() -> Stream {
         Stream {
             state: Cell::new(State::Writable),
             error: Cell::new(Value::UNDEFINED),
@@ -215,7 +214,9 @@ impl Stream {
             abort: Cell::new(None),
         }
     }
+}
 
+impl Stream {
     /// Returns the controller.
     pub fn controller(&self) -> Obj {
         self.controller.get().expect("the stream has a controller")
@@ -611,6 +612,19 @@ pub fn start(
     Ok(object)
 }
 
+/// Makes a stream whose chunks go to the engine. Returns it with its
+/// controller.
+///
+/// # Errors
+///
+/// Fails when there is not enough memory.
+pub fn new_native(web: &Web, sink: Sink, high: f64) -> Result<(Obj, Obj)> {
+    let made = web.new_platform(STREAM, Stream::default());
+    let begin = |_| Ok(Value::UNDEFINED);
+    let controller = start(web, made, sink, high, Value::UNDEFINED, begin)?;
+    Ok((made, controller))
+}
+
 /// Makes a `WritableStream`.
 fn new_stream(web: &Web, proto: Obj, args: &[Value]) -> Result {
     let (sink, strategy) = (args[0], args[1]);
@@ -625,7 +639,7 @@ fn new_stream(web: &Web, proto: Obj, args: &[Value]) -> Result {
     if !kind.is_undefined() {
         return Err(web.fail(ErrorKind::Range, "Invalid type is specified"));
     }
-    let made = web.new_platform_with(proto, STREAM, Stream::new());
+    let made = web.new_platform_with(proto, STREAM, Stream::default());
     let given = Sink::Program {
         object: sink,
         write,

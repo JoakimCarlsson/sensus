@@ -787,7 +787,7 @@ pub fn start(
 /// Never, as nothing the engine does here fails.
 pub fn new_native(web: &Web, source: Source) -> (Obj, Obj) {
     let interface = Interface::named("ReadableStream");
-    let made = web.new_platform(interface, super::readable::Stream::new());
+    let made = web.new_platform(interface, super::readable::Stream::default());
     let controller = start(web, made, source, 0.0, None, |_| Ok(Value::UNDEFINED));
     (made, controller.expect("the source does not fail"))
 }

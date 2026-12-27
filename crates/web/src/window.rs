@@ -7,6 +7,7 @@ use crate::exotic::Rules;
 use crate::fetching::Request;
 use crate::idl::Interface;
 use crate::object::Platform;
+use crate::origin::Origin;
 use crate::web::{WINDOW, Web};
 use dom::{Mode, NodeRef, Tree, name};
 use gc::{Gc, List, Marker, Trace};
@@ -35,8 +36,6 @@ pub struct Window {
     pub name: RefCell<String>,
     /// Whether it is gone.
     pub is_closed: Cell<bool>,
-    /// How deep timers started each other.
-    nesting: Cell<u32>,
 }
 
 unsafe impl Trace for Window {
@@ -62,7 +61,6 @@ impl Window {
             opener: Cell::new(None),
             name: RefCell::default(),
             is_closed: Cell::new(false),
-            nesting: Cell::new(0),
         }
     }
 
@@ -76,14 +74,9 @@ impl Window {
 ///
 /// # Errors
 ///
-/// Fails when it must not see any of it.
+/// Never fails.
 pub fn enter(web: &Web, _outer: Obj, global: Obj) -> Result<Obj> {
-    let own = web.realm().global;
-    if web.origin_of(own) == web.origin_of(global) {
-        return Ok(global);
-    }
-    let message = "Blocked a frame from accessing a cross-origin frame.";
-    Err(web.fail_dom("SecurityError", message))
+    Ok(crate::origin::enter(web, global))
 }
 
 /// The properties elements and frames give a window.
@@ -149,9 +142,9 @@ impl Web {
 
     /// Makes a window with an empty document.
     pub fn new_window(&self, parent: Option<Obj>, frame: Option<NodeRef>) -> Obj {
-        let global = self.new_scope(WINDOW, Some(Window::new()));
+        let global = self.new_scope(WINDOW, Some(Window::new()), None);
         let outer = self.new_outer(global);
-        self.set_up_window(global, outer, blank());
+        self.set_up_window(global, outer, blank(), parent, frame);
         let window = self.scope_of(global).expect("just made").window();
         window.parent.set(parent);
         window.frame.set(frame);
@@ -159,19 +152,44 @@ impl Web {
     }
 
     /// Gives a new window its document and members of its own.
-    fn set_up_window(&self, global: Obj, outer: Obj, url: Url) {
+    fn set_up_window(
+        &self,
+        global: Obj,
+        outer: Obj,
+        url: Url,
+        near: Option<Obj>,
+        frame: Option<NodeRef>,
+    ) {
         let scope = self.scope_of(global).expect("the object is a window");
         scope.realm().outer.set(Some(outer));
         if let Some(head) = crate::object::head(&global) {
             head.rules.set(Some(&FRAMES));
         }
-        let is_secure = ["https", "wss", "about", "file", "data"].contains(&url.scheme())
+        let near = near.and_then(|near| self.scope_of(near));
+        let is_secure = ["https", "wss", "file", "data"].contains(&url.scheme())
             || ["localhost", "127.0.0.1", "[::1]"].contains(&url.hostname().as_str())
-            || url.hostname().ends_with(".localhost");
+            || url.hostname().ends_with(".localhost")
+            || url.scheme() == "about" && near.is_none_or(|near| near.is_secure.get());
         scope.is_secure.set(is_secure);
+        let is_apart = frame.is_some_and(|frame| {
+            let allowed = crate::form::attribute(frame, name::sandbox);
+            allowed.is_some_and(|allowed| {
+                !allowed
+                    .split_ascii_whitespace()
+                    .any(|word| word.eq_ignore_ascii_case("allow-same-origin"))
+            })
+        });
+        *scope.origin.borrow_mut() = if is_apart {
+            Origin::opaque()
+        } else {
+            let own = Origin::of(&url);
+            own.or_else(|| Some(near?.origin.borrow().clone()))
+                .unwrap_or_default()
+        };
         let document = self.new_document(Mode::Html, url, "text/html");
         info(document).expect("just made").global.set(Some(global));
         scope.window().document.set(Some(document));
+        scope.set_document(document);
         self.in_realm(scope.realm(), || self.add_unforgeable(global, WINDOW));
     }
 
@@ -181,12 +199,18 @@ impl Web {
         let before = self.scope_of(old).expect("the object is a window");
         let outer = before.realm().outer.get();
         self.destroy_window(old);
-        let global = self.new_scope(WINDOW, Some(Window::new()));
+        let global = self.new_scope(WINDOW, Some(Window::new()), None);
         let outer = outer.unwrap_or_else(|| self.new_outer(global));
         if let Some(data) = outer.data::<OuterData>() {
             data.global.set(global);
         }
-        self.set_up_window(global, outer, url);
+        let near = before
+            .window()
+            .frame
+            .get()
+            .and_then(|frame| self.global_for(frame.owner()));
+        let near = near.or_else(|| before.window().opener.get());
+        self.set_up_window(global, outer, url, near, before.window().frame.get());
         let (from, to) = (
             before.window(),
             self.scope_of(global).expect("just made").window(),
@@ -223,6 +247,8 @@ impl Web {
         }
         window.is_closed.set(true);
         self.roots.tasks.drop_for(global);
+        self.drop_ports(global);
+        self.stop_workers(Some(global));
     }
 
     /// Returns the object that stands for a window.
@@ -231,28 +257,6 @@ impl Web {
             Some(scope) => scope.realm().this(),
             None => global.into(),
         }
-    }
-
-    /// Returns the origin of a window as text.
-    pub fn origin_of(&self, global: Obj) -> String {
-        let mut next = Some(global);
-        while let Some(at) = next {
-            let Some(scope) = self.scope_of(at) else {
-                break;
-            };
-            let Some(info) = info(scope.window().document()) else {
-                break;
-            };
-            let url = info.url.borrow();
-            if url.scheme() != "about" {
-                if url.scheme() == "file" {
-                    return "file://".to_owned();
-                }
-                return url.origin();
-            }
-            next = scope.window().parent.get();
-        }
-        "null".to_owned()
     }
 
     /// Returns the windows in the frames of a document.
@@ -463,11 +467,7 @@ impl Web {
 fn set_timer(web: &Web, args: &[Value], repeats: bool) -> Result {
     let delay = args[1].as_number().unwrap_or(0.0).max(0.0);
     let given = args.get(2..).unwrap_or_default();
-    let nesting = web
-        .scope()
-        .window
-        .as_ref()
-        .map_or(0, |window| window.nesting.get());
+    let nesting = web.scope().nesting.get();
     let number = start_timer(web, args[0], delay, repeats, given, 0, nesting + 1);
     Ok(number.into())
 }
@@ -499,9 +499,7 @@ fn start_timer(
         let Some(scope) = web.scope_of(global) else {
             return;
         };
-        if let Some(window) = &scope.window {
-            window.nesting.set(nesting);
-        }
+        scope.nesting.set(nesting);
         let given = List::from_vec(&web.heap, given.dense().to_vec());
         if repeats {
             web.running_timer.set(inner.get());
@@ -513,9 +511,7 @@ fn start_timer(
             let source = web.string(handler);
             web.run_script(source.as_bytes(), "")
         });
-        if let Some(window) = &scope.window {
-            window.nesting.set(0);
-        }
+        scope.nesting.set(0);
         if repeats && web.running_timer.replace(0) == inner.get() {
             web.in_realm(scope.realm(), || {
                 start_timer(web, handler, delay, true, &given, inner.get(), nesting + 1);
@@ -545,10 +541,16 @@ fn window(web: &Web, this: Obj) -> &Window {
         .window()
 }
 
-/// Returns the address of the current window.
-fn location(web: &Web, _: Obj) -> Url {
-    let document = web.document();
-    info(document).map_or_else(blank, |info| info.url.borrow().clone())
+/// Returns the global object of a location.
+fn owner(this: Obj) -> Obj {
+    let location = crate::object::data::<crate::origin::LocationData>(&this);
+    location.expect("the interface was checked").0
+}
+
+/// Returns the address a location shows.
+fn location(web: &Web, this: Obj) -> Url {
+    let scope = web.scope_of(owner(this)).expect("locations have globals");
+    info(scope.document()).map_or_else(blank, |info| info.url.borrow().clone())
 }
 
 impl Web {
@@ -596,21 +598,23 @@ fn go(web: &Web, global: Obj, url: Url) {
 }
 
 /// Changes a part of the address.
-fn set_part(web: &Web, part: Part, args: &[Value]) -> Result {
-    let mut url = location(web, web.realm().global);
+fn set_part(web: &Web, this: Obj, part: Part, args: &[Value]) -> Result {
+    let mut url = location(web, this);
     let mut text = web.string(args[0]);
     if part == Part::Hash && text.is_empty() {
         text = "#".to_owned();
     }
     url.set(part, &text);
-    go(web, web.realm().global, url);
+    go(web, owner(this), url);
     Ok(Value::UNDEFINED)
 }
 
-/// Reads an address given by a program.
+/// Reads an address given by a program, which is relative to its own.
 fn read_url(web: &Web, value: Value) -> Result<Url> {
     let text = web.string(value);
-    web.resolve_url(web.document(), &text).ok_or_else(|| {
+    let realm = web.running_realm().unwrap_or_else(|| web.realm());
+    let scope = web.scope_of(realm.global).unwrap_or_else(|| web.scope());
+    web.resolve_url(scope.document(), &text).ok_or_else(|| {
         let message = format!("'{text}' is not a valid URL.");
         web.fail_dom("SyntaxError", &message)
     })
@@ -654,35 +658,14 @@ fn log(web: &Web, level: &str, args: &[Value]) -> Result {
     Ok(Value::UNDEFINED)
 }
 
-/// Copies a value and tells a window about it later.
-fn post_message(web: &Web, this: Obj, args: &[Value]) -> Result {
-    let data = args[0];
-    let origin = web.origin_of(web.realm().global);
-    let source = web.realm().this();
-    let holder = web.new_array(&[data, source]);
-    web.queue_task(vec![this.erase(), holder.erase()], move |web, held| {
-        let global: Obj = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
-        let holder: Obj = unsafe { Gc::from_ptr(held[1].as_ptr().cast()) };
-        web.in_realm(web.realm_of_window(global), || {
-            let fields = [
-                ("data", holder.dense()[0]),
-                ("origin", web.text(&origin)),
-                ("source", holder.dense()[1]),
-            ];
-            let interface = Interface::named("MessageEvent");
-            let made = crate::event::new_event(web, interface, "message", 0, &fields);
-            crate::event::dispatch(web, global, made);
-        });
-    });
-    Ok(Value::UNDEFINED)
-}
-
 /// Makes a plain object of an interface that a window has once.
 fn single(web: &Web, this: Obj, name: &'static str, interface: Interface) -> Result {
     web.kept(this, name, || {
-        let made = web.new_platform(interface, ());
-        web.add_unforgeable(made, interface);
-        Ok(made)
+        web.in_realm(web.realm_of_window(this), || {
+            let made = web.new_platform(interface, ());
+            web.add_unforgeable(made, interface);
+            Ok(made)
+        })
     })
 }
 
@@ -697,9 +680,24 @@ pub const CLASSES: &[Class] = &[
             call("document", |web, this, _| {
                 Ok(web.wrap(window(web, this).document()))
             }),
-            call("location", |web, this, _| {
-                single(web, this, "location", Interface::named("Location"))
-            }),
+            both(
+                "location",
+                |web, this, _| {
+                    web.kept(this, "location", || {
+                        web.in_realm(web.realm_of_window(this), || {
+                            let made = crate::origin::LocationData(this);
+                            let made = web.new_platform(crate::origin::LOCATION, made);
+                            web.add_unforgeable(made, crate::origin::LOCATION);
+                            Ok(web.new_outer(made))
+                        })
+                    })
+                },
+                |web, this, args| {
+                    let text = web.to_str(args[0])?;
+                    go(web, this, read_url(web, text.into())?);
+                    Ok(Value::UNDEFINED)
+                },
+            ),
             call("parent", |web, this, _| {
                 Ok(web.outer_of(window(web, this).parent.get().unwrap_or(this)))
             }),
@@ -753,7 +751,7 @@ pub const CLASSES: &[Class] = &[
                 let interface = Interface::named("CustomElementRegistry");
                 single(web, this, "customElements", interface)
             }),
-            call("postMessage", post_message),
+            call("postMessage", crate::port::post_to_window),
             call("innerWidth", |_, _, _| Ok(Value::int(1280))),
             call("innerHeight", |_, _, _| Ok(Value::int(720))),
             call("outerWidth", |_, _, _| Ok(Value::int(1280))),
@@ -784,7 +782,9 @@ pub const CLASSES: &[Class] = &[
                 let scope = web.scope_of(this).expect("the interface was checked");
                 Ok(scope.is_secure.get().into())
             }),
-            call("crossOriginIsolated", |_, _, _| Ok(Value::FALSE)),
+            call("crossOriginIsolated", |web, _, _| {
+                Ok(web.is_isolated().into())
+            }),
             call("performance", |web, this, _| {
                 single(web, this, "performance", Interface::named("Performance"))
             }),
@@ -807,7 +807,7 @@ pub const CLASSES: &[Class] = &[
         ],
     ),
     (
-        "Navigator",
+        "Navigator WorkerNavigator",
         &[
             call("userAgent", |web, _, _| {
                 Ok(web.text(&web.client.user_agent()))
@@ -844,14 +844,13 @@ pub const CLASSES: &[Class] = &[
         ],
     ),
     (
-        "Location",
+        "Location WorkerLocation",
         &[
             both(
                 "href",
                 |web, this, _| Ok(web.text(&location(web, this).to_string())),
-                |web, _, args| {
-                    let url = read_url(web, args[0])?;
-                    go(web, web.realm().global, url);
+                |web, this, args| {
+                    go(web, owner(this), read_url(web, args[0])?);
                     Ok(Value::UNDEFINED)
                 },
             ),
@@ -861,17 +860,17 @@ pub const CLASSES: &[Class] = &[
             both(
                 "protocol",
                 |web, this, _| Ok(web.text(&format!("{}:", location(web, this).scheme()))),
-                |web, _, args| set_part(web, Part::Protocol, args),
+                |web, this, args| set_part(web, this, Part::Protocol, args),
             ),
             both(
                 "host",
                 |web, this, _| Ok(web.text(&location(web, this).host_and_port())),
-                |web, _, args| set_part(web, Part::Host, args),
+                |web, this, args| set_part(web, this, Part::Host, args),
             ),
             both(
                 "hostname",
                 |web, this, _| Ok(web.text(&location(web, this).hostname())),
-                |web, _, args| set_part(web, Part::Hostname, args),
+                |web, this, args| set_part(web, this, Part::Hostname, args),
             ),
             both(
                 "port",
@@ -879,12 +878,12 @@ pub const CLASSES: &[Class] = &[
                     let port = location(web, this).port();
                     Ok(web.text(&port.map(|port| port.to_string()).unwrap_or_default()))
                 },
-                |web, _, args| set_part(web, Part::Port, args),
+                |web, this, args| set_part(web, this, Part::Port, args),
             ),
             both(
                 "pathname",
                 |web, this, _| Ok(web.text(&location(web, this).path())),
-                |web, _, args| set_part(web, Part::Pathname, args),
+                |web, this, args| set_part(web, this, Part::Pathname, args),
             ),
             both(
                 "search",
@@ -893,7 +892,7 @@ pub const CLASSES: &[Class] = &[
                     let query = url.query().filter(|query| !query.is_empty());
                     Ok(web.text(&query.map(|query| format!("?{query}")).unwrap_or_default()))
                 },
-                |web, _, args| set_part(web, Part::Search, args),
+                |web, this, args| set_part(web, this, Part::Search, args),
             ),
             both(
                 "hash",
@@ -902,21 +901,20 @@ pub const CLASSES: &[Class] = &[
                     let hash = url.fragment().filter(|hash| !hash.is_empty());
                     Ok(web.text(&hash.map(|hash| format!("#{hash}")).unwrap_or_default()))
                 },
-                |web, _, args| set_part(web, Part::Hash, args),
+                |web, this, args| set_part(web, this, Part::Hash, args),
             ),
-            call("assign", |web, _, args| {
-                let url = read_url(web, args[0])?;
-                go(web, web.realm().global, url);
+            call("assign", |web, this, args| {
+                go(web, owner(this), read_url(web, args[0])?);
                 Ok(Value::UNDEFINED)
             }),
-            call("replace", |web, _, args| {
-                let url = read_url(web, args[0])?;
-                go(web, web.realm().global, url);
+            call("replace", |web, this, args| {
+                go(web, owner(this), read_url(web, args[0])?);
                 Ok(Value::UNDEFINED)
             }),
             call("reload", |web, this, _| {
                 let url = location(web, this);
-                match web.scope().window().frame.get() {
+                let global = owner(this);
+                match window(web, global).frame.get() {
                     Some(frame) => web.navigate_frame(frame, url),
                     None => web.client.navigate(url),
                 }
@@ -939,7 +937,7 @@ pub const CLASSES: &[Class] = &[
                 let Some(inner) = inner else {
                     return Ok(Value::NULL);
                 };
-                if web.origin_of(inner) != web.origin_of(web.realm().global) {
+                if !web.is_near(inner, web.realm().global) {
                     return Ok(Value::NULL);
                 }
                 Ok(web.wrap(window(web, inner).document()))

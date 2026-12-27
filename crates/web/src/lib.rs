@@ -5,6 +5,7 @@ pub mod abort;
 pub mod activation;
 pub mod address;
 pub mod bind;
+pub mod clone;
 pub mod coding;
 pub mod collection;
 pub mod control;
@@ -30,12 +31,15 @@ pub mod mime;
 pub mod node;
 pub mod object;
 pub mod observer;
+pub mod origin;
+pub mod port;
 pub mod random;
 pub mod range;
 pub mod reflect;
 pub mod script;
 pub mod select;
 pub mod shadow;
+pub mod shared;
 pub mod state;
 pub mod streams;
 pub mod table;
@@ -45,6 +49,7 @@ pub mod tokens;
 pub mod tree;
 pub mod web;
 pub mod window;
+pub mod worker;
 pub mod xhr;
 pub mod xml;
 
@@ -76,6 +81,8 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     observer::CLASSES,
     range::CLASSES,
     abort::CLASSES,
+    worker::CLASSES,
+    port::CLASSES,
     streams::CLASSES,
     streams::readable::CLASSES,
     streams::bytes::CLASSES,

@@ -1,6 +1,7 @@
 //! Streams.
 
 pub mod bytes;
+pub mod cross;
 pub mod pipe;
 pub mod readable;
 pub mod tee;

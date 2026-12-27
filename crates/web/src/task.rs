@@ -104,6 +104,7 @@ impl Web {
 
     /// Runs the next task. Returns whether there was one.
     pub fn run_task(&self) -> bool {
+        self.read_notes();
         let tasks = &self.roots.tasks;
         let ready = tasks.ready.borrow_mut().pop_front();
         let task = ready.or_else(|| {

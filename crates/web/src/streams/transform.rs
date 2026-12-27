@@ -88,12 +88,18 @@ unsafe impl Trace for Controller {
     }
 }
 
-/// The data of a stream: its controller.
-pub struct Transform(pub Obj);
+/// The data of a stream: its two ends.
+pub struct Transform {
+    /// The end to read from.
+    pub readable: Obj,
+    /// The end to write to.
+    pub writable: Obj,
+}
 
 unsafe impl Trace for Transform {
     fn trace(&self, marker: &mut Marker) {
-        self.0.trace(marker);
+        self.readable.trace(marker);
+        self.writable.trace(marker);
     }
 }
 
@@ -381,7 +387,7 @@ fn start(web: &Web, transformer: Transformer, limits: &Limits) -> Result<(Obj, O
         held: held([target.into()]),
     };
     let interface = Interface::named("WritableStream");
-    let writable = web.new_platform(interface, writable::Stream::new());
+    let writable = web.new_platform(interface, writable::Stream::default());
     let (high, size) = limits.writable;
     writable::start(web, writable, sink, high, size, |_| Ok(begin.into()))?;
     own.writable.set(Some(writable));
@@ -396,7 +402,7 @@ fn start(web: &Web, transformer: Transformer, limits: &Limits) -> Result<(Obj, O
         held: held([target.into()]),
     };
     let interface = Interface::named("ReadableStream");
-    let readable = web.new_platform(interface, readable::Stream::new());
+    let readable = web.new_platform(interface, readable::Stream::default());
     let (high, size) = limits.readable;
     own.readable.set(Some(readable));
     readable::start(web, readable, source, high, size, |_| Ok(begin.into()))?;
@@ -437,7 +443,11 @@ fn new_stream(web: &Web, proto: Obj, args: &[Value]) -> Result {
     };
     let (target, ready) = start(web, transformer, &limits)?;
     let interface = Interface::named("TransformStream");
-    let made = web.new_platform_with(proto, interface, Transform(target));
+    let pair = Transform {
+        readable: controller(&target).readable(),
+        writable: controller(&target).writable(),
+    };
+    let made = web.new_platform_with(proto, interface, pair);
     let started = if begin.is_undefined() {
         Value::UNDEFINED
     } else {
@@ -598,11 +608,9 @@ fn flush_decoder(web: &Web, target: Obj, owner: Obj, _: Value) -> Result<()> {
     enqueue(web, target, web.text(&text))
 }
 
-/// Returns the controller of a `TransformStream`.
-fn own_controller(this: Obj) -> Obj {
-    data::<Transform>(&this)
-        .expect("the interface was checked")
-        .0
+/// Returns the ends of a `TransformStream`.
+fn ends(object: &Obj) -> &Transform {
+    data::<Transform>(object).expect("the interface was checked")
 }
 
 /// The members.
@@ -611,12 +619,8 @@ pub const CLASSES: &[Class] = &[
         "TransformStream",
         &[
             call(NEW, new_stream),
-            call("readable", |_, this, _| {
-                Ok(controller(&own_controller(this)).readable().into())
-            }),
-            call("writable", |_, this, _| {
-                Ok(controller(&own_controller(this)).writable().into())
-            }),
+            call("readable", |_, this, _| Ok(ends(&this).readable.into())),
+            call("writable", |_, this, _| Ok(ends(&this).writable.into())),
         ],
     ),
     (

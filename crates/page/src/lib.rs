@@ -10,6 +10,9 @@ use url::Url;
 use web::Web;
 use web::fetching::{Mode, Request};
 
+/// How long to wait for something that may never come.
+const LONGEST: Duration = Duration::from_secs(3600);
+
 /// A page that shows one address after another.
 pub struct Page {
     /// The engine.
@@ -86,7 +89,7 @@ impl Page {
                 self.loader.deliver(&self.web, wait.min(most));
                 true
             }
-            None if self.web.is_fetching() => {
+            None if self.web.is_waiting() => {
                 self.loader.deliver(&self.web, most);
                 true
             }
@@ -111,4 +114,21 @@ impl Page {
             }
         }
     }
+}
+
+/// Runs a worker until it is over.
+fn run_worker(loader: Loader, start: web::worker::Start) {
+    let loader = Rc::new(loader);
+    let web = Web::new_worker(loader.clone(), start);
+    while !web.is_over() {
+        if loader.deliver(&web, Duration::ZERO) || web.run_task() {
+            continue;
+        }
+        let wait = web.next_task();
+        if wait.is_none() && !web.is_waiting() {
+            web.rest();
+        }
+        loader.deliver(&web, wait.unwrap_or(LONGEST));
+    }
+    web.end_worker();
 }

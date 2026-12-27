@@ -6,6 +6,7 @@ use crate::idl::Interface;
 use crate::object::{data, is_a};
 use crate::range::WeakList;
 use crate::script::{ImportMap, Modules};
+use crate::shared::{Mailbox, Shared, Waker};
 use crate::task::Tasks;
 use crate::window::Window;
 use css::SelectorList;
@@ -14,10 +15,11 @@ use gc::{AnyGc, Gc, Marker, Trace};
 use js::object::Obj;
 use js::string::JsStr;
 use js::value::{Kind, Result, Thrown, Value};
-use js::vm::{Module, OuterData, Realm, Vm};
+use js::vm::{Module, Realm, Vm};
 use std::cell::{Cell, RefCell};
 use std::ops::Deref;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 use url::Url;
 
@@ -32,6 +34,8 @@ pub struct Scope {
     pub exposure: u8,
     /// Whether its address is safe from others.
     pub is_secure: Cell<bool>,
+    /// Whether it shares no process with others, so that it can share memory.
+    pub is_isolated: Cell<bool>,
     /// The prototypes and constructors.
     pub classes: Classes,
     /// The realm.
@@ -40,6 +44,16 @@ pub struct Scope {
     pub started: Instant,
     /// What only windows have.
     pub window: Option<Window>,
+    /// What only workers have.
+    pub worker: Option<crate::worker::Scope>,
+    /// Where it comes from.
+    pub origin: RefCell<crate::origin::Origin>,
+    /// The document.
+    document: Cell<Option<NodeRef>>,
+    /// How deep timers started each other.
+    pub nesting: Cell<u32>,
+    /// What it sees of windows and locations of other origins.
+    pub strangers: RefCell<Vec<(Obj, Obj)>>,
 }
 
 unsafe impl Trace for Scope {
@@ -47,6 +61,9 @@ unsafe impl Trace for Scope {
         self.classes.trace(marker);
         self.realm.trace(marker);
         self.window.trace(marker);
+        self.worker.trace(marker);
+        self.document.trace(marker);
+        self.strangers.borrow().trace(marker);
     }
 }
 
@@ -69,6 +86,29 @@ impl Scope {
     pub fn window(&self) -> &Window {
         self.window.as_ref().expect("the global is a window")
     }
+
+    /// Returns what only workers have.
+    ///
+    /// # Panics
+    ///
+    /// Panics in windows.
+    pub fn worker(&self) -> &crate::worker::Scope {
+        self.worker.as_ref().expect("the global is a worker")
+    }
+
+    /// Returns the document. That of a worker is never shown.
+    ///
+    /// # Panics
+    ///
+    /// Panics while the global object is made.
+    pub fn document(&self) -> NodeRef {
+        self.document.get().expect("globals have documents")
+    }
+
+    /// Sets the document.
+    pub fn set_document(&self, document: NodeRef) {
+        self.document.set(Some(document));
+    }
 }
 
 /// What a page tells the program that shows it.
@@ -80,8 +120,8 @@ pub trait Client {
     /// Something is not needed anymore.
     fn stop(&self, ticket: u32);
     /// Waits for what a request returns, which [`Client::fetch`] was told
-    /// about.
-    fn wait(&self, ticket: u32) -> crate::fetching::Outcome;
+    /// about. Returns nothing if it was woken up before.
+    fn wait(&self, ticket: u32) -> Option<crate::fetching::Outcome>;
     /// The page goes to another address.
     fn navigate(&self, url: Url);
     /// The page sends the contents of a form.
@@ -92,6 +132,11 @@ pub trait Client {
     fn set_cookie(&self, url: &Url, text: &str);
     /// Returns what the browser calls itself.
     fn user_agent(&self) -> String;
+    /// Returns a function that ends the wait for something new.
+    fn waker(&self) -> Waker;
+    /// Starts a thread for a worker: makes its engine with
+    /// [`Web::new_worker`] and runs it until it is over.
+    fn spawn(&self, start: crate::worker::Start);
 }
 
 /// Everything cells of the heap are kept alive for by the page itself.
@@ -117,6 +162,10 @@ pub struct Roots {
     pub fetches: RefCell<FastMap<u32, Waiting>>,
     /// Modules by window, kind and address.
     pub modules: RefCell<FastMap<(usize, String, String), Gc<Module>>>,
+    /// Open ports and channels by number.
+    pub ports: RefCell<FastMap<u32, Obj>>,
+    /// Workers by number.
+    pub workers: RefCell<FastMap<u32, Obj>>,
     /// What is to be done later.
     pub tasks: Tasks,
 }
@@ -139,6 +188,12 @@ unsafe impl Trace for Roots {
             module.trace(marker);
         }
         self.others.borrow().trace(marker);
+        for worker in self.workers.borrow().values() {
+            worker.trace(marker);
+        }
+        for port in self.ports.borrow().values() {
+            port.trace(marker);
+        }
         self.tasks.trace(marker);
     }
 }
@@ -167,8 +222,14 @@ pub struct Web {
     pub running_timer: Cell<u32>,
     /// Selectors that were read before.
     pub known_selectors: RefCell<FastMap<String, Rc<SelectorList>>>,
-    /// Blobs that have an address.
-    pub blobs: crate::files::Blobs,
+    /// What it shares with its workers.
+    pub shared: Arc<Shared>,
+    /// Where other threads leave notes.
+    pub mailbox: Arc<Mailbox>,
+    /// The number of the last port or channel.
+    pub next_port: Cell<u32>,
+    /// Whether the page is being told about an error.
+    pub is_reporting: Cell<bool>,
     /// The import maps by the address of their window.
     pub import_maps: RefCell<Vec<(usize, ImportMap)>>,
 }
@@ -184,6 +245,13 @@ impl Deref for Web {
 impl Web {
     /// Makes an engine without windows.
     pub fn new(client: Rc<dyn Client>) -> Rc<Web> {
+        let mailbox = Arc::<Mailbox>::default();
+        mailbox.set_waker(client.waker());
+        Web::with(client, mailbox, Arc::default())
+    }
+
+    /// Makes an engine with a mailbox that shares something with others.
+    pub fn with(client: Rc<dyn Client>, mailbox: Arc<Mailbox>, shared: Arc<Shared>) -> Rc<Web> {
         let vm = Vm::new();
         let roots = vm.heap.alloc(Roots::default());
         vm.heap.add_root(move |marker| marker.mark(roots));
@@ -200,7 +268,10 @@ impl Web {
             next_ticket: Cell::new(1),
             running_timer: Cell::new(0),
             known_selectors: RefCell::default(),
-            blobs: RefCell::default(),
+            shared,
+            mailbox,
+            next_port: Cell::new(0),
+            is_reporting: Cell::new(false),
             import_maps: RefCell::default(),
         });
         let this: *const Web = &*web;
@@ -216,9 +287,19 @@ impl Web {
         unsafe { &*vm.extra.get().cast::<Web>() }
     }
 
-    /// Makes a realm with a global object.
-    pub fn new_scope(&self, interface: Interface, window: Option<Window>) -> Obj {
-        let exposure = if window.is_some() { 1 } else { 2 };
+    /// Makes a realm with a global object, which has what only windows or only
+    /// workers have.
+    pub fn new_scope(
+        &self,
+        interface: Interface,
+        window: Option<Window>,
+        worker: Option<crate::worker::Scope>,
+    ) -> Obj {
+        let exposure = match interface.name() {
+            "Window" => 1,
+            "SharedWorkerGlobalScope" => 4,
+            _ => 2,
+        };
         let before = self.state.realm.get();
         let realm = self.new_realm_with(|shape| {
             let platform = crate::object::Platform {
@@ -227,10 +308,16 @@ impl Web {
                     interface,
                     exposure,
                     is_secure: Cell::new(true),
+                    is_isolated: Cell::new(false),
                     classes: Classes::default(),
                     realm: Cell::new(None),
                     started: Instant::now(),
                     window,
+                    worker,
+                    origin: RefCell::default(),
+                    document: Cell::new(None),
+                    nesting: Cell::new(0),
+                    strangers: RefCell::default(),
                 },
             };
             js::object::Object::with(self, Kind::Host, shape, platform)
@@ -265,16 +352,9 @@ impl Web {
             .expect("the realm belongs to a window or worker")
     }
 
-    /// Returns the global object behind the object that stands for a window.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the running program must not touch it.
-    pub fn window_behind(&self, outer: Obj) -> Result<Obj> {
-        match outer.data::<OuterData>() {
-            Some(data) => Ok(data.global.get()),
-            None => Ok(outer),
-        }
+    /// Reports whether the current program can share memory with others.
+    pub fn is_isolated(&self) -> bool {
+        self.scope().is_isolated.get()
     }
 
     /// Runs a program of the page in a realm and what is to be done after it.
@@ -391,7 +471,7 @@ impl Web {
 
     /// Returns the current document.
     pub fn document(&self) -> NodeRef {
-        self.scope().window().document()
+        self.scope().document()
     }
 
     /// Returns the global object of a document, if it is shown.

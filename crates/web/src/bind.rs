@@ -647,9 +647,11 @@ impl Web {
     }
 
     /// Returns the object a member is used on, which must have the interface.
-    fn receiver(&self, value: Value, interface: Interface) -> Result<Obj> {
+    fn receiver(&self, value: Value, interface: Interface, member: Member) -> Result<Obj> {
         let object = match value.as_object() {
-            Some(object) if object.kind() == Kind::Outer => self.window_behind(object)?,
+            Some(object) if matches!(object.kind(), Kind::Outer | Kind::Host) => {
+                self.reach_behind(object, member.name())?
+            }
             Some(object) => object,
             None if value.is_nullish() => self.realm().global,
             None => return Err(self.fail_receiver()),
@@ -658,6 +660,12 @@ impl Web {
             return Ok(object);
         }
         Err(self.fail_receiver())
+    }
+
+    /// Reports whether what was thrown says that an object is of another
+    /// origin.
+    fn is_kept_out(&self) -> bool {
+        crate::error::is_named(self.state.exception.get(), "SecurityError")
     }
 
     /// Fails because a member was used on the wrong object.
@@ -771,7 +779,7 @@ fn call_method(vm: &Vm, args: &Args) -> Result {
         let this = if interface.is_namespace() {
             args.callee
         } else {
-            web.receiver(args.this, interface)?
+            web.receiver(args.this, interface, member)?
         };
         let list = web.convert_arguments(member.signature(), args.list, member.name())?;
         unsafe { run(address, web, this, &list) }
@@ -808,7 +816,7 @@ fn call_stringifier(vm: &Vm, args: &Args) -> Result {
     let web = Web::of(vm);
     let (address, packed) = args.host();
     let (interface, member) = unpack(packed);
-    let this = web.receiver(args.this, interface)?;
+    let this = web.receiver(args.this, interface, member)?;
     if address == reflect::STRINGIFY {
         let mut attributes = interface.members_named(member.target().as_bytes());
         let attribute = attributes.next().ok_or_else(|| web.fail_receiver())?;
@@ -823,9 +831,9 @@ fn call_getter(vm: &Vm, args: &Args) -> Result {
     let (address, packed) = args.host();
     let (interface, member) = unpack(packed);
     let flags = member.flags();
-    let this = match web.receiver(args.this, interface) {
+    let this = match web.receiver(args.this, interface, member) {
         Ok(this) => this,
-        Err(_) if flags.lenient_this() => {
+        Err(_) if flags.lenient_this() && !web.is_kept_out() => {
             web.take_exception();
             return Ok(Value::UNDEFINED);
         }
@@ -854,13 +862,15 @@ fn call_setter(vm: &Vm, args: &Args) -> Result {
         let message = format!("Failed to set '{}': 1 argument required", member.name());
         return Err(web.fail(ErrorKind::Type, &message));
     }
-    let this = match web.receiver(args.this, interface) {
+    let this = match web.receiver(args.this, interface, member) {
         Ok(this) => this,
-        Err(_) if flags.lenient_this() => {
-            web.take_exception();
-            return Ok(Value::UNDEFINED);
+        Err(thrown) => {
+            if flags.lenient_this() && !web.is_kept_out() {
+                web.take_exception();
+                return Ok(Value::UNDEFINED);
+            }
+            return Err(thrown);
         }
-        Err(thrown) => return Err(thrown),
     };
     let value = args.get(0);
     let key = web.key(member.name());

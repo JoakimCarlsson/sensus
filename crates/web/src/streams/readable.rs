@@ -243,9 +243,8 @@ pub fn is_stream(object: Obj) -> bool {
     data::<Stream>(&object).is_some()
 }
 
-impl Stream {
-    /// Makes the data of a stream without a controller.
-    pub fn new() -> Stream {
+impl Default for Stream {
+    fn default() -> Stream {
         Stream {
             state: Cell::new(State::Readable),
             error: Cell::new(Value::UNDEFINED),
@@ -254,7 +253,9 @@ impl Stream {
             is_disturbed: Cell::new(false),
         }
     }
+}
 
+impl Stream {
     /// Returns the controller.
     pub fn controller(&self) -> Obj {
         self.controller.get().expect("the stream has a controller")
@@ -557,7 +558,7 @@ pub fn start(
 ///
 /// Never, as nothing the engine does here fails.
 pub fn new_native(web: &Web, source: Source, high: f64) -> (Obj, Obj) {
-    let made = web.new_platform(STREAM, Stream::new());
+    let made = web.new_platform(STREAM, Stream::default());
     let controller = start(web, made, source, high, Value::UNDEFINED, |_| {
         Ok(Value::UNDEFINED)
     });
@@ -592,7 +593,7 @@ fn new_stream(web: &Web, proto: Obj, args: &[Value]) -> Result {
     if is_bytes && !web.to_str(kind)?.is("bytes") {
         return Err(web.fail(ErrorKind::Type, "Invalid type is specified"));
     }
-    let made = web.new_platform_with(proto, STREAM, Stream::new());
+    let made = web.new_platform_with(proto, STREAM, Stream::default());
     let given = Source::Program {
         object: source,
         pull,

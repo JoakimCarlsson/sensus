@@ -6,13 +6,11 @@
 //! what it reports.
 
 use page::{Page, Settings};
-use std::cell::Cell;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::rc::Rc;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use url::Url;
 use web::fetching::Response;
@@ -36,7 +34,7 @@ add_completion_callback(function (tests, status) {
 });";
 
 /// Returns the settings of a page that runs a test.
-fn settings(is_done: Rc<Cell<bool>>) -> Settings {
+fn settings(is_done: Arc<AtomicBool>) -> Settings {
     let local = "127.0.0.1".parse().expect("the address is valid");
     let names = [
         "web-platform.test",
@@ -53,14 +51,14 @@ fn settings(is_done: Rc<Cell<bool>>) -> Settings {
         proxy: None,
         insecure: true,
         private: true,
-        console: Box::new(move |_, text| {
+        console: Arc::new(move |_, text| {
             if text == "END" {
-                is_done.set(true);
+                is_done.store(true, Ordering::Relaxed);
             } else {
                 println!("{text}");
             }
         }),
-        answer: Some(Box::new(|request| {
+        answer: Some(Arc::new(|request| {
             let is_report = request.url.path() == "/resources/testharnessreport.js";
             is_report.then(|| {
                 let kind = ("Content-Type".to_owned(), "text/javascript".to_owned());
@@ -78,11 +76,11 @@ fn run_one(path: &str) {
     } else {
         HOST
     };
-    let is_done = Rc::new(Cell::new(false));
+    let is_done = Arc::new(AtomicBool::new(false));
     let page = Page::new(settings(is_done.clone()));
     let url = Url::parse(&format!("{host}{path}"), None).expect("the address is valid");
     page.navigate(url);
-    page.run(LIMIT, |_| is_done.get());
+    page.run(LIMIT, |_| is_done.load(Ordering::Relaxed));
     let _ = std::io::stdout().flush();
     std::process::exit(0);
 }

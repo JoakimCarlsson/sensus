@@ -7,20 +7,21 @@ use crate::exotic::Rules;
 use crate::idl::Interface;
 use crate::mime::Mime;
 use crate::object::data;
+use crate::shared::lock;
 use crate::streams::{self, readable::Source};
 use crate::web::Web;
 use encoding::Encoding;
 use gc::{Gc, Marker, Trace};
 use js::object::Obj;
 use js::value::{Result, Value};
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::cell::Cell;
+use std::sync::Arc;
 
 /// Bytes with a type.
 #[derive(Clone, Debug, Default)]
 pub struct Blob {
     /// The bytes, shared with others.
-    bytes: Rc<Vec<u8>>,
+    bytes: Arc<Vec<u8>>,
     /// Where they start.
     start: usize,
     /// Where they end.
@@ -35,7 +36,7 @@ impl Blob {
         Blob {
             start: 0,
             end: bytes.len(),
-            bytes: Rc::new(bytes),
+            bytes: Arc::new(bytes),
             kind: kind.to_owned(),
         }
     }
@@ -53,7 +54,7 @@ pub struct BlobData {
     /// The name of a file.
     pub name: String,
     /// When a file was changed, in milliseconds.
-    modified: f64,
+    pub modified: f64,
 }
 
 unsafe impl Trace for BlobData {
@@ -83,10 +84,15 @@ impl Web {
 
     /// Makes a `File` that was changed now.
     pub fn new_file(&self, blob: Blob, name: &str) -> Obj {
+        self.new_file_of(blob, name, wall_time())
+    }
+
+    /// Makes a `File` that was changed at a time.
+    pub fn new_file_of(&self, blob: Blob, name: &str, modified: f64) -> Obj {
         let made = BlobData {
             blob,
             name: name.to_owned(),
-            modified: wall_time(),
+            modified,
         };
         self.new_platform(Interface::named("File"), made)
     }
@@ -450,17 +456,14 @@ pub const CLASSES: &[Class] = &[
                 let blob = known(&object).blob.clone();
                 let origin = web.origin_of(web.realm().global);
                 let url = format!("blob:{origin}/{}", crate::random::uuid());
-                web.blobs.borrow_mut().insert(url.clone(), blob);
+                lock(&web.shared.blobs).insert(url.clone(), blob);
                 Ok(web.text(&url))
             }),
             call("revokeObjectURL", |web, _, args| {
                 let url = web.string(args[0]);
-                web.blobs.borrow_mut().remove(&url);
+                lock(&web.shared.blobs).remove(&url);
                 Ok(Value::UNDEFINED)
             }),
         ],
     ),
 ];
-
-/// Blobs by the address they were given.
-pub type Blobs = RefCell<dom::FastMap<String, Blob>>;

@@ -6,21 +6,25 @@ use net::{
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use url::Url;
 use web::Web;
 use web::fetching::{Mode, Outcome, Request, Response};
+use web::shared::lock;
 
 /// The largest response.
 const MOST_BYTES: usize = 512 * 1024 * 1024;
+/// The size of the stack of a worker.
+const STACK_SIZE: usize = 8 * 1024 * 1024;
 /// What is written to the console, by level.
-type Console = Box<dyn Fn(&str, &str)>;
+type Console = Arc<dyn Fn(&str, &str) + Send + Sync>;
 /// Answers requests before the network is asked.
-type Answer = Box<dyn Fn(&Request) -> Option<Response>>;
+type Answer = Arc<dyn Fn(&Request) -> Option<Response> + Send + Sync>;
 
 /// What a page is made with.
+#[derive(Clone)]
 pub struct Settings {
     /// Addresses of hosts.
     pub config: Config,
@@ -54,18 +58,26 @@ struct Transfer {
     body: Vec<u8>,
 }
 
+/// What a page waits for.
+enum News {
+    /// Something happened to a request.
+    Net(u32, Event),
+    /// Another thread left a note.
+    Wake,
+}
+
 /// The network as a page sees it.
 pub struct Loader {
     /// The settings.
     settings: Settings,
     /// Runs the connections.
-    client: Client,
+    client: Arc<Client>,
     /// The cookies.
-    pub jar: RefCell<Jar>,
+    pub jar: Arc<Mutex<Jar>>,
     /// Where the network thread puts what happens.
-    sender: Sender<(u32, Event)>,
+    sender: Sender<News>,
     /// The other end.
-    receiver: Receiver<(u32, Event)>,
+    receiver: Receiver<News>,
     /// What is under way.
     transfers: RefCell<HashMap<u32, Transfer>>,
     /// What is there but was not handed over.
@@ -77,11 +89,17 @@ pub struct Loader {
 impl Loader {
     /// Makes a loader.
     pub fn new(settings: Settings) -> Loader {
+        let client = Arc::new(Client::new(settings.config.clone()));
+        Loader::with(settings, client, Arc::default())
+    }
+
+    /// Makes a loader that shares connections and cookies with others.
+    fn with(settings: Settings, client: Arc<Client>, jar: Arc<Mutex<Jar>>) -> Loader {
         let (sender, receiver) = channel();
         Loader {
-            client: Client::new(settings.config.clone()),
+            client,
             settings,
-            jar: RefCell::default(),
+            jar,
             sender,
             receiver,
             transfers: RefCell::default(),
@@ -111,8 +129,10 @@ impl Loader {
             } else {
                 self.receiver.recv_timeout(wait).ok()
             };
-            let Some((ticket, event)) = event else {
-                return is_new;
+            let (ticket, event) = match event {
+                None => return is_new,
+                Some(News::Wake) => return true,
+                Some(News::Net(ticket, event)) => (ticket, event),
             };
             is_new = true;
             wait = Duration::ZERO;
@@ -182,7 +202,7 @@ impl Loader {
         for text in head.headers.all("set-cookie") {
             let context = Self::context(request);
             if let Some(cookie) = Cookie::parse(text, &request.url, false, context) {
-                self.jar.borrow_mut().store(cookie, false);
+                lock(&self.jar).store(cookie, false);
             }
         }
     }
@@ -250,7 +270,7 @@ impl web::Client for Loader {
         headers.set_default("Accept-Encoding", ACCEPT_ENCODING);
         if request.sends_cookies {
             let context = Loader::context(&request);
-            let cookies = self.jar.borrow().header(&request.url, false, context);
+            let cookies = lock(&self.jar).header(&request.url, false, context);
             if !cookies.is_empty() {
                 headers.push("Cookie", cookies);
             }
@@ -264,7 +284,7 @@ impl web::Client for Loader {
         sent.private = self.settings.private;
         let sender = self.sender.clone();
         let handle = self.client.start(sent, move |event| {
-            let _ = sender.send((ticket, event));
+            let _ = sender.send(News::Net(ticket, event));
         });
         let transfer = Transfer {
             handle,
@@ -284,7 +304,7 @@ impl web::Client for Loader {
             .retain(|(known, _)| *known != ticket);
     }
 
-    fn wait(&self, ticket: u32) -> Outcome {
+    fn wait(&self, ticket: u32) -> Option<Outcome> {
         loop {
             let found = {
                 let mut ready = self.ready.borrow_mut();
@@ -292,10 +312,12 @@ impl web::Client for Loader {
                 place.and_then(|at| ready.remove(at))
             };
             if let Some((_, outcome)) = found {
-                return outcome;
+                return Some(outcome);
             }
-            let Ok((number, event)) = self.receiver.recv() else {
-                return Err("the network is gone".to_owned());
+            let (number, event) = match self.receiver.recv() {
+                Ok(News::Net(number, event)) => (number, event),
+                Ok(News::Wake) => return None,
+                Err(_) => return Some(Err("the network is gone".to_owned())),
             };
             if let Some(outcome) = self.note(number, event) {
                 self.ready.borrow_mut().push_back((number, outcome));
@@ -314,16 +336,35 @@ impl web::Client for Loader {
     }
 
     fn cookies(&self, url: &Url) -> String {
-        self.jar.borrow().header(url, true, SiteContext::Same)
+        lock(&self.jar).header(url, true, SiteContext::Same)
     }
 
     fn set_cookie(&self, url: &Url, text: &str) {
         if let Some(cookie) = Cookie::parse(text, url, true, SiteContext::Same) {
-            self.jar.borrow_mut().store(cookie, true);
+            lock(&self.jar).store(cookie, true);
         }
     }
 
     fn user_agent(&self) -> String {
         self.settings.user_agent.clone()
+    }
+
+    fn spawn(&self, start: web::worker::Start) {
+        let settings = self.settings.clone();
+        let (client, jar) = (Arc::clone(&self.client), Arc::clone(&self.jar));
+        let made = std::thread::Builder::new()
+            .name("worker".to_owned())
+            .stack_size(STACK_SIZE)
+            .spawn(move || crate::run_worker(Loader::with(settings, client, jar), start));
+        if let Err(error) = made {
+            self.console("error", &format!("Failed to start a worker: {error}"));
+        }
+    }
+
+    fn waker(&self) -> web::shared::Waker {
+        let sender = self.sender.clone();
+        Box::new(move || {
+            let _ = sender.send(News::Wake);
+        })
     }
 }

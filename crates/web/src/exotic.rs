@@ -111,6 +111,9 @@ fn visible(web: &Web, object: Obj, key: Key) -> Result<Option<Property>> {
 ///
 /// Fails when the functions behind it do.
 pub fn own(web: &Web, object: Obj, key: Key) -> Result<Option<Property>> {
+    if let Some(own) = crate::origin::own(web, object, key) {
+        return own.map(Some);
+    }
     let Some((head, rules)) = rules(&object) else {
         return Ok(web.own_ordinary(object, key));
     };
@@ -142,6 +145,12 @@ pub fn own(web: &Web, object: Obj, key: Key) -> Result<Option<Property>> {
 ///
 /// Fails when the functions behind it do.
 pub fn set(web: &Web, object: Obj, key: Key, value: Value) -> Result<bool> {
+    if let Some(own) = crate::origin::own(web, object, key) {
+        return match own?.setter() {
+            Some(_) => Ok(false),
+            None => Err(crate::origin::fail_access(web)),
+        };
+    }
     let Some((_, rules)) = rules(&object) else {
         return Ok(false);
     };
@@ -162,6 +171,9 @@ pub fn set(web: &Web, object: Obj, key: Key, value: Value) -> Result<bool> {
 ///
 /// Fails when the functions behind it do.
 pub fn define(web: &Web, object: Obj, key: Key, wanted: Descriptor) -> Result<bool> {
+    if crate::origin::behind(&object).is_some() {
+        return Err(crate::origin::fail_access(web));
+    }
     let Some((head, rules)) = rules(&object) else {
         return web.define_ordinary(object, key, wanted);
     };
@@ -198,6 +210,9 @@ pub fn define(web: &Web, object: Obj, key: Key, wanted: Descriptor) -> Result<bo
 ///
 /// Fails when the functions behind it do.
 pub fn delete(web: &Web, object: Obj, key: Key) -> Result<bool> {
+    if crate::origin::behind(&object).is_some() {
+        return Err(crate::origin::fail_access(web));
+    }
     let Some((_, rules)) = rules(&object) else {
         return Ok(web.delete_ordinary(object, key));
     };
@@ -220,6 +235,10 @@ pub fn delete(web: &Web, object: Obj, key: Key) -> Result<bool> {
 ///
 /// Never fails so far.
 pub fn keys(web: &Web, object: Obj, keys: &mut List<'_, Key>) -> Result<()> {
+    if crate::origin::behind(&object).is_some() {
+        crate::origin::keys(web, object, keys);
+        return Ok(());
+    }
     let Some((head, rules)) = rules(&object) else {
         return Ok(());
     };

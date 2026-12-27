@@ -1,7 +1,6 @@
 //! Getting things from elsewhere. The program around the page moves the bytes;
 //! what may be asked for and seen is decided here.
 
-use crate::files::Blob;
 use crate::mime::{Mime, split_list};
 use crate::web::Web;
 use dom::NodeRef;
@@ -654,8 +653,14 @@ impl Web {
         let ticket = self.start(request, Vec::new(), work, true);
         self.advance(ticket);
         while result.borrow().is_none() {
-            let outcome = self.client.wait(ticket);
-            self.handle(ticket, outcome);
+            match self.client.wait(ticket) {
+                Some(outcome) => self.handle(ticket, outcome),
+                None if self.mailbox.is_stopped() => {
+                    self.stop_fetch(ticket);
+                    return Err("the worker ends".to_owned());
+                }
+                None => {}
+            }
         }
         let outcome = result.borrow_mut().take();
         outcome.expect("the loop ended")
@@ -728,9 +733,6 @@ impl Web {
             "about" if url.path() == "blank" => {
                 return local("text/html;charset=utf-8".to_owned(), Vec::new());
             }
-            "data" if request.mode == Mode::SameOrigin => {
-                return fail("the address is of another origin");
-            }
             "data" => {
                 return match read_data_url(&url) {
                     Some((kind, body)) => local(kind.to_string(), body),
@@ -768,11 +770,10 @@ impl Web {
     ) -> Next {
         let fail = |message: &str| Next::Done(Err(message.to_owned()));
         let name = request.url.without_fragment().to_string();
-        let blobs = self.blobs.borrow();
-        let Some(blob) = blobs.get(&name).filter(|_| request.method == "GET") else {
+        let blob = crate::shared::lock(&self.shared.blobs).get(&name).cloned();
+        let Some(blob) = blob.filter(|_| request.method == "GET") else {
             return fail("there is no such blob");
         };
-        let blob: &Blob = blob;
         let bytes = blob.bytes();
         let ranges = request.headers.iter();
         let mut ranges = ranges.filter(|(name, _)| name.eq_ignore_ascii_case("range"));
@@ -846,6 +847,11 @@ impl Web {
             let held = List::from_vec(&self.heap, waiting.held);
             (waiting.work)(self, &held, outcome);
         }
+    }
+
+    /// Reports whether something may come without a task for it.
+    pub fn is_waiting(&self) -> bool {
+        self.is_fetching() || self.has_busy_workers()
     }
 
     /// Reports whether anything is still to come.
