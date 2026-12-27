@@ -4,6 +4,7 @@ mod bmp;
 mod gif;
 mod jpeg;
 mod jpeg_write;
+mod measure;
 mod png;
 mod vp8;
 mod vp8_tables;
@@ -11,6 +12,7 @@ mod vp8l;
 mod webp;
 
 pub use jpeg_write::write_jpeg;
+pub use measure::measure;
 pub use png::write_png;
 pub use webp::write_webp;
 
