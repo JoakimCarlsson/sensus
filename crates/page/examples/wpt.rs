@@ -57,6 +57,7 @@ fn settings(is_done: Arc<AtomicBool>) -> Settings {
         headers: Vec::new(),
         proxy: None,
         insecure: true,
+        size: (800.0, 600.0),
         private: true,
         console: Arc::new(move |_, text| {
             if text == "END" {

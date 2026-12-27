@@ -49,8 +49,8 @@ pub trait Tap {
     fn asks_login(&self, ticket: u32, request: &Request, head: &Head) -> Login {
         Login::Decline
     }
-    /// The page opens a web socket.
-    fn socket_opened(&self, ticket: u32, opening: &Opening) {}
+    /// The page opens a web socket with these headers.
+    fn socket_opened(&self, ticket: u32, opening: &Opening, headers: &Headers) {}
     /// The server agreed to a web socket or not.
     fn socket_answered(&self, ticket: u32, head: &Head, headers: &Headers) {}
     /// A message went over a web socket: its kind, content and whether the page

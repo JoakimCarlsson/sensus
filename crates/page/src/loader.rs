@@ -41,6 +41,8 @@ pub struct Settings {
     pub headers: Vec<(String, String)>,
     /// The proxy.
     pub proxy: Option<Arc<Proxy>>,
+    /// The size of windows.
+    pub size: (f64, f64),
     /// Whether any certificate is accepted.
     pub insecure: bool,
     /// Whether pages may ask hosts in private networks.
@@ -898,7 +900,7 @@ impl web::Client for Loader {
         let mut sent = self.dress("GET", opening.url.clone(), headers);
         sent.upgrade = true;
         if let Some(tap) = self.tap() {
-            tap.socket_opened(ticket, &opening);
+            tap.socket_opened(ticket, &opening, &sent.headers);
         }
         let headers = sent.headers.clone();
         let sender = self.sender.clone();

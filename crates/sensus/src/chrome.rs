@@ -33,6 +33,8 @@ struct Flags {
     is_empty: bool,
     /// The first page.
     page: Option<String>,
+    /// The size of windows.
+    size: Option<(f64, f64)>,
 }
 
 /// Reports whether words are flags of a browser to be driven.
@@ -58,6 +60,14 @@ impl Flags {
                 "--proxy-bypass-list" => value.clone_into(&mut flags.bypass),
                 "--ignore-certificate-errors" => flags.is_insecure = true,
                 "--user-data-dir" => flags.folder = Some(value.into()),
+                "--app" => flags.page = Some(value.to_owned()),
+                "--window-size" => {
+                    let sides = value.split_once(',');
+                    let sides = sides.map(|(wide, high)| (wide.parse(), high.parse()));
+                    if let Some((Ok(wide), Ok(high))) = sides {
+                        flags.size = Some((wide, high));
+                    }
+                }
                 "--no-startup-window" => flags.is_empty = true,
                 _ if !name.starts_with('-') => flags.page = Some(word.clone()),
                 _ => {}
@@ -87,6 +97,7 @@ impl Flags {
                 proxy.bypass = split_hosts(&self.bypass);
                 Arc::new(proxy)
             }),
+            size: self.size.unwrap_or((1280.0, 720.0)),
             insecure: self.is_insecure,
             private: true,
             console: Arc::new(|_, _| {}),

@@ -795,6 +795,11 @@ impl Web {
 
     /// Loads the module of an element.
     fn load_module_script(&self, node: NodeRef, global: Obj, url: Url) {
+        let key = (global.as_ptr() as usize, String::new(), url.to_string());
+        let known = self.roots.modules.borrow().get(&key).copied();
+        if let Some(module) = known {
+            return self.module_parsed(node, Ok(module));
+        }
         let mut request = self.script_request(node, url);
         if request.mode != Mode::Cors {
             request = request.shared_with(Some(""));
@@ -802,9 +807,13 @@ impl Web {
         self.fetch(
             request,
             vec![node.erase(), global.erase()],
-            |web, held, outcome| {
+            move |web, held, outcome| {
                 let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
                 let global: Obj = unsafe { Gc::from_ptr(held[1].as_ptr().cast()) };
+                let known = web.roots.modules.borrow().get(&key).copied();
+                if let Some(module) = known {
+                    return web.module_parsed(node, Ok(module));
+                }
                 let response = match outcome {
                     Ok(response) if response.is_ok() && is_script_response(&response) => response,
                     _ => return web.script_arrived(node, Source::Missing),
@@ -813,6 +822,9 @@ impl Web {
                 let realm = web.realm_of_window(global);
                 let name = response.url.to_string();
                 let parsed = web.in_realm(realm, || web.parse_module(text.as_bytes(), &name, 1));
+                if let Ok(module) = parsed {
+                    web.roots.modules.borrow_mut().insert(key, module);
+                }
                 web.module_parsed(node, parsed);
             },
         );

@@ -338,6 +338,7 @@ impl Web {
             is_apart: is_quiet || has("noopener") || is_new && !has("opener"),
             is_quiet,
             is_popup: false,
+            is_users: false,
         };
         let entries = crate::formdata::entries_of(&data).expect("it was just made");
         let entries = entries.borrow();

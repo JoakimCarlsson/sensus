@@ -606,7 +606,12 @@ impl Agent {
             }
             call.is_answered = true;
             call.head_size = text.as_ref().map_or(head.size, String::len);
-            call.is_empty = request.mode == Mode::Navigate && matches!(head.status, 204 | 205);
+            let mime = head.headers.get("content-type");
+            let mime = mime.and_then(web::mime::Mime::parse);
+            let way = head.headers.get("content-disposition");
+            let is_stored = web::navigation::is_stored(way, mime);
+            call.is_empty =
+                request.mode == Mode::Navigate && (is_stored || matches!(head.status, 204 | 205));
             if is_followed {
                 call.redirect = Some(shown.clone().unwrap_or(Json::Null));
             }
@@ -822,10 +827,19 @@ impl Agent {
     }
 
     /// Tells clients that a web socket is opened.
-    pub fn socket_opened(&self, ticket: u32, place: u32, url: &str) {
+    pub fn socket_opened(&self, ticket: u32, place: u32, url: &str, headers: &Headers) {
         self.traffic.sockets.borrow_mut().insert(ticket, place);
         self.emit(place, Topic::Network, "Network.webSocketCreated", || {
             object! { "requestId": self.socket_id(ticket), "url": url }
+        });
+        let begin = "Network.webSocketWillSendHandshakeRequest";
+        self.emit(place, Topic::Network, begin, || {
+            object! {
+                "requestId": self.socket_id(ticket),
+                "timestamp": timestamp(),
+                "wallTime": wall_time(),
+                "request": object! { "headers": show_headers(headers.iter()) },
+            }
         });
     }
 
@@ -844,15 +858,6 @@ impl Agent {
     pub fn socket_answered(&self, ticket: u32, head: &Head, headers: &Headers) {
         let place = self.socket_place(ticket);
         let id = self.socket_id(ticket);
-        let begin = "Network.webSocketWillSendHandshakeRequest";
-        self.emit(place, Topic::Network, begin, || {
-            object! {
-                "requestId": id.clone(),
-                "timestamp": timestamp(),
-                "wallTime": wall_time(),
-                "request": object! { "headers": show_headers(headers.iter()) },
-            }
-        });
         let end = "Network.webSocketHandshakeResponseReceived";
         self.emit(place, Topic::Network, end, || {
             object! {

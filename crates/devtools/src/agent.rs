@@ -128,7 +128,7 @@ impl Link {
 pub trait Host: Send + Sync {
     /// A window was opened by another one. Returns whether it has to wait until
     /// clients are ready.
-    fn opened(&self, engine: u32, place: u32, opener: u32, url: &str) -> bool;
+    fn opened(&self, engine: u32, place: u32, opener: Option<u32>, url: &str) -> bool;
     /// A window shows something else.
     fn changed(&self, engine: u32, place: u32, title: &str, url: &str);
     /// A window got something to be stored under a name.
@@ -266,6 +266,22 @@ pub struct Awaited {
     pub group: String,
 }
 
+/// Something a program wrote to the console.
+pub struct Logged {
+    /// The number of the context.
+    pub context: u32,
+    /// The place of the window.
+    pub place: u32,
+    /// How important it is.
+    pub level: String,
+    /// What was written.
+    pub args: Vec<Value>,
+    /// When, in milliseconds since 1970.
+    pub time: f64,
+    /// Where.
+    pub spots: Vec<js::Spot>,
+}
+
 /// Values the heap keeps for clients.
 #[derive(Default)]
 pub struct Kept {
@@ -275,6 +291,8 @@ pub struct Kept {
     pub frames: RefCell<Vec<Frame>>,
     /// Promises somebody waits for.
     pub awaited: RefCell<Vec<Awaited>>,
+    /// What programs wrote, for clients that come later.
+    pub logs: RefCell<VecDeque<Logged>>,
     /// Nodes by number.
     pub nodes: RefCell<Vec<NodeRef>>,
     /// The numbers of nodes by address.
@@ -293,6 +311,9 @@ impl Kept {
         }
         for awaited in &*self.awaited.borrow() {
             awaited.promise.trace(marker);
+        }
+        for logged in &*self.logs.borrow() {
+            logged.args.trace(marker);
         }
         for node in &*self.nodes.borrow() {
             node.trace(marker);
@@ -463,6 +484,16 @@ impl Agent {
     pub fn emit(&self, place: u32, topic: Topic, method: &str, params: impl Fn() -> Json) {
         for session in self.listeners(place, topic) {
             session.send(method, params());
+        }
+    }
+
+    /// Tells all sessions of the window around a place about something.
+    pub fn emit_all(&self, place: u32, method: &str, params: impl Fn() -> Json) {
+        let top = self.top_of(place);
+        for session in &*self.sessions.borrow() {
+            if session.place == top && !session.is_shadow {
+                session.send(method, params());
+            }
         }
     }
 

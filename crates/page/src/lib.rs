@@ -48,6 +48,10 @@ impl Page {
         let mailbox = Arc::<Mailbox>::default();
         mailbox.set_waker(web::Client::waker(&*loader));
         let web = Web::with(loader.clone(), mailbox, shared);
+        let mut device = web.device.get();
+        (device.width, device.height) = loader.settings().size;
+        (device.screen_width, device.screen_height) = loader.settings().size;
+        web.set_device(device);
         web.new_top(None, Opening::default());
         Page { web, loader }
     }

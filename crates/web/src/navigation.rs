@@ -7,6 +7,7 @@ use crate::document::{self, DocumentInfo, Ready, blank, info};
 use crate::event;
 use crate::fetching::{Mode, Outcome, Request, Response};
 use crate::idl::Interface;
+use crate::mime::Mime;
 use crate::origin::Origin;
 use crate::web::Web;
 use dom::{NodeRef, Tree, name};
@@ -210,6 +211,8 @@ pub struct Opening {
     pub is_quiet: bool,
     /// Whether it is a small one.
     pub is_popup: bool,
+    /// Whether the user wants it and not the page.
+    pub is_users: bool,
 }
 
 /// Returns the window or worker of a held cell.
@@ -219,12 +222,17 @@ fn object_of(cell: AnyGc) -> Obj {
 
 /// Reports whether a response is to be stored instead of shown.
 fn is_download(response: &Response) -> bool {
-    let way = response.header("content-disposition").unwrap_or("");
-    let way = way.split(';').next().unwrap_or("").trim();
+    is_stored(response.header("content-disposition"), response.mime())
+}
+
+/// Reports whether a document that is served this way and has this type is to
+/// be stored instead of shown.
+pub fn is_stored(way: Option<&str>, mime: Option<Mime>) -> bool {
+    let way = way.unwrap_or("").split(';').next().unwrap_or("").trim();
     if way.eq_ignore_ascii_case("attachment") {
         return true;
     }
-    let Some(mime) = response.mime() else {
+    let Some(mime) = mime else {
         return false;
     };
     let is_shown = ["text", "image", "audio", "video"]
@@ -1132,11 +1140,12 @@ impl Web {
             Some((request, from)) => {
                 self.visit(global, from, request, None, How::Replace);
             }
-            None => self.queue_task(vec![global.erase()], |web, held| {
-                let global = object_of(held[0]);
-                web.tell(|watcher| watcher.stays_blank(web, global));
-                web.tell_loaded(global);
-            }),
+            None => {
+                self.tell(|watcher| watcher.stays_blank(self, global));
+                self.queue_task(vec![global.erase()], |web, held| {
+                    web.tell_loaded(object_of(held[0]));
+                });
+            }
         }
     }
 
@@ -1205,6 +1214,7 @@ impl Web {
             is_apart: is_quiet || has("noopener") || is_new && !has("opener"),
             is_quiet,
             is_popup: false,
+            is_users: is_apart,
         };
         let mut request = self.request_for(from, url, is_quiet);
         if let Some(policy) = read(name::referrerpolicy).filter(|_| !is_quiet) {
@@ -1619,7 +1629,8 @@ impl Web {
     /// Completes a document if nothing is missing.
     pub fn finish_load(&self, document: NodeRef) {
         let Some(own) = info(document) else { return };
-        if own.ready.get() != Ready::Interactive || own.blockers.get() > 0 {
+        let is_read = own.is_loaded.get() && own.ready.get() == Ready::Interactive;
+        if !is_read || own.blockers.get() > 0 {
             return;
         }
         own.blockers.set(1);

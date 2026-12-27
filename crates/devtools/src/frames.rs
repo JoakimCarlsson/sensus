@@ -225,6 +225,10 @@ fn navigate(
     let Some(url) = Url::parse(address, None) else {
         return fail("Cannot navigate to invalid URL");
     };
+    if url.scheme() == "chrome" && url.hostname() == "crash" {
+        agent.emit_all(place, "Inspector.targetCrashed", nothing);
+        return Ok(None);
+    }
     let window = agent.window_at(place).expect("the place was checked");
     let web = agent.web();
     let mut request = Request::get(url, "document");
@@ -722,6 +726,7 @@ impl Watcher for Eyes {
                     "userGesture": !how.is_popup,
                 }
             });
+            let opener = (!how.is_users).then_some(opener);
             agent.host.opened(agent.engine, place, opener, url)
         })
     }
@@ -804,9 +809,10 @@ impl Tap for Eyes {
         })
     }
 
-    fn socket_opened(&self, ticket: u32, opening: &web::websocket::Opening) {
+    fn socket_opened(&self, ticket: u32, opening: &web::websocket::Opening, headers: &Headers) {
         self.with(|agent| {
-            agent.socket_opened(ticket, opening.place, &opening.url.to_string());
+            let url = opening.url.to_string();
+            agent.socket_opened(ticket, opening.place, &url, headers);
         });
     }
 

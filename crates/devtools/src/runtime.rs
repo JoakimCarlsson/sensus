@@ -1,6 +1,6 @@
 //! Running programs of clients: the `Runtime` domain.
 
-use crate::agent::{Agent, Awaited, Command, Context, Session, Topic};
+use crate::agent::{Agent, Awaited, Command, Context, Logged, Session, Topic};
 use crate::message::{self, Answer, Failure, fail, invalid, is_set, nothing, text, unknown};
 use crate::remote::{self, Look};
 use gc::Gc;
@@ -15,6 +15,9 @@ use json::{Json, object};
 use std::rc::Rc;
 use web::Web;
 use web::worker::Failure as Thrown;
+
+/// How much of what programs write is kept for clients that come later.
+const MOST_LOGGED: usize = 1000;
 
 /// Runs a command. Returns nothing if the answer comes later.
 pub fn run(
@@ -33,6 +36,11 @@ pub fn run(
                         let shown = describe_context(agent, context);
                         session.send("Runtime.executionContextCreated", shown);
                     }
+                }
+                let logs = agent.kept.logs.borrow();
+                for logged in logs.iter().filter(|one| agent.top_of(one.place) == top) {
+                    let shown = agent.show_logged(session, logged);
+                    session.send("Runtime.consoleAPICalled", shown);
                 }
             }
             Ok(nothing())
@@ -165,6 +173,10 @@ impl Agent {
     /// Forgets the contexts of a window that is gone.
     pub fn drop_contexts(&self, window: Obj) {
         let mut gone = Vec::new();
+        self.kept.logs.borrow_mut().retain(|logged| {
+            let context = self.context(logged.context);
+            context.is_ok_and(|(of, _)| of != window)
+        });
         self.kept.contexts.borrow_mut().retain(|context| {
             let is_kept = context.window != window;
             if !is_kept {
@@ -695,25 +707,41 @@ fn compile(agent: &Agent, session: &Session, params: &Json) -> Answer {
 }
 
 impl Agent {
+    /// Describes what a program wrote to the console.
+    fn show_logged(&self, session: &Session, logged: &Logged) -> Json {
+        let args = logged.args.iter();
+        let shown = args.map(|arg| self.show(session, logged.context, *arg, true));
+        object! {
+            "type": logged.level.clone(),
+            "args": Json::Array(shown.collect()),
+            "executionContextId": logged.context,
+            "timestamp": logged.time,
+            "stackTrace": stack(&logged.spots),
+        }
+    }
+
     /// Tells clients that a program wrote to the console.
     pub fn tell_logged(&self, level: &str, args: &[Value]) {
         let Some(context) = self.running_context() else {
             return;
         };
         let place = self.web().place_number(self.web().realm().global);
-        let spots = self.web().spots();
+        let logged = Logged {
+            context,
+            place,
+            level: level.to_owned(),
+            args: args.to_vec(),
+            time: message::wall_time() * 1000.0,
+            spots: self.web().spots(),
+        };
         for session in self.listeners(place, Topic::Runtime) {
-            let shown = args
-                .iter()
-                .map(|arg| self.show(&session, context, *arg, true));
-            let params = object! {
-                "type": level,
-                "args": Json::Array(shown.collect()),
-                "executionContextId": context,
-                "timestamp": message::wall_time() * 1000.0,
-                "stackTrace": stack(&spots),
-            };
-            session.send("Runtime.consoleAPICalled", params);
+            let shown = self.show_logged(&session, &logged);
+            session.send("Runtime.consoleAPICalled", shown);
+        }
+        let mut logs = self.kept.logs.borrow_mut();
+        logs.push_back(logged);
+        if logs.len() > MOST_LOGGED {
+            logs.pop_front();
         }
     }
 

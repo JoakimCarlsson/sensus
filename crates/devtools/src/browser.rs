@@ -1072,10 +1072,11 @@ impl Host for Browser {
         }
     }
 
-    fn opened(&self, engine: u32, place: u32, opener: u32, url: &str) -> bool {
+    fn opened(&self, engine: u32, place: u32, opener: Option<u32>, url: &str) -> bool {
         let mut state = lock(&self.state);
-        let opener = frame_name(engine, opener);
-        let Some(from) = state.target(&opener) else {
+        let opener = opener.map(|opener| frame_name(engine, opener));
+        let mut targets = state.targets.iter();
+        let Some(from) = targets.find(|target| target.engine == engine) else {
             return false;
         };
         let name = frame_name(engine, place);
@@ -1088,7 +1089,7 @@ impl Host for Browser {
             place,
             link: Arc::clone(&from.link),
             group: from.group.clone(),
-            opener: Some(opener),
+            opener,
             url: url.to_owned(),
             title: url.to_owned(),
         };
