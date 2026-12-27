@@ -201,7 +201,7 @@ pub(crate) fn transform(style: &Style, bounds: Option<&Rect>, view: (f64, f64)) 
         ),
         None => ((0.0, 0.0), view),
     };
-    let map = own_transform(style, size).plane();
+    let map = own_transform(style, size, None).plane();
     let (x, y, _) = origin(style.get(Property::TRANSFORM_ORIGIN), size);
     let (x, y) = (x + at.0, y + at.1);
     let [xx, yx, xy, yy, dx, dy] = map.map(|own| own as f32);
@@ -454,10 +454,13 @@ impl Painter<'_> {
         }
     }
 
-    /// Draws an `svg` element that has some size.
+    /// Draws an `svg` element that has some size. The shapes in it are not
+    /// made larger by its `zoom` themselves, so all of it is.
     pub(crate) fn drawing(&mut self, root: NodeRef, size: (f64, f64), matrix: &Matrix) {
-        let (map, view) = view_map(root, size);
-        self.children(root, &matrix.after(&map), &Scope::new(view), None);
+        let zoom = self.stage.style(root).zoom;
+        let (map, view) = view_map(root, (size.0 / zoom, size.1 / zoom));
+        let map = matrix.after(&scale(zoom, zoom)).after(&map);
+        self.children(root, &map, &Scope::new(view), None);
     }
 
     /// Draws all elements in one. `around` is the style they inherit from, if
@@ -601,7 +604,7 @@ impl Painter<'_> {
         } else {
             own.copied().unwrap_or_default()
         };
-        crate::outline::basic(function, &around)
+        layout::shape::basic(function, &around, None)
     }
 
     /// Returns the outline of a `clipPath` for something with some bounds.

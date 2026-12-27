@@ -513,6 +513,11 @@ impl Rules<'_> {
 
     /// Reads descriptors.
     fn descriptors(&self, range: Range<usize>) -> Descriptors {
+        self.descriptors_where(range, |_, _| true)
+    }
+
+    /// Reads names with their texts, leaving out those `keep` refuses.
+    fn descriptors_where(&self, range: Range<usize>, keep: fn(&str, &str) -> bool) -> Descriptors {
         let mut scanner = Scanner {
             text: &self.source.text,
             at: range.start,
@@ -535,6 +540,7 @@ impl Rules<'_> {
             if let Some(name) = name
                 && has_colon
                 && !value.is_empty()
+                && keep(&name, value)
             {
                 list.retain(|(known, _)| **known != *name);
                 list.push((name.into(), value.into()));
@@ -669,7 +675,7 @@ impl Rules<'_> {
                 if is_taken {
                     return None;
                 }
-                let list = self.descriptors(inside);
+                let list = self.descriptors_where(inside, crate::counter::is_valid);
                 Some(make(
                     RuleKind::CounterStyle(RefCell::new(name), list),
                     Vec::new(),
@@ -1040,7 +1046,10 @@ fn read_declaration(scanner: &mut Scanner, context: Context, block: &mut Block) 
     scanner.skim(b";");
     let value = &scanner.text[start..scanner.at];
     scanner.at = (scanner.at + 1).min(scanner.end);
-    if !name.starts_with("--") && value.contains('{') {
+    if !name.starts_with("--")
+        && value.contains('{')
+        && Tokenizer::new(value).any(|token| token == Token::CurlyOpen)
+    {
         return false;
     }
     block.read(&name, value, context)

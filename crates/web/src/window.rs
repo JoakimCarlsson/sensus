@@ -87,6 +87,12 @@ impl Window {
     pub fn document(&self) -> NodeRef {
         self.document.get().expect("windows have documents")
     }
+
+    /// Returns the element it is shown in, unless the window is gone. A gone
+    /// window's document may hold that very element.
+    pub fn shown_frame(&self) -> Option<NodeRef> {
+        self.frame.get().filter(|_| !self.is_closed.get())
+    }
 }
 
 /// Returns what the running program may see of another window.

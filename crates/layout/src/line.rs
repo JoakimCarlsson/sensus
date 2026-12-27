@@ -143,7 +143,7 @@ struct Placing<'p> {
     /// The size percentages of places are of.
     content: Logical<Option<Len>>,
     /// Where text is cut off, with the width of the dots.
-    cut: Option<(Len, Len)>,
+    cut: Option<(Len, Len, BoxId)>,
     /// Whether the dots are there.
     has_dots: bool,
 }
@@ -196,6 +196,27 @@ impl Engine<'_> {
         (ascent, descent, over, under)
     }
 
+    /// Makes a line go far enough for the marks beside the letters of a text,
+    /// which take half as much as the letters do.
+    fn make_room_for_marks(&self, text: BoxId, span: &mut Span) {
+        let style = self.style(text);
+        if matches!(
+            style.get(Property::TEXT_EMPHASIS_STYLE),
+            Value::Word(Word::NONE)
+        ) {
+            return;
+        }
+        let (ascent, descent, ..) = self.letter_sizes(text);
+        let mark = Len(ascent.0 + descent.0).half();
+        let position = style.get(Property::TEXT_EMPHASIS_POSITION).items();
+        let is_under = position.iter().any(|item| item.is(Word::UNDER));
+        if is_under {
+            span.under = span.under.max(descent + mark);
+        } else {
+            span.over = span.over.max(ascent + mark);
+        }
+    }
+
     /// Returns where the base line of a box between letters is, down from the
     /// top of its margins.
     fn atom_baseline(&self, id: BoxId, part: &LineItem, axes: Axes) -> Len {
@@ -215,7 +236,13 @@ impl Engine<'_> {
         }
         let is_block = matches!(own.kind, Kind::Block);
         let is_cut = is_block && own.is(flag::CLIPS) && own.control.is_none();
-        let found = if !is_block {
+        let is_column = own.is(flag::RUBY_COLUMN);
+        let is_noted_below = is_column
+            && own
+                .children
+                .last()
+                .is_some_and(|last| !self.tree[*last].is(flag::ANONYMOUS));
+        let found = if !is_block || is_noted_below {
             fragment.baseline
         } else {
             fragment.last_baseline
@@ -461,12 +488,13 @@ impl Engine<'_> {
                     let span = &mut placing.spans[open];
                     span.counts = true;
                     if let Some((up, down)) = other_fonts(run)
-                        && self.style(span.id).line_height().is_none()
+                        && self.style(span.id).word(Property::LINE_HEIGHT) == Word::NORMAL
                     {
                         let (up, down) = balance(up, down, is_central(self.style(span.id)));
                         span.over = span.over.max(up);
                         span.under = span.under.max(down);
                     }
+                    self.make_room_for_marks(item.id, span);
                     let leaf = Leaf {
                         span: open,
                         part: Some(at),
@@ -658,11 +686,11 @@ impl Engine<'_> {
             return;
         }
         let dots = self.dots(id);
-        placing.cut = Some((width, dots));
+        placing.cut = Some((width, dots, id));
     }
 
     /// Returns the width of the dots after text that is cut off.
-    fn dots(&self, id: BoxId) -> Len {
+    pub fn dots(&self, id: BoxId) -> Len {
         let style = self.style(id);
         let text = match style.get(Property::TEXT_OVERFLOW).items().last() {
             Some(Value::Text(text)) => text.to_string(),
@@ -772,12 +800,12 @@ impl Engine<'_> {
             width += Len::px(f64::from(placing.stretch) * count as f64);
         }
         let mut cut = None;
-        if let Some((limit, dots)) = placing.cut
+        if let Some((limit, dots, block)) = placing.cut
             && *at + width > limit - dots
         {
             cut = Some((
                 self.cut_at(placing, number, limit - dots - *at),
-                !placing.has_dots,
+                (!placing.has_dots).then_some(block),
             ));
             placing.has_dots = true;
         }
@@ -799,7 +827,7 @@ impl Engine<'_> {
     }
 
     /// Returns the byte a text is cut off at, so that no more than some room is
-    /// taken.
+    /// taken. The first letter of a line is never taken away.
     fn cut_at(&self, placing: &Placing, number: usize, room: Len) -> u32 {
         let part = &placing.line.items[number];
         let item = &placing.paragraph.items[part.item];
@@ -808,12 +836,21 @@ impl Engine<'_> {
         };
         let text = &placing.paragraph.text[part.start as usize..part.end as usize];
         let from = part.start - item.start;
+        let mut before = placing.line.items[..number].iter();
+        let is_first = before.all(|part| part.width == Len::ZERO);
         let mut best = 0;
+        let mut first = None;
         unicode::segment::graphemes(text, |end| {
+            if end > 0 {
+                first.get_or_insert(end as u32);
+            }
             if Len::above(run.width(from, from + end as u32)) <= room {
                 best = best.max(end as u32);
             }
         });
+        if is_first && best == 0 {
+            best = first.unwrap_or(text.len() as u32);
+        }
         part.start + best
     }
 

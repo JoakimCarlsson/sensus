@@ -133,7 +133,7 @@ pub struct Raster {
 
 /// Goes over the straight lines of an outline. Shapes are closed if `closes`
 /// says so.
-pub(crate) fn flatten(
+pub fn flatten(
     outline: &Outline,
     matrix: &Matrix,
     closes: bool,

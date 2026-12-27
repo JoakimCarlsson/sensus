@@ -9,6 +9,7 @@ use crate::sheets::{Looks, each_rule, is_quirky};
 use crate::state::Live;
 use crate::web::Web;
 use css::cascade::PseudoKey;
+use css::color::Surroundings;
 use css::media::Device;
 use css::sheet::{RuleKind, Sheet};
 use css::style::Style;
@@ -19,9 +20,12 @@ use gc::Gc;
 use layout::View;
 use layout::counters::CounterStyles;
 use layout::tree::{Content, Control, Natural, Page, Picture};
+use paint::{Clip, Matrix, Outline, Paint, Rect, Rule, Source, Surface};
+use render::Stage;
 use render::trace::Traced;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// The size of frames, videos and drawings that say nothing about it.
 const USUAL_SIZE: (f64, f64) = (300.0, 150.0);
@@ -362,6 +366,45 @@ impl Page for Scene<'_> {
         })
     }
 
+    fn drawn_picture(
+        &self,
+        node: Option<NodeRef>,
+        value: &Value,
+        style: &Style,
+        size: (u32, u32),
+    ) -> Option<Arc<Surface>> {
+        match value {
+            Value::Url(address) => {
+                let picture = self.picture(node, &address.full)?;
+                match picture.vector {
+                    Some(document) => {
+                        let drawn = (f64::from(size.0), f64::from(size.1));
+                        Some(Stage::drawn(self, document, drawn, size))
+                    }
+                    None => picture.surface,
+                }
+            }
+            Value::Function(function) => {
+                let around = Surroundings {
+                    basis: None,
+                    current: style.color(),
+                    is_dark: false,
+                };
+                let whole = (f64::from(size.0), f64::from(size.1));
+                let gradient = render::gradient::read(function, whole, &around)?;
+                let mut surface = Surface::new(size.0, size.1);
+                let rect = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
+                let mut outline = Outline::default();
+                paint::add_rect(&mut outline, &rect);
+                let paint = Paint::new(Source::Gradient(Arc::new(gradient)));
+                let clip = Clip::new(surface.area());
+                surface.fill(&outline, &Matrix::IDENTITY, Rule::NonZero, &paint, &clip);
+                Some(Arc::new(surface))
+            }
+            _ => None,
+        }
+    }
+
     fn book(&self) -> Rc<layout::Book> {
         self.book.clone()
     }
@@ -442,11 +485,12 @@ pub fn counter_styles(sheets: &[Rc<Sheet>]) -> CounterStyles {
 
 /// Loads the pictures the styles of boxes name.
 fn ask_for_pictures(scene: &Scene<'_>, view: &View) {
-    const NAMES: [Property; 4] = [
+    const NAMES: [Property; 5] = [
         Property::BACKGROUND_IMAGE,
         Property::BORDER_IMAGE_SOURCE,
         Property::MASK_IMAGE,
         Property::MASK_BORDER_SOURCE,
+        Property::SHAPE_OUTSIDE,
     ];
     let mut last = [std::ptr::null(); NAMES.len()];
     for own in &view.tree.boxes {

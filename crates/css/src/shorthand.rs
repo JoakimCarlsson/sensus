@@ -4,6 +4,7 @@ use crate::generated::LONGHANDS;
 use crate::grammar::{Kind, Node, Range};
 use crate::parse::{Reader, join_layers, parse_longhand, shorten_sides};
 use crate::property::Property;
+use crate::rules;
 use crate::token::Token;
 use crate::value::{Unit, Value};
 use crate::word::Word;
@@ -82,13 +83,16 @@ fn way(property: Property) -> Way {
         | Property::BORDER_INLINE_START
         | Property::BORDER_INLINE_END
         | Property::OUTLINE
-        | Property::COLUMN_RULE
         | Property::FLEX_FLOW
         | Property::TEXT_DECORATION
         | Property::TEXT_EMPHASIS
         | Property::TEXT_WRAP
         | Property::COLUMNS
         | Property::WEBKIT_TEXT_STROKE => Way::Any,
+        Property::COLUMN_RULE_INSET_CAP
+        | Property::COLUMN_RULE_INSET_JUNCTION
+        | Property::ROW_RULE_INSET_CAP
+        | Property::ROW_RULE_INSET_JUNCTION => Way::Pair,
         _ => Way::Own,
     }
 }
@@ -287,6 +291,30 @@ fn own(property: Property, reader: &mut Reader, out: &mut Pairs) -> Option<()> {
             Some(())
         }
         Property::BORDER_RADIUS => radius(reader, longhands, out),
+        Property::COLUMN_RULE | Property::ROW_RULE | Property::RULE => {
+            rules::expand_rule(reader, longhands, out)
+        }
+        Property::RULE_WIDTH
+        | Property::RULE_STYLE
+        | Property::RULE_COLOR
+        | Property::RULE_BREAK
+        | Property::RULE_VISIBILITY_ITEMS
+        | Property::COLUMN_RULE_INSET_START
+        | Property::COLUMN_RULE_INSET_END
+        | Property::ROW_RULE_INSET_START
+        | Property::ROW_RULE_INSET_END
+        | Property::RULE_INSET_START
+        | Property::RULE_INSET_END => rules::expand_both(reader, longhands, out),
+        Property::COLUMN_RULE_INSET | Property::ROW_RULE_INSET | Property::RULE_INSET => {
+            rules::expand_inset(reader, longhands, out)
+        }
+        Property::RULE_INSET_CAP | Property::RULE_INSET_JUNCTION => {
+            let mut pair = Vec::new();
+            rules::expand_inset(reader, &[longhands[0]; 2], &mut pair)?;
+            let values = pair.into_iter().map(|(_, value)| value).cycle();
+            out.extend(longhands.iter().copied().zip(values));
+            Some(())
+        }
         Property::BORDER_IMAGE | Property::MASK_BORDER => border_image(reader, longhands, out),
         Property::BACKGROUND_POSITION => {
             let (mut across, mut down) = (Vec::new(), Vec::new());
@@ -1184,6 +1212,23 @@ fn rows(values: &[Value]) -> Option<Vec<Vec<Value>>> {
 fn contract_own(property: Property, longhands: &[Property], values: Vec<Value>) -> Option<String> {
     let is_initial = |at: usize| values[at] == longhands[at].initial();
     match property {
+        Property::COLUMN_RULE | Property::ROW_RULE | Property::RULE => {
+            rules::contract_rule(&values)
+        }
+        Property::RULE_WIDTH
+        | Property::RULE_STYLE
+        | Property::RULE_COLOR
+        | Property::RULE_BREAK
+        | Property::RULE_VISIBILITY_ITEMS
+        | Property::COLUMN_RULE_INSET_START
+        | Property::COLUMN_RULE_INSET_END
+        | Property::ROW_RULE_INSET_START
+        | Property::ROW_RULE_INSET_END
+        | Property::RULE_INSET_START
+        | Property::RULE_INSET_END => rules::contract_both(&values),
+        Property::COLUMN_RULE_INSET | Property::ROW_RULE_INSET | Property::RULE_INSET => {
+            rules::contract_inset(&values)
+        }
         Property::BORDER | Property::BORDER_BLOCK | Property::BORDER_INLINE => {
             let sides = if property == Property::BORDER { 4 } else { 2 };
             let has_rest = (sides * 3..values.len()).any(|at| !is_initial(at));

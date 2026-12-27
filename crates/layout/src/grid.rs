@@ -4,7 +4,9 @@ use crate::align::{self, Placement, Spread};
 use crate::engine::{Builder, Engine, Range, Space, length, size_names};
 use crate::flex::gap;
 use crate::fragment::{Edge, Extra, Fragment, Rules};
+use crate::gaps::{Container, Gaps, between_tracks, has_rules};
 use crate::geometry::{Axes, Bounds, Len, Logical};
+use crate::subgrid::{Lent, own_names};
 use crate::tree::{BoxId, flag};
 use css::style::Style;
 use css::value::Value;
@@ -134,6 +136,56 @@ struct Tracks {
     sizes: Vec<Len>,
     /// Where they start.
     starts: Vec<Len>,
+}
+
+impl Tracks {
+    /// Returns the tracks another grid lends.
+    fn lent(lent: &Lent) -> Tracks {
+        let (starts, sizes) = lent.tracks.iter().copied().unzip();
+        Tracks { sizes, starts }
+    }
+}
+
+/// Returns what the items of a borrowing grid need from the tracks `span` of
+/// the lending grid. `edges` is the room the borrowing grid takes before and
+/// after them, and `more` how much wider its own gaps are.
+fn borrowed_needs(
+    needs: Vec<Need>,
+    span: &Span<usize>,
+    edges: (Len, Len),
+    more: Len,
+) -> impl Iterator<Item = Need> {
+    let count = span.len();
+    let first = span.start;
+    let around = if count == 1 {
+        [(0, edges.0 + edges.1), (0, Len::ZERO)]
+    } else {
+        [(0, edges.0), (count - 1, edges.1)]
+    };
+    let around = around.map(|(at, size)| Need {
+        span: first + at..first + at + 1,
+        least: size,
+        min: size,
+        max: size,
+    });
+    let inner = needs.into_iter().map(move |mut need| {
+        let start = if need.span.start == 0 {
+            edges.0
+        } else {
+            more.half()
+        };
+        let end = if need.span.end == count {
+            edges.1
+        } else {
+            more.half()
+        };
+        need.least += start + end;
+        need.min += start + end;
+        need.max += start + end;
+        need.span = first + need.span.start..first + need.span.end;
+        need
+    });
+    inner.chain(around.into_iter().filter(|need| need.min > Len::ZERO))
 }
 
 impl Tracks {
@@ -418,6 +470,22 @@ enum Asked {
     Span(i32),
     /// Up to the line with a name and number.
     Named(i32, Atom),
+}
+
+impl Lines<'_> {
+    /// Returns all names of a line, those of areas included.
+    fn names_at(&self, line: i32) -> Vec<Atom> {
+        let own = usize::try_from(line).ok().and_then(|at| self.names.get(at));
+        let mut made = own.cloned().unwrap_or_default();
+        for (area, span) in &self.areas {
+            for (is_here, suffix) in [(span.start == line, "-start"), (span.end == line, "-end")] {
+                if is_here {
+                    made.push(Atom::from(format!("{}{suffix}", area.as_str()).as_str()));
+                }
+            }
+        }
+        made
+    }
 }
 
 impl Lines<'_> {
@@ -1222,14 +1290,35 @@ impl Engine<'_> {
         gaps: Logical,
     ) -> Plan {
         let style = self.style(id);
-        let columns = Template::read(
-            style.get(Property::GRID_TEMPLATE_COLUMNS),
+        let axes = self.axes(id);
+        let borrowed = self.borrowed(id);
+        let template = |property: Property, lent: &Option<Lent>, whole, room, gap| {
+            let value = style.get(property);
+            let Some(lent) = lent else {
+                return Template::read(value, whole, room, gap);
+            };
+            let own = own_names(value, Some(lent.lines.len()));
+            let lines = lent.lines.iter().zip(own).map(|(lent, own)| {
+                let mut names = lent.clone();
+                names.extend(own);
+                names
+            });
+            Template {
+                tracks: vec![Track::AUTO; lent.lines.len() - 1],
+                lines: lines.collect(),
+                fitting: 0..0,
+            }
+        };
+        let columns = template(
+            Property::GRID_TEMPLATE_COLUMNS,
+            &borrowed.inline,
             content.inline,
             room.inline,
             gaps.inline,
         );
-        let rows = Template::read(
-            style.get(Property::GRID_TEMPLATE_ROWS),
+        let rows = template(
+            Property::GRID_TEMPLATE_ROWS,
+            &borrowed.block,
             content.block,
             room.block,
             gaps.block,
@@ -1237,38 +1326,80 @@ impl Engine<'_> {
         let areas = Areas::read(style.get(Property::GRID_TEMPLATE_AREAS));
         let row_areas = areas.all.iter().map(|own| (own.0, own.1.clone())).collect();
         let column_areas = areas.all.iter().map(|own| (own.0, own.2.clone())).collect();
+        let limit = |lent: &Option<Lent>| lent.as_ref().map(|lent| lent.lines.len() as i32 - 1);
+        let limits = (limit(&borrowed.block), limit(&borrowed.inline));
         let row_lines = Lines {
             names: &rows.lines,
             areas: row_areas,
-            count: rows.tracks.len().max(areas.rows) as i32,
+            count: limits.0.unwrap_or(rows.tracks.len().max(areas.rows) as i32),
         };
         let column_lines = Lines {
             names: &columns.lines,
             areas: column_areas,
-            count: columns.tracks.len().max(areas.columns) as i32,
+            count: limits
+                .1
+                .unwrap_or(columns.tracks.len().max(areas.columns) as i32),
         };
-        let (children, outs) = self.ordered_items(id);
+        let (children, mut outs) = self.ordered_items(id);
+        if self.tree[id].is(flag::HOLDS_OUT | flag::HOLDS_FIXED) {
+            self.held_below(id, id, &mut outs);
+        }
+        let clamp = |start: i32, end: i32, limit: Option<i32>| match limit {
+            Some(limit) => {
+                let start = start.clamp(0, limit - 1);
+                (start, end.clamp(start + 1, limit))
+            }
+            None => (start, end),
+        };
         let places: Vec<(Place, Place)> = children
             .iter()
             .map(|child| {
                 let own = self.style(*child);
-                (
-                    row_lines.place(
-                        own.get(Property::GRID_ROW_START),
-                        own.get(Property::GRID_ROW_END),
-                    ),
-                    column_lines.place(
-                        own.get(Property::GRID_COLUMN_START),
-                        own.get(Property::GRID_COLUMN_END),
-                    ),
-                )
+                let settle = |place: Place, limit: Option<i32>, is_column: bool| {
+                    let place = match place {
+                        Place::Free(1) => {
+                            Place::Free(self.subgrid_span(*child, is_column, axes).unwrap_or(1))
+                        }
+                        other => other,
+                    };
+                    match place {
+                        Place::Fixed(start, end) => {
+                            let (start, end) = clamp(start, end, limit);
+                            Place::Fixed(start, end)
+                        }
+                        Place::Free(count) => {
+                            Place::Free(limit.map_or(count, |limit| count.min(limit)))
+                        }
+                    }
+                };
+                let row = row_lines.place(
+                    own.get(Property::GRID_ROW_START),
+                    own.get(Property::GRID_ROW_END),
+                );
+                let column = column_lines.place(
+                    own.get(Property::GRID_COLUMN_START),
+                    own.get(Property::GRID_COLUMN_END),
+                );
+                (settle(row, limits.0, false), settle(column, limits.1, true))
             })
             .collect();
         let flow = style.get(Property::GRID_AUTO_FLOW).items();
         let has = |word: Word| flow.iter().any(|item| item.is(word));
         let explicit = (row_lines.count, column_lines.count);
-        let (made, before, count) =
+        let (mut made, mut before, mut count) =
             place_items(&places, explicit, has(Word::COLUMN), has(Word::DENSE));
+        for (rows, columns) in &mut made {
+            let (start, end) = clamp(rows.start, rows.end, limits.0);
+            *rows = start..end;
+            let (start, end) = clamp(columns.start, columns.end, limits.1);
+            *columns = start..end;
+        }
+        if let Some(limit) = limits.0 {
+            (before.0, count.0) = (0, limit);
+        }
+        if let Some(limit) = limits.1 {
+            (before.1, count.1) = (0, limit);
+        }
         let items: Vec<Item> = children
             .iter()
             .zip(made)
@@ -1278,6 +1409,38 @@ impl Engine<'_> {
                 columns: columns.start as usize..columns.end as usize,
             })
             .collect();
+        for item in &items {
+            let sides = [
+                (true, &item.columns, &column_lines, before.1, gaps.inline),
+                (false, &item.rows, &row_lines, before.0, gaps.block),
+            ];
+            for (is_column, span, lines, before, gap) in sides {
+                if !self.is_subgrid(item.id, is_column, axes) {
+                    continue;
+                }
+                let mut names: Vec<Vec<Atom>> = (span.start..=span.end)
+                    .map(|line| lines.names_at(line as i32 - before))
+                    .collect();
+                if is_column && self.axes(item.id).is_reversed != axes.is_reversed {
+                    names.reverse();
+                }
+                let borrowed = self.borrowed(item.id);
+                let old = if is_column {
+                    borrowed.inline
+                } else {
+                    borrowed.block
+                };
+                let tracks = old
+                    .filter(|old| old.lines == names && old.gap == gap)
+                    .map_or(Vec::new(), |old| old.tracks);
+                let lent = Lent {
+                    lines: names,
+                    gap,
+                    tracks,
+                };
+                self.lend(item.id, is_column, Some(lent));
+            }
+        }
         let real = |(start, end): LinePair, before: i32, count: i32| {
             let real = |line: Option<i32>| {
                 line.map(|line| line + before)
@@ -1385,19 +1548,261 @@ impl Engine<'_> {
         }
     }
 
+    /// Adds the placed boxes further down than the children of `from` that the
+    /// grid `id` holds.
+    fn held_below(&self, id: BoxId, from: BoxId, out: &mut Vec<BoxId>) {
+        for child in &self.tree[from].children {
+            let is_out = self.tree[*child].is(flag::OUT);
+            if is_out && from != id && self.tree.holder(*child) == id {
+                out.push(*child);
+            }
+            self.held_below(id, *child, out);
+        }
+    }
+
     /// Returns the space between columns and between rows.
     fn grid_gaps(&self, id: BoxId, content: Logical<Option<Len>>) -> Logical {
         let style = self.style(id);
+        let borrowed = self.borrowed(id);
+        let pick = |property: Property, lent: Option<Lent>, whole: Option<Len>| {
+            let value = style.get(property);
+            match lent {
+                Some(lent) if value.is(Word::NORMAL) => lent.gap,
+                _ => gap(value, whole),
+            }
+        };
         Logical::new(
-            gap(style.get(Property::COLUMN_GAP), content.inline),
-            gap(style.get(Property::ROW_GAP), content.block),
+            pick(Property::COLUMN_GAP, borrowed.inline, content.inline),
+            pick(Property::ROW_GAP, borrowed.block, content.block),
         )
     }
 
+    /// Returns what the items of a grid need from its columns. The items of
+    /// grids that borrow columns stand in for those grids.
+    fn column_needs(&self, plan: &Plan, axes: Axes, gap: Len) -> Vec<Need> {
+        let mut made = Vec::new();
+        for item in &plan.items {
+            if !self.is_subgrid(item.id, true, axes) {
+                let tall = match plan.rows[item.rows.clone()] {
+                    [
+                        Track {
+                            min: Limit::Fixed(min),
+                            max: Limit::Fixed(max),
+                        },
+                    ] if min == max => Some(min),
+                    _ => None,
+                };
+                made.push(self.column_need(item, axes, &plan.columns, tall));
+                continue;
+            }
+            let none = Logical::new(None, None);
+            let gaps = self.grid_gaps(item.id, none);
+            let mut inner = self.grid_plan(item.id, none, Logical::new(None, None), gaps);
+            inner.columns = plan.columns[item.columns.clone()].to_vec();
+            let mut needs = self.column_needs(&inner, self.axes(item.id), gaps.inline);
+            if self.axes(item.id).is_reversed != axes.is_reversed {
+                let count = item.columns.len();
+                for need in &mut needs {
+                    need.span = count - need.span.end..count - need.span.start;
+                }
+            }
+            let edges = self.subgrid_edges(item.id, true, axes, None);
+            made.extend(borrowed_needs(
+                needs,
+                &item.columns,
+                edges,
+                gaps.inline - gap,
+            ));
+        }
+        made
+    }
+
+    /// Returns what the items of a grid need from its rows, with its columns
+    /// sized, and the first base line of each of its items that is aligned by
+    /// it.
+    fn row_needs(
+        &self,
+        id: BoxId,
+        plan: &Plan,
+        columns: &Tracks,
+        gaps: Logical,
+    ) -> (Vec<Need>, Vec<Option<Len>>) {
+        let axes = self.axes(id);
+        let mut needs = Vec::with_capacity(plan.items.len());
+        let mut baselines: Vec<Option<Len>> = Vec::with_capacity(plan.items.len());
+        let mut lines = vec![Len::ZERO; plan.rows.len()];
+        let mut borrowed = Vec::new();
+        for item in &plan.items {
+            let (_, own) = columns.area(&item.columns);
+            let area = Logical::new(Some(own), None);
+            if self.is_subgrid(item.id, true, axes) {
+                self.lend_tracks(id, item, true, columns, gaps.inline, own);
+            }
+            if self.is_subgrid(item.id, false, axes) {
+                baselines.push(None);
+                borrowed.push((item, own));
+                continue;
+            }
+            let room = self.area_space(id, item.id, axes, area);
+            let fragment = self.layout(item.id, &room);
+            let margins = self.plain_margins(item.id, axes, area.inline);
+            let size = fragment.logical(axes).block;
+            let place = self.item_places(id, item.id).block;
+            let line = (place.word == Word::BASELINE && !place.is_last).then(|| {
+                let own = fragment
+                    .baseline
+                    .filter(|_| fragment.axes.is_parallel(axes));
+                margins.start + own.unwrap_or(size)
+            });
+            if let Some(line) = line {
+                lines[item.rows.start] = lines[item.rows.start].max(line);
+            }
+            baselines.push(line);
+            let whole = size + margins.block();
+            let (_, (_, least, _)) = size_names(axes);
+            let is_free = self.tree[item.id].is(flag::CLIPS)
+                && self.style(item.id).get(least).is(Word::AUTO)
+                && self
+                    .known_block(item.id, &room, &self.frame(item.id, area.inline))
+                    .is_none();
+            needs.push(Need {
+                span: item.rows.clone(),
+                least: if is_free {
+                    margins.block() + self.frame(item.id, area.inline).block()
+                } else {
+                    whole
+                },
+                min: whole,
+                max: whole,
+            });
+        }
+        let aligned = baselines.iter().enumerate();
+        let aligned = aligned.filter(|(at, _)| !self.is_subgrid(plan.items[*at].id, false, axes));
+        for (need, (_, line)) in needs.iter_mut().zip(aligned) {
+            if let Some(line) = line {
+                let more = lines[need.span.start] - *line;
+                need.least += more;
+                need.min += more;
+                need.max += more;
+            }
+        }
+        for (item, width) in borrowed {
+            let edges = self.subgrid_edges(item.id, false, axes, Some(width));
+            let across = self.subgrid_edges(item.id, true, axes, Some(width));
+            let width = (width - across.0 - across.1).or_zero();
+            let content = Logical::new(Some(width), None);
+            let inner_gaps = self.grid_gaps(item.id, content);
+            let room = Logical::new(Some((width, false)), None);
+            let mut inner = self.grid_plan(item.id, content, room, inner_gaps);
+            inner.rows = plan.rows[item.rows.clone()].to_vec();
+            let inner_columns = self.grid_columns(item.id, &inner, width, inner_gaps.inline);
+            let (own, _) = self.row_needs(item.id, &inner, &inner_columns, inner_gaps);
+            let more = inner_gaps.block - gaps.block;
+            needs.extend(borrowed_needs(own, &item.rows, edges, more));
+        }
+        (needs, baselines)
+    }
+
+    /// Lends the columns, with `is_column`, or rows of a grid to one of its
+    /// items.
+    fn lend_tracks(
+        &self,
+        id: BoxId,
+        item: &Item,
+        is_column: bool,
+        tracks: &Tracks,
+        gap: Len,
+        base: Len,
+    ) {
+        let axes = self.axes(id);
+        let borrowed = self.borrowed(item.id);
+        let (lent, span) = if is_column {
+            (borrowed.inline, &item.columns)
+        } else {
+            (borrowed.block, &item.rows)
+        };
+        let Some(mut lent) = lent else { return };
+        let edges = self.subgrid_edges(item.id, is_column, axes, Some(base));
+        let (origin, size) = tracks.area(span);
+        let origin = origin + edges.0;
+        let whole = (size - edges.0 - edges.1).or_zero();
+        let content = if is_column {
+            Logical::new(Some(whole), None)
+        } else {
+            Logical::new(Some(base), Some(whole))
+        };
+        let inner = self.grid_gaps(item.id, content);
+        let inner = if is_column { inner.inline } else { inner.block };
+        let half = (inner - gap).half();
+        lent.tracks = span
+            .clone()
+            .map(|at| {
+                let start = if at == span.start {
+                    Len::ZERO
+                } else {
+                    tracks.starts[at] + half - origin
+                };
+                let end = if at + 1 == span.end {
+                    whole
+                } else {
+                    tracks.starts[at] + tracks.sizes[at] - half - origin
+                };
+                (start, (end - start).or_zero())
+            })
+            .collect();
+        if is_column && self.axes(item.id).is_reversed != axes.is_reversed {
+            lent.tracks.reverse();
+            for track in &mut lent.tracks {
+                track.0 = whole - track.0 - track.1;
+            }
+        }
+        self.lend(item.id, is_column, Some(lent));
+    }
+
+    /// Sizes and places the columns of a grid whose content has a width.
+    fn grid_columns(&self, id: BoxId, plan: &Plan, width: Len, gap: Len) -> Tracks {
+        if let Some(lent) = self.borrowed(id).inline
+            && !lent.tracks.is_empty()
+        {
+            return Tracks::lent(&lent);
+        }
+        let axes = self.axes(id);
+        let justify = align::read(self.style(id).get(Property::JUSTIFY_CONTENT));
+        let needs = self.column_needs(plan, axes, gap);
+        let shown = plan.gone_columns.iter().filter(|gone| !**gone).count();
+        let hidden = Len(gap.0 * (plan.gone_columns.len() - shown) as i32);
+        let sizes = size_tracks(
+            &plan.columns,
+            &needs,
+            Given::Size(width + hidden),
+            gap,
+            (Len::ZERO, None),
+            matches!(justify.word, Word::NORMAL | Word::STRETCH),
+        );
+        let gaps = Len(gap.0 * (shown as i32 - 1).max(0));
+        let free = width - sizes.iter().copied().sum::<Len>() - gaps;
+        let spread = align::spread(justify, free, shown, false, Some(!axes.is_reversed));
+        Tracks::place(sizes, gap, spread, &plan.gone_columns)
+    }
+
     /// Returns what an item needs from its columns.
-    fn column_need(&self, item: &Item, axes: Axes, tracks: &[Track]) -> Need {
+    fn column_need(&self, item: &Item, axes: Axes, tracks: &[Track], tall: Option<Len>) -> Need {
         let id = item.id;
-        let own = self.outer_range(id, axes);
+        let (_, (height, ..)) = size_names(axes);
+        let follows = tall.filter(|_| {
+            (self.tree[id].is_replaced() || self.asked_ratio(id).is_some())
+                && self.style(id).get(height).has_percent()
+                && self.style(id).get(size_names(axes).0.0).is(Word::AUTO)
+        });
+        let own = match follows {
+            Some(tall) => {
+                let mut space = self.space_in(id, axes, Logical::new(None, Some(tall)));
+                space.is_tight = true;
+                let wide = self.layout(id, &space).logical(axes).inline;
+                Range::just(wide + self.plain_margins(id, axes, None).inline())
+            }
+            None => self.outer_range(id, axes),
+        };
         let style = self.style(id);
         let ((size, least, _), _) = size_names(axes);
         let span = &tracks[item.columns.clone()];
@@ -1446,11 +1851,7 @@ impl Engine<'_> {
         let none = Logical::new(None, None);
         let gaps = self.grid_gaps(id, none);
         let plan = self.grid_plan(id, none, Logical::new(None, None), gaps);
-        let needs: Vec<Need> = plan
-            .items
-            .iter()
-            .map(|item| self.column_need(item, axes, &plan.columns))
-            .collect();
+        let needs = self.column_needs(&plan, axes, gaps.inline);
         let count = plan.gone_columns.iter().filter(|gone| !**gone).count() as i32;
         let all = Len(gaps.inline.0 * (count - 1).max(0));
         let sum = |given: Given| {
@@ -1501,6 +1902,11 @@ impl Engine<'_> {
         space.is_definite = true;
         let is_parallel = own.is_parallel(axes);
         let mut fixed = Logical::new(None, None);
+        let lent = self.borrowed(item);
+        let is_borrowing = |is_column: bool| {
+            let own = if is_column { &lent.inline } else { &lent.block };
+            own.is_some() && self.is_subgrid(item, is_column, axes)
+        };
         if places.inline.word == Word::STRETCH
             && style.get(width).is(Word::AUTO)
             && margins.left.is_some()
@@ -1528,6 +1934,16 @@ impl Engine<'_> {
                 self.inline_limits(item, &space, &frame, size)
             };
             fixed.block = Some(max.map_or(size, |max| size.min(max)).max(min));
+        }
+        if is_borrowing(true)
+            && let Some(room) = area.inline
+        {
+            fixed.inline = Some((room - plain.inline()).or_zero());
+        }
+        if is_borrowing(false)
+            && let Some(room) = area.block
+        {
+            fixed.block = Some((room - plain.block()).or_zero());
         }
         space.fixed = if is_parallel {
             fixed
@@ -1558,107 +1974,89 @@ impl Engine<'_> {
                 .or_else(|| (least > Len::ZERO).then_some((least, true))),
         );
         let plan = self.grid_plan(id, content, room, gaps);
-        let justify = align::read(style.get(Property::JUSTIFY_CONTENT));
+
         let align = align::read(style.get(Property::ALIGN_CONTENT));
         let is_stretched = |own: Placement| matches!(own.word, Word::NORMAL | Word::STRETCH);
-        let needs: Vec<Need> = plan
-            .items
-            .iter()
-            .map(|item| self.column_need(item, axes, &plan.columns))
-            .collect();
         let shown = |gone: &[bool]| gone.iter().filter(|gone| !**gone).count();
         let hidden_gaps = |gone: &[bool], gap: Len| {
             let hidden = gone.len() - shown(gone);
             Len(gap.0 * hidden as i32)
         };
-        let column_sizes = size_tracks(
-            &plan.columns,
-            &needs,
-            Given::Size(width + hidden_gaps(&plan.gone_columns, gaps.inline)),
-            gaps.inline,
-            (Len::ZERO, None),
-            is_stretched(justify),
-        );
         let sum = |sizes: &[Len], gone: &[bool], gap: Len| {
             let gaps = Len(gap.0 * (shown(gone) as i32 - 1).max(0));
             sizes.iter().copied().sum::<Len>() + gaps
         };
-        let free = width - sum(&column_sizes, &plan.gone_columns, gaps.inline);
-        let spread = align::spread(
-            justify,
-            free,
-            shown(&plan.gone_columns),
-            false,
-            Some(!axes.is_reversed),
-        );
-        let columns = Tracks::place(column_sizes, gaps.inline, spread, &plan.gone_columns);
-        let mut baselines: Vec<Option<Len>> = Vec::with_capacity(plan.items.len());
+        let columns = self.grid_columns(id, &plan, width, gaps.inline);
+        let (needs, baselines) = self.row_needs(id, &plan, &columns, gaps);
         let mut lines = vec![Len::ZERO; plan.rows.len()];
-        let mut needs: Vec<Need> = plan
-            .items
-            .iter()
-            .map(|item| {
-                let (_, own) = columns.area(&item.columns);
-                let area = Logical::new(Some(own), None);
-                let room = self.area_space(id, item.id, axes, area);
-                let fragment = self.layout(item.id, &room);
-                let margins = self.plain_margins(item.id, axes, area.inline);
-                let size = fragment.logical(axes).block;
-                let place = self.item_places(id, item.id).block;
-                let line = (place.word == Word::BASELINE && !place.is_last).then(|| {
-                    let own = fragment
-                        .baseline
-                        .filter(|_| fragment.axes.is_parallel(axes));
-                    margins.start + own.unwrap_or(size)
-                });
-                if let Some(line) = line {
-                    lines[item.rows.start] = lines[item.rows.start].max(line);
-                }
-                baselines.push(line);
-                let whole = size + margins.block();
-                let (_, (_, least, _)) = size_names(axes);
-                let is_free = self.tree[item.id].is(flag::CLIPS)
-                    && self.style(item.id).get(least).is(Word::AUTO)
-                    && self
-                        .known_block(item.id, &room, &self.frame(item.id, area.inline))
-                        .is_none();
-                Need {
-                    span: item.rows.clone(),
-                    least: if is_free {
-                        margins.block() + self.frame(item.id, area.inline).block()
-                    } else {
-                        whole
-                    },
-                    min: whole,
-                    max: whole,
-                }
-            })
-            .collect();
-        for (need, line) in needs.iter_mut().zip(&baselines) {
+        for (item, line) in plan.items.iter().zip(&baselines) {
             if let Some(line) = line {
-                let more = lines[need.span.start] - *line;
-                need.least += more;
-                need.min += more;
-                need.max += more;
+                lines[item.rows.start] = lines[item.rows.start].max(*line);
             }
         }
+        let lent_rows = self
+            .borrowed(id)
+            .block
+            .filter(|lent| !lent.tracks.is_empty())
+            .map(|lent| Tracks::lent(&lent));
         let given = match height {
             Some(height) => Given::Size(height + hidden_gaps(&plan.gone_rows, gaps.block)),
             None => Given::Max,
         };
-        let row_sizes = size_tracks(
-            &plan.rows,
-            &needs,
-            given,
-            gaps.block,
-            (least, most),
-            is_stretched(align),
+        let row_sizes = lent_rows.as_ref().map_or_else(
+            || {
+                size_tracks(
+                    &plan.rows,
+                    &needs,
+                    given,
+                    gaps.block,
+                    (least, most),
+                    is_stretched(align),
+                )
+            },
+            |lent| lent.sizes.clone(),
         );
         let used = sum(&row_sizes, &plan.gone_rows, gaps.block);
         let block = self.block_size(id, space, &frame, inline, used + frame.block());
         let inner = (block - frame.block()).or_zero();
+        let is_percent = style.get(Property::GRID_TEMPLATE_ROWS).has_percent()
+            || style.get(Property::ROW_GAP).has_percent();
+        let shares: f64 = plan
+            .rows
+            .iter()
+            .map(|track| match track.max {
+                Limit::Flex(share) => share,
+                _ => 0.0,
+            })
+            .sum();
+        let is_again = height.is_none() && lent_rows.is_none();
+        let is_again = is_again && (is_percent || shares > 0.0 && shares < 1.0);
+        let (row_sizes, row_gap) = if is_again {
+            let content = Logical::new(Some(width), Some(inner));
+            let gaps = self.grid_gaps(id, content);
+            let tracks = self.grid_plan(id, content, room, gaps).rows;
+            let sizes = size_tracks(
+                &tracks,
+                &needs,
+                Given::Size(inner + hidden_gaps(&plan.gone_rows, gaps.block)),
+                gaps.block,
+                (inner, Some(inner)),
+                is_stretched(align),
+            );
+            (sizes, gaps.block)
+        } else {
+            (row_sizes, gaps.block)
+        };
+        let used = sum(&row_sizes, &plan.gone_rows, row_gap);
         let spread = align::spread(align, inner - used, shown(&plan.gone_rows), false, None);
-        let rows = Tracks::place(row_sizes, gaps.block, spread, &plan.gone_rows);
+        let rows =
+            lent_rows.unwrap_or_else(|| Tracks::place(row_sizes, row_gap, spread, &plan.gone_rows));
+        for item in &plan.items {
+            if self.is_subgrid(item.id, false, axes) {
+                let width = columns.area(&item.columns).1;
+                self.lend_tracks(id, item, false, &rows, gaps.block, width);
+            }
+        }
         let mut builder = Builder::new(id, axes, frame);
         builder.is_definite = height.is_some();
         let (left, start) = (frame.left(), frame.start());
@@ -1757,7 +2155,11 @@ impl Engine<'_> {
             if is_holder {
                 let size = axes.physical(Logical::new(own_width, own_height));
                 let area = Bounds::new(axes.offset(corner, size, outer), size);
-                builder.add_out_in(out.id, at, edges, area);
+                if self.tree[out.id].parent == id {
+                    builder.add_out_in(out.id, at, edges, area);
+                } else {
+                    self.areas.borrow_mut().insert(out.id.0, area);
+                }
             } else {
                 builder.add_out(out.id, at, edges);
             }
@@ -1783,7 +2185,41 @@ impl Engine<'_> {
                 .map(|(at, size)| (start + at, size))
                 .collect(),
         };
-        builder.extra = Some(Box::new(Extra::Grid(rules)));
+        let gaps = has_rules(&style).then(|| {
+            let shown = |tracks: &Tracks, gone: &[bool]| {
+                let pairs = pairs(tracks).into_iter().zip(gone);
+                let kept = pairs.filter(|(_, gone)| !**gone);
+                kept.map(|(pair, _)| pair).collect::<Vec<_>>()
+            };
+            let among = |span: &Span<usize>, gone: &[bool]| {
+                let before = |end: usize| gone[..end].iter().filter(|gone| !**gone).count();
+                before(span.start)..before(span.end)
+            };
+            let areas: Vec<_> = plan
+                .items
+                .iter()
+                .map(|item| {
+                    (
+                        among(&item.columns, &plan.gone_columns),
+                        among(&item.rows, &plan.gone_rows),
+                    )
+                })
+                .collect();
+            let turned: Vec<_> = areas
+                .iter()
+                .map(|(columns, rows)| (rows.clone(), columns.clone()))
+                .collect();
+            let across = shown(&columns, &plan.gone_columns);
+            let down = shown(&rows, &plan.gone_rows);
+            Gaps {
+                container: Container::Grid,
+                origin: Logical::new(left, start),
+                width,
+                columns: between_tracks(&across, &down, &areas),
+                rows: between_tracks(&down, &across, &turned),
+            }
+        });
+        builder.extra = Some(Box::new(Extra::Grid(rules, gaps)));
         self.finish(builder, Logical::new(inline, block), space)
     }
 }

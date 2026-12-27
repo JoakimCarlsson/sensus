@@ -4,6 +4,7 @@ use crate::parse::{Input, numeric_word};
 use crate::token::Token;
 use crate::value::{Measure, Unit, Value, write_number};
 use crate::word::Word;
+use dom::Atom;
 
 /// What must be worked out.
 #[derive(Clone, PartialEq, Debug)]
@@ -284,8 +285,39 @@ impl Reader<'_, '_, '_> {
                 let way = way.unwrap_or(Word::NEAREST);
                 Some((Calc::Round(way, Box::new(value), Box::new(step)), shape))
             }
+            Word::ANCHOR | Word::ANCHOR_SIZE if self.depth > 1 => self.anchored(name),
             _ => None,
         }
+    }
+
+    /// Reads the arguments of `anchor()` or `anchor-size()` inside a
+    /// calculation and keeps them as a function, to be worked out in layout.
+    fn anchored(&mut self, name: Word) -> Option<(Calc, Shape)> {
+        let mut items = Vec::new();
+        loop {
+            self.input.skip_space();
+            if self.input.is_done() {
+                break;
+            }
+            match self.input.next()?.clone() {
+                Token::Ident(text) if text.starts_with("--") => {
+                    items.push(Value::Name(Atom::new(&text)));
+                }
+                Token::Ident(text) => items.push(Value::Word(Word::find(&text)?)),
+                Token::Percentage(number) => items.push(Value::Percent(number)),
+                Token::Comma => {
+                    let (fallback, _) = self.sum()?;
+                    self.close()?;
+                    items.push(Value::Mark(','));
+                    items.push(crate::parse::from_calc(fallback));
+                    break;
+                }
+                Token::ParenClose => break,
+                _ => return None,
+            }
+        }
+        let value = Value::function(name, items);
+        Some((Calc::Leaf(value), Shape::of(Measure::Length)))
     }
 
     /// Reads a sum.

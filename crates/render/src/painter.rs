@@ -655,27 +655,41 @@ impl<'a> Painter<'a> {
         let sides = shape::sides(&fragment.border);
         let mut rect = self.snap(&fragment.padding_box().to_rect(), matrix);
         let mut corners = shape::inner_radii(&shape::radii(style, &border), sides);
-        let is_open = |property: Property| style.word(property) == Word::CLIP;
-        if is_open(Property::OVERFLOW_X) || is_open(Property::OVERFLOW_Y) {
-            let value = style.get(Property::OVERFLOW_CLIP_MARGIN);
-            for item in value.items() {
+        let is_contained = layout::tree::contains(style, Word::PAINT);
+        let is_open = |property: Property| match style.word(property) {
+            Word::VISIBLE => is_contained,
+            word => word == Word::CLIP,
+        };
+        let (is_open_x, is_open_y) = (is_open(Property::OVERFLOW_X), is_open(Property::OVERFLOW_Y));
+        if is_open_x || is_open_y {
+            let mut inset = sides;
+            let mut by = 0.0;
+            for item in style.get(Property::OVERFLOW_CLIP_MARGIN).items() {
                 match item {
-                    Value::Word(Word::CONTENT_BOX) => rect = fragment.content_box().to_rect(),
-                    Value::Word(Word::BORDER_BOX) => rect = border,
-                    other => {
-                        let by = other.resolve(0.0).unwrap_or(0.0) as f32;
-                        rect = rect.grown(by);
-                        corners = shape::outer_radii(&corners, by);
+                    Value::Word(Word::CONTENT_BOX) => {
+                        rect = self.snap(&fragment.content_box().to_rect(), matrix);
+                        let padding = shape::sides(&fragment.padding);
+                        inset = std::array::from_fn(|side| sides[side] + padding[side]);
                     }
+                    Value::Word(Word::BORDER_BOX) => {
+                        rect = border;
+                        inset = [0.0; 4];
+                    }
+                    other => by = other.resolve(0.0).unwrap_or(0.0) as f32,
                 }
             }
+            rect = rect.grown(by);
+            let within = inset.map(|own| (own - by).max(0.0));
+            let inner = shape::inner_radii(&shape::radii(style, &border), within);
+            let beyond = by - inset.into_iter().fold(0.0, f32::max);
+            corners = shape::outer_radii(&inner, beyond.max(0.0));
         }
         let far = 1e6;
-        if style.word(Property::OVERFLOW_X) == Word::VISIBLE && is_open(Property::OVERFLOW_Y) {
+        if !is_open_x && style.word(Property::OVERFLOW_X) == Word::VISIBLE && is_open_y {
             rect = Rect::new(rect.x - far, rect.y, rect.width + far * 2.0, rect.height);
             corners = Default::default();
         }
-        if style.word(Property::OVERFLOW_Y) == Word::VISIBLE && is_open(Property::OVERFLOW_X) {
+        if !is_open_y && style.word(Property::OVERFLOW_Y) == Word::VISIBLE && is_open_x {
             rect = Rect::new(rect.x, rect.y - far, rect.width, rect.height + far * 2.0);
             corners = Default::default();
         }

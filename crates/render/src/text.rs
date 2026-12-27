@@ -43,6 +43,9 @@ struct Ready {
     descent: f32,
     /// The map from the line to the corner of the text.
     line: Matrix,
+    /// The dots after text that is cut off, with their color, which are those
+    /// of the block that cuts it off.
+    dots: Option<(Box<Ready>, [u8; 4])>,
 }
 
 /// Lines that go with a text, from the element that asks for them.
@@ -63,8 +66,51 @@ struct Lines {
     skips: bool,
 }
 
+/// Reports whether a character gets a mark beside it: spaces, controls and
+/// most punctuation get none.
+fn takes_mark(c: char) -> bool {
+    use unicode::Category::{
+        ClosePunctuation, ConnectorPunctuation, Control, DashPunctuation, FinalPunctuation, Format,
+        InitialPunctuation, LineSeparator, OpenPunctuation, OtherPunctuation, ParagraphSeparator,
+        SpaceSeparator, Unassigned,
+    };
+    match unicode::category(c) {
+        SpaceSeparator | LineSeparator | ParagraphSeparator | Control | Format | Unassigned => {
+            false
+        }
+        ConnectorPunctuation | DashPunctuation | OpenPunctuation | ClosePunctuation
+        | InitialPunctuation | FinalPunctuation | OtherPunctuation => matches!(
+            c,
+            '#' | '%'
+                | '&'
+                | '@'
+                | '\u{a7}'
+                | '\u{b6}'
+                | '\u{609}'
+                | '\u{60a}'
+                | '\u{66a}'
+                | '\u{2030}'
+                | '\u{2031}'
+                | '\u{204a}'
+                | '\u{204b}'
+                | '\u{2053}'
+                | '\u{303d}'
+                | '\u{fe5f}'
+                | '\u{fe60}'
+                | '\u{fe6a}'
+                | '\u{fe6b}'
+                | '\u{ff03}'
+                | '\u{ff05}'
+                | '\u{ff06}'
+                | '\u{ff20}'
+        ),
+        _ => true,
+    }
+}
+
 /// Adds the glyphs of a shaped text whose bytes are wanted. `text` is what was
-/// shaped, if it is to be known what each glyph stands for.
+/// shaped, if it is to be known what each glyph stands for. The last function
+/// tells which letters get marks.
 fn collect(
     ready: &mut Ready,
     shaped: &Shaped,
@@ -73,6 +119,7 @@ fn collect(
     text: Option<&str>,
     is_wanted: impl Fn(u32) -> bool,
     more: impl Fn(u32) -> f32,
+    is_marked: impl Fn(u32) -> bool,
 ) {
     let starts = text.map(|_| cluster_starts(shaped));
     let mut said = None;
@@ -99,7 +146,7 @@ fn collect(
             let next = piece.glyphs.get(number + 1);
             let is_end = next.is_none_or(|next| next.cluster != glyph.cluster);
             let advance = glyph.advance + if is_end { more(glyph.cluster) } else { 0.0 };
-            if glyph.advance > 0.0 {
+            if glyph.advance > 0.0 && is_marked(glyph.cluster) {
                 ready.middles.push(*at + glyph.advance / 2.0);
             }
             *at += advance;
@@ -262,6 +309,7 @@ impl Painter<'_> {
                 baseline
             },
             line,
+            dots: None,
         };
         let item = &part.paragraph.items[part.item as usize];
         let ItemKind::Text(run) = &item.kind else {
@@ -278,6 +326,8 @@ impl Painter<'_> {
         };
         let is_wanted = |cluster: u32| cluster >= from && cluster < to;
         let said = self.is_noting().then_some(text);
+        let is_marked =
+            |cluster: u32| text[cluster as usize..].starts_with(|c: char| takes_mark(c));
         collect(
             &mut ready,
             &run.shaped,
@@ -286,13 +336,12 @@ impl Painter<'_> {
             said,
             is_wanted,
             more,
+            is_marked,
         );
-        let has_dots = part.cut.is_some_and(|(_, dots)| dots);
-        if part.has_hyphen || has_dots {
+        if part.has_hyphen {
             let set = self.book.set(style);
             let has = |c: char| set.first().font.glyph(c) != 0;
             let text = match style.get(Property::HYPHENATE_CHARACTER) {
-                _ if has_dots => "\u{2026}".to_owned(),
                 Value::Text(text) => text.to_string(),
                 _ if has('\u{2010}') => "\u{2010}".to_owned(),
                 _ => "-".to_owned(),
@@ -302,11 +351,51 @@ impl Painter<'_> {
                 at = -made.width;
             }
             let said = self.is_noting().then_some(text.as_str());
-            collect(&mut ready, &made, line, &mut at, said, |_| true, |_| 0.0);
+            collect(
+                &mut ready,
+                &made,
+                line,
+                &mut at,
+                said,
+                |_| true,
+                |_| 0.0,
+                |_| false,
+            );
         }
         if layout::inline::is_central(style) {
             let first = self.book.set(style).first();
             ready.line.dx -= (first.ascent - first.descent) / 2.0;
+        }
+        let block = part.cut.and_then(|(_, block)| block);
+        if let Some(block) = block.map(|id| &self.view.tree[id].style)
+            && block.word(Property::VISIBILITY) == Word::VISIBLE
+        {
+            let made =
+                self.book
+                    .set(block)
+                    .shape("\u{2026}", "", Direction::Right, Spacing::default());
+            if item.level % 2 == 1 {
+                at = -made.width;
+            }
+            let mut dots = Ready {
+                letters: Vec::new(),
+                middles: Vec::new(),
+                dots: None,
+                ..ready
+            };
+            let line = ready.line;
+            collect(
+                &mut dots,
+                &made,
+                line,
+                &mut at,
+                self.is_noting().then_some("\u{2026}"),
+                |_| true,
+                |_| 0.0,
+                |_| false,
+            );
+            let color = block.rgba(Property::WEBKIT_TEXT_FILL_COLOR).0;
+            ready.dots = Some((Box::new(dots), color));
         }
         ready
     }
@@ -532,30 +621,55 @@ impl Painter<'_> {
     }
 
     /// Paints marks beside letters.
-    fn marks(&mut self, ready: &Ready, style: &Rc<Style>, is_vertical: bool, matrix: &Matrix) {
+    fn marks(
+        &mut self,
+        ready: &Ready,
+        style: &Rc<Style>,
+        is_vertical: bool,
+        matrix: &Matrix,
+        tint: Option<[u8; 4]>,
+    ) {
         let value = style.get(Property::TEXT_EMPHASIS_STYLE);
         let Some(text) = mark(value, is_vertical) else {
             return;
         };
-        let color = style.rgba(Property::TEXT_EMPHASIS_COLOR).0;
+        let color = tint.unwrap_or_else(|| style.rgba(Property::TEXT_EMPHASIS_COLOR).0);
         let set = self.book.set(style);
-        let shaped = set.shape(&text, "", Direction::Right, Spacing::default());
+        let is_upright = layout::inline::is_central(style);
+        let direction = if is_upright {
+            Direction::DownUpright
+        } else {
+            Direction::Right
+        };
+        let shaped = set.shape(&text, "", direction, Spacing::default());
         let position = style.get(Property::TEXT_EMPHASIS_POSITION).items();
         let is_under = position.iter().any(|item| item.is(Word::UNDER))
             || is_vertical && position.iter().any(|item| item.is(Word::LEFT));
         let half = shaped.width / 4.0;
         let mut letters = Vec::new();
+        let first = set.first();
+        let down = if is_under {
+            ready.descent + (first.ascent / 2.0).round()
+        } else {
+            -ready.ascent - (first.descent / 2.0).round()
+        };
+        let quarter = style.font_size() as f32 / 4.0;
+        let side = if is_under {
+            -ready.descent - quarter
+        } else {
+            ready.ascent + quarter
+        };
+        let column = ready.line.dx + (first.ascent - first.descent) / 2.0 + side;
         for piece in &shaped.pieces {
-            let down = if is_under {
-                ready.descent + piece.used.ascent / 2.0
-            } else {
-                -ready.ascent - piece.used.descent / 2.0
-            };
             let mut glyphs = Vec::new();
             for middle in &ready.middles {
                 let mut at = middle - half;
                 for glyph in &piece.glyphs {
-                    let place = Point::new(at + glyph.x / 2.0, down - glyph.y / 2.0);
+                    let place = if piece.is_upright {
+                        Point::new(column + glyph.x / 2.0, at - glyph.y / 2.0)
+                    } else {
+                        Point::new(at + glyph.x / 2.0, down - glyph.y / 2.0)
+                    };
                     glyphs.push((glyph.id, place));
                     at += glyph.advance / 2.0;
                 }
@@ -565,12 +679,13 @@ impl Painter<'_> {
                 size: piece.size / 2.0,
                 glyphs,
                 texts: Vec::new(),
-                is_upright: false,
+                is_upright: piece.is_upright,
             });
         }
         let own = Ready {
             letters,
             middles: Vec::new(),
+            dots: None,
             ..*ready
         };
         self.letters(&own, matrix, &Paint::color(color));
@@ -584,6 +699,9 @@ impl Painter<'_> {
             }
         }
         self.letters(ready, matrix, &Paint::color(color));
+        if let Some((dots, _)) = &ready.dots {
+            self.letters(dots, matrix, &Paint::color(color));
+        }
         for own in lines {
             self.text_line(ready, own, 2, matrix, Some(color));
         }
@@ -671,7 +789,10 @@ impl Painter<'_> {
         if has_edge && !is_edge_first {
             self.edges(&ready, &matrix, edge, &Paint::color(edge_color));
         }
-        self.marks(&ready, style, fragment.axes.is_vertical, &matrix);
+        if let Some((dots, color)) = &ready.dots {
+            self.letters(dots, &matrix, &Paint::color(*color));
+        }
+        self.marks(&ready, style, fragment.axes.is_vertical, &matrix, None);
         for own in &lines {
             self.text_line(&ready, own, 2, &matrix, None);
         }
@@ -693,6 +814,8 @@ impl Painter<'_> {
         let ready = self.ready(fragment, part, style);
         let lines = self.lines(fragment.id, part.paragraph.is_first);
         self.whole_text(&ready, &lines, &matrix, [0, 0, 0, 255]);
+        let black = Some([0, 0, 0, 255]);
+        self.marks(&ready, style, fragment.axes.is_vertical, &matrix, black);
     }
 }
 

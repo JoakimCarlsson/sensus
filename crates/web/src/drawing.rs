@@ -463,6 +463,7 @@ fn basis_for<'d>(style: &Rc<Style>, device: &'d Device, web: &Web) -> Basis<'d> 
         device,
         is_dark: false,
         is_vertical: false,
+        zoom: 1.0,
     }
 }
 

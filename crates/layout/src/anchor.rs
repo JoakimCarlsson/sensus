@@ -1,0 +1,743 @@
+//! Anchor positioning: boxes that are placed beside other boxes, their anchors.
+
+use crate::align::{self, Placement};
+use crate::engine::{INSETS, MARGINS, length};
+use crate::fragment::{Fragment, Shape};
+use crate::geometry::{Axes, Bounds, Len, Offset, Sides, Size};
+use crate::tree::{BoxId, Page, Tree, flag, is_transformed};
+use crate::view::{Place, origin, own_transform};
+use css::calc::Calc;
+use css::style::Style;
+use css::transform::Matrix;
+use css::value::{Function, Value};
+use css::{Property, Word};
+use dom::Atom;
+
+/// The properties of sizes: width and height, then the smallest and the largest.
+const SIZES: [Property; 6] = [
+    Property::WIDTH,
+    Property::HEIGHT,
+    Property::MIN_WIDTH,
+    Property::MIN_HEIGHT,
+    Property::MAX_WIDTH,
+    Property::MAX_HEIGHT,
+];
+
+/// The cells of `position-area` in one direction, as the first line and the
+/// last of the four around the containing block and the anchor.
+type Cells = (u8, u8);
+
+/// The values that say where a box goes and how large it is, which the
+/// fallbacks of `position-try-fallbacks` change.
+#[derive(Clone)]
+pub struct Placing {
+    /// The insets, clockwise from the top.
+    inset: [Value; 4],
+    /// The margins, clockwise from the top.
+    margin: [Value; 4],
+    /// The sizes, in the order of [`SIZES`].
+    size: [Value; 6],
+    /// `justify-self` and `align-self`, across and down.
+    align: [Value; 2],
+    /// The cells of `position-area` across and down.
+    area: Option<[Cells; 2]>,
+}
+
+/// What a [`Placing`] comes to for a box and its anchor.
+pub struct Resolved {
+    /// The rectangle the box is placed in.
+    pub area: Bounds,
+    /// The insets.
+    pub inset: Sides<Option<Len>>,
+    /// The margins that are not `auto`.
+    pub margin: Sides<Option<Len>>,
+    /// The width and height that are taken from the anchor.
+    pub size: [Option<Len>; 2],
+    /// How the box is aligned across and down.
+    pub align: [Placement; 2],
+    /// The middle of the anchor, for `anchor-center`.
+    pub center: Option<Offset>,
+}
+
+/// What values are worked out against.
+pub struct Context<'a> {
+    /// The boxes.
+    pub tree: &'a Tree,
+    /// The fragment that holds the placed box.
+    pub holder: &'a Fragment,
+    /// The placed box.
+    pub id: BoxId,
+    /// The rectangle it is placed in.
+    pub area: Bounds,
+    /// The page, which knows how far things are scrolled.
+    pub page: &'a dyn Page,
+    /// How the lines of the holder run.
+    pub axes: Axes,
+}
+
+/// Reports whether a value has `anchor()` or `anchor-size()` in it.
+fn has_anchor(value: &Value) -> bool {
+    match value {
+        Value::Function(function) => matches!(function.name, Word::ANCHOR | Word::ANCHOR_SIZE),
+        Value::Calc(calc) => calc_has_anchor(calc),
+        _ => false,
+    }
+}
+
+/// Reports whether a calculation has `anchor()` or `anchor-size()` in it.
+fn calc_has_anchor(calc: &Calc) -> bool {
+    match calc {
+        Calc::Leaf(value) => has_anchor(value),
+        Calc::Sum(list) | Calc::Product(list) => list.iter().any(calc_has_anchor),
+        Calc::Negate(inner) | Calc::Invert(inner) => calc_has_anchor(inner),
+        Calc::Function(_, list) => list.iter().flatten().any(calc_has_anchor),
+        Calc::Round(_, value, step) => calc_has_anchor(value) || calc_has_anchor(step),
+    }
+}
+
+/// Reports whether a box is placed by means of an anchor.
+pub fn is_used(style: &Style) -> bool {
+    let properties = INSETS.iter().chain(&MARGINS).chain(&SIZES);
+    let mut values = properties.map(|property| style.get(*property));
+    !style.get(Property::POSITION_AREA).is(Word::NONE)
+        || !style.get(Property::POSITION_TRY_FALLBACKS).is(Word::NONE)
+        || [Property::ALIGN_SELF, Property::JUSTIFY_SELF]
+            .into_iter()
+            .any(|property| align::read(style.get(property)).word == Word::ANCHOR_CENTER)
+        || values.any(has_anchor)
+}
+
+impl Placing {
+    /// Reads the values of a style, for a box in a holder whose lines run as
+    /// `axes` says.
+    pub fn of(style: &Style, axes: Axes) -> Placing {
+        Placing {
+            inset: INSETS.map(|property| style.get(property).clone()),
+            margin: MARGINS.map(|property| style.get(property).clone()),
+            size: SIZES.map(|property| style.get(property).clone()),
+            area: read_area(style.get(Property::POSITION_AREA).items(), axes),
+            align: if axes.is_vertical {
+                [Property::ALIGN_SELF, Property::JUSTIFY_SELF]
+            } else {
+                [Property::JUSTIFY_SELF, Property::ALIGN_SELF]
+            }
+            .map(|property| style.get(property).clone()),
+        }
+    }
+
+    /// Returns the placings to try one after the other: this one and what
+    /// `position-try-fallbacks` of a style makes of it.
+    pub fn with_fallbacks(self, style: &Style, axes: Axes) -> Vec<Placing> {
+        let value = style.get(Property::POSITION_TRY_FALLBACKS);
+        let mut made = vec![self];
+        if value.is(Word::NONE) {
+            return made;
+        }
+        for entry in value.items().split(|item| *item == Value::Mark(',')) {
+            let entry = match entry {
+                [Value::List(items)] => &items[..],
+                entry => entry,
+            };
+            let name = entry.iter().find_map(|item| match item {
+                Value::Name(name) => Some(*name),
+                _ => None,
+            });
+            let mut own = match name {
+                Some(name) => {
+                    let mut tried = style.tried.iter().flat_map(|list| list.iter());
+                    let Some((_, other)) = tried.find(|(own, _)| *own == name) else {
+                        continue;
+                    };
+                    Placing::of(other, axes)
+                }
+                None => made[0].clone(),
+            };
+            let tactics = entry.iter().filter_map(Value::word).filter(|word| {
+                matches!(
+                    *word,
+                    Word::FLIP_BLOCK | Word::FLIP_INLINE | Word::FLIP_START
+                )
+            });
+            let mut is_known = false;
+            for tactic in tactics {
+                is_known = true;
+                match tactic {
+                    Word::FLIP_START => own.swap_axes(),
+                    Word::FLIP_BLOCK => own.mirror(axes.is_vertical),
+                    _ => own.mirror(!axes.is_vertical),
+                }
+            }
+            if !is_known && name.is_none() {
+                let Some(area) = read_area(entry, axes) else {
+                    continue;
+                };
+                own.area = Some(area);
+                is_known = true;
+            }
+            if is_known || name.is_some() {
+                made.push(own);
+            }
+        }
+        made
+    }
+
+    /// Swaps what is across with what is down.
+    fn swap_axes(&mut self) {
+        self.inset.swap(0, 3);
+        self.inset.swap(2, 1);
+        self.margin.swap(0, 3);
+        self.margin.swap(2, 1);
+        for pair in [0, 2, 4] {
+            self.size.swap(pair, pair + 1);
+        }
+        self.align.swap(0, 1);
+        if let Some(area) = &mut self.area {
+            area.swap(0, 1);
+        }
+        for value in self.inset.iter_mut().chain(&mut self.margin) {
+            *value = mapped(value, &|function| renamed(function, swapped_word));
+        }
+        for value in &mut self.size {
+            *value = mapped(value, &|function| renamed(function, swapped_word));
+        }
+    }
+
+    /// Mirrors the values from left to right, or from top to bottom.
+    fn mirror(&mut self, is_x: bool) {
+        let (one, other) = if is_x { (3, 1) } else { (0, 2) };
+        self.inset.swap(one, other);
+        self.margin.swap(one, other);
+        if let Some(area) = &mut self.area {
+            let cells = &mut area[usize::from(!is_x)];
+            *cells = (3 - cells.1, 3 - cells.0);
+        }
+        let mirrored = |function: &Function| mirrored(function, is_x);
+        for value in self.inset.iter_mut().chain(&mut self.margin) {
+            *value = mapped(value, &mirrored);
+        }
+        let align = &mut self.align[usize::from(!is_x)];
+        *align = match &*align {
+            Value::Word(word) => Value::Word(opposite(*word)),
+            Value::List(items) => Value::list(
+                items
+                    .iter()
+                    .map(|item| {
+                        item.word()
+                            .map_or_else(|| item.clone(), |word| opposite(word).into())
+                    })
+                    .collect(),
+            ),
+            other => other.clone(),
+        };
+    }
+
+    /// Works out what the values come to.
+    pub fn resolve(&self, context: &Context, style: &Style) -> Resolved {
+        let anchor = context.anchor(style, None);
+        let mut area = context.area;
+        let cells = self.area.filter(|_| anchor.is_some());
+        if let (Some(cells), Some(anchor)) = (cells, anchor) {
+            let pick = |cells: Cells, start: Len, end: Len, from: Len, to: Len| {
+                let lines = [start.min(from), from, to, end.max(to)];
+                let (low, high) = (lines[usize::from(cells.0)], lines[usize::from(cells.1)]);
+                (low, (high - low).max(Len::ZERO))
+            };
+            let (x, width) = pick(
+                cells[0],
+                area.at.x,
+                area.right(),
+                anchor.at.x,
+                anchor.right(),
+            );
+            let (y, height) = pick(
+                cells[1],
+                area.at.y,
+                area.bottom(),
+                anchor.at.y,
+                anchor.bottom(),
+            );
+            area = Bounds::new(Offset::new(x, y), Size::new(width, height));
+        }
+        let align: [Placement; 2] = std::array::from_fn(|axis| {
+            let mut own = align::read(&self.align[axis]);
+            let is_usual = matches!(own.word, Word::AUTO | Word::NORMAL);
+            let (first, last) = if axis == 0 { (3, 1) } else { (0, 2) };
+            let is_auto = |side: usize| self.inset[side].is(Word::AUTO);
+            let lone = (is_auto(first) != is_auto(last)).then(|| is_auto(first));
+            if let Some(cells) = cells.filter(|_| is_usual) {
+                let is_reversed = is_reversed(context.axes, axis == 0);
+                let side = |at_end: bool| {
+                    if at_end != is_reversed {
+                        Word::END
+                    } else {
+                        Word::START
+                    }
+                };
+                own.word = match (lone, cells[axis]) {
+                    (Some(at_end), _) => side(at_end),
+                    (None, (1, 2)) => Word::CENTER,
+                    (None, (0, 3)) => Word::ANCHOR_CENTER,
+                    (None, (0, _)) => side(true),
+                    _ => side(false),
+                };
+            }
+            own
+        });
+        let center = anchor.map(|anchor| {
+            Offset::new(
+                anchor.at.x + anchor.size.width.half(),
+                anchor.at.y + anchor.size.height.half(),
+            )
+        });
+        let is_centered = |axis: usize| align[axis].word == Word::ANCHOR_CENTER && center.is_some();
+        let inset = Sides::from_fn(|side| {
+            let is_x = side % 2 == 1;
+            let whole = if is_x {
+                area.size.width
+            } else {
+                area.size.height
+            };
+            let own = context.length(&self.inset[side], style, area, side, whole);
+            let is_filled = cells.is_some() || is_centered(usize::from(!is_x));
+            own.or_else(|| is_filled.then_some(Len::ZERO))
+        });
+        let base = if context.axes.is_vertical {
+            area.size.height
+        } else {
+            area.size.width
+        };
+        let margin = Sides::from_fn(|side| {
+            let own = context.length(&self.margin[side], style, area, side, base);
+            let is_filled = cells.is_some() || is_centered(usize::from(side % 2 == 0));
+            own.or_else(|| is_filled.then_some(Len::ZERO))
+        });
+        let size = std::array::from_fn(|axis| {
+            let value = &self.size[axis];
+            let limits = [&self.size[axis + 2], &self.size[axis + 4]];
+            if !has_anchor(value) && !limits.into_iter().any(has_anchor) {
+                return None;
+            }
+            let whole = [area.size.width, area.size.height][axis];
+            let side = if axis == 0 { 3 } else { 0 };
+            let read = |value: &Value| context.length(value, style, area, side, whole);
+            let own = read(value)?;
+            let most = limits[1]
+                .word()
+                .is_none()
+                .then(|| read(limits[1]))
+                .flatten();
+            let own = most.map_or(own, |most| own.min(most));
+            Some(own.max(read(limits[0]).unwrap_or(Len::ZERO)))
+        });
+        Resolved {
+            area,
+            inset,
+            margin,
+            size,
+            align,
+            center,
+        }
+    }
+}
+
+impl Context<'_> {
+    /// Returns the border box of an anchor, from the corner of the holder: that
+    /// of `name`, or else of the one `position-anchor` says.
+    fn anchor(&self, style: &Style, name: Option<Atom>) -> Option<Bounds> {
+        let name = name.or_else(|| match style.get(Property::POSITION_ANCHOR) {
+            Value::Name(name) => Some(*name),
+            _ => None,
+        })?;
+        let scope = self.scope(self.id, name);
+        let mut found: Option<(BoxId, Bounds)> = None;
+        let scroll = match self.holder.id == BoxId::VIEW && self.is_window_fixed(self.id) {
+            true => self.page.window_scroll(),
+            false => (0.0, 0.0),
+        };
+        let start = Place {
+            x: -scroll.0,
+            y: -scroll.1,
+            map: None,
+        };
+        self.find(self.holder, start, name, scope, &mut found);
+        found.map(|(_, bounds)| bounds)
+    }
+
+    /// Reports whether a box stays where it is when the window is scrolled.
+    fn is_window_fixed(&self, id: BoxId) -> bool {
+        self.tree[id].style.word(Property::POSITION) == Word::FIXED
+    }
+
+    /// Looks in a fragment for the last box with a name of an anchor.
+    fn find(
+        &self,
+        fragment: &Fragment,
+        around: Place,
+        name: Atom,
+        scope: Option<BoxId>,
+        found: &mut Option<(BoxId, Bounds)>,
+    ) {
+        for child in &fragment.children {
+            let own = &child.fragment;
+            let mut place = around;
+            place.x += child.place().x.to_f64();
+            place.y += child.place().y.to_f64();
+            if fragment.id == BoxId::VIEW && self.is_window_fixed(child.fragment.id) {
+                place.x -= around.x;
+                place.y -= around.y;
+            }
+            let id = own.id;
+            let style = &self.tree[id].style;
+            let is_box = matches!(own.shape, Shape::Block);
+            if is_box && is_transformed(style) {
+                let size = (own.size.width.to_f64(), own.size.height.to_f64());
+                let (x, y, z) = origin(style.get(Property::TRANSFORM_ORIGIN), size);
+                let map = Matrix::translation(x, y, z)
+                    .after(&own_transform(style, size, None))
+                    .after(&Matrix::translation(-x, -y, -z));
+                place = Place {
+                    x: 0.0,
+                    y: 0.0,
+                    map: Some(place.matrix().after(&map)),
+                };
+            }
+            let is_named = matches!(own.shape, Shape::Block | Shape::Inline(..))
+                && !self.tree[id].is(flag::ANONYMOUS)
+                && names(style.get(Property::ANCHOR_NAME), name);
+            if is_named && id != self.id && self.scope(id, name) == scope {
+                let size = [own.size.width.to_f64(), own.size.height.to_f64()];
+                let [x, y, width, height] = place.bounds([0.0, 0.0, size[0], size[1]]);
+                let bounds = Bounds::new(
+                    Offset::new(Len::px(x), Len::px(y)),
+                    Size::new(Len::px(width), Len::px(height)),
+                );
+                match found {
+                    Some((known, all)) if *known == id => *all = joined(*all, bounds),
+                    Some((known, _)) if known.0 > id.0 => {}
+                    _ => *found = Some((id, bounds)),
+                }
+            }
+            let scroll = match self.tree[id].node {
+                Some(node) if is_box && self.tree[id].is(flag::CLIPS) => self.page.scroll(node),
+                _ => (0.0, 0.0),
+            };
+            place.x -= scroll.0;
+            place.y -= scroll.1;
+            self.find(own, place, name, scope, found);
+        }
+    }
+
+    /// Returns the nearest box around another one, or itself, that limits
+    /// where a name of an anchor is seen.
+    fn scope(&self, mut id: BoxId, name: Atom) -> Option<BoxId> {
+        loop {
+            let value = self.tree[id].style.get(Property::ANCHOR_SCOPE);
+            if value.is(Word::ALL) || names(value, name) {
+                return Some(id);
+            }
+            if id == BoxId::VIEW {
+                return None;
+            }
+            id = self.tree[id].parent;
+        }
+    }
+
+    /// Returns the length of an inset, margin or size, on the side `side` of a
+    /// rectangle, where 100% are `whole`. Nothing is returned for `auto` and
+    /// for a function that leads nowhere and has no fallback.
+    fn length(
+        &self,
+        value: &Value,
+        style: &Style,
+        area: Bounds,
+        side: usize,
+        whole: Len,
+    ) -> Option<Len> {
+        if !has_anchor(value) {
+            return length(value, Some(whole));
+        }
+        match value {
+            Value::Function(function) => self.function(function, style, area, side, whole),
+            Value::Calc(calc) => {
+                let is_lost = std::cell::Cell::new(false);
+                let made = calc.map(&|leaf| match leaf {
+                    Value::Function(function) => {
+                        let own = self.function(function, style, area, side, whole);
+                        is_lost.set(is_lost.get() || own.is_none());
+                        Value::px(own.map_or(0.0, Len::to_f64))
+                    }
+                    other => other.clone(),
+                });
+                if is_lost.get() {
+                    return None;
+                }
+                let made = made.resolve(whole.to_f64())?.resolve(whole.to_f64())?;
+                Some(Len::px(made))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the length `anchor()` or `anchor-size()` stands for.
+    fn function(
+        &self,
+        function: &Function,
+        style: &Style,
+        area: Bounds,
+        side: usize,
+        whole: Len,
+    ) -> Option<Len> {
+        let items = &function.items[..];
+        let comma = items.iter().position(|item| *item == Value::Mark(','));
+        let own = &items[..comma.unwrap_or(items.len())];
+        let fallback = || {
+            let rest = &items[comma? + 1..];
+            self.length(rest.first()?, style, area, side, whole)
+        };
+        let name = own.iter().find_map(|item| match item {
+            Value::Name(name) => Some(*name),
+            _ => None,
+        });
+        let Some(anchor) = self.anchor(style, name) else {
+            return fallback();
+        };
+        if function.name == Word::ANCHOR_SIZE {
+            let own_axes = Axes::of(style);
+            let is_x = match own.iter().find_map(Value::word) {
+                Some(Word::WIDTH) => true,
+                Some(Word::HEIGHT) => false,
+                Some(Word::BLOCK) => self.axes.is_vertical,
+                Some(Word::INLINE) => !self.axes.is_vertical,
+                Some(Word::SELF_BLOCK) => own_axes.is_vertical,
+                Some(Word::SELF_INLINE) => !own_axes.is_vertical,
+                _ => side % 2 == 1,
+            };
+            return Some(if is_x {
+                anchor.size.width
+            } else {
+                anchor.size.height
+            });
+        }
+        let is_x = side % 2 == 1;
+        let (low, high) = if is_x {
+            (anchor.at.x, anchor.right())
+        } else {
+            (anchor.at.y, anchor.bottom())
+        };
+        let is_far = matches!(side, 1 | 2);
+        let along = |share: f64, axes: Axes| {
+            let share = if is_reversed(axes, is_x) {
+                1.0 - share
+            } else {
+                share
+            };
+            low + Len::px((high - low).to_f64() * share)
+        };
+        let part = own.iter().find(|item| !matches!(item, Value::Name(_)))?;
+        let at = match part {
+            Value::Percent(percent) => along(percent / 100.0, self.axes),
+            Value::Word(word) => match *word {
+                Word::TOP if !is_x => low,
+                Word::BOTTOM if !is_x => high,
+                Word::LEFT if is_x => low,
+                Word::RIGHT if is_x => high,
+                Word::INSIDE => [low, high][usize::from(is_far)],
+                Word::OUTSIDE => [high, low][usize::from(is_far)],
+                Word::START => along(0.0, self.axes),
+                Word::END => along(1.0, self.axes),
+                Word::SELF_START => along(0.0, Axes::of(style)),
+                Word::SELF_END => along(1.0, Axes::of(style)),
+                Word::CENTER => along(0.5, self.axes),
+                _ => return fallback(),
+            },
+            _ => return fallback(),
+        };
+        Some(match side {
+            0 => at - area.at.y,
+            1 => area.right() - at,
+            2 => area.bottom() - at,
+            _ => at - area.at.x,
+        })
+    }
+}
+
+/// Reports whether the first edge of a direction is at the right, or at the
+/// bottom.
+fn is_reversed(axes: Axes, is_x: bool) -> bool {
+    match (axes.is_vertical, is_x) {
+        (true, true) => axes.is_flipped,
+        (false, true) => axes.is_reversed,
+        (true, false) => axes.is_reversed != axes.is_rising,
+        (false, false) => false,
+    }
+}
+
+/// Reports whether a value of `anchor-name` or `anchor-scope` has a name.
+fn names(value: &Value, name: Atom) -> bool {
+    match value {
+        Value::Name(own) => *own == name,
+        Value::List(items) => items.iter().any(|item| names(item, name)),
+        _ => false,
+    }
+}
+
+/// Returns the rectangle around two.
+fn joined(one: Bounds, other: Bounds) -> Bounds {
+    let x = one.at.x.min(other.at.x);
+    let y = one.at.y.min(other.at.y);
+    let size = Size::new(
+        one.right().max(other.right()) - x,
+        one.bottom().max(other.bottom()) - y,
+    );
+    Bounds::new(Offset::new(x, y), size)
+}
+
+/// Returns a value with every `anchor()` and `anchor-size()` in it changed.
+fn mapped(value: &Value, change: &dyn Fn(&Function) -> Value) -> Value {
+    match value {
+        Value::Function(function) if has_anchor(value) => change(function),
+        Value::Calc(calc) if calc_has_anchor(calc) => {
+            Value::Calc(std::rc::Rc::new(calc.map(&|leaf| match leaf {
+                Value::Function(function) => change(function),
+                other => other.clone(),
+            })))
+        }
+        other => other.clone(),
+    }
+}
+
+/// Returns a function with each of its keywords changed, its fallback too.
+fn renamed(function: &Function, change: fn(Word) -> Word) -> Value {
+    let items = function.items.iter().map(|item| match item {
+        Value::Word(word) => Value::Word(change(*word)),
+        Value::Function(inner) => renamed(inner, change),
+        other => other.clone(),
+    });
+    Value::function(function.name, items.collect())
+}
+
+/// Returns `anchor()` as it is when mirrored from left to right, or from top to
+/// bottom.
+fn mirrored(function: &Function, is_x: bool) -> Value {
+    if function.name != Word::ANCHOR {
+        return Value::function(function.name, function.items.clone());
+    }
+    let mut past_comma = false;
+    let items = function.items.iter().map(|item| match item {
+        Value::Mark(',') => {
+            past_comma = true;
+            item.clone()
+        }
+        Value::Function(inner) => mirrored(inner, is_x),
+        _ if past_comma => item.clone(),
+        Value::Percent(percent) => Value::Percent(100.0 - percent),
+        Value::Word(word) => Value::Word(match (*word, is_x) {
+            (Word::LEFT, true) => Word::RIGHT,
+            (Word::RIGHT, true) => Word::LEFT,
+            (Word::TOP, false) => Word::BOTTOM,
+            (Word::BOTTOM, false) => Word::TOP,
+            (other, _) => opposite(other),
+        }),
+        other => other.clone(),
+    });
+    Value::function(function.name, items.collect())
+}
+
+/// Returns the keyword for the other end.
+fn opposite(word: Word) -> Word {
+    match word {
+        Word::START => Word::END,
+        Word::END => Word::START,
+        Word::SELF_START => Word::SELF_END,
+        Word::SELF_END => Word::SELF_START,
+        Word::FLEX_START => Word::FLEX_END,
+        Word::FLEX_END => Word::FLEX_START,
+        Word::LEFT => Word::RIGHT,
+        Word::RIGHT => Word::LEFT,
+        other => other,
+    }
+}
+
+/// Returns the keyword for the same place in the other direction.
+fn swapped_word(word: Word) -> Word {
+    match word {
+        Word::TOP => Word::LEFT,
+        Word::LEFT => Word::TOP,
+        Word::BOTTOM => Word::RIGHT,
+        Word::RIGHT => Word::BOTTOM,
+        Word::WIDTH => Word::HEIGHT,
+        Word::HEIGHT => Word::WIDTH,
+        Word::BLOCK => Word::INLINE,
+        Word::INLINE => Word::BLOCK,
+        other => other,
+    }
+}
+
+/// Reads the value of `position-area` as cells across and down, for a holder
+/// whose lines run as `axes` says.
+fn read_area(items: &[Value], axes: Axes) -> Option<[Cells; 2]> {
+    let mut words = items.iter().filter_map(Value::word).map(|word| {
+        let name = word.name();
+        let name = name.strip_prefix("self-").unwrap_or(name);
+        let (is_span, name) = match name.strip_prefix("span-") {
+            Some(rest) => (true, rest.strip_prefix("self-").unwrap_or(rest)),
+            None => (false, name),
+        };
+        let (axis, side) = match name {
+            "left" | "right" => (Some(0), name),
+            "top" | "bottom" => (Some(1), name),
+            "x-start" => (Some(0), "start"),
+            "x-end" => (Some(0), "end"),
+            "y-start" => (Some(1), "start"),
+            "y-end" => (Some(1), "end"),
+            "block-start" => (Some(usize::from(!axes.is_vertical)), "start"),
+            "block-end" => (Some(usize::from(!axes.is_vertical)), "end"),
+            "inline-start" => (Some(usize::from(axes.is_vertical)), "start"),
+            "inline-end" => (Some(usize::from(axes.is_vertical)), "end"),
+            other => (None, other),
+        };
+        (axis, is_span, side)
+    });
+    let first = words.next()?;
+    let second = words.next();
+    if first.2 == "none" {
+        return None;
+    }
+    let (block, inline) = (
+        usize::from(!axes.is_vertical),
+        usize::from(axes.is_vertical),
+    );
+    let cells = |axis: usize, (_, is_span, side): (Option<usize>, bool, &str)| {
+        let low: Cells = if is_span { (0, 2) } else { (0, 1) };
+        let high: Cells = if is_span { (1, 3) } else { (2, 3) };
+        match side {
+            "left" | "top" => low,
+            "right" | "bottom" => high,
+            "start" if is_reversed(axes, axis == 0) => high,
+            "start" => low,
+            "end" if is_reversed(axes, axis == 0) => low,
+            "end" => high,
+            "center" => (1, 2),
+            _ => (0, 3),
+        }
+    };
+    let mut made = [(0, 3); 2];
+    match second {
+        Some(second) => {
+            let one = first
+                .0
+                .or_else(|| second.0.map(|axis| 1 - axis))
+                .unwrap_or(block);
+            made[one] = cells(one, first);
+            made[1 - one] = cells(1 - one, second);
+        }
+        None => match first.0 {
+            Some(axis) => made[axis] = cells(axis, first),
+            None => {
+                made[block] = cells(block, first);
+                made[inline] = cells(inline, first);
+            }
+        },
+    }
+    Some(made)
+}

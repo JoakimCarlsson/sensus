@@ -4,6 +4,7 @@ use crate::fonts::Book;
 use crate::fragment::{Child, Edge, Extra, Fragment, Out, Shape};
 use crate::geometry::{Axes, Bounds, Edges, Len, Logical, Offset, Sides, Size};
 use crate::inline::Paragraph;
+use crate::subgrid::Lent;
 use crate::table::Plan;
 use crate::tree::{BoxId, Control, Kind, Natural, Page, Tree, flag};
 use css::media::Device;
@@ -11,6 +12,7 @@ use css::style::Style;
 use css::value::Value;
 use css::{Property, Word};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Where columns or pages end, for what is laid out in them.
@@ -176,6 +178,10 @@ pub struct Engine<'a> {
     pub is_first: Cell<bool>,
     /// What is known about boxes.
     known: RefCell<Vec<Known>>,
+    /// The rows and columns lent to grids, by box.
+    pub lent: RefCell<HashMap<u32, Logical<Option<Lent>>>>,
+    /// The parts of grids that boxes further in are placed in, by box.
+    pub areas: RefCell<HashMap<u32, Bounds>>,
 }
 
 /// Returns the length of a value, where 100% are `whole`. Nothing is returned
@@ -334,6 +340,8 @@ impl<'a> Engine<'a> {
             device: page.device(),
             is_first: Cell::new(false),
             known: RefCell::new(known),
+            lent: RefCell::default(),
+            areas: RefCell::default(),
         }
     }
 
@@ -1105,6 +1113,29 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Returns the rows and columns lent to a box.
+    pub fn borrowed(&self, id: BoxId) -> Logical<Option<Lent>> {
+        let lent = self.lent.borrow();
+        lent.get(&id.0).cloned().unwrap_or(Logical::new(None, None))
+    }
+
+    /// Lends columns, with `is_column`, or rows to a box, and forgets how it
+    /// was laid out if they are not the ones it had.
+    pub fn lend(&self, id: BoxId, is_column: bool, lent: Option<Lent>) {
+        let mut own = self.borrowed(id);
+        let slot = if is_column {
+            &mut own.inline
+        } else {
+            &mut own.block
+        };
+        if *slot == lent {
+            return;
+        }
+        *slot = lent;
+        self.lent.borrow_mut().insert(id.0, own);
+        self.known.borrow_mut()[id.0 as usize].layouts.clear();
+    }
+
     /// Lays out a box that does not mix with what is around it.
     pub fn layout(&self, id: BoxId, space: &Space) -> Rc<Fragment> {
         let place = id.0 as usize;
@@ -1136,7 +1167,13 @@ impl<'a> Engine<'a> {
             Kind::Grid => self.layout_grid(id, space),
             Kind::Table => self.layout_table(id, space),
             _ if own.is(flag::COLUMNS) => self.layout_columns(id, space),
-            _ => self.layout_block(id, space),
+            _ => {
+                let mut fragment = self.layout_block(id, space);
+                if let Some(count) = crate::clamp::lines_of(&own.style) {
+                    self.clamp(&mut fragment, count, space);
+                }
+                fragment
+            }
         }
     }
 

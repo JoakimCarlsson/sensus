@@ -109,6 +109,7 @@ impl FontSet {
             let end = start + c.len_utf8();
             if let Some(last) = parts.last_mut()
                 && (is_attached(c) || font::is_ignorable(c))
+                && !c.is_control()
                 && (last.used.font.glyph(c) != 0
                     || font::is_ignorable(c)
                     || !is_letter_before(text, start))

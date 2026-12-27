@@ -3,20 +3,26 @@
 use crate::block::Strip;
 use crate::engine::{Builder, Engine, Range, Space, length};
 use crate::flex::gap;
-use crate::fragment::{Child, Extra, Fragment, Rules, Shape};
+use crate::fragment::{Child, Extra, Fragment, Shape};
+use crate::gaps::{Container, Gaps, between_columns, has_rules};
 use crate::geometry::{Axes, Bounds, Len, Logical, Offset};
-use crate::tree::{BoxId, flag};
+use crate::tree::{BoxId, Tree, flag};
 use css::value::Value;
 use css::{Property, Word};
 use std::rc::Rc;
+
+/// The most columns content that overflows is cut into.
+const MOST_COLUMNS: usize = 1000;
 
 /// How often a height for columns is looked for.
 const TRIES: usize = 12;
 
 /// Returns the part of a fragment between two places across lines, with where
 /// it starts. `is_whole` things are never cut, and are in the part where they
-/// start.
+/// start; so is a box whose size does not depend on what is in it, if it has
+/// content, is out of the flow or starts the part.
 fn slice(
+    tree: &Tree,
     child: &Rc<Fragment>,
     at: Len,
     from: Len,
@@ -27,6 +33,8 @@ fn slice(
     let end = at + size.block;
     let starts_here = at >= from && at < to;
     let is_whole = !matches!(child.shape, Shape::Block)
+        || tree[child.id].is(flag::SIZED_BLOCK)
+            && (!child.children.is_empty() || at == from || tree[child.id].is(flag::OUT))
         || child.children.is_empty() && child.padding_box().is_empty();
     if starts_here && end <= to && !reaches(child, at, to, axes) {
         return Some((at, child.clone()));
@@ -56,7 +64,8 @@ fn slice(
     made.padding = axes.from_edges(&padding);
     for own in &child.children {
         let place = axes.logical(own.at, own.fragment.size, child.size);
-        let Some((start_of, part)) = slice(&own.fragment, at + place.block, from, to, axes) else {
+        let Some((start_of, part)) = slice(tree, &own.fragment, at + place.block, from, to, axes)
+        else {
             continue;
         };
         let place = Logical::new(place.inline, start_of - start);
@@ -84,7 +93,8 @@ fn slice(
     Some((start, Rc::new(made)))
 }
 
-/// Reports whether something in a fragment starts after a place.
+/// Reports whether something in a fragment starts or ends after a place, even
+/// outside of the fragment.
 fn reaches(fragment: &Fragment, at: Len, limit: Len, axes: Axes) -> bool {
     if !matches!(fragment.shape, Shape::Block) {
         return false;
@@ -92,27 +102,136 @@ fn reaches(fragment: &Fragment, at: Len, limit: Len, axes: Axes) -> bool {
     fragment.children.iter().any(|child| {
         let place = axes.logical(child.at, child.fragment.size, fragment.size);
         let at = at + place.block;
-        at >= limit || reaches(&child.fragment, at, limit, axes)
+        at >= limit
+            || at + child.fragment.logical(axes).block > limit
+            || reaches(&child.fragment, at, limit, axes)
     })
 }
 
-/// Cuts what was laid out in a strip into columns of a height. Returns what is
-/// in each.
-pub fn cut(strip: &Strip, height: Len, axes: Axes) -> Vec<Vec<(Logical, Rc<Fragment>, bool)>> {
+/// Returns how far down a fragment at a place and what is in it can be seen.
+/// `hides` says whether what sticks out of a fragment is cut off.
+fn extent(fragment: &Fragment, at: Len, axes: Axes, hides: &dyn Fn(&Fragment) -> bool) -> Len {
+    let size = fragment.logical(axes).block;
+    let end = if size > Len::ZERO {
+        at + size
+    } else {
+        Len::ZERO
+    };
+    if !matches!(fragment.shape, Shape::Block) || hides(fragment) {
+        return end;
+    }
+    fragment.children.iter().fold(end, |end, child| {
+        let place = axes.logical(child.at, child.fragment.size, fragment.size);
+        end.max(extent(&child.fragment, at + place.block, axes, hides))
+    })
+}
+
+/// Returns how far down what is in a strip can be seen.
+fn reached(strip: &Strip, axes: Axes, hides: &dyn Fn(&Fragment) -> bool) -> Len {
+    let ends = strip.children.iter();
+    let ends = ends.map(|(at, fragment, _)| extent(fragment, at.block, axes, hides));
+    ends.fold(Len::ZERO, Len::max)
+}
+
+/// Where one column is in a strip and in the box it is part of.
+struct Spot {
+    /// Which column of its row it is.
+    number: usize,
+    /// How far down its row is.
+    down: Len,
+    /// Where it starts in the strip.
+    from: Len,
+    /// Where it ends there.
+    to: Len,
+}
+
+/// Returns the columns of a height a strip is cut into, side by side.
+fn one_row(strip: &Strip, height: Len, axes: Axes, hides: &dyn Fn(&Fragment) -> bool) -> Vec<Spot> {
+    let reached = reached(strip, axes, hides);
+    let count = strip
+        .columns(height)
+        .max(Strip::count(reached, height).min(MOST_COLUMNS));
+    (0..count)
+        .map(|number| {
+            let from = Len(height.0.saturating_mul(number as i32));
+            Spot {
+                number,
+                down: Len::ZERO,
+                from,
+                to: from + height,
+            }
+        })
+        .collect()
+}
+
+/// Returns the columns of a box that is itself cut into columns or pages: a row
+/// of them in each, the first of which has the height that is left of it. Also
+/// returns how high the rows are together. `count` is how many are in a row,
+/// `room` the most the rows may take, and `is_filled` says whether columns are
+/// filled one after the other rather than evened out.
+fn rows(
+    strip: &Strip,
+    (first, full): (Len, Len),
+    room: Len,
+    count: usize,
+    is_filled: bool,
+) -> (Vec<Spot>, Len) {
+    let mut spots = Vec::new();
+    let (mut from, mut down) = (Len::ZERO, Len::ZERO);
+    let mut height = first;
+    if strip.tallest > first && strip.tallest <= full {
+        (down, height) = (first, full);
+    }
+    loop {
+        let left = (room - down).max(Len::STEP);
+        let mut own = height.min(left);
+        let rest = (strip.height - from).or_zero();
+        let fits = rest.0 <= own.0.saturating_mul(count as i32);
+        if fits && !is_filled {
+            own = Len((rest.0 + count as i32 - 1) / count as i32).max(Len::STEP);
+        }
+        let is_last = own >= left || rest.0 <= own.0.saturating_mul(count as i32);
+        let mut number = 0;
+        while number < count || is_last && from < strip.height && spots.len() < MOST_COLUMNS {
+            spots.push(Spot {
+                number,
+                down,
+                from,
+                to: from + own,
+            });
+            from += own;
+            number += 1;
+        }
+        down += if is_filled && is_last {
+            left.min(height)
+        } else {
+            own
+        };
+        if is_last || spots.len() >= MOST_COLUMNS {
+            return (spots, down);
+        }
+        height = full.max(Len::STEP);
+    }
+}
+
+/// Cuts what was laid out in a strip into columns. Returns what is in each.
+fn cut(
+    tree: &Tree,
+    strip: &Strip,
+    spots: &[Spot],
+    axes: Axes,
+) -> Vec<Vec<(Logical, Rc<Fragment>, bool)>> {
     let mut columns = Vec::new();
-    let count = strip.columns(height);
-    for number in 0..count {
-        let from = Len(height.0.saturating_mul(number as i32));
-        let to = from + height;
+    for spot in spots {
         let mut column = Vec::new();
         for (at, fragment, has_line) in &strip.children {
-            let part = if count == 1 {
+            let part = if spots.len() == 1 {
                 Some((at.block, fragment.clone()))
             } else {
-                slice(fragment, at.block, from, to, axes)
+                slice(tree, fragment, at.block, spot.from, spot.to, axes)
             };
             if let Some((start, part)) = part {
-                column.push((Logical::new(at.inline, start - from), part, *has_line));
+                column.push((Logical::new(at.inline, start - spot.from), part, *has_line));
             }
         }
         columns.push(column);
@@ -192,7 +311,13 @@ impl Engine<'_> {
 
     /// Finds the smallest height at which content fits into some columns.
     fn balance(&self, id: BoxId, part: Option<&[BoxId]>, plan: &Plan, most: Len) -> (Len, Strip) {
-        let lay = |height: Option<Len>| self.fill_strip(id, part, plan.width, height);
+        let axes = self.axes(id);
+        let hides = |fragment: &Fragment| self.hides_spill(fragment);
+        let lay = |height: Option<Len>| {
+            let mut strip = self.fill_strip(id, part, plan.width, height);
+            strip.height = strip.height.max(reached(&strip, axes, &hides));
+            strip
+        };
         let whole = lay(None);
         let count = plan.count as i32;
         if count == 1 && whole.height <= most && !whole.has_breaks {
@@ -249,7 +374,7 @@ impl Engine<'_> {
         let own = &self.tree[id];
         let mut builder = Builder::new(id, axes, frame);
         builder.is_definite = inner.is_some();
-        let mut rules = Rules::default();
+        let mut parts: Vec<(Len, Len, usize)> = Vec::new();
         let mut at = Len::ZERO;
         let spans = |child: &BoxId| self.tree[*child].is(flag::SPANS);
         let mut rest: &[BoxId] = &own.children;
@@ -266,8 +391,39 @@ impl Engine<'_> {
                 } else {
                     self.balance(id, part, &plan, room)
                 };
-                let columns = cut(&strip, height, axes);
-                let count = columns.len();
+                let split = space.pages.and_then(|pages| {
+                    let into = (pages.at + frame.start() + at).0;
+                    let into = Len(into.rem_euclid(pages.height.0.max(1)));
+                    let first = (pages.height - into).max(Len::STEP);
+                    (height > first).then_some((first, pages.height))
+                });
+                let (strip, spots, used) = match split {
+                    Some((first, full)) => {
+                        let hides = |fragment: &Fragment| self.hides_spill(fragment);
+                        let mut strip = self.fill_strip(id, part, plan.width, Some(first));
+                        strip.height = strip.height.max(reached(&strip, axes, &hides));
+                        let is_filled = fills && is_last;
+                        let (spots, used) =
+                            rows(&strip, (first, full), room, plan.count, is_filled);
+                        (strip, spots, used)
+                    }
+                    None => {
+                        let hides = |fragment: &Fragment| self.hides_spill(fragment);
+                        let spots = one_row(&strip, height, axes, &hides);
+                        let used = if fills && is_last {
+                            room
+                        } else {
+                            height.min(strip.height)
+                        };
+                        (strip, spots, used)
+                    }
+                };
+                let columns = cut(&self.tree, &strip, &spots, axes);
+                let filled = spots
+                    .iter()
+                    .zip(&columns)
+                    .filter(|(_, own)| !own.is_empty());
+                let count = filled.map(|(spot, _)| spot.number + 1).max().unwrap_or(0);
                 let left = |number: usize| {
                     let step = Len((plan.width + plan.gap).0.saturating_mul(number as i32));
                     let left = if axes.is_reversed {
@@ -277,14 +433,11 @@ impl Engine<'_> {
                     };
                     left + frame.left()
                 };
-                for (number, column) in columns.into_iter().enumerate() {
-                    if rules.across.len() <= number {
-                        rules.across.push((left(number), plan.width));
-                    }
+                for (spot, column) in spots.iter().zip(columns) {
                     for (place, fragment, has_line) in column {
                         let place = Logical::new(
-                            place.inline + left(number),
-                            place.block + at + frame.start(),
+                            place.inline + left(spot.number),
+                            place.block + spot.down + at + frame.start(),
                         );
                         if has_line {
                             builder.add_with_baseline(place, fragment);
@@ -294,19 +447,16 @@ impl Engine<'_> {
                     }
                 }
                 for (place, child, edges) in strip.outs {
-                    let number = (place.block.0 / height.0.max(1)).max(0) as usize;
-                    let number = number.min(count.max(1) - 1);
-                    let down = place.block - Len(height.0.saturating_mul(number as i32));
+                    let spot = spots.iter().find(|spot| place.block < spot.to);
+                    let Some(spot) = spot.or(spots.last()) else {
+                        continue;
+                    };
+                    let down = place.block - spot.from + spot.down;
                     let place =
-                        Logical::new(place.inline + left(number), down + at + frame.start());
+                        Logical::new(place.inline + left(spot.number), down + at + frame.start());
                     builder.add_out(child, place, edges);
                 }
-                let used = if fills && is_last {
-                    room
-                } else {
-                    height.min(strip.height)
-                };
-                rules.down.push((at + frame.start(), used));
+                parts.push((at, used, count));
                 at += used;
             }
             if is_last {
@@ -331,8 +481,24 @@ impl Engine<'_> {
             rest = &rest[end + 1..];
         }
         let block = self.block_size(id, space, &frame, inline, at + frame.block());
-        if rules.across.len() > 1 {
-            builder.extra = Some(Box::new(Extra::Columns(rules)));
+        let most = parts
+            .iter()
+            .map(|part| part.2)
+            .fold(plan.count as usize, usize::max);
+        if most > 1 && has_rules(self.style(id)) {
+            let columns: Vec<(Len, Len)> = (0..most)
+                .map(|number| {
+                    let step = (plan.width + plan.gap).0.saturating_mul(number as i32);
+                    (Len(step), plan.width)
+                })
+                .collect();
+            builder.extra = Some(Box::new(Extra::Gaps(Gaps {
+                container: Container::Columns,
+                origin: Logical::new(frame.left(), frame.start()),
+                width,
+                columns: between_columns(&columns, &parts),
+                rows: Vec::new(),
+            })));
         }
         self.finish(builder, Logical::new(inline, block), space)
     }

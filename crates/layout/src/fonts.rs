@@ -292,6 +292,9 @@ impl Book {
                 families.push(Family::System(number));
             }
         }
+        if families.is_empty() {
+            families.extend(system.choose("serif", &wish).map(Family::System));
+        }
         let adjust = style.get(Property::FONT_SIZE_ADJUST).items();
         let adjust = (!adjust[0].is(Word::NONE)).then(|| {
             let measure = adjust[0].word().filter(|word| *word != Word::FROM_FONT);
@@ -353,13 +356,25 @@ fn best_faces(faces: Vec<Rc<PageFace>>, wish: &Wish) -> Vec<Rc<PageFace>> {
 }
 
 impl FontSet {
-    /// Returns the font that gives lines their height: the first one that has
-    /// a space.
+    /// Returns the font that gives lines their height: a font the page named
+    /// first whose range has the space, with a glyph for it or without, and
+    /// else the first one that has a space.
     pub fn first(&self) -> Rc<Used> {
         if let Some(first) = &*self.first.borrow() {
             return first.clone();
         }
-        let first = self.find(' ', "", false);
+        let named = match self.families.first() {
+            Some(Family::Page(faces)) => {
+                faces.iter().filter(|own| own.is_for(' ')).find_map(|own| {
+                    match &*own.source.borrow() {
+                        Source::Loaded(face) => Some(self.use_face(face, Some(own))),
+                        _ => None,
+                    }
+                })
+            }
+            _ => None,
+        };
+        let first = named.unwrap_or_else(|| self.find(' ', "", false));
         *self.first.borrow_mut() = Some(first.clone());
         first
     }
@@ -398,9 +413,35 @@ impl FontSet {
         used
     }
 
+    /// Returns the font whose glyph for a missing character shows control
+    /// characters: the first one, or one of the usual generic ones when that
+    /// glyph of the first is blank.
+    fn find_missing(&self) -> Rc<Used> {
+        let is_shown = |face: &Face| !face.outline(0, &[]).segments.is_empty();
+        let first = self.first();
+        if is_shown(&first.font.face) {
+            return first;
+        }
+        let system = System::get();
+        let mut others = [
+            "serif",
+            "sans-serif",
+            "monospace",
+            "DejaVu Sans",
+            "Noto Serif",
+        ]
+        .iter()
+        .filter_map(|family| system.face(system.choose(family, &self.wish)?));
+        let found = others.find(|face| is_shown(face));
+        found.map_or(first, |face| self.use_face(&face, None))
+    }
+
     /// Looks for the font of a character. Returns it and whether it stays the
     /// best one.
     fn look_for(&self, c: char, language: &str, is_picture: bool) -> (Rc<Used>, bool) {
+        if c.is_control() && !matches!(c, '\t' | '\n' | '\r') {
+            return (self.find_missing(), false);
+        }
         let system = System::get();
         let mut is_final = true;
         let mut any = None;

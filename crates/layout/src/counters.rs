@@ -144,6 +144,7 @@ impl CounterStyle {
             "alphabetic" => System::Alphabetic,
             "additive" => System::Additive,
             "fixed" => System::Fixed(words.next().and_then(|n| n.parse().ok()).unwrap_or(1)),
+            "extends" if get("symbols").or(get("additive-symbols")).is_some() => return None,
             "extends" => {
                 style = (*extend(words.next().unwrap_or("decimal"))).clone();
                 style.system
@@ -372,6 +373,35 @@ fn ethiopic(number: i64) -> String {
     out
 }
 
+/// Returns a style that no list of symbols describes: the Chinese numbers and
+/// the Ethiopic ones.
+fn special(name: Atom) -> Option<CounterStyle> {
+    let chinese = match name.as_str() {
+        "simp-chinese-informal" => Some((false, false)),
+        "simp-chinese-formal" => Some((true, false)),
+        "trad-chinese-informal" | "cjk-ideographic" => Some((false, true)),
+        "trad-chinese-formal" => Some((true, true)),
+        _ => None,
+    };
+    let found = chinese.map(|(is_formal, is_traditional)| CounterStyle {
+        system: System::Chinese(is_formal, is_traditional),
+        suffix: "、".into(),
+        negative: (
+            if is_traditional { "負" } else { "负" }.into(),
+            String::new(),
+        ),
+        fallback: Atom::new("cjk-decimal"),
+        ..CounterStyle::decimal()
+    });
+    found.or_else(|| {
+        (name.as_str() == "ethiopic-numeric").then(|| CounterStyle {
+            system: System::Ethiopic,
+            suffix: "/ ".into(),
+            ..CounterStyle::decimal()
+        })
+    })
+}
+
 /// The counter styles of a tree.
 #[derive(Default)]
 pub struct CounterStyles {
@@ -416,32 +446,23 @@ impl CounterStyles {
             return made.clone();
         }
         self.made.borrow_mut().insert(name, None);
-        let chinese = match name.as_str() {
-            "simp-chinese-informal" => Some((false, false)),
-            "simp-chinese-formal" => Some((true, false)),
-            "trad-chinese-informal" | "cjk-ideographic" => Some((false, true)),
-            "trad-chinese-formal" => Some((true, true)),
-            _ => None,
+        let special = special(name);
+        let lower = Atom::new(&name.as_str().to_ascii_lowercase());
+        let is_built_in = || {
+            self::special(lower).is_some() || KNOWN_RULES.with(|rules| rules.contains_key(&lower))
         };
-        let special = chinese.map(|(is_formal, is_traditional)| CounterStyle {
-            system: System::Chinese(is_formal, is_traditional),
-            suffix: "、".into(),
-            negative: (
-                if is_traditional { "負" } else { "负" }.into(),
-                String::new(),
-            ),
-            fallback: Atom::new("cjk-decimal"),
-            ..CounterStyle::decimal()
-        });
-        let special = special.or_else(|| {
-            (name.as_str() == "ethiopic-numeric").then(|| CounterStyle {
-                system: System::Ethiopic,
-                suffix: "/ ".into(),
-                ..CounterStyle::decimal()
-            })
-        });
-        let extend = |name: &str| {
-            let found = self.find(Atom::new(name));
+        if lower != name && is_built_in() {
+            let made = self.find(lower);
+            self.made.borrow_mut().insert(name, made.clone());
+            return made;
+        }
+        let extend = |base: &str| {
+            let base = if self.is_in_cycle(name) {
+                "decimal"
+            } else {
+                base
+            };
+            let found = self.find(Atom::new(base));
             found.unwrap_or_else(|| Rc::new(CounterStyle::decimal()))
         };
         let own = self
@@ -449,13 +470,34 @@ impl CounterStyles {
             .get(&name)
             .and_then(|list| CounterStyle::read(list, extend));
         let made = own.or(special).or_else(|| {
-            let lower = Atom::new(&name.as_str().to_ascii_lowercase());
-            let known = KNOWN_RULES.with(|rules| rules.get(&lower).cloned());
+            let known = KNOWN_RULES.with(|rules| rules.get(&name).cloned());
             known.and_then(|list| CounterStyle::read(&list, extend))
         });
         let made = made.map(Rc::new);
         self.made.borrow_mut().insert(name, made.clone());
         made
+    }
+
+    /// Reports whether the rules a style extends lead back to it.
+    fn is_in_cycle(&self, name: Atom) -> bool {
+        let base = |name: Atom| {
+            let system = self
+                .rules
+                .get(&name)?
+                .iter()
+                .find(|(known, _)| **known == *"system");
+            let mut words = system?.1.split_whitespace();
+            words
+                .next()?
+                .eq_ignore_ascii_case("extends")
+                .then_some(())?;
+            words.next().map(Atom::new)
+        };
+        let mut chain = std::iter::successors(base(name), |next| base(*next));
+        chain
+            .by_ref()
+            .take(self.rules.len())
+            .any(|next| next == name)
     }
 
     /// Writes a number.

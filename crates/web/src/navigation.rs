@@ -418,6 +418,12 @@ impl Web {
         let Some(parent) = self.global_for(node.owner()) else {
             return;
         };
+        let is_gone = self
+            .scope_of(parent)
+            .is_none_or(|scope| scope.window().is_closed.get());
+        if is_gone {
+            return;
+        }
         let own = self.info(node);
         let is_new = own.window.get().is_none();
         let mut before = None;

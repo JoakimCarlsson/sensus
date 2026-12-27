@@ -4,12 +4,13 @@
 use crate::engine::{Engine, INSETS, Pages, Space, length};
 use crate::fragment::{Fragment, Shape};
 use crate::geometry::{Bounds, Len, Offset, Size};
+use crate::motion;
 use crate::tree::{BoxId, Page, Tree, build, flag, is_transformed};
 use css::style::Style;
 use css::transform::Matrix;
 use css::value::Value;
 use css::{Property, Word};
-use dom::NodeRef;
+use dom::{FastMap, NodeRef};
 use std::cell::OnceCell;
 use std::rc::Rc;
 
@@ -143,8 +144,8 @@ pub fn origin(value: &Value, size: (f64, f64)) -> (f64, f64, f64) {
 }
 
 /// Returns the map `transform` and the properties like it stand for, without
-/// its origin.
-pub fn own_transform(style: &Style, size: (f64, f64)) -> Matrix {
+/// its origin. `offset` is the map a motion path adds between them.
+pub fn own_transform(style: &Style, size: (f64, f64), offset: Option<&Matrix>) -> Matrix {
     let mut own = Matrix::IDENTITY;
     let value = style.get(Property::TRANSLATE);
     if !value.is(Word::NONE) {
@@ -189,6 +190,9 @@ pub fn own_transform(style: &Style, size: (f64, f64)) -> Matrix {
             read(1).unwrap_or(x),
             read(2).unwrap_or(1.0),
         ));
+    }
+    if let Some(map) = offset {
+        own = own.after(map);
     }
     let value = style.get(Property::TRANSFORM);
     if let Some(map) = Matrix::read(value, size) {
@@ -244,6 +248,8 @@ struct Order<'v> {
     view: &'v View,
     /// What was written.
     steps: Vec<Step>,
+    /// Where each box stands as written.
+    order: FastMap<BoxId, usize>,
 }
 
 /// Something that is painted at its own turn.
@@ -254,6 +260,31 @@ struct Layer {
     index: i64,
     /// Whether it is painted as a whole.
     is_whole: bool,
+}
+
+/// Returns where each box stands among all of them as they are written, flex
+/// and grid items as `order` puts them. The legend of a group comes first in
+/// it.
+fn written_order(tree: &Tree) -> FastMap<BoxId, usize> {
+    let mut order = FastMap::default();
+    let mut open = vec![BoxId::VIEW];
+    while let Some(id) = open.pop() {
+        order.insert(id, order.len());
+        let mut children = tree[id].children.clone();
+        children.sort_by_key(|child| {
+            let own = &tree[*child];
+            let is_item = own.is(flag::ITEM) && own.is_in_flow();
+            if is_item {
+                own.style.number(Property::ORDER) as i64
+            } else {
+                0
+            }
+        });
+        open.extend(children.into_iter().rev());
+        let own = &tree[id];
+        open.extend(own.marker.filter(|_| own.is(flag::FIELDSET)));
+    }
+    order
 }
 
 impl Order<'_> {
@@ -364,7 +395,7 @@ impl Order<'_> {
         self.steps.push(Step::Decor(spot));
         let mut layers = Vec::new();
         self.gather(spot, &mut layers);
-        layers.sort_by_key(|layer| layer.index);
+        layers.sort_by_key(|layer| (layer.index, self.order.get(&self.id(layer.spot)).copied()));
         let is_clipping = self.view.is_clipping(spot);
         if is_clipping {
             self.steps.push(Step::Clip(spot));
@@ -768,13 +799,33 @@ impl View {
             return None;
         }
         let size = (fragment.size.width.to_f64(), fragment.size.height.to_f64());
-        let map = own_transform(&own.style, size);
+        let (x, y, z) = origin(own.style.get(Property::TRANSFORM_ORIGIN), size);
+        let offset = motion::is_moved(&own.style)
+            .then(|| motion::map(&own.style, size, (x, y), &self.around(number)));
+        let map = own_transform(&own.style, size, offset.as_ref());
         if map == Matrix::IDENTITY {
             return None;
         }
-        let (x, y, z) = origin(own.style.get(Property::TRANSFORM_ORIGIN), size);
         let back = Matrix::translation(-x, -y, -z);
         Some(Matrix::translation(x, y, z).after(&map).after(&back))
+    }
+
+    /// Returns the containing block of a box that is not the view: the box
+    /// around it, past lines and runs of text.
+    fn around(&self, number: u32) -> motion::Around<'_> {
+        let spot = self.spot(number);
+        let mut at = spot.at;
+        let mut parent = spot.parent;
+        while parent != 0 && !matches!(self.spot(parent).fragment.shape, Shape::Block) {
+            at += self.spot(parent).at;
+            parent = self.spot(parent).parent;
+        }
+        let fragment = &self.spot(parent).fragment;
+        motion::Around {
+            fragment,
+            style: &self.tree[fragment.id].style,
+            at,
+        }
     }
 
     /// Returns the map a box has for what is in it because of `perspective`.
@@ -959,6 +1010,7 @@ impl View {
             let mut order = Order {
                 view: self,
                 steps: Vec::with_capacity(self.spots.len() * 2),
+                order: written_order(&self.tree),
             };
             order.whole(0);
             order.steps

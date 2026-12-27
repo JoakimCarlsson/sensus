@@ -3,6 +3,7 @@
 use css::Word;
 use css::color::{self, Color, Exact, HueWay, Space, Surroundings};
 use css::value::{Function, Value, function_name};
+use layout::shape::place;
 use paint::{Extend, Gradient, Matrix, Point, Shape};
 
 /// How many steps stand for a way colors are mixed that is not that of red,
@@ -20,46 +21,6 @@ struct Stop {
 /// Reports whether a function is a gradient.
 pub fn is_gradient(function: &Function) -> bool {
     function_name(function.name).ends_with("-gradient")
-}
-
-/// Returns the place that `left`, `20%` and the like stand for in a room.
-pub fn place(items: &[Value], size: (f64, f64)) -> (f64, f64) {
-    let side = |word: Word| match word {
-        Word::LEFT => Some((true, 0.0)),
-        Word::RIGHT => Some((true, 1.0)),
-        Word::TOP => Some((false, 0.0)),
-        Word::BOTTOM => Some((false, 1.0)),
-        _ => None,
-    };
-    let (mut x, mut y) = (None, None);
-    let mut at = 0;
-    while at < items.len() {
-        let item = &items[at];
-        at += 1;
-        match item.word().and_then(side) {
-            Some((is_x, share)) => {
-                let whole = if is_x { size.0 } else { size.1 };
-                let next = items.get(at).filter(|_| items.len() > 2);
-                let offset = next.and_then(|next| next.resolve(whole));
-                at += usize::from(offset.is_some());
-                let offset = offset.unwrap_or(0.0);
-                let own = if share == 0.0 { offset } else { whole - offset };
-                *(if is_x { &mut x } else { &mut y }) = Some(own);
-            }
-            None => {
-                let is_x = x.is_none() && !(at == 1 && items.len() == 2 && is_side_x(&items[1]));
-                let whole = if is_x { size.0 } else { size.1 };
-                let own = item.resolve(whole).unwrap_or(whole / 2.0);
-                *(if is_x { &mut x } else { &mut y }) = Some(own);
-            }
-        }
-    }
-    (x.unwrap_or(size.0 / 2.0), y.unwrap_or(size.1 / 2.0))
-}
-
-/// Reports whether a value is the left or right side.
-fn is_side_x(value: &Value) -> bool {
-    value.is(Word::LEFT) || value.is(Word::RIGHT)
 }
 
 /// Reports whether a color is mixed as red, green and blue unless something else

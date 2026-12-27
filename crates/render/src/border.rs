@@ -1,13 +1,13 @@
 //! Borders, outlines and lines between columns and cells.
 
 use crate::decor::{Boxes, Image};
-use crate::outline::four;
 use crate::painter::Painter;
 use css::style::Style;
 use css::value::Value;
 use css::{Property, Word};
-use layout::fragment::{Extra, Fragment, Lattice, Rules, Stroke as Line};
+use layout::fragment::{Extra, Fragment, Lattice, Stroke as Line};
 use layout::geometry::Len;
+use layout::shape::four;
 use layout::shape::{self, Corners, border_box};
 use layout::tree::flag;
 use paint::{Blend, Cap, Matrix, Outline, Paint, Point, Projection, Rect, Rule, Segment, Source};
@@ -238,7 +238,12 @@ impl<'a> Painter<'a> {
                         (light(color), shade(color))
                     };
                     let half = if width >= 2.0 {
-                        (width / 2.0).round()
+                        let first = (width / 2.0).round();
+                        if matches!(side, 1 | 2) {
+                            width - first
+                        } else {
+                            first
+                        }
                     } else {
                         width / 2.0
                     };
@@ -444,7 +449,7 @@ impl<'a> Painter<'a> {
     }
 
     /// Paints a line from one point to another.
-    fn line(
+    pub(crate) fn line(
         &mut self,
         (from, to): (Point, Point),
         width: f32,
@@ -472,42 +477,6 @@ impl<'a> Painter<'a> {
         };
         let none = Corners::default();
         self.sides(&rect, &none, widths, [look; 4], [color; 4], matrix);
-    }
-
-    /// Paints the lines between columns.
-    pub(crate) fn column_rules(
-        &mut self,
-        style: &Style,
-        rules: &Rules,
-        fragment: &Fragment,
-        matrix: &Matrix,
-    ) {
-        let width = style.px(Property::COLUMN_RULE_WIDTH) as f32;
-        let look = style.word(Property::COLUMN_RULE_STYLE);
-        let color = style.rgba(Property::COLUMN_RULE_COLOR).0;
-        let axes = fragment.axes;
-        for (top, height) in &rules.down {
-            for pair in rules.across.windows(2) {
-                let (one, other) = if pair[0].0 < pair[1].0 {
-                    (pair[0], pair[1])
-                } else {
-                    (pair[1], pair[0])
-                };
-                let middle = (one.0 + one.1 + other.0).half();
-                let place = |down: Len| {
-                    let at = layout::Logical::new(middle, down);
-                    let at = axes.offset(at, layout::Size::default(), fragment.size);
-                    Point::new(at.x.to_f32(), at.y.to_f32())
-                };
-                let (from, to) = (place(*top), place(*top + *height));
-                let (from, to) = if from.x > to.x || from.y > to.y {
-                    (to, from)
-                } else {
-                    (from, to)
-                };
-                self.line((from, to), width, look, color, matrix);
-            }
-        }
     }
 
     /// Paints the lines cells share.

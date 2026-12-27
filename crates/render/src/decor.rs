@@ -425,8 +425,7 @@ impl<'a> Painter<'a> {
         let style = self.style(spot);
         let fragment = &self.spot(spot).fragment;
         let own = &self.view.tree[fragment.id];
-        if own.is(flag::ANONYMOUS) && !matches!(fragment.extra.as_deref(), Some(Extra::Columns(_)))
-        {
+        if own.is(flag::ANONYMOUS) && !matches!(fragment.extra.as_deref(), Some(Extra::Gaps(_))) {
             return;
         }
         let is_empty_cell = matches!(own.kind, layout::tree::Kind::Cell)
@@ -449,8 +448,22 @@ impl<'a> Painter<'a> {
             self.inner_shadow(&shadow, &boxes, &matrix, style);
         }
         self.border(spot, &boxes, &matrix);
-        if let Some(Extra::Columns(rules)) = fragment.extra.as_deref() {
-            self.column_rules(style, rules, fragment, &matrix);
+        if let Some(Extra::Gaps(gaps) | Extra::Grid(_, Some(gaps))) = fragment.extra.as_deref() {
+            if !self.view.is_clipping(spot) {
+                return self.gap_rules(style, gaps, fragment, &matrix);
+            }
+            let (x, y) = self.view.scroll(self.stage, spot);
+            let (x, y) = (x as f32, y as f32);
+            let scrolled = Matrix {
+                dx: matrix.dx - (matrix.xx * x + matrix.xy * y),
+                dy: matrix.dy - (matrix.yx * x + matrix.yy * y),
+                ..matrix
+            };
+            let mut inside = Outline::default();
+            paint::add_rect(&mut inside, &boxes.padding);
+            self.within(&inside, &matrix, Rule::NonZero, |painter| {
+                painter.gap_rules(style, gaps, fragment, &scrolled);
+            });
         }
     }
 

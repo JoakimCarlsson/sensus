@@ -359,6 +359,7 @@ pub fn length(text: &str, device: &Device) -> Option<f64> {
         device,
         is_dark: false,
         is_vertical: false,
+        zoom: 1.0,
     };
     let value: CssValue = css::style::compute(Property::WIDTH, &value, &basis);
     value.resolve(0.0).filter(|size| *size >= 0.0)

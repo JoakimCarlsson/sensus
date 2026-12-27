@@ -1,5 +1,6 @@
 //! Boxes with their sizes and places.
 
+use crate::gaps::Gaps;
 use crate::geometry::{Axes, Bounds, Offset, Sides, Size};
 use crate::geometry::{Len, Logical};
 use crate::inline::{ItemKind, Paragraph};
@@ -23,8 +24,8 @@ pub struct TextPart {
     pub baseline: Len,
     /// Whether a mark for a word that goes on is shown after it.
     pub has_hyphen: bool,
-    /// Where it is cut off, with whether dots are shown there.
-    pub cut: Option<(u32, bool)>,
+    /// Where it is cut off, with the block whose dots are shown there.
+    pub cut: Option<(u32, Option<BoxId>)>,
 }
 
 impl TextPart {
@@ -81,13 +82,13 @@ pub struct Lattice {
 /// More about a fragment that few have.
 #[derive(Clone, Debug)]
 pub enum Extra {
-    /// The rows and columns of a grid.
-    Grid(Rules),
+    /// The rows and columns of a grid, with its gaps if they have lines.
+    Grid(Rules, Option<Gaps>),
     /// Where the rows and columns of a table with captions are, and the lines
     /// its cells share.
     Table(Bounds, Option<Lattice>),
-    /// The columns lines run through.
-    Columns(Rules),
+    /// The gaps of a flexible box or of columns, which have lines.
+    Gaps(Gaps),
     /// The place of a picture in its box.
     Picture(Bounds),
 }

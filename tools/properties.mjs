@@ -33,7 +33,7 @@ stroke-break stroke-color stroke-dash-corner stroke-dash-justify stroke-dashadju
 stroke-origin stroke-position stroke-repeat stroke-size text-align-all text-autospace-size text-decoration-skip$
 text-decoration-skip-box text-decoration-skip-self text-decoration-skip-spaces text-emphasis-skip text-fit
 text-group-align text-spacing$ voice- white-space-trim window-drag word-space-transform wrap- z-align-
-size$ row-rule column-rule-break column-rule-inset column-rule-visibility rule hyphenate-limit-last hyphenate-limit-lines
+size$ hyphenate-limit-last hyphenate-limit-lines
 hyphenate-limit-zone font-language-override$ inset-front inset-back scroll-marker-group scroll-target-group
 display-visibility overscroll-container-type animation-delay- animation-range-center animation-trigger
 event-trigger pointer-timeline timeline-trigger trigger-scope color-adjust column-height inset-top inset-right inset-bottom$

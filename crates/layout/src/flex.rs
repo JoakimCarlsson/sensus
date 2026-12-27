@@ -2,7 +2,8 @@
 
 use crate::align::{self, Placement, Spread};
 use crate::engine::{Builder, Engine, Frame, Range, Space, length, size_names};
-use crate::fragment::{Edge, Fragment};
+use crate::fragment::{Edge, Extra, Fragment};
+use crate::gaps::{Container, FlexLine, Gap, Gaps, between_items, has_rules};
 use crate::geometry::{Axes, Edges, Len, Logical};
 use crate::tree::{BoxId, flag};
 use css::value::Value;
@@ -609,6 +610,21 @@ impl Engine<'_> {
         let (left, start) = (frame.left(), frame.start());
         builder.baseline = builder.baseline.map(|line| line + start);
         builder.last_baseline = builder.last_baseline.map(|line| line + start);
+        if has_rules(self.style(id)) {
+            let size = (main, inner_cross);
+            let gaps = self.flex_gaps(&way, &rows, &items, &made, size);
+            builder.extra = Some(Box::new(Extra::Gaps(Gaps {
+                container: Container::Flex,
+                origin: Logical::new(left, start),
+                width,
+                columns: if way.is_row {
+                    gaps.0.clone()
+                } else {
+                    gaps.1.clone()
+                },
+                rows: if way.is_row { gaps.1 } else { gaps.0 },
+            })));
+        }
         for (number, at) in made {
             let fragment = items[number].fragment.take().expect("it was laid out");
             builder.add(Logical::new(at.inline + left, at.block + start), fragment);
@@ -619,6 +635,52 @@ impl Engine<'_> {
             builder.add_out(child, at, edges);
         }
         self.finish(builder, Logical::new(inline, block), space)
+    }
+
+    /// Returns the gaps between the placed items and those between their
+    /// lines. `size` is that of the content box along and across the items.
+    fn flex_gaps(
+        &self,
+        way: &Way,
+        rows: &[Row],
+        items: &[Item],
+        made: &[(usize, Logical)],
+        size: (Len, Len),
+    ) -> (Vec<Gap>, Vec<Gap>) {
+        let mut made = made.iter();
+        let lines: Vec<FlexLine> = rows
+            .iter()
+            .map(|row| {
+                let across = if way.is_wrap_reversed {
+                    size.1 - row.start - row.cross
+                } else {
+                    row.start
+                };
+                let items = made.by_ref().take(row.items.len()).map(|(number, at)| {
+                    let item = &items[*number];
+                    let at = if way.is_row { at.inline } else { at.block };
+                    let at = if way.is_row && way.axes.is_reversed {
+                        size.0 - at - item.main
+                    } else {
+                        at
+                    };
+                    let margins = way.margins(item);
+                    let (mut before, mut after) = (margins[0], margins[1]);
+                    if way.is_reversed {
+                        std::mem::swap(&mut before, &mut after);
+                    }
+                    (
+                        at - before.unwrap_or_default(),
+                        at + item.main + after.unwrap_or_default(),
+                    )
+                });
+                FlexLine {
+                    cross: (across, row.cross),
+                    items: items.collect(),
+                }
+            })
+            .collect();
+        between_items(&lines, size, way.is_reversed)
     }
 
     /// Finds the size of a line across its items, and its base line.

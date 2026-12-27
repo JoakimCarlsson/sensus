@@ -158,7 +158,7 @@ impl Web {
     pub fn to_outer(&self, document: NodeRef, quad: Quad) -> Quad {
         let (mut document, mut quad) = (document, quad);
         while let Some(scope) = self.global_for(document).and_then(|own| self.scope_of(own))
-            && let Some(frame) = scope.window.as_ref().and_then(|own| own.frame.get())
+            && let Some(frame) = scope.window.as_ref().and_then(|own| own.shown_frame())
         {
             document = frame.owner();
             let Some((scene, view)) = self.view_of(document) else {
@@ -741,9 +741,16 @@ fn scroll_element(web: &Web, this: Obj, args: &[Value], is_relative: bool) -> Re
     if let Some((scene, view)) = web.view_of(node.owner())
         && let Some(what) = scroller_of(node, &view)
     {
-        let now = scroll_place(web, what);
-        let to = wanted(web, args, now, is_relative);
-        web.scroll_to(&scene, &view, what, to, way_of(is_relative));
+        let zoom = zoom_of(&view, what);
+        let (x, y) = scroll_place(web, what);
+        let (x, y) = wanted(web, args, (x / zoom, y / zoom), is_relative);
+        web.scroll_to(
+            &scene,
+            &view,
+            what,
+            (x * zoom, y * zoom),
+            way_of(is_relative),
+        );
     }
     Ok(Value::UNDEFINED)
 }
@@ -768,13 +775,26 @@ fn scroll_place(web: &Web, what: Scroller) -> (f64, f64) {
     }
 }
 
+/// Returns how many times as large as written what something scrolls is: its
+/// places are given to scripts without that.
+fn zoom_of(view: &View, what: Scroller) -> f64 {
+    let node = match what {
+        Scroller::Window(_) => None,
+        Scroller::Element(node) => view.box_of(node),
+    };
+    node.map_or(1.0, |id| view.tree[id].style.zoom)
+}
+
 /// Returns how far an element is scrolled.
 fn element_scroll(web: &Web, this: Obj) -> (f64, f64) {
     let node = web.node(this);
     let Some((_, view)) = web.view_of(node.owner()) else {
         return (0.0, 0.0);
     };
-    scroller_of(node, &view).map_or((0.0, 0.0), |what| scroll_place(web, what))
+    scroller_of(node, &view).map_or((0.0, 0.0), |what| {
+        let ((x, y), zoom) = (scroll_place(web, what), zoom_of(&view, what));
+        (x / zoom, y / zoom)
+    })
 }
 
 /// Scrolls an element along one axis.
@@ -784,7 +804,7 @@ fn set_element_scroll(web: &Web, this: Obj, value: Value, is_down: bool) -> Resu
         && let Some(what) = scroller_of(node, &view)
     {
         let mut to = scroll_place(web, what);
-        let own = value.as_number().unwrap_or(0.0);
+        let own = value.as_number().unwrap_or(0.0) * zoom_of(&view, what);
         *(if is_down { &mut to.1 } else { &mut to.0 }) = own;
         web.scroll_to(&scene, &view, what, to, Way::To);
     }
@@ -1029,10 +1049,22 @@ pub fn offset_in(web: &Web, node: NodeRef, x: f64, y: f64) -> (f64, f64) {
     (own.0 - border.x.to_f64(), own.1 - border.y.to_f64())
 }
 
+/// Returns the value of a list of rows or columns that are borrowed: the
+/// names of each of their `lines`.
+fn line_names(value: &css::Value, lines: usize) -> css::Value {
+    let mut made = vec![css::Value::Word(css::Word::SUBGRID)];
+    for names in layout::own_names(value, Some(lines)) {
+        made.push(css::Value::Mark('['));
+        made.extend(names.into_iter().map(css::Value::Name));
+        made.push(css::Value::Mark(']'));
+    }
+    css::Value::List(Rc::new(made))
+}
+
 /// Returns the sizes of the rows or columns of a grid as they are used.
 fn track_sizes(view: &View, number: u32, is_down: bool) -> Option<css::Value> {
     let fragment = &view.spot(number).fragment;
-    let Some(layout::Extra::Grid(rules)) = fragment.extra.as_deref() else {
+    let Some(layout::Extra::Grid(rules, _)) = fragment.extra.as_deref() else {
         return None;
     };
     let tracks = if is_down { &rules.down } else { &rules.across };
@@ -1123,7 +1155,24 @@ impl Web {
         if is_tracks {
             let is_down = (property == Property::GRID_TEMPLATE_ROWS) != fragment.axes.is_vertical;
             let is_down = is_down != fragment.axes.is_vertical;
-            return track_sizes(&view, number, is_down);
+            let is_borrowing = value
+                .items()
+                .first()
+                .is_some_and(|item| item.is(css::Word::SUBGRID))
+                && matches!(
+                    view.spot(view.spot(number).parent)
+                        .fragment
+                        .extra
+                        .as_deref(),
+                    Some(layout::Extra::Grid(..))
+                );
+            let tracks = track_sizes(&view, number, is_down);
+            return if is_borrowing {
+                let count = tracks.map_or(0, |tracks| tracks.items().len());
+                Some(line_names(value, count + 1))
+            } else {
+                tracks
+            };
         }
         if is_line_part {
             return None;
@@ -1141,7 +1190,7 @@ impl Web {
         for other in [Property::TRANSLATE, Property::ROTATE, Property::SCALE] {
             plain.set(other, Word::NONE.into());
         }
-        let map = own_transform(&plain, size).0;
+        let map = own_transform(&plain, size, None).0;
         let flat = [map[0], map[1], map[4], map[5], map[12], map[13]];
         let is_flat = css::transform::Matrix::flat(flat).0 == map;
         let (name, numbers) = if is_flat {
@@ -1204,7 +1253,7 @@ impl Web {
     /// Returns the size of the frame a window is in, or nothing if it is in
     /// none.
     pub fn frame_size(&self, global: Obj) -> Option<(f64, f64)> {
-        let frame = self.scope_of(global)?.window.as_ref()?.frame.get()?;
+        let frame = self.scope_of(global)?.window.as_ref()?.shown_frame()?;
         let Some((_, view)) = self.view_of(frame.owner()) else {
             return Some((0.0, 0.0));
         };

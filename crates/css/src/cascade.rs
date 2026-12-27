@@ -4,6 +4,7 @@ use crate::block::{LazyBlock, Target, units};
 use crate::container::{
     ContainerQuery, ContainerTest, Needs, StyleTest, amount_of, base_name, read_size,
 };
+use crate::generated::BOUNDS;
 use crate::generated::LONGHANDS;
 use crate::hints;
 use crate::marks::Marks;
@@ -14,11 +15,11 @@ use crate::property::Property;
 use crate::register::{Registration, Registry, work_out};
 use crate::selector::{Combinator, Compound, PseudoElement, Selector, SelectorList, Simple, State};
 use crate::sheet::{Rule, RuleKind, Sheet};
-use crate::style::{Basis, Custom, FontSizes, Style, compute, compute_font_size};
+use crate::style::{Basis, Custom, FontSizes, Style, compute, compute_font_size, magnified};
 use crate::substitute::{Values, substitute};
 use crate::value::{Raw, Value};
 use crate::word::Word;
-use dom::{Atom, FastMap, Kind, NodeRef, Quirks, Tree};
+use dom::{Atom, FastMap, Kind, Namespace, NodeRef, Quirks, Tree};
 use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -700,6 +701,8 @@ pub struct Styles {
     /// The size of the font of the root element with that of its letters and
     /// lines.
     root: Cell<(f64, FontSizes, f64)>,
+    /// The `zoom` of the root element.
+    root_zoom: Cell<f64>,
     /// Whether the rules of `@starting-style` are used now.
     is_starting: Cell<bool>,
     /// Whether rules for a pseudo-element are collected, whose element can be
@@ -1009,6 +1012,7 @@ impl Default for Styles {
             device: Cell::new(Device::default()),
             registry: RefCell::default(),
             root: Cell::new((16.0, FontSizes::guess(16.0), 18.0)),
+            root_zoom: Cell::new(1.0),
             is_starting: Cell::new(false),
             calm: RefCell::default(),
             marks: RefCell::default(),
@@ -1324,6 +1328,7 @@ impl Styles {
             device,
             is_dark: style.is_dark(device),
             is_vertical: style.flow().is_vertical,
+            zoom: style.zoom,
         }
     }
 
@@ -1714,6 +1719,10 @@ impl Styles {
                 style = Rc::new(pick(&moved).0);
             }
         }
+        let tried = self.tried(node, &style, &pick);
+        if !tried.is_empty() {
+            Rc::make_mut(&mut style).tried = Some(tried.into());
+        }
         if let Some(share) = share
             && !is_own
             && let Some(parent) = parent
@@ -1723,6 +1732,46 @@ impl Styles {
                 .insert(share, (style.clone(), parent.clone()));
         }
         Some(style)
+    }
+
+    /// Returns the styles an element would have with each rule of
+    /// `@position-try` its style names; `pick` works out a style with more
+    /// declarations.
+    fn tried(
+        &self,
+        node: NodeRef,
+        style: &Style,
+        pick: &dyn Fn(&Moved) -> (Style, bool),
+    ) -> Vec<(Atom, Style)> {
+        let value = style.get(Property::POSITION_TRY_FALLBACKS);
+        if value.is(Word::NONE) {
+            return Vec::new();
+        }
+        let names = value.items().iter().flat_map(|item| match item {
+            Value::List(items) => &items[..],
+            item => std::slice::from_ref(item),
+        });
+        let scopes = self.scopes.borrow();
+        let rules: Vec<&Rc<Rule>> = scopes
+            .get(&root_of(node))
+            .map(|own| own.named.iter().collect())
+            .unwrap_or_default();
+        names
+            .filter_map(|item| {
+                let Value::Name(name) = item else {
+                    return None;
+                };
+                let block = rules.iter().rev().find_map(|rule| match &rule.kind {
+                    RuleKind::PositionTry(own, block) if own == name => Some(block.clone()),
+                    _ => None,
+                })?;
+                let moved = Moved {
+                    animations: Some(block),
+                    transitions: None,
+                };
+                Some((*name, pick(&moved).0))
+            })
+            .collect()
     }
 
     /// Returns the size of the nearest container on each side, which can be the
@@ -1829,11 +1878,38 @@ impl Styles {
             &mut custom,
             false,
         );
+        let zoom = picked.take(Property::ZOOM).map(|value| match value.word() {
+            Some(Word::INHERIT) => parent.get(Property::ZOOM).clone(),
+            _ => value,
+        });
+        let own_zoom = zoom
+            .as_ref()
+            .and_then(Value::share)
+            .filter(|share| *share > 0.0)
+            .unwrap_or(1.0);
+        let is_shape = |node: NodeRef| {
+            let element = node.as_element();
+            element.is_some_and(|element| element.namespace == Namespace::Svg)
+        };
+        let own_zoom =
+            if parent.zoom != 1.0 && is_shape(node) && node.parent().is_some_and(is_shape) {
+                own_zoom / parent.zoom
+            } else {
+                own_zoom
+            };
+        if own_zoom != 1.0 {
+            style.set(Property::ZOOM, Value::Number(own_zoom));
+            style.zoom *= own_zoom;
+            for number in 0..BOUNDS[3] {
+                let property = Property(number as u16);
+                style.set(property, magnified(parent.get(property), own_zoom));
+            }
+        }
 
         let root = self.root.get();
         let mut basis = Basis {
-            font_size: parent.font_size(),
-            font: FontSizes::guess(parent.font_size()),
+            font_size: parent.font_size() * own_zoom,
+            font: FontSizes::guess(parent.font_size() * own_zoom),
             line_height: 0.0,
             root_size: if is_root { 16.0 } else { root.0 },
             root_font: root.1,
@@ -1842,6 +1918,7 @@ impl Styles {
             device: &device,
             is_dark: false,
             is_vertical: style.flow().is_vertical,
+            zoom: style.zoom,
         };
         let moving = moved.animations.iter().chain(&moved.transitions);
         let blocks = matches.iter().map(|each| &each.block).chain(moving);
@@ -1853,6 +1930,12 @@ impl Styles {
         if has_letters && !is_root {
             (basis.root_size, basis.root_font, basis.root_line) =
                 self.root_letters(node, environment);
+        }
+        if !is_root && style.zoom != self.root_zoom.get() {
+            let by = style.zoom / self.root_zoom.get();
+            basis.root_size *= by;
+            basis.root_font = basis.root_font.times(by);
+            basis.root_line *= by;
         }
         let letters = |style: &Style| match has_letters {
             true => environment.fonts(style),
@@ -1923,6 +2006,7 @@ impl Styles {
                 };
                 Some(made)
             };
+        let zoom = style.zoom;
         let unset = |property: Property| {
             if property.is_inherited() {
                 parent.get(property).clone()
@@ -1934,9 +2018,9 @@ impl Styles {
             Word::INITIAL | Word::UNSET | Word::REVERT | Word::REVERT_LAYER
                 if LINES.iter().any(|(_, width)| *width == property) =>
             {
-                Value::px(3.0)
+                Value::px(3.0 * zoom)
             }
-            Word::INHERIT => parent.get(property).clone(),
+            Word::INHERIT => magnified(parent.get(property), own_zoom),
             Word::INITIAL => initial.get(property).clone(),
             _ => unset(property),
         };
@@ -1961,20 +2045,26 @@ impl Styles {
         let now_mono = is_mono(&style);
         if let Some(value) = font_size_first {
             let made = settle(Property::FONT_SIZE, value, &mut resolver);
+            let around = parent.font_size() * own_zoom;
             let size = match made.as_ref().map(|value| (value, value.word())) {
-                None => parent.font_size(),
-                Some((_, Some(Word::INITIAL))) => 16.0,
-                Some((_, Some(word))) if word.is_global() => parent.font_size(),
+                None => around,
+                Some((_, Some(Word::INITIAL))) => 16.0 * zoom,
+                Some((_, Some(word))) if word.is_global() => around,
                 Some((value, _)) => {
-                    basis.font = letters(parent);
-                    basis.line_height = parent.line_height().unwrap_or(basis.font.line);
-                    compute_font_size(value, parent.font_size(), now_mono, &basis)
+                    basis.font = letters(parent).times(own_zoom);
+                    basis.line_height = parent.line_height().unwrap_or(basis.font.line) * own_zoom;
+                    compute_font_size(value, around, now_mono, &basis)
                 }
             };
             style.set(Property::FONT_SIZE, Value::px(size));
-        } else if was_mono != now_mono {
-            let factor = if now_mono { 13.0 / 16.0 } else { 16.0 / 13.0 };
-            style.set(Property::FONT_SIZE, Value::px(parent.font_size() * factor));
+        } else if was_mono != now_mono || own_zoom != 1.0 {
+            let factor = match (was_mono, now_mono) {
+                (false, true) => 13.0 / 16.0,
+                (true, false) => 16.0 / 13.0,
+                _ => 1.0,
+            };
+            let size = parent.font_size() * factor * own_zoom;
+            style.set(Property::FONT_SIZE, Value::px(size));
         }
         basis.font_size = style.font_size();
         if is_root {
@@ -2008,7 +2098,7 @@ impl Styles {
         }
         if let Some(value) = picked.take(Property::LINE_HEIGHT) {
             let parent_line = parent.line_height().unwrap_or(basis.font.line);
-            basis.line_height = parent_line;
+            basis.line_height = parent_line * own_zoom;
             let made = settle(Property::LINE_HEIGHT, value, &mut resolver);
             let made = match made {
                 None => unset(Property::LINE_HEIGHT),
@@ -2022,6 +2112,7 @@ impl Styles {
             basis.root_line = basis.line_height;
             self.root
                 .set((basis.root_size, basis.root_font, basis.root_line));
+            self.root_zoom.set(style.zoom);
         }
 
         if needs_custom {
@@ -2076,7 +2167,7 @@ impl Styles {
         }
         for (line, width) in LINES {
             if picked.values[line.0 as usize].is_some() {
-                style.set(width, Value::px(3.0));
+                style.set(width, Value::px(3.0 * zoom));
             }
         }
         for number in std::mem::take(&mut picked.touched) {
@@ -2390,13 +2481,12 @@ fn pick_values(
 }
 
 /// The kinds of lines with their widths.
-const LINES: [(Property, Property); 6] = [
+const LINES: [(Property, Property); 5] = [
     (Property::BORDER_TOP_STYLE, Property::BORDER_TOP_WIDTH),
     (Property::BORDER_RIGHT_STYLE, Property::BORDER_RIGHT_WIDTH),
     (Property::BORDER_BOTTOM_STYLE, Property::BORDER_BOTTOM_WIDTH),
     (Property::BORDER_LEFT_STYLE, Property::BORDER_LEFT_WIDTH),
     (Property::OUTLINE_STYLE, Property::OUTLINE_WIDTH),
-    (Property::COLUMN_RULE_STYLE, Property::COLUMN_RULE_WIDTH),
 ];
 
 /// Returns what `display` becomes for boxes that must be blocks.
@@ -2439,6 +2529,40 @@ pub fn as_block(display: &Value) -> Value {
     word.into()
 }
 
+/// Returns what `display` becomes for a `-webkit-box` whose lines are
+/// clamped, which holds them as a block does.
+fn clamped_display(style: &Style) -> Option<Word> {
+    let flow = match style.word(Property::DISPLAY) {
+        Word::WEBKIT_BOX => Word::FLOW_ROOT,
+        Word::WEBKIT_INLINE_BOX => Word::INLINE_BLOCK,
+        _ => return None,
+    };
+    let is_down = style.word(Property::WEBKIT_BOX_ORIENT) == Word::VERTICAL;
+    let is_clamped = !style.get(Property::WEBKIT_LINE_CLAMP).is(Word::NONE);
+    (is_down && is_clamped).then_some(flow)
+}
+
+/// Gives a `-webkit-box` the values of a flex container that its own
+/// properties stand for, which are all it goes by.
+fn lay_legacy_box(style: &mut Style) {
+    let is_down = style.word(Property::WEBKIT_BOX_ORIENT) == Word::VERTICAL;
+    let is_reversed = style.word(Property::WEBKIT_BOX_DIRECTION) == Word::REVERSE;
+    let direction = match (is_down, is_reversed) {
+        (false, false) => Word::ROW,
+        (false, true) => Word::ROW_REVERSE,
+        (true, false) => Word::COLUMN,
+        (true, true) => Word::COLUMN_REVERSE,
+    };
+    let pack = match style.word(Property::WEBKIT_BOX_PACK) {
+        Word::JUSTIFY => Word::SPACE_BETWEEN,
+        other => other,
+    };
+    let align = style.word(Property::WEBKIT_BOX_ALIGN);
+    style.set(Property::FLEX_DIRECTION, direction.into());
+    style.set(Property::JUSTIFY_CONTENT, pack.into());
+    style.set(Property::ALIGN_ITEMS, align.into());
+}
+
 /// Changes values that depend on others of the same element.
 fn adjust(style: &mut Style, parent: &Style, is_root: bool, node: NodeRef, key: Option<PseudoKey>) {
     let initial = Style::initial();
@@ -2457,6 +2581,15 @@ fn adjust(style: &mut Style, parent: &Style, is_root: bool, node: NodeRef, key: 
     let is_out = matches!(position, Word::ABSOLUTE | Word::FIXED);
     if is_out && !style.get(Property::FLOAT).is(Word::NONE) {
         style.set(Property::FLOAT, Word::NONE.into());
+    }
+    if let Some(flow) = clamped_display(style) {
+        style.set(Property::DISPLAY, flow.into());
+    }
+    if matches!(
+        style.word(Property::DISPLAY),
+        Word::WEBKIT_BOX | Word::WEBKIT_INLINE_BOX
+    ) {
+        lay_legacy_box(style);
     }
     let is_floating = !style.get(Property::FLOAT).is(Word::NONE);
     let is_item = {

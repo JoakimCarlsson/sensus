@@ -1,6 +1,7 @@
 //! Lines: the text and boxes of a block one after the other, and where lines
 //! end.
 
+use crate::autospace;
 use crate::block::{Filling, Flow, Room, static_edge};
 use crate::engine::{Engine, Range, length};
 use crate::fonts::{FontSet, Used};
@@ -161,6 +162,33 @@ struct Spaces {
     wraps: bool,
 }
 
+/// Reports whether a character keeps a line from ending between it and a box
+/// that is laid out as a whole. The no-break space does not.
+fn is_glue(c: char) -> bool {
+    use unicode::LineClass::{GL, WJ, ZWJ};
+    c != '\u{a0}' && matches!(unicode::line_class(c), GL | WJ | ZWJ)
+}
+
+/// Reports whether a space at the end of a line sticks out of it: the space
+/// and the other separators of words that lines can end after.
+fn is_hanging_space(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\u{1680}'
+            | '\u{2000}'..='\u{2006}'
+            | '\u{2007}'..='\u{200a}'
+            | '\u{202f}'
+            | '\u{205f}'
+            | '\u{3000}'
+    )
+}
+
+/// Reports whether lines can end after a preserved space when spaces take up
+/// room: the tab and the separators that stick out, but not those that glue.
+fn is_breaking_space(c: char) -> bool {
+    c == '\t' || is_hanging_space(c) && !matches!(c, '\u{2007}' | '\u{202f}')
+}
+
 /// Reads how spaces of a text are treated.
 fn spaces_of(style: &Style) -> Spaces {
     let collapse = style.word(Property::WHITE_SPACE_COLLAPSE);
@@ -179,12 +207,12 @@ struct Transform {
     is_wide: bool,
     /// Whether small kana become usual ones.
     is_large_kana: bool,
-    /// Whether the language has its own way.
-    is_turkic: bool,
+    /// The language, if it is named by two letters.
+    language: [u8; 2],
 }
 
 /// Small kana with the usual ones.
-const KANA: [(char, char); 26] = [
+const KANA: [(char, char); 58] = [
     ('ぁ', 'あ'),
     ('ぃ', 'い'),
     ('ぅ', 'う'),
@@ -211,9 +239,69 @@ const KANA: [(char, char); 26] = [
     ('ヮ', 'ワ'),
     ('ㇰ', 'ク'),
     ('ㇱ', 'シ'),
+    ('ㇲ', 'ス'),
+    ('ㇳ', 'ト'),
+    ('ㇴ', 'ヌ'),
+    ('ㇵ', 'ハ'),
+    ('ㇶ', 'ヒ'),
+    ('ㇷ', 'フ'),
+    ('ㇸ', 'ヘ'),
+    ('ㇹ', 'ホ'),
+    ('ㇺ', 'ム'),
+    ('ㇻ', 'ラ'),
+    ('ㇼ', 'リ'),
+    ('ㇽ', 'ル'),
+    ('ㇾ', 'レ'),
+    ('ㇿ', 'ロ'),
+    ('ｧ', 'ｱ'),
+    ('ｨ', 'ｲ'),
+    ('ｩ', 'ｳ'),
+    ('ｪ', 'ｴ'),
+    ('ｫ', 'ｵ'),
+    ('ｬ', 'ﾔ'),
+    ('ｭ', 'ﾕ'),
+    ('ｮ', 'ﾖ'),
+    ('ｯ', 'ﾂ'),
+    ('\u{1b132}', 'こ'),
+    ('\u{1b150}', 'ゐ'),
+    ('\u{1b151}', 'ゑ'),
+    ('\u{1b152}', 'を'),
+    ('\u{1b155}', 'コ'),
+    ('\u{1b164}', 'ヰ'),
+    ('\u{1b165}', 'ヱ'),
+    ('\u{1b166}', 'ヲ'),
+    ('\u{1b167}', 'ン'),
 ];
 
+/// Writes a Greek letter as a large one, which has no accent. A diaeresis
+/// shows that an `ι` or `υ` after an accented vowel does not join it.
+fn greek_capital(c: char, before: Option<char>, out: &mut String) {
+    let after_accent = matches!(before, Some('ά' | 'έ' | 'ό' | 'ύ' | 'Ά' | 'Έ' | 'Ό' | 'Ύ'));
+    match c {
+        'ά' | 'Ά' => out.push('Α'),
+        'έ' | 'Έ' => out.push('Ε'),
+        'ή' | 'Ή' => out.push('Η'),
+        'ί' | 'Ί' => out.push('Ι'),
+        'ό' | 'Ό' => out.push('Ο'),
+        'ύ' | 'Ύ' => out.push('Υ'),
+        'ώ' | 'Ώ' => out.push('Ω'),
+        'ΐ' => out.push('Ϊ'),
+        'ΰ' => out.push('Ϋ'),
+        'ι' if after_accent => out.push('Ϊ'),
+        'υ' if after_accent => out.push('Ϋ'),
+        '\u{301}' | '\u{300}' | '\u{342}' | '\u{313}' | '\u{314}' => {}
+        _ => out.extend(c.to_uppercase()),
+    }
+}
+
 impl Transform {
+    /// Reports whether the text is in one of some languages.
+    fn is_in(&self, languages: &[&str]) -> bool {
+        languages
+            .iter()
+            .any(|language| language.as_bytes() == self.language)
+    }
+
     /// Reads what a style asks for.
     fn of(style: &Style, language: &str) -> Option<Transform> {
         let value = style.get(Property::TEXT_TRANSFORM);
@@ -225,7 +313,10 @@ impl Transform {
             case: Word::NONE,
             is_wide: false,
             is_large_kana: false,
-            is_turkic: matches!(language.split('-').next(), Some("tr" | "az")),
+            language: match language.as_bytes() {
+                [first, second] | [first, second, b'-', ..] => [*first, *second],
+                _ => [0; 2],
+            },
         };
         for word in words {
             match word {
@@ -237,17 +328,35 @@ impl Transform {
         Some(made)
     }
 
-    /// Writes a letter. `before` is the one before it in its word.
-    fn write(&self, c: char, before: Option<char>, after: Option<char>, out: &mut String) {
+    /// Writes a letter. `before` is what was remembered of the one before it in
+    /// its word, and what to remember of this one is returned.
+    fn write(&self, c: char, before: Option<char>, after: Option<char>, out: &mut String) -> char {
         let start = out.len();
+        let mut remembered = c;
         match self.case {
             Word::UPPERCASE => match c {
-                'i' if self.is_turkic => out.push('İ'),
+                'i' if self.is_in(&["tr", "az"]) => out.push('İ'),
+                '\u{307}' if self.is_in(&["lt"]) && matches!(before, Some('i' | 'j' | 'į')) => {}
+                _ if self.is_in(&["el"]) => greek_capital(c, before, out),
                 _ => out.extend(c.to_uppercase()),
             },
             Word::LOWERCASE => match c {
-                'I' if self.is_turkic => out.push('ı'),
-                'İ' if self.is_turkic => out.push('i'),
+                'I' if self.is_in(&["tr", "az"]) => out.push('ı'),
+                'İ' if self.is_in(&["tr", "az"]) => out.push('i'),
+                'Ì' | 'Í' | 'Ĩ' if self.is_in(&["lt"]) => {
+                    out.push_str("i\u{307}");
+                    out.push(match c {
+                        'Ì' => '\u{300}',
+                        'Í' => '\u{301}',
+                        _ => '\u{303}',
+                    });
+                }
+                'I' | 'J' | 'Į'
+                    if self.is_in(&["lt"]) && matches!(after, Some('\u{300}'..='\u{315}')) =>
+                {
+                    out.extend(c.to_lowercase());
+                    out.push('\u{307}');
+                }
                 'Σ' => {
                     let is_letter = |c: Option<char>| c.is_some_and(char::is_alphabetic);
                     out.push(if is_letter(before) && !is_letter(after) {
@@ -261,21 +370,26 @@ impl Transform {
             Word::CAPITALIZE => {
                 let is_inside = before.is_some_and(|c| {
                     c.is_alphanumeric()
-                        || matches!(c, '\'' | '’' | '\u{ad}')
+                        || matches!(c, '\'' | '’' | '·' | '\u{ad}' | 'Ĳ')
                         || unicode::category(c).is_mark()
                 });
-                if is_inside {
+                if before == Some('Ĳ') && matches!(c, 'j' | 'J') {
+                    out.push('J');
+                } else if is_inside || unicode::category(c) == unicode::Category::OtherSymbol {
                     out.push(c);
-                } else if c == 'i' && self.is_turkic {
+                } else if c == 'i' && self.is_in(&["tr", "az"]) {
                     out.push('İ');
                 } else {
+                    if matches!(c, 'i' | 'I') && self.is_in(&["nl"]) {
+                        remembered = 'Ĳ';
+                    }
                     out.extend(title(c));
                 }
             }
             _ => out.push(c),
         }
         if !self.is_wide && !self.is_large_kana {
-            return;
+            return remembered;
         }
         let made: String = out[start..]
             .chars()
@@ -287,12 +401,59 @@ impl Transform {
                         char::from_u32(c as u32 + 0xfee0).unwrap_or(c)
                     }
                     (_, ' ') if self.is_wide => '\u{3000}',
+                    _ if self.is_wide => widen(c),
                     _ => c,
                 }
             })
             .collect();
         out.replace_range(start.., &made);
+        remembered
     }
+}
+
+/// Returns the wide form of a sign or of a half-width kana.
+fn widen(c: char) -> char {
+    const KANA_WIDE: &str = "。「」、・ヲァィゥェォャュョッーアイウエオカキクケコサシスセソ\
+        タチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン゛゜";
+    let made = match c {
+        '\u{2985}' => Some('\u{ff5f}'),
+        '\u{2986}' => Some('\u{ff60}'),
+        '¢' => Some('￠'),
+        '£' => Some('￡'),
+        '¬' => Some('￢'),
+        '¯' => Some('￣'),
+        '¦' => Some('￤'),
+        '¥' => Some('￥'),
+        '₩' => Some('￦'),
+        '\u{ff61}'..='\u{ff9f}' => KANA_WIDE.chars().nth(c as usize - 0xff61),
+        _ => None,
+    };
+    made.unwrap_or(c)
+}
+
+/// Returns the italic letter that stands for one alone in a formula.
+fn math_italic(c: char) -> char {
+    let code = u32::from(c);
+    let made = match c {
+        'h' => 0x210e,
+        'A'..='Z' => 0x1d434 + code - 0x41,
+        'a'..='z' => 0x1d44e + code - 0x61,
+        'ı' => 0x1d6a4,
+        'ȷ' => 0x1d6a5,
+        '\u{391}'..='\u{3a1}' | '\u{3a3}'..='\u{3a9}' => 0x1d6e2 + code - 0x391,
+        'ϴ' => 0x1d6f3,
+        '∇' => 0x1d6fb,
+        'α'..='ω' => 0x1d6fc + code - 0x3b1,
+        '∂' => 0x1d715,
+        'ϵ' => 0x1d716,
+        'ϑ' => 0x1d717,
+        'ϰ' => 0x1d718,
+        'ϕ' => 0x1d719,
+        'ϱ' => 0x1d71a,
+        'ϖ' => 0x1d71b,
+        _ => code,
+    };
+    char::from_u32(made).unwrap_or(c)
 }
 
 /// Returns a letter as it is at the start of a title.
@@ -503,7 +664,8 @@ impl Collector<'_, '_> {
                     if has_break && self.joins_lines(&text[end..]) {
                         continue;
                     }
-                    self.made.text.push(' ');
+                    let is_wide = transform.is_some_and(|transform| transform.is_wide);
+                    self.made.text.push(if is_wide { '\u{3000}' } else { ' ' });
                     self.origin(node, from, first + at);
                     self.after_space = true;
                     self.last_letter = None;
@@ -531,10 +693,20 @@ impl Collector<'_, '_> {
                 }
                 _ => {
                     match transform {
+                        Some(transform) if transform.case == Word::MATH_AUTO => {
+                            let is_alone = text.len() == c.len_utf8();
+                            self.made
+                                .text
+                                .push(if is_alone { math_italic(c) } else { c });
+                        }
                         Some(transform) => {
                             let after = chars.peek().map(|(_, c)| *c);
                             let before = self.last_letter;
-                            transform.write(c, before, after, &mut self.made.text);
+                            let last = transform.write(c, before, after, &mut self.made.text);
+                            self.origin(node, from, first + at);
+                            self.after_space = false;
+                            self.last_letter = (c != ' ').then_some(last);
+                            continue;
                         }
                         None => self.made.text.push(c),
                     }
@@ -752,6 +924,14 @@ impl Engine<'_> {
         }
         self.find_breaks(id, &mut made);
         let axes = self.axes(id);
+        let unspaced: Vec<usize> = (0..made.items.len())
+            .filter(|at| {
+                let style = self.style(made.items[*at].id);
+                matches!(made.items[*at].kind, ItemKind::Text(_))
+                    && (direction_of(style, axes, 0) == Direction::DownUpright
+                        || style.word(Property::TEXT_COMBINE_UPRIGHT) != Word::NONE)
+            })
+            .collect();
         for at in 0..made.items.len() {
             let item = &made.items[at];
             if !matches!(item.kind, ItemKind::Text(_)) {
@@ -767,7 +947,18 @@ impl Engine<'_> {
             let direction = direction_of(style, axes, item.level);
             let set = self.book.set(style);
             let spacing = spacing_of(style, &set);
-            let shaped = set.shape(text, &languages.1, direction, spacing);
+            let mut shaped = set.shape(text, &languages.1, direction, spacing);
+            if style.word(Property::TEXT_AUTOSPACE) == Word::NORMAL && !unspaced.contains(&at) {
+                let (start, end) = (item.start as usize, item.end as usize);
+                let places = autospace::places(&made.text, start, end, |at| {
+                    unspaced.iter().any(|other| {
+                        let other = &made.items[*other];
+                        (other.start as usize..other.end as usize).contains(&at)
+                    })
+                });
+                let amount = style.font_size() as f32 / 8.0;
+                autospace::apply(&mut shaped, &places, amount, direction == Direction::Left);
+            }
             let run = Run::new(shaped, &set.first());
             made.items[at].kind = ItemKind::Text(Rc::new(run));
         }
@@ -868,14 +1059,14 @@ impl Engine<'_> {
                         }
                     }
                     if style.word(Property::WHITE_SPACE_COLLAPSE) == Word::BREAK_SPACES {
-                        for (at, _) in made.text[start..end].match_indices(' ') {
-                            breaks[start + at + 1] = true;
+                        for (at, space) in made.text[start..end].match_indices(is_breaking_space) {
+                            breaks[start + at + space.len()] = true;
                         }
                     }
                 }
                 ItemKind::Atom => {
-                    breaks[start] = true;
-                    breaks[end] = true;
+                    breaks[start] = !made.text[..start].ends_with(is_glue);
+                    breaks[end] = !made.text[end..].starts_with(is_glue);
                 }
                 _ => {}
             }
@@ -904,11 +1095,15 @@ impl Engine<'_> {
         made.breaks = breaks;
     }
 
-    /// Returns the height of a line of a style.
+    /// Returns the height of a line of a style. Lines of letters with notes
+    /// and of the notes are as high as the letters of the first font.
     pub fn line_height(&self, style: &Style, id: BoxId) -> Len {
-        let _ = id;
         match style.line_height() {
             Some(height) => Len::px(height),
+            None if style.word(Property::LINE_HEIGHT) == Word::RUBY_TEXT => {
+                let set = self.book.set(self.style(id));
+                Len::px(f64::from(set.first().ascent) + f64::from(set.first().descent))
+            }
             None => Len::px(self.book.set(self.style(id)).sizes().line),
         }
     }
@@ -962,11 +1157,14 @@ impl Engine<'_> {
                         }
                         let part = &text[from as usize..to as usize];
                         let trimmed = if spaces.collapses {
-                            part.trim_end_matches(' ').len()
-                        } else if spaces.wraps {
+                            part.trim_end_matches(is_hanging_space).len()
+                        } else if !spaces.wraps {
+                            part.len()
+                        } else if style.word(Property::WHITE_SPACE_COLLAPSE) == Word::BREAK_SPACES {
                             part.trim_end_matches([' ', '\t']).len()
                         } else {
-                            part.len()
+                            part.trim_end_matches(|c| c == '\t' || is_hanging_space(c))
+                                .len()
                         } as u32;
                         let width = Len::above(run.width(from, to));
                         let tail = width - Len::above(run.width(from, from + trimmed));
@@ -999,11 +1197,19 @@ impl Engine<'_> {
                     }
                 }
                 ItemKind::Tab => {
-                    let stop = self.tab_stop(item.id);
-                    if stop > Len::ZERO {
-                        let next = Len((line.0 / stop.0 + 1) * stop.0);
-                        word += next - line;
+                    if let Some(next) = self.next_tab(item.id, line) {
+                        let advance = next - line;
+                        word += advance;
                         line = next;
+                        let style = self.style(item.id);
+                        if style.word(Property::WHITE_SPACE_COLLAPSE) != Word::BREAK_SPACES {
+                            trailing.0 += advance;
+                        }
+                        if spaces_of(style).wraps && is_break(item.end) {
+                            range.min = range.min.max(word - trailing.0);
+                            word = Len::ZERO;
+                            trailing.0 = Len::ZERO;
+                        }
                     }
                 }
                 ItemKind::Newline => {
@@ -1069,16 +1275,35 @@ impl Engine<'_> {
         margins + frame.border + frame.padding
     }
 
-    /// Returns how far tabs are apart.
+    /// Returns where a tab at a place in a line ends: the next tab stop, or
+    /// the one after it when that is less than half a `0` away. Nothing when
+    /// tab stops are not apart.
+    fn next_tab(&self, id: BoxId, at: Len) -> Option<Len> {
+        let stop = self.tab_stop(id);
+        (stop > Len::ZERO).then(|| {
+            let next = Len((at.0 / stop.0 + 1) * stop.0);
+            let set = self.book.set(self.style(id));
+            let zero = set.find('0', "", false);
+            let width = zero.font.width(zero.font.glyph('0')) * zero.scale();
+            let least = Len::px(f64::from(width) / 2.0);
+            if next - at < least { next + stop } else { next }
+        })
+    }
+
+    /// Returns how far tabs are apart. A count of spaces is of those of the
+    /// block around the text.
     fn tab_stop(&self, id: BoxId) -> Len {
-        let style = self.style(id);
-        match style.get(Property::TAB_SIZE) {
+        let mut block = id;
+        while matches!(self.tree[block].kind, Kind::Text(_) | Kind::Inline) {
+            block = self.tree[block].parent;
+        }
+        let style = self.style(block);
+        match self.style(id).get(Property::TAB_SIZE) {
             Value::Number(count) => {
                 let set = self.book.set(style);
-                let first = set.first();
-                let glyph = first.font.glyph(' ');
                 let spacing = spacing_of(style, &set);
-                let width = first.font.width(glyph) * first.scale();
+                let space = set.shape(" ", "", Direction::Right, Spacing::default());
+                let width = space.width;
                 Len::px((f64::from(width + spacing.letter + spacing.word)) * count)
             }
             value => length(value, None).unwrap_or_default(),
@@ -1140,7 +1365,7 @@ impl Engine<'_> {
                             || spaces.wraps
                                 && style.word(Property::WHITE_SPACE_COLLAPSE) != Word::BREAK_SPACES;
                         let shown = if hangs {
-                            text.trim_end_matches(' ').len()
+                            text.trim_end_matches(is_hanging_space).len()
                         } else {
                             text.len()
                         } as u32;
@@ -1222,21 +1447,31 @@ impl Engine<'_> {
                     }
                 }
                 ItemKind::Tab => {
-                    let stop = self.tab_stop(item.id);
-                    if stop > Len::ZERO {
-                        let next = Len((width.0 / stop.0 + 1) * stop.0);
+                    if let Some(next) = self.next_tab(item.id, width) {
                         part.width = next - width;
                     }
-                    if width + part.width > limits.width
-                        && candidate.is_some()
-                        && spaces_of(self.style(item.id)).wraps
-                    {
+                    let style = self.style(item.id);
+                    let wraps = spaces_of(style).wraps;
+                    let hangs =
+                        wraps && style.word(Property::WHITE_SPACE_COLLAPSE) != Word::BREAK_SPACES;
+                    if width + part.width > limits.width && candidate.is_some() && wraps && !hangs {
                         is_full = true;
                         break;
                     }
                     width += part.width;
                     has_content = true;
                     line.items.push(part);
+                    if wraps && paragraph.breaks[item.end as usize] {
+                        cursor.item += 1;
+                        cursor.at = 0;
+                        candidate = Some(Candidate {
+                            count: line.items.len(),
+                            last: line.items.last().cloned(),
+                            cursor: cursor.clone(),
+                            width,
+                        });
+                        cursor.item -= 1;
+                    }
                 }
                 ItemKind::Newline => {
                     if width - self.tail(paragraph, &line) > limits.width && candidate.is_some() {
@@ -1340,7 +1575,7 @@ impl Engine<'_> {
         if is_full {
             line.is_last = false;
             if let Some(candidate) = candidate
-                && (line.items.len() > candidate.count || width != candidate.width)
+                && (is_full || line.items.len() > candidate.count || width != candidate.width)
             {
                 line.items.truncate(candidate.count);
                 if let (Some(last), Some(own)) = (line.items.last_mut(), candidate.last) {
@@ -1410,9 +1645,21 @@ impl Engine<'_> {
         for part in line.items.iter().rev() {
             let item = &paragraph.items[part.item];
             match &item.kind {
+                ItemKind::Tab
+                    if self.style(item.id).word(Property::WHITE_SPACE_COLLAPSE)
+                        != Word::BREAK_SPACES =>
+                {
+                    tail += part.width;
+                }
                 ItemKind::Text(run) => {
                     let text = &paragraph.text[part.start as usize..part.end as usize];
-                    let shown = text.trim_end_matches(' ').len() as u32;
+                    let style = self.style(item.id);
+                    let shown = if style.word(Property::WHITE_SPACE_COLLAPSE) == Word::BREAK_SPACES
+                    {
+                        text.trim_end_matches(' ').len()
+                    } else {
+                        text.trim_end_matches(is_hanging_space).len()
+                    } as u32;
                     let from = part.start - item.start;
                     tail += part.width - Len::above(run.width(from, from + shown));
                     if shown > 0 {
@@ -1438,26 +1685,38 @@ impl Engine<'_> {
                     let spaces = spaces_of(style);
                     let text = &paragraph.text[part.start as usize..part.end as usize];
                     let shown = text.trim_end_matches(' ').len() as u32;
+                    let bare = text.trim_end_matches(is_hanging_space).len() as u32;
                     let from = part.start - item.start;
                     let new = Len::above(run.width(from, from + shown));
+                    let others = new - Len::above(run.width(from, from + bare));
                     if part.has_hyphen {
                         break;
                     }
                     if spaces.collapses {
                         removed += part.width - new;
+                        hanging += others;
                         part.width = new;
                         part.end = part.start + shown;
                     } else if spaces.wraps
                         && style.word(Property::WHITE_SPACE_COLLAPSE) != Word::BREAK_SPACES
                         && is_wrapped
                     {
-                        hanging += part.width - new;
+                        hanging += part.width - new + others;
                     }
-                    if shown > 0 {
+                    if bare > 0 {
                         break;
                     }
                 }
                 ItemKind::Newline => {}
+                ItemKind::Tab => {
+                    let style = self.style(item.id);
+                    let wraps = spaces_of(style).wraps;
+                    let is_kept = style.word(Property::WHITE_SPACE_COLLAPSE) == Word::BREAK_SPACES;
+                    if !wraps || is_kept || !is_wrapped {
+                        break;
+                    }
+                    hanging += part.width;
+                }
                 _ if part.width == Len::ZERO && part.fragment.is_none() => {}
                 _ => break,
             }
@@ -1505,6 +1764,67 @@ impl Engine<'_> {
             }
         });
         best.min(text.len() as u32)
+    }
+
+    /// Returns how much narrower than its block the lines up to the next
+    /// forced break are made so that all are about equally long without there
+    /// being more of them. Texts of more than six lines stay as they are, as do
+    /// those with more lines than are shown and those that would stick out or
+    /// break inside words. `from` is where the first of the lines starts.
+    fn balancing_shrink(
+        &self,
+        paragraph: &Paragraph,
+        from: &Cursor,
+        axes: Axes,
+        room: &Room,
+        indent: Len,
+        clamp: Option<usize>,
+    ) -> Len {
+        const MOST: usize = 6;
+        let count = |width: Len| {
+            let mut cursor = from.clone();
+            let (mut lines, mut is_over) = (0, false);
+            while cursor.item < paragraph.items.len() && lines <= MOST {
+                let is_first = lines == 0 && from.item == 0 && from.at == 0;
+                let own_indent = if is_first { indent } else { Len::ZERO };
+                let mut float = |_, _, _| None;
+                let mut limits = Limits {
+                    width,
+                    room: *room,
+                    float: &mut float,
+                };
+                let (line, next) =
+                    self.fill_line(paragraph, &cursor, axes, own_indent, &mut limits);
+                lines += usize::from(!line.is_empty);
+                is_over |= line.width > width || next.at > 0 && !paragraph.breaks[next.at as usize];
+                if next.item == cursor.item && next.at == cursor.at {
+                    cursor.item += 1;
+                    cursor.at = 0;
+                } else {
+                    cursor = next;
+                }
+                if line.is_last {
+                    break;
+                }
+            }
+            (lines, is_over)
+        };
+        let (lines, is_over) = count(room.width);
+        let most = clamp.map_or(MOST, |clamp| clamp.min(MOST));
+        if !(2..=most).contains(&lines) || is_over {
+            return Len::ZERO;
+        }
+        let (mut narrow, mut wide) = (Len::ZERO, room.width);
+        while wide - narrow > Len::px(1.0) {
+            let middle = narrow + (wide - narrow).half();
+            let (made, is_over) = count(middle);
+            if made > lines || is_over {
+                narrow = middle;
+            } else {
+                wide = middle;
+            }
+        }
+        room.width - wide
     }
 
     /// Lays out the lines of a block. On pages, no fewer lines than the block
@@ -1567,7 +1887,16 @@ impl Engine<'_> {
         let mut is_first = true;
         let mut after_break = true;
         let mut placed: Vec<BoxId> = Vec::new();
+        let is_balanced = style.word(Property::TEXT_WRAP_STYLE) == Word::BALANCE;
+        let clamp = match style.get(Property::WEBKIT_LINE_CLAMP) {
+            Value::Number(lines) => Some(*lines as usize),
+            _ => None,
+        };
+        let mut shrink = Len::ZERO;
         while cursor.item < usual.items.len() {
+            if is_balanced && after_break && !flow.has_floats() {
+                shrink = self.balancing_shrink(&usual, &cursor, axes, room, indent, clamp);
+            }
             let styled = first.as_ref().filter(|_| is_first);
             let paragraph = styled.unwrap_or(&usual);
             self.is_first.set(styled.is_some());
@@ -1581,7 +1910,7 @@ impl Engine<'_> {
             let (line, next, made) = loop {
                 tries += 1;
                 later.clear();
-                let bounds = flow.room(start, start + height, left, right);
+                let bounds = flow.line_room(start, start + height, left, right);
                 let now = std::cell::Cell::new(bounds);
                 let mut float = |child: BoxId, width: Len, has_content: bool| {
                     if placed.contains(&child) {
@@ -1602,12 +1931,12 @@ impl Engine<'_> {
                         flow.start_of_float(start)
                     };
                     self.fill_float(child, axes, room, place, flow, filling);
-                    let bounds = flow.room(start, start + height, left, right);
+                    let bounds = flow.line_room(start, start + height, left, right);
                     now.set(bounds);
                     Some(bounds.1 - bounds.0)
                 };
                 let mut limits = Limits {
-                    width: bounds.1 - bounds.0,
+                    width: bounds.1 - bounds.0 - shrink,
                     room: *room,
                     float: &mut float,
                 };
@@ -1619,7 +1948,7 @@ impl Engine<'_> {
                 if is_narrow
                     && is_over
                     && !line.is_empty
-                    && let Some(lower) = flow.next_room(start)
+                    && let Some(lower) = flow.next_line_room(start)
                 {
                     start = lower;
                     height = Len::ZERO;
@@ -1627,8 +1956,9 @@ impl Engine<'_> {
                 }
                 let made = self.make_line(id, paragraph, &line, own_indent, bounds, room);
                 let own = made.fragment.logical(axes).block;
-                if flow.has_floats() && !line.is_empty && own > height && tries < 50 {
-                    let checked = flow.room(start, start + own, left, right);
+                let is_other = own > height || own < height && flow.is_beside_shape(start);
+                if flow.has_floats() && !line.is_empty && is_other && tries < 50 {
+                    let checked = flow.line_room(start, start + own, left, right);
                     if checked != bounds {
                         height = own;
                         continue;
@@ -1649,7 +1979,7 @@ impl Engine<'_> {
                 let start = flow.start_of_float(flow.next());
                 filling.add(made.left, start, made.fragment, false);
             } else {
-                let height = made.fragment.logical(axes).block;
+                let mut height = made.fragment.logical(axes).block;
                 let shift = start - flow.next();
                 flow.commit();
                 flow.cursor += shift;
@@ -1658,7 +1988,20 @@ impl Engine<'_> {
                 }
                 flow.make_room(height);
                 tops.push(flow.cursor);
-                filling.add(made.left, flow.cursor, made.fragment, true);
+                let baseline = made.fragment.baseline.unwrap_or_default();
+                let following =
+                    next.item + usize::from(next.item == cursor.item && next.at == cursor.at);
+                let mut top = flow.cursor;
+                if is_first {
+                    let cut = self.text_box_trim(id, baseline, false, styled.is_some());
+                    top = top - cut;
+                    height = height - cut;
+                }
+                if following >= usual.items.len() {
+                    let below = made.fragment.logical(axes).block - baseline;
+                    height = height - self.text_box_trim(id, below, true, styled.is_some());
+                }
+                filling.add(made.left, top, made.fragment, true);
                 flow.cursor += height;
                 is_first = false;
             }

@@ -42,6 +42,15 @@ impl Natural {
             ratio: (width > 0.0 && height > 0.0).then(|| width / height),
         }
     }
+
+    /// Returns the size made `by` times as large, as `zoom` does.
+    pub fn times(self, by: f64) -> Natural {
+        Natural {
+            width: self.width.map(|width| width * by),
+            height: self.height.map(|height| height * by),
+            ratio: self.ratio,
+        }
+    }
 }
 
 /// What a control shows.
@@ -127,6 +136,16 @@ pub trait Page {
 
     /// Returns the picture at an address.
     fn picture(&self, node: Option<NodeRef>, address: &str) -> Option<Picture>;
+
+    /// Returns the pixels of the picture or gradient a value of a style stands
+    /// for, drawn for a box of a size if it has no pixels of its own.
+    fn drawn_picture(
+        &self,
+        node: Option<NodeRef>,
+        value: &Value,
+        style: &Style,
+        size: (u32, u32),
+    ) -> Option<Arc<Surface>>;
 
     /// Returns the fonts.
     fn book(&self) -> Rc<Book>;
@@ -279,6 +298,8 @@ pub mod flag {
     pub const HIDES: u32 = 1 << 23;
     /// It is painted as a whole because that may change soon.
     pub const WILL_STACK: u32 = 1 << 24;
+    /// It is letters with their note between letters.
+    pub const RUBY_COLUMN: u32 = 1 << 25;
 }
 
 /// A box.
@@ -463,6 +484,7 @@ fn read_display(value: &Value) -> Display {
             }
             Word::RUBY if !has_outer => (Outer::Inline, Word::RUBY),
             Word::RUBY_TEXT | Word::RUBY_BASE => (Outer::Inline, word),
+            Word::RUBY_BASE_CONTAINER | Word::RUBY_TEXT_CONTAINER => (Outer::Inline, Word::FLOW),
             Word::MATH if !has_outer => (Outer::Inline, Word::FLOW_ROOT),
             Word::MATH => (display.outer, Word::FLOW_ROOT),
             Word::WEBKIT_BOX => (Outer::Block, Word::FLEX),
@@ -500,6 +522,7 @@ pub fn is_transformed(style: &Style) -> bool {
     ]
     .into_iter()
     .any(|property| has(style, property, Word::NONE))
+        || crate::motion::is_moved(style)
 }
 
 /// Reports whether a kind of containment is asked for.
@@ -891,11 +914,27 @@ impl Builder<'_> {
         let is_inline = display.outer == Outer::Inline;
         let is_out = matches!(style.word(Property::POSITION), Word::ABSOLUTE | Word::FIXED);
         let floats = has(style, Property::FLOAT, Word::NONE);
-        let around = &self.tree[parent].kind;
+        let is_block_ruby = read_display(self.tree[parent].style.get(Property::DISPLAY)).inner
+            == Word::RUBY
+            && matches!(self.tree[parent].kind, Kind::Block);
+        let around = if is_block_ruby {
+            &Kind::Ruby
+        } else {
+            &self.tree[parent].kind
+        };
         let is_item = matches!(around, Kind::Flex | Kind::Grid);
         let mut display = display;
         let mut style = style.clone();
-        if (is_item || is_out || floats) && display.outer != Outer::Block {
+        let is_inlinized = matches!(around, Kind::Ruby | Kind::RubyText)
+            && display.outer == Outer::Block
+            && !is_out
+            && !floats;
+        if is_inlinized {
+            let mut own = (*style).clone();
+            own.set(Property::DISPLAY, Word::INLINE_BLOCK.into());
+            display = read_display(own.get(Property::DISPLAY));
+            style = Rc::new(own);
+        } else if (is_item || is_out || floats) && display.outer != Outer::Block {
             let mut own = (*style).clone();
             own.set(Property::DISPLAY, as_block(own.get(Property::DISPLAY)));
             display = read_display(own.get(Property::DISPLAY));
@@ -913,8 +952,8 @@ impl Builder<'_> {
             flags |= flag::ITEM;
         }
         let kind = match content {
-            Content::Replaced(natural) => Kind::Replaced(*natural),
-            Content::Shapes(natural) => Kind::Shapes(*natural),
+            Content::Replaced(natural) => Kind::Replaced(natural.times(style.zoom)),
+            Content::Shapes(natural) => Kind::Shapes(natural.times(style.zoom)),
             Content::Break => Kind::Break,
             Content::WordBreak => Kind::WordBreak,
             Content::Control(control) if !matches!(**control, Control::Button) => {
@@ -1180,7 +1219,7 @@ impl Builder<'_> {
         own.set(Property::CONTENT, image.clone());
         self.add(
             parent,
-            Kind::Replaced(natural),
+            Kind::Replaced(natural.times(own.zoom)),
             Rc::new(own),
             flag::INLINE | flag::ANONYMOUS,
         );
@@ -1590,9 +1629,16 @@ impl Builder<'_> {
                 self.tree[id].children = columns;
             }
             Kind::Column => self.tree[id].children.clear(),
-            Kind::Inline | Kind::Ruby | Kind::RubyText => self.wrap_table_parts(id, true),
+            Kind::Inline | Kind::RubyText => self.wrap_table_parts(id, true),
+            Kind::Ruby => {
+                self.wrap_table_parts(id, true);
+                self.settle_ruby(id);
+            }
             Kind::Block | Kind::Cell | Kind::Caption => {
                 self.wrap_table_parts(id, false);
+                if read_display(self.tree[id].style.get(Property::DISPLAY)).inner == Word::RUBY {
+                    self.settle_ruby(id);
+                }
                 self.settle_block(id);
             }
             _ => {}
@@ -1641,6 +1687,109 @@ impl Builder<'_> {
         }
         self.tree[id].children = moved;
         id
+    }
+
+    /// Puts each run of letters in a ruby and the note that follows it into a
+    /// box of their own between letters, the note above or below them. What
+    /// floats among them floats before that box instead.
+    fn settle_ruby(&mut self, id: BoxId) {
+        let mut start = 0;
+        let mut at = 0;
+        while at < self.tree[id].children.len() {
+            let note = self.tree[id].children[at];
+            if matches!(self.tree[note].kind, Kind::RubyText) {
+                let mut floats = Vec::new();
+                for child in self.tree[id].children[start..=at].to_vec() {
+                    self.take_floats(child, &mut floats);
+                }
+                for float in &floats {
+                    self.tree[*float].parent = id;
+                }
+                let count = floats.len();
+                self.tree[id].children.splice(start..start, floats);
+                start += count;
+                at += count;
+                self.ruby_column(id, start..at + 1);
+                at = start;
+                start += 1;
+            }
+            at += 1;
+        }
+    }
+
+    /// Removes the boxes that float from a box and the inline boxes in it, and
+    /// adds them to a list.
+    fn take_floats(&mut self, id: BoxId, floats: &mut Vec<BoxId>) {
+        for child in self.tree[id].children.clone() {
+            if self.tree[child].is(flag::FLOATS) {
+                self.tree[id].children.retain(|other| *other != child);
+                floats.push(child);
+            } else if matches!(self.tree[child].kind, Kind::Inline) {
+                self.take_floats(child, floats);
+            }
+        }
+    }
+    /// ruby. The letters have lines of the usual height, so that the note sits
+    /// on them.
+    fn ruby_column(&mut self, ruby: BoxId, range: std::ops::Range<usize>) {
+        let letters = range.len() - 1;
+        let flags = flag::INLINE | flag::CONTEXT | flag::RUBY_COLUMN;
+        let column = self.wrap(ruby, range, Kind::Block, Word::INLINE_BLOCK, flags);
+        let mut style = (*self.tree[column].style).clone();
+        let side = if style.word(Property::RUBY_ALIGN) == Word::START {
+            Word::START
+        } else {
+            Word::CENTER
+        };
+        style.set(Property::TEXT_ALIGN, side.into());
+        style.set(Property::TEXT_INDENT, css::Value::Size(0.0, css::Unit::Px));
+        self.tree[column].style = Rc::new(style);
+        let note = self.tree[column].children[letters];
+        let mut style = (*self.tree[note].style).clone();
+        style.set(Property::DISPLAY, Word::BLOCK.into());
+        style.set(Property::TEXT_ALIGN, side.into());
+        style.set(Property::CONTAIN, Word::NONE.into());
+        self.tree[note].style = Rc::new(style);
+        self.tree[note].kind = Kind::Block;
+        self.tree[note].flags &= !flag::INLINE;
+        self.tree[note].flags |= flag::CONTEXT;
+        self.hug_letters(note, false);
+        self.settle(note);
+        let around = self.tree[column].style.clone();
+        let is_under = around
+            .get(Property::RUBY_POSITION)
+            .items()
+            .iter()
+            .any(|item| item.is(Word::UNDER));
+        let note_first = is_under == (around.word(Property::WRITING_MODE) == Word::VERTICAL_LR);
+        if letters > 0 {
+            let base = self.wrap(column, 0..letters, Kind::Block, Word::BLOCK, 0);
+            self.hug_letters(base, true);
+            self.settle(base);
+            if note_first {
+                self.tree[column].children.swap(0, 1);
+            }
+        }
+        self.settle(column);
+    }
+
+    /// Makes the lines of a box in a ruby and of what is in it as high as their
+    /// letters. A height a note was given itself is kept unless `always`.
+    fn hug_letters(&mut self, id: BoxId, always: bool) {
+        let own = &self.tree[id].style;
+        if always || own.word(Property::LINE_HEIGHT) == Word::NORMAL {
+            let mut style = (**own).clone();
+            style.set(Property::LINE_HEIGHT, Word::RUBY_TEXT.into());
+            self.tree[id].style = Rc::new(style);
+        }
+        for child in self.tree[id].children.clone() {
+            if matches!(
+                self.tree[child].kind,
+                Kind::Text(_) | Kind::Inline | Kind::Ruby
+            ) {
+                self.hug_letters(child, always);
+            }
+        }
     }
 
     /// Decides whether a block has lines or blocks, and puts lines between

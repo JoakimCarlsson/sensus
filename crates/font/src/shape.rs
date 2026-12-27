@@ -539,11 +539,13 @@ impl Shaping<'_> {
         true
     }
 
-    /// Adds a glyph.
+    /// Adds a glyph. Control characters other than tabs and line ends show as
+    /// the glyph of a missing character, whatever the font has for them.
     fn push(&mut self, id: u16, c: char, cluster: u32) {
         let is_hidden = !c.is_ascii() && is_ignorable(c);
+        let is_shown_control = c.is_control() && !matches!(c, '\t' | '\n' | '\r');
         let mut item = Item {
-            id,
+            id: if is_shown_control { 0 } else { id },
             c,
             cluster,
             mask: ALL,

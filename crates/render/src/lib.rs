@@ -4,6 +4,7 @@ mod border;
 mod change;
 mod control;
 mod decor;
+mod gaps;
 pub mod gradient;
 mod outline;
 mod painter;

@@ -842,8 +842,11 @@ fn descriptor(web: &Web, this: Obj, name: &str) -> Result {
 /// Changes a descriptor of the rule of an object.
 fn set_descriptor(web: &Web, this: Obj, name: &str, value: Value) -> Result {
     let text = web.string(value).trim().to_owned();
-    if let Some(list) = descriptors_of(&rule(&this).rule)
+    let own = rule(&this);
+    if let Some(list) = descriptors_of(&own.rule)
         && !text.is_empty()
+        && (!matches!(own.rule.kind, RuleKind::CounterStyle(..))
+            || css::counter::may_set(&list.borrow(), name, &text))
     {
         let mut list = list.borrow_mut();
         match list.iter_mut().find(|(known, _)| **known == *name) {

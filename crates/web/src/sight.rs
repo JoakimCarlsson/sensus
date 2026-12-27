@@ -347,7 +347,7 @@ impl Web {
     /// Returns the frame a document is in.
     fn frame_around(&self, document: NodeRef) -> Option<NodeRef> {
         let scope = self.scope_of(self.global_for(document)?)?;
-        scope.window.as_ref()?.frame.get()
+        scope.window.as_ref()?.shown_frame()
     }
 
     /// Returns the rectangle elements come into view of in an element.

@@ -59,6 +59,12 @@ pub struct Style {
     pub custom: Rc<Custom>,
     /// `display` before it was changed because of `position` or `float`.
     pub original_display: Word,
+    /// How many times as large as written the lengths of the element are:
+    /// its own `zoom` times those of the elements around it.
+    pub zoom: f64,
+    /// The styles the element would have with each rule of `@position-try`
+    /// that `position-try-fallbacks` names, by name.
+    pub tried: Option<Rc<[(Atom, Style)]>>,
 }
 
 /// The sizes of the letters of a font.
@@ -77,6 +83,17 @@ pub struct FontSizes {
 }
 
 impl FontSizes {
+    /// Returns the sizes made `by` times as large.
+    pub fn times(self, by: f64) -> FontSizes {
+        FontSizes {
+            ex: self.ex * by,
+            ch: self.ch * by,
+            cap: self.cap * by,
+            ic: self.ic * by,
+            line: self.line * by,
+        }
+    }
+
     /// Guesses the sizes from that of the font.
     pub fn guess(size: f64) -> FontSizes {
         FontSizes {
@@ -112,6 +129,8 @@ pub struct Basis<'a> {
     pub is_dark: bool,
     /// Whether lines are vertical.
     pub is_vertical: bool,
+    /// How many times as large as written lengths are.
+    pub zoom: f64,
 }
 
 thread_local! {
@@ -138,6 +157,7 @@ impl Style {
             device: &device,
             is_dark: false,
             is_vertical: false,
+            zoom: 1.0,
         };
         let groups = std::array::from_fn(|group| {
             let numbers = BOUNDS[group]..BOUNDS[group + 1];
@@ -159,6 +179,8 @@ impl Style {
             groups,
             custom: Rc::default(),
             original_display: Word::INLINE,
+            zoom: 1.0,
+            tried: None,
         }
     }
 
@@ -215,6 +237,8 @@ impl Style {
             }),
             custom: parent.custom.clone(),
             original_display: Word::INLINE,
+            zoom: parent.zoom,
+            tried: None,
         }
     }
 
@@ -294,6 +318,18 @@ impl Style {
             _ => self.exact_color(property).to_rgba(),
         }
     }
+
+    /// Returns a colour written for this element, such as one of a list,
+    /// with 8 bits for each part.
+    pub fn rgba_of(&self, value: &Value) -> Rgba {
+        let around = Surroundings {
+            basis: None,
+            current: self.color(),
+            is_dark: false,
+        };
+        let exact = color::resolve(value, &around).unwrap_or(around.current);
+        exact.to_rgba()
+    }
 }
 
 /// Reports whether a property is the width of a line.
@@ -309,7 +345,6 @@ pub fn is_line_width(property: Property) -> bool {
             | Property::BORDER_INLINE_START_WIDTH
             | Property::BORDER_INLINE_END_WIDTH
             | Property::OUTLINE_WIDTH
-            | Property::COLUMN_RULE_WIDTH
             | Property::WEBKIT_TEXT_STROKE_WIDTH
     )
 }
@@ -328,7 +363,7 @@ fn length(number: f64, unit: Unit, basis: &Basis) -> f64 {
         basis.container
     };
     let factor = match unit {
-        Unit::Px => return number,
+        Unit::Px => return number * basis.zoom,
         Unit::Em => basis.font_size,
         Unit::Rem => basis.root_size,
         Unit::Ex => basis.font.ex,
@@ -341,15 +376,15 @@ fn length(number: f64, unit: Unit, basis: &Basis) -> f64 {
         Unit::Ric => basis.root_font.ic,
         Unit::Lh => basis.line_height,
         Unit::Rlh => basis.root_line,
-        Unit::Vw | Unit::Svw | Unit::Lvw | Unit::Dvw => device.width / 100.0,
-        Unit::Vh | Unit::Svh | Unit::Lvh | Unit::Dvh => device.height / 100.0,
-        Unit::Vi | Unit::Svi | Unit::Lvi | Unit::Dvi => across / 100.0,
-        Unit::Vb | Unit::Svb | Unit::Lvb | Unit::Dvb => down / 100.0,
+        Unit::Vw | Unit::Svw | Unit::Lvw | Unit::Dvw => device.width / 100.0 * basis.zoom,
+        Unit::Vh | Unit::Svh | Unit::Lvh | Unit::Dvh => device.height / 100.0 * basis.zoom,
+        Unit::Vi | Unit::Svi | Unit::Lvi | Unit::Dvi => across / 100.0 * basis.zoom,
+        Unit::Vb | Unit::Svb | Unit::Lvb | Unit::Dvb => down / 100.0 * basis.zoom,
         Unit::Vmin | Unit::Svmin | Unit::Lvmin | Unit::Dvmin => {
-            device.width.min(device.height) / 100.0
+            device.width.min(device.height) / 100.0 * basis.zoom
         }
         Unit::Vmax | Unit::Svmax | Unit::Lvmax | Unit::Dvmax => {
-            device.width.max(device.height) / 100.0
+            device.width.max(device.height) / 100.0 * basis.zoom
         }
         Unit::Cqw => basis.container.0 / 100.0,
         Unit::Cqh => basis.container.1 / 100.0,
@@ -357,9 +392,36 @@ fn length(number: f64, unit: Unit, basis: &Basis) -> f64 {
         Unit::Cqb => block / 100.0,
         Unit::Cqmin => basis.container.0.min(basis.container.1) / 100.0,
         Unit::Cqmax => basis.container.0.max(basis.container.1) / 100.0,
-        other => other.factor(),
+        other => other.factor() * basis.zoom,
     };
     number * factor
+}
+
+/// Makes the distances among the numbers of a `matrix()` or `matrix3d()`
+/// `zoom` times as long, as written lengths are.
+fn zoom_matrix(name: Word, items: Vec<Value>, zoom: f64) -> Vec<Value> {
+    let (long, short): (&[usize], &[usize]) = match name {
+        Word::MATRIX => (&[4, 5], &[]),
+        Word::MATRIX3D => (&[12, 13, 14], &[3, 7, 11]),
+        _ => return items,
+    };
+    let mut places = 0..;
+    items
+        .into_iter()
+        .map(|item| {
+            let Value::Number(number) = item else {
+                return item;
+            };
+            let place = places.next().unwrap_or_default();
+            if long.contains(&place) {
+                Value::Number(number * zoom)
+            } else if short.contains(&place) {
+                Value::Number(number / zoom)
+            } else {
+                item
+            }
+        })
+        .collect()
 }
 
 /// Works out a number, percentage or number with a unit.
@@ -372,6 +434,10 @@ pub(crate) fn leaf(value: &Value, basis: &Basis) -> Value {
             } else {
                 Value::Size(number * unit.factor(), measure.unit())
             }
+        }
+        Value::Function(function) if matches!(function.name, Word::ANCHOR | Word::ANCHOR_SIZE) => {
+            let items = function.items.iter().map(|item| generic(item, basis));
+            Value::function(function.name, items.collect())
         }
         other => other.clone(),
     }
@@ -391,7 +457,7 @@ fn generic(value: &Value, basis: &Basis) -> Value {
         Value::Color(_) if !color::is_current(value) => absolute_color(value, basis),
         Value::List(items) => {
             let is_plain = items.iter().all(is_settled);
-            if is_plain {
+            if is_plain && basis.zoom == 1.0 {
                 return value.clone();
             }
             Value::List(Rc::new(
@@ -399,13 +465,17 @@ fn generic(value: &Value, basis: &Basis) -> Value {
             ))
         }
         Value::Function(function) => {
-            if function.items.iter().all(is_settled) {
+            if function.items.iter().all(is_settled) && basis.zoom == 1.0 {
                 return value.clone();
             }
             let items = function.items.iter().map(|item| generic(item, basis));
+            let mut items: Vec<Value> = items.collect();
+            if basis.zoom != 1.0 {
+                items = zoom_matrix(function.name, items, basis.zoom);
+            }
             Value::Function(Rc::new(Function {
                 name: function.name,
-                items: items.collect(),
+                items,
             }))
         }
         _ => value.clone(),
@@ -420,6 +490,22 @@ fn is_settled(value: &Value) -> bool {
         Value::List(items) => items.iter().all(is_settled),
         Value::Function(function) => function.items.iter().all(is_settled),
         _ => true,
+    }
+}
+
+/// Returns a computed value with its lengths made `by` times as long, as
+/// those are that an element with `zoom` takes from its parent.
+pub fn magnified(value: &Value, by: f64) -> Value {
+    let each = |items: &[Value]| items.iter().map(|item| magnified(item, by)).collect();
+    match value {
+        Value::Size(number, Unit::Px) => Value::px(number * by),
+        Value::List(items) => Value::List(Rc::new(each(items))),
+        Value::Function(function) => Value::Function(Rc::new(Function {
+            name: function.name,
+            items: each(&function.items),
+        })),
+        Value::Calc(calc) => from_calc(calc.map(&|value| magnified(value, by)).simplify()),
+        _ => value.clone(),
     }
 }
 
@@ -515,7 +601,7 @@ pub fn compute_font_size(value: &Value, parent: f64, is_mono: bool, basis: &Basi
         Value::Word(Word::LARGER) => parent * 1.2,
         Value::Word(Word::SMALLER) => parent / 1.2,
         Value::Word(word) => match size_factor(*word) {
-            Some(factor) => factor * if is_mono { 13.0 } else { 16.0 },
+            Some(factor) => factor * if is_mono { 13.0 } else { 16.0 } * basis.zoom,
             None => parent,
         },
         other => generic(other, basis).resolve(parent).unwrap_or(parent),
@@ -581,18 +667,43 @@ fn is_single_axis(items: &[Value]) -> bool {
     items[0].word().is_some() && items[1].word().is_none()
 }
 
+/// Works out the width of a line in whole device pixels.
+fn line_width(value: &Value, basis: &Basis) -> Value {
+    let width = match value {
+        Value::Word(Word::THIN) => basis.zoom,
+        Value::Word(Word::MEDIUM) => 3.0 * basis.zoom,
+        Value::Word(Word::THICK) => 5.0 * basis.zoom,
+        other => generic(other, basis).resolve(0.0).unwrap_or(0.0).max(0.0),
+    };
+    Value::px(snap_line(width, basis.device.ratio))
+}
+
+/// Works out the widths of the lines in gaps: one, or a list of them with
+/// repeaters, whose counts and commas stay.
+fn rule_widths(value: &Value, basis: &Basis) -> Value {
+    match value {
+        Value::Mark(_) => value.clone(),
+        Value::List(items) => {
+            Value::list(items.iter().map(|item| rule_widths(item, basis)).collect())
+        }
+        Value::Function(function) if function.name == Word::REPEAT => {
+            let mut items = function.items.clone();
+            for item in items.iter_mut().skip(1) {
+                *item = rule_widths(item, basis);
+            }
+            Value::function(Word::REPEAT, items)
+        }
+        other => line_width(other, basis),
+    }
+}
+
 /// Works out the value of a property from what was declared.
 pub fn compute(property: Property, value: &Value, basis: &Basis) -> Value {
     if is_line_width(property) {
-        let width = match value {
-            Value::Word(Word::THIN) => 1.0,
-            Value::Word(Word::MEDIUM) => 3.0,
-            Value::Word(Word::THICK) => 5.0,
-            other => generic(other, basis).resolve(0.0).unwrap_or(0.0).max(0.0),
-        };
-        return Value::px(snap_line(width, basis.device.ratio));
+        return line_width(value, basis);
     }
     match property {
+        Property::COLUMN_RULE_WIDTH | Property::ROW_RULE_WIDTH => rule_widths(value, basis),
         Property::FONT_WEIGHT => match value.word() {
             Some(Word::NORMAL) => Value::Number(400.0),
             Some(Word::BOLD) => Value::Number(700.0),

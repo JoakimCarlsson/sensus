@@ -2,13 +2,18 @@
 //! float beside them.
 
 use crate::align::{self, Placement};
+use crate::anchor::{Context, Placing, Resolved};
 use crate::engine::{Builder, Engine, Frame, INSETS, Pages, Space, length, size_names};
+use crate::exclusion::Area;
 use crate::fragment::{Child, Edge, Fragment};
 use crate::geometry::{Axes, Bounds, Len, Logical, Offset, Sides, Size};
 use crate::tree::{BoxId, Control, Kind, flag};
 use css::value::Value;
 use css::{Property, Word};
 use std::rc::Rc;
+
+/// How often blocks are laid out anew because a start was guessed wrong.
+const TRIES: usize = 64;
 
 /// Margins that share their space.
 #[derive(Clone, Copy, Default, Debug)]
@@ -33,7 +38,7 @@ impl Strut {
 }
 
 /// A box that floats, with its margins.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Floating {
     /// Its left side on the line.
     left: Len,
@@ -45,6 +50,8 @@ struct Floating {
     end: Len,
     /// Whether it is at the left.
     is_left: bool,
+    /// What lines go around, if that is not the box.
+    area: Option<Rc<Area>>,
 }
 
 /// How far the blocks of a box are laid out. Places are from the corner of the
@@ -71,6 +78,12 @@ pub struct Flow {
     pub pages: Option<Pages>,
     /// Whether the next thing starts a new column or page.
     must_break: bool,
+    /// Whether something floats at the left or right that moves with the
+    /// margins still to come.
+    adjoining: [bool; 2],
+    /// Whether the margins still to come follow a box that moved down below
+    /// floats, so they are not the bottom margin of the block around it.
+    cleared: bool,
 }
 
 impl Flow {
@@ -99,6 +112,8 @@ impl Flow {
         }
         self.cursor = at;
         self.strut = Strut::default();
+        self.adjoining = [false; 2];
+        self.cleared = false;
     }
 
     /// Returns where something starts that floats or is placed. Guesses that
@@ -131,14 +146,43 @@ impl Flow {
 
     /// Returns the left and right side of the room between floating boxes.
     pub fn room(&self, start: Len, end: Len, left: Len, right: Len) -> (Len, Len) {
+        self.room_between(start, end, left, right, false)
+    }
+
+    /// Returns the room lines have between floating boxes, which may be
+    /// shaped.
+    pub fn line_room(&self, start: Len, end: Len, left: Len, right: Len) -> (Len, Len) {
+        self.room_between(start, end, left, right, true)
+    }
+
+    /// Returns the room between floating boxes, around their shapes if
+    /// `is_shaped` says so.
+    fn room_between(
+        &self,
+        start: Len,
+        end: Len,
+        left: Len,
+        right: Len,
+        is_shaped: bool,
+    ) -> (Len, Len) {
         let (mut from, mut to) = (left, right);
         let end = end.max(start + Len::STEP);
         for own in &self.floats {
             if own.start < end && own.end > start && own.end > own.start {
+                let (first, last) = match own.area.as_deref().filter(|_| is_shaped) {
+                    Some(area) => {
+                        let Some((first, last)) = area.extent(start - own.start, end - own.start)
+                        else {
+                            continue;
+                        };
+                        (own.left + first, own.left + last)
+                    }
+                    None => (own.left, own.right),
+                };
                 if own.is_left {
-                    from = from.max(own.right);
+                    from = from.max(last);
                 } else {
-                    to = to.min(own.left);
+                    to = to.min(first);
                 }
             }
         }
@@ -149,6 +193,24 @@ impl Flow {
     pub fn next_room(&self, start: Len) -> Option<Len> {
         let ends = self.floats.iter().map(|own| own.end);
         ends.filter(|end| *end > start).min()
+    }
+
+    /// Reports whether something lines go around by its shape is beside a
+    /// place.
+    pub fn is_beside_shape(&self, place: Len) -> bool {
+        self.floats
+            .iter()
+            .any(|own| own.area.is_some() && own.start <= place && own.end > place)
+    }
+
+    /// Returns the next place further down where a line may have more room,
+    /// which is the next pixel beside a shape.
+    pub fn next_line_room(&self, start: Len) -> Option<Len> {
+        if self.is_beside_shape(start) {
+            Some(start + Len::px(1.0))
+        } else {
+            self.next_room(start)
+        }
     }
 
     /// Reports whether something floats.
@@ -254,8 +316,14 @@ pub struct Strip {
 impl Strip {
     /// Returns how many columns of a height it takes.
     pub fn columns(&self, height: Len) -> usize {
+        Strip::count(self.height, height)
+    }
+
+    /// Returns how many columns of a height some content of another height
+    /// takes.
+    pub fn count(content: Len, height: Len) -> usize {
         let height = height.0.max(1);
-        (self.height.0.saturating_add(height - 1) / height).max(1) as usize
+        (content.0.saturating_add(height - 1) / height).max(1) as usize
     }
 }
 
@@ -338,6 +406,7 @@ impl Engine<'_> {
             height: None,
         };
         let mut hints = Vec::new();
+        let mut tries = 0;
         let (filling, flow) = loop {
             let mut flow = Flow {
                 tops: vec![Some(Len::ZERO)],
@@ -357,7 +426,8 @@ impl Engine<'_> {
                 }
                 None => self.fill(id, &room, &mut flow, &mut filling),
             }
-            if !flow.is_wrong || flow.hints.len() > 64 {
+            tries += 1;
+            if !flow.is_wrong || tries > TRIES {
                 break (filling, flow);
             }
             hints = flow.hints;
@@ -411,6 +481,7 @@ impl Engine<'_> {
             }
         }
         let mut hints = Vec::new();
+        let mut tries = 0;
         let (mut filling, mut flow) = loop {
             let mut flow = Flow {
                 cursor: frame.start(),
@@ -421,7 +492,8 @@ impl Engine<'_> {
             };
             let mut filling = Filling { placed: Vec::new() };
             self.fill(id, &room, &mut flow, &mut filling);
-            if !flow.is_wrong || flow.hints.len() > 64 {
+            tries += 1;
+            if !flow.is_wrong || tries > TRIES {
                 break (filling, flow);
             }
             hints = flow.hints;
@@ -801,13 +873,15 @@ impl Engine<'_> {
         let Some(line) = flow.clear_line(left, right) else {
             return;
         };
+        let adjoins = left && flow.adjoining[0] || right && flow.adjoining[1];
         let mut strut = flow.strut;
         strut.add(margin);
-        if flow.cursor + strut.sum() >= line {
+        if !adjoins && flow.cursor + strut.sum() >= line {
             return;
         }
         flow.commit();
         flow.cursor = line - margin;
+        flow.cleared = true;
     }
 
     /// Returns where a block says it is along the lines of the block around it,
@@ -945,7 +1019,7 @@ impl Engine<'_> {
         let block;
         match top {
             Some(top) => {
-                let keeps_margins = frame.end() == Len::ZERO && is_known.is_none();
+                let keeps_margins = frame.end() == Len::ZERO && is_known.is_none() && !flow.cleared;
                 let end = if keeps_margins {
                     flow.cursor
                 } else {
@@ -1092,12 +1166,19 @@ impl Engine<'_> {
                 start += pages.height - into;
             }
         }
+        if flow.tops.last().is_some_and(Option::is_none) {
+            flow.adjoining[usize::from(!goes_left)] = true;
+        }
+        let area = self
+            .float_area(child, &fragment, axes, room.width)
+            .map(Rc::new);
         flow.floats.push(Floating {
             left: at,
             right: at + width.or_zero(),
             start,
             end: start + height.or_zero(),
             is_left: goes_left,
+            area,
         });
         filling.add(at + margins.left, start + margins.start, fragment, false);
     }
@@ -1127,12 +1208,15 @@ impl Engine<'_> {
             return;
         }
         let mut open = std::mem::take(&mut fragment.outs);
-        open.reverse();
+        open.sort_by_key(|out| std::cmp::Reverse(out.id.0));
         let mut kept = Vec::new();
         while let Some(out) = open.pop() {
             let holder = self.tree.holder(out.id);
             let area = if holder == id {
-                out.area.unwrap_or_else(|| fragment.padding_box())
+                let area = out
+                    .area
+                    .or_else(|| self.areas.borrow().get(&out.id.0).copied());
+                area.unwrap_or_else(|| fragment.padding_box())
             } else if has_lines && self.tree[holder].is_inline_box() {
                 let mut found = None;
                 find_inline(fragment, holder, Offset::default(), &mut found);
@@ -1147,7 +1231,11 @@ impl Engine<'_> {
                 kept.push(out);
                 continue;
             };
-            let mut child = self.place_out(&out, area, fragment.axes, holder);
+            let mut child = if crate::anchor::is_used(self.style(out.id)) {
+                self.place_anchored(&out, area, fragment, holder)
+            } else {
+                self.place_out(&out, area, fragment.axes, holder, None)
+            };
             let inner = Rc::make_mut(&mut child.fragment);
             for mut own in std::mem::take(&mut inner.outs) {
                 own.at += child.at;
@@ -1159,13 +1247,79 @@ impl Engine<'_> {
         fragment.outs = kept;
     }
 
-    /// Lays out something that is placed in a rectangle.
+    /// Places a box by means of its anchor: where its own values put it, or
+    /// else where the first of its fallbacks does in which it does not
+    /// overflow.
+    fn place_anchored(
+        &self,
+        out: &crate::fragment::Out,
+        area: Bounds,
+        holder_fragment: &Fragment,
+        holder: BoxId,
+    ) -> Child {
+        let style = self.style(out.id);
+        let axes = holder_fragment.axes;
+        let context = Context {
+            tree: self.tree,
+            page: self.page,
+            holder: holder_fragment,
+            id: out.id,
+            area,
+            axes,
+        };
+        let placings = Placing::of(style, axes).with_fallbacks(style, axes);
+        let mut tried: Vec<_> = placings
+            .iter()
+            .map(|placing| placing.resolve(&context, style))
+            .enumerate()
+            .collect();
+        let is_width = match style.word(Property::POSITION_TRY_ORDER) {
+            Word::MOST_WIDTH => Some(true),
+            Word::MOST_HEIGHT => Some(false),
+            Word::MOST_BLOCK_SIZE => Some(Axes::of(style).is_vertical),
+            Word::MOST_INLINE_SIZE => Some(!Axes::of(style).is_vertical),
+            _ => None,
+        };
+        if let Some(is_width) = is_width {
+            tried.sort_by_key(|(_, own)| {
+                let (size, one, other) = if is_width {
+                    (own.area.size.width, own.inset.left, own.inset.right)
+                } else {
+                    (own.area.size.height, own.inset.top, own.inset.bottom)
+                };
+                std::cmp::Reverse(size - one.unwrap_or_default() - other.unwrap_or_default())
+            });
+        }
+        let mut base = None;
+        for (number, own) in &tried {
+            let child = self.place_out(out, own.area, axes, holder, Some(own));
+            let (at, size) = (child.at - own.area.at, child.fragment.size);
+            let margin = child.fragment.margin;
+            let inset = |side: Option<Len>| side.unwrap_or_default();
+            let fits = at.x - margin.left >= inset(own.inset.left)
+                && at.y - margin.top >= inset(own.inset.top)
+                && at.x + size.width + margin.right <= own.area.size.width - inset(own.inset.right)
+                && at.y + size.height + margin.bottom
+                    <= own.area.size.height - inset(own.inset.bottom);
+            if fits || tried.len() == 1 {
+                return child;
+            }
+            if *number == 0 {
+                base = Some(child);
+            }
+        }
+        base.expect("its own values are tried")
+    }
+
+    /// Lays out something that is placed in a rectangle. `anchored` has what
+    /// its values come to if it is placed by means of an anchor.
     fn place_out(
         &self,
         out: &crate::fragment::Out,
         area: Bounds,
         around: Axes,
         holder: BoxId,
+        anchored: Option<&Resolved>,
     ) -> Child {
         let id = out.id;
         let axes = self.axes(id);
@@ -1178,10 +1332,16 @@ impl Engine<'_> {
                 area.size.height
             }
         };
-        let inset = Sides::from_fn(|side| length(style.get(INSETS[side]), Some(whole(side))));
+        let inset = anchored.map_or_else(
+            || Sides::from_fn(|side| length(style.get(INSETS[side]), Some(whole(side)))),
+            |own| own.inset,
+        );
         let base = around.size(area.size).inline;
         let page = Axes::default();
-        let given = page.from_edges(&self.margins(id, page, Some(base)));
+        let given = anchored.map_or_else(
+            || page.from_edges(&self.margins(id, page, Some(base))),
+            |own| own.margin,
+        );
         let margin = Sides::from_fn(|side| given[side].unwrap_or_default());
         let spot = out.at - area.at;
         let edges = physical_edges(out.edges, out.axes);
@@ -1217,7 +1377,10 @@ impl Engine<'_> {
             };
             align::read(style.get(property))
         };
-        let (align_x, align_y) = (align(true), align(false));
+        let (align_x, align_y) = anchored.map_or_else(
+            || (align(true), align(false)),
+            |own| (own.align[0], own.align[1]),
+        );
         let (align_inline, align_block) = if axes.is_vertical {
             (align_y.word, align_x.word)
         } else {
@@ -1255,6 +1418,32 @@ impl Engine<'_> {
             let (min, max) = self.block_limits(id, &space, &frame, block);
             space.fixed.block = Some(max.map_or(block, |max| block.min(max)).max(min));
         }
+        if let Some(own) = anchored {
+            let [width, height] = own.size;
+            let edges = |size: Option<Len>, frame: Len| {
+                size.map(|size| {
+                    if style.get(Property::BOX_SIZING).is(Word::BORDER_BOX) {
+                        size.max(frame)
+                    } else {
+                        size + frame
+                    }
+                })
+            };
+            let (across_frame, down_frame) = if axes.is_vertical {
+                (frame.block(), frame.inline())
+            } else {
+                (frame.inline(), frame.block())
+            };
+            let width = edges(width, across_frame);
+            let height = edges(height, down_frame);
+            let (inline, block) = if axes.is_vertical {
+                (height, width)
+            } else {
+                (width, height)
+            };
+            space.fixed.inline = inline.or(space.fixed.inline);
+            space.fixed.block = block.or(space.fixed.block);
+        }
         let fragment = self.layout(id, &space);
         let size = fragment.size;
         let holder_axes = Axes::of(self.style(holder));
@@ -1262,6 +1451,28 @@ impl Engine<'_> {
             let (first, last) = if is_x { (3, 1) } else { (0, 2) };
             let is_reversed = is_reversed_on(holder_axes, is_x);
             let all = whole(first);
+            let center = anchored
+                .and_then(|own| own.center)
+                .filter(|_| align.word == Word::ANCHOR_CENTER);
+            if let (Some(center), (Some(one), Some(other))) = (center, (inset[first], inset[last]))
+            {
+                let outer = size + margin[first] + margin[last];
+                let middle = if is_x {
+                    center.x - area.at.x
+                } else {
+                    center.y - area.at.y
+                };
+                let most = all - other - outer;
+                let mut at = middle - outer.half();
+                if most >= one {
+                    at = at.max(one).min(most);
+                } else if outer <= all {
+                    at = at.max(Len::ZERO).min(all - outer);
+                } else {
+                    at = if is_reversed { all - outer } else { Len::ZERO };
+                }
+                return at + margin[first];
+            }
             let (one, other) = match (inset[first], inset[last]) {
                 (None, None) => {
                     return match edge {
