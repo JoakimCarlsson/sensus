@@ -204,14 +204,14 @@ const WIDTHS: SizeNames = (Property::WIDTH, Property::MIN_WIDTH, Property::MAX_W
 const HEIGHTS: SizeNames = (Property::HEIGHT, Property::MIN_HEIGHT, Property::MAX_HEIGHT);
 
 /// The margins by side.
-const MARGINS: [Property; 4] = [
+pub const MARGINS: [Property; 4] = [
     Property::MARGIN_TOP,
     Property::MARGIN_RIGHT,
     Property::MARGIN_BOTTOM,
     Property::MARGIN_LEFT,
 ];
 /// The paddings by side.
-const PADDINGS: [Property; 4] = [
+pub const PADDINGS: [Property; 4] = [
     Property::PADDING_TOP,
     Property::PADDING_RIGHT,
     Property::PADDING_BOTTOM,

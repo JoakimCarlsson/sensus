@@ -2,7 +2,7 @@
 
 use crate::geometry::{Axes, Bounds, Offset, Sides, Size};
 use crate::geometry::{Len, Logical};
-use crate::inline::Paragraph;
+use crate::inline::{ItemKind, Paragraph};
 use crate::tree::BoxId;
 use std::rc::Rc;
 
@@ -25,6 +25,24 @@ pub struct TextPart {
     pub has_hyphen: bool,
     /// Where it is cut off, with whether dots are shown there.
     pub cut: Option<(u32, bool)>,
+}
+
+impl TextPart {
+    /// Returns how far a byte of the text is from its start, along the line.
+    pub fn reach(&self, at: u32) -> f32 {
+        let at = at.clamp(self.start, self.end);
+        let item = &self.paragraph.items[self.item as usize];
+        let ItemKind::Text(run) = &item.kind else {
+            return 0.0;
+        };
+        let width = run.width(self.start - item.start, at - item.start);
+        if self.stretch == 0.0 {
+            return width;
+        }
+        let text = &self.paragraph.text[self.start as usize..at as usize];
+        let count = text.chars().filter(|c| matches!(c, ' ' | '\u{a0}')).count();
+        width + self.stretch * count as f32
+    }
 }
 
 /// Lines between columns or cells.

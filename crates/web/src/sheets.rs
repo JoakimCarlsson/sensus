@@ -17,7 +17,7 @@ use dom::{NodeRef, Quirks, Tree, name};
 use encoding::Encoding;
 use gc::Gc;
 use js::object::Obj;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use url::Url;
 
@@ -44,6 +44,8 @@ pub struct Looks {
     states: Cell<u64>,
     /// Whether the rules have to be collected again.
     is_stale: Cell<bool>,
+    /// The ways to write counters.
+    pub counters: RefCell<Rc<layout::counters::CounterStyles>>,
 }
 
 /// Reports whether an element is a style sheet in its own text.
@@ -98,12 +100,6 @@ pub fn owned(node: NodeRef) -> Option<Rc<Owned>> {
 }
 
 impl Web {
-    /// Returns the size of the frame a window is in, or nothing if it is in
-    /// none.
-    pub fn frame_size(&self, _global: Obj) -> Option<(f64, f64)> {
-        None
-    }
-
     /// Says that the rules of a document changed.
     pub fn sheets_changed(&self, document: NodeRef) {
         if let Some(info) = info(document)
@@ -145,7 +141,7 @@ impl Web {
         }
         if looks.is_stale.replace(false) {
             looks.styles.clear_rules();
-            self.collect_rules(document, &looks.styles);
+            self.collect_rules(document, &looks);
         } else if has_new_device || looks.version.get() != version || looks.states.get() != states {
             looks.styles.clear();
         }
@@ -155,8 +151,10 @@ impl Web {
     }
 
     /// Collects the rules of a document and its shadow trees.
-    fn collect_rules(&self, document: NodeRef, styles: &Styles) {
+    fn collect_rules(&self, document: NodeRef, looks: &Looks) {
+        let styles = &looks.styles;
         let mut tops = vec![document];
+        let mut all = Vec::new();
         if self.has_shadows.get() {
             let nodes = crate::node::with_shadows(document);
             tops.extend(nodes.filter(|node| node.as_shadow().is_some()));
@@ -168,7 +166,10 @@ impl Web {
             if !sheets.is_empty() {
                 styles.set_sheets(top, &sheets);
             }
+            all.extend(sheets);
         }
+        let counters = crate::scene::counter_styles(&all);
+        *looks.counters.borrow_mut() = Rc::new(counters);
     }
 
     /// Returns the style of an element that is shown.

@@ -1096,8 +1096,8 @@ impl Web {
     /// Returns the value of a property that is no shorthand as it is used.
     fn used_value(
         &self,
-        _node: NodeRef,
-        _pseudo: Option<PseudoKey>,
+        node: NodeRef,
+        pseudo: Option<PseudoKey>,
         style: &css::style::Style,
         property: Property,
     ) -> css::Value {
@@ -1107,6 +1107,9 @@ impl Web {
                 Some(height) => css::Value::px(height),
                 None => style.get(property).clone(),
             };
+        }
+        if let Some(value) = self.laid_value(node, pseudo, style, property) {
+            return value;
         }
         let value = style.get(property);
         let name = property.name();

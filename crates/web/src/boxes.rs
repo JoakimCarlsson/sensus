@@ -1,0 +1,1133 @@
+//! Where elements are in the window, how large they are and how far they are
+//! scrolled.
+
+use crate::bind::{Class, both, call};
+use crate::document::{body_of, info, root_element};
+use crate::event::{self, Target, flag as event_flag};
+use crate::idl::Interface;
+use crate::node::is_text;
+use crate::range::{compare, range};
+use crate::scene::{Scene, shown_parent};
+use crate::sheets::is_quirky;
+use crate::tree::byte_at;
+use crate::web::Web;
+use css::cascade::PseudoKey;
+use css::style::Style;
+use css::{Property, Word};
+use dom::{Kind, NodeRef, Tree, name};
+use js::object::Obj;
+use js::value::{Result, Value};
+use layout::tree::{Kind as BoxKind, Page, flag};
+use layout::view::{origin, own_transform, pixels};
+use layout::{Shape, View};
+use std::cmp::Ordering;
+use std::rc::Rc;
+
+/// The sides of the screen.
+const SCREEN: (i32, i32) = (1280, 720);
+
+/// A rectangle: its place, width and height.
+type Rect = [f64; 4];
+
+/// Returns the smallest rectangle around those that are not empty, or the first
+/// one if all are.
+fn union(rects: &[Rect]) -> Rect {
+    let mut full = rects.iter().filter(|rect| rect[2] != 0.0 || rect[3] != 0.0);
+    let Some(first) = full.next() else {
+        return rects.first().copied().unwrap_or([0.0; 4]);
+    };
+    full.fold(*first, |all, own| {
+        let (x, y) = (all[0].min(own[0]), all[1].min(own[1]));
+        let right = (all[0] + all[2]).max(own[0] + own[2]);
+        let bottom = (all[1] + all[3]).max(own[1] + own[3]);
+        [x, y, right - x, bottom - y]
+    })
+}
+
+/// Returns the rectangles of an element in the window.
+fn element_rects(scene: &Scene, view: &View, node: NodeRef) -> Vec<Rect> {
+    let Some(id) = view.box_of(node) else {
+        return Vec::new();
+    };
+    let mut rects = Vec::new();
+    for number in view.spots_of(id) {
+        let fragment = &view.spot(number).fragment;
+        if !matches!(fragment.shape, Shape::Block | Shape::Inline(..)) {
+            continue;
+        }
+        let place = view.place(scene, number);
+        let whole = layout::Bounds::new(layout::Offset::default(), fragment.size);
+        rects.push(place.bounds(pixels(&whole)));
+    }
+    rects
+}
+
+/// Returns the rectangles of a part of a text in the window.
+fn text_rects(scene: &Scene, view: &View, node: NodeRef, from: u32, to: u32) -> Vec<Rect> {
+    let Some(text) = node.as_text() else {
+        return Vec::new();
+    };
+    let (from, to) = (byte_at(&text, from), byte_at(&text, to));
+    let found = view.text_rects(node, from as u32, to as u32);
+    let place = |(number, rect): (u32, Rect)| view.place(scene, number).bounds(rect);
+    found.into_iter().map(place).collect()
+}
+
+/// Returns the rectangles of what is in a range.
+fn range_rects(web: &Web, this: Obj) -> Vec<Rect> {
+    let own = range(&this);
+    let (start, end) = (own.start.get(), own.end.get());
+    let Some((scene, view)) = web.view_of(start.0.owner()) else {
+        return Vec::new();
+    };
+    if start.0 == end.0 && is_text(start.0) {
+        return text_rects(&scene, &view, start.0, start.1, end.1);
+    }
+    let is_inside = |node: NodeRef| {
+        let index = crate::node::index_of(node);
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        compare((parent, index), start) != Ordering::Less
+            && compare((parent, index + 1), end) != Ordering::Greater
+    };
+    let mut rects = Vec::new();
+    let top = if start.0.contains(end.0) {
+        start.0
+    } else {
+        let mut around = start.0.ancestors();
+        around.find(|node| node.contains(end.0)).unwrap_or(start.0)
+    };
+    for node in top.descendants() {
+        if is_text(node) {
+            let first = if node == start.0 { start.1 } else { 0 };
+            let length = crate::node::length_of(node);
+            let last = if node == end.0 { end.1 } else { length };
+            if node == start.0 || node == end.0 || is_inside(node) {
+                rects.extend(text_rects(&scene, &view, node, first, last));
+            }
+        } else if node.as_element().is_some()
+            && is_inside(node)
+            && node.parent().is_none_or(|parent| !is_inside(parent))
+        {
+            rects.extend(element_rects(&scene, &view, node));
+        }
+    }
+    rects
+}
+
+/// Makes a list of rectangles.
+fn rect_list(web: &Web, rects: &[Rect]) -> Result {
+    let made = web.new_array(&[]);
+    for [x, y, width, height] in rects {
+        web.push(made, web.new_rect(*x, *y, *width, *height).into());
+    }
+    let rects = made.dense().iter().filter_map(|rect| rect.as_object());
+    Ok(web.new_rect_list(rects.collect()).into())
+}
+
+/// Makes a rectangle around others.
+fn rect_around(web: &Web, rects: &[Rect]) -> Result {
+    let [x, y, width, height] = union(rects);
+    Ok(web.new_rect(x, y, width, height).into())
+}
+
+/// Something that can be scrolled.
+#[derive(Clone, Copy, PartialEq)]
+enum Scroller {
+    /// The window of a document.
+    Window(NodeRef),
+    /// The content of an element.
+    Element(NodeRef),
+}
+
+/// Returns what the members for scrolling of an element are about.
+fn scroller_of(node: NodeRef, view: &View) -> Option<Scroller> {
+    let document = node.owner();
+    let is_window = if is_quirky(document) {
+        let is_body = body_of(document) == Some(node);
+        is_body
+            && !view
+                .first_spot(node)
+                .is_some_and(|number| view.is_scroller(number))
+    } else {
+        root_element(document) == Some(node)
+    };
+    if is_window {
+        return Some(Scroller::Window(document));
+    }
+    if root_element(document) == Some(node) {
+        return None;
+    }
+    Some(Scroller::Element(node))
+}
+
+/// Returns how far something can be scrolled at least and at most.
+fn limits(view: &View, number: u32) -> [(f64, f64); 2] {
+    let fragment = &view.spot(number).fragment;
+    let port = fragment.padding_box();
+    let spill = &fragment.spill;
+    let range = |low: layout::Len, high: layout::Len| {
+        (
+            low.to_f64().min(0.0).round(),
+            high.to_f64().max(0.0).round(),
+        )
+    };
+    [
+        range(spill.at.x - port.at.x, spill.right() - port.right()),
+        range(spill.at.y - port.at.y, spill.bottom() - port.bottom()),
+    ]
+}
+
+/// Returns the place nearest to another one that something can be scrolled to.
+fn limited(view: &View, number: u32, to: (f64, f64)) -> (f64, f64) {
+    let [across, down] = limits(view, number);
+    let finite = |own: f64| if own.is_finite() { own } else { 0.0 };
+    (
+        finite(to.0).clamp(across.0, across.1),
+        finite(to.1).clamp(down.0, down.1),
+    )
+}
+
+impl Web {
+    /// Brings everything that is scrolled further than it can be back.
+    pub fn limit_scrolls(&self, scene: &Scene, view: &View) {
+        let info = scene.info();
+        let own = info.scroll.get();
+        if own != (0.0, 0.0) {
+            info.scroll.set(limited(view, 0, own));
+        }
+        info.scrolled.borrow_mut().retain(|node| {
+            let own = self.info(*node);
+            let number = view.first_spot(*node);
+            let number = number.filter(|number| view.is_scroller(*number));
+            let to = number.map_or((0.0, 0.0), |number| limited(view, number, own.scroll.get()));
+            own.scroll.set(to);
+            to != (0.0, 0.0)
+        });
+    }
+
+    /// Scrolls something to a place. Returns whether that changed anything.
+    fn scroll_to(&self, view: &View, what: Scroller, to: (f64, f64)) -> bool {
+        let (document, target) = match what {
+            Scroller::Window(document) => {
+                let info = info(document).expect("a window shows it");
+                let to = limited(view, 0, to);
+                if info.scroll.replace(to) == to {
+                    return false;
+                }
+                (document, document)
+            }
+            Scroller::Element(node) => {
+                let number = view.first_spot(node);
+                let Some(number) = number.filter(|number| view.is_scroller(*number)) else {
+                    return false;
+                };
+                let to = limited(view, number, to);
+                if self.info(node).scroll.replace(to) == to {
+                    return false;
+                }
+                let info = info(node.owner()).expect("a window shows it");
+                let mut scrolled = info.scrolled.borrow_mut();
+                if !scrolled.contains(&node) {
+                    scrolled.push(node);
+                }
+                (node.owner(), node)
+            }
+        };
+        let info = info(document).expect("a window shows it");
+        let mut waiting = info.scroll_events.borrow_mut();
+        if !waiting.contains(&target) {
+            waiting.push(target);
+        }
+        self.want_frame();
+        true
+    }
+
+    /// Tells programs what was scrolled since the last picture.
+    pub fn tell_scrolls(&self, document: NodeRef) {
+        let Some(info) = info(document) else {
+            return;
+        };
+        let targets = std::mem::take(&mut *info.scroll_events.borrow_mut());
+        if targets.is_empty() {
+            return;
+        }
+        let targets = self.hold(targets);
+        for kind in ["scroll", "scrollend"] {
+            for target in targets.iter() {
+                let flags = if target.kind() == Kind::Document {
+                    event_flag::BUBBLES
+                } else {
+                    0
+                };
+                event::fire_at(self, *target, kind, flags);
+            }
+        }
+    }
+
+    /// Scrolls everything around an element so that it is seen. The positions
+    /// say where it should be, across and down.
+    pub fn show_element(&self, node: NodeRef, across: Position, down: Position) {
+        let document = node.owner();
+        let Some((scene, view)) = self.view_of(document) else {
+            return;
+        };
+        let Some(first) = view.first_spot(node) else {
+            return;
+        };
+        let mut chain = Vec::new();
+        let mut at = first;
+        while at != 0 {
+            at = view.spot(at).parent;
+            if at == 0 || view.is_scroller(at) {
+                chain.push(at);
+            }
+        }
+        let margins = sides_of(view.style(first), &SCROLL_MARGINS, (0.0, 0.0));
+        for number in chain {
+            let own = union(&element_rects(&scene, &view, node));
+            let own = grow(own, margins);
+            let fragment = &view.spot(number).fragment;
+            let port = pixels(&fragment.padding_box());
+            let seen = if number == 0 {
+                port
+            } else {
+                view.place(&scene, number).bounds(port)
+            };
+            let style = view.style(number);
+            let paddings = sides_of(style, &SCROLL_PADDINGS, (seen[2], seen[3]));
+            let seen = grow(seen, paddings.map(|side| -side));
+            let move_by = (
+                across.distance((own[0], own[2]), (seen[0], seen[2])),
+                down.distance((own[1], own[3]), (seen[1], seen[3])),
+            );
+            let what = match view.tree[fragment.id].node {
+                Some(node) if number != 0 => Scroller::Element(node),
+                _ => Scroller::Window(document),
+            };
+            let now = view.scroll(&scene, number);
+            self.scroll_to(&view, what, (now.0 + move_by.0, now.1 + move_by.1));
+        }
+    }
+}
+
+/// The properties that keep things away from the edges of what is seen.
+const SCROLL_MARGINS: [Property; 4] = [
+    Property::SCROLL_MARGIN_TOP,
+    Property::SCROLL_MARGIN_RIGHT,
+    Property::SCROLL_MARGIN_BOTTOM,
+    Property::SCROLL_MARGIN_LEFT,
+];
+
+/// The properties that make what is seen smaller.
+const SCROLL_PADDINGS: [Property; 4] = [
+    Property::SCROLL_PADDING_TOP,
+    Property::SCROLL_PADDING_RIGHT,
+    Property::SCROLL_PADDING_BOTTOM,
+    Property::SCROLL_PADDING_LEFT,
+];
+
+/// Returns lengths for all sides, clockwise from the top.
+fn sides_of(style: &Style, names: &[Property; 4], whole: (f64, f64)) -> [f64; 4] {
+    let read = |at: usize| {
+        let whole = if at % 2 == 0 { whole.1 } else { whole.0 };
+        style.get(names[at]).resolve(whole).unwrap_or(0.0)
+    };
+    [read(0), read(1), read(2), read(3)]
+}
+
+/// Returns a rectangle with its sides moved out.
+fn grow(rect: Rect, sides: [f64; 4]) -> Rect {
+    let [top, right, bottom, left] = sides;
+    [
+        rect[0] - left,
+        rect[1] - top,
+        rect[2] + left + right,
+        rect[3] + top + bottom,
+    ]
+}
+
+/// Where something should be once it is scrolled into view.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Position {
+    /// At the start.
+    Start,
+    /// In the middle.
+    Center,
+    /// At the end.
+    End,
+    /// Where the way is shortest.
+    Nearest,
+}
+
+impl Position {
+    /// Reads a position.
+    fn read(text: Option<&str>, missing: Position) -> Position {
+        match text {
+            Some("start") => Position::Start,
+            Some("center") => Position::Center,
+            Some("end") => Position::End,
+            Some("nearest") => Position::Nearest,
+            _ => missing,
+        }
+    }
+
+    /// Returns how far to scroll something with a place and size in a part that
+    /// is seen.
+    fn distance(self, own: (f64, f64), seen: (f64, f64)) -> f64 {
+        let start = own.0 - seen.0;
+        let end = own.0 + own.1 - seen.0 - seen.1;
+        match self {
+            Position::Start => start,
+            Position::Center => f64::midpoint(start, end),
+            Position::End => end,
+            Position::Nearest => {
+                let is_seen = start >= 0.0 && end <= 0.0 || start <= 0.0 && end >= 0.0;
+                if is_seen {
+                    0.0
+                } else if start.abs() < end.abs() {
+                    start
+                } else {
+                    end
+                }
+            }
+        }
+    }
+}
+
+/// Scrolls an element into view as a program asks for.
+fn scroll_into_view(web: &Web, this: Obj, args: &[Value]) -> Result {
+    let node = web.node(this);
+    let (across, down) = if args[0] == Value::FALSE {
+        (Position::Nearest, Position::End)
+    } else {
+        let read = |name: &str, missing: Position| {
+            Position::read(web.string_field(args[0], name).as_deref(), missing)
+        };
+        (
+            read("inline", Position::Nearest),
+            read("block", Position::Start),
+        )
+    };
+    web.show_element(node, across, down);
+    Ok(Value::UNDEFINED)
+}
+
+/// Returns the place a program wants to scroll to, given where it is now.
+fn wanted(web: &Web, args: &[Value], now: (f64, f64), is_relative: bool) -> (f64, f64) {
+    let (x, y) = match args[0].as_number() {
+        Some(x) => (Some(x), args.get(1).and_then(|y| y.as_number())),
+        None => (
+            web.field(args[0], "left").as_number(),
+            web.field(args[0], "top").as_number(),
+        ),
+    };
+    let settle = |own: Option<f64>, now: f64| match own {
+        Some(own) => {
+            let own = if own.is_finite() { own } else { 0.0 };
+            if is_relative { now + own } else { own }
+        }
+        None => now,
+    };
+    (settle(x, now.0), settle(y, now.1))
+}
+
+/// Scrolls an element to a place, or by a distance.
+fn scroll_element(web: &Web, this: Obj, args: &[Value], is_relative: bool) -> Result {
+    let node = web.node(this);
+    if let Some((_, view)) = web.view_of(node.owner())
+        && let Some(what) = scroller_of(node, &view)
+    {
+        let now = scroll_place(web, what);
+        web.scroll_to(&view, what, wanted(web, args, now, is_relative));
+    }
+    Ok(Value::UNDEFINED)
+}
+
+/// Scrolls a window to a place, or by a distance.
+fn scroll_window(web: &Web, this: Obj, args: &[Value], is_relative: bool) -> Result {
+    let document = web.scope_of(this).expect("it is a window").document();
+    if let Some((_, view)) = web.view_of(document) {
+        let what = Scroller::Window(document);
+        let now = scroll_place(web, what);
+        web.scroll_to(&view, what, wanted(web, args, now, is_relative));
+    }
+    Ok(Value::UNDEFINED)
+}
+
+/// Returns how far something is scrolled.
+fn scroll_place(web: &Web, what: Scroller) -> (f64, f64) {
+    match what {
+        Scroller::Window(document) => info(document).map_or((0.0, 0.0), |info| info.scroll.get()),
+        Scroller::Element(node) => web.info(node).scroll.get(),
+    }
+}
+
+/// Returns how far an element is scrolled.
+fn element_scroll(web: &Web, this: Obj) -> (f64, f64) {
+    let node = web.node(this);
+    let Some((_, view)) = web.view_of(node.owner()) else {
+        return (0.0, 0.0);
+    };
+    scroller_of(node, &view).map_or((0.0, 0.0), |what| scroll_place(web, what))
+}
+
+/// Scrolls an element along one axis.
+fn set_element_scroll(web: &Web, this: Obj, value: Value, is_down: bool) -> Result {
+    let node = web.node(this);
+    if let Some((_, view)) = web.view_of(node.owner())
+        && let Some(what) = scroller_of(node, &view)
+    {
+        let mut to = scroll_place(web, what);
+        let own = value.as_number().unwrap_or(0.0);
+        *(if is_down { &mut to.1 } else { &mut to.0 }) = own;
+        web.scroll_to(&view, what, to);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+/// Returns how far a window is scrolled.
+fn window_scroll(web: &Web, this: Obj) -> (f64, f64) {
+    let document = web.scope_of(this).expect("it is a window").document();
+    let _ = web.view_of(document);
+    scroll_place(web, Scroller::Window(document))
+}
+
+/// Returns the size of all that can be scrolled to in an element.
+fn scroll_size(web: &Web, this: Obj) -> (f64, f64) {
+    let node = web.node(this);
+    let Some((_, view)) = web.view_of(node.owner()) else {
+        return (0.0, 0.0);
+    };
+    let whole = |number: u32| {
+        let fragment = &view.spot(number).fragment;
+        let port = fragment.padding_box();
+        let all = port.joined(&fragment.spill);
+        if view.is_scroller(number) || number == 0 {
+            return (all.size.width.round(), all.size.height.round());
+        }
+        let width = all.right() - port.at.x;
+        let height = all.bottom() - port.at.y;
+        (width.round(), height.round())
+    };
+    let (width, height) = match scroller_of(node, &view) {
+        Some(Scroller::Window(_)) => whole(0),
+        _ => match view.first_spot(node) {
+            Some(number) if matches!(view.spot(number).fragment.shape, Shape::Block) => {
+                whole(number)
+            }
+            _ => (0, 0),
+        },
+    };
+    (width.into(), height.into())
+}
+
+/// Returns the rectangle inside of the borders of an element, as programs see
+/// it.
+fn client_rect(web: &Web, this: Obj) -> Rect {
+    let node = web.node(this);
+    let document = node.owner();
+    let Some((_, view)) = web.view_of(document) else {
+        return [0.0; 4];
+    };
+    let Some(number) = view.first_spot(node) else {
+        return [0.0; 4];
+    };
+    let fragment = &view.spot(number).fragment;
+    if !matches!(fragment.shape, Shape::Block) {
+        return [0.0; 4];
+    }
+    let port = fragment.padding_box();
+    let is_window = if is_quirky(document) {
+        body_of(document) == Some(node)
+    } else {
+        root_element(document) == Some(node)
+    };
+    let size = if is_window { view.size } else { port.size };
+    [
+        port.at.x.round().into(),
+        port.at.y.round().into(),
+        size.width.round().into(),
+        size.height.round().into(),
+    ]
+}
+
+/// Returns the element others are placed in, as programs see it.
+fn offset_parent(web: &Web, view: &View, node: NodeRef) -> Option<NodeRef> {
+    let id = view.box_of(node)?;
+    let document = node.owner();
+    let body = body_of(document);
+    if Some(node) == body || Some(node) == root_element(document) {
+        return None;
+    }
+    let own = &view.tree[id];
+    let position = own.style.word(Property::POSITION);
+    let is_fixed = position == Word::FIXED;
+    let is_static = position == Word::STATIC;
+    let mut at = shown_parent(web, node);
+    while let Some(around) = at {
+        at = shown_parent(web, around);
+        let Some(id) = view.box_of(around) else {
+            continue;
+        };
+        if around.as_element().is_none() {
+            continue;
+        }
+        let outer = &view.tree[id];
+        if is_fixed {
+            if outer.is(flag::HOLDS_FIXED) {
+                return Some(around);
+            }
+            continue;
+        }
+        let is_placed =
+            outer.style.word(Property::POSITION) != Word::STATIC || outer.is(flag::HOLDS_FIXED);
+        let is_cell = [name::td, name::th, name::table]
+            .iter()
+            .any(|local| around.is_html(*local));
+        if is_placed || Some(around) == body || is_static && is_cell {
+            return Some(around);
+        }
+    }
+    None
+}
+
+/// Returns the offset parent a program may see.
+fn seen_offset_parent(web: &Web, view: &View, node: NodeRef) -> Option<NodeRef> {
+    let mut found = offset_parent(web, view, node);
+    while let Some(own) = found {
+        let root = crate::node::root(own);
+        if root.as_shadow().is_none() || crate::node::contains_with_shadows(root, node) {
+            break;
+        }
+        found = offset_parent(web, view, own);
+    }
+    found
+}
+
+/// Returns the rectangle of an element in the one it is placed in.
+fn offset_rect(web: &Web, this: Obj) -> Rect {
+    let node = web.node(this);
+    let Some((_, view)) = web.view_of(node.owner()) else {
+        return [0.0; 4];
+    };
+    let Some(id) = view.box_of(node) else {
+        return [0.0; 4];
+    };
+    let mut rects = Vec::new();
+    for number in view.spots_of(id) {
+        let fragment = &view.spot(number).fragment;
+        if matches!(fragment.shape, Shape::Block | Shape::Inline(..)) {
+            let at = view.page_place(number);
+            rects.push([
+                at.x.to_f64(),
+                at.y.to_f64(),
+                fragment.size.width.to_f64(),
+                fragment.size.height.to_f64(),
+            ]);
+        }
+    }
+    let own = union(&rects);
+    let mut start = (0.0, 0.0);
+    if let Some(parent) = seen_offset_parent(web, &view, node)
+        && let Some(number) = view.first_spot(parent)
+    {
+        let is_plain_body = body_of(node.owner()) == Some(parent)
+            && view.style(number).word(Property::POSITION) == Word::STATIC;
+        if !is_plain_body {
+            let border = view.spot(number).fragment.padding_box().at;
+            let place = view.page_place(number) + border;
+            start = (place.x.to_f64(), place.y.to_f64());
+        }
+    }
+    let snap = |own: f64| (own + 0.5).floor();
+    [
+        snap(own[0] - start.0),
+        snap(own[1] - start.1),
+        snap(own[2]),
+        snap(own[3]),
+    ]
+}
+
+/// Returns the elements at a place in the window, the one in front first, as a
+/// tree may see them.
+fn elements_at(web: &Web, this: Obj, args: &[Value], most: usize) -> Vec<NodeRef> {
+    let top = web.node(this);
+    let document = top.owner();
+    let (Some(x), Some(y)) = (args[0].as_number(), args[1].as_number()) else {
+        return Vec::new();
+    };
+    let Some((scene, view)) = web.view_of(document) else {
+        return Vec::new();
+    };
+    let (width, height) = (view.size.width.to_f64(), view.size.height.to_f64());
+    if x < 0.0 || y < 0.0 || x > width || y > height {
+        return Vec::new();
+    }
+    let mut found: Vec<NodeRef> = Vec::new();
+    for node in view.nodes_at(&scene, x, y) {
+        let seen = event::retarget(web, Target::Node(node), Target::Node(top));
+        let Some(seen) = seen.node() else { continue };
+        if !found.contains(&seen) {
+            found.push(seen);
+        }
+        if found.len() == most {
+            return found;
+        }
+    }
+    if let Some(root) = root_element(document)
+        && !found.contains(&root)
+        && top.as_shadow().is_none()
+    {
+        found.push(root);
+    }
+    found
+}
+
+/// Reports whether an element is seen, as a program defines it.
+fn check_visibility(web: &Web, this: Obj, args: &[Value]) -> Result {
+    let node = web.node(this);
+    let Some((scene, view)) = web.view_of(node.owner()) else {
+        return Ok(Value::FALSE);
+    };
+    if view.box_of(node).is_none() {
+        return Ok(Value::FALSE);
+    }
+    let is = |names: [&str; 2]| names.iter().any(|name| web.flag(args[0], name));
+    let checks_visibility = is(["visibilityProperty", "checkVisibilityCSS"]);
+    if checks_visibility && scene.style(node).word(Property::VISIBILITY) != Word::VISIBLE {
+        return Ok(Value::FALSE);
+    }
+    if is(["opacityProperty", "checkOpacity"]) {
+        let mut at = Some(node);
+        while let Some(own) = at.filter(|own| own.as_element().is_some()) {
+            if scene.style(own).number(Property::OPACITY) == 0.0 {
+                return Ok(Value::FALSE);
+            }
+            at = shown_parent(web, own);
+        }
+    }
+    Ok(Value::TRUE)
+}
+
+/// Returns the point a mouse event is at, in the padding box of its target.
+pub fn offset_in(web: &Web, node: NodeRef, x: f64, y: f64) -> (f64, f64) {
+    let Some((scene, view)) = web.view_of(node.owner()) else {
+        return (x, y);
+    };
+    let Some(number) = view.first_spot(node) else {
+        return (x, y);
+    };
+    let place = view.place(&scene, number);
+    let border = view.spot(number).fragment.padding_box().at;
+    let own = match place.matrix().inverse() {
+        Some(back) => {
+            let [x, y, _, w] = back.apply([x, y, 0.0, 1.0]);
+            if w == 0.0 { (x, y) } else { (x / w, y / w) }
+        }
+        None => (x, y),
+    };
+    (own.0 - border.x.to_f64(), own.1 - border.y.to_f64())
+}
+
+/// Returns the sizes of the rows or columns of a grid as they are used.
+fn track_sizes(view: &View, number: u32, is_down: bool) -> Option<css::Value> {
+    let fragment = &view.spot(number).fragment;
+    let Some(layout::Extra::Grid(rules)) = fragment.extra.as_deref() else {
+        return None;
+    };
+    let tracks = if is_down { &rules.down } else { &rules.across };
+    if tracks.is_empty() {
+        return None;
+    }
+    let sizes = tracks.iter().map(|(_, size)| css::Value::px(size.to_f64()));
+    let mut sizes: Vec<css::Value> = sizes.collect();
+    Some(match sizes.len() {
+        1 => sizes.remove(0),
+        _ => css::Value::List(Rc::new(sizes)),
+    })
+}
+
+impl Web {
+    /// Returns the value a property has because of where the box of an element
+    /// is and how large it is.
+    pub fn laid_value(
+        &self,
+        node: NodeRef,
+        pseudo: Option<PseudoKey>,
+        style: &Style,
+        property: Property,
+    ) -> Option<css::Value> {
+        const SIZES: [Property; 2] = [Property::WIDTH, Property::HEIGHT];
+        let find = |names: &[Property]| names.iter().position(|name| *name == property);
+        let margin = find(&layout::engine::MARGINS);
+        let padding = find(&layout::engine::PADDINGS);
+        let inset = find(&layout::engine::INSETS);
+        let size = find(&SIZES);
+        let is_transform = property == Property::TRANSFORM;
+        let is_origin =
+            property == Property::TRANSFORM_ORIGIN || property == Property::PERSPECTIVE_ORIGIN;
+        let is_tracks =
+            property == Property::GRID_TEMPLATE_COLUMNS || property == Property::GRID_TEMPLATE_ROWS;
+        let value = style.get(property);
+        let is_settled = matches!(value, css::Value::Size(..))
+            && (margin.is_some() || padding.is_some() || inset.is_some());
+        let is_any = margin.or(padding).or(inset).or(size).is_some()
+            || is_transform && !value.is(Word::NONE)
+            || is_origin
+            || is_tracks;
+        if !is_any || is_settled {
+            return None;
+        }
+        let (scene, view) = self.view_of(node.owner())?;
+        let id = match pseudo {
+            None => view.box_of(node)?,
+            Some(key) => *view.tree.by_pseudo.get(&(node, key))?,
+        };
+        let number = view.spots_of(id).next()?;
+        let own = &view.tree[id];
+        let fragment = &view.spot(number).fragment;
+        let is_line_part = own.is_inline_box();
+        let px = |length: layout::Len| Some(css::Value::px(length.to_f64()));
+        if let Some(side) = margin {
+            let is_free = value.is(Word::AUTO) && side % 2 == 1 && own.is_in_flow();
+            if !is_free {
+                return px(fragment.margin[side]);
+            }
+            let spot = view.spot(number);
+            let room = view.spot(spot.parent).fragment.content_box();
+            return px(if side == 3 {
+                spot.at.x - room.at.x
+            } else {
+                room.right() - spot.at.x - fragment.size.width
+            });
+        }
+        if let Some(side) = padding {
+            return px(fragment.padding[side]);
+        }
+        if let Some(axis) = size {
+            let is_part = matches!(own.kind, BoxKind::Column | BoxKind::ColumnGroup);
+            if is_line_part || is_part {
+                return None;
+            }
+            let is_whole = style.word(Property::BOX_SIZING) == Word::BORDER_BOX;
+            let size = if is_whole {
+                fragment.size
+            } else {
+                fragment.content_box().size
+            };
+            return px(if axis == 0 { size.width } else { size.height });
+        }
+        if let Some(side) = inset {
+            return self.used_inset(&scene, &view, number, side);
+        }
+        if is_tracks {
+            let is_down = (property == Property::GRID_TEMPLATE_ROWS) != fragment.axes.is_vertical;
+            let is_down = is_down != fragment.axes.is_vertical;
+            return track_sizes(&view, number, is_down);
+        }
+        if is_line_part {
+            return None;
+        }
+        let size = (fragment.size.width.to_f64(), fragment.size.height.to_f64());
+        if is_origin {
+            let (x, y, z) = origin(value, size);
+            let mut items = vec![css::Value::px(x), css::Value::px(y)];
+            if z != 0.0 {
+                items.push(css::Value::px(z));
+            }
+            return Some(css::Value::List(Rc::new(items)));
+        }
+        let mut plain = style.clone();
+        for other in [Property::TRANSLATE, Property::ROTATE, Property::SCALE] {
+            plain.set(other, Word::NONE.into());
+        }
+        let map = own_transform(&plain, size).0;
+        let flat = [map[0], map[1], map[4], map[5], map[12], map[13]];
+        let is_flat = css::transform::Matrix::flat(flat).0 == map;
+        let (name, numbers) = if is_flat {
+            ("matrix", &flat[..])
+        } else {
+            ("matrix3d", &map[..])
+        };
+        let numbers: Vec<String> = numbers.iter().map(f64::to_string).collect();
+        css::parse::parse_longhand(property, &format!("{name}({})", numbers.join(", ")))
+    }
+
+    /// Returns how far a placed box is from the edge of the one that holds it.
+    fn used_inset(&self, _: &Scene, view: &View, number: u32, side: usize) -> Option<css::Value> {
+        let spot = view.spot(number);
+        let own = &view.tree[spot.fragment.id];
+        let read = |side: usize, whole: f64| {
+            let value = own.style.get(layout::engine::INSETS[side]);
+            value.resolve(whole)
+        };
+        let holder = &view.spot(spot.parent).fragment;
+        match own.style.word(Property::POSITION) {
+            Word::RELATIVE | Word::STICKY => {
+                let room = holder.content_box().size;
+                let whole = if side % 2 == 0 {
+                    room.height
+                } else {
+                    room.width
+                };
+                let near = read(side, whole.to_f64());
+                let far = read((side + 2) % 4, whole.to_f64());
+                if own.style.word(Property::POSITION) == Word::STICKY {
+                    return near.map(css::Value::px);
+                }
+                Some(css::Value::px(near.unwrap_or(-far.unwrap_or(0.0))))
+            }
+            Word::ABSOLUTE | Word::FIXED => {
+                let port = holder.padding_box();
+                let margin = spot.fragment.margin;
+                let size = spot.fragment.size;
+                let whole = if side % 2 == 0 {
+                    port.size.height
+                } else {
+                    port.size.width
+                };
+                if let Some(own) = read(side, whole.to_f64()) {
+                    return Some(css::Value::px(own));
+                }
+                let distance = match side {
+                    0 => spot.at.y - port.at.y - margin.top,
+                    1 => port.right() - spot.at.x - size.width - margin.right,
+                    2 => port.bottom() - spot.at.y - size.height - margin.bottom,
+                    _ => spot.at.x - port.at.x - margin.left,
+                };
+                Some(css::Value::px(distance.to_f64()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the size of the frame a window is in, or nothing if it is in
+    /// none.
+    pub fn frame_size(&self, global: Obj) -> Option<(f64, f64)> {
+        let frame = self.scope_of(global)?.window.as_ref()?.frame.get()?;
+        let Some((_, view)) = self.view_of(frame.owner()) else {
+            return Some((0.0, 0.0));
+        };
+        let Some(number) = view.first_spot(frame) else {
+            return Some((0.0, 0.0));
+        };
+        let size = view.spot(number).fragment.content_box().size;
+        Some((size.width.to_f64(), size.height.to_f64()))
+    }
+}
+
+/// Returns the object of a window there is only one of.
+fn single(web: &Web, this: Obj, name: &'static str, interface: Interface) -> Result {
+    web.kept(this, name, || {
+        web.in_realm(web.realm_of_window(this), || {
+            Ok(web.new_platform(interface, ()))
+        })
+    })
+}
+
+/// Returns the size of the current window.
+fn window_size(web: &Web) -> (f64, f64) {
+    let device = web.device_for(Some(web.scope().global()));
+    (device.width, device.height)
+}
+
+/// The members.
+pub const CLASSES: &[Class] = &[
+    (
+        "Element",
+        &[
+            call("getClientRects", |web, this, _| {
+                let node = web.node(this);
+                let rects = web
+                    .view_of(node.owner())
+                    .map(|(scene, view)| element_rects(&scene, &view, node));
+                rect_list(web, &rects.unwrap_or_default())
+            }),
+            call("getBoundingClientRect", |web, this, _| {
+                let node = web.node(this);
+                let rects = web
+                    .view_of(node.owner())
+                    .map(|(scene, view)| element_rects(&scene, &view, node));
+                rect_around(web, &rects.unwrap_or_default())
+            }),
+            call("checkVisibility", check_visibility),
+            call("scrollIntoView", scroll_into_view),
+            call("scroll", |web, this, args| {
+                scroll_element(web, this, args, false)
+            }),
+            call("scrollTo", |web, this, args| {
+                scroll_element(web, this, args, false)
+            }),
+            call("scrollBy", |web, this, args| {
+                scroll_element(web, this, args, true)
+            }),
+            both(
+                "scrollTop",
+                |web, this, _| Ok(element_scroll(web, this).1.into()),
+                |web, this, args| set_element_scroll(web, this, args[0], true),
+            ),
+            both(
+                "scrollLeft",
+                |web, this, _| Ok(element_scroll(web, this).0.into()),
+                |web, this, args| set_element_scroll(web, this, args[0], false),
+            ),
+            call("scrollWidth", |web, this, _| {
+                Ok(scroll_size(web, this).0.into())
+            }),
+            call("scrollHeight", |web, this, _| {
+                Ok(scroll_size(web, this).1.into())
+            }),
+            call("clientTop", |web, this, _| {
+                Ok(client_rect(web, this)[1].into())
+            }),
+            call("clientLeft", |web, this, _| {
+                Ok(client_rect(web, this)[0].into())
+            }),
+            call("clientWidth", |web, this, _| {
+                Ok(client_rect(web, this)[2].into())
+            }),
+            call("clientHeight", |web, this, _| {
+                Ok(client_rect(web, this)[3].into())
+            }),
+            call("currentCSSZoom", |_, _, _| Ok(Value::int(1))),
+        ],
+    ),
+    (
+        "HTMLElement",
+        &[
+            call("offsetParent", |web, this, _| {
+                let node = web.node(this);
+                let found = web
+                    .view_of(node.owner())
+                    .and_then(|(_, view)| seen_offset_parent(web, &view, node));
+                Ok(web.wrap_or_null(found))
+            }),
+            call("offsetTop", |web, this, _| {
+                Ok(offset_rect(web, this)[1].into())
+            }),
+            call("offsetLeft", |web, this, _| {
+                Ok(offset_rect(web, this)[0].into())
+            }),
+            call("offsetWidth", |web, this, _| {
+                Ok(offset_rect(web, this)[2].into())
+            }),
+            call("offsetHeight", |web, this, _| {
+                Ok(offset_rect(web, this)[3].into())
+            }),
+        ],
+    ),
+    (
+        "Range",
+        &[
+            call("getClientRects", |web, this, _| {
+                rect_list(web, &range_rects(web, this))
+            }),
+            call("getBoundingClientRect", |web, this, _| {
+                rect_around(web, &range_rects(web, this))
+            }),
+        ],
+    ),
+    (
+        "Document ShadowRoot",
+        &[
+            call("elementFromPoint", |web, this, args| {
+                let found = elements_at(web, this, args, 1);
+                Ok(web.wrap_or_null(found.first().copied()))
+            }),
+            call("elementsFromPoint", |web, this, args| {
+                let list = web.new_array(&[]);
+                for node in elements_at(web, this, args, usize::MAX) {
+                    web.push(list, web.wrap(node));
+                }
+                Ok(list.into())
+            }),
+        ],
+    ),
+    (
+        "Window",
+        &[
+            call("scrollX", |web, this, _| {
+                Ok(window_scroll(web, this).0.into())
+            }),
+            call("pageXOffset", |web, this, _| {
+                Ok(window_scroll(web, this).0.into())
+            }),
+            call("scrollY", |web, this, _| {
+                Ok(window_scroll(web, this).1.into())
+            }),
+            call("pageYOffset", |web, this, _| {
+                Ok(window_scroll(web, this).1.into())
+            }),
+            call("scroll", |web, this, args| {
+                scroll_window(web, this, args, false)
+            }),
+            call("scrollTo", |web, this, args| {
+                scroll_window(web, this, args, false)
+            }),
+            call("scrollBy", |web, this, args| {
+                scroll_window(web, this, args, true)
+            }),
+            call("moveTo", |_, _, _| Ok(Value::UNDEFINED)),
+            call("moveBy", |_, _, _| Ok(Value::UNDEFINED)),
+            call("resizeTo", |_, _, _| Ok(Value::UNDEFINED)),
+            call("resizeBy", |_, _, _| Ok(Value::UNDEFINED)),
+            call("screenX", |_, _, _| Ok(Value::ZERO)),
+            call("screenLeft", |_, _, _| Ok(Value::ZERO)),
+            call("screenY", |_, _, _| Ok(Value::ZERO)),
+            call("screenTop", |_, _, _| Ok(Value::ZERO)),
+            call("screen", |web, this, _| {
+                single(web, this, "screen", Interface::named("Screen"))
+            }),
+            call("visualViewport", |web, this, _| {
+                let interface = Interface::named("VisualViewport");
+                single(web, this, "visualViewport", interface)
+            }),
+        ],
+    ),
+    (
+        "Screen",
+        &[
+            call("width", |_, _, _| Ok(Value::int(SCREEN.0))),
+            call("height", |_, _, _| Ok(Value::int(SCREEN.1))),
+            call("availWidth", |_, _, _| Ok(Value::int(SCREEN.0))),
+            call("availHeight", |_, _, _| Ok(Value::int(SCREEN.1))),
+            call("colorDepth", |_, _, _| Ok(Value::int(24))),
+            call("pixelDepth", |_, _, _| Ok(Value::int(24))),
+            call("orientation", |web, this, _| {
+                web.kept(this, "orientation", || {
+                    Ok(web.new_platform(Interface::named("ScreenOrientation"), ()))
+                })
+            }),
+        ],
+    ),
+    (
+        "ScreenOrientation",
+        &[
+            call("type", |web, _, _| Ok(web.text("landscape-primary"))),
+            call("angle", |_, _, _| Ok(Value::ZERO)),
+            call("unlock", |_, _, _| Ok(Value::UNDEFINED)),
+            call("lock", |web, _, _| {
+                let message = "screen.orientation.lock() is not available on this device.";
+                Err(web.fail_dom("NotSupportedError", message))
+            }),
+        ],
+    ),
+    (
+        "VisualViewport",
+        &[
+            call("offsetLeft", |_, _, _| Ok(Value::ZERO)),
+            call("offsetTop", |_, _, _| Ok(Value::ZERO)),
+            call("pageLeft", |web, _, _| {
+                Ok(window_scroll(web, web.scope().global()).0.into())
+            }),
+            call("pageTop", |web, _, _| {
+                Ok(window_scroll(web, web.scope().global()).1.into())
+            }),
+            call("width", |web, _, _| Ok(window_size(web).0.into())),
+            call("height", |web, _, _| Ok(window_size(web).1.into())),
+            call("scale", |_, _, _| Ok(Value::int(1))),
+        ],
+    ),
+];

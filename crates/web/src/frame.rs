@@ -69,6 +69,12 @@ impl Web {
             let Some(scope) = self.scope_of(global) else {
                 continue;
             };
+            if scope.window.is_some() {
+                self.enter(scope.realm(), || {
+                    self.tell_scrolls(scope.document());
+                    Ok(())
+                });
+            }
             let calls = &scope.callbacks;
             let waiting = std::mem::take(&mut *calls.waiting.borrow_mut());
             if waiting.is_empty() {

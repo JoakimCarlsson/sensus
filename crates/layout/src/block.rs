@@ -405,7 +405,10 @@ impl Engine<'_> {
         }
         let floats = flow.clear_line(true, true).unwrap_or_default();
         let end = flow.next().max(floats).max(frame.start());
-        let content = end + frame.end();
+        let content = match self.rows_size(id) {
+            Some(rows) => frame.start() + rows + frame.end(),
+            None => end + frame.end(),
+        };
         let mut size = self.block_size(id, space, &frame, inline, content);
         if self.tree.is_quirky
             && own.is(flag::ROOT | flag::BODY)
@@ -450,6 +453,18 @@ impl Engine<'_> {
             builder.frame.padding.start -= shift;
         }
         self.finish(builder, Logical::new(inline, size), space)
+    }
+
+    /// Returns the size across lines of a control that has a number of rows.
+    fn rows_size(&self, id: BoxId) -> Option<Len> {
+        let own = &self.tree[id];
+        let (rows, more) = match own.control.as_deref()? {
+            Control::Area(_, _, _, rows) => (*rows, Len::ZERO),
+            Control::List(rows) => (*rows, Len::px(1.0)),
+            _ => return None,
+        };
+        let line = self.line_height(&own.style, id) + more;
+        Some(line.times(rows.into()))
     }
 
     /// Returns how far the content of a block moves because of the room that

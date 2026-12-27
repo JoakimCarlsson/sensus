@@ -5,7 +5,7 @@ mod block;
 mod columns;
 pub mod counters;
 pub mod effects;
-mod engine;
+pub mod engine;
 pub mod features;
 mod flex;
 pub mod fonts;

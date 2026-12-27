@@ -552,6 +552,64 @@ impl View {
         &self.spots[number as usize]
     }
 
+    /// Returns the rectangles of a part of a text, from a byte to a byte, each
+    /// in a spot.
+    pub fn text_rects(&self, node: NodeRef, from: u32, to: u32) -> Vec<(u32, [f64; 4])> {
+        let mut found = Vec::new();
+        for (number, spot) in self.spots.iter().enumerate() {
+            let Shape::Text(part) = &spot.fragment.shape else {
+                continue;
+            };
+            if self.tree[spot.fragment.id].node != Some(node) {
+                continue;
+            }
+            let mut reach: Option<(f64, f64)> = None;
+            for origin in &part.paragraph.origins {
+                let last = origin.first + (origin.end - origin.start);
+                if origin.node != node
+                    || origin.end < part.start
+                    || origin.start > part.end
+                    || to < origin.first
+                    || from > last
+                {
+                    continue;
+                }
+                let place = |own: u32| origin.start + own.clamp(origin.first, last) - origin.first;
+                let (start, end) = (place(from), place(to));
+                if end < part.start || start > part.end || start == end && from != to {
+                    continue;
+                }
+                let step = |own: u32| (f64::from(part.reach(own)) * 64.0).round() / 64.0;
+                let own = (step(start), step(end));
+                reach = Some(reach.map_or(own, |known| (known.0.min(own.0), known.1.max(own.1))));
+            }
+            let Some((start, end)) = reach else { continue };
+            if start == end && from != to {
+                continue;
+            }
+            let size = spot.fragment.size;
+            let axes = spot.fragment.axes;
+            let along = axes.size(size).inline.to_f64();
+            let is_reversed = part.paragraph.items[part.item as usize].level % 2 == 1;
+            let start_at = if is_reversed != axes.is_rising {
+                along - end
+            } else {
+                start
+            };
+            let (width, height) = (size.width.to_f64(), size.height.to_f64());
+            let rect = if axes.is_vertical {
+                [0.0, start_at, width, end - start]
+            } else {
+                [start_at, 0.0, end - start, height]
+            };
+            found.push((number as u32, rect));
+            if from == to {
+                break;
+            }
+        }
+        found
+    }
+
     /// Returns the style of a spot.
     pub fn style(&self, number: u32) -> &Rc<Style> {
         &self.tree[self.spot(number).fragment.id].style

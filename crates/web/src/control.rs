@@ -372,6 +372,18 @@ pub fn input_value(node: NodeRef) -> String {
     }
 }
 
+/// Returns how far a slider is, between 0 and 1.
+pub fn share_of(node: NodeRef) -> f64 {
+    let (min, max) = range(node, "range");
+    let (min, max) = (min.unwrap_or(0.0), max.unwrap_or(100.0));
+    let value = parse_double(&input_value(node)).unwrap_or(min);
+    if max > min {
+        ((value - min) / (max - min)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 /// Returns the value of a text area with plain line breaks.
 pub fn area_value(node: NodeRef) -> String {
     let known = info(node).and_then(|info| info.value.borrow().clone());

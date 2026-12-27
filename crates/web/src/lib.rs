@@ -6,6 +6,7 @@ pub mod activation;
 pub mod address;
 pub mod attributes;
 pub mod bind;
+pub mod boxes;
 pub mod canvas;
 pub mod clone;
 pub mod coding;
@@ -49,6 +50,7 @@ pub mod port;
 pub mod random;
 pub mod range;
 pub mod reflect;
+pub mod scene;
 pub mod script;
 pub mod select;
 pub mod shadow;
@@ -79,6 +81,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     document::CLASSES,
     event::CLASSES,
     window::CLASSES,
+    boxes::CLASSES,
     navigation::CLASSES,
     storage::CLASSES,
     frame::CLASSES,

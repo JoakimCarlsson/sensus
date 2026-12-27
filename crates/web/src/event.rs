@@ -1166,6 +1166,37 @@ fn coordinate(web: &Web, this: Obj, name: &str) -> Result {
     })
 }
 
+/// Returns where a mouse event is in the window.
+fn client_point(web: &Web, this: Obj) -> (f64, f64) {
+    let fields = event(&this).fields.get();
+    let read = |name: &str| web.field(fields, name).as_number().unwrap_or(0.0);
+    (read("clientX"), read("clientY"))
+}
+
+/// Returns where a mouse event is on the page.
+fn page_point(web: &Web, this: Obj) -> (f64, f64) {
+    let (x, y) = client_point(web, this);
+    let window = web.field(event(&this).fields.get(), "view").as_object();
+    let document = match event(&this).target.get() {
+        Some(Target::Node(node)) => Some(node.owner()),
+        _ => window
+            .and_then(|window| web.scope_of(web.inner_of(window)))
+            .map(|scope| scope.document()),
+    };
+    let info = document.and_then(crate::document::info);
+    let scroll = info.map_or((0.0, 0.0), |info| info.scroll.get());
+    (x + scroll.0, y + scroll.1)
+}
+
+/// Returns where a mouse event is in its target.
+fn offset_point(web: &Web, this: Obj) -> (f64, f64) {
+    let (x, y) = client_point(web, this);
+    match event(&this).target.get() {
+        Some(Target::Node(node)) => crate::boxes::offset_in(web, node, x, y),
+        _ => page_point(web, this),
+    }
+}
+
 /// Makes an event object as `document.createEvent` does.
 ///
 /// # Errors
@@ -1349,12 +1380,16 @@ pub const CLASSES: &[Class] = &[
         "MouseEvent",
         &[
             call("getModifierState", modifier_state),
-            call("pageX", |web, this, _| coordinate(web, this, "clientX")),
-            call("pageY", |web, this, _| coordinate(web, this, "clientY")),
+            call("pageX", |web, this, _| Ok(page_point(web, this).0.into())),
+            call("pageY", |web, this, _| Ok(page_point(web, this).1.into())),
             call("x", |web, this, _| coordinate(web, this, "clientX")),
             call("y", |web, this, _| coordinate(web, this, "clientY")),
-            call("offsetX", |web, this, _| coordinate(web, this, "clientX")),
-            call("offsetY", |web, this, _| coordinate(web, this, "clientY")),
+            call("offsetX", |web, this, _| {
+                Ok(offset_point(web, this).0.into())
+            }),
+            call("offsetY", |web, this, _| {
+                Ok(offset_point(web, this).1.into())
+            }),
             call("layerX", |web, this, _| coordinate(web, this, "clientX")),
             call("layerY", |web, this, _| coordinate(web, this, "clientY")),
             call("initMouseEvent", |web, this, args| {

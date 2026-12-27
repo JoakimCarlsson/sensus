@@ -100,6 +100,14 @@ pub struct DocumentInfo {
     pub fallback: RefCell<Option<Url>>,
     /// The styles of its elements.
     pub looks: RefCell<Option<Rc<Looks>>>,
+    /// The boxes of its elements.
+    pub view: RefCell<Option<crate::scene::Kept>>,
+    /// How far the window is scrolled.
+    pub scroll: Cell<(f64, f64)>,
+    /// The elements that are scrolled.
+    pub scrolled: RefCell<Vec<NodeRef>>,
+    /// What was scrolled since programs were told last.
+    pub scroll_events: RefCell<Vec<NodeRef>>,
     /// Pictures that were loaded for it.
     pub album: crate::picture::Album,
     /// How many style sheets scripts wait for.
@@ -115,6 +123,8 @@ unsafe impl Trace for DocumentInfo {
         self.focused.get().trace(marker);
         self.target.get().trace(marker);
         self.held_script.trace(marker);
+        self.scrolled.borrow().trace(marker);
+        self.scroll_events.borrow().trace(marker);
         self.album.trace(marker);
         if let Some(parser) = &*self.parser.borrow() {
             parser.trace(marker);
@@ -189,6 +199,10 @@ impl Web {
             album: crate::picture::Album::default(),
             sheets_waiting: Cell::new(0),
             held_script: Cell::new(None),
+            view: RefCell::default(),
+            scroll: Cell::default(),
+            scrolled: RefCell::default(),
+            scroll_events: RefCell::default(),
         };
         let made = self.heap.alloc(made);
         document_of(document).info.set(Some(made.erase()));

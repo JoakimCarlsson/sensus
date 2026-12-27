@@ -806,7 +806,7 @@ fn read_number(node: NodeRef, local: Atom) -> Option<f64> {
 }
 
 /// Returns the numbers of a meter: least, most, low, high, best, value.
-fn meter(node: NodeRef) -> [f64; 6] {
+pub fn meter(node: NodeRef) -> [f64; 6] {
     let read = |local| read_number(node, local);
     let min = read(name::min).unwrap_or(0.0);
     let max = read(name::max).unwrap_or(1.0).max(min);
@@ -820,7 +820,7 @@ fn meter(node: NodeRef) -> [f64; 6] {
 }
 
 /// Returns the value and length of a progress bar.
-fn progress(node: NodeRef) -> (Option<f64>, f64) {
+pub fn progress(node: NodeRef) -> (Option<f64>, f64) {
     let max = read_number(node, name::max)
         .filter(|max| *max > 0.0)
         .unwrap_or(1.0);

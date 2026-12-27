@@ -18,6 +18,7 @@ use paint::Surface;
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use url::Url;
 
 /// A picture that was loaded.
 pub struct Loaded {
@@ -124,11 +125,16 @@ impl Shown {
 
 /// Pictures of a document by their address and how they were asked for.
 #[derive(Default)]
-pub struct Album(RefCell<Vec<(String, Rc<Loaded>)>>);
+pub struct Album {
+    /// Those that are there.
+    loaded: RefCell<Vec<(String, Rc<Loaded>)>>,
+    /// The addresses styles asked for.
+    asked: RefCell<Vec<String>>,
+}
 
 unsafe impl Trace for Album {
     fn trace(&self, marker: &mut Marker) {
-        for (_, loaded) in &*self.0.borrow() {
+        for (_, loaded) in &*self.loaded.borrow() {
             loaded.trace(marker);
         }
     }
@@ -137,14 +143,24 @@ unsafe impl Trace for Album {
 impl Album {
     /// Returns a picture.
     fn find(&self, key: &str) -> Option<Rc<Loaded>> {
-        let list = self.0.borrow();
+        let list = self.loaded.borrow();
         let found = list.iter().find(|(known, _)| known == key);
         found.map(|(_, loaded)| loaded.clone())
     }
 
+    /// Notes that a style asks for a picture. Returns whether none did before.
+    fn wants(&self, key: &str) -> bool {
+        let mut asked = self.asked.borrow_mut();
+        let is_new = !asked.iter().any(|known| known == key);
+        if is_new {
+            asked.push(key.to_owned());
+        }
+        is_new
+    }
+
     /// Adds a picture.
     fn add(&self, key: String, loaded: Rc<Loaded>) {
-        let mut list = self.0.borrow_mut();
+        let mut list = self.loaded.borrow_mut();
         list.retain(|(known, _)| *known != key);
         list.push((key, loaded));
     }
@@ -589,6 +605,36 @@ impl Web {
             event::fire_at(web, node, "load", 0);
             web.release_picture(node, document);
         });
+    }
+
+    /// Returns the picture at an address a style names. It is asked for if that
+    /// did not happen yet, and the document is shown anew once it is there.
+    pub fn style_picture(&self, document: NodeRef, address: &str) -> Option<Rc<Loaded>> {
+        let info = crate::document::info(document)?;
+        if let Some(found) = info.album.find(address) {
+            return Some(found);
+        }
+        if !info.album.wants(address) {
+            return None;
+        }
+        let url = Url::parse(address, None)?;
+        self.hold_load(document);
+        let key = address.to_owned();
+        let request = self.request(document, url, "image");
+        self.fetch(
+            request,
+            vec![document.erase()],
+            move |web, held, outcome| {
+                let document: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
+                let loaded = web.read_picture(outcome).map(Rc::new);
+                if let (Some(loaded), Some(info)) = (loaded, crate::document::info(document)) {
+                    info.album.add(key, loaded);
+                    document.touch();
+                }
+                web.release_load(document);
+            },
+        );
+        None
     }
 
     /// Notes that an element has to be drawn anew.

@@ -1,0 +1,457 @@
+//! What layout asks about a document, and the boxes of documents as they are
+//! now.
+
+use crate::document::{DocumentInfo, info};
+use crate::form::{attribute, control_type, is_checked, is_selected, value_of};
+use crate::info::info as element_info;
+use crate::picture::{Progress, with_picture};
+use crate::sheets::{Looks, each_rule, is_quirky};
+use crate::state::Live;
+use crate::web::Web;
+use css::cascade::PseudoKey;
+use css::media::Device;
+use css::sheet::{RuleKind, Sheet};
+use css::style::Style;
+use css::{Property, Word};
+use dom::{Atom, FastMap, Kind, Namespace, NodeRef, Tree, name};
+use gc::Gc;
+use layout::View;
+use layout::counters::CounterStyles;
+use layout::tree::{Content, Control, Natural, Page, Picture};
+use std::rc::Rc;
+
+/// The size of frames, videos and drawings that say nothing about it.
+const USUAL_SIZE: (f64, f64) = (300.0, 150.0);
+/// The size of the controls of sounds.
+const SOUND_SIZE: (f64, f64) = (300.0, 54.0);
+
+/// The boxes of a document and what they were made for.
+pub struct Kept {
+    /// The version of the document.
+    version: u64,
+    /// The version of states that are not in the document.
+    states: u64,
+    /// What it is shown on.
+    device: Device,
+    /// The boxes.
+    view: Rc<View>,
+}
+
+/// A document as layout sees it.
+pub struct Scene<'w> {
+    /// The engine.
+    web: &'w Web,
+    /// What is known about the document.
+    info: Gc<DocumentInfo>,
+    /// The document.
+    document: NodeRef,
+    /// Its styles.
+    looks: Rc<Looks>,
+    /// Its fonts.
+    book: Rc<layout::Book>,
+}
+
+impl Scene<'_> {
+    /// Returns what is known about the document.
+    pub fn info(&self) -> &DocumentInfo {
+        &self.info
+    }
+}
+
+/// Reads an attribute that is a size in pixels.
+fn size_attribute(node: NodeRef, local: Atom) -> Option<f64> {
+    let text = attribute(node, local)?;
+    let number = crate::reflect::parse_integer(&text)?;
+    (0..=i64::from(i32::MAX))
+        .contains(&number)
+        .then_some(number as f64)
+}
+
+/// Returns the sides of a `canvas`.
+fn canvas_size(node: NodeRef) -> Natural {
+    Natural::sized(
+        size_attribute(node, name::width).unwrap_or(USUAL_SIZE.0),
+        size_attribute(node, name::height).unwrap_or(USUAL_SIZE.1),
+    )
+}
+
+/// Returns the size an `svg` element has by itself.
+pub fn drawing_size(node: NodeRef) -> Natural {
+    let side = |local: Atom| {
+        let text = attribute(node, local)?;
+        let text = text.trim();
+        let text = text.strip_suffix("px").unwrap_or(text);
+        text.parse::<f64>().ok().filter(|side| *side >= 0.0)
+    };
+    let (width, height) = (side(name::width), side(name::height));
+    let view = attribute(node, Atom::new("viewBox")).and_then(|view| {
+        let parts = view.split(|c: char| c.is_ascii_whitespace() || c == ',');
+        let numbers = parts.filter(|part| !part.is_empty());
+        let numbers: Vec<f64> = numbers.filter_map(|part| part.parse().ok()).collect();
+        <[f64; 4]>::try_from(numbers).ok()
+    });
+    let ratio = match (width, height) {
+        (Some(width), Some(height)) if width > 0.0 && height > 0.0 => Some(width / height),
+        _ => view
+            .filter(|view| view[2] > 0.0 && view[3] > 0.0)
+            .map(|view| view[2] / view[3]),
+    };
+    Natural {
+        width,
+        height,
+        ratio,
+    }
+}
+
+/// Returns what an `img` element or a button with a picture shows.
+fn image_content(node: NodeRef) -> Content {
+    let (size, is_open) = with_picture(node, |shown| {
+        (
+            shown.size(),
+            shown.is_pending && shown.progress != Progress::Broken,
+        )
+    })
+    .unwrap_or_default();
+    if let Some((width, height)) = size {
+        return Content::Replaced(Natural::sized(width, height));
+    }
+    let text = attribute(node, Atom::new("alt")).unwrap_or_default();
+    if is_open || text.is_empty() {
+        return Content::Replaced(Natural::sized(0.0, 0.0));
+    }
+    Content::Text(text)
+}
+
+/// Returns the text of an option as it is shown.
+fn option_label(option: NodeRef) -> String {
+    attribute(option, Atom::new("label"))
+        .filter(|label| !label.is_empty())
+        .unwrap_or_else(|| crate::select::option_text(option))
+}
+
+/// Returns what a `select` element shows.
+fn select_content(node: NodeRef) -> Control {
+    let size = size_attribute(node, name::size).filter(|size| *size >= 1.0);
+    let is_multiple = attribute(node, name::multiple).is_some();
+    if is_multiple || size.is_some_and(|size| size > 1.0) {
+        return Control::List(size.unwrap_or(4.0) as u32);
+    }
+    let options = node.descendants().filter(|node| node.is_html(name::option));
+    let options: Vec<NodeRef> = options.collect();
+    let chosen = options.iter().find(|option| is_selected(**option));
+    Control::Menu(
+        chosen
+            .map(|option| option_label(*option))
+            .unwrap_or_default(),
+        options.into_iter().map(option_label).collect(),
+    )
+}
+
+/// Returns the text of a line that can be changed, or the hint if it is empty.
+fn field_text(node: NodeRef, value: String) -> (String, bool) {
+    if value.is_empty()
+        && let Some(hint) = attribute(node, name::placeholder)
+    {
+        return (hint.replace(['\n', '\r'], ""), true);
+    }
+    (value, false)
+}
+
+/// Returns what an `input` element shows.
+fn input_content(node: NodeRef) -> Content {
+    let kind = control_type(node);
+    let given = || attribute(node, name::value);
+    let control = match kind.as_str() {
+        "hidden" => return Content::Nothing,
+        "image" => return image_content(node),
+        "checkbox" => {
+            let is_open = element_info(node).is_some_and(|info| info.indeterminate.get());
+            Control::Check((!is_open).then(|| is_checked(node)))
+        }
+        "radio" => Control::Radio(is_checked(node)),
+        "range" => Control::Range(crate::control::share_of(node)),
+        "color" => {
+            let value = value_of(node);
+            let number = value
+                .get(1..)
+                .and_then(|digits| u32::from_str_radix(digits, 16).ok());
+            let [_, red, green, blue] = number.unwrap_or(0).to_be_bytes();
+            Control::Color([red, green, blue, 255])
+        }
+        "submit" => Control::Label(given().unwrap_or_else(|| "Submit".to_owned())),
+        "reset" => Control::Label(given().unwrap_or_else(|| "Reset".to_owned())),
+        "button" => Control::Label(given().unwrap_or_default()),
+        "file" => {
+            let files = element_info(node).and_then(|info| info.files.get());
+            let files = files.map(|files| crate::files::files_of(&files).to_vec());
+            let files = files.unwrap_or_default();
+            let is_multiple = attribute(node, name::multiple).is_some();
+            let label = if is_multiple {
+                "Choose Files"
+            } else {
+                "Choose File"
+            };
+            let text = match &files[..] {
+                [] => "No file chosen".to_owned(),
+                [file] => crate::files::blob_of(file)
+                    .map(|file| file.name.to_string())
+                    .unwrap_or_default(),
+                all => format!("{} files", all.len()),
+            };
+            Control::File(label.to_owned(), text)
+        }
+        other => {
+            let value = value_of(node);
+            let empty = match other {
+                "date" => "mm/dd/yyyy",
+                "datetime-local" => "mm/dd/yyyy, --:-- --",
+                "month" => "--------- ----",
+                "week" => "Week --, ----",
+                "time" => "--:-- --",
+                _ => "",
+            };
+            let count = size_attribute(node, name::size).filter(|size| *size > 0.0);
+            let (text, is_hint) = if value.is_empty() && !empty.is_empty() {
+                (empty.to_owned(), false)
+            } else if other == "password" && !value.is_empty() {
+                ("•".repeat(value.chars().count()), false)
+            } else {
+                field_text(node, value)
+            };
+            Control::Field(text, is_hint, count.unwrap_or(20.0) as u32)
+        }
+    };
+    Content::Control(Rc::new(control))
+}
+
+impl Page for Scene<'_> {
+    fn style(&self, node: NodeRef) -> Rc<Style> {
+        self.looks.styles.style(node, &Live { web: self.web })
+    }
+
+    fn pseudo(&self, node: NodeRef, key: PseudoKey) -> Option<Rc<Style>> {
+        self.looks.styles.pseudo(node, key, &Live { web: self.web })
+    }
+
+    fn children(&self, node: NodeRef) -> Vec<NodeRef> {
+        shown_children(self.web, node)
+    }
+
+    fn content(&self, node: NodeRef) -> Content {
+        let Some(element) = node.as_element() else {
+            return Content::Children;
+        };
+        if element.namespace == Namespace::Svg {
+            return if element.local.as_str() == "svg" {
+                Content::Shapes(drawing_size(node))
+            } else {
+                Content::Nothing
+            };
+        }
+        if element.namespace != Namespace::Html {
+            return Content::Children;
+        }
+        let framed = Natural {
+            width: Some(USUAL_SIZE.0),
+            height: Some(USUAL_SIZE.1),
+            ratio: None,
+        };
+        let content = match element.local.as_str() {
+            "br" => Content::Break,
+            "wbr" => Content::WordBreak,
+            "img" => image_content(node),
+            "canvas" => Content::Replaced(canvas_size(node)),
+            "video" => Content::Replaced(Natural::sized(USUAL_SIZE.0, USUAL_SIZE.1)),
+            "audio" => Content::Replaced(Natural::sized(SOUND_SIZE.0, SOUND_SIZE.1)),
+            "iframe" | "embed" | "frame" => Content::Replaced(framed),
+            "object" if element_info(node).is_some_and(|info| info.window.get().is_some()) => {
+                Content::Replaced(framed)
+            }
+            "noscript" => Content::Nothing,
+            "input" => input_content(node),
+            "button" => Content::Control(Rc::new(Control::Button)),
+            "select" => Content::Control(Rc::new(select_content(node))),
+            "textarea" => {
+                let count = |local: Atom, usual: f64| {
+                    let own = size_attribute(node, local).filter(|own| *own > 0.0);
+                    own.unwrap_or(usual) as u32
+                };
+                let value = value_of(node);
+                let (text, is_hint) = match attribute(node, name::placeholder) {
+                    Some(hint) if value.is_empty() => (hint, true),
+                    _ => (value, false),
+                };
+                let columns = count(Atom::new("cols"), 20.0);
+                let rows = count(Atom::new("rows"), 2.0);
+                Content::Control(Rc::new(Control::Area(text, is_hint, columns, rows)))
+            }
+            "progress" => {
+                let (value, max) = crate::html::progress(node);
+                let share = value.map(|value| value / max);
+                Content::Control(Rc::new(Control::Progress(share)))
+            }
+            "meter" => {
+                let [min, max, low, high, best, value] = crate::html::meter(node);
+                let zone = |number: f64| {
+                    if number < low {
+                        0
+                    } else if number > high {
+                        2
+                    } else {
+                        1
+                    }
+                };
+                let (wanted, own): (i32, i32) = (zone(best), zone(value));
+                let share = if max > min {
+                    (value - min) / (max - min)
+                } else {
+                    0.0
+                };
+                let distance = wanted.abs_diff(own) as u8;
+                Content::Control(Rc::new(Control::Meter(share, distance)))
+            }
+            _ => Content::Children,
+        };
+        let is_plain = matches!(
+            &content,
+            Content::Control(control) if matches!(
+                **control,
+                Control::Check(_)
+                    | Control::Radio(_)
+                    | Control::Range(_)
+                    | Control::Progress(_)
+                    | Control::Meter(..)
+            )
+        ) && self.style(node).word(Property::APPEARANCE) == Word::NONE;
+        if is_plain {
+            return Content::Children;
+        }
+        content
+    }
+
+    fn picture(&self, _: Option<NodeRef>, address: &str) -> Option<Picture> {
+        let loaded = self.web.style_picture(self.document, address)?;
+        let (width, height) = (f64::from(loaded.width), f64::from(loaded.height));
+        Some(Picture {
+            natural: Natural::sized(width, height),
+            surface: loaded.surface(),
+        })
+    }
+
+    fn book(&self) -> Rc<layout::Book> {
+        self.book.clone()
+    }
+
+    fn counter_styles(&self) -> Rc<CounterStyles> {
+        self.looks.counters.borrow().clone()
+    }
+
+    fn device(&self) -> Device {
+        self.looks.styles.device.get()
+    }
+
+    fn scroll(&self, node: NodeRef) -> (f64, f64) {
+        element_info(node).map_or((0.0, 0.0), |info| info.scroll.get())
+    }
+
+    fn window_scroll(&self) -> (f64, f64) {
+        self.info.scroll.get()
+    }
+
+    fn is_quirky(&self) -> bool {
+        is_quirky(self.document)
+    }
+}
+
+/// Returns the nodes shown in an element: those of its shadow tree or slot, and
+/// only the summary of details that are closed.
+pub fn shown_children(web: &Web, node: NodeRef) -> Vec<NodeRef> {
+    if let Some(shadow) = node.shadow() {
+        return shadow.children().collect();
+    }
+    if web.has_shadows.get() && node.is_html(name::slot) {
+        let assigned = crate::shadow::assigned_nodes(node);
+        if !assigned.is_empty() {
+            return assigned;
+        }
+    }
+    if node.is_html(name::details) {
+        let summary = node.children().find(|child| child.is_html(name::summary));
+        if attribute(node, name::open).is_none() {
+            return summary.into_iter().collect();
+        }
+        let others = node.children().filter(|child| Some(*child) != summary);
+        return summary.into_iter().chain(others).collect();
+    }
+    node.children().collect()
+}
+
+/// Returns the node around another one in what is shown.
+pub fn shown_parent(web: &Web, node: NodeRef) -> Option<NodeRef> {
+    if web.has_shadows.get()
+        && node.kind() != Kind::Document
+        && let Some(slot) = crate::shadow::assigned_slot(node)
+    {
+        return Some(slot);
+    }
+    let parent = node.parent()?;
+    match parent.as_shadow() {
+        Some(shadow) => Some(shadow.host),
+        None => Some(parent),
+    }
+}
+
+/// Collects the ways to write counters that sheets have.
+pub fn counter_styles(sheets: &[Rc<Sheet>]) -> CounterStyles {
+    let mut rules = FastMap::default();
+    for sheet in sheets.iter().filter(|sheet| !sheet.is_disabled.get()) {
+        for rule in &*sheet.rules.borrow() {
+            each_rule(rule, &mut |rule| {
+                if let RuleKind::CounterStyle(name, list) = &rule.kind {
+                    rules.insert(*name.borrow(), list.borrow().clone());
+                }
+            });
+        }
+    }
+    CounterStyles::new(rules)
+}
+
+impl Web {
+    /// Returns a document as layout sees it, if a window shows it.
+    pub fn scene(&self, document: NodeRef) -> Option<Scene<'_>> {
+        let info = info(document)?;
+        let scope = self.scope_of(info.global.get()?)?;
+        Some(Scene {
+            web: self,
+            info,
+            document,
+            looks: self.looks(document),
+            book: scope.book.clone(),
+        })
+    }
+
+    /// Returns the boxes of a document as it is now, if a window shows it.
+    pub fn view_of(&self, document: NodeRef) -> Option<(Scene<'_>, Rc<View>)> {
+        let scene = self.scene(document)?;
+        let version = crate::document::document_of(document).version.get();
+        let states = crate::info::version();
+        let device = scene.device();
+        let known = scene.info.view.borrow().as_ref().and_then(|kept| {
+            let is_same = kept.version == version && kept.states == states && kept.device == device;
+            is_same.then(|| kept.view.clone())
+        });
+        if let Some(view) = known {
+            return Some((scene, view));
+        }
+        let root = crate::document::root_element(document);
+        let view = Rc::new(View::new(&scene, root));
+        *scene.info.view.borrow_mut() = Some(Kept {
+            version,
+            states,
+            device,
+            view: view.clone(),
+        });
+        self.limit_scrolls(&scene, &view);
+        Some((scene, view))
+    }
+}

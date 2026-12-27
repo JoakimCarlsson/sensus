@@ -1327,12 +1327,14 @@ impl Builder<'_> {
                 }
                 self.add_text(inner, text);
                 self.settle(inner);
+                self.tree[inner].flags |= flag::LINES;
             }
             Control::Label(text) | Control::Menu(text, _) => {
                 let plain = self.plain_style(style);
                 let inner = self.add(id, Kind::Block, plain, flag::ANONYMOUS);
                 self.add_text(inner, text);
                 self.settle(inner);
+                self.tree[inner].flags |= flag::LINES;
             }
             Control::File(label, name) => {
                 let button = self.page.pseudo(node, PseudoKey::FileSelectorButton);
