@@ -232,8 +232,9 @@ fn check_radius(web: &Web, radius: f64) -> Result<()> {
     Err(web.fail_dom("IndexSizeError", &message))
 }
 
-/// Reads a radius of `roundRect`: how far it goes across and down.
-fn radius(web: &Web, value: Value) -> Result<(f64, f64)> {
+/// Reads a radius of `roundRect`: how far it goes across and down. Returns
+/// nothing if that is not finite.
+fn radius(web: &Web, value: Value) -> Result<Option<(f64, f64)>> {
     let pair = match value.as_number() {
         Some(number) => (number, number),
         None => {
@@ -241,11 +242,14 @@ fn radius(web: &Web, value: Value) -> Result<(f64, f64)> {
             (point[0], point[1])
         }
     };
+    if !pair.0.is_finite() || !pair.1.is_finite() {
+        return Ok(None);
+    }
     if pair.0 < 0.0 || pair.1 < 0.0 {
         let message = "Radius value is negative.";
         return Err(web.fail(ErrorKind::Range, message));
     }
-    Ok(pair)
+    Ok(Some(pair))
 }
 
 /// Adds a rectangle with round corners.
@@ -267,13 +271,10 @@ fn round_rect(web: &Web, this: Obj, args: &[Value]) -> Result {
     }
     let mut radii = Vec::with_capacity(4);
     for value in values {
-        radii.push(radius(web, value)?);
-    }
-    if radii
-        .iter()
-        .any(|(across, down)| !across.is_finite() || !down.is_finite())
-    {
-        return Ok(Value::UNDEFINED);
+        let Some(own) = radius(web, value)? else {
+            return Ok(Value::UNDEFINED);
+        };
+        radii.push(own);
     }
     let pick = |at: usize| match (radii.len(), at) {
         (1, _) => radii[0],
@@ -344,7 +345,8 @@ fn add_path(web: &Web, this: Obj, args: &[Value]) -> Result {
 }
 
 /// Returns a map for drawing.
-pub fn flat([a, b, c, d, e, f]: [f64; 6]) -> Matrix {
+pub fn flat(numbers: [f64; 6]) -> Matrix {
+    let [a, b, c, d, e, f] = numbers.map(|number| number.clamp(-1e18, 1e18));
     Matrix {
         xx: a as f32,
         yx: b as f32,

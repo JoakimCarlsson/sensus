@@ -335,6 +335,7 @@ impl Web {
                 }
             }
             tag::ANY => 9,
+            tag::UNKNOWN => NEVER,
             _ => {
                 if object.is_some() {
                     5

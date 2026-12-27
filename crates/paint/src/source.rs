@@ -140,6 +140,29 @@ pub enum Source {
     Tile(Tile),
 }
 
+impl Source {
+    /// Returns the source moved to the right and down.
+    #[must_use]
+    pub fn moved(&self, x: f32, y: f32) -> Source {
+        let shift = Matrix {
+            dx: x,
+            dy: y,
+            ..Matrix::IDENTITY
+        };
+        match self {
+            Source::Color(color) => Source::Color(*color),
+            Source::Gradient(gradient) => Source::Gradient(Arc::new(Gradient {
+                matrix: shift.after(&gradient.matrix),
+                ..(**gradient).clone()
+            })),
+            Source::Tile(tile) => Source::Tile(Tile {
+                projection: Projection::from(&shift).after(&tile.projection),
+                ..tile.clone()
+            }),
+        }
+    }
+}
+
 /// A source that is ready to give colors to pixels.
 pub(crate) enum Shader {
     /// One color.

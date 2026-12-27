@@ -315,8 +315,8 @@ impl Context {
     }
 
     /// Draws with shadows, filters and what else the state asks for. `draw`
-    /// puts pixels onto a surface.
-    fn draw(&self, web: &Web, source: Source, draw: &dyn Fn(&mut Surface, &Paint, &Clip)) {
+    /// puts pixels onto a surface after moving them.
+    fn draw(&self, web: &Web, source: Source, draw: &dyn Fn(&mut Surface, &Paint, &Clip, &Matrix)) {
         let state = self.state.borrow();
         let mut paint = Paint::new(source);
         paint.alpha = state.alpha as f32;
@@ -328,28 +328,46 @@ impl Context {
             let clip = state.clip.clone().unwrap_or_else(|| whole.clone());
             if filters.is_empty() && !has_shadow {
                 paint.blend = state.blend.0;
-                draw(surface, &paint, &clip);
+                draw(surface, &paint, &clip, &Matrix::IDENTITY);
                 if self.canvas.is_opaque.get() {
                     surface.pixels.iter_mut().for_each(|pixel| pixel[3] = 255);
                 }
                 return;
             }
-            let mut layer = Surface::new(surface.width, surface.height);
-            draw(&mut layer, &paint, &whole);
-            paint::apply_filter(&mut layer, &filters);
-            let layer = Arc::new(layer);
-            if has_shadow {
-                let mut shadow = (*layer).clone();
-                let color = premultiply(state.shadow.0);
-                for pixel in &mut shadow.pixels {
-                    let own = u32::from(pixel[3]);
-                    *pixel = color.map(|part| ((u32::from(part) * own + 127) / 255) as u8);
-                }
-                let shadow = shifted(&shadow, x, y, (state.shadow_blur / 2.0) as f32);
-                surface.draw(&Arc::new(shadow), 0, 0, 1.0, state.blend.0, &clip);
+            let spread = paint::grown_by_filter(&filters)
+                .into_iter()
+                .fold(0.0, f32::max);
+            let layer = |margin: f32, x: f32, y: f32| {
+                let margin = margin.min(1000.0).ceil();
+                let more = margin as u32 * 2;
+                let mut layer = Surface::new(surface.width + more, surface.height + more);
+                let (x, y) = (x + margin, y + margin);
+                let mut paint = paint.clone();
+                paint.source = paint.source.moved(x, y);
+                let shift = Matrix {
+                    dx: x,
+                    dy: y,
+                    ..Matrix::IDENTITY
+                };
+                let whole = Clip::new(layer.area());
+                draw(&mut layer, &paint, &whole, &shift);
+                paint::apply_filter(&mut layer, &filters);
+                (layer, -margin as i32)
+            };
+            let shadow = has_shadow.then(|| {
+                let deviation = (state.shadow_blur / 2.0) as f32;
+                let margin = spread + deviation * 3.0;
+                let (own, at) = layer(margin, x as f32, y as f32);
+                let mut shadow = paint::tinted(&own, state.shadow.0);
+                paint::apply_filter(&mut shadow, &[Filter::Blur(deviation, deviation)]);
+                (Arc::new(shadow), at)
+            });
+            let (own, at) = layer(spread, 0.0, 0.0);
+            if let Some((shadow, at)) = &shadow {
+                surface.draw(shadow, *at, *at, 1.0, state.blend.0, &clip);
             }
             if !(has_shadow && state.blend.0 == Blend::Copy) {
-                surface.draw(&layer, 0, 0, 1.0, state.blend.0, &clip);
+                surface.draw(&Arc::new(own), at, at, 1.0, state.blend.0, &clip);
             }
             if self.canvas.is_opaque.get() {
                 surface.pixels.iter_mut().for_each(|pixel| pixel[3] = 255);
@@ -390,8 +408,8 @@ impl Context {
             None if self.state.borrow().blend.0.is_unbounded() => Source::Color([0; 4]),
             None => return,
         };
-        self.draw(web, source, &|surface, paint, clip| {
-            surface.fill(outline, matrix, rule, paint, clip);
+        self.draw(web, source, &|surface, paint, clip, shift| {
+            surface.fill(outline, &shift.after(matrix), rule, paint, clip);
         });
     }
 
@@ -427,38 +445,6 @@ fn smoothing(state: &State) -> Smoothing {
     } else {
         Smoothing::Nearest
     }
-}
-
-/// Returns a surface that is moved and blurred.
-fn shifted(surface: &Surface, x: f64, y: f64, deviation: f32) -> Surface {
-    let mut made = Surface::new(surface.width, surface.height);
-    let margin = (deviation * 3.0).ceil() as i32;
-    let (dx, dy) = (x.round() as i32, y.round() as i32);
-    let (width, height) = (surface.width as i32, surface.height as i32);
-    if deviation <= 0.0 {
-        for down in 0..height {
-            for (across, pixel) in made.row_mut(down as u32).iter_mut().enumerate() {
-                let from = (across as i32).saturating_sub(dx);
-                *pixel = surface.pixel(from, down.saturating_sub(dy));
-            }
-        }
-        return made;
-    }
-    let mut large = Surface::new((width + margin * 2) as u32, (height + margin * 2) as u32);
-    let large_width = large.width as usize;
-    for (down, row) in large.pixels.chunks_exact_mut(large_width).enumerate() {
-        for (across, pixel) in row.iter_mut().enumerate() {
-            let from = (across as i32 - margin).saturating_sub(dx);
-            *pixel = surface.pixel(from, (down as i32 - margin).saturating_sub(dy));
-        }
-    }
-    paint::apply_filter(&mut large, &[Filter::Blur(deviation, deviation)]);
-    for down in 0..height {
-        for (across, pixel) in made.row_mut(down as u32).iter_mut().enumerate() {
-            *pixel = large.pixel(across as i32 + margin, down + margin);
-        }
-    }
-    made
 }
 
 /// Returns what values are worked out with for a style.
@@ -514,6 +500,11 @@ fn read_color(web: &Web, own: &Context, text: &str) -> Option<([u8; 4], String, 
         value,
         CssValue::Rgba(_) | CssValue::Named(_) | CssValue::Word(_)
     ) || matches!(shown, CssValue::Rgba(_));
+    let lower = text.trim_start().to_ascii_lowercase();
+    let is_old = ["rgb", "hsl", "hwb"]
+        .iter()
+        .any(|name| lower.starts_with(name));
+    let is_plain = is_plain || is_old && !lower.contains("from ");
     let text = if is_plain {
         let [red, green, blue, alpha] = rgba.0;
         if alpha == 255 {
@@ -608,14 +599,14 @@ fn is_point_in(web: &Web, this: Obj, args: &[Value], is_stroke: bool) -> Result 
         return Ok(Value::FALSE);
     };
     let point = Point::new(x as f32, y as f32);
-    if !is_stroke {
-        let rule = rule_of(web, rest.get(2));
-        return Ok(paint::contains(&outline, &matrix, rule, point).into());
-    }
     let to_pixels = own.matrix();
     let Some(back) = paint::invert(&to_pixels) else {
         return Ok(Value::FALSE);
     };
+    if !is_stroke {
+        let rule = rule_of(web, rest.get(2));
+        return Ok(paint::contains(&outline, &matrix, rule, point).into());
+    }
     let mut lines = outline;
     if matrix == Matrix::IDENTITY {
         lines.transform(&back);
@@ -686,6 +677,7 @@ fn stroke_rect(web: &Web, this: Obj, args: &[Value]) -> Result {
             segments: vec![
                 paint::Segment::Move(point(x, y)),
                 paint::Segment::Line(point(x + width, y + height)),
+                paint::Segment::Close,
             ],
         }
     } else {
@@ -769,8 +761,8 @@ fn draw_image(web: &Web, this: Obj, args: &[Value]) -> Result {
         smoothing: smoothing(&own.state.borrow()),
     });
     let outline = rect_outline(to);
-    own.draw(web, source, &|surface, paint, clip| {
-        surface.fill(&outline, &matrix, Rule::NonZero, paint, clip);
+    own.draw(web, source, &|surface, paint, clip, shift| {
+        surface.fill(&outline, &shift.after(&matrix), Rule::NonZero, paint, clip);
     });
     Ok(Value::UNDEFINED)
 }
@@ -1200,7 +1192,8 @@ fn draw_text(web: &Web, this: Obj, args: &[Value], is_stroke: bool) -> Result {
     let Some(source) = source else {
         return Ok(Value::UNDEFINED);
     };
-    own.draw(web, source, &|surface, paint, clip| {
+    own.draw(web, source, &|surface, paint, clip, shift| {
+        let matrix = shift.after(&matrix);
         if !paint.blend.is_unbounded() {
             each_run(&line.shaped, &mut |run| {
                 paint::draw_glyphs(surface, run, &matrix, paint, clip);
@@ -1466,7 +1459,7 @@ pub const CLASSES: &[Class] = &[
                 |web, this, _| Ok(web.text(&context(&this).state.borrow().blend.1)),
                 |web, this, args| {
                     let name = web.string(args[0]);
-                    let is_other = ["normal", "clear", "plus-lighter"].contains(&name.as_str());
+                    let is_other = ["normal", "plus-lighter"].contains(&name.as_str());
                     if let Some(blend) = Blend::named(&name).filter(|_| !is_other) {
                         context(&this).state.borrow_mut().blend = (blend, name);
                     }

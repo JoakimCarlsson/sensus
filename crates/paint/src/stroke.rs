@@ -67,9 +67,25 @@ struct Line {
     points: Vec<(Point, bool)>,
     /// Whether the last one is connected with the first one.
     is_closed: bool,
+    /// Where a curve at the start goes.
+    first: Option<Point>,
+    /// Where a curve at the end goes.
+    last: Option<Point>,
 }
 
 impl Line {
+    /// Notes a curve by its points, which gives the ends of the line their
+    /// directions.
+    fn curve(&mut self, points: &[Point]) {
+        let (from, to) = (points[0], points[points.len() - 1]);
+        if self.points.len() == 1 {
+            let next = points.iter().find(|point| **point != from);
+            self.first = next.map(|next| direction(from, *next));
+        }
+        let before = points.iter().rev().find(|point| **point != to);
+        self.last = before.map(|before| direction(*before, to));
+    }
+
     /// Adds a point unless it is where the last one is.
     fn push(&mut self, point: Point, is_smooth: bool) {
         if self.points.last().is_none_or(|(last, _)| *last != point) {
@@ -109,6 +125,7 @@ fn lines(outline: &Outline, near: f32) -> Vec<Line> {
                 (start, at) = (to, to);
             }
             Segment::Line(to) => {
+                own.last = None;
                 if to == at && own.points.len() == 1 {
                     own.points.push((to, false));
                 } else {
@@ -117,10 +134,12 @@ fn lines(outline: &Outline, near: f32) -> Vec<Line> {
                 at = to;
             }
             Segment::Quad(one, to) => {
+                own.curve(&[at, one, to]);
                 flatten_quad(at, one, to, near, &mut |_, next| own.push(next, next != to));
                 at = to;
             }
             Segment::Cubic(one, two, to) => {
+                own.curve(&[at, one, two, to]);
                 flatten_cubic(at, one, two, to, near, &mut |_, next| {
                     own.push(next, next != to)
                 });
@@ -358,12 +377,14 @@ impl Pen<'_> {
             let (point, is_smooth) = points[at];
             self.corner(point, along(at - 1), along(at), is_smooth);
         }
-        self.end(points[count - 1].0, along(count - 2));
+        let last = line.last.unwrap_or_else(|| along(count - 2));
+        self.end(points[count - 1].0, last);
         for at in (1..count - 1).rev() {
             let (point, is_smooth) = points[at];
             self.corner(point, back(at), back(at - 1), is_smooth);
         }
-        self.end(points[0].0, back(0));
+        let first = line.first.map(|first| Point::new(-first.x, -first.y));
+        self.end(points[0].0, first.unwrap_or_else(|| back(0)));
         self.close();
     }
 }

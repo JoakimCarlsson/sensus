@@ -1,8 +1,10 @@
 //! Values packed so that another window or thread can have a copy.
 
+use crate::canvas::{Canvas, Link, Offscreen};
 use crate::error::ExceptionData;
 use crate::files::{Blob, BlobData, FileListData, blob_of};
 use crate::object::data;
+use crate::pixels::{BitmapData, PixelData};
 use crate::port::End;
 use crate::web::Web;
 use gc::List;
@@ -15,6 +17,8 @@ use js::string::JsStr;
 use js::symbol::Key;
 use js::value::{Kind, Result, Thrown, Value};
 use js::vm::{Descriptor, Proto, Vm};
+use paint::Surface;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// A packed value.
@@ -114,6 +118,10 @@ enum Record {
     Files(Vec<PackedBlob>),
     /// A point, rectangle, quadrilateral or matrix.
     Geometry(crate::geometry::Packed),
+    /// An `ImageData`: its width, height and array, and whether it is wide.
+    Pixels(u32, u32, Item, bool),
+    /// An `ImageBitmap`.
+    Bitmap(Arc<Surface>),
     /// An exception of the platform: its name and message.
     Exception(Vec<u8>, Vec<u8>),
 }
@@ -130,6 +138,10 @@ enum Moved {
     Writable(End),
     /// Both ends of a transformation.
     Transform(End, End),
+    /// The pixels of an `ImageBitmap` and whether programs may look at them.
+    Bitmap(Arc<Surface>, bool),
+    /// An `OffscreenCanvas`: its size and what it draws on.
+    Canvas(u32, u32, Option<Link>),
 }
 
 /// A packed value with everything it needs.
@@ -379,7 +391,18 @@ impl Packer<'_> {
     }
 
     /// Packs an object of the platform.
-    fn pack_platform(&self, object: Obj) -> Result<Record> {
+    fn pack_platform(&mut self, object: Obj) -> Result<Record> {
+        if let Some(pixels) = data::<PixelData>(&object) {
+            let array = self.pack(pixels.array.into())?;
+            let (width, height) = (pixels.width, pixels.height);
+            return Ok(Record::Pixels(width, height, array, pixels.is_wide));
+        }
+        if let Some(bitmap) = data::<BitmapData>(&object) {
+            let surface = bitmap.surface.borrow().clone();
+            let surface = surface.filter(|_| bitmap.is_clean.get());
+            let surface = surface.ok_or_else(|| self.fail(object.into()))?;
+            return Ok(Record::Bitmap(surface));
+        }
         if let Some(given) = blob_of(&object) {
             return Ok(Record::Blob(pack_blob(object, given)));
         }
@@ -526,6 +549,12 @@ impl Unpacker<'_, '_> {
                 self.unpack_fields(object, fields)?;
                 object
             }
+            Record::Pixels(width, height, array, is_wide) => {
+                let array = self.unpack(array)?.as_object();
+                let array = array.expect("it is a typed array");
+                web.image_data_around(*width, *height, array, *is_wide)
+            }
+            Record::Bitmap(surface) => web.new_image_bitmap(surface.clone(), true),
             Record::Blob(packed) => unpack_blob(web, packed),
             Record::Geometry(packed) => crate::geometry::unpack(web, packed),
             Record::Files(files) => {
@@ -567,6 +596,8 @@ fn is_movable(object: &Obj) -> bool {
     let buffer = object.data::<BufferData>();
     buffer.is_some_and(|buffer| !buffer.is_shared && !buffer.is_immutable)
         || crate::port::is_port(object)
+        || data::<BitmapData>(object).is_some()
+        || data::<Offscreen>(object).is_some()
         || crate::streams::cross::is_stream(object)
 }
 
@@ -587,6 +618,25 @@ fn give(web: &Web, object: Obj) -> Result<Moved> {
     if crate::port::is_port(&object) {
         let end = crate::port::detach(web, object).ok_or_else(gone)?;
         return Ok(Moved::Port(end));
+    }
+    if let Some(bitmap) = data::<BitmapData>(&object) {
+        let surface = bitmap.surface.borrow_mut().take().ok_or_else(gone)?;
+        return Ok(Moved::Bitmap(surface, bitmap.is_clean.get()));
+    }
+    if let Some(Offscreen(canvas)) = data::<Offscreen>(&object) {
+        if canvas.is_given.get() {
+            return Err(gone());
+        }
+        if canvas.context.get().is_some() {
+            let message =
+                "An OffscreenCanvas could not be transferred because it had a rendering context.";
+            return Err(web.fail_dom("InvalidStateError", message));
+        }
+        let (width, height) = canvas.size();
+        let link = canvas.link();
+        canvas.reset(0, 0);
+        canvas.is_given.set(true);
+        return Ok(Moved::Canvas(width, height, link));
     }
     let mut ends = crate::streams::cross::give(web, object)?.into_iter();
     let mut end = || ends.next().expect("streams have an end or two");
@@ -681,6 +731,13 @@ impl Message {
                 }
                 Moved::Readable(end) => crate::streams::cross::readable(web, end.clone())?,
                 Moved::Writable(end) => crate::streams::cross::writable(web, end.clone())?,
+                Moved::Bitmap(surface, is_clean) => {
+                    web.new_image_bitmap(surface.clone(), *is_clean)
+                }
+                Moved::Canvas(width, height, link) => {
+                    let canvas = Canvas::linked(*width, *height, link.clone());
+                    web.new_offscreen(Rc::new(canvas))
+                }
                 Moved::Transform(input, output) => {
                     crate::streams::cross::transform(web, input.clone(), output.clone())?
                 }

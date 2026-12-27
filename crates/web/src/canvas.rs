@@ -16,7 +16,7 @@ use js::value::{Result, Value};
 use paint::Surface;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Above this many pixels a canvas has none.
 const MOST_PIXELS: u64 = 1 << 28;
@@ -35,7 +35,13 @@ pub struct Canvas {
     pub is_opaque: Cell<bool>,
     /// Whether it was given away.
     pub is_given: Cell<bool>,
+    /// The pixels an element shares with the `OffscreenCanvas` that draws on
+    /// it.
+    link: RefCell<Option<Link>>,
 }
+
+/// Pixels that two canvases share, which may be in different threads.
+pub type Link = Arc<Mutex<Option<Arc<Surface>>>>;
 
 unsafe impl Trace for Canvas {
     fn trace(&self, marker: &mut Marker) {
@@ -53,7 +59,25 @@ impl Canvas {
             context: Cell::new(None),
             is_opaque: Cell::new(false),
             is_given: Cell::new(false),
+            link: RefCell::default(),
         }
+    }
+
+    /// Makes a canvas that draws on another one.
+    pub fn linked(width: u32, height: u32, link: Option<Link>) -> Canvas {
+        let canvas = Canvas::new(width, height);
+        *canvas.link.borrow_mut() = link;
+        canvas
+    }
+
+    /// Returns what it shares with another canvas.
+    pub fn link(&self) -> Option<Link> {
+        self.link.borrow().clone()
+    }
+
+    /// Starts to share pixels with another canvas and returns them.
+    fn share(&self) -> Link {
+        self.link.borrow_mut().get_or_insert_default().clone()
     }
 
     /// Returns the size.
@@ -86,11 +110,26 @@ impl Canvas {
     pub fn change<R>(&self, change: impl FnOnce(&mut Surface) -> R) -> R {
         let mut own = self.surface.borrow_mut();
         let surface = own.get_or_insert_with(|| Arc::new(self.fresh()));
-        change(Arc::make_mut(surface))
+        let link = self.link.borrow();
+        let mut shared = link.as_ref().map(|link| crate::shared::lock(link));
+        if let Some(shared) = &mut shared {
+            shared.take();
+        }
+        let result = change(Arc::make_mut(surface));
+        if let Some(shared) = &mut shared {
+            **shared = Some(surface.clone());
+        }
+        result
     }
 
     /// Returns the pixels as they are now.
     pub fn snapshot(&self) -> Arc<Surface> {
+        if self.is_given.get()
+            && let Some(link) = &*self.link.borrow()
+            && let Some(shared) = &*crate::shared::lock(link)
+        {
+            return shared.clone();
+        }
         let mut own = self.surface.borrow_mut();
         own.get_or_insert_with(|| Arc::new(self.fresh())).clone()
     }
@@ -189,11 +228,6 @@ impl Web {
 /// Returns what draws on a canvas.
 fn get_context(web: &Web, this: Obj, args: &[Value]) -> Result {
     let canvas = web.canvas_of(this).expect("the interface was checked");
-    if canvas.is_given.get() {
-        let message =
-            "Cannot get context from a canvas that has transferred its control to offscreen.";
-        return Err(web.fail_dom("InvalidStateError", message));
-    }
     let is_element = data::<Offscreen>(&this).is_none();
     let kind = web.string(args[0]);
     let options = args[1].as_object();
@@ -204,6 +238,14 @@ fn get_context(web: &Web, this: Obj, args: &[Value]) -> Result {
         }
     };
     let flag = |value: Value| js::vm::Vm::to_bool(value);
+    let check = || {
+        if !canvas.is_given.get() {
+            return Ok(());
+        }
+        let message =
+            "Cannot get context from a canvas that has transferred its control to offscreen.";
+        Err(web.fail_dom("InvalidStateError", message))
+    };
     match kind.as_str() {
         "2d" => {
             let alpha = option("alpha")?;
@@ -216,6 +258,7 @@ fn get_context(web: &Web, this: Obj, args: &[Value]) -> Result {
                 is_hasty: flag(option("desynchronized")?),
                 is_read: flag(option("willReadFrequently")?),
             };
+            check()?;
             if let Some(known) = canvas.context.get() {
                 let is_same = data::<Context>(&known).is_some();
                 return Ok(if is_same { known.into() } else { Value::NULL });
@@ -233,6 +276,8 @@ fn get_context(web: &Web, this: Obj, args: &[Value]) -> Result {
             Ok(made.into())
         }
         "bitmaprenderer" => {
+            flag(option("alpha")?);
+            check()?;
             if let Some(known) = canvas.context.get() {
                 let is_same = data::<Transferring>(&known).is_some();
                 return Ok(if is_same { known.into() } else { Value::NULL });
@@ -364,9 +409,8 @@ fn transfer_control(web: &Web, this: Obj, _: &[Value]) -> Result {
     }
     canvas.is_given.set(true);
     let (width, height) = canvas.size();
-    Ok(web
-        .new_offscreen(Rc::new(Canvas::new(width, height)))
-        .into())
+    let made = Canvas::linked(width, height, Some(canvas.share()));
+    Ok(web.new_offscreen(Rc::new(made)).into())
 }
 
 /// Shows the pixels of an `ImageBitmap` on a canvas, or nothing.

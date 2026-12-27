@@ -466,6 +466,13 @@ impl Web {
                 return;
             }
         }
+        if src.is_empty() && !has_offers {
+            self.with_shown(node, |shown| {
+                shown.loaded = None;
+                shown.progress = Progress::Missing;
+                shown.url.clear();
+            });
+        }
         let is_lazy = attribute(node, name::loading)
             .is_some_and(|loading| loading.eq_ignore_ascii_case("lazy"));
         let is_new = self.with_shown(node, |shown| {

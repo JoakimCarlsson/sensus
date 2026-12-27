@@ -41,7 +41,7 @@ impl PixelData {
     }
 
     /// Reports whether each part of a pixel is a number of 16 bits.
-    fn is_deep(&self) -> bool {
+    pub fn is_deep(&self) -> bool {
         self.view().element == Element::Float16
     }
 
@@ -189,6 +189,17 @@ impl Web {
             unpremultiply(surface.pixel(place.0, place.1))
         }));
         Ok(made)
+    }
+
+    /// Makes an `ImageData` around a typed array.
+    pub fn image_data_around(&self, width: u32, height: u32, array: Obj, is_wide: bool) -> Obj {
+        let made = PixelData {
+            width,
+            height,
+            array,
+            is_wide,
+        };
+        self.new_platform(Interface::named("ImageData"), made)
     }
 
     /// Makes an `ImageBitmap`.
@@ -353,6 +364,10 @@ impl Making {
             y += height;
             height = -height;
         }
+        let fits = |width: f64, height: f64| width * height <= f64::from(1 << 28);
+        if !fits(width.into(), height.into()) {
+            return None;
+        }
         let mut made = surface;
         if [x, y, width, height] != whole {
             let mut part = Surface::new(width as u32, height as u32);
@@ -377,6 +392,9 @@ impl Making {
             }
             (None, None) => (made.width, made.height),
         };
+        if !fits(new_width.into(), new_height.into()) {
+            return None;
+        }
         if (new_width, new_height) != (made.width, made.height) {
             made = Arc::new(resized(&made, new_width, new_height, self.is_smooth));
         }

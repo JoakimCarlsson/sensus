@@ -44,7 +44,7 @@ pub fn grown(filters: &[Filter]) -> [f32; 4] {
 
 /// Returns a surface that has one color wherever another one has any, as
 /// strong as it is there.
-pub(crate) fn tinted(surface: &Surface, color: [u8; 4]) -> Surface {
+pub fn tinted(surface: &Surface, color: [u8; 4]) -> Surface {
     let color = premultiply(color);
     let tint = |pixel: &Pixel| scale(color, u32::from(pixel[3]));
     Surface {

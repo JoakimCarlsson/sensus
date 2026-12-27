@@ -13,7 +13,7 @@ mod surface;
 
 pub use blend::Blend;
 pub use commands::read_commands;
-pub use filter::{Filter, apply as apply_filter, grown as grown_by_filter};
+pub use filter::{Filter, apply as apply_filter, grown as grown_by_filter, tinted};
 pub use font::{Matrix, Outline, Point, Segment};
 pub use glyph::{Run, draw_glyphs, glyph_outline};
 pub use path::{Rect, add_ellipse, add_rect, add_round_rect, contains, invert, round_corners};
