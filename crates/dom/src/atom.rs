@@ -7,7 +7,7 @@ use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 
 /// An interned string. Equal strings on one thread have equal atoms.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Atom(pub(crate) u32);
 
 /// A quick hasher for short keys that no attacker gains from colliding.

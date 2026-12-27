@@ -27,6 +27,8 @@ pub enum Kind {
     Fragment,
     /// The root of a shadow tree.
     Shadow,
+    /// An attribute as a node, stored as [`Attr`].
+    Attr,
 }
 
 /// The namespace of an element or attribute.
@@ -176,12 +178,15 @@ pub struct Element {
     attributes: RefCell<Vec<Attribute>>,
     /// The fragment behind a `template`, or the shadow root of a host.
     pub inner: Cell<Option<NodeRef>>,
+    /// What the host knows about the element.
+    pub info: Cell<Option<AnyGc>>,
 }
 
 unsafe impl Trace for Element {
     fn trace(&self, marker: &mut Marker) {
         self.node.trace(marker);
         self.inner.trace(marker);
+        self.info.trace(marker);
     }
 }
 
@@ -201,6 +206,24 @@ pub struct Text {
 unsafe impl Trace for Text {
     fn trace(&self, marker: &mut Marker) {
         self.node.trace(marker);
+    }
+}
+
+/// An attribute as a node.
+#[repr(C)]
+pub struct Attr {
+    /// Links and shared state.
+    node: Node,
+    /// The attribute. Its value is out of date while an element has it.
+    pub attribute: RefCell<Attribute>,
+    /// The element that has it.
+    pub element: Cell<Option<NodeRef>>,
+}
+
+unsafe impl Trace for Attr {
+    fn trace(&self, marker: &mut Marker) {
+        self.node.trace(marker);
+        self.element.trace(marker);
     }
 }
 
@@ -272,12 +295,15 @@ pub struct Document {
     pub version: Cell<u64>,
     /// The document that owns the contents of this one's templates.
     templates: Cell<Option<NodeRef>>,
+    /// What the host knows about the document.
+    pub info: Cell<Option<AnyGc>>,
 }
 
 unsafe impl Trace for Document {
     fn trace(&self, marker: &mut Marker) {
         self.node.trace(marker);
         self.templates.trace(marker);
+        self.info.trace(marker);
     }
 }
 
@@ -305,6 +331,7 @@ impl Node {
             quirks: Cell::new(Quirks::No),
             version: Cell::new(0),
             templates: Cell::new(None),
+            info: Cell::new(None),
         }));
         document.document.set(Some(document));
         document
@@ -327,6 +354,7 @@ impl Node {
             classes: RefCell::default(),
             attributes: RefCell::default(),
             inner: Cell::new(None),
+            info: Cell::new(None),
         });
         if namespace == Namespace::Html && local == name::template {
             let owner = template_document(heap, document);
@@ -389,6 +417,15 @@ impl Node {
             String::new(),
             identifiers,
         )
+    }
+
+    /// Creates an attribute as a node.
+    pub fn attr(heap: &Heap, document: NodeRef, attribute: Attribute) -> NodeRef {
+        upcast(heap.alloc(Attr {
+            node: Node::new(Kind::Attr, Some(document)),
+            attribute: RefCell::new(attribute),
+            element: Cell::new(None),
+        }))
     }
 
     /// Creates a document fragment.
@@ -482,6 +519,12 @@ impl Node {
             Kind::Text | Kind::CData | Kind::Comment | Kind::Instruction | Kind::Doctype
         )
         .then(|| unsafe { &*(self as *const Node).cast::<Text>() })
+    }
+
+    /// Returns the node as an attribute.
+    #[inline]
+    pub fn as_attr(&self) -> Option<&Attr> {
+        (self.kind == Kind::Attr).then(|| unsafe { &*(self as *const Node).cast::<Attr>() })
     }
 
     /// Returns the characters of a text node or CDATA section.
@@ -720,6 +763,9 @@ fn copy_one(node: NodeRef, heap: &Heap, document: NodeRef) -> NodeRef {
             text.data.borrow().clone(),
             text.identifiers.clone(),
         );
+    }
+    if let Some(attr) = node.as_attr() {
+        return Node::attr(heap, document, attr.attribute.borrow().clone());
     }
     if let Some(old) = node.as_document() {
         let copy = Node::document(heap, old.mode);
