@@ -229,6 +229,20 @@ impl Vm {
         }
     }
 
+    /// Removes an entry from a map or set.
+    pub fn remove_entry(&self, object: Obj, key: Value) {
+        if let Some(data) = object.data::<TableData>() {
+            data.table.borrow_mut().delete(hash_key(self, key));
+        }
+    }
+
+    /// Removes all entries from a map or set.
+    pub fn clear_entries(&self, object: Obj) {
+        if let Some(data) = object.data::<TableData>() {
+            data.table.borrow_mut().clear();
+        }
+    }
+
     /// Fails because a method was called on something else.
     pub(super) fn fail_receiver(&self, class: &str, method: &str) -> crate::value::Thrown {
         let message = format!("Method {class}.prototype.{method} called on incompatible receiver");

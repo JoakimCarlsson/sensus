@@ -182,7 +182,7 @@ fn interface_of(rule: &Rule) -> Interface {
         RuleKind::LayerNames(_) => "CSSLayerStatementRule",
         RuleKind::Scope(..) => "CSSScopeRule",
         RuleKind::Starting => "CSSStartingStyleRule",
-        RuleKind::FontFace(_) => "CSSFontFaceRule",
+        RuleKind::FontFace(..) => "CSSFontFaceRule",
         RuleKind::Keyframes(_) => "CSSKeyframesRule",
         RuleKind::Keyframe(..) => "CSSKeyframeRule",
         RuleKind::Page(..) => "CSSPageRule",
@@ -202,7 +202,7 @@ fn number_of(rule: &Rule) -> u32 {
         RuleKind::Style(..) => 1,
         RuleKind::Import(_) => 3,
         RuleKind::Media(_) => 4,
-        RuleKind::FontFace(_) => 5,
+        RuleKind::FontFace(..) => 5,
         RuleKind::Page(..) => 6,
         RuleKind::Keyframes(_) => 7,
         RuleKind::Keyframe(..) => 8,
@@ -459,7 +459,7 @@ fn style(object: &Obj) -> &StyleData {
 /// Returns the names and values of a rule that is no list of properties.
 fn descriptors_of(rule: &Rule) -> Option<&Descriptors> {
     match &rule.kind {
-        RuleKind::FontFace(list)
+        RuleKind::FontFace(list, _)
         | RuleKind::CounterStyle(_, list)
         | RuleKind::Property(_, list)
         | RuleKind::FontPalette(_, list)
@@ -786,7 +786,7 @@ fn rule_style(web: &Web, this: Obj) -> Result {
     let interface = match &rule(&this).rule.kind {
         RuleKind::Style(..) | RuleKind::Nested(_) | RuleKind::Keyframe(..) => "CSSStyleProperties",
         RuleKind::Page(..) => "CSSPageDescriptors",
-        RuleKind::FontFace(_) => "CSSFontFaceDescriptors",
+        RuleKind::FontFace(..) => "CSSFontFaceDescriptors",
         RuleKind::PositionTry(..) => "CSSPositionTryDescriptors",
         _ => "CSSStyleDeclaration",
     };

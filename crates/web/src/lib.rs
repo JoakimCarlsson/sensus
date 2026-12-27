@@ -25,6 +25,7 @@ pub mod eventsource;
 pub mod exotic;
 pub mod fetching;
 pub mod files;
+pub mod fonts;
 pub mod form;
 pub mod formdata;
 pub mod frame;
@@ -100,6 +101,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     address::CLASSES,
     coding::CLASSES,
     files::CLASSES,
+    fonts::CLASSES,
     formdata::CLASSES,
     http::CLASSES,
     xhr::CLASSES,

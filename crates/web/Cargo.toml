@@ -9,6 +9,7 @@ publish.workspace = true
 css = { workspace = true }
 dom = { workspace = true }
 encoding = { workspace = true }
+font = { workspace = true }
 gc = { workspace = true }
 html = { workspace = true }
 image = { workspace = true }

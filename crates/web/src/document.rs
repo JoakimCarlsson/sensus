@@ -265,6 +265,7 @@ impl Web {
         let Some(info) = info(document) else { return };
         if info.ready.replace(ready) != ready {
             event::fire_at(self, document, "readystatechange", 0);
+            self.check_fonts(document);
         }
     }
 

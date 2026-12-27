@@ -142,6 +142,7 @@ impl Web {
         if looks.is_stale.replace(false) {
             looks.styles.clear_rules();
             self.collect_rules(document, &looks);
+            self.take_fonts(document, &looks);
         } else if has_new_device || looks.version.get() != version || looks.states.get() != states {
             looks.styles.clear();
         }

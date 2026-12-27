@@ -452,6 +452,14 @@ impl Web {
             view: view.clone(),
         });
         self.limit_scrolls(&scene, &view);
+        if let Some(scope) = scene
+            .info
+            .global
+            .get()
+            .and_then(|global| self.scope_of(global))
+        {
+            self.load_wishes(scope);
+        }
         Some((scene, view))
     }
 }

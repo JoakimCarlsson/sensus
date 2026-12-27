@@ -97,8 +97,8 @@ pub enum RuleKind {
     Scope(Option<SelectorList>, Option<SelectorList>),
     /// `@starting-style`
     Starting,
-    /// `@font-face`
-    FontFace(Descriptors),
+    /// `@font-face` with the sheet it is in.
+    FontFace(Descriptors, Rc<Source>),
     /// `@keyframes`
     Keyframes(RefCell<Atom>),
     /// A keyframe with its places between 0 and 1.
@@ -672,7 +672,7 @@ impl Rules<'_> {
                     return None;
                 }
                 Some(make(
-                    RuleKind::FontFace(self.descriptors(inside)),
+                    RuleKind::FontFace(self.descriptors(inside), self.source.clone()),
                     Vec::new(),
                 ))
             }
@@ -1625,7 +1625,7 @@ impl Rule {
                 out.push_str("@starting-style");
                 write_rules(&mut out, &rules);
             }
-            RuleKind::FontFace(list) => {
+            RuleKind::FontFace(list, _) => {
                 out.push_str("@font-face");
                 write_descriptors(&mut out, list);
             }

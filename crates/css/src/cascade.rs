@@ -558,7 +558,7 @@ impl RuleSet {
                 }
                 return;
             }
-            RuleKind::FontFace(_) => {
+            RuleKind::FontFace(..) => {
                 self.fonts.push(rule.clone());
                 return;
             }

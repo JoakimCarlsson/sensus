@@ -256,6 +256,14 @@ impl Book {
         own.cloned().collect()
     }
 
+    /// Returns the fonts of the page in a family that fit best and are for some
+    /// character of a text.
+    pub fn matching(&self, family: &str, wish: &Wish, text: &str) -> Vec<Rc<PageFace>> {
+        let mut faces = best_faces(self.page_family(family), wish);
+        faces.retain(|face| text.chars().any(|c| face.is_for(c)));
+        faces
+    }
+
     /// Finds the fonts of a style.
     fn make(&self, style: &Style) -> FontSet {
         let wish = Wish {
