@@ -31,11 +31,8 @@ fn read_stack(vm: &Vm, args: &Args) -> Result {
         let message = "Error.prototype.stack was read from something that is no object";
         return Err(vm.fail(ErrorKind::Type, message));
     };
-    let Some(data) = object.data::<ErrorData>() else {
-        return Ok(Value::UNDEFINED);
-    };
-    let trace = Place::list(&data.frames.borrow());
-    Ok(vm.text(&format!("{}{trace}", data.title.borrow())))
+    let stack = Vm::stack_of(object);
+    Ok(stack.map_or(Value::UNDEFINED, |stack| vm.text(&stack)))
 }
 
 /// Gives an object a stack of its own.
@@ -84,6 +81,21 @@ impl Vm {
         if let Some(data) = error.data::<ErrorData>() {
             title.clone_into(&mut data.title.borrow_mut());
             *data.frames.borrow_mut() = self.places();
+        }
+    }
+
+    /// Returns the stack of an error as text, if the object is one.
+    pub fn stack_of(error: Obj) -> Option<String> {
+        let data = error.data::<ErrorData>()?;
+        let trace = Place::list(&data.frames.borrow());
+        Some(format!("{}{trace}", data.title.borrow()))
+    }
+
+    /// Gives an error the stack of another one.
+    pub fn set_stack(error: Obj, stack: &str) {
+        if let Some(data) = error.data::<ErrorData>() {
+            stack.clone_into(&mut data.title.borrow_mut());
+            data.frames.borrow_mut().clear();
         }
     }
 

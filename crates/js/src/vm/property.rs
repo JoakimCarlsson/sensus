@@ -20,6 +20,22 @@ pub struct Property {
     pub attributes: Attributes,
 }
 
+impl Property {
+    /// Returns the value unless the property has a getter or setter.
+    pub fn data_value(&self) -> Option<Value> {
+        (!self.attributes.is_accessor()).then_some(self.value)
+    }
+
+    /// Returns the setter if there is one.
+    pub fn setter(&self) -> Option<Value> {
+        if !self.attributes.is_accessor() {
+            return None;
+        }
+        let setter = unsafe { self.value.cast::<Accessor>() }.setter;
+        Some(setter).filter(|setter| !setter.is_undefined())
+    }
+}
+
 /// What a property should become. What is missing stays as it is.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Descriptor {

@@ -180,6 +180,13 @@ impl Object {
         unsafe { Gc::from_ptr(cell.as_ptr().cast()) }
     }
 
+    /// Reports whether it has no data.
+    pub fn is_plain(&self) -> bool {
+        let this: *const Object = self;
+        let cell = unsafe { AnyGc::from_ptr(this.cast_mut().cast()) };
+        cell.downcast::<Object>().is_some()
+    }
+
     /// Returns the data if it is a `T`.
     #[inline]
     pub fn data<T: Trace>(&self) -> Option<&T> {

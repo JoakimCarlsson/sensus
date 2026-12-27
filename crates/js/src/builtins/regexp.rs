@@ -117,6 +117,12 @@ impl Vm {
         self.new_regexp_with(source, flags, self.proto(Proto::RegExp), true)
     }
 
+    /// Returns the pattern and flags of a regular expression.
+    pub fn regexp_parts(object: Obj) -> Option<(JsStr, JsStr)> {
+        let data = object.data::<RegExpData>()?;
+        Some((data.source.get(), data.flags.get()))
+    }
+
     /// Runs a search.
     fn find_match(
         &self,

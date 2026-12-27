@@ -200,6 +200,35 @@ impl Vm {
         Object::with(self, Kind::Object, self.root_shape(Some(proto)), data)
     }
 
+    /// Makes an empty map or set.
+    pub fn new_collection(&self, is_map: bool) -> Obj {
+        let proto = if is_map { Proto::Map } else { Proto::Set };
+        self.new_table(self.proto(proto), is_map)
+    }
+
+    /// Returns whether an object is a map and its entries, if it is a map or
+    /// set. The values of a set are its keys.
+    pub fn collection_entries(&self, object: Obj) -> Option<(bool, gc::List<'_, (Value, Value)>)> {
+        let data = object.data::<TableData>()?;
+        let mut list = gc::List::new(&self.heap);
+        let table = data.table.borrow();
+        let there = table
+            .entries
+            .iter()
+            .filter(|entry| !entry.hashed.is_empty());
+        list.extend(there.map(|entry| (entry.key, entry.value)));
+        Some((data.is_map, list))
+    }
+
+    /// Adds an entry to a map or set.
+    pub fn add_entry(&self, object: Obj, key: Value, value: Value) {
+        if let Some(data) = object.data::<TableData>() {
+            let hashed = hash_key(self, key);
+            data.table.borrow_mut().set(hashed, key, value);
+            self.heap.add_external(48);
+        }
+    }
+
     /// Fails because a method was called on something else.
     pub(super) fn fail_receiver(&self, class: &str, method: &str) -> crate::value::Thrown {
         let message = format!("Method {class}.prototype.{method} called on incompatible receiver");

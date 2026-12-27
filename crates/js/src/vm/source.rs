@@ -3,6 +3,7 @@
 use super::{Args, ErrorKind, Lexical, Vm};
 use crate::code::{Compiled, Env, ScopeInfo, Script, Surroundings};
 use crate::compiler::{Globals, Goal, Top, compile_program};
+use crate::object::Obj;
 use crate::shape::Attributes;
 use crate::string::{Builder, Chars};
 use crate::symbol::Key;
@@ -24,6 +25,14 @@ pub(crate) fn global_eval(vm: &Vm, args: &Args) -> Result {
         return Ok(args.get(0));
     };
     vm.eval(&text.to_wtf8(), None, None, Surroundings::default(), false)
+}
+
+/// A compiled script. The function must be kept alive by the native stack.
+pub struct Program {
+    /// What runs it.
+    function: Obj,
+    /// The names it declares.
+    globals: Globals,
 }
 
 impl Vm {
@@ -71,16 +80,37 @@ impl Vm {
     ///
     /// Fails when the script is not valid or throws.
     pub fn run_script_at(&self, source: &[u8], name: &str, first_line: u32) -> Result {
-        let realm = self.realm();
+        let program = self.read_script(source, name, first_line)?;
+        self.run_program(&program)
+    }
+
+    /// Compiles a script for the current realm.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the script is not valid.
+    pub fn read_script(&self, source: &[u8], name: &str, first_line: u32) -> Result<Program> {
         let script = self.new_script(source.to_vec(), name, first_line);
         let options = Options {
             stack_limit: self.stack_limit,
             ..Options::default()
         };
         let top = self.compile_source(&script, options, Goal::Script, None, false)?;
-        let function = self.new_function(top.template, None);
-        self.declare_globals(&top.globals)?;
-        self.interpret(function, realm.this(), &[], Value::UNDEFINED)
+        Ok(Program {
+            function: self.new_function(top.template, None),
+            globals: top.globals,
+        })
+    }
+
+    /// Runs a compiled script.
+    ///
+    /// # Errors
+    ///
+    /// Fails when it throws.
+    pub fn run_program(&self, program: &Program) -> Result {
+        self.declare_globals(&program.globals)?;
+        let this = self.realm().this();
+        self.interpret(program.function, this, &[], Value::UNDEFINED)
     }
 
     /// Reads and compiles the top of a source. With `is_function` it must be

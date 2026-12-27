@@ -302,6 +302,13 @@ impl Vm {
             .unwrap_or_else(|| self.realm()))
     }
 
+    /// Returns the realm of the innermost running part of a program, if any
+    /// runs. That of a function of the engine does not count.
+    pub fn running_realm(&self) -> Option<Gc<Realm>> {
+        let frame = self.state.stack.frames().last()?;
+        Some(frame.code.template.realm)
+    }
+
     /// Returns the function that called another one which runs, or `null`.
     pub(crate) fn caller_of(&self, function: Obj) -> Value {
         let frames = self.state.stack.frames();

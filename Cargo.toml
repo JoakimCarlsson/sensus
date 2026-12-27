@@ -17,7 +17,6 @@ html = { path = "crates/html" }
 js = { path = "crates/js" }
 json = { path = "crates/json" }
 net = { path = "crates/net" }
-page = { path = "crates/page" }
 regex = { path = "crates/regex" }
 ring = "0.17.14"
 time = { path = "crates/time" }
