@@ -1,0 +1,731 @@
+//! Values of all properties of an element, and how they are worked out.
+
+use crate::calc::Calc;
+use crate::color::{self, Color, Exact, Rgba, Surroundings};
+use crate::generated::{BOUNDS, GROUPS};
+use crate::media::Device;
+use crate::parse::{from_calc, is_integer, range_of};
+use crate::property::{Flow, Property};
+use crate::value::{Function, Measure, Unit, Value};
+use crate::word::Word;
+use dom::{Atom, FastMap};
+use std::rc::Rc;
+
+/// Properties of the page with their values.
+#[derive(Debug, Default)]
+pub struct Custom {
+    /// Those of the parent.
+    pub parent: Option<Rc<Custom>>,
+    /// Its own; nothing for those that have no value although the parent has
+    /// one.
+    pub own: FastMap<Atom, Option<Rc<str>>>,
+}
+
+impl Custom {
+    /// Returns the value of a property.
+    pub fn get(&self, name: Atom) -> Option<Rc<str>> {
+        let mut at = Some(self);
+        while let Some(custom) = at {
+            if let Some(value) = custom.own.get(&name) {
+                return value.clone();
+            }
+            at = custom.parent.as_deref();
+        }
+        None
+    }
+
+    /// Returns the names of all properties that have a value.
+    pub fn names(&self) -> Vec<Atom> {
+        let mut names = Vec::new();
+        let mut at = Some(self);
+        while let Some(custom) = at {
+            names.extend(custom.own.keys().copied());
+            at = custom.parent.as_deref();
+        }
+        names.sort_by_key(|name| name.as_str());
+        names.dedup();
+        names.retain(|name| self.get(*name).is_some());
+        names
+    }
+}
+
+/// The values of all properties of an element.
+#[derive(Clone, Debug)]
+pub struct Style {
+    /// The values by group; groups are shared by elements where they are the
+    /// same.
+    groups: [Rc<[Value]>; GROUPS],
+    /// The properties of the page.
+    pub custom: Rc<Custom>,
+    /// `display` before it was changed because of `position` or `float`.
+    pub original_display: Word,
+}
+
+/// The sizes of the letters of a font.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct FontSizes {
+    /// The height of small letters.
+    pub ex: f64,
+    /// The width of `0`.
+    pub ch: f64,
+    /// The height of capitals.
+    pub cap: f64,
+    /// The width of `水`.
+    pub ic: f64,
+    /// The height of a line with `line-height: normal`.
+    pub line: f64,
+}
+
+impl FontSizes {
+    /// Guesses the sizes from that of the font.
+    pub fn guess(size: f64) -> FontSizes {
+        FontSizes {
+            ex: size * 0.5,
+            ch: size * 0.5,
+            cap: size * 0.7,
+            ic: size,
+            line: size * 1.15,
+        }
+    }
+}
+
+/// What values are worked out with.
+#[derive(Clone, Copy, Debug)]
+pub struct Basis<'a> {
+    /// The size of the font, that of the parent for `font-size`.
+    pub font_size: f64,
+    /// The sizes of its letters.
+    pub font: FontSizes,
+    /// The height of a line.
+    pub line_height: f64,
+    /// The size of the font of the root element.
+    pub root_size: f64,
+    /// The sizes of its letters.
+    pub root_font: FontSizes,
+    /// The height of a line of the root element.
+    pub root_line: f64,
+    /// The size of the nearest containers.
+    pub container: (f64, f64),
+    /// What the page is shown on.
+    pub device: &'a Device,
+    /// Whether colours for dark pages are wanted.
+    pub is_dark: bool,
+    /// Whether lines are vertical.
+    pub is_vertical: bool,
+}
+
+thread_local! {
+    static INITIAL: Rc<Style> = Rc::new(Style::make_initial());
+}
+
+impl Style {
+    /// Returns the values without any declaration.
+    pub fn initial() -> Rc<Style> {
+        INITIAL.with(Rc::clone)
+    }
+
+    /// Works out the values without any declaration.
+    fn make_initial() -> Style {
+        let device = Device::default();
+        let basis = Basis {
+            font_size: 16.0,
+            font: FontSizes::guess(16.0),
+            line_height: 18.0,
+            root_size: 16.0,
+            root_font: FontSizes::guess(16.0),
+            root_line: 18.0,
+            container: (0.0, 0.0),
+            device: &device,
+            is_dark: false,
+            is_vertical: false,
+        };
+        let groups = std::array::from_fn(|group| {
+            let numbers = BOUNDS[group]..BOUNDS[group + 1];
+            let values = numbers.map(|number| {
+                let property = Property(number as u16);
+                if is_line_width(property) && property != Property::WEBKIT_TEXT_STROKE_WIDTH {
+                    return Value::ZERO;
+                }
+                match property {
+                    Property::FONT_SIZE => Value::px(16.0),
+                    Property::FONT_WEIGHT => Value::Number(400.0),
+                    Property::COLOR => Value::Rgba(Rgba::BLACK),
+                    _ => compute(property, &property.initial(), &basis),
+                }
+            });
+            values.collect()
+        });
+        Style {
+            groups,
+            custom: Rc::default(),
+            original_display: Word::INLINE,
+        }
+    }
+
+    /// Returns the value of a property.
+    #[inline(always)]
+    pub fn get(&self, property: Property) -> &Value {
+        let (group, place) = property.place();
+        &self.groups[group][place]
+    }
+
+    /// Returns the keyword of a property, `none` if it is something else.
+    #[inline(always)]
+    pub fn word(&self, property: Property) -> Word {
+        self.get(property).word().unwrap_or(Word::NONE)
+    }
+
+    /// Returns the pixels of a property, or 0.
+    #[inline(always)]
+    pub fn px(&self, property: Property) -> f64 {
+        self.get(property).resolve(0.0).unwrap_or(0.0)
+    }
+
+    /// Returns the number of a property, or 0.
+    pub fn number(&self, property: Property) -> f64 {
+        self.get(property).number().unwrap_or(0.0)
+    }
+
+    /// Changes the value of a property.
+    pub fn set(&mut self, property: Property, value: Value) {
+        let (group, place) = property.place();
+        if self.groups[group][place] != value {
+            Rc::make_mut(&mut self.groups[group])[place] = value;
+        }
+    }
+
+    /// Returns the values an element starts with: those of its parent for
+    /// inherited properties and the initial ones for others.
+    pub fn child_of(parent: &Style) -> Style {
+        let initial = Style::initial();
+        Style {
+            groups: std::array::from_fn(|group| {
+                if group < 3 {
+                    parent.groups[group].clone()
+                } else {
+                    initial.groups[group].clone()
+                }
+            }),
+            custom: parent.custom.clone(),
+            original_display: Word::INLINE,
+        }
+    }
+
+    /// Reports whether a group has the same values, without looking at each.
+    pub fn shares_group(&self, other: &Style, property: Property) -> bool {
+        let (group, _) = property.place();
+        Rc::ptr_eq(&self.groups[group], &other.groups[group])
+    }
+
+    /// Returns how lines and letters run.
+    pub fn flow(&self) -> Flow {
+        let mode = self.word(Property::WRITING_MODE);
+        let is_reversed = self.word(Property::DIRECTION) == Word::RTL;
+        Flow {
+            is_vertical: mode != Word::HORIZONTAL_TB,
+            is_flipped: matches!(mode, Word::VERTICAL_RL | Word::SIDEWAYS_RL),
+            is_reversed: is_reversed != (mode == Word::SIDEWAYS_LR),
+        }
+    }
+
+    /// Returns the size of the font.
+    #[inline(always)]
+    pub fn font_size(&self) -> f64 {
+        match self.get(Property::FONT_SIZE) {
+            Value::Size(number, _) => *number,
+            _ => 16.0,
+        }
+    }
+
+    /// Returns the height of a line, or nothing for `normal`.
+    pub fn line_height(&self) -> Option<f64> {
+        match self.get(Property::LINE_HEIGHT) {
+            Value::Number(number) => Some(number * self.font_size()),
+            Value::Size(number, _) => Some(*number),
+            _ => None,
+        }
+    }
+
+    /// Reports whether the element asks for colours for dark pages.
+    pub fn is_dark(&self, device: &Device) -> bool {
+        let items = self.get(Property::COLOR_SCHEME).items();
+        let has = |word: Word| items.iter().any(|item| item.is(word));
+        has(Word::DARK) && (device.is_dark || !has(Word::LIGHT))
+    }
+
+    /// Returns the colour of the text.
+    pub fn color(&self) -> Exact {
+        match self.get(Property::COLOR) {
+            Value::Rgba(color) => (*color).into(),
+            other => {
+                let around = Surroundings {
+                    current: Rgba::BLACK.into(),
+                    is_dark: false,
+                };
+                color::resolve(other, &around).unwrap_or(Rgba::BLACK.into())
+            }
+        }
+    }
+
+    /// Returns the colour of a property.
+    pub fn exact_color(&self, property: Property) -> Exact {
+        let around = Surroundings {
+            current: self.color(),
+            is_dark: false,
+        };
+        color::resolve(self.get(property), &around).unwrap_or(around.current)
+    }
+
+    /// Returns the colour of a property with 8 bits for each part.
+    #[inline]
+    pub fn rgba(&self, property: Property) -> Rgba {
+        match self.get(property) {
+            Value::Rgba(color) => *color,
+            _ => self.exact_color(property).to_rgba(),
+        }
+    }
+}
+
+/// Reports whether a property is the width of a line.
+pub fn is_line_width(property: Property) -> bool {
+    matches!(
+        property,
+        Property::BORDER_TOP_WIDTH
+            | Property::BORDER_RIGHT_WIDTH
+            | Property::BORDER_BOTTOM_WIDTH
+            | Property::BORDER_LEFT_WIDTH
+            | Property::BORDER_BLOCK_START_WIDTH
+            | Property::BORDER_BLOCK_END_WIDTH
+            | Property::BORDER_INLINE_START_WIDTH
+            | Property::BORDER_INLINE_END_WIDTH
+            | Property::OUTLINE_WIDTH
+            | Property::COLUMN_RULE_WIDTH
+            | Property::WEBKIT_TEXT_STROKE_WIDTH
+    )
+}
+
+/// Returns a length in pixels.
+fn length(number: f64, unit: Unit, basis: &Basis) -> f64 {
+    let device = basis.device;
+    let (across, down) = if basis.is_vertical {
+        (device.height, device.width)
+    } else {
+        (device.width, device.height)
+    };
+    let (inline, block) = if basis.is_vertical {
+        (basis.container.1, basis.container.0)
+    } else {
+        basis.container
+    };
+    let factor = match unit {
+        Unit::Px => return number,
+        Unit::Em => basis.font_size,
+        Unit::Rem => basis.root_size,
+        Unit::Ex => basis.font.ex,
+        Unit::Rex => basis.root_font.ex,
+        Unit::Ch => basis.font.ch,
+        Unit::Rch => basis.root_font.ch,
+        Unit::Cap => basis.font.cap,
+        Unit::Rcap => basis.root_font.cap,
+        Unit::Ic => basis.font.ic,
+        Unit::Ric => basis.root_font.ic,
+        Unit::Lh => basis.line_height,
+        Unit::Rlh => basis.root_line,
+        Unit::Vw | Unit::Svw | Unit::Lvw | Unit::Dvw => device.width / 100.0,
+        Unit::Vh | Unit::Svh | Unit::Lvh | Unit::Dvh => device.height / 100.0,
+        Unit::Vi | Unit::Svi | Unit::Lvi | Unit::Dvi => across / 100.0,
+        Unit::Vb | Unit::Svb | Unit::Lvb | Unit::Dvb => down / 100.0,
+        Unit::Vmin | Unit::Svmin | Unit::Lvmin | Unit::Dvmin => {
+            device.width.min(device.height) / 100.0
+        }
+        Unit::Vmax | Unit::Svmax | Unit::Lvmax | Unit::Dvmax => {
+            device.width.max(device.height) / 100.0
+        }
+        Unit::Cqw => basis.container.0 / 100.0,
+        Unit::Cqh => basis.container.1 / 100.0,
+        Unit::Cqi => inline / 100.0,
+        Unit::Cqb => block / 100.0,
+        Unit::Cqmin => basis.container.0.min(basis.container.1) / 100.0,
+        Unit::Cqmax => basis.container.0.max(basis.container.1) / 100.0,
+        other => other.factor(),
+    };
+    number * factor
+}
+
+/// Works out a number, percentage or number with a unit.
+fn leaf(value: &Value, basis: &Basis) -> Value {
+    match value {
+        Value::Size(number, unit) => {
+            let measure = unit.measure();
+            if measure == Measure::Length {
+                Value::px(length(*number, *unit, basis))
+            } else {
+                Value::Size(number * unit.factor(), measure.unit())
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+/// Works out a calculation as far as possible.
+fn calculate(calc: &Calc, basis: &Basis) -> Value {
+    from_calc(calc.map(&|value| leaf(value, basis)).simplify())
+}
+
+/// Works out a value without knowing what property it is for.
+fn generic(value: &Value, basis: &Basis) -> Value {
+    match value {
+        Value::Size(..) => leaf(value, basis),
+        Value::Calc(calc) => calculate(calc, basis),
+        Value::Color(_) if !color::is_current(value) => absolute_color(value, basis),
+        Value::List(items) => {
+            let is_plain = items.iter().all(is_settled);
+            if is_plain {
+                return value.clone();
+            }
+            Value::List(Rc::new(
+                items.iter().map(|item| generic(item, basis)).collect(),
+            ))
+        }
+        Value::Function(function) => {
+            if function.items.iter().all(is_settled) {
+                return value.clone();
+            }
+            let items = function.items.iter().map(|item| generic(item, basis));
+            Value::Function(Rc::new(Function {
+                name: function.name,
+                items: items.collect(),
+            }))
+        }
+        _ => value.clone(),
+    }
+}
+
+/// Reports whether nothing has to be worked out.
+fn is_settled(value: &Value) -> bool {
+    match value {
+        Value::Size(_, unit) => *unit == unit.measure().unit(),
+        Value::Calc(_) | Value::Color(_) => false,
+        Value::List(items) => items.iter().all(is_settled),
+        Value::Function(function) => function.items.iter().all(is_settled),
+        _ => true,
+    }
+}
+
+/// Works out a colour that does not depend on that of the text.
+fn absolute_color(value: &Value, basis: &Basis) -> Value {
+    let around = Surroundings {
+        current: Rgba::BLACK.into(),
+        is_dark: basis.is_dark,
+    };
+    let is_system = matches!(value, Value::Color(color) if matches!(**color, Color::System(_)));
+    match color::resolve(value, &around) {
+        Some(exact) if is_system => Value::Rgba(exact.to_rgba()),
+        Some(exact) => shown_color(value, exact),
+        None => value.clone(),
+    }
+}
+
+/// Returns an exact colour as a value; a plain one if it was picked from
+/// plain ones.
+fn shown_color(from: &Value, exact: Exact) -> Value {
+    if let Value::Color(color) = from
+        && matches!(**color, Color::LightDark(..) | Color::Contrast(_))
+        && exact.space == color::Space::Srgb
+        && !exact.parts.iter().any(|part| part.is_nan())
+    {
+        return Value::Rgba(exact.to_rgba());
+    }
+    Value::Color(Rc::new(Color::Exact(exact)))
+}
+
+/// Keeps a number in the range it can have.
+fn limit(property: Property, value: Value) -> Value {
+    let node = property.grammar();
+    let clamp = |number: f64, value: &Value| {
+        let number = if number.is_nan() { 0.0 } else { number };
+        match range_of(node, value) {
+            Some(range) => number.clamp(
+                range.0.max(f64::from(f32::MIN)),
+                range.1.min(f64::from(f32::MAX)),
+            ),
+            None => number,
+        }
+    };
+    match &value {
+        Value::Number(number) => {
+            let number = clamp(*number, &value);
+            Value::Number(if is_integer(node) {
+                (number + 0.5).floor()
+            } else {
+                number
+            })
+        }
+        Value::Size(number, unit) => Value::Size(clamp(*number, &value), *unit),
+        Value::Percent(number) => Value::Percent(clamp(*number, &value)),
+        _ => value,
+    }
+}
+
+/// Returns the sizes of words for fonts, where `medium` is 1.
+fn size_factor(word: Word) -> Option<f64> {
+    Some(match word {
+        Word::XX_SMALL => 9.0 / 16.0,
+        Word::X_SMALL => 10.0 / 16.0,
+        Word::SMALL => 13.0 / 16.0,
+        Word::MEDIUM => 1.0,
+        Word::LARGE => 18.0 / 16.0,
+        Word::X_LARGE => 24.0 / 16.0,
+        Word::XX_LARGE => 32.0 / 16.0,
+        Word::XXX_LARGE => 48.0 / 16.0,
+        _ => return None,
+    })
+}
+
+/// Works out the size of a font from that of the parent. `is_mono` tells
+/// whether it only has letters of the same width, which are smaller.
+pub fn compute_font_size(value: &Value, parent: f64, is_mono: bool, basis: &Basis) -> f64 {
+    let size = match value {
+        Value::Word(Word::LARGER) => parent * 1.2,
+        Value::Word(Word::SMALLER) => parent / 1.2,
+        Value::Word(word) => match size_factor(*word) {
+            Some(factor) => factor * if is_mono { 13.0 } else { 16.0 },
+            None => parent,
+        },
+        other => generic(other, basis).resolve(parent).unwrap_or(parent),
+    };
+    if size.is_nan() {
+        0.0
+    } else {
+        size.clamp(0.0, 1e6)
+    }
+}
+
+/// Returns the percentage a side of a position stands for.
+fn side_percent(word: Word) -> Option<f64> {
+    match word {
+        Word::LEFT | Word::TOP | Word::X_START | Word::Y_START => Some(0.0),
+        Word::CENTER => Some(50.0),
+        Word::RIGHT | Word::BOTTOM | Word::X_END | Word::Y_END => Some(100.0),
+        _ => None,
+    }
+}
+
+/// Turns the sides of positions into percentages.
+pub fn compute_position(items: &[Value], basis: &Basis) -> Vec<Value> {
+    let mut out = Vec::with_capacity(items.len());
+    let mut at = 0;
+    while at < items.len() {
+        let item = &items[at];
+        at += 1;
+        let Some(percent) = item.word().and_then(side_percent) else {
+            out.push(generic(item, basis));
+            continue;
+        };
+        let offset = items.get(at).filter(|next| {
+            matches!(next, Value::Size(..) | Value::Percent(_) | Value::Calc(_))
+                && !item.is(Word::CENTER)
+                && (items.len() == 4
+                    || items.len() == 2 && is_single_axis(items)
+                    || items.len() == 3)
+        });
+        let Some(offset) = offset else {
+            out.push(Value::Percent(percent));
+            continue;
+        };
+        at += 1;
+        let offset = generic(offset, basis);
+        out.push(if percent == 0.0 {
+            offset
+        } else {
+            let whole = Calc::Leaf(Value::Percent(100.0));
+            let offset = match offset {
+                Value::Calc(calc) => (*calc).clone(),
+                other => Calc::Leaf(other),
+            };
+            from_calc(Calc::Sum(vec![whole, Calc::Negate(Box::new(offset))]).simplify())
+        });
+    }
+    out
+}
+
+/// Reports whether two parts of a position are a side and the distance from
+/// it, as in `background-position-x`.
+fn is_single_axis(items: &[Value]) -> bool {
+    items[0].word().is_some() && items[1].word().is_none()
+}
+
+/// Works out the value of a property from what was declared.
+pub fn compute(property: Property, value: &Value, basis: &Basis) -> Value {
+    if is_line_width(property) {
+        let width = match value {
+            Value::Word(Word::THIN) => 1.0,
+            Value::Word(Word::MEDIUM) => 3.0,
+            Value::Word(Word::THICK) => 5.0,
+            other => generic(other, basis).resolve(0.0).unwrap_or(0.0).max(0.0),
+        };
+        return Value::px(snap_line(width, basis.device.ratio));
+    }
+    match property {
+        Property::FONT_WEIGHT => match value.word() {
+            Some(Word::NORMAL) => Value::Number(400.0),
+            Some(Word::BOLD) => Value::Number(700.0),
+            _ => limit(property, generic(value, basis)),
+        },
+        Property::FONT_WIDTH => {
+            let percent = match value.word() {
+                Some(Word::ULTRA_CONDENSED) => 50.0,
+                Some(Word::EXTRA_CONDENSED) => 62.5,
+                Some(Word::CONDENSED) => 75.0,
+                Some(Word::SEMI_CONDENSED) => 87.5,
+                Some(Word::NORMAL) => 100.0,
+                Some(Word::SEMI_EXPANDED) => 112.5,
+                Some(Word::EXPANDED) => 125.0,
+                Some(Word::EXTRA_EXPANDED) => 150.0,
+                Some(Word::ULTRA_EXPANDED) => 200.0,
+                _ => return limit(property, generic(value, basis)),
+            };
+            Value::Percent(percent)
+        }
+        Property::FONT_STYLE => match value {
+            Value::List(items) if items.len() == 2 => {
+                let angle = generic(&items[1], basis);
+                let is_usual = angle == Value::Size(14.0, Unit::Deg);
+                if angle == Value::Size(0.0, Unit::Deg) {
+                    return Word::NORMAL.into();
+                }
+                if is_usual {
+                    return Word::OBLIQUE.into();
+                }
+                Value::list(vec![Word::OBLIQUE.into(), angle])
+            }
+            other => other.clone(),
+        },
+        Property::LINE_HEIGHT => match generic(value, basis) {
+            Value::Percent(number) => Value::px(number * basis.font_size / 100.0),
+            Value::Calc(calc) => match calc.resolve(basis.font_size) {
+                Some(Value::Size(number, _)) => Value::px(number.max(0.0)),
+                _ => Word::NORMAL.into(),
+            },
+            other => limit(property, other),
+        },
+        Property::BACKGROUND_POSITION_X
+        | Property::BACKGROUND_POSITION_Y
+        | Property::MASK_POSITION
+        | Property::OBJECT_POSITION
+        | Property::PERSPECTIVE_ORIGIN
+        | Property::TRANSFORM_ORIGIN
+        | Property::OFFSET_ANCHOR
+        | Property::OFFSET_POSITION => {
+            let layers = value.layers().map(|layer| compute_position(layer, basis));
+            let mut items = crate::parse::join_layers(layers.collect());
+            if property == Property::TRANSFORM_ORIGIN && items.len() == 3 && items[2] == Value::ZERO
+            {
+                items.pop();
+            }
+            Value::list(items)
+        }
+        Property::OPACITY
+        | Property::FILL_OPACITY
+        | Property::STROKE_OPACITY
+        | Property::STOP_OPACITY
+        | Property::FLOOD_OPACITY
+        | Property::SHAPE_IMAGE_THRESHOLD => {
+            let share = generic(value, basis).share().unwrap_or(1.0);
+            Value::Number(if share.is_nan() {
+                0.0
+            } else {
+                share.clamp(0.0, 1.0)
+            })
+        }
+        Property::BORDER_SPACING => {
+            let mut items: Vec<Value> = value
+                .items()
+                .iter()
+                .map(|item| generic(item, basis))
+                .collect();
+            if items.len() == 1 {
+                items.push(items[0].clone());
+            }
+            Value::list(items)
+        }
+        Property::BOX_SHADOW | Property::TEXT_SHADOW => compute_shadow(property, value, basis),
+        Property::LETTER_SPACING | Property::WORD_SPACING => match generic(value, basis) {
+            Value::Word(_) if property == Property::WORD_SPACING => Value::ZERO,
+            other => other,
+        },
+        Property::BORDER_TOP_LEFT_RADIUS
+        | Property::BORDER_TOP_RIGHT_RADIUS
+        | Property::BORDER_BOTTOM_LEFT_RADIUS
+        | Property::BORDER_BOTTOM_RIGHT_RADIUS => {
+            let items = value.items().iter();
+            Value::list(
+                items
+                    .map(|item| limit(property, generic(item, basis)))
+                    .collect(),
+            )
+        }
+        Property::ZOOM => {
+            let share = generic(value, basis).share().unwrap_or(1.0);
+            Value::Number(if share == 0.0 { 1.0 } else { share })
+        }
+        Property::MARGIN_TOP
+        | Property::MARGIN_RIGHT
+        | Property::MARGIN_BOTTOM
+        | Property::MARGIN_LEFT
+        | Property::TOP
+        | Property::RIGHT
+        | Property::BOTTOM
+        | Property::LEFT => generic(value, basis),
+        _ => match value {
+            Value::Word(_) | Value::Name(_) | Value::Rgba(_) => value.clone(),
+            Value::Calc(_) => limit(property, generic(value, basis)),
+            Value::Number(_) | Value::Percent(_) => value.clone(),
+            _ => generic(value, basis),
+        },
+    }
+}
+
+/// Rounds the width of a line to whole dots, but not to nothing.
+fn snap_line(width: f64, ratio: f64) -> f64 {
+    let dots = width * ratio;
+    if dots > 0.0 && dots < 1.0 {
+        1.0 / ratio
+    } else {
+        dots.floor() / ratio
+    }
+}
+
+/// Works out shadows, with all their lengths.
+fn compute_shadow(property: Property, value: &Value, basis: &Basis) -> Value {
+    if value.word().is_some() {
+        return value.clone();
+    }
+    let count = if property == Property::BOX_SHADOW {
+        4
+    } else {
+        3
+    };
+    let layers = value.layers().map(|layer| {
+        let mut color = Value::Word(Word::CURRENTCOLOR);
+        let mut lengths = Vec::with_capacity(4);
+        let mut inset = None;
+        for item in layer {
+            match item {
+                Value::Word(Word::INSET) => inset = Some(item.clone()),
+                Value::Size(..) | Value::Calc(_) => {
+                    let length = generic(item, basis).resolve(0.0).unwrap_or(0.0);
+                    let is_blur = lengths.len() == 2;
+                    lengths.push(Value::px(if is_blur { length.max(0.0) } else { length }));
+                }
+                other => color = generic(other, basis),
+            }
+        }
+        lengths.resize(count, Value::ZERO);
+        let mut items = vec![color];
+        items.extend(lengths);
+        items.extend(inset);
+        items
+    });
+    Value::list(crate::parse::join_layers(layers.collect()))
+}

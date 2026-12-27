@@ -1,15 +1,39 @@
-//! CSS: tokens and selectors.
+//! CSS: tokens, selectors, values and styles.
 
+pub mod areas;
+pub mod block;
+pub mod calc;
+pub mod cascade;
+pub mod color;
+pub mod condition;
+mod generated;
+mod grammar;
+pub mod hints;
 mod matching;
+pub mod media;
+mod names;
+pub mod parse;
+mod property;
+pub mod register;
 mod selector;
+mod serialize;
+pub mod sheet;
+pub mod shorthand;
+pub mod style;
+pub mod substitute;
 mod token;
+pub mod value;
+mod word;
 
 pub use matching::{Environment, Matcher, Plain, is_disabled, is_right_to_left};
+pub use property::{Flow, Property};
 pub use selector::{
     AttributeTest, CaseRule, Combinator, Comparison, Compound, Name, NamespaceRule, Namespaces,
     Nth, PseudoElement, Selector, SelectorList, Simple, Specificity, State,
 };
 pub use token::{Token, Tokenizer, preprocess};
+pub use value::{Unit, Value};
+pub use word::Word;
 
 use dom::NodeRef;
 

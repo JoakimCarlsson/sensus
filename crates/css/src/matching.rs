@@ -1,10 +1,16 @@
 //! Testing elements against selectors.
 
+use crate::block::{Block, LazyBlock};
+use crate::cascade::PseudoKey;
+use crate::parse::Context;
 use crate::selector::{
     AttributeTest, CaseRule, Combinator, Comparison, Compound, NamespaceRule, Nth, Selector,
     SelectorList, Simple, State,
 };
+use crate::style::{FontSizes, Style};
+use crate::token::preprocess;
 use dom::{Atom, Element, Kind, Mode, Namespace, NodeRef, Quirks, Tree, name};
+use std::rc::Rc;
 
 /// Knows what the tree alone does not say about elements.
 pub trait Environment {
@@ -17,6 +23,40 @@ pub trait Environment {
     /// Reports whether a custom element set a state of its own.
     fn has_custom_state(&self, _node: NodeRef, _name: Atom) -> bool {
         false
+    }
+
+    /// Returns the whole address of a text in an attribute.
+    fn address(&self, _node: NodeRef, text: &str) -> String {
+        text.trim().to_owned()
+    }
+
+    /// Returns the slot that shows a node.
+    fn slot(&self, _node: NodeRef) -> Option<NodeRef> {
+        None
+    }
+
+    /// Returns the sizes of the letters of the font of a style.
+    fn fonts(&self, style: &Style) -> FontSizes {
+        FontSizes::guess(style.font_size())
+    }
+
+    /// Returns the declarations of the element itself.
+    fn inline(&self, node: NodeRef) -> Option<Rc<LazyBlock>> {
+        let element = node.as_element()?;
+        let text = element.attribute(name::style)?;
+        let block = Block::parse(&preprocess(&text), Context::default());
+        Some(Rc::new(block.into()))
+    }
+
+    /// Returns the size of the content of an element that is a container.
+    fn container_size(&self, _node: NodeRef) -> Option<(f64, f64)> {
+        None
+    }
+
+    /// Returns declarations that go before those of rules without
+    /// `!important`, as animations set them.
+    fn animated(&self, _node: NodeRef, _pseudo: Option<PseudoKey>) -> Option<Rc<LazyBlock>> {
+        None
     }
 }
 
@@ -234,7 +274,21 @@ impl<'e> Matcher<'e> {
             },
             Simple::Anchor => self.anchor == Some(node),
             Simple::Nth(nth) => self.matches_nth(nth, node, element),
-            Simple::Is(list) | Simple::Where(list) => self.matches(list, node),
+            Simple::Is(list) | Simple::Where(list) | Simple::Parent(list) => {
+                self.matches(list, node)
+            }
+            Simple::Only(of_type) => {
+                let is_same = |other: &NodeRef| {
+                    !of_type
+                        || other.as_element().is_some_and(|other| {
+                            other.local == element.local && other.namespace == element.namespace
+                        })
+                };
+                let after = std::iter::successors(next_element(node), |node| next_element(*node));
+                let before =
+                    std::iter::successors(previous_element(node), |node| previous_element(*node));
+                !after.chain(before).any(|other| is_same(&other))
+            }
             Simple::Not(list) => !self.matches(list, node),
             Simple::Has(list) => {
                 let matcher = Matcher {
@@ -335,8 +389,8 @@ impl<'e> Matcher<'e> {
 /// Reports whether a namespace is the wanted one.
 fn fits(rule: NamespaceRule, namespace: Namespace) -> bool {
     match rule {
-        NamespaceRule::Any => true,
-        NamespaceRule::Only(wanted) => wanted == namespace,
+        NamespaceRule::Any | NamespaceRule::Every => true,
+        NamespaceRule::Only(wanted) | NamespaceRule::Prefixed(_, wanted) => wanted == namespace,
     }
 }
 

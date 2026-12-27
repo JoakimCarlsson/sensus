@@ -77,8 +77,12 @@ pub enum CaseRule {
 /// Which namespace a name is in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NamespaceRule {
-    /// Any.
+    /// Any, because nothing was written.
     Any,
+    /// Any, written as `*|` although there is a default.
+    Every,
+    /// The one with a prefix, which is empty for no namespace.
+    Prefixed(Atom, Namespace),
     /// This one.
     Only(Namespace),
 }
@@ -120,6 +124,8 @@ pub struct Nth {
     pub of_type: bool,
     /// Which siblings count, if not all.
     pub of: Option<SelectorList>,
+    /// Whether it was written with a name of its own, such as `:last-child`.
+    pub is_named: bool,
 }
 
 /// Lists the states of elements with their names.
@@ -236,6 +242,10 @@ pub enum Simple {
     Scope,
     /// `:nth-child()` and its relatives.
     Nth(Box<Nth>),
+    /// `:only-child`, or `:only-of-type` if set.
+    Only(bool),
+    /// `&` in a nested rule: the selectors of the rule around it.
+    Parent(SelectorList),
     /// `:is()`
     Is(SelectorList),
     /// `:where()`
@@ -360,7 +370,9 @@ fn specificity_of(simple: &Simple) -> Specificity {
         Simple::Any(_) | Simple::Where(_) | Simple::Anchor => Specificity::default(),
         Simple::Name(..) => Specificity::NAME,
         Simple::Id(_) => Specificity::ID,
-        Simple::Is(list) | Simple::Not(list) | Simple::Has(list) => list.specificity(),
+        Simple::Is(list) | Simple::Not(list) | Simple::Has(list) | Simple::Parent(list) => {
+            list.specificity()
+        }
         Simple::Host(Some(list)) | Simple::HostContext(list) => {
             Specificity::CLASS + list.specificity()
         }
@@ -557,7 +569,7 @@ impl<'t, 'a> Parser<'t, 'a> {
     /// Returns what `&` stands for.
     fn parent_selector(&self) -> Simple {
         match self.parent {
-            Some(list) => Simple::Is(list.clone()),
+            Some(list) => Simple::Parent(list.clone()),
             None => Simple::Scope,
         }
     }
@@ -616,7 +628,7 @@ impl<'t, 'a> Parser<'t, 'a> {
         let next = self.tokens.get(self.at + 1);
         if self.peek() == Some(&bar) && is_name(next) {
             self.at += 1;
-            return Some(Some(NamespaceRule::Only(Namespace::None)));
+            return Some(Some(NamespaceRule::Prefixed(Atom::EMPTY, Namespace::None)));
         }
         if !is_name(self.peek()) || next != Some(&bar) || !is_name(self.tokens.get(self.at + 2)) {
             return Some(None);
@@ -626,8 +638,9 @@ impl<'t, 'a> Parser<'t, 'a> {
                 let prefix = Atom::new(prefix);
                 let mut known = self.namespaces.prefixes.iter();
                 let (_, namespace) = known.find(|(other, _)| *other == prefix)?;
-                NamespaceRule::Only(*namespace)
+                NamespaceRule::Prefixed(prefix, *namespace)
             }
+            _ if self.namespaces.default.is_some() => NamespaceRule::Every,
             _ => NamespaceRule::Any,
         };
         self.at += 2;
@@ -858,6 +871,7 @@ impl<'t, 'a> Parser<'t, 'a> {
             from_end,
             of_type,
             of,
+            is_named: false,
         })))
     }
 
@@ -942,6 +956,7 @@ fn pseudo_class(name: &str) -> Option<Simple> {
             from_end,
             of_type,
             of: None,
+            is_named: true,
         }))
     };
     Some(match name {
@@ -953,19 +968,8 @@ fn pseudo_class(name: &str) -> Option<Simple> {
         "last-child" => nth(0, 1, true, false),
         "first-of-type" => nth(0, 1, false, true),
         "last-of-type" => nth(0, 1, true, true),
-        "only-child" | "only-of-type" => {
-            let of_type = name == "only-of-type";
-            let both = Compound(Box::from([
-                nth(0, 1, false, of_type),
-                nth(0, 1, true, of_type),
-            ]));
-            Simple::Is(SelectorList(Box::from([Selector {
-                parts: Box::from([(both, Combinator::Descendant)]),
-                pseudo: None,
-                pseudo_states: Box::default(),
-                specificity: Specificity::CLASS,
-            }])))
-        }
+        "only-child" => Simple::Only(false),
+        "only-of-type" => Simple::Only(true),
         _ => Simple::State(State::from_name(name)?),
     })
 }

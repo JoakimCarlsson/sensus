@@ -29,6 +29,7 @@ dependencies = [
  "dom",
  "gc",
  "html",
+ "url",
 ]
 
 [[package]]
