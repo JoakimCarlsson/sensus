@@ -301,7 +301,7 @@ fn gb18030(bytes: &[u8]) -> Unit {
             - 0x30;
         return match tables::range_char(pointer) {
             Some(c) => Unit::Char(c, 4),
-            None => Unit::Error(1),
+            None => Unit::Error(4),
         };
     }
     let found = matches!(second, 0x40..=0x7e | 0x80..=0xfe)

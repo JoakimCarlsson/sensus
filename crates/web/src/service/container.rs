@@ -525,7 +525,7 @@ fn register(web: &Web, _: Obj, args: &[Value]) -> Result {
 /// happened before.
 fn get_registration(web: &Web, _: Obj, args: &[Value]) -> Result {
     let text = web.string(args[0]);
-    let Some(url) = web.resolve_url(web.document(), &text) else {
+    let Some(url) = web.resolve_plain_url(web.document(), &text) else {
         let message = format!("'{text}' is not a valid URL.");
         return Err(web.fail(ErrorKind::Type, &message));
     };

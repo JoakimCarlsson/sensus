@@ -11,6 +11,7 @@ use crate::navigation::{How, Opening};
 use crate::node::root;
 use crate::web::Web;
 use dom::{Atom, Kind, NodeRef, Tree, name};
+use encoding::Encoding;
 use gc::Gc;
 use js::object::Obj;
 use js::value::Value;
@@ -295,10 +296,20 @@ pub fn reset(web: &Web, form: NodeRef) {
     form.touch();
 }
 
+/// Returns the encoding a form is sent in.
+fn encoding_of(web: &Web, form: NodeRef) -> Encoding {
+    let wanted = attribute(form, name::accept_charset).unwrap_or_default();
+    let known = wanted
+        .split_ascii_whitespace()
+        .find_map(Encoding::for_label);
+    known.map_or_else(|| web.encoding_in(form.owner()), Encoding::output)
+}
+
 impl Web {
     /// Sends what is in a form.
     fn send_form(&self, form: NodeRef, button: Option<NodeRef>) {
-        let Some(data) = self.collect_form(form, button) else {
+        let charset = encoding_of(self, form);
+        let Some(data) = self.collect_form(form, button, charset) else {
             return;
         };
         if !crate::node::is_connected(form) {
@@ -347,7 +358,7 @@ impl Web {
         let query = || {
             let pairs = pairs.iter();
             let pairs = pairs.map(|(name, value)| (name.as_str(), value.as_str()));
-            url::serialize_form(pairs, encoding::Encoding::UTF_8)
+            url::serialize_form(pairs, charset)
         };
         if !method.eq_ignore_ascii_case("post") {
             if url.scheme() != "javascript" {
@@ -359,14 +370,14 @@ impl Web {
         }
         let (kind, body) = if encoding.eq_ignore_ascii_case("multipart/form-data") {
             let boundary = crate::formdata::new_boundary();
-            let body = crate::formdata::write_multipart(&entries, &boundary);
+            let body = crate::formdata::write_multipart(&entries, &boundary, charset);
             (format!("multipart/form-data; boundary={boundary}"), body)
         } else if encoding.eq_ignore_ascii_case("text/plain") {
             let lines = pairs.iter();
             let lines = lines.map(|(name, value)| format!("{name}={value}\r\n"));
             (
                 "text/plain".to_owned(),
-                lines.collect::<String>().into_bytes(),
+                crate::formdata::write_text(&lines.collect::<String>(), charset),
             )
         } else {
             let kind = "application/x-www-form-urlencoded".to_owned();

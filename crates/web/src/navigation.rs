@@ -12,6 +12,7 @@ use crate::origin::Origin;
 use crate::service::registry::{News, Reply, Seen, tell};
 use crate::web::Web;
 use dom::{NodeRef, Tree, name};
+use encoding::Encoding;
 use gc::{AnyGc, Gc};
 use js::object::Obj;
 use js::value::{Result, Value};
@@ -282,9 +283,14 @@ fn is_reserved(response: &Response) -> bool {
     value.split(';').next().unwrap_or("").trim() == "same-origin"
 }
 
-/// Returns the text of a response.
-fn read_text(response: &Response, kind: &str) -> (String, &'static str) {
-    let fallback = encoding::Encoding::for_label("windows-1252").expect("the encoding is known");
+/// Returns the text of a response, in an encoding if nothing says otherwise.
+fn read_text(response: &Response, kind: &str, fallback: Encoding) -> (String, &'static str) {
+    let mime = response.mime();
+    let is_plain = mime.is_some_and(|mime| {
+        let name = mime.essence.as_str();
+        name.ends_with("xml") || name.ends_with("json")
+    });
+    let fallback = if is_plain { Encoding::UTF_8 } else { fallback };
     let named = encoding::from_content_type(kind);
     let found = encoding::sniff(&response.body, named, fallback);
     (encoding::decode(&response.body, found), found.name())
@@ -997,7 +1003,14 @@ impl Web {
         self.tell(|watcher| watcher.window_shown(self, global, Some(&response)));
         self.tell_follower(global, failure.is_none());
         let kind = response.header("content-type").unwrap_or("text/html");
-        let (text, encoding) = read_text(&response, kind);
+        let around = self.parent_of(global);
+        let around = around.filter(|around| self.origin_of(*around) == self.origin_of(global));
+        let fallback = match around.and_then(|around| info(self.scope_of(around)?.document())) {
+            Some(around) => Encoding::for_label(around.encoding.get()).map(Encoding::output),
+            None => Encoding::for_label("windows-1252"),
+        };
+        let fallback = fallback.unwrap_or(Encoding::UTF_8);
+        let (text, encoding) = read_text(&response, kind, fallback);
         own.encoding.set(encoding);
         self.load_source(document, &text, kind);
     }

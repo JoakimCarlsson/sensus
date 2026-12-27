@@ -10,6 +10,7 @@ use crate::iterate::PAIR;
 use crate::object::data;
 use crate::web::Web;
 use dom::{NodeRef, Tree, name};
+use encoding::Encoding;
 use gc::{Marker, Trace};
 use js::object::Obj;
 use js::value::{Result, Value};
@@ -90,14 +91,19 @@ impl Web {
 
     /// Returns what is sent for a form as a `FormData`, or nothing while
     /// that is being found out already.
-    pub fn collect_form(&self, form: NodeRef, button: Option<NodeRef>) -> Option<Obj> {
+    pub fn collect_form(
+        &self,
+        form: NodeRef,
+        button: Option<NodeRef>,
+        encoding: Encoding,
+    ) -> Option<Obj> {
         let own = self.info(form);
         if own.is_collecting.replace(true) {
             return None;
         }
         let made = self.new_form_data(Vec::new());
         for node in controls(form) {
-            self.collect_control(node, button, made);
+            self.collect_control(node, button, made, encoding);
         }
         let interface = Interface::named("FormDataEvent");
         let fields = [("formData", made.into())];
@@ -109,7 +115,13 @@ impl Web {
     }
 
     /// Adds what is sent for a control.
-    fn collect_control(&self, node: NodeRef, button: Option<NodeRef>, made: Obj) {
+    fn collect_control(
+        &self,
+        node: NodeRef,
+        button: Option<NodeRef>,
+        made: Obj,
+        encoding: Encoding,
+    ) {
         let push = |name: &str, entry: Entry| {
             list(&made).borrow_mut().push((name.to_owned(), entry));
         };
@@ -182,7 +194,7 @@ impl Web {
             return;
         }
         if is_input && kind == "hidden" && name.eq_ignore_ascii_case("_charset_") {
-            push(&name, Entry::Text("UTF-8".to_owned()));
+            push(&name, Entry::Text(encoding.name().to_owned()));
             return;
         }
         push(&name, Entry::Text(value_of(node)));
@@ -235,8 +247,16 @@ pub fn new_boundary() -> String {
     format!("----SensusFormBoundary{digits}")
 }
 
-/// Writes entries as `multipart/form-data`.
-pub fn write_multipart(entries: &[(String, Entry)], boundary: &str) -> Vec<u8> {
+/// Returns a text in an encoding. Characters that lacks become numeric
+/// references.
+pub fn write_text(text: &str, encoding: Encoding) -> Vec<u8> {
+    encoding::encode(text, encoding, &mut |c, out: &mut Vec<u8>| {
+        out.extend_from_slice(format!("&#{};", u32::from(c)).as_bytes());
+    })
+}
+
+/// Writes entries as `multipart/form-data` in an encoding.
+pub fn write_multipart(entries: &[(String, Entry)], boundary: &str, encoding: Encoding) -> Vec<u8> {
     let escape = |name: &str| {
         let name = name.replace('\n', "%0A").replace('\r', "%0D");
         name.replace('"', "%22")
@@ -245,11 +265,11 @@ pub fn write_multipart(entries: &[(String, Entry)], boundary: &str) -> Vec<u8> {
     for (name, entry) in entries {
         let name = escape(&full_lines(name));
         let head = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"");
-        out.extend_from_slice(head.as_bytes());
+        out.extend_from_slice(&write_text(&head, encoding));
         match entry {
             Entry::Text(text) => {
                 out.extend_from_slice(b"\r\n\r\n");
-                out.extend_from_slice(full_lines(text).as_bytes());
+                out.extend_from_slice(&write_text(&full_lines(text), encoding));
             }
             Entry::File(file) => {
                 let file = blob_of(file).expect("entries hold files");
@@ -260,7 +280,7 @@ pub fn write_multipart(entries: &[(String, Entry)], boundary: &str) -> Vec<u8> {
                 };
                 let name = escape(&file.name);
                 let rest = format!("; filename=\"{name}\"\r\nContent-Type: {kind}\r\n\r\n");
-                out.extend_from_slice(rest.as_bytes());
+                out.extend_from_slice(&write_text(&rest, encoding));
                 out.extend_from_slice(file.blob.bytes());
             }
         }
@@ -353,7 +373,7 @@ fn construct(web: &Web, proto: Obj, args: &[Value]) -> Result {
                 return Err(web.fail_dom("NotFoundError", message));
             }
         }
-        let Some(found) = web.collect_form(form, button) else {
+        let Some(found) = web.collect_form(form, button, Encoding::UTF_8) else {
             let message = "The form is constructing its entry list.";
             return Err(web.fail_dom("InvalidStateError", message));
         };

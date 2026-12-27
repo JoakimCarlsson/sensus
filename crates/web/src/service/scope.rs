@@ -641,7 +641,7 @@ fn match_all(web: &Web, _: Obj, args: &[Value]) -> Result {
 fn navigate(web: &Web, this: Obj, args: &[Value]) -> Result {
     let text = web.string(args[0]);
     let fail = |message: &str| Err(web.fail(ErrorKind::Type, message));
-    let Some(url) = web.resolve_url(web.document(), &text) else {
+    let Some(url) = web.resolve_plain_url(web.document(), &text) else {
         return fail(&format!("'{text}' is not a valid URL."));
     };
     if url.scheme() == "about" {
@@ -758,7 +758,7 @@ pub const CLASSES: &[Class] = &[
             }),
             call("openWindow", |web, _, args| {
                 let text = web.string(args[0]);
-                if web.resolve_url(web.document(), &text).is_none() {
+                if web.resolve_plain_url(web.document(), &text).is_none() {
                     let message = format!("'{text}' is not a valid URL.");
                     return Err(web.fail(ErrorKind::Type, &message));
                 }

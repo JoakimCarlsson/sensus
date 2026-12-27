@@ -13,6 +13,7 @@ use crate::object::data;
 use crate::streams;
 use crate::streams::readable::{self, Source};
 use crate::web::Web;
+use encoding::Encoding;
 use gc::{AnyGc, Gc, Marker, Trace};
 use js::buffer::{Element, ViewData};
 use js::object::Obj;
@@ -480,7 +481,7 @@ pub fn extract(web: &Web, value: Value) -> (Vec<u8>, Option<String>) {
     }
     if let Some(entries) = object.as_ref().and_then(entries_of) {
         let boundary = crate::formdata::new_boundary();
-        let bytes = crate::formdata::write_multipart(&entries.borrow(), &boundary);
+        let bytes = crate::formdata::write_multipart(&entries.borrow(), &boundary, Encoding::UTF_8);
         return (
             bytes,
             Some(format!("multipart/form-data; boundary={boundary}")),
@@ -523,7 +524,7 @@ fn new_request(web: &Web, proto: Obj, args: &[Value]) -> Result<Obj> {
         }
         None => {
             let text = web.string(args[0]);
-            let Some(url) = web.resolve_url(web.document(), &text) else {
+            let Some(url) = web.resolve_plain_url(web.document(), &text) else {
                 return fail(&format!("Failed to parse URL from {text}"));
             };
             if url.has_credentials() {
@@ -1473,7 +1474,7 @@ pub const CLASSES: &[Class] = &[
             }),
             call("redirect", |web, _, args| {
                 let text = web.string(args[0]);
-                let Some(url) = web.resolve_url(web.document(), &text) else {
+                let Some(url) = web.resolve_plain_url(web.document(), &text) else {
                     let message = format!("Failed to parse URL from {text}");
                     return Err(web.fail(ErrorKind::Type, &message));
                 };
