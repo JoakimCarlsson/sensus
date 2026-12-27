@@ -23,9 +23,6 @@ use layout::{Shape, View};
 use std::cmp::Ordering;
 use std::rc::Rc;
 
-/// The sides of the screen.
-const SCREEN: (i32, i32) = (1280, 720);
-
 /// A rectangle: its place, width and height.
 type Rect = [f64; 4];
 
@@ -1268,10 +1265,18 @@ pub const CLASSES: &[Class] = &[
     (
         "Screen",
         &[
-            call("width", |_, _, _| Ok(Value::int(SCREEN.0))),
-            call("height", |_, _, _| Ok(Value::int(SCREEN.1))),
-            call("availWidth", |_, _, _| Ok(Value::int(SCREEN.0))),
-            call("availHeight", |_, _, _| Ok(Value::int(SCREEN.1))),
+            call("width", |web, _, _| {
+                Ok(web.device.get().screen_width.into())
+            }),
+            call("height", |web, _, _| {
+                Ok(web.device.get().screen_height.into())
+            }),
+            call("availWidth", |web, _, _| {
+                Ok(web.device.get().screen_width.into())
+            }),
+            call("availHeight", |web, _, _| {
+                Ok(web.device.get().screen_height.into())
+            }),
             call("colorDepth", |_, _, _| Ok(Value::int(24))),
             call("pixelDepth", |_, _, _| Ok(Value::int(24))),
             call("orientation", |web, this, _| {
@@ -1284,8 +1289,14 @@ pub const CLASSES: &[Class] = &[
     (
         "ScreenOrientation",
         &[
-            call("type", |web, _, _| Ok(web.text("landscape-primary"))),
-            call("angle", |_, _, _| Ok(Value::ZERO)),
+            call("type", |web, _, _| {
+                let (name, _) = crate::device::turn_of(&web.device.get());
+                Ok(web.text(name))
+            }),
+            call("angle", |web, _, _| {
+                let (_, angle) = crate::device::turn_of(&web.device.get());
+                Ok(Value::int(angle))
+            }),
             call("unlock", |_, _, _| Ok(Value::UNDEFINED)),
             call("lock", |web, _, _| {
                 let message = "screen.orientation.lock() is not available on this device.";

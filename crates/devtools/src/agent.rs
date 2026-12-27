@@ -58,6 +58,8 @@ pub enum Note {
     Release(u32),
     /// A window is to be closed.
     Close(u32),
+    /// What pages may do changed.
+    Granted,
     /// The page is to end.
     Quit,
 }
@@ -129,6 +131,8 @@ pub trait Host: Send + Sync {
     fn opened(&self, engine: u32, place: u32, opener: u32, url: &str) -> bool;
     /// A window shows something else.
     fn changed(&self, engine: u32, place: u32, title: &str, url: &str);
+    /// A window got something to be stored under a name.
+    fn downloaded(&self, engine: u32, place: u32, url: &str, name: &str, body: &[u8]);
     /// A page or worker starts a worker.
     fn spawned(&self, agent: &Agent, start: web::worker::Start);
     /// A window was closed.
@@ -240,6 +244,8 @@ pub struct Frame {
     pub quiet_since: Instant,
     /// The type of the document.
     pub mime: String,
+    /// Whether it shows nothing yet, not even an empty page.
+    pub is_blank: bool,
 }
 
 /// An answer that comes once a promise is settled.
@@ -318,6 +324,8 @@ pub struct Agent {
     pub visits: RefCell<Vec<(u32, i64, Rc<Session>)>>,
     /// What is known about requests.
     pub traffic: crate::traffic::Traffic,
+    /// Whether a window got something to be stored just now.
+    pub is_download: Cell<bool>,
     /// Whether a client goes to an address right now.
     pub is_going: Cell<bool>,
     /// What clients pretend.
@@ -353,6 +361,7 @@ impl Agent {
             start: RefCell::default(),
             visits: RefCell::default(),
             traffic: crate::traffic::Traffic::default(),
+            is_download: Cell::new(false),
             is_going: Cell::new(false),
             pretence: RefCell::default(),
             is_over: Cell::new(false),
@@ -545,6 +554,7 @@ impl Agent {
                     self.web().close_top(outer.expect("windows have one"));
                 }
             }
+            Note::Granted => self.web().grants_changed(),
             Note::Quit => self.is_over.set(true),
         }
     }
@@ -561,6 +571,8 @@ impl Agent {
             self.web().release_window(window);
         } else if let Some(url) = self.start.borrow_mut().take() {
             self.page.navigate(url);
+        } else if self.frame(place, |frame| frame.is_blank) == Some(true) {
+            self.show_blank(window, true);
         }
     }
 
@@ -592,9 +604,14 @@ impl Agent {
                 self.web().heap.collect();
                 Some(Ok(message::nothing()))
             }
+            "Security" if name == "setIgnoreCertificateErrors" => {
+                let is_insecure = message::is_set(&command.params, "ignore");
+                self.loader().overrides.borrow_mut().is_insecure = is_insecure;
+                Some(Ok(message::nothing()))
+            }
             "Security" | "Performance" | "Audits" | "HeapProfiler" | "Profiler" | "Inspector"
             | "ServiceWorker" | "WebAuthn" | "Overlay"
-                if matches!(name, "enable" | "disable" | "setIgnoreCertificateErrors") =>
+                if matches!(name, "enable" | "disable") =>
             {
                 Some(Ok(message::nothing()))
             }

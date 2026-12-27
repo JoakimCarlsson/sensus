@@ -136,9 +136,16 @@ fn follow_lifecycle(agent: &Agent, session: &Session, is_on: bool) {
 /// Describes a frame.
 fn describe(agent: &Agent, place: u32) -> Json {
     let known = agent.frame(place, |frame| {
-        (frame.window, frame.parent, frame.ticket, frame.mime.clone())
+        let mime = frame.mime.clone();
+        (
+            frame.window,
+            frame.parent,
+            frame.ticket,
+            mime,
+            frame.is_blank,
+        )
     });
-    let Some((window, parent, ticket, mime)) = known else {
+    let Some((window, parent, ticket, mime, is_blank)) = known else {
         return nothing();
     };
     let web = agent.web();
@@ -152,7 +159,7 @@ fn describe(agent: &Agent, place: u32) -> Json {
     let mut shown = object! {
         "id": agent.frame_id(place),
         "loaderId": agent.loader_id(ticket),
-        "url": address,
+        "url": if is_blank { String::new() } else { address },
         "domainAndRegistry": "",
         "securityOrigin": if origin == "null" { "://".to_owned() } else { origin },
         "mimeType": mime,
@@ -228,10 +235,15 @@ fn navigate(
     }
     let before = current_ticket(web, window);
     agent.is_going.set(true);
-    web.send(window, window, request, How::Push);
+    let may_leave = web.send(window, window, request, How::Push);
     agent.is_going.set(false);
     let ticket = current_ticket(web, window);
     let mut shown = object! { "frameId": agent.frame_id(place) };
+    if !may_leave {
+        shown.set("loaderId", agent.loader_id(before));
+        shown.set("errorText", "net::ERR_ABORTED");
+        return Ok(Some(shown));
+    }
     if ticket == before {
         return Ok(Some(shown));
     }
@@ -293,7 +305,8 @@ fn add_script(agent: &Agent, session: &Session, params: &Json) -> Answer {
         source,
         world,
     };
-    if is_set(params, "runImmediately") {
+    let is_blank = agent.frame(session.place, |frame| frame.is_blank);
+    if is_set(params, "runImmediately") && is_blank == Some(false) {
         for place in inside(agent, session.place) {
             if let Some(window) = agent.window_at(place) {
                 agent.preload(window, &script.source, script.world.as_deref());
@@ -339,7 +352,9 @@ impl Agent {
             let outer = outer.expect("windows have one");
             self.web().queue_task(vec![outer.erase()], |web, held| {
                 let outer: Obj = unsafe { gc::Gc::from_ptr(held[0].as_ptr().cast()) };
-                web.close_top(outer);
+                if web.ask_to_leave(web.inner_of(outer)) {
+                    web.close_top(outer);
+                }
             });
         }
     }
@@ -359,8 +374,27 @@ impl Agent {
             loads: 0,
             quiet_since: Instant::now(),
             mime: "text/html".to_owned(),
+            is_blank: true,
         };
         self.kept.frames.borrow_mut().push(frame);
+    }
+
+    /// Tells clients that a window stays empty. They may be told later that it
+    /// is loaded.
+    pub fn show_blank(&self, window: Obj, is_loaded: bool) {
+        let place = self.web().place_number(window);
+        self.frame(place, |frame| {
+            frame.is_blank = false;
+            frame.quiet_since = Instant::now();
+        });
+        self.emit(place, Topic::Page, "Page.frameNavigated", || {
+            object! { "frame": describe(self, place), "type": "Navigation" }
+        });
+        self.preload_all(window, place);
+        let states = ["init", "commit", "DOMContentLoaded", "load"];
+        for state in states.into_iter().take(if is_loaded { 4 } else { 3 }) {
+            self.reach(place, state);
+        }
     }
 
     /// Runs a program of a client in a document that is new.
@@ -409,6 +443,9 @@ impl Agent {
             };
             if let Some(why) = why {
                 shown.set("errorText", why);
+                if self.is_download.replace(false) {
+                    shown.set("isDownload", true);
+                }
             }
             self.answer(&session, id, Ok(shown));
         }
@@ -464,6 +501,7 @@ impl Watcher for Eyes {
                 frame.ticket = ticket;
                 frame.states.clear();
                 if let Some(response) = response {
+                    frame.is_blank = false;
                     let mime = response.header("content-type").unwrap_or("text/html");
                     let mime = mime.split(';').next().unwrap_or("").trim();
                     mime.clone_into(&mut frame.mime);
@@ -490,10 +528,20 @@ impl Watcher for Eyes {
     fn stays_blank(&self, web: &Web, global: Obj) {
         self.with(|agent| {
             let place = web.place_number(global);
-            agent.emit(place, Topic::Page, "Page.frameNavigated", || {
-                object! { "frame": describe(agent, place), "type": "Navigation" }
-            });
-            agent.preload_all(global, place);
+            agent.show_blank(global, agent.top_of(place) != place);
+        });
+    }
+
+    fn downloads(&self, web: &Web, global: Obj, _: &Request, response: &Response, name: &str) {
+        self.with(|agent| {
+            agent.is_download.set(true);
+            let place = web.place_number(global);
+            let name = web::mime::download_name(response, name);
+            let url = response.url.to_string();
+            let body = &response.body;
+            agent
+                .host
+                .downloaded(agent.engine, place, &url, &name, body);
         });
     }
 
@@ -795,7 +843,7 @@ impl Agent {
         self.greet(top);
         let listeners = self.listeners(top, Topic::Page);
         if listeners.is_empty() {
-            return None;
+            return (kind == Question::Leave).then(String::new);
         }
         let name = match kind {
             Question::Alert => "alert",

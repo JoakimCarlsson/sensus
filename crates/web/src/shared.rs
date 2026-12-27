@@ -151,6 +151,8 @@ pub struct Shared {
     pub workers: Mutex<Vec<SharedWorker>>,
     /// What pages stored for good, by origin.
     pub areas: Mutex<crate::storage::Areas>,
+    /// What pages may do.
+    pub grants: Mutex<crate::grants::Grants>,
 }
 
 impl Web {

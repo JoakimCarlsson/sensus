@@ -95,9 +95,9 @@ pub fn run(web: &Web, node: NodeRef, object: Obj) {
     match element.local {
         name::a | name::area => {
             let fields = data.fields.get();
-            let is_apart = data.has(flag::TRUSTED)
-                && (web.flag(fields, "ctrlKey") || web.flag(fields, "metaKey"));
-            web.follow_link(node, is_apart);
+            let is_held = |key| data.has(flag::TRUSTED) && web.flag(fields, key);
+            let is_apart = is_held("ctrlKey") || is_held("metaKey") || is_held("shiftKey");
+            web.follow_link(node, is_apart, is_held("altKey") && !is_apart);
         }
         name::summary => {
             if let Some(details) = node.parent() {

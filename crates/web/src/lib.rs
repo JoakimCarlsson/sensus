@@ -37,6 +37,7 @@ pub mod form;
 pub mod formdata;
 pub mod frame;
 pub mod geometry;
+pub mod grants;
 pub mod html;
 pub mod http;
 pub mod idl;
@@ -110,6 +111,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     timing::CLASSES,
     attributes::CLASSES,
     dialog::CLASSES,
+    grants::CLASSES,
     origin::CLASSES,
     text::CLASSES,
     collection::CLASSES,

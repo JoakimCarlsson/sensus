@@ -35,6 +35,11 @@ pub struct Device {
     pub is_touch: bool,
     /// Whether scripts run.
     pub has_scripts: bool,
+    /// Whether pages may choose the width they are laid out in.
+    pub is_mobile: bool,
+    /// How the screen is held, and the angle it was turned by, if that does not
+    /// follow from its size.
+    pub turn: Option<(&'static str, i32)>,
 }
 
 impl Default for Device {
@@ -52,6 +57,8 @@ impl Default for Device {
             has_forced_colors: false,
             is_touch: false,
             has_scripts: true,
+            is_mobile: false,
+            turn: None,
         }
     }
 }

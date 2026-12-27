@@ -221,7 +221,25 @@ fn object_of(cell: AnyGc) -> Obj {
 fn is_download(response: &Response) -> bool {
     let way = response.header("content-disposition").unwrap_or("");
     let way = way.split(';').next().unwrap_or("").trim();
-    way.eq_ignore_ascii_case("attachment")
+    if way.eq_ignore_ascii_case("attachment") {
+        return true;
+    }
+    let Some(mime) = response.mime() else {
+        return false;
+    };
+    let is_shown = ["text", "image", "audio", "video"]
+        .iter()
+        .any(|kind| mime.essence.starts_with(&format!("{kind}/")));
+    let is_known = mime.is_script()
+        || [
+            "application/json",
+            "application/xml",
+            "application/xhtml+xml",
+        ]
+        .contains(&mime.essence.as_str())
+        || mime.essence.ends_with("+xml")
+        || mime.essence.ends_with("+json");
+    !is_shown && !is_known && mime.essence.contains('/')
 }
 
 /// Returns the last policy about referrers a server names.
@@ -464,11 +482,12 @@ impl Web {
     }
 
     /// Takes a window to what a request returns, or within its document if
-    /// only the end of the address differs.
-    pub fn send(&self, global: Obj, from: Obj, request: Request, how: How) {
+    /// only the end of the address differs. Returns whether the document that
+    /// is there lets it.
+    pub fn send(&self, global: Obj, from: Obj, request: Request, how: How) -> bool {
         let scope = self.scope_of(global).expect("the object is a window");
         if scope.window().is_closed.get() {
-            return;
+            return true;
         }
         let old = self.shown_in(global).url.borrow().clone();
         let url = &request.url;
@@ -478,13 +497,13 @@ impl Web {
             && !matches!(how, How::Reload);
         if is_inside {
             self.go_inside(global, request.url, how);
-            return;
+            return true;
         }
         let how = match how {
             How::Push if old == *url && self.is_near(global, from) => How::Replace,
             how => how,
         };
-        self.visit(global, from, request, None, how);
+        self.visit(global, from, request, None, how)
     }
 
     /// Goes to another part of a document.
@@ -627,22 +646,30 @@ impl Web {
     }
 
     /// Takes a window to another document: what a request returns, or a text.
-    pub fn visit(&self, global: Obj, from: Obj, request: Request, text: Option<Rc<str>>, how: How) {
+    /// Returns whether the document that is there lets it.
+    pub fn visit(
+        &self,
+        global: Obj,
+        from: Obj,
+        request: Request,
+        text: Option<Rc<str>>,
+        how: How,
+    ) -> bool {
         let scope = self.scope_of(global).expect("the object is a window");
         let place = self.place(global);
         if scope.window().is_closed.get() || place.is_leaving.get() {
-            return;
+            return true;
         }
         let frame = scope.window().frame.get();
         if request.url.scheme() == "javascript" {
             self.visit_script(global, from, &request.url);
-            return;
+            return true;
         }
         place.is_leaving.set(true);
-        self.ask_to_leave(global);
+        let may_leave = self.ask_to_leave(global);
         place.is_leaving.set(false);
-        if scope.window().is_closed.get() {
-            return;
+        if scope.window().is_closed.get() || !may_leave {
+            return may_leave;
         }
         let old = place.ticket.take();
         self.stop_fetch(old);
@@ -692,6 +719,7 @@ impl Web {
             None => self.fetch(request, held, work),
         };
         place.ticket.set(ticket);
+        true
     }
 
     /// Runs an address that is a program and shows the text it returns.
@@ -770,6 +798,9 @@ impl Web {
             let why = Some("net::ERR_ABORTED");
             self.tell(|watcher| watcher.visit_ended(self, global, ticket, why));
             self.let_go(&place, frame);
+            if place.is_fresh.get() && frame.is_none() && scope.window().opener.get().is_some() {
+                self.close_top(self.outer_of(global).as_object().expect("windows have one"));
+            }
             return;
         }
         let failure = outcome.as_ref().err().cloned();
@@ -881,18 +912,25 @@ impl Web {
             .set(is_isolated || is_keyed && scope.is_secure.get());
     }
 
-    /// Asks the documents of a window whether they can be left.
-    pub fn ask_to_leave(&self, global: Obj) {
+    /// Asks the documents of a window whether they can be left. The user is
+    /// asked if a program wants that and the user did something there.
+    pub fn ask_to_leave(&self, global: Obj) -> bool {
         let scope = self.scope_of(global).expect("the object is a window");
-        self.in_realm(scope.realm(), || {
+        let may_leave = self.in_realm(scope.realm(), || {
             let interface = Interface::named("BeforeUnloadEvent");
             let flags = event::flag::CANCELABLE;
             let made = event::new_event(self, interface, "beforeunload", flags, &[]);
-            event::dispatch(self, global, made);
+            let is_free = event::dispatch(self, global, made);
+            let text = crate::object::head(&made).and_then(|head| head.kept("returnValue"));
+            let is_wanted = !is_free || text.is_some_and(|text| !self.string(text).is_empty());
+            let question = crate::dialog::Question::Leave;
+            !is_wanted || !self.was_active() || self.client.ask(question, "", "").is_some()
         });
-        for frame in self.frames(scope.document()) {
-            self.ask_to_leave(frame);
-        }
+        may_leave
+            && self
+                .frames(scope.document())
+                .into_iter()
+                .all(|frame| self.ask_to_leave(frame))
     }
 
     /// Tells the documents of a window that they are left.
@@ -1091,9 +1129,13 @@ impl Web {
     /// Shows what a new window is for.
     fn show_first(&self, global: Obj, first: Held) {
         match first {
-            Some((request, from)) => self.visit(global, from, request, None, How::Replace),
+            Some((request, from)) => {
+                self.visit(global, from, request, None, How::Replace);
+            }
             None => self.queue_task(vec![global.erase()], |web, held| {
-                web.tell_loaded(object_of(held[0]));
+                let global = object_of(held[0]);
+                web.tell(|watcher| watcher.stays_blank(web, global));
+                web.tell_loaded(global);
             }),
         }
     }
@@ -1126,8 +1168,20 @@ impl Web {
         (place.session.at.get(), shown.collect())
     }
 
-    /// Goes where a link leads.
-    pub fn follow_link(&self, node: NodeRef, is_apart: bool) {
+    /// Stores what a link leads to. The name is what the page suggests.
+    fn save_link(&self, from: Obj, request: Request, name: String) {
+        let asked = request.clone();
+        self.fetch(request, vec![from.erase()], move |web, held, outcome| {
+            if let Ok(response) = &outcome {
+                let from = object_of(held[0]);
+                web.tell(|watcher| watcher.downloads(web, from, &asked, response, &name));
+            }
+        });
+    }
+
+    /// Goes where a link leads, or stores that if the user wants it or the page
+    /// does and may.
+    pub fn follow_link(&self, node: NodeRef, is_apart: bool, is_saved: bool) {
         let Some(link) = node.as_element() else {
             return;
         };
@@ -1159,6 +1213,13 @@ impl Web {
                 request.policy = policy;
             }
         }
+        let origin = self.origin_of(from);
+        let is_ours =
+            ["blob", "data"].contains(&request.url.scheme()) || request.url.origin() == origin;
+        if is_saved || is_ours && link.has_attribute(name::download) {
+            let name = read(name::download).unwrap_or_default();
+            return self.save_link(from, request, name);
+        }
         let held = vec![from.erase()];
         self.queue_task(held, move |web, held| {
             web.open_window(object_of(held[0]), &target, Some(request), how, How::Push);
@@ -1185,14 +1246,18 @@ impl Web {
         }
         let outer = self.outer_of(global).as_object().expect("windows have one");
         self.queue_task(vec![outer.erase()], |web, held| {
-            web.close_top(object_of(held[0]));
+            let outer = object_of(held[0]);
+            if web.ask_to_leave(web.inner_of(outer)) {
+                web.close_top(outer);
+            } else {
+                web.place(web.inner_of(outer)).is_closing.set(false);
+            }
         });
     }
 
-    /// Closes the window an object stands for.
+    /// Closes the window an object stands for without asking it.
     pub fn close_top(&self, outer: Obj) {
         let global = self.inner_of(outer);
-        self.ask_to_leave(global);
         self.leave(global);
         self.stop_visit(global);
         self.destroy_window(global);

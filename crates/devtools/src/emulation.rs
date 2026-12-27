@@ -39,6 +39,17 @@ pub fn run(agent: &Agent, session: &Session, name: &str, params: &Json) -> Answe
             device.screen_width = read("screenWidth").unwrap_or(device.width);
             device.screen_height = read("screenHeight").unwrap_or(device.height);
             device.ratio = read("deviceScaleFactor").unwrap_or(1.0);
+            device.is_mobile = is_set(params, "mobile");
+            let held = params.get("screenOrientation");
+            device.turn = held.get("type").as_str().map(|name| {
+                let name = match name {
+                    "portraitPrimary" => "portrait-primary",
+                    "portraitSecondary" => "portrait-secondary",
+                    "landscapeSecondary" => "landscape-secondary",
+                    _ => "landscape-primary",
+                };
+                (name, held.get("angle").as_i64().unwrap_or(0) as i32)
+            });
             web.set_device(device);
             agent.pretence.borrow_mut().size = width.zip(height);
             Ok(nothing())
@@ -51,6 +62,8 @@ pub fn run(agent: &Agent, session: &Session, name: &str, params: &Json) -> Answe
             device.screen_width = fresh.screen_width;
             device.screen_height = fresh.screen_height;
             device.ratio = fresh.ratio;
+            device.is_mobile = false;
+            device.turn = None;
             web.set_device(device);
             agent.pretence.borrow_mut().size = None;
             Ok(nothing())
@@ -109,11 +122,23 @@ pub fn run(agent: &Agent, session: &Session, name: &str, params: &Json) -> Answe
                 false => crate::message::fail("Invalid timezone ID"),
             }
         }
+        "setGeolocationOverride" | "clearGeolocationOverride" => {
+            let read = |name: &str| params.get(name).as_f64();
+            let spot = match (read("latitude"), read("longitude"), read("accuracy")) {
+                (Some(latitude), Some(longitude), Some(accuracy)) => Some(web::grants::Spot {
+                    latitude,
+                    longitude,
+                    accuracy,
+                    rest: ["altitude", "altitudeAccuracy", "heading", "speed"].map(read),
+                }),
+                _ => None,
+            };
+            web.move_to(spot);
+            Ok(nothing())
+        }
         "canEmulate" => Ok(object! { "result": true }),
         "setFocusEmulationEnabled"
         | "setLocaleOverride"
-        | "setGeolocationOverride"
-        | "clearGeolocationOverride"
         | "setCPUThrottlingRate"
         | "setHardwareConcurrencyOverride"
         | "setIdleOverride"

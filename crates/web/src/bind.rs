@@ -313,7 +313,7 @@ fn enter(vm: &Vm, outer: Obj, global: Obj) -> Result<Obj> {
 }
 
 /// The attributes of getters and setters.
-const ACCESSOR: Attributes = Attributes::ACCESSOR
+pub const ACCESSOR: Attributes = Attributes::ACCESSOR
     .with(Attributes::ENUMERABLE)
     .with(Attributes::CONFIGURABLE);
 
@@ -560,6 +560,9 @@ impl Web {
     /// Adds a member to a prototype, constructor or object if it is
     /// implemented.
     pub fn add_member(&self, target: Obj, interface: Interface, member: Member, key: Key) {
+        if member.name().starts_with("ontouch") && !self.device.get().is_touch {
+            return;
+        }
         let part = match member.kind() {
             MemberKind::StaticMethod => find_part(interface, &format!("static {}", member.name())),
             _ => None,

@@ -995,7 +995,11 @@ impl web::Client for Loader {
     }
 
     fn ask(&self, kind: web::dialog::Question, text: &str, given: &str) -> Option<String> {
-        self.tap()?.asks_user(kind, text, given)
+        match self.tap() {
+            Some(tap) => tap.asks_user(kind, text, given),
+            None if kind == web::dialog::Question::Leave => Some(String::new()),
+            None => None,
+        }
     }
 
     fn user_agent(&self) -> String {

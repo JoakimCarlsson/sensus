@@ -10,6 +10,7 @@ use crate::message::{
 use json::{Json, object};
 use net::{Client, Jar};
 use page::{Page, Settings};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, Weak};
@@ -32,6 +33,81 @@ struct Group {
     shared: Arc<Shared>,
     /// How its pages are made.
     settings: Settings,
+    /// What happens to what its pages store.
+    saving: Saving,
+}
+
+/// What happens to what pages store.
+#[derive(Clone, Default)]
+struct Saving {
+    /// The folder it goes to, if it is kept.
+    folder: Option<PathBuf>,
+    /// Whether files are named by number and not as pages want.
+    is_numbered: bool,
+    /// Whether clients are told.
+    is_told: bool,
+}
+
+impl Saving {
+    /// Stores something. Returns the path, if that worked.
+    fn store(&self, guid: &str, name: &str, body: &[u8]) -> Option<PathBuf> {
+        let folder = self.folder.as_ref()?;
+        let mut path = folder.join(if self.is_numbered { guid } else { name });
+        let (stem, end) = name.rsplit_once('.').unwrap_or((name, ""));
+        let mut number = 1;
+        while path.exists() {
+            let end = if end.is_empty() {
+                String::new()
+            } else {
+                format!(".{end}")
+            };
+            path = folder.join(format!("{stem} ({number}){end}"));
+            number += 1;
+        }
+        std::fs::create_dir_all(folder).ok()?;
+        std::fs::write(&path, body).ok()?;
+        Some(path)
+    }
+}
+
+/// Returns the name pages use for something a client allows, if it is known.
+fn grant_name(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "ar" | "vr" | "handTracking" => "xr-spatial-tracking",
+        "audioCapture" => "microphone",
+        "automaticFullscreen" => "fullscreen",
+        "backgroundFetch" => "background-fetch",
+        "backgroundSync" | "periodicBackgroundSync" => "background-sync",
+        "cameraPanTiltZoom" | "videoCapture" => "camera",
+        "capturedSurfaceControl" => "captured-surface-control",
+        "clipboardReadWrite" => "clipboard-read",
+        "clipboardSanitizedWrite" => "clipboard-write",
+        "displayCapture" => "display-capture",
+        "durableStorage" => "persistent-storage",
+        "geolocation" => "geolocation",
+        "idleDetection" => "idle-detection",
+        "keyboardLock" => "keyboard-lock",
+        "localFonts" => "local-fonts",
+        "localNetwork" => "local-network",
+        "localNetworkAccess" => "local-network-access",
+        "loopbackNetwork" => "loopback-network",
+        "midi" | "midiSysex" => "midi",
+        "nfc" => "nfc",
+        "notifications" => "notifications",
+        "paymentHandler" => "payment-handler",
+        "pointerLock" => "pointer-lock",
+        "protectedMediaIdentifier" => "protected-media-identifier",
+        "sensors" => "accelerometer",
+        "smartCard" => "smart-card",
+        "speakerSelection" => "speaker-selection",
+        "storageAccess" => "storage-access",
+        "topLevelStorageAccess" => "top-level-storage-access",
+        "wakeLockScreen" | "wakeLockSystem" => "screen-wake-lock",
+        "webAppInstallation" => "web-app-installation",
+        "webPrinting" => "web-printing",
+        "windowManagement" => "window-management",
+        _ => return None,
+    })
 }
 
 /// A window or worker clients can follow.
@@ -126,6 +202,18 @@ impl State {
         let mut connections = self.connections.iter();
         if let Some(to) = connections.find(|to| to.number == session.connection) {
             (to.sink)(write_event(method, params, &session.name));
+        }
+    }
+
+    /// Returns the place of the group a command names; without a name that of
+    /// the first one.
+    fn group_at(&self, params: &Json) -> Result<usize, message::Failure> {
+        let Some(wanted) = params.get("browserContextId").as_str() else {
+            return Ok(0);
+        };
+        match self.groups.iter().position(|group| group.name == wanted) {
+            Some(at) => Ok(at),
+            None => fail("Browser context not found"),
         }
     }
 
@@ -375,6 +463,7 @@ impl Browser {
             jar: Arc::default(),
             shared: Arc::default(),
             settings,
+            saving: Saving::default(),
         };
         Arc::new_cyclic(|this| Browser {
             this: Weak::clone(this),
@@ -561,16 +650,74 @@ impl Browser {
                 }
             }
             "getWindowBounds" => Ok(object! { "bounds": bounds() }),
-            "close"
-            | "setWindowBounds"
-            | "setDownloadBehavior"
-            | "grantPermissions"
-            | "resetPermissions"
-            | "setPermission"
-            | "cancelDownload"
-            | "setContentsSize" => Ok(nothing()),
+            "setDownloadBehavior" => {
+                let behavior = text(params, "behavior")?;
+                let folder = params.get("downloadPath").as_str().map(PathBuf::from);
+                let saving = Saving {
+                    folder: folder.filter(|_| behavior.starts_with("allow")),
+                    is_numbered: behavior == "allowAndName",
+                    is_told: is_set(params, "eventsEnabled"),
+                };
+                let mut state = lock(&self.state);
+                let at = state.group_at(params)?;
+                state.groups[at].saving = saving;
+                Ok(nothing())
+            }
+            "grantPermissions" | "setPermission" | "resetPermissions" => {
+                self.grant(name, params, target)
+            }
+            "close" | "setWindowBounds" | "cancelDownload" | "setContentsSize" | "setDockTile" => {
+                Ok(nothing())
+            }
             _ => unknown(&format!("Browser.{name}")),
         }
+    }
+
+    /// Changes what pages may do.
+    fn grant(&self, name: &str, params: &Json, target: Option<&str>) -> Answer {
+        let origin = params.get("origin").as_str();
+        let origin = origin.and_then(|origin| Url::parse(origin, None));
+        let origin = origin.map(|origin| origin.origin());
+        let state = lock(&self.state);
+        let own = target.and_then(|name| state.target(name));
+        let at = match own.filter(|_| params.get("browserContextId").is_null()) {
+            Some(own) => {
+                let mut groups = state.groups.iter();
+                groups
+                    .position(|group| group.name == own.group)
+                    .unwrap_or(0)
+            }
+            None => state.group_at(params)?,
+        };
+        let group = &state.groups[at];
+        let mut grants = lock(&group.shared.grants);
+        match name {
+            "grantPermissions" => {
+                let mut names = Vec::new();
+                for name in params.get("permissions").items() {
+                    let name = name.as_str().unwrap_or("");
+                    match grant_name(name) {
+                        Some(known) => names.push(known.to_owned()),
+                        None => return invalid(format!("Unknown permission type: {name}")),
+                    }
+                }
+                grants.give(origin, names);
+            }
+            "setPermission" => {
+                let name = params.get("permission").get("name").as_str().unwrap_or("");
+                grants.set(origin, name, text(params, "setting")?);
+            }
+            _ => grants.clear(),
+        }
+        drop(grants);
+        for target in state
+            .targets
+            .iter()
+            .filter(|target| target.group == group.name)
+        {
+            target.link.put(Note::Granted);
+        }
+        Ok(nothing())
     }
 
     /// Runs a command of the `Target` domain.
@@ -745,6 +892,7 @@ impl Browser {
             jar: Arc::default(),
             shared: Arc::default(),
             settings,
+            saving: Saving::default(),
         });
         Ok(object! { "browserContextId": name })
     }
@@ -964,6 +1112,60 @@ impl Host for Browser {
         url.clone_into(&mut target.url);
         let changed = state.target(&name).expect("it was found");
         state.announce("Target.targetInfoChanged", changed);
+    }
+
+    fn downloaded(&self, engine: u32, place: u32, url: &str, name: &str, body: &[u8]) {
+        let saving = {
+            let state = lock(&self.state);
+            let mut targets = state.targets.iter();
+            let target = targets.find(|target| target.engine == engine);
+            let group = target.map(|target| target.group.clone());
+            let mut groups = state.groups.iter();
+            let group = groups.find(|known| Some(&known.name) == group.as_ref());
+            group.map(|group| group.saving.clone())
+        };
+        let Some(saving) = saving else { return };
+        let guid = random::uuid();
+        let tell = |method: &str, params: Json| {
+            let state = lock(&self.state);
+            for session in state
+                .sessions
+                .iter()
+                .filter(|session| session.target.is_none())
+            {
+                state.send(session, method, params.clone());
+            }
+        };
+        let progress = |state: &str, received: usize| {
+            object! {
+                "guid": guid.clone(),
+                "totalBytes": body.len(),
+                "receivedBytes": received,
+                "state": state,
+            }
+        };
+        if saving.is_told {
+            let params = object! {
+                "frameId": frame_name(engine, place),
+                "guid": guid.clone(),
+                "url": url,
+                "suggestedFilename": name,
+            };
+            tell("Browser.downloadWillBegin", params);
+            tell("Browser.downloadProgress", progress("inProgress", 0));
+        }
+        let path = saving.store(&guid, name, body);
+        if saving.is_told {
+            let params = match path {
+                Some(path) => {
+                    let mut params = progress("completed", body.len());
+                    params.set("filePath", path.to_string_lossy().into_owned());
+                    params
+                }
+                None => progress("canceled", 0),
+            };
+            tell("Browser.downloadProgress", params);
+        }
     }
 
     fn closed(&self, engine: u32, place: u32) {

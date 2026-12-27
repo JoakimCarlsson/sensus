@@ -574,7 +574,7 @@ impl Web {
             let link = around(self, target)
                 .find(|node| node.is_html(name::a) && attribute(*node, name::href).is_some());
             if let Some(link) = link.filter(|_| is_free && moment.button == 1) {
-                self.follow_link(link, true);
+                self.follow_link(link, true, false);
             }
             return;
         }
@@ -839,6 +839,11 @@ impl Web {
         let hand = &self.roots.hand;
         hand.activated.set(Some(std::time::Instant::now()));
         hand.was_active.set(true);
+    }
+
+    /// Reports whether the user ever did something.
+    pub fn was_active(&self) -> bool {
+        self.roots.hand.was_active.get()
     }
 
     /// Reports whether the user did something short ago.

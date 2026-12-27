@@ -215,6 +215,7 @@ impl Web {
         scope.window().document.set(Some(document));
         scope.set_document(document);
         self.in_realm(scope.realm(), || self.add_unforgeable(global, WINDOW));
+        self.add_mobile_members(global);
         self.tell(|watcher| watcher.window_made(self, global));
     }
 
@@ -602,8 +603,10 @@ pub const CLASSES: &[Class] = &[
             call("innerHeight", |web, this, _| {
                 Ok(web.device_for(Some(this)).height.into())
             }),
-            call("outerWidth", |_, _, _| Ok(Value::int(1280))),
-            call("outerHeight", |_, _, _| Ok(Value::int(720))),
+            call("outerWidth", |web, _, _| Ok(web.device.get().width.into())),
+            call("outerHeight", |web, _, _| {
+                Ok(web.device.get().height.into())
+            }),
             call("devicePixelRatio", |web, _, _| {
                 Ok(web.device.get().ratio.into())
             }),

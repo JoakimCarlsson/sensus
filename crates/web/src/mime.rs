@@ -1,5 +1,6 @@
 //! Types of content such as `text/html;charset=utf-8`.
 
+use crate::fetching::Response;
 use std::fmt;
 
 /// A type of content.
@@ -193,42 +194,112 @@ impl fmt::Display for Mime {
     }
 }
 
+/// The usual ends of the names of files with a type.
+const KINDS: [(&str, &str); 32] = [
+    ("avif", "image/avif"),
+    ("bmp", "image/bmp"),
+    ("css", "text/css"),
+    ("csv", "text/csv"),
+    ("doc", "application/msword"),
+    ("gif", "image/gif"),
+    ("gz", "application/gzip"),
+    ("html", "text/html"),
+    ("htm", "text/html"),
+    ("ico", "image/x-icon"),
+    ("jpg", "image/jpeg"),
+    ("jpeg", "image/jpeg"),
+    ("js", "text/javascript"),
+    ("json", "application/json"),
+    ("md", "text/markdown"),
+    ("mjs", "text/javascript"),
+    ("mp3", "audio/mpeg"),
+    ("mp4", "video/mp4"),
+    ("pdf", "application/pdf"),
+    ("png", "image/png"),
+    ("svg", "image/svg+xml"),
+    ("tar", "application/x-tar"),
+    ("txt", "text/plain"),
+    ("wasm", "application/wasm"),
+    ("wav", "audio/wav"),
+    ("webm", "video/webm"),
+    ("webp", "image/webp"),
+    ("woff", "font/woff"),
+    ("woff2", "font/woff2"),
+    ("xhtml", "application/xhtml+xml"),
+    ("xml", "text/xml"),
+    ("zip", "application/zip"),
+];
+
+/// Returns the name a server gives a response, if it does.
+fn given_name(response: &Response) -> Option<String> {
+    let way = response.header("content-disposition")?;
+    let parts = split_quoted(way, ';');
+    let read = |wanted: &str| {
+        let mut parts = parts.iter();
+        parts.find_map(|part| {
+            let (name, value) = part.split_once('=')?;
+            name.trim().eq_ignore_ascii_case(wanted).then(|| {
+                let value = value.trim();
+                let inner = value
+                    .strip_prefix('"')
+                    .and_then(|text| text.strip_suffix('"'));
+                inner.map_or_else(|| value.to_owned(), |inner| inner.replace('\\', ""))
+            })
+        })
+    };
+    let exact = read("filename*").and_then(|text| {
+        let text = text.splitn(3, '\'').nth(2)?.to_owned();
+        String::from_utf8(url::percent_decode(text.as_bytes())).ok()
+    });
+    exact.or_else(|| read("filename"))
+}
+
+/// Splits a text where a sign is outside of quotes.
+fn split_quoted(text: &str, sign: char) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let mut is_quoted = false;
+    for c in text.chars() {
+        if c == '"' {
+            is_quoted = !is_quoted;
+        }
+        match parts.last_mut() {
+            Some(last) if c != sign || is_quoted => last.push(c),
+            _ => parts.push(String::new()),
+        }
+    }
+    parts
+}
+
+/// Returns the name a response is stored under. The page may suggest one.
+pub fn download_name(response: &Response, suggested: &str) -> String {
+    let given = given_name(response).filter(|name| !name.is_empty());
+    let given = given.or_else(|| Some(suggested.to_owned()).filter(|name| !name.is_empty()));
+    let is_remote = ["http", "https", "file"].contains(&response.url.scheme());
+    let last = || {
+        let path = response.url.path();
+        let last = path.rsplit('/').next().filter(|_| is_remote)?;
+        let last = url::percent_decode(last.as_bytes());
+        Some(String::from_utf8_lossy(&last).into_owned()).filter(|name| !name.is_empty())
+    };
+    let mut name = given.or_else(last).unwrap_or_else(|| "download".to_owned());
+    if !name.contains('.') {
+        let mime = response.mime().map(|mime| mime.essence);
+        let end = KINDS
+            .iter()
+            .find(|(_, kind)| mime.as_deref() == Some(*kind));
+        if let Some((end, _)) = end {
+            name = format!("{name}.{end}");
+        }
+    }
+    let name = name.replace(['/', '\\', ':', '\0'], "_");
+    match name.strip_prefix('.') {
+        Some(rest) => format!("_{rest}"),
+        None => name,
+    }
+}
+
 /// Returns the type files with a name have, or nothing if that is not known.
 pub fn kind_for_name(name: &str) -> &'static str {
-    const KINDS: [(&str, &str); 32] = [
-        ("avif", "image/avif"),
-        ("bmp", "image/bmp"),
-        ("css", "text/css"),
-        ("csv", "text/csv"),
-        ("doc", "application/msword"),
-        ("gif", "image/gif"),
-        ("gz", "application/gzip"),
-        ("htm", "text/html"),
-        ("html", "text/html"),
-        ("ico", "image/x-icon"),
-        ("jpeg", "image/jpeg"),
-        ("jpg", "image/jpeg"),
-        ("js", "text/javascript"),
-        ("json", "application/json"),
-        ("md", "text/markdown"),
-        ("mjs", "text/javascript"),
-        ("mp3", "audio/mpeg"),
-        ("mp4", "video/mp4"),
-        ("pdf", "application/pdf"),
-        ("png", "image/png"),
-        ("svg", "image/svg+xml"),
-        ("tar", "application/x-tar"),
-        ("txt", "text/plain"),
-        ("wasm", "application/wasm"),
-        ("wav", "audio/wav"),
-        ("webm", "video/webm"),
-        ("webp", "image/webp"),
-        ("woff", "font/woff"),
-        ("woff2", "font/woff2"),
-        ("xhtml", "application/xhtml+xml"),
-        ("xml", "text/xml"),
-        ("zip", "application/zip"),
-    ];
     let end = name.rsplit_once('.').map_or("", |(_, end)| end);
     let end = end.to_ascii_lowercase();
     let known = KINDS.iter().find(|(known, _)| *known == end);

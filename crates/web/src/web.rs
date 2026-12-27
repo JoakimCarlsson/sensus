@@ -299,6 +299,8 @@ pub struct Web {
     pub turn: Cell<u64>,
     /// What was copied, as texts by type.
     pub clipboard: RefCell<Vec<(String, String)>>,
+    /// Where the device is said to be.
+    pub spot: Cell<Option<crate::grants::Spot>>,
     /// Is told what happens.
     pub watcher: RefCell<Option<Rc<dyn Watcher>>>,
 }
@@ -350,6 +352,7 @@ impl Web {
             is_writing_style: Cell::new(false),
             turn: Cell::new(1),
             clipboard: RefCell::default(),
+            spot: Cell::default(),
             watcher: RefCell::default(),
         });
         let this: *const Web = &*web;
