@@ -15,4 +15,5 @@ pub mod value;
 pub mod vm;
 mod wait;
 
-pub use builtins::promise::{PromiseData, PromiseState};
+pub use builtins::promise::{Job, PromiseData, PromiseState};
+pub use builtins::typed::DataViewData;

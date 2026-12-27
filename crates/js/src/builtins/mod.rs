@@ -19,7 +19,7 @@ pub(crate) mod promise;
 pub(crate) mod regexp;
 mod string;
 pub(crate) mod temporal;
-mod typed;
+pub(crate) mod typed;
 
 use crate::object::Accessor;
 use crate::object::Obj;

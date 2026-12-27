@@ -29,6 +29,13 @@ impl Args<'_> {
         self.list.get(index).copied().unwrap_or(Value::UNDEFINED)
     }
 
+    /// Returns the numbers the host gave the function.
+    pub fn host(&self) -> (usize, usize) {
+        self.callee
+            .data::<NativeData>()
+            .map_or((0, 0), |data| data.host)
+    }
+
     /// Returns a value the function holds on to.
     pub fn capture(&self, index: usize) -> Value {
         let data = self.callee.data::<NativeData>();
@@ -48,6 +55,8 @@ pub struct NativeData {
     pub captures: Vec<Value>,
     /// The realm it belongs to.
     pub realm: Cell<Option<Gc<Realm>>>,
+    /// Two numbers that mean something to the host.
+    pub host: (usize, usize),
 }
 
 unsafe impl Trace for NativeData {
@@ -169,12 +178,25 @@ impl Vm {
         function: NativeFn,
         captures: Vec<Value>,
     ) -> Obj {
+        self.new_host_native(name, length, function, captures, (0, 0))
+    }
+
+    /// Makes a native function with two numbers for the host.
+    pub fn new_host_native(
+        &self,
+        name: Key,
+        length: u32,
+        function: NativeFn,
+        captures: Vec<Value>,
+        host: (usize, usize),
+    ) -> Obj {
         let realm = self.realm();
         let shape = self.root_shape(Some(realm.proto(Proto::Function)));
         let data = NativeData {
             function,
             captures,
             realm: Cell::new(Some(realm)),
+            host,
         };
         let object = Object::with(self, Kind::Native, shape, data);
         object.set_callable(false);
@@ -357,6 +379,7 @@ impl Vm {
             function,
             captures: Vec::new(),
             realm: Cell::new(Some(self.realm())),
+            host: (0, 0),
         };
         let shape = self.root_shape(Some(self.proto(Proto::Object)));
         let object = Object::with(self, Kind::Masked, shape, data);

@@ -454,6 +454,7 @@ impl Vm {
                 function: |_, _| Ok(Value::UNDEFINED),
                 captures: Vec::new(),
                 realm: Cell::new(None),
+                host: (0, 0),
             };
             let nothing = Object::with(self, Kind::Native, self.bare_shape, nothing);
             nothing.set_callable(false);
