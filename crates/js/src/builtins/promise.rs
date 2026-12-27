@@ -53,7 +53,15 @@ pub(crate) enum Reaction {
     },
     /// Lets a function that waits go on.
     Resume(Obj),
+    /// Calls a function of the host.
+    Host(Reactor, Held),
 }
+
+/// What a function of the host gets back that waited for a promise.
+pub type Held = [Value; 4];
+/// A function of the host that gets what a promise was settled with, which is an
+/// error if it was rejected, and what it asked to be kept.
+pub type Reactor = fn(&Vm, std::result::Result<Value, Value>, &Held);
 
 unsafe impl Trace for Reaction {
     fn trace(&self, marker: &mut Marker) {
@@ -68,6 +76,7 @@ unsafe impl Trace for Reaction {
                 next.trace(marker);
             }
             Reaction::Resume(waiting) => waiting.trace(marker),
+            Reaction::Host(_, held) => held.iter().for_each(|value| value.trace(marker)),
         }
     }
 }
@@ -257,6 +266,11 @@ impl Vm {
         data.is_handled.set(true);
     }
 
+    /// Calls a function of the host once a promise is settled.
+    pub fn when_settled(&self, promise: Obj, held: Held, run: Reactor) {
+        self.add_reaction(promise, Reaction::Host(run, held));
+    }
+
     /// Calls one of two functions once a promise is settled.
     pub fn watch_promise(&self, promise: Obj, fulfilled: Value, rejected: Value) {
         let reaction = Reaction::Call {
@@ -328,6 +342,14 @@ impl Vm {
                     Resume::Throw
                 };
                 return self.resume_async(waiting, how, result);
+            }
+            Reaction::Host(run, held) => {
+                let result = if is_fulfilled {
+                    Ok(result)
+                } else {
+                    Err(result)
+                };
+                return run(self, result, &held);
             }
             Reaction::Call {
                 fulfilled,

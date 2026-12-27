@@ -10,8 +10,11 @@ use crate::idl::Interface;
 use crate::iterate::PAIR;
 use crate::mime::{Mime, is_token_text, split_list};
 use crate::object::data;
+use crate::streams;
+use crate::streams::readable::{self, Source};
 use crate::web::Web;
 use gc::{Gc, Marker, Trace};
+use js::buffer::{Element, ViewData};
 use js::object::Obj;
 use js::value::{Result, Value};
 use js::vm::ErrorKind;
@@ -209,13 +212,189 @@ fn new_headers(web: &Web, list: Vec<(String, String)>, guard: Guard) -> Obj {
     web.new_platform(Interface::named("Headers"), made)
 }
 
-/// The body of a request or response.
+/// The body of a request or response. It has bytes, a stream or both.
 #[derive(Default)]
 struct Body {
-    /// The bytes, if there is a body.
+    /// The bytes, if they are known.
     bytes: RefCell<Option<Rc<Vec<u8>>>>,
-    /// Whether somebody read it.
+    /// The stream, once somebody asked for it or if a program gave one.
+    stream: Cell<Option<Obj>>,
+    /// Whether somebody read it without a stream.
     is_used: Cell<bool>,
+}
+
+unsafe impl Trace for Body {
+    fn trace(&self, marker: &mut Marker) {
+        self.stream.trace(marker);
+    }
+}
+
+impl Body {
+    /// Makes a body with bytes.
+    fn new(bytes: Vec<u8>) -> Body {
+        Body {
+            bytes: RefCell::new(Some(Rc::new(bytes))),
+            ..Body::default()
+        }
+    }
+
+    /// Reports whether there is one.
+    fn is_some(&self) -> bool {
+        self.bytes.borrow().is_some() || self.stream.get().is_some()
+    }
+
+    /// Reports whether somebody read it.
+    fn is_used(&self) -> bool {
+        match self.stream.get() {
+            Some(object) => readable::stream(&object).is_disturbed.get(),
+            None => self.is_used.get(),
+        }
+    }
+
+    /// Fails if it was read or somebody is about to.
+    fn check(&self, web: &Web) -> Result<()> {
+        let stream = self.stream.get();
+        let is_locked =
+            stream.is_some_and(|object| readable::stream(&object).reader.get().is_some());
+        if is_locked || self.is_used() {
+            return Err(web.fail(ErrorKind::Type, "body stream already read"));
+        }
+        Ok(())
+    }
+
+    /// Notes that all bytes were read.
+    fn mark_used(&self, web: &Web) {
+        self.is_used.set(self.is_some());
+        if let Some(stream) = self.stream.get() {
+            readable::cancel(web, stream, Value::UNDEFINED);
+        }
+    }
+}
+
+/// Makes the body for what a program gives. Returns it with its type.
+fn new_body(web: &Web, value: Value) -> Result<(Body, Option<String>)> {
+    if let Some(object) = value.as_object()
+        && readable::is_stream(object)
+    {
+        let body = Body {
+            stream: Cell::new(Some(object)),
+            ..Body::default()
+        };
+        body.check(web)?;
+        return Ok((body, None));
+    }
+    let (bytes, kind) = extract(web, value);
+    Ok((Body::new(bytes), kind))
+}
+
+/// Returns the stream of a body, or `null`.
+fn stream_of(web: &Web, this: Obj) -> Value {
+    let (body, _) = body_of(&this);
+    if let Some(stream) = body.stream.get() {
+        return stream.into();
+    }
+    if !body.is_some() {
+        return Value::NULL;
+    }
+    let source = Source::Native {
+        pull: |web, held, target| {
+            let this = streams::object(held[0]);
+            let bytes = body_of(&this).0.bytes.borrow().clone();
+            streams::bytes::give_all(web, target, &bytes.unwrap_or_default())
+        },
+        cancel: |web, _, _| web.resolved(Value::UNDEFINED),
+        held: streams::held([this.into()]),
+    };
+    let (stream, _) = streams::bytes::new_native(web, source);
+    if body.is_used.get() {
+        readable::cancel(web, stream, Value::UNDEFINED);
+    }
+    body.stream.set(Some(stream));
+    stream.into()
+}
+
+/// Turns the bytes of a request or response into what a program wants.
+type Finish = fn(&Web, Obj, &[u8]) -> Result;
+
+/// What collects the bytes of a stream.
+struct Collector {
+    /// The request or response.
+    owner: Obj,
+    /// The stream.
+    stream: Obj,
+    /// The promise for the end.
+    promise: Obj,
+    /// What came until now.
+    bytes: RefCell<Vec<u8>>,
+    /// What is done at the end.
+    finish: Finish,
+}
+
+unsafe impl Trace for Collector {
+    fn trace(&self, marker: &mut Marker) {
+        self.owner.trace(marker);
+        self.stream.trace(marker);
+        self.promise.trace(marker);
+    }
+}
+
+/// Reads the next chunk for a collector.
+fn collect(web: &Web, object: Obj) {
+    let own = object.data::<Collector>().expect("it is a collector");
+    let request = readable::Request::Native(on_chunk, streams::held([object.into()]));
+    readable::read(web, own.stream, request);
+}
+
+/// Takes a chunk for a collector.
+fn on_chunk(web: &Web, outcome: readable::Outcome, held: &streams::Held) {
+    let object = streams::object(held[0]);
+    let own = object.data::<Collector>().expect("it is a collector");
+    match outcome {
+        readable::Outcome::Chunk(chunk) => {
+            let view = chunk.as_object();
+            let view = view.and_then(|view| Some(view.data::<ViewData>()?.element));
+            if view != Some(Element::Uint8) {
+                let error = web.type_error("The stream has a chunk that is no Uint8Array");
+                return web.reject_promise(own.promise, error);
+            }
+            let bytes = web.copy_bytes(chunk).unwrap_or_default();
+            own.bytes.borrow_mut().extend_from_slice(&bytes);
+            web.when_settled(web.resolved(Value::UNDEFINED), *held, |vm, _, held| {
+                collect(Web::of(vm), streams::object(held[0]));
+            });
+        }
+        readable::Outcome::Close(_) => {
+            let result = (own.finish)(web, own.owner, &own.bytes.take());
+            let result = web.settled(result);
+            web.resolve_promise(own.promise, result.into());
+        }
+        readable::Outcome::Error(error) => web.reject_promise(own.promise, error),
+    }
+}
+
+/// Reads the whole body of a request or response, which can be done once.
+fn consume(web: &Web, owner: Obj, finish: Finish) -> Result {
+    let (body, _) = body_of(&owner);
+    body.check(web)?;
+    let bytes = body.bytes.borrow().clone();
+    let stream = body.stream.get().filter(|_| bytes.is_none());
+    let Some(stream) = stream else {
+        body.mark_used(web);
+        return finish(web, owner, bytes.as_deref().map_or(&[], Vec::as_slice));
+    };
+    readable::acquire(web, None, stream, false)?;
+    let promise = web.new_promise();
+    let made = Collector {
+        owner,
+        stream,
+        promise,
+        bytes: RefCell::default(),
+        finish,
+    };
+    let shape = web.bare_shape;
+    let object = js::object::Object::with(web, js::value::Kind::Object, shape, made);
+    collect(web, object);
+    Ok(promise.into())
 }
 
 /// The data of a `Request`.
@@ -239,6 +418,7 @@ struct RequestData {
 unsafe impl Trace for RequestData {
     fn trace(&self, marker: &mut Marker) {
         self.headers.trace(marker);
+        self.body.trace(marker);
         self.signal.trace(marker);
     }
 }
@@ -264,6 +444,7 @@ struct ResponseData {
 unsafe impl Trace for ResponseData {
     fn trace(&self, marker: &mut Marker) {
         self.headers.trace(marker);
+        self.body.trace(marker);
     }
 }
 
@@ -443,27 +624,33 @@ fn new_request(web: &Web, proto: Obj, args: &[Value]) -> Result<Obj> {
         headers(&list).fill(web, given)?;
     }
     let given = web.field(init, "body");
-    let old_body = old.and_then(|old| old.body.bytes.borrow().clone());
+    let old_body = old.map(|old| &old.body).filter(|body| body.is_some());
     let has_body = !given.is_nullish() || old_body.is_some();
     if has_body && ["GET", "HEAD"].contains(&&*inner.method) {
         return fail("Request with GET/HEAD method cannot have body.");
     }
-    let body = Body::default();
+    let mut body = Body::default();
     if !given.is_nullish() {
-        let (bytes, kind) = extract(web, given);
-        *body.bytes.borrow_mut() = Some(Rc::new(bytes));
+        let (made, kind) = new_body(web, given)?;
+        body = made;
+        if body.bytes.borrow().is_none() && text("duplex").is_none() {
+            return fail("The `duplex` member must be specified for a request with a stream");
+        }
         if let Some(kind) = kind
             && joined(&headers(&list).list.borrow(), "content-type").is_none()
         {
             headers(&list).append(web, "Content-Type", &kind)?;
         }
-    } else if let (Some(bytes), Some(old)) = (old_body, old) {
-        if old.body.is_used.replace(true) {
-            return fail(
-                "Cannot construct a Request with a Request object that has already been used.",
-            );
+    } else if let Some(old) = old_body {
+        old.check(web)?;
+        if let Some(bytes) = &*old.bytes.borrow() {
+            *body.bytes.borrow_mut() = Some(bytes.clone());
+            old.mark_used(web);
+        } else {
+            body.stream.set(old.stream.take());
+            old.is_used.set(true);
+            *old.bytes.borrow_mut() = Some(Rc::default());
         }
-        *body.bytes.borrow_mut() = Some(bytes);
     }
     let made = RequestData {
         inner,
@@ -486,7 +673,7 @@ fn is_bodiless(status: u16) -> bool {
 fn new_response(
     web: &Web,
     proto: Obj,
-    body: Option<(Vec<u8>, Option<String>)>,
+    body: Option<(Body, Option<String>)>,
     init: Value,
 ) -> Result {
     let status = web.field(init, "status").as_number().unwrap_or(200.0);
@@ -502,13 +689,13 @@ fn new_response(
     }
     let list = new_headers(web, Vec::new(), Guard::Response);
     headers(&list).fill(web, web.field(init, "headers"))?;
-    let made = Body::default();
-    if let Some((bytes, kind)) = body {
+    let mut made = Body::default();
+    if let Some((body, kind)) = body {
         if is_bodiless(status) {
             let message = "Response with null body status cannot have body";
             return Err(web.fail(ErrorKind::Type, message));
         }
-        *made.bytes.borrow_mut() = Some(Rc::new(bytes));
+        made = body;
         if let Some(kind) = kind
             && joined(&headers(&list).list.borrow(), "content-type").is_none()
         {
@@ -566,10 +753,11 @@ fn show_response(web: &Web, found: fetching::Response, with_cookies: bool, is_he
     } else {
         visible_headers(&found, with_cookies)
     };
-    let body = Body::default();
-    if !is_hidden && !is_bodiless(found.status) && !is_head {
-        *body.bytes.borrow_mut() = Some(Rc::new(found.body));
-    }
+    let body = if is_hidden || is_bodiless(found.status) || is_head {
+        Body::default()
+    } else {
+        Body::new(found.body)
+    };
     let made = ResponseData {
         kind: match found.tainting {
             Tainting::Basic => "basic",
@@ -611,6 +799,19 @@ fn fetch(web: &Web, _: Obj, args: &[Value]) -> Result {
     if let Some(reason) = abort::reason(given.signal) {
         return Err(web.throw(reason));
     }
+    if given.body.is_some() && given.body.bytes.borrow().is_none() {
+        return consume(web, object, |web, object, bytes| {
+            let body = &request(&object).body;
+            *body.bytes.borrow_mut() = Some(Rc::new(bytes.to_vec()));
+            send(web, object)
+        });
+    }
+    send(web, object)
+}
+
+/// Sends a request whose body is known.
+fn send(web: &Web, object: Obj) -> Result {
+    let given = request(&object);
     let mut asked = given.inner.clone();
     asked.headers = headers(&given.headers).list.borrow().clone();
     asked.body = given
@@ -663,17 +864,6 @@ fn fetch(web: &Web, _: Obj, args: &[Value]) -> Result {
     Ok(promise.into())
 }
 
-/// Takes the bytes of a body, which can be done once.
-fn take(web: &Web, this: Obj) -> Result<Rc<Vec<u8>>> {
-    let (body, _) = body_of(&this);
-    if body.is_used.get() {
-        return Err(web.fail(ErrorKind::Type, "body stream already read"));
-    }
-    let bytes = body.bytes.borrow().clone();
-    body.is_used.set(bytes.is_some());
-    Ok(bytes.unwrap_or_default())
-}
-
 /// Returns the type of a body.
 fn mime_of(this: Obj) -> Option<Mime> {
     let (_, list) = body_of(&this);
@@ -685,16 +875,15 @@ fn mime_of(this: Obj) -> Option<Mime> {
 }
 
 /// Reads a body as a form.
-fn read_form(web: &Web, this: Obj, _: &[Value]) -> Result {
-    let bytes = take(web, this)?;
+fn read_form(web: &Web, this: Obj, bytes: &[u8]) -> Result {
     let kind = mime_of(this);
     let entries = match kind.as_ref().map(|kind| kind.essence.as_str()) {
         Some("multipart/form-data") => {
             let boundary = kind.as_ref().and_then(|kind| kind.parameter("boundary"));
-            boundary.and_then(|boundary| web.read_multipart(&bytes, boundary))
+            boundary.and_then(|boundary| web.read_multipart(bytes, boundary))
         }
         Some("application/x-www-form-urlencoded") => {
-            let pairs = url::parse_form(&bytes).into_iter();
+            let pairs = url::parse_form(bytes).into_iter();
             Some(
                 pairs
                     .map(|(name, value)| (name, Entry::Text(value)))
@@ -711,11 +900,17 @@ fn read_form(web: &Web, this: Obj, _: &[Value]) -> Result {
 
 /// Copies a request or response.
 fn clone_body(web: &Web, body: &Body) -> Result<Body> {
-    if body.is_used.get() {
-        return Err(web.fail(ErrorKind::Type, "The body is already used"));
+    body.check(web)?;
+    let bytes = body.bytes.borrow().clone();
+    let mut copy = None;
+    if let (None, Some(stream)) = (&bytes, body.stream.get()) {
+        let [first, second] = streams::tee::tee(web, stream)?;
+        body.stream.set(Some(first));
+        copy = Some(second);
     }
     Ok(Body {
-        bytes: RefCell::new(body.bytes.borrow().clone()),
+        bytes: RefCell::new(bytes),
+        stream: Cell::new(copy),
         is_used: Cell::new(false),
     })
 }
@@ -820,29 +1015,32 @@ pub const CLASSES: &[Class] = &[
         &[
             call("headers", |_, this, _| Ok(body_of(&this).1.into())),
             call("bodyUsed", |_, this, _| {
-                Ok(body_of(&this).0.is_used.get().into())
+                Ok(body_of(&this).0.is_used().into())
             }),
+            call("body", |web, this, _| Ok(stream_of(web, this))),
             call("text", |web, this, _| {
-                Ok(web.text(&from_utf8(&take(web, this)?)))
+                consume(web, this, |web, _, bytes| Ok(web.text(&from_utf8(bytes))))
             }),
             call("json", |web, this, _| {
-                let text = from_utf8(&take(web, this)?);
-                let text = web.to_str(web.text(&text))?;
-                js::vm::Vm::parse_json(web, text)
+                consume(web, this, |web, _, bytes| {
+                    let text = web.to_str(web.text(&from_utf8(bytes)))?;
+                    js::vm::Vm::parse_json(web, text)
+                })
             }),
             call("arrayBuffer", |web, this, _| {
-                web.new_bytes(&take(web, this)?)
+                consume(web, this, |web, _, bytes| web.new_bytes(bytes))
             }),
             call("bytes", |web, this, _| {
-                web.new_byte_array(&take(web, this)?)
+                consume(web, this, |web, _, bytes| web.new_byte_array(bytes))
             }),
             call("blob", |web, this, _| {
-                let bytes = take(web, this)?;
-                let kind = mime_of(this).map(|kind| kind.to_string());
-                let blob = Blob::new(bytes.to_vec(), &kind.unwrap_or_default());
-                Ok(web.new_blob(blob).into())
+                consume(web, this, |web, this, bytes| {
+                    let kind = mime_of(this).map(|kind| kind.to_string());
+                    let blob = Blob::new(bytes.to_vec(), &kind.unwrap_or_default());
+                    Ok(web.new_blob(blob).into())
+                })
             }),
-            call("formData", read_form),
+            call("formData", |web, this, _| consume(web, this, read_form)),
         ],
     ),
     (
@@ -910,7 +1108,10 @@ pub const CLASSES: &[Class] = &[
         "Response",
         &[
             call(NEW, |web, proto, args| {
-                let body = (!args[0].is_nullish()).then(|| extract(web, args[0]));
+                let body = match args[0].is_nullish() {
+                    true => None,
+                    false => Some(new_body(web, args[0])?),
+                };
                 new_response(web, proto, body, args[1])
             }),
             call("error", |web, _, _| {
@@ -955,7 +1156,7 @@ pub const CLASSES: &[Class] = &[
                 }
                 let kind = Some("application/json".to_owned());
                 let proto = web.proto_of_interface(Interface::named("Response"));
-                let body = (web.string(text).into_bytes(), kind);
+                let body = (Body::new(web.string(text).into_bytes()), kind);
                 new_response(web, proto, Some(body), args[1])
             }),
             call("type", |web, this, _| Ok(web.text(response(&this).kind))),

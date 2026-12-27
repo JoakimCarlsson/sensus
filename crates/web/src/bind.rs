@@ -107,15 +107,18 @@ pub fn is_known(interface: Interface) -> bool {
 pub struct ProtoData {
     /// The interface.
     pub interface: Interface,
+    /// The realm.
+    realm: gc::Gc<js::vm::Realm>,
     /// The prototype of iterators over its pairs.
     pub pairs: Cell<Option<Obj>>,
 }
 
 impl ProtoData {
     /// Makes the data for an interface.
-    fn new(interface: Interface) -> ProtoData {
+    fn new(interface: Interface, realm: gc::Gc<js::vm::Realm>) -> ProtoData {
         ProtoData {
             interface,
+            realm,
             pairs: Cell::new(None),
         }
     }
@@ -123,6 +126,7 @@ impl ProtoData {
 
 unsafe impl Trace for ProtoData {
     fn trace(&self, marker: &mut Marker) {
+        self.realm.trace(marker);
         self.pairs.trace(marker);
     }
 }
@@ -187,6 +191,18 @@ pub static HOOKS: Hooks = Hooks {
 /// Stores a member of a prototype or global object that has it.
 fn resolve(vm: &Vm, object: Obj, key: Key) {
     let web = Web::of(vm);
+    let realm = match object.data::<ProtoData>() {
+        Some(data) => Some(data.realm),
+        None => web.scope_of(object).map(Scope::realm),
+    };
+    if let Some(realm) = realm {
+        web.in_realm(realm, || resolve_here(web, object, key));
+    }
+}
+
+/// Does what [`resolve`] does in the current realm.
+fn resolve_here(web: &Web, object: Obj, key: Key) {
+    let vm: &Vm = web;
     if let Some(atom) = key.as_atom() {
         let chars = atom.chars();
         let Chars::Latin1(name) = chars else { return };
@@ -315,7 +331,7 @@ impl Web {
             (None, _) => realm.proto(Proto::Object),
         };
         let shape = self.root_shape(Some(parent));
-        let proto = Object::with(self, Kind::Object, shape, ProtoData::new(interface));
+        let proto = Object::with(self, Kind::Object, shape, ProtoData::new(interface, realm));
         place.set(Some(proto));
         self.add_tag(proto, interface.name());
         for member in interface.members() {
@@ -360,7 +376,12 @@ impl Web {
         }
         if interface.is_namespace() {
             let shape = self.root_shape(Some(scope.realm().proto(Proto::Object)));
-            let object = Object::with(self, Kind::Object, shape, ProtoData::new(interface));
+            let object = Object::with(
+                self,
+                Kind::Object,
+                shape,
+                ProtoData::new(interface, scope.realm()),
+            );
             place.set(Some(object));
             self.add_tag(object, interface.name());
             object.set_lazy(true);

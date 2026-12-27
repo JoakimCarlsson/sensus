@@ -77,12 +77,12 @@ pub fn remove_algorithm(object: Obj, function: Value) {
 }
 
 /// Makes a signal.
-fn new_signal(web: &Web) -> Obj {
+pub fn new_signal(web: &Web) -> Obj {
     web.new_platform(SIGNAL, SignalData::default())
 }
 
 /// Aborts a signal and those that follow it.
-fn abort(web: &Web, object: Obj, reason: Value) {
+pub fn abort(web: &Web, object: Obj, reason: Value) {
     if is_aborted(object) {
         return;
     }

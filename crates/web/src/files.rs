@@ -7,6 +7,7 @@ use crate::exotic::Rules;
 use crate::idl::Interface;
 use crate::mime::Mime;
 use crate::object::data;
+use crate::streams::{self, readable::Source};
 use crate::web::Web;
 use encoding::Encoding;
 use gc::{Gc, Marker, Trace};
@@ -354,6 +355,17 @@ pub const CLASSES: &[Class] = &[
             call("slice", slice),
             call("text", |web, this, _| {
                 Ok(web.text(&from_utf8(known(&this).blob.bytes())))
+            }),
+            call("stream", |web, this, _| {
+                let source = Source::Native {
+                    pull: |web, held, target| {
+                        let this = streams::object(held[0]);
+                        streams::bytes::give_all(web, target, known(&this).blob.bytes())
+                    },
+                    cancel: |web, _, _| web.resolved(Value::UNDEFINED),
+                    held: streams::held([this.into()]),
+                };
+                Ok(streams::bytes::new_native(web, source).0.into())
             }),
             call("arrayBuffer", |web, this, _| {
                 web.new_bytes(known(&this).blob.bytes())

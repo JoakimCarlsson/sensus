@@ -114,9 +114,9 @@ pub struct DecoderData {
     /// The decoder for what comes next.
     decoder: RefCell<Decoder>,
     /// Whether errors throw.
-    is_fatal: bool,
+    pub is_fatal: bool,
     /// Whether a mark at the start is kept.
-    keeps_mark: bool,
+    pub keeps_mark: bool,
     /// Whether the start is over.
     is_started: Cell<bool>,
 }
@@ -146,8 +146,14 @@ impl DecoderData {
         })
     }
 
+    /// Returns the name of the encoding as programs see it.
+    pub fn name(&self) -> String {
+        let name = self.decoder.borrow().encoding().name();
+        name.to_ascii_lowercase()
+    }
+
     /// Decodes some bytes.
-    ///
+
     /// # Errors
     ///
     /// Fails for bytes that are no text if errors throw.
@@ -232,8 +238,7 @@ pub const CLASSES: &[Class] = &[
                 Ok(web.new_platform_with(proto, interface, made).into())
             }),
             call("encoding", |web, this, _| {
-                let name = decoder(&this).decoder.borrow().encoding().name();
-                Ok(web.text(&name.to_ascii_lowercase()))
+                Ok(web.text(&decoder(&this).name()))
             }),
             call("fatal", |_, this, _| Ok(decoder(&this).is_fatal.into())),
             call("ignoreBOM", |_, this, _| {

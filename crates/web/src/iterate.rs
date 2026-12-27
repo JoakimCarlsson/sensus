@@ -245,11 +245,16 @@ pub fn resolve(web: &Web, target: Obj, interface: Interface, name: &[u8], key: K
             let method = web.new_host_native(key, length, forward, Vec::new(), host);
             web.put(target, key, method.into(), Attributes::ALL);
         }
+        MemberKind::AsyncIterable if name == b"values" => {
+            let values = crate::streams::readable::values;
+            let method = web.new_host_native(key, 0, values, Vec::new(), host);
+            web.put(target, key, method.into(), Attributes::ALL);
+        }
         _ => {}
     }
 }
 
-/// Stores what loops ask a prototype for.
+/// Stores what loops
 pub fn add(web: &Web, target: Obj, interface: Interface, key: Key) {
     let Some((kind, count)) = kind_of(interface) else {
         return;

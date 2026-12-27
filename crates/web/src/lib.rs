@@ -37,6 +37,7 @@ pub mod script;
 pub mod select;
 pub mod shadow;
 pub mod state;
+pub mod streams;
 pub mod table;
 pub mod task;
 pub mod text;
@@ -75,5 +76,10 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     observer::CLASSES,
     range::CLASSES,
     abort::CLASSES,
+    streams::CLASSES,
+    streams::readable::CLASSES,
+    streams::bytes::CLASSES,
+    streams::writable::CLASSES,
+    streams::transform::CLASSES,
     error::CLASSES,
 ];
