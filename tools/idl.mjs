@@ -46,6 +46,7 @@ const attribute = (item, name) => item.extAttrs?.find((entry) => entry.name === 
 
 /** Returns the text or list an extended attribute was given. */
 const argument = (entry) => {
+  if (entry?.rhs?.type === "*") return "*";
   const value = entry?.rhs?.value;
   if (Array.isArray(value)) return value.map((item) => String(item.value ?? item).replace(/"/g, ""));
   return value === undefined ? undefined : String(value).replace(/^"|"$/g, "");
