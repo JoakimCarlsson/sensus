@@ -3,7 +3,7 @@
 use crate::idl::{Member, Reader, Reflection, tag};
 use crate::node::root;
 use crate::web::Web;
-use dom::{Atom, NodeRef, Tree, name};
+use dom::{Atom, NodeRef, Tree};
 use js::object::Obj;
 use js::value::{Result, Value};
 
@@ -350,7 +350,7 @@ pub fn get(web: &Web, this: Obj, member: Member) -> Result {
             }
             let value = value.unwrap_or_default();
             if reflection.kind == 2 {
-                if value.is_empty() && !(element.has_attribute(local) && is_always_url(local)) {
+                if !element.has_attribute(local) {
                     return Ok(web.text(""));
                 }
                 return Ok(match web.resolve_url(node.owner(), &value) {
@@ -412,11 +412,6 @@ fn show_linked(web: &Web, this: Obj, name: &'static str, nodes: &[NodeRef]) -> R
     web.freeze(list);
     head.keep(name, list.into());
     Ok(list.into())
-}
-
-/// Reports whether an empty address in an attribute is one of the document.
-fn is_always_url(local: Atom) -> bool {
-    [name::href, name::action, name::formaction].contains(&local)
 }
 
 /// Changes what an attribute shows.
