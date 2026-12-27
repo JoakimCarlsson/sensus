@@ -2,7 +2,11 @@
 
 use crate::web::Web;
 use dom::{Atom, Attribute, Kind, Namespace, Node, NodeRef, Tree, name};
+use gc::{Marker, Trace};
+use html::Step;
 use js::value::Result;
+use std::ops::Range;
+use std::rc::Rc;
 
 /// Reports whether a character can start a name.
 fn starts_name(c: char) -> bool {
@@ -44,6 +48,17 @@ struct Reader<'s, 'w> {
     spaces: Vec<(Atom, Namespace)>,
     /// Entities the document declares.
     entities: Vec<(String, String)>,
+    /// The elements that are open: where children go, where in the source the
+    /// name is and how many prefixes were known before.
+    open: Vec<(NodeRef, Range<usize>, usize)>,
+    /// Text that was read but not added yet.
+    pending: String,
+    /// Whether the first element was read.
+    has_root: bool,
+    /// Whether to stop behind scripts.
+    stops: bool,
+    /// Elements that were added, if somebody wants to know.
+    added: Vec<NodeRef>,
 }
 
 /// What is wrong with a source and where.
@@ -52,7 +67,24 @@ struct Problem(usize, String);
 /// What reading gives.
 type Read<T> = std::result::Result<T, Problem>;
 
-impl<'s> Reader<'s, '_> {
+impl<'s, 'w> Reader<'s, 'w> {
+    /// Starts to read a source.
+    fn new(web: &'w Web, document: NodeRef, text: &'s str) -> Reader<'s, 'w> {
+        Reader {
+            web,
+            text,
+            at: 0,
+            document,
+            spaces: Vec::new(),
+            entities: Vec::new(),
+            open: Vec::new(),
+            pending: String::new(),
+            has_root: false,
+            stops: false,
+            added: Vec::new(),
+        }
+    }
+
     /// Returns what was not read yet.
     fn rest(&self) -> &'s str {
         &self.text[self.at..]
@@ -160,12 +192,8 @@ impl<'s> Reader<'s, '_> {
             ));
         }
         let mut inner = Reader {
-            web: self.web,
-            text: &value,
-            at: 0,
-            document: self.document,
-            spaces: Vec::new(),
             entities: self.entities.clone(),
+            ..Reader::new(self.web, self.document, &value)
         };
         while inner.at < value.len() {
             if inner.eat("&") {
@@ -378,17 +406,15 @@ impl<'s> Reader<'s, '_> {
         }
     }
 
-    /// Reads everything below a node.
-    fn content(&mut self, top: NodeRef) -> Read<()> {
+    /// Reads everything below a node, or up to the end of a script if it is to
+    /// stop there. Returns that script.
+    fn content(&mut self, top: NodeRef) -> Read<Option<NodeRef>> {
         let in_document = top.kind() == Kind::Document;
-        let mut open: Vec<(NodeRef, &str, usize)> = Vec::new();
-        let mut text = String::new();
-        let mut has_root = false;
         loop {
-            let parent = open.last().map_or(top, |open| open.0);
+            let parent = self.open.last().map_or(top, |open| open.0);
             if self.at >= self.text.len() || self.rest().starts_with('<') {
-                if !text.is_empty() {
-                    let made = std::mem::take(&mut text);
+                if !self.pending.is_empty() {
+                    let made = std::mem::take(&mut self.pending);
                     parent.append(Node::text(&self.web.heap, self.document, made));
                 }
                 if self.at >= self.text.len() {
@@ -399,9 +425,15 @@ impl<'s> Reader<'s, '_> {
                     let name = self.name()?;
                     self.space();
                     self.expect(">")?;
-                    match open.pop() {
-                        Some((_, known, spaces)) if known == name => self.spaces.truncate(spaces),
+                    match self.open.pop() {
+                        Some((node, known, spaces)) if self.text[known.clone()] == *name => {
+                            self.spaces.truncate(spaces);
+                            if self.stops && crate::script::is_script(node) {
+                                return Ok(Some(node));
+                            }
+                        }
                         Some((_, known, _)) => {
+                            let known = &self.text[known];
                             let message =
                                 format!("Opening and ending tag mismatch: {known} and {name}");
                             return Err(Problem(start, message));
@@ -417,7 +449,7 @@ impl<'s> Reader<'s, '_> {
                     let data = self.until("-->")?;
                     parent.append(Node::comment(&self.web.heap, self.document, data));
                 } else if self.eat("<![CDATA[") {
-                    if in_document && open.is_empty() {
+                    if in_document && self.open.is_empty() {
                         return Err(Problem(
                             start,
                             "Start tag expected, '<' not found".to_owned(),
@@ -443,40 +475,50 @@ impl<'s> Reader<'s, '_> {
                         target,
                         data,
                     ));
-                } else if in_document && open.is_empty() && !has_root && self.eat("<!DOCTYPE") {
+                } else if in_document
+                    && self.open.is_empty()
+                    && !self.has_root
+                    && self.eat("<!DOCTYPE")
+                {
                     let doctype = self.doctype()?;
                     parent.append(doctype);
                 } else {
                     self.at += 1;
-                    if in_document && open.is_empty() && has_root {
+                    if in_document && self.open.is_empty() && self.has_root {
                         let message = "Extra content at the end of the document";
                         return Err(Problem(start, message.to_owned()));
                     }
-                    has_root = true;
+                    self.has_root = true;
                     let spaces = self.spaces.len();
                     let rest = self.rest();
                     let end = rest.find(|c| !is_in_name(c)).unwrap_or(rest.len());
-                    let name = &rest[..end];
+                    let name = self.at..self.at + end;
                     let (node, is_empty) = self.element()?;
                     parent.append(node);
+                    if self.stops {
+                        self.added.push(node);
+                    }
                     if is_empty {
                         self.spaces.truncate(spaces);
+                        if self.stops && crate::script::is_script(node) {
+                            return Ok(Some(node));
+                        }
                     } else {
                         let inner = match node.as_element().and_then(|element| element.inner.get())
                         {
                             Some(inner) if node.is_html(name::template) => inner,
                             _ => node,
                         };
-                        open.push((inner, name, spaces));
+                        self.open.push((inner, name, spaces));
                     }
                 }
                 continue;
             }
-            if in_document && open.is_empty() {
+            if in_document && self.open.is_empty() {
                 if self.space() {
                     continue;
                 }
-                return self.fail(if has_root {
+                return self.fail(if self.has_root {
                     "Extra content at the end of the document"
                 } else {
                     "Start tag expected, '<' not found"
@@ -488,22 +530,27 @@ impl<'s> Reader<'s, '_> {
             }
             self.at += c.len_utf8();
             match c {
-                '&' => self.reference(&mut text, 0)?,
+                '&' => {
+                    let mut text = std::mem::take(&mut self.pending);
+                    self.reference(&mut text, 0)?;
+                    self.pending = text;
+                }
                 '\r' => {
                     self.eat("\n");
-                    text.push('\n');
+                    self.pending.push('\n');
                 }
                 _ if !is_allowed(c) => return self.fail("a character is not allowed"),
-                _ => text.push(c),
+                _ => self.pending.push(c),
             }
         }
-        if let Some((_, name, _)) = open.last() {
+        if let Some((_, name, _)) = self.open.last() {
+            let name = &self.text[name.clone()];
             return self.fail(&format!("Premature end of data in tag {name}"));
         }
-        if in_document && !has_root {
+        if in_document && !self.has_root {
             return self.fail("Document is empty");
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -528,18 +575,18 @@ fn html_entities() -> impl Iterator<Item = (String, String)> {
 /// Returns whether nothing was.
 pub fn parse_document(web: &Web, document: NodeRef, source: &str) -> bool {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-    let mut reader = Reader {
-        web,
-        text: source,
-        at: 0,
-        document,
-        spaces: Vec::new(),
-        entities: Vec::new(),
-    };
+    let mut reader = Reader::new(web, document, source);
     let result = web.heap.pause(|| reader.content(document));
-    let Err(Problem(at, message)) = result else {
+    let Err(problem) = result else {
         return true;
     };
+    show_problem(web, document, source, problem);
+    false
+}
+
+/// Shows in a document what is wrong with its source.
+fn show_problem(web: &Web, document: NodeRef, source: &str, problem: Problem) {
+    let Problem(at, message) = problem;
     let before = &source[..at.min(source.len())];
     let line = before.matches('\n').count() + 1;
     let column = before
@@ -562,7 +609,81 @@ pub fn parse_document(web: &Web, document: NodeRef, source: &str) -> bool {
         child.detach();
     }
     document.append(error);
-    false
+}
+
+/// Reads the XML of a document with stops behind scripts.
+pub struct Parser {
+    /// The source.
+    source: Rc<str>,
+    /// How far it was read.
+    at: usize,
+    /// Known prefixes.
+    spaces: Vec<(Atom, Namespace)>,
+    /// Known entities.
+    entities: Vec<(String, String)>,
+    /// Open elements.
+    open: Vec<(NodeRef, Range<usize>, usize)>,
+    /// Whether the first element was read.
+    has_root: bool,
+    /// Elements that were added and not asked for yet.
+    added: Vec<NodeRef>,
+}
+
+unsafe impl Trace for Parser {
+    fn trace(&self, marker: &mut Marker) {
+        self.open.iter().for_each(|open| open.0.trace(marker));
+        self.added.trace(marker);
+    }
+}
+
+impl Parser {
+    /// Prepares to read a source.
+    pub fn new(source: &str) -> Parser {
+        Parser {
+            source: source.strip_prefix('\u{feff}').unwrap_or(source).into(),
+            at: 0,
+            spaces: Vec::new(),
+            entities: Vec::new(),
+            open: Vec::new(),
+            has_root: false,
+            added: Vec::new(),
+        }
+    }
+
+    /// Returns the elements added since this was asked last.
+    pub fn take_added(&mut self) -> Vec<NodeRef> {
+        std::mem::take(&mut self.added)
+    }
+
+    /// Reads up to the end of the next script or of the source.
+    pub fn run(&mut self, web: &Web, document: NodeRef) -> Step {
+        let source = self.source.clone();
+        let mut reader = Reader {
+            at: self.at,
+            spaces: std::mem::take(&mut self.spaces),
+            entities: std::mem::take(&mut self.entities),
+            open: std::mem::take(&mut self.open),
+            has_root: self.has_root,
+            stops: true,
+            ..Reader::new(web, document, &source)
+        };
+        let result = web.heap.pause(|| reader.content(document));
+        self.at = reader.at;
+        self.has_root = reader.has_root;
+        self.spaces = reader.spaces;
+        self.entities = reader.entities;
+        self.open = reader.open;
+        self.added.append(&mut reader.added);
+        match result {
+            Ok(Some(script)) => Step::Script(script),
+            Ok(None) => Step::Done,
+            Err(problem) => {
+                self.added.clear();
+                show_problem(web, document, &source, problem);
+                Step::Done
+            }
+        }
+    }
 }
 
 /// Reads markup as if it was inside of an element.
@@ -593,15 +714,11 @@ pub fn parse_fragment(web: &Web, context: NodeRef, source: &str) -> Result<NodeR
         }
     }
     let mut reader = Reader {
-        web,
-        text: source,
-        at: 0,
-        document: context.owner(),
         spaces,
-        entities: Vec::new(),
+        ..Reader::new(web, context.owner(), source)
     };
     match web.heap.pause(|| reader.content(fragment)) {
-        Ok(()) => Ok(fragment),
+        Ok(_) => Ok(fragment),
         Err(Problem(_, message)) => Err(web.fail_dom("SyntaxError", &message)),
     }
 }

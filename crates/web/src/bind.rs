@@ -96,6 +96,9 @@ fn is_for(class: &Class, interface: Interface) -> bool {
 
 /// Reports whether anything describes an interface.
 pub fn is_known(interface: Interface) -> bool {
+    if interface.is_element_class() {
+        return true;
+    }
     let mut classes = crate::CLASSES.iter().copied().flatten();
     classes.any(|class| is_for(class, interface))
 }
@@ -545,13 +548,13 @@ impl Web {
             MemberKind::Stringifier => {
                 let target_name = member.target();
                 let main = main.or_else(|| find_part(interface, target_name)?.main);
-                let main = main.or_else(|| {
+                let main = main.map(|main| main as usize).or_else(|| {
                     let mut attributes = interface.members_named(target_name.as_bytes());
                     let attribute = attributes.next()?;
                     attribute.flags().reflects().then_some(reflect::STRINGIFY)
                 });
                 let Some(main) = main else { return };
-                let host = (main as usize, pack(interface, member));
+                let host = (main, pack(interface, member));
                 let method = self.new_host_native(key, 0, call_stringifier, Vec::new(), host);
                 self.put(target, key, method.into(), Attributes::ALL);
             }
@@ -596,13 +599,13 @@ impl Web {
         let mut get = part.and_then(|part| part.main).map(|main| main as usize);
         let mut set = part.and_then(|part| part.set).map(|set| set as usize);
         if is_handler && part.is_none() {
-            get = Some(event::GET_HANDLER as usize);
-            set = Some(event::SET_HANDLER as usize);
+            get = Some(event::GET_HANDLER);
+            set = Some(event::SET_HANDLER);
         } else if flags.reflects() {
-            get = get.or(Some(reflect::GET as usize));
+            get = get.or(Some(reflect::GET));
         }
         if !flags.readonly() && (flags.reflects() || flags.reflects_setter()) {
-            set = set.or(Some(reflect::SET as usize));
+            set = set.or(Some(reflect::SET));
         }
         if flags.replaceable() || flags.forwards() || flags.lenient_setter() {
             set = set.or(Some(0));
@@ -773,7 +776,7 @@ fn call_stringifier(vm: &Vm, args: &Args) -> Result {
     let (address, packed) = args.host();
     let (interface, member) = unpack(packed);
     let this = web.receiver(args.this, interface)?;
-    if address == reflect::STRINGIFY as usize {
+    if address == reflect::STRINGIFY {
         let mut attributes = interface.members_named(member.target().as_bytes());
         let attribute = attributes.next().ok_or_else(|| web.fail_receiver())?;
         return reflect::get(web, this, attribute);
@@ -796,10 +799,10 @@ fn call_getter(vm: &Vm, args: &Args) -> Result {
         Err(thrown) if flags.promise() => return web.promised(Err(thrown)),
         Err(thrown) => return Err(thrown),
     };
-    if address == reflect::GET as usize {
+    if address == reflect::GET {
         return reflect::get(web, this, member);
     }
-    if address == event::GET_HANDLER as usize {
+    if address == event::GET_HANDLER {
         return event::get_handler(web, this, member.name());
     }
     unsafe { run(address, web, this, &[]) }
@@ -846,10 +849,10 @@ fn call_setter(vm: &Vm, args: &Args) -> Result {
         return Ok(Value::UNDEFINED);
     };
     let run = || {
-        if address == reflect::SET as usize {
+        if address == reflect::SET {
             return reflect::set(web, this, member, value);
         }
-        if address == event::SET_HANDLER as usize {
+        if address == event::SET_HANDLER {
             return event::set_handler(web, this, member.name(), value);
         }
         unsafe { run(address, web, this, &[value]) }

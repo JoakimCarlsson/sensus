@@ -1,6 +1,5 @@
 //! Attributes of interfaces that show content attributes.
 
-use crate::bind::Func;
 use crate::idl::{Member, Reader, Reflection, tag};
 use crate::node::root;
 use crate::web::Web;
@@ -9,11 +8,11 @@ use js::object::Obj;
 use js::value::{Result, Value};
 
 /// Marks a getter that reflects. Never called itself.
-pub const GET: Func = |_, _, _| Ok(Value::NULL);
+pub const GET: usize = 1;
 /// Marks a setter that reflects. Never called itself.
-pub const SET: Func = |_, _, _| Ok(Value::UNDEFINED);
+pub const SET: usize = 2;
 /// Marks a stringifier that reflects. Never called itself.
-pub const STRINGIFY: Func = |_, _, _| Ok(Value::ZERO);
+pub const STRINGIFY: usize = 3;
 
 /// Attributes with a few known values: the interface or nothing for all, the
 /// name, the values with what they are shown as after `=`, the value for a

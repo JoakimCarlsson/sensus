@@ -17,7 +17,7 @@ impl Web {
         if !is_connected(node) {
             return;
         }
-        if node.is_html(name::script) {
+        if crate::script::is_script(node) {
             self.prepare_script(node);
         } else if node.is_html(name::iframe) || node.is_html(name::frame) {
             self.load_frame(node);
@@ -38,7 +38,7 @@ impl Web {
 
     /// Follows a change of the children of a node.
     pub fn children_changed(&self, parent: NodeRef) {
-        if parent.is_html(name::script) && is_connected(parent) && parent.first().is_some() {
+        if crate::script::is_script(parent) && is_connected(parent) && parent.first().is_some() {
             self.prepare_script(parent);
         }
     }

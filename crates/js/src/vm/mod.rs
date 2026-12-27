@@ -363,6 +363,8 @@ pub struct Vm {
     pub host: RefCell<Option<Rc<dyn Host>>>,
     /// What the host does for its objects.
     pub hooks: Cell<Option<&'static Hooks>>,
+    /// The property the host is asked to store right now.
+    resolving: Cell<Option<(Obj, Key)>>,
     /// Data of the host.
     pub extra: Cell<*const ()>,
     /// The number of the next module to load.
@@ -426,6 +428,7 @@ impl Vm {
             interrupt: Arc::default(),
             host: RefCell::default(),
             hooks: Cell::new(None),
+            resolving: Cell::new(None),
             extra: Cell::new(std::ptr::null()),
             next_load: Cell::new(1),
             next_wait: Cell::new(1),

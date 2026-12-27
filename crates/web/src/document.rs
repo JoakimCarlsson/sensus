@@ -53,6 +53,8 @@ pub struct DocumentInfo {
     pub target: Cell<Option<NodeRef>>,
     /// What reads its source.
     pub parser: RefCell<Option<Parser>>,
+    /// What reads its source if that is XML.
+    pub xml: RefCell<Option<crate::xml::Parser>>,
     /// How many scripts of it write into the source right now.
     pub writing: Cell<u32>,
     /// Whether the parser waits for a script.
@@ -88,6 +90,7 @@ unsafe impl Trace for DocumentInfo {
         if let Some(parser) = &*self.parser.borrow() {
             parser.trace(marker);
         }
+        self.xml.borrow().trace(marker);
         self.blocking.borrow().trace(marker);
         for list in [&self.deferred, &self.ordered, &self.soon] {
             list.borrow().iter().for_each(|script| script.trace(marker));
@@ -132,6 +135,7 @@ impl Web {
             focused: Cell::new(None),
             target: Cell::new(None),
             parser: RefCell::default(),
+            xml: RefCell::default(),
             writing: Cell::new(0),
             is_blocked: Cell::new(false),
             is_loaded: Cell::new(false),

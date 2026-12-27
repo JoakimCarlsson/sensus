@@ -85,6 +85,17 @@ pub fn decode(bytes: &[u8], content_type: &str, fallback: Encoding) -> String {
     encoding::decode(bytes, named.unwrap_or(fallback))
 }
 
+/// Reports whether an element is a script.
+pub fn is_script(node: NodeRef) -> bool {
+    node.as_element().is_some_and(|element| {
+        element.local == name::script
+            && matches!(
+                element.namespace,
+                dom::Namespace::Html | dom::Namespace::Svg
+            )
+    })
+}
+
 /// Returns the kind of script an element holds, if it is one.
 fn kind_of(node: NodeRef) -> Option<Kind> {
     const TYPES: [&str; 16] = [
@@ -143,6 +154,11 @@ impl Web {
         let is_plain =
             essence.starts_with("text/") && essence != "text/html" && essence != "text/xml";
         let is_json = essence == "application/json" || essence.ends_with("+json");
+        if essence.ends_with("/xml") || essence.ends_with("+xml") {
+            *info.xml.borrow_mut() = Some(crate::xml::Parser::new(source));
+            self.parse_on(document);
+            return;
+        }
         self.start_parser(document);
         if is_plain || is_json || essence == "application/javascript" {
             let mut text = String::from("<pre>");
@@ -191,7 +207,9 @@ impl Web {
             if info.is_blocked.get() {
                 return;
             }
-            let step = {
+            let step = if info.xml.borrow().is_some() {
+                self.read_xml(document)
+            } else {
                 let mut parser = info.parser.borrow_mut();
                 let Some(parser) = &mut *parser else { return };
                 parser.run(&self.heap)
@@ -208,6 +226,7 @@ impl Web {
                 }
                 Step::Done => {
                     info.parser.borrow_mut().take();
+                    info.xml.borrow_mut().take();
                     self.end_parsing(document);
                     return;
                 }
@@ -215,12 +234,28 @@ impl Web {
         }
     }
 
+    /// Reads on in the XML of a document.
+    fn read_xml(&self, document: NodeRef) -> Step {
+        let info = info(document).expect("the document has data");
+        let Some(mut parser) = info.xml.borrow_mut().take() else {
+            return Step::Done;
+        };
+        let step = parser.run(self, document);
+        *info.xml.borrow_mut() = Some(parser);
+        step
+    }
+
     /// Does what elements the parser inserted ask for.
     fn follow_parser(&self, document: NodeRef) {
         let added = {
             let info = info(document).expect("the document has data");
             let mut parser = info.parser.borrow_mut();
-            parser.as_mut().map(Parser::take_added).unwrap_or_default()
+            let mut xml = info.xml.borrow_mut();
+            match (&mut *parser, &mut *xml) {
+                (Some(parser), _) => parser.take_added(),
+                (None, Some(xml)) => xml.take_added(),
+                _ => Vec::new(),
+            }
         };
         if added.is_empty() {
             return;
@@ -232,7 +267,7 @@ impl Web {
                     self.has_shadows.set(true);
                 }
                 self.try_upgrade(*node);
-                if !node.is_html(name::script) {
+                if !is_script(*node) {
                     self.element_connected(*node);
                 }
             }
@@ -335,7 +370,13 @@ impl Web {
         let element = node.as_element().expect("scripts are elements");
         let was_parsed = own.is_parsed.get();
         let text = crate::form::own_text(node);
-        let src = element.attribute(name::src).map(|src| src.to_string());
+        let src = if node.is_html(name::script) {
+            element.attribute(name::src)
+        } else {
+            let linked = element.attribute_ns(dom::Namespace::XLink, name::href);
+            element.attribute(name::href).or(linked)
+        };
+        let src = src.map(|src| src.to_string());
         if src.is_none() && text.is_empty() {
             own.is_parsed.set(false);
             return;
@@ -504,7 +545,10 @@ impl Web {
             self.run_pending(&next);
             self.release_load(document);
         }
-        if info.parser.borrow().is_none() && info.ready.get() == Ready::Interactive {
+        if info.parser.borrow().is_none()
+            && info.xml.borrow().is_none()
+            && info.ready.get() == Ready::Interactive
+        {
             self.run_deferred(document);
         }
     }
@@ -975,7 +1019,7 @@ impl Web {
             js::string::Chars::Wide(&units),
         )?;
         let source = format!(
-            "(function(...s){{with(s[0]||{{}})with(s.length>2?s[1]:{{}})with(s[s.length-1]||{{}}){{return function {name}({params}) {{\n{body}\n}}}}}})"
+            "function(...s){{with(s[0]||{{}})with(s.length>2?s[1]:{{}})with(s[s.length-1]||{{}}){{return function {name}({params}) {{\n{body}\n}}}}}}"
         );
         self.new_function_from(source.as_bytes())
     }

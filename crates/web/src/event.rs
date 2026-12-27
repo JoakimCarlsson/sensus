@@ -1,6 +1,6 @@
 //! Events: what listens to them and in which order it is told.
 
-use crate::bind::{Class, Func, NEW, both, call};
+use crate::bind::{Class, NEW, both, call};
 use crate::idl::{Interface, tag};
 use crate::object::{data, head};
 use crate::web::Web;
@@ -359,9 +359,9 @@ fn handler_owner(web: &Web, this: Obj, kind: &str) -> Option<Obj> {
 }
 
 /// Marks an attribute that holds a handler. Never called itself.
-pub const GET_HANDLER: Func = |_, _, _| Ok(Value::NULL);
+pub const GET_HANDLER: usize = 4;
 /// Marks the setter of such an attribute. Never called itself.
-pub const SET_HANDLER: Func = |_, _, _| Ok(Value::UNDEFINED);
+pub const SET_HANDLER: usize = 5;
 
 /// Returns a handler such as `onclick`.
 ///

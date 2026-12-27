@@ -354,10 +354,18 @@ const flags = (member, secure) => {
   return sum;
 };
 
+/** Attributes of all elements that reflect though the standard says so only in its text. */
+const ELEMENT = { id: "id", className: "class", slot: "slot" };
+/** The interface whose members are being described. */
+let owner = "";
+
 /** Returns the name of the content attribute an attribute reflects. */
 const reflected = (member) => {
   const entry = member.extAttrs.find((item) => /^Reflect(Setter|URL|NonNegative|Positive|PositiveWithFallback)?$/.test(item.name));
-  if (!entry) return undefined;
+  if (!entry) {
+    const name = ELEMENT[member.name];
+    return member.type === "attribute" && owner === "Element" && name ? { kind: "Reflect", name } : undefined;
+  }
   return { kind: entry.name, name: argument(entry) ?? member.name.toLowerCase() };
 };
 
@@ -395,6 +403,7 @@ const putMember = (name, kind, seen, bits, place, extra) => {
 };
 
 for (const name of interfaceNames) {
+  owner = name;
   const item = interfaces.get(name);
   const seen = item.seen ?? 1;
   const start = memberCount;

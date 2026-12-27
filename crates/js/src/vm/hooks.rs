@@ -77,9 +77,12 @@ impl Vm {
         } else if object.find(key).is_none()
             && let Some(hooks) = self.hooks.get()
         {
-            object.set_lazy(false);
-            (hooks.resolve)(self, object, key);
-            object.set_lazy(true);
+            let wanted = Some((object, key));
+            let before = self.resolving.replace(wanted);
+            if before != wanted {
+                (hooks.resolve)(self, object, key);
+            }
+            self.resolving.set(before);
         }
     }
 
