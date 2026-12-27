@@ -103,7 +103,7 @@ impl PromiseData {
     }
 
     /// Notes that somebody looked at the error.
-    pub(crate) fn set_handled(&self) {
+    pub fn set_handled(&self) {
         self.is_handled.set(true);
     }
 
@@ -257,8 +257,22 @@ impl Vm {
         data.is_handled.set(true);
     }
 
+    /// Calls one of two functions once a promise is settled.
+    pub fn watch_promise(&self, promise: Obj, fulfilled: Value, rejected: Value) {
+        let reaction = Reaction::Call {
+            fulfilled,
+            rejected,
+            next: None,
+        };
+        self.add_reaction(promise, reaction);
+    }
+
     /// Returns a value as a promise of the engine's own kind.
-    pub(crate) fn promise_of(&self, value: Value) -> Result<Obj> {
+    ///
+    /// # Errors
+    ///
+    /// Fails when reading the constructor of another promise does.
+    pub fn promise_of(&self, value: Value) -> Result<Obj> {
         let constructor = self.state.keys.constructor;
         if let Some(promise) = as_promise(value) {
             let own = self.class_of(Proto::Promise);

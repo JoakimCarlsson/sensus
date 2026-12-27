@@ -219,6 +219,14 @@ impl Vm {
         match object.kind() {
             Kind::Proxy if !key.is_private() => self.proxy_own(object, key),
             Kind::Namespace => self.namespace_own(object, key),
+            Kind::Outer => {
+                let global = self.reach(object)?;
+                self.own_property(global, key)
+            }
+            Kind::Host => match self.hooks.get() {
+                Some(hooks) => (hooks.own)(self, object, key),
+                None => Ok(self.own_ordinary(object, key)),
+            },
             Kind::TypedArray => {
                 let Some(typed) = self.typed_key(key) else {
                     return Ok(self.own_ordinary(object, key));
@@ -248,9 +256,8 @@ impl Vm {
     /// Returns a property that is stored in the object or that of an array or
     /// string.
     pub fn own_ordinary(&self, object: Obj, key: Key) -> Option<Property> {
-        let keys = &self.state.keys;
-        if object.is_lazy() && [keys.length, keys.name, keys.prototype].contains(&key) {
-            self.complete_function(object);
+        if object.is_lazy() {
+            self.resolve(object, key);
         }
         if let Some(index) = key.as_index() {
             if object.kind() == Kind::StringObject
@@ -295,7 +302,7 @@ impl Vm {
     ///
     /// Fails when a proxy does.
     pub fn has_property(&self, object: Obj, key: Key) -> Result<bool> {
-        let mut object = object;
+        let mut object = self.reach(object)?;
         loop {
             match object.kind() {
                 Kind::Proxy => return self.proxy_has(object, key),
@@ -349,7 +356,7 @@ impl Vm {
     ///
     /// Fails when a getter does.
     pub fn get_from(&self, object: Obj, key: Key, receiver: Value) -> Result {
-        let mut object = object;
+        let mut object = self.reach(object)?;
         loop {
             let own = if object.kind() < Kind::Arguments {
                 self.own_ordinary(object, key)
@@ -449,11 +456,24 @@ impl Vm {
     ///
     /// Fails when a setter does.
     pub fn set(&self, object: Obj, key: Key, value: Value, receiver: Value) -> Result<bool> {
-        let mut next = Some(object);
+        let entered = self.reach(object)?;
+        let receiver = if receiver == object.into() {
+            entered.into()
+        } else {
+            receiver
+        };
+        let mut next = Some(entered);
         while let Some(object) = next {
             match object.kind() {
                 Kind::Proxy => return self.proxy_set(object, key, value, receiver),
                 Kind::Namespace => return Ok(false),
+                Kind::Host if receiver == object.into() => {
+                    if let Some(hooks) = self.hooks.get()
+                        && (hooks.set)(self, object, key, value)?
+                    {
+                        return Ok(true);
+                    }
+                }
                 Kind::TypedArray => {
                     if let Some(typed) = self.typed_key(key) {
                         if Self::view(&object).buffer().is_immutable {
@@ -550,6 +570,14 @@ impl Vm {
         match object.kind() {
             Kind::Proxy => self.proxy_define(object, key, wanted),
             Kind::Namespace => self.namespace_define(object, key, wanted),
+            Kind::Outer => {
+                let global = self.reach(object)?;
+                self.define(global, key, wanted)
+            }
+            Kind::Host => match self.hooks.get() {
+                Some(hooks) => (hooks.define)(self, object, key, wanted),
+                None => self.define_ordinary(object, key, wanted),
+            },
             Kind::Arguments => self.define_argument(object, key, wanted),
             Kind::TypedArray => {
                 let Some(typed) = self.typed_key(key) else {
@@ -600,8 +628,13 @@ impl Vm {
         Ok(true)
     }
 
-    /// Defines or changes a property that is stored in the object.
-    fn define_ordinary(&self, object: Obj, key: Key, wanted: Descriptor) -> Result<bool> {
+    /// Defines or changes a property that is stored in the object. Returns
+    /// whether that was possible.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the length of an array is not valid.
+    pub fn define_ordinary(&self, object: Obj, key: Key, wanted: Descriptor) -> Result<bool> {
         if key == self.state.keys.length && object.kind() == Kind::Array {
             return self.define_length(object, wanted);
         }
@@ -679,7 +712,9 @@ impl Vm {
         if !object.is_extensible() {
             return false;
         }
-        self.complete_function(object);
+        if object.kind() == Kind::Function {
+            self.complete(object);
+        }
         let attributes = wanted.attributes(Attributes::NONE);
         let value = if attributes.is_accessor() {
             let getter = wanted.getter.unwrap_or(Value::UNDEFINED);
@@ -763,6 +798,15 @@ impl Vm {
         match object.kind() {
             Kind::Proxy => return self.proxy_delete(object, key),
             Kind::Namespace => return Ok(!self.namespace_has(object, key)?),
+            Kind::Outer => {
+                let global = self.reach(object)?;
+                return self.delete(global, key);
+            }
+            Kind::Host => {
+                if let Some(hooks) = self.hooks.get() {
+                    return (hooks.delete)(self, object, key);
+                }
+            }
             Kind::TypedArray => {
                 if let Some(typed) = self.typed_key(key) {
                     return Ok(self.typed_element(object, typed).is_none());
@@ -770,11 +814,20 @@ impl Vm {
             }
             _ => {}
         }
+        Ok(self.delete_ordinary(object, key))
+    }
+
+    /// Deletes a property that is stored in the object. Returns whether it is
+    /// gone.
+    pub fn delete_ordinary(&self, object: Obj, key: Key) -> bool {
+        if object.is_lazy() {
+            self.complete(object);
+        }
         let Some(property) = self.own_ordinary(object, key) else {
-            return Ok(true);
+            return true;
         };
         if !property.attributes.is_configurable() {
-            return Ok(false);
+            return false;
         }
         if object.kind() == Kind::Arguments
             && let Some((_, slot)) = Self::shared_argument(&object, key)
@@ -785,7 +838,7 @@ impl Vm {
             Some(index) => object.remove_element(self, index),
             None => object.remove(self, key),
         }
-        Ok(true)
+        true
     }
 
     /// Returns the keys of an object's own properties in the order the language
@@ -795,12 +848,18 @@ impl Vm {
     ///
     /// Fails when a proxy does.
     pub fn own_keys(&self, object: Obj) -> Result<gc::List<'_, Key>> {
-        self.complete_function(object);
+        self.complete(object);
         let mut keys = gc::List::new(&self.heap);
         let mut has_length = object.kind() == Kind::Array;
         match object.kind() {
             Kind::Proxy => return self.proxy_keys(object),
             Kind::Namespace => self.namespace_keys(object, &mut keys)?,
+            Kind::Outer => return self.own_keys(self.reach(object)?),
+            Kind::Host => {
+                if let Some(hooks) = self.hooks.get() {
+                    (hooks.keys)(self, object, &mut keys)?;
+                }
+            }
             Kind::TypedArray => {
                 let count = Self::view(&object).count().unwrap_or(0);
                 keys.extend((0..count as u32).map(Key::index));
@@ -836,7 +895,7 @@ impl Vm {
         if object.kind() == Kind::Proxy {
             return self.proxy_proto(object);
         }
-        Ok(object.proto())
+        Ok(self.reach(object)?.proto())
     }
 
     /// Changes the prototype of an object. Returns whether that was possible.
@@ -847,6 +906,9 @@ impl Vm {
     pub fn change_proto(&self, object: Obj, proto: Option<Obj>) -> Result<bool> {
         if object.kind() == Kind::Proxy {
             return self.proxy_set_proto(object, proto);
+        }
+        if object.kind() == Kind::Outer {
+            return Ok(self.reach(object)?.proto() == proto);
         }
         if object.proto() == proto {
             return Ok(true);
@@ -878,6 +940,7 @@ impl Vm {
         match object.kind() {
             Kind::Proxy => self.proxy_can_extend(object),
             Kind::Namespace => Ok(false),
+            Kind::Outer => Ok(true),
             _ => Ok(object.is_extensible()),
         }
     }
@@ -891,6 +954,7 @@ impl Vm {
     pub fn close_object(&self, object: Obj) -> Result<bool> {
         match object.kind() {
             Kind::Proxy => return self.proxy_close(object),
+            Kind::Outer => return Ok(false),
             Kind::TypedArray => {
                 let view = Self::view(&object);
                 let buffer = view.buffer();
@@ -900,7 +964,7 @@ impl Vm {
             }
             _ => {}
         }
-        self.complete_function(object);
+        self.complete(object);
         object.prevent_extensions(self);
         Ok(true)
     }

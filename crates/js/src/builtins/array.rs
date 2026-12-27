@@ -159,7 +159,7 @@ impl Vm {
     /// Returns an element if it exists.
     fn existing(&self, object: Obj, index: f64) -> Result<Option<Value>> {
         if index < f64::from(u32::MAX)
-            && object.kind() <= Kind::Bound
+            && object.kind() < Kind::Arguments
             && let Some((value, attributes)) = object.element(index as u32)
             && !attributes.is_accessor()
         {
@@ -175,7 +175,7 @@ impl Vm {
     /// Returns an element or `undefined`.
     fn at(&self, object: Obj, index: f64) -> Result {
         if index < f64::from(u32::MAX)
-            && object.kind() <= Kind::Bound
+            && object.kind() < Kind::Arguments
             && let Some((value, attributes)) = object.element(index as u32)
             && !attributes.is_accessor()
         {
@@ -740,7 +740,7 @@ impl Vm {
     fn protos_have_elements(&self, object: Obj) -> bool {
         let mut next = object.proto();
         while let Some(proto) = next {
-            if proto.has_elements() || proto.kind() > Kind::Bound {
+            if proto.has_elements() || proto.kind() >= Kind::Arguments {
                 return true;
             }
             next = proto.proto();

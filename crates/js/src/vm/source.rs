@@ -80,7 +80,7 @@ impl Vm {
         let top = self.compile_source(&script, options, Goal::Script, None, false)?;
         let function = self.new_function(top.template, None);
         self.declare_globals(&top.globals)?;
-        self.interpret(function, realm.global.into(), &[], Value::UNDEFINED)
+        self.interpret(function, realm.this(), &[], Value::UNDEFINED)
     }
 
     /// Reads and compiles the top of a source. With `is_function` it must be
@@ -159,7 +159,7 @@ impl Vm {
         let top = self.compile_source(&script, options, Goal::Eval, scope, false)?;
         self.declare_eval(&top.globals)?;
         let function = self.new_function(top.template, env);
-        let this = self.realm().global.into();
+        let this = self.realm().this();
         self.interpret(function, this, &[], Value::UNDEFINED)
     }
 

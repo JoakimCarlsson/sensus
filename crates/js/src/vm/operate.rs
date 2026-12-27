@@ -96,18 +96,27 @@ impl Vm {
                 if object.kind() >= Kind::Proxy {
                     break;
                 }
+                if object.is_lazy() {
+                    self.resolve(object, key);
+                }
                 if let Some(place) = object.find(key) {
-                    if place.attributes.is_accessor() {
-                        break;
+                    let is_getter = place.attributes.is_accessor();
+                    if is_getter {
+                        let pair = unsafe { object.load(place.slot).cast::<Accessor>() };
+                        if object == start || pair.getter.is_undefined() {
+                            break;
+                        }
                     }
                     cache.shape.set(Some(start.shape()));
-                    cache.next.set(None);
+                    cache.next.set(is_getter.then_some(start.shape()));
                     cache.holder.set((object != start).then_some(object));
                     cache.slot.set(place.slot);
                     cache.epoch.set(self.epoch.get());
                     break;
                 }
-                if object.kind() != Kind::Object && self.own_ordinary(object, key).is_some() {
+                if !matches!(object.kind(), Kind::Object | Kind::Platform)
+                    && self.own_ordinary(object, key).is_some()
+                {
                     break;
                 }
                 next = object.proto();
@@ -169,6 +178,9 @@ impl Vm {
             return Ok(lexical.value);
         }
         let global = realm.global;
+        if global.is_lazy() {
+            self.resolve(global, key);
+        }
         if let Some(place) = global.find(key)
             && !place.attributes.is_accessor()
         {
@@ -351,7 +363,7 @@ impl Vm {
             let message = "Cannot define a private member on an object that is not extensible";
             return Err(self.fail(ErrorKind::Type, message));
         }
-        self.complete_function(object);
+        self.complete(object);
         object.add(self, key, value, attributes);
         Ok(())
     }
@@ -790,7 +802,7 @@ impl Vm {
 
     /// Makes an object of the engine impossible to change.
     pub fn freeze(&self, object: Obj) {
-        self.complete_function(object);
+        self.complete(object);
         let mut places = Vec::new();
         object.shape().each(|key, place| places.push((key, place)));
         for (key, place) in places.into_iter().filter(|(key, _)| !key.is_private()) {

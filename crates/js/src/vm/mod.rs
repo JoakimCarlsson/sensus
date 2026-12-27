@@ -3,6 +3,7 @@
 mod convert;
 mod function;
 mod generator;
+mod hooks;
 mod module;
 mod namespace;
 mod operate;
@@ -17,6 +18,7 @@ mod state;
 pub use convert::{Hint, parse_big};
 pub use function::{Args, BoundData, FunctionData, NativeData, NativeFn};
 pub use generator::{GeneratorData, Resume};
+pub use hooks::{Hooks, OuterData};
 pub use module::{Host, Load, Module};
 pub use operate::{IsArguments, PrivateMethod, PrivateMethods};
 pub use property::{ArgumentsData, Descriptor, Property};
@@ -232,6 +234,8 @@ pub struct Lexical {
 pub struct Realm {
     /// The global object.
     pub global: Obj,
+    /// What stands for the global object where programs see it.
+    pub outer: Cell<Option<Obj>>,
     /// Global variables that are no properties of the global object.
     pub lexicals: RefCell<FastMap<Key, Lexical>>,
     /// The function that always throws, for `callee` in strict mode.
@@ -264,6 +268,12 @@ impl Realm {
         self.protos[proto as usize]
     }
 
+    /// Returns the value of `this` outside of functions.
+    #[inline]
+    pub fn this(&self) -> Value {
+        self.outer.get().unwrap_or(self.global).into()
+    }
+
     /// Returns the shape of a function whose common properties are not stored
     /// yet. No other objects have it, so that caches tell them apart.
     #[inline]
@@ -275,6 +285,7 @@ impl Realm {
 unsafe impl Trace for Realm {
     fn trace(&self, marker: &mut Marker) {
         self.global.trace(marker);
+        self.outer.trace(marker);
         self.classes.borrow().trace(marker);
         self.hosted.trace(marker);
         self.modules
@@ -350,6 +361,10 @@ pub struct Vm {
     pub interrupt: Arc<AtomicBool>,
     /// What loads modules.
     pub host: RefCell<Option<Rc<dyn Host>>>,
+    /// What the host does for its objects.
+    pub hooks: Cell<Option<&'static Hooks>>,
+    /// Data of the host.
+    pub extra: Cell<*const ()>,
     /// The number of the next module to load.
     next_load: Cell<u32>,
     /// The number of the next module that waits.
@@ -410,6 +425,8 @@ impl Vm {
             can_block: Cell::new(true),
             interrupt: Arc::default(),
             host: RefCell::default(),
+            hooks: Cell::new(None),
+            extra: Cell::new(std::ptr::null()),
             next_load: Cell::new(1),
             next_wait: Cell::new(1),
             zone: RefCell::new(time::Zone::local()),
@@ -422,6 +439,12 @@ impl Vm {
     /// Creates a realm with prototypes that have no properties yet, and makes it
     /// the current one.
     pub fn new_realm(&self) -> Gc<Realm> {
+        self.new_realm_with(|shape| Object::plain(self, shape, 0))
+    }
+
+    /// Creates a realm like [`Vm::new_realm`] whose global object a function
+    /// makes. It is given the shape of plain objects.
+    pub fn new_realm_with(&self, make: impl FnOnce(Gc<Shape>) -> Obj) -> Gc<Realm> {
         self.heap.pause(|| {
             let mut protos: Vec<Obj> = Vec::with_capacity(Proto::ALL.len());
             for _ in 0..Proto::ALL.len() {
@@ -451,7 +474,7 @@ impl Vm {
                 protos[*proto as usize].set_proto(self, parent);
             }
             let root = self.root_shape(Some(protos[Proto::Object as usize]));
-            let global = Object::plain(self, root, 0);
+            let global = make(root);
             global.set_prototype();
             let functions = &protos[..=Proto::AsyncGeneratorFunction as usize];
             let lazy_shapes = functions
@@ -463,6 +486,7 @@ impl Vm {
                 .collect();
             let realm = self.heap.alloc(Realm {
                 global,
+                outer: Cell::new(None),
                 lexicals: RefCell::default(),
                 hosted: Cell::new(None),
                 classes: RefCell::default(),

@@ -35,6 +35,8 @@ pub enum Kind {
     Native,
     /// A function made by `bind`.
     Bound,
+    /// An object of the host that behaves like others.
+    Platform,
     /// The `arguments` object that shares variables with its function.
     Arguments,
     /// An object around a string.
@@ -45,6 +47,8 @@ pub enum Kind {
     Proxy,
     /// The namespace of a module.
     Namespace,
+    /// An object that stands for a global object.
+    Outer,
     /// An object of the host with behaviour of its own.
     Host,
     /// A function that pretends to be `undefined`, like `document.all`.

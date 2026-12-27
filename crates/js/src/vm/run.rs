@@ -466,7 +466,14 @@ impl Vm {
                             found = match cache.holder.get() {
                                 None => Some(object.load(cache.slot.get())),
                                 Some(holder) if cache.epoch.get() == self.epoch.get() => {
-                                    Some(holder.load(cache.slot.get()))
+                                    let found = holder.load(cache.slot.get());
+                                    if cache.next.get().is_some() {
+                                        let pair =
+                                            unsafe { found.cast::<crate::object::Accessor>() };
+                                        Some(tri!(self.call(pair.getter, value, &[])))
+                                    } else {
+                                        Some(found)
+                                    }
                                 }
                                 Some(_) => None,
                             };
@@ -519,7 +526,7 @@ impl Vm {
                             && let Some(object) = object.as_object()
                             && let Some(value) = object.dense().get(index.int_bits() as usize)
                             && !value.is_empty()
-                            && object.kind() <= Kind::Bound
+                            && object.kind() < Kind::Arguments
                         {
                             set!(op.a, *value);
                             continue;
@@ -549,7 +556,7 @@ impl Vm {
                         let (target, index, value) = (r!(op.a), r!(op.b), r!(op.c));
                         if index.is_int()
                             && let Some(object) = target.as_object()
-                            && object.kind() <= Kind::Bound
+                            && object.kind() < Kind::Arguments
                             && object.replace_dense(index.int_bits() as u32, value)
                         {
                             continue;
@@ -1161,7 +1168,7 @@ impl Vm {
                     Code::SloppyThis => {
                         let this = r!(op.a);
                         if this.is_nullish() {
-                            set!(op.a, code.template.realm.global.into());
+                            set!(op.a, code.template.realm.this());
                         } else if !this.is_object() {
                             let this = tri!(self.to_object(this));
                             set!(op.a, this.into());
