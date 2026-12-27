@@ -429,7 +429,7 @@ impl Web {
     /// Runs the next deferred script, or tells the document that all ran.
     fn run_deferred(&self, document: NodeRef) {
         let info = info(document).expect("the document has data");
-        if info.sheets_waiting.get() > 0 {
+        if info.sheets_waiting.get() > 0 && !info.deferred.borrow().is_empty() {
             return;
         }
         loop {

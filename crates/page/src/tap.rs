@@ -43,6 +43,8 @@ pub trait Tap {
     fn stopped(&self, ticket: u32, request: &Request) {}
     /// A response that has to wait is complete.
     fn parked(&self, ticket: u32) {}
+    /// Another thread left a note while the page waits for a response.
+    fn woken(&self) {}
     /// A server or proxy wants a name and password.
     fn asks_login(&self, ticket: u32, request: &Request, head: &Head) -> Login {
         Login::Decline

@@ -14,6 +14,7 @@ pub mod changes;
 pub mod clone;
 pub mod coding;
 pub mod collection;
+pub mod console;
 pub mod control;
 pub mod convert;
 pub mod cssom;
@@ -99,6 +100,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     document::CLASSES,
     event::CLASSES,
     window::CLASSES,
+    console::CLASSES,
     boxes::CLASSES,
     navigation::CLASSES,
     storage::CLASSES,

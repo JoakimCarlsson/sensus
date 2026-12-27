@@ -3,7 +3,7 @@
 use crate::abort;
 use crate::bind::{Class, NEW, call};
 use crate::coding::from_utf8;
-use crate::fetching::{self, Credentials, Mode, Redirect, Tainting, is_safe_header};
+use crate::fetching::{self, Credentials, Mode, Piece, Redirect, Tainting, is_safe_header};
 use crate::files::{Blob, blob_of};
 use crate::formdata::{Entry, entries_of};
 use crate::idl::Interface;
@@ -13,7 +13,7 @@ use crate::object::data;
 use crate::streams;
 use crate::streams::readable::{self, Source};
 use crate::web::Web;
-use gc::{Gc, Marker, Trace};
+use gc::{AnyGc, Gc, Marker, Trace};
 use js::buffer::{Element, ViewData};
 use js::object::Obj;
 use js::value::{Result, Value};
@@ -746,15 +746,34 @@ pub fn visible_headers(response: &fetching::Response, with_cookies: bool) -> Vec
 }
 
 /// Makes the `Response` for what a server returned.
-fn show_response(web: &Web, found: fetching::Response, with_cookies: bool, is_head: bool) -> Obj {
+/// The body is empty if it comes later.
+fn show_response(
+    web: &Web,
+    found: fetching::Response,
+    with_cookies: bool,
+    is_head: bool,
+) -> (Obj, Option<Obj>) {
     let is_hidden = matches!(found.tainting, Tainting::Opaque | Tainting::Redirect);
     let list = if is_hidden {
         Vec::new()
     } else {
         visible_headers(&found, with_cookies)
     };
+    let mut controller = None;
     let body = if is_hidden || is_bodiless(found.status) || is_head {
         Body::default()
+    } else if found.is_partial {
+        let source = Source::Native {
+            pull: |web, _, _| web.resolved(Value::UNDEFINED),
+            cancel: |web, _, _| web.resolved(Value::UNDEFINED),
+            held: streams::held([]),
+        };
+        let (stream, own) = streams::bytes::new_native(web, source);
+        controller = Some(own);
+        Body {
+            stream: Cell::new(Some(stream)),
+            ..Body::default()
+        }
     } else {
         Body::new(found.body)
     };
@@ -776,7 +795,8 @@ fn show_response(web: &Web, found: fetching::Response, with_cookies: bool, is_he
         headers: new_headers(web, list, Guard::Immutable),
         body,
     };
-    web.new_platform(Interface::named("Response"), made)
+    let shown = web.new_platform(Interface::named("Response"), made);
+    (shown, controller)
 }
 
 /// Stops a `fetch` whose signal was aborted.
@@ -785,6 +805,10 @@ fn stop(vm: &js::vm::Vm, args: &js::vm::Args) -> Result {
     let ticket = args.capture(0).as_object();
     let number = ticket.and_then(|holder| holder.dense().first()?.as_number());
     web.stop_fetch(number.unwrap_or(0.0) as u32);
+    let coming = ticket.and_then(|holder| holder.dense().get(1)?.as_object());
+    if let Some(controller) = coming {
+        streams::bytes::fail_from_source(web, controller, args.get(0));
+    }
     if let Some(promise) = args.capture(1).as_object() {
         web.reject_promise(promise, args.get(0));
     }
@@ -807,6 +831,54 @@ fn fetch(web: &Web, _: Obj, args: &[Value]) -> Result {
         });
     }
     send(web, object)
+}
+
+/// Lets the promise of a `fetch` fail.
+fn fail_fetch(web: &Web, promise: Obj, message: &str) {
+    let error = web.new_error(ErrorKind::Type, &format!("Failed to fetch: {message}"));
+    web.reject_promise(promise, error.into());
+}
+
+/// Takes a part of the response to a `fetch`. Held are its promise, realm,
+/// signal, what stops it and an array for its number and the controller of the
+/// body.
+fn take_piece(web: &Web, held: &[AnyGc], piece: Piece, with_cookies: bool, is_head: bool) {
+    let object = |at: usize| -> Obj { unsafe { Gc::from_ptr(held[at].as_ptr().cast()) } };
+    let realm = unsafe { Gc::from_ptr(held[1].as_ptr().cast()) };
+    let ticket = object(4);
+    let coming = ticket.dense().get(1).and_then(|own| own.as_object());
+    if matches!(piece, Piece::End | Piece::Failed(_)) {
+        abort::remove_algorithm(object(2), object(3).into());
+    }
+    web.in_realm(realm, || match (piece, coming) {
+        (Piece::Start(mut found), _) => {
+            found.is_partial = true;
+            let (shown, controller) = show_response(web, found, with_cookies, is_head);
+            if let Some(controller) = controller {
+                web.push(ticket, controller.into());
+            }
+            web.resolve_promise(object(0), shown.into());
+        }
+        (Piece::Data(bytes), Some(controller)) => {
+            let chunk = web.new_byte_array(&bytes);
+            let given = chunk.and_then(|chunk| streams::bytes::enqueue(web, controller, chunk));
+            if given.is_err() {
+                let error = web.take_exception();
+                streams::bytes::fail_from_source(web, controller, error);
+            }
+        }
+        (Piece::End, Some(controller)) => {
+            if streams::bytes::close_from_source(web, controller).is_err() {
+                web.take_exception();
+            }
+        }
+        (Piece::Failed(_), Some(controller)) => {
+            let error = web.new_error(ErrorKind::Type, "network error");
+            streams::bytes::fail_from_source(web, controller, error.into());
+        }
+        (Piece::Failed(message), None) => fail_fetch(web, object(0), &message),
+        (Piece::Data(_) | Piece::End, None) => {}
+    });
 }
 
 /// Sends a request whose body is known.
@@ -832,7 +904,15 @@ fn send(web: &Web, object: Obj) -> Result {
         web.realm().erase(),
         given.signal.erase(),
         stopper.erase(),
+        ticket.erase(),
     ];
+    if integrity.is_empty() {
+        let number = web.fetch_pieces(asked, held, move |web, held, piece| {
+            take_piece(web, held, piece, with_cookies, is_head);
+        });
+        web.push(ticket, number.into());
+        return Ok(promise.into());
+    }
     let number = web.fetch(asked, held, move |web, held, outcome| {
         let object = |at: usize| -> Obj { unsafe { Gc::from_ptr(held[at].as_ptr().cast()) } };
         let realm = unsafe { Gc::from_ptr(held[1].as_ptr().cast()) };
@@ -840,8 +920,7 @@ fn send(web: &Web, object: Obj) -> Result {
         web.in_realm(realm, || {
             let outcome = outcome.and_then(|found| {
                 let is_right = crate::integrity::is_intact(&integrity, &found.body);
-                let is_visible = !matches!(found.tainting, Tainting::Opaque);
-                if integrity.is_empty() || (is_right && is_visible) {
+                if is_right && !matches!(found.tainting, Tainting::Opaque) {
                     Ok(found)
                 } else {
                     Err("the content is not what was expected".to_owned())
@@ -849,14 +928,10 @@ fn send(web: &Web, object: Obj) -> Result {
             });
             match outcome {
                 Ok(found) => {
-                    let shown = show_response(web, found, with_cookies, is_head);
+                    let (shown, _) = show_response(web, found, with_cookies, is_head);
                     web.resolve_promise(object(0), shown.into());
                 }
-                Err(message) => {
-                    let message = format!("Failed to fetch: {message}");
-                    let error = web.new_error(ErrorKind::Type, &message);
-                    web.reject_promise(object(0), error.into());
-                }
+                Err(message) => fail_fetch(web, object(0), &message),
             }
         });
     });

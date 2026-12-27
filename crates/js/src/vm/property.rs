@@ -840,6 +840,9 @@ impl Vm {
             self.complete(object);
         }
         let Some(property) = self.own_ordinary(object, key) else {
+            if key == self.state.keys.stack {
+                Vm::drop_stack(object);
+            }
             return true;
         };
         if !property.attributes.is_configurable() {

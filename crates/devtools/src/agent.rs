@@ -309,6 +309,8 @@ pub struct Agent {
     pub visits: RefCell<Vec<(u32, i64, Rc<Session>)>>,
     /// What is known about requests.
     pub traffic: crate::traffic::Traffic,
+    /// Whether a client goes to an address right now.
+    pub is_going: Cell<bool>,
     /// What clients pretend.
     pub pretence: RefCell<crate::emulation::Pretence>,
     /// Whether the page is to end.
@@ -334,9 +336,11 @@ impl Agent {
             start: RefCell::default(),
             visits: RefCell::default(),
             traffic: crate::traffic::Traffic::default(),
+            is_going: Cell::new(false),
             pretence: RefCell::default(),
             is_over: Cell::new(false),
         });
+        agent.web().is_controlled.set(true);
         if let Some(main) = agent.web().main_window() {
             agent.add_frame(main);
             agent.add_context(main, None);
@@ -537,6 +541,10 @@ impl Agent {
                 let answer = crate::emulation::run(self, session, name, &command.params);
                 Some(answer)
             }
+            "HeapProfiler" if name == "collectGarbage" => {
+                self.web().heap.collect();
+                Some(Ok(message::nothing()))
+            }
             "Security" | "Performance" | "Audits" | "HeapProfiler" | "Profiler" | "Inspector"
             | "ServiceWorker" | "WebAuthn" | "Overlay"
                 if matches!(name, "enable" | "disable" | "setIgnoreCertificateErrors") =>
@@ -554,6 +562,19 @@ impl Agent {
                 _ => unknown(&command.method),
             }),
             _ => Some(unknown(&command.method)),
+        }
+    }
+
+    /// Runs commands about requests while the page waits for one.
+    pub fn run_network(self: &Rc<Self>) {
+        let is_about = |note: &Note| match note {
+            Note::Command(command) => {
+                command.method.starts_with("Fetch.") || command.method.starts_with("Network.")
+            }
+            _ => false,
+        };
+        while let Some(note) = self.link.wait_briefly(Duration::ZERO, is_about) {
+            self.take(note);
         }
     }
 

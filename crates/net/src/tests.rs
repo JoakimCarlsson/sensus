@@ -54,7 +54,7 @@ fn fetch(client: &Client, request: Request) -> Result<(Head, Vec<u8>), Error> {
         match event {
             Event::Head(found) => head = Some(*found),
             Event::Data(data) => body.extend(data),
-            Event::End => break,
+            Event::End(_) => break,
             Event::Failed(error) => return Err(error),
         }
     }
@@ -122,7 +122,7 @@ fn connections_are_shared_and_limited() {
     for _ in 0..200 {
         let sender = sender.clone();
         client.start(get(port, "/x"), move |event| {
-            if matches!(event, Event::End) {
+            if matches!(event, Event::End(_)) {
                 sender.send(()).unwrap();
             }
         });
@@ -245,7 +245,7 @@ fn upgraded_connections_carry_bytes_both_ways() {
     assert!(matches!(next(), Event::Data(data) if data == b"first"));
     handle.write(b"ping".to_vec());
     assert!(matches!(next(), Event::Data(data) if data == b"ping"));
-    assert!(matches!(next(), Event::End));
+    assert!(matches!(next(), Event::End(_)));
 }
 
 #[test]

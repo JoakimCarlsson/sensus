@@ -49,7 +49,9 @@ pub fn run(
         "navigate" => return navigate(agent, session, command).transpose(),
         "reload" => {
             if let Some(window) = agent.window_at(session.place) {
+                agent.is_going.set(true);
                 agent.web().reload(window);
+                agent.is_going.set(false);
             }
             Ok(nothing())
         }
@@ -225,7 +227,9 @@ fn navigate(
         "unsafe-url".clone_into(&mut request.policy);
     }
     let before = current_ticket(web, window);
+    agent.is_going.set(true);
     web.send(window, window, request, How::Push);
+    agent.is_going.set(false);
     let ticket = current_ticket(web, window);
     let mut shown = object! { "frameId": agent.frame_id(place) };
     if ticket == before {
@@ -271,9 +275,10 @@ fn visit_entry(agent: &Agent, session: &Session, params: &Json) -> Answer {
     if wanted < 0.0 || wanted as usize >= entries.len() {
         return invalid("No entry with passed id");
     }
-    agent
-        .web()
-        .traverse(window, wanted as i32 - i32::try_from(at).unwrap_or(0));
+    let by = wanted as i32 - i32::try_from(at).unwrap_or(0);
+    agent.is_going.set(true);
+    agent.web().traverse(window, by);
+    agent.is_going.set(false);
     Ok(nothing())
 }
 
@@ -559,6 +564,16 @@ impl Watcher for Eyes {
         self.with(|agent| {
             let place = web.place_number(global);
             let url = request.url.to_string();
+            if !agent.is_going.get() {
+                agent.emit(place, Topic::Page, "Page.frameRequestedNavigation", || {
+                    object! {
+                        "frameId": agent.frame_id(place),
+                        "reason": "scriptInitiated",
+                        "url": url.clone(),
+                        "disposition": "currentTab",
+                    }
+                });
+            }
             agent.emit(place, Topic::Page, "Page.frameStartedNavigating", || {
                 object! {
                     "frameId": agent.frame_id(place),
@@ -577,6 +592,9 @@ impl Watcher for Eyes {
         self.with(|agent| {
             let place = web.place_number(global);
             agent.visited(place, ticket, why);
+            if why == Some("net::ERR_ABORTED") {
+                agent.came_to_nothing(ticket);
+            }
             if why == Some("net::ERR_ABORTED") {
                 agent.emit(place, Topic::Page, "Page.frameStoppedLoading", || {
                     object! { "frameId": agent.frame_id(place) }
@@ -703,6 +721,10 @@ impl Tap for Eyes {
 
     fn parked(&self, ticket: u32) {
         self.with(|agent| agent.parked(ticket));
+    }
+
+    fn woken(&self) {
+        self.with(|agent| agent.run_network());
     }
 
     fn asks_login(&self, ticket: u32, request: &Request, head: &Head) -> Login {

@@ -5,7 +5,7 @@ use crate::shape::Attributes;
 use crate::symbol::Key;
 use crate::value::{Kind, Result, Value};
 use crate::vm::{Args, Descriptor, ErrorKind, NativeFn, Place, Proto, Vm};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 /// The data of an error.
 #[derive(Default)]
@@ -14,6 +14,8 @@ pub struct ErrorData {
     title: RefCell<String>,
     /// The functions that ran when it was made.
     frames: RefCell<Vec<Place>>,
+    /// Whether a program deleted the stack.
+    is_bare: Cell<bool>,
 }
 
 impl ErrorData {
@@ -38,7 +40,7 @@ fn read_stack(vm: &Vm, args: &Args) -> Result {
         let message = "Error.prototype.stack was read from something that is no object";
         return Err(vm.fail(ErrorKind::Type, message));
     };
-    let stack = Vm::stack_of(object);
+    let stack = vm.stack_of(object);
     Ok(stack.map_or(Value::UNDEFINED, |stack| vm.text(&stack)))
 }
 
@@ -92,10 +94,20 @@ impl Vm {
     }
 
     /// Returns the stack of an error as text, if the object is one.
-    pub fn stack_of(error: Obj) -> Option<String> {
+    pub fn stack_of(&self, error: Obj) -> Option<String> {
         let data = error.data::<ErrorData>()?;
-        let trace = Place::list(&data.frames.borrow());
+        if data.is_bare.get() {
+            return None;
+        }
+        let trace = Place::list(self, &data.frames.borrow());
         Some(format!("{}{trace}", data.title.borrow()))
+    }
+
+    /// Forgets the stack of an error, as deleting it does.
+    pub fn drop_stack(error: Obj) {
+        if let Some(data) = error.data::<ErrorData>() {
+            data.is_bare.set(true);
+        }
     }
 
     /// Gives an error the stack of another one.
@@ -255,7 +267,7 @@ fn capture(vm: &Vm, args: &Args) -> Result {
         ));
     };
     let title = vm.error_title(object);
-    let text = vm.text(&format!("{title}{}", Place::list(&vm.places())));
+    let text = vm.text(&format!("{title}{}", Place::list(vm, &vm.places())));
     vm.put(object, vm.state.keys.stack, text, Attributes::HIDDEN);
     Ok(Value::UNDEFINED)
 }

@@ -63,6 +63,8 @@ pub struct Scope {
     pub queries: RefCell<Vec<Obj>>,
     /// Its fonts.
     pub book: Rc<layout::Book>,
+    /// What it counts with the console.
+    pub counters: crate::console::Counters,
 }
 
 unsafe impl Trace for Scope {
@@ -257,6 +259,8 @@ pub struct Web {
     depth: Cell<u32>,
     /// Whether microtasks run.
     is_flushing: Cell<bool>,
+    /// Whether a program uses the browser instead of a user.
+    pub is_controlled: Cell<bool>,
     /// Whether observers are to be told about mutations.
     pub notifies: Cell<bool>,
     /// Whether there was a shadow root.
@@ -325,6 +329,7 @@ impl Web {
             client,
             depth: Cell::new(0),
             is_flushing: Cell::new(false),
+            is_controlled: Cell::new(false),
             notifies: Cell::new(false),
             has_shadows: Cell::new(false),
             next_number: Cell::new(1),
@@ -393,6 +398,7 @@ impl Web {
                     timeline: crate::timing::Timeline::default(),
                     queries: RefCell::default(),
                     book: Rc::default(),
+                    counters: crate::console::Counters::default(),
                 },
             };
             js::object::Object::with(self, Kind::Host, shape, platform)

@@ -79,7 +79,7 @@ impl Spot {
         Spot {
             function,
             script: script.id,
-            name: script.name.clone(),
+            name: script.shown_name().to_owned(),
             line,
             column,
         }
@@ -160,7 +160,7 @@ impl Vm {
         Some(Spot {
             function: data.template.name.display(),
             script: script.id,
-            name: script.name.clone(),
+            name: script.shown_name().to_owned(),
             line,
             column,
         })
@@ -201,8 +201,10 @@ impl Vm {
 
     /// Returns the name of the class of an object.
     pub fn class_name(&self, object: Obj) -> String {
-        if object.kind() == Kind::Proxy {
-            return "Object".to_owned();
+        match object.kind() {
+            Kind::Proxy => return "Object".to_owned(),
+            Kind::Outer => return "Window".to_owned(),
+            _ => {}
         }
         let tag = self.peek(object, self.state.keys.to_string_tag);
         let by_tag = tag.and_then(|tag| tag.as_string());

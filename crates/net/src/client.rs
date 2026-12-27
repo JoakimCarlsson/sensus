@@ -1063,7 +1063,7 @@ impl Driver {
                                 }
                                 Some(Item::End) => {
                                     let reusable = reader.reusable && !job.request.upgrade;
-                                    connection.deliver(id, job, Event::End);
+                                    connection.deliver(id, job, Event::End(reader.framing));
                                     *current = None;
                                     free = reusable && at == input.len();
                                     if !free {
@@ -1099,7 +1099,7 @@ impl Driver {
                     let event = match event {
                         StreamEvent::Head(head) => Event::Head(head),
                         StreamEvent::Data(data) => Event::Data(data),
-                        StreamEvent::End => Event::End,
+                        StreamEvent::End => Event::End(0),
                         StreamEvent::Failed(error, unhandled) => {
                             if let Some(mut job) = jobs.remove(&stream) {
                                 if unhandled && !job.retried {
@@ -1113,7 +1113,7 @@ impl Driver {
                             continue;
                         }
                     };
-                    let ends = matches!(event, Event::End);
+                    let ends = matches!(event, Event::End(_));
                     if let Some(job) = jobs.get_mut(&stream) {
                         connection.deliver(id, job, event);
                     }
@@ -1178,7 +1178,7 @@ impl Driver {
         match std::mem::replace(&mut connection.phase, Phase::Gone) {
             Phase::One(_, Some((reader, mut job))) => match reader.finish() {
                 _ if !matches!(error, Error::Reset) => give_up(job, error),
-                Ok(()) => (job.sink)(Event::End),
+                Ok(()) => (job.sink)(Event::End(reader.framing)),
                 Err(reason) => give_up(job, reason),
             },
             Phase::Two(_, _, jobs) => {
@@ -1186,7 +1186,7 @@ impl Driver {
                     give_up(job, error.clone());
                 }
             }
-            Phase::Raw(_, mut job) => (job.sink)(Event::End),
+            Phase::Raw(_, mut job) => (job.sink)(Event::End(0)),
             _ => {}
         }
         for job in again {

@@ -447,6 +447,8 @@ pub struct Script {
     pub source: Vec<u8>,
     /// Where it comes from.
     pub name: String,
+    /// What it calls itself with `sourceURL`, if it does.
+    pub alias: Option<String>,
     /// Line of the first character, counted from 1.
     pub first_line: u32,
     /// Offsets at which lines start, found when needed.
@@ -456,6 +458,21 @@ pub struct Script {
 }
 
 impl Script {
+    /// Returns the name programs and users see.
+    pub fn shown_name(&self) -> &str {
+        self.alias.as_deref().unwrap_or(&self.name)
+    }
+
+    /// Returns the name a source gives itself in a comment.
+    pub fn alias_in(source: &[u8]) -> Option<String> {
+        const MARK: &str = "//# sourceURL=";
+        let text = std::str::from_utf8(source).ok()?;
+        let start = text.rfind(MARK)? + MARK.len();
+        let line = text[start..].lines().next().unwrap_or("").trim();
+        let is_fit = !line.is_empty() && !line.contains(['"', '\'', ' ', '\t']);
+        is_fit.then(|| line.to_owned())
+    }
+
     /// Returns the line and column of an offset, both counted from 1.
     pub fn position(&self, offset: u32) -> (u32, u32) {
         let lines = self.lines.get_or_init(|| {

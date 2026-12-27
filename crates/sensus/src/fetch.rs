@@ -144,7 +144,7 @@ impl Fetcher {
                 Event::Head(found) => head = Some(*found),
                 Event::Data(data) if body.is_empty() => body = data,
                 Event::Data(data) => body.extend_from_slice(&data),
-                Event::End => break,
+                Event::End(_) => break,
                 Event::Failed(error) => return Err(error.into()),
             }
             if body.len() > MOST_BYTES {

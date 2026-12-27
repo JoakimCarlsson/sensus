@@ -39,6 +39,7 @@ impl Vm {
     /// Returns a source as a script with a number of its own.
     pub(super) fn new_script(&self, source: Vec<u8>, name: &str, first_line: u32) -> Rc<Script> {
         Rc::new(Script {
+            alias: Script::alias_in(&source),
             source,
             name: name.to_owned(),
             first_line,
@@ -57,7 +58,8 @@ impl Vm {
             let (line, column) = script.position(error.at);
             let title = format!(
                 "{}:{line}:{column}\nSyntaxError: {}",
-                script.name, error.message
+                script.shown_name(),
+                error.message
             );
             self.add_stack(object, &title);
         }
@@ -338,6 +340,7 @@ impl Vm {
                 code: frame.code,
                 next: frame.next,
                 is_new: !frame.instance.is_empty(),
+                this: unsafe { self.state.stack.register(frame.base).read() },
             })
             .collect()
     }
@@ -352,15 +355,31 @@ pub struct Place {
     next: usize,
     /// Whether it was called with `new`.
     is_new: bool,
+    /// What `this` was.
+    this: Value,
 }
 
 unsafe impl Trace for Place {
     fn trace(&self, marker: &mut Marker) {
         self.code.trace(marker);
+        self.this.trace(marker);
     }
 }
 
 impl Place {
+    /// Returns the class of the object the function was called on, if it was
+    /// called as a method.
+    fn receiver(&self, vm: &Vm) -> Option<String> {
+        let this = self.this.as_object()?;
+        let is_method = !self.is_new
+            && !matches!(
+                this.kind(),
+                crate::value::Kind::Outer | crate::value::Kind::Proxy
+            );
+        let is_global = || this == vm.realm().global;
+        (is_method && !is_global()).then(|| vm.class_name(this))
+    }
+
     /// Returns the name of the function, the script, and the line and column,
     /// which count from 1.
     pub fn describe(&self) -> (String, Rc<Script>, u32, u32) {
@@ -372,12 +391,23 @@ impl Place {
     }
 
     /// Returns places as text, one per line.
-    pub fn list(places: &[Place]) -> String {
+    pub fn list(vm: &Vm, places: &[Place]) -> String {
         let mut text = String::new();
         for place in places {
             let (name, script, line, column) = place.describe();
-            let at = format!("{}:{line}:{column}", script.name);
-            let _ = if name.is_empty() {
+            let at = format!("{}:{line}:{column}", script.shown_name());
+            let class = place.receiver(vm);
+            let _ = if let Some(class) = class {
+                let name = if name.is_empty() {
+                    "<anonymous>"
+                } else {
+                    &name
+                };
+                match name.starts_with(&class) {
+                    true => write!(text, "\n    at {name} ({at})"),
+                    false => write!(text, "\n    at {class}.{name} ({at})"),
+                }
+            } else if name.is_empty() {
                 write!(text, "\n    at {at}")
             } else if place.is_new {
                 write!(text, "\n    at new {name} ({at})")

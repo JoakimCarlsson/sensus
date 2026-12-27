@@ -92,8 +92,9 @@ impl Web {
         let last = info.changes.typed.take();
         let goes_on = is_typed && last.is_some() && last == caret;
         if !goes_on {
+            let now = self.state_now(host);
             let mut undo = info.changes.undo.borrow_mut();
-            undo.push(self.state_now(host));
+            undo.push(now);
             let extra = undo.len().saturating_sub(MOST);
             undo.drain(..extra);
         }
@@ -132,7 +133,8 @@ impl Web {
             return false;
         };
         info.changes.typed.set(None);
-        to.borrow_mut().push(self.state_now(host));
+        let now = self.state_now(host);
+        to.borrow_mut().push(now);
         for (node, held) in &before.nodes {
             match held {
                 Held::Text(text) => {

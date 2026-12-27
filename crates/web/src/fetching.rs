@@ -729,7 +729,9 @@ impl Web {
             let body = std::mem::take(&mut response.body);
             web.piece(ticket, Piece::Start(response));
             if !is_partial {
-                web.piece(ticket, Piece::Data(body));
+                if !body.is_empty() {
+                    web.piece(ticket, Piece::Data(body));
+                }
                 web.piece(ticket, Piece::End);
             }
         };

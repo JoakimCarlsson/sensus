@@ -277,7 +277,7 @@ impl Packer<'_> {
             }
             return Ok(Record::Map(packed));
         }
-        match Vm::stack_of(object) {
+        match web.stack_of(object) {
             Some(stack) => self.pack_error(object, stack).map(Record::Error),
             None => Err(self.fail(object.into())),
         }

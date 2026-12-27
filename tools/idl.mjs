@@ -66,6 +66,9 @@ const EXTRAS = `
 partial interface ShadowRoot {
   Element? elementFromPoint(double x, double y);
   sequence<Element> elementsFromPoint(double x, double y);
+};
+partial interface Navigator {
+  readonly attribute boolean webdriver;
 };`;
 
 for (const spec of [...SPECS, "extras"]) {

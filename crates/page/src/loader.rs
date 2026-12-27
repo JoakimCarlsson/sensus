@@ -339,7 +339,7 @@ impl Loader {
         for event in parked {
             match event {
                 Event::Data(data) => body.extend_from_slice(data),
-                Event::End => {
+                Event::End(_) => {
                     let made = decode_body(&head.headers, body, MOST_BYTES);
                     return Some(made.map_err(|error| error.name().to_owned()));
                 }
@@ -469,7 +469,7 @@ impl Loader {
                 (events, is_over)
             }
             Event::Data(_) => (Vec::new(), false),
-            Event::End => (fail("the server went away"), true),
+            Event::End(_) => (fail("the server went away"), true),
             Event::Failed(error) => (fail(error.name()), true),
         };
         if is_over && let Some(socket) = sockets.remove(&ticket) {
@@ -519,7 +519,7 @@ impl Loader {
             .filter(|transfer| transfer.turn == turn)?;
         let tap = self.tap();
         if let Some(parked) = &mut transfer.parked {
-            let is_over = matches!(event, Event::End | Event::Failed(_));
+            let is_over = matches!(event, Event::End(_) | Event::Failed(_));
             parked.push(event);
             drop(transfers);
             if is_over && let Some(tap) = tap {
@@ -569,7 +569,16 @@ impl Loader {
         if let Event::Data(data) = &event {
             transfer.size += data.len();
         }
-        if transfer.request.in_pieces {
+        if let Event::End(framing) = &event {
+            transfer.size += framing;
+        }
+        let known = match &event {
+            Event::Head(head) => Some(&**head),
+            _ => transfer.head.as_ref(),
+        };
+        if transfer.request.in_pieces
+            && known.is_none_or(|head| !needs_all(&transfer.request, head))
+        {
             let has_begun = transfer.head.is_some();
             let delivery = match event {
                 Event::Head(head) => {
@@ -599,7 +608,7 @@ impl Loader {
                     }
                     Delivery::Outcome(Err(error.name().to_owned()))
                 }
-                Event::End => {
+                Event::End(_) => {
                     if let Some(tap) = &tap {
                         tap.finished(ticket, &transfer.request, &transfer.body, transfer.size);
                     }
@@ -638,7 +647,7 @@ impl Loader {
                 }
                 fail(error.name())
             }
-            Event::End => {
+            Event::End(_) => {
                 let transfer = transfers.remove(&ticket)?;
                 let head = transfer.head?;
                 let body = match decode_body(&head.headers, transfer.body, MOST_BYTES) {
@@ -680,6 +689,15 @@ impl Loader {
         if let Some(cookie) = Cookie::parse(text, &request.url, false, context) {
             lock(&self.jar).store(cookie, false);
         }
+    }
+
+    /// Returns the cookies a request is sent with.
+    pub fn cookies_for(&self, request: &Request) -> String {
+        if !request.sends_cookies {
+            return String::new();
+        }
+        let context = Loader::context(request);
+        lock(&self.jar).header(&request.url, false, context)
     }
 
     /// Asks for something, whatever tools think of it.
@@ -726,15 +744,13 @@ impl Loader {
         for (name, value) in &request.headers {
             headers.push(name.as_str(), value.as_str());
         }
-        if !request.in_pieces {
+        if request.api != "EventSource" {
             headers.set_default("Accept-Encoding", ACCEPT_ENCODING);
         }
-        if request.sends_cookies {
-            let context = Loader::context(&request);
-            let cookies = lock(&self.jar).header(&request.url, false, context);
-            if !cookies.is_empty() {
-                headers.push("Cookie", cookies);
-            }
+        headers.set_default("Accept", "*/*");
+        let cookies = self.cookies_for(&request);
+        if !cookies.is_empty() {
+            headers.push("Cookie", cookies);
         }
         let mut sent = self.dress(&request.method, request.url.clone(), headers);
         if let Some(body) = &request.body {
@@ -777,6 +793,14 @@ impl Loader {
         let kind = vec![("Content-Type".to_owned(), kind_of(&path).to_owned())];
         Ok(Response::new(request.url.clone(), 200, kind, body))
     }
+}
+
+/// Reports whether a response is of use to the page only once all of it came: it
+/// is packed, leads elsewhere or gives permission.
+fn needs_all(request: &Request, head: &Head) -> bool {
+    request.is_preflight
+        || head.headers.contains("content-encoding")
+        || (300..400).contains(&head.status) && head.headers.contains("location")
 }
 
 /// Returns the response to a request.
@@ -937,7 +961,10 @@ impl web::Client for Loader {
                 return Some(outcome);
             }
             match self.receiver.recv() {
-                Ok(News::Wake) => return None,
+                Ok(News::Wake) => match self.tap() {
+                    Some(tap) => tap.woken(),
+                    None => return None,
+                },
                 Ok(news) => self.take(news),
                 Err(_) => return Some(Err("the network is gone".to_owned())),
             }

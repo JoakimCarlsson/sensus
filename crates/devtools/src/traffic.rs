@@ -32,8 +32,12 @@ struct Call {
     redirect: Option<Json>,
     /// Whether clients know the response.
     is_answered: bool,
+    /// Whether the response shows no document although one was asked for.
+    is_empty: bool,
     /// How many bytes came.
     size: usize,
+    /// How many of them the start of the response took.
+    head_size: usize,
     /// Whether it is counted among those of its frame.
     is_counted: bool,
 }
@@ -87,8 +91,9 @@ pub struct Traffic {
     sockets: RefCell<HashMap<u32, u32>>,
 }
 
-/// Returns headers as an object, those with the same name in one text.
-fn show_headers<'h>(headers: impl Iterator<Item = (&'h str, &'h str)>) -> Json {
+/// Returns headers as an object, those with the same name in one text with
+/// something between them.
+fn join_headers<'h>(headers: impl Iterator<Item = (&'h str, &'h str)>, between: &str) -> Json {
     let mut shown: Vec<(String, String)> = Vec::new();
     for (name, value) in headers {
         let known = shown
@@ -96,7 +101,8 @@ fn show_headers<'h>(headers: impl Iterator<Item = (&'h str, &'h str)>) -> Json {
             .find(|(known, _)| known.eq_ignore_ascii_case(name));
         match known {
             Some((_, text)) => {
-                text.push('\n');
+                let is_cookie = name.eq_ignore_ascii_case("set-cookie");
+                text.push_str(if is_cookie { "\n" } else { between });
                 text.push_str(value);
             }
             None => shown.push((name.to_owned(), value.to_owned())),
@@ -104,6 +110,29 @@ fn show_headers<'h>(headers: impl Iterator<Item = (&'h str, &'h str)>) -> Json {
     }
     let shown = shown.into_iter();
     Json::Object(shown.map(|(name, value)| (name, value.into())).collect())
+}
+
+/// Returns headers as an object, those with the same name on lines of one text.
+fn show_headers<'h>(headers: impl Iterator<Item = (&'h str, &'h str)>) -> Json {
+    join_headers(headers, "\n")
+}
+
+/// Returns the start of a response as a server wrote it, if it did.
+fn head_text(head: &Head) -> Option<String> {
+    let version = match head.version {
+        Version::Http10 => "HTTP/1.0",
+        Version::Http11 => "HTTP/1.1",
+        Version::Http2 => return None,
+    };
+    let mut text = format!("{version} {} {}\r\n", head.status, head.reason);
+    for (name, value) in head.headers.iter() {
+        text.push_str(name);
+        text.push_str(": ");
+        text.push_str(value);
+        text.push_str("\r\n");
+    }
+    text.push_str("\r\n");
+    Some(text)
 }
 
 /// Returns headers as a list.
@@ -143,14 +172,16 @@ fn kind_of(request: &Request) -> &'static str {
     }
 }
 
-/// Describes a request.
-fn show_request(agent: &Agent, request: &Request) -> Json {
+/// Describes a request, with what only servers are told if asked to.
+fn show_request(agent: &Agent, request: &Request, is_whole: bool) -> Json {
     let agent_name = web::Client::user_agent(agent.loader());
     let referrer = referrer_for(request);
     let mut headers: Vec<(&str, &str)> = request
         .headers
         .iter()
-        .filter(|(name, _)| !name.eq_ignore_ascii_case("accept") || request.api != "Fetch")
+        .filter(|(name, _)| {
+            is_whole || !name.eq_ignore_ascii_case("accept") || request.api != "Fetch"
+        })
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
     let overrides = agent.loader().overrides.borrow();
@@ -170,6 +201,13 @@ fn show_request(agent: &Agent, request: &Request) -> Json {
         && !has(&headers, "referer")
     {
         headers.push(("Referer", referrer));
+    }
+    let cookies = match is_whole {
+        true => agent.loader().cookies_for(request),
+        false => String::new(),
+    };
+    if !cookies.is_empty() {
+        headers.push(("Cookie", &cookies));
     }
     let mut url = request.url.clone();
     let fragment = url.fragment().map(|text| format!("#{text}"));
@@ -254,7 +292,7 @@ fn show_response(url: &Url, head: &Head) -> Json {
         "url": url.to_string(),
         "status": u32::from(head.status),
         "statusText": head.reason.clone(),
-        "headers": show_headers(head.headers.iter()),
+        "headers": join_headers(head.headers.iter(), ", "),
         "mimeType": mime,
         "charset": charset,
         "connectionReused": head.connection.1,
@@ -340,7 +378,9 @@ impl Agent {
                 kind,
                 redirect: None,
                 is_answered: false,
+                is_empty: false,
                 size: 0,
+                head_size: 0,
                 is_counted,
             };
             calls.insert(ticket, call);
@@ -369,15 +409,17 @@ impl Agent {
                     "requestId": id.clone(),
                     "loaderId": self.loader_id(loader),
                     "documentURL": page.clone(),
-                    "request": show_request(self, request),
+                    "request": show_request(self, request, false),
                     "timestamp": timestamp(),
                     "wallTime": wall_time(),
                     "initiator": object! { "type": initiator },
                     "redirectHasExtraInfo": before.is_some(),
                     "type": kind,
-                    "frameId": self.frame_id(place),
                     "hasUserGesture": false,
                 };
+                if !request.is_preflight {
+                    params.set("frameId", self.frame_id(place));
+                }
                 if let Some(before) = &before {
                     params.set("redirectResponse", before.clone());
                 }
@@ -472,7 +514,7 @@ impl Agent {
         let kind = kind_of(request);
         let mut params = object! {
             "requestId": name.clone(),
-            "request": show_request(self, request),
+            "request": show_request(self, request, true),
             "frameId": self.frame_id(request.place),
             "resourceType": kind,
             "networkId": self.call_id(paused.ticket, request),
@@ -521,7 +563,10 @@ impl Agent {
             Topic::Network,
             "Network.requestWillBeSentExtraInfo",
             || {
-                let all = std::iter::once(("Host", host.as_str())).chain(headers.iter());
+                let is_plain = request.url.scheme() == "http";
+                let own = [("Host", host.as_str()), ("Connection", "keep-alive")];
+                let own = own.into_iter().take(if is_plain { 2 } else { 1 });
+                let all = own.chain(headers.iter());
                 object! {
                     "requestId": self.call_id(ticket, request),
                     "associatedCookies": Json::Array(Vec::new()),
@@ -550,6 +595,7 @@ impl Agent {
         let place = request.place;
         let listeners = self.listeners(place, Topic::Network);
         let shown = (!listeners.is_empty()).then(|| show_response(&request.url, head));
+        let text = (!listeners.is_empty()).then(|| head_text(head)).flatten();
         let known = {
             let mut calls = self.traffic.calls.borrow_mut();
             let Some(call) = calls.get_mut(&ticket) else {
@@ -559,6 +605,8 @@ impl Agent {
                 return;
             }
             call.is_answered = true;
+            call.head_size = text.as_ref().map_or(head.size, String::len);
+            call.is_empty = request.mode == Mode::Navigate && matches!(head.status, 204 | 205);
             if is_followed {
                 call.redirect = Some(shown.clone().unwrap_or(Json::Null));
             }
@@ -571,13 +619,16 @@ impl Agent {
             false => self.frame(place, |frame| frame.ticket).unwrap_or(0),
         };
         for session in listeners {
-            let extra = object! {
+            let mut extra = object! {
                 "requestId": id.clone(),
                 "blockedCookies": Json::Array(Vec::new()),
                 "headers": show_headers(head.headers.iter()),
                 "resourceIPAddressSpace": "Loopback",
                 "statusCode": u32::from(head.status),
             };
+            if let Some(text) = &text {
+                extra.set("headersText", text.clone());
+            }
             session.send("Network.responseReceivedExtraInfo", extra);
             if is_followed {
                 continue;
@@ -593,6 +644,11 @@ impl Agent {
             };
             session.send("Network.responseReceived", params);
         }
+    }
+
+    /// Notes that a request for a document led to none.
+    pub fn came_to_nothing(&self, ticket: u32) {
+        self.failed(ticket, "net::ERR_ABORTED");
     }
 
     /// Notes a part of a body.
@@ -620,12 +676,12 @@ impl Agent {
 
     /// Notes that all of a response came.
     pub fn finished(&self, ticket: u32, request: &Request, body: &[u8], size: usize) {
-        let is_followed = {
+        let is_kept = {
             let calls = self.traffic.calls.borrow();
             let call = calls.get(&ticket);
-            call.is_some_and(|call| call.redirect.is_some())
+            call.is_some_and(|call| call.redirect.is_some() || call.is_empty)
         };
-        if is_followed {
+        if is_kept {
             return;
         }
         let call = self.traffic.calls.borrow_mut().remove(&ticket);
@@ -675,7 +731,7 @@ impl Agent {
                 object! {
                     "requestId": call.id.clone(),
                     "timestamp": timestamp(),
-                    "encodedDataLength": size,
+                    "encodedDataLength": call.head_size + size,
                 }
             },
         );
@@ -1194,7 +1250,17 @@ fn go_on(agent: &Agent, params: &Json) -> Answer {
         if let Some(body) = body {
             request.body = Some(body);
         }
-        if let Some(headers) = headers {
+        if let Some(mut headers) = headers {
+            let has = |list: &[(String, String)], name: &str| {
+                list.iter()
+                    .any(|(known, _)| known.eq_ignore_ascii_case(name))
+            };
+            let old = &request.headers;
+            headers.retain(|(name, _)| {
+                let is_known = request.body.is_some() || has(old, name);
+                is_known || !name.to_ascii_lowercase().starts_with("content-")
+            });
+            headers.retain(|(name, _)| !name.eq_ignore_ascii_case("cookie"));
             request.headers = headers;
         }
     });

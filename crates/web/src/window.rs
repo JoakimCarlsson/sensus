@@ -484,20 +484,6 @@ fn atob(web: &Web, _: Obj, args: &[Value]) -> Result {
     Ok(js::string::Str::latin1(&web.heap, &bytes).into())
 }
 
-/// Writes to the console.
-fn log(web: &Web, level: &str, args: &[Value]) -> Result {
-    let parts: Vec<String> = args
-        .iter()
-        .map(|value| match value.as_string() {
-            Some(text) => text.to_string(),
-            None => web.show(*value),
-        })
-        .collect();
-    web.client.console(level, &parts.join(" "));
-    web.tell(|watcher| watcher.logged(web, level, args));
-    Ok(Value::UNDEFINED)
-}
-
 /// Makes a plain object of an interface that a window has once.
 fn single(web: &Web, this: Obj, name: &'static str, interface: Interface) -> Result {
     web.kept(this, name, || {
@@ -686,7 +672,7 @@ pub const CLASSES: &[Class] = &[
             }),
             call("onLine", |web, _, _| Ok(web.is_online.get().into())),
             call("cookieEnabled", |_, _, _| Ok(Value::TRUE)),
-            call("webdriver", |_, _, _| Ok(Value::FALSE)),
+            call("webdriver", |web, _, _| Ok(web.is_controlled.get().into())),
             call("pdfViewerEnabled", |_, _, _| Ok(Value::FALSE)),
             call("maxTouchPoints", |web, _, _| {
                 Ok(u32::from(web.device.get().is_touch).into())
@@ -807,34 +793,6 @@ pub const CLASSES: &[Class] = &[
                     return Ok(Value::NULL);
                 }
                 Ok(web.wrap(window(web, inner).document()))
-            }),
-        ],
-    ),
-    (
-        "console",
-        &[
-            call("log", |web, _, args| log(web, "log", args)),
-            call("info", |web, _, args| log(web, "info", args)),
-            call("debug", |web, _, args| log(web, "debug", args)),
-            call("warn", |web, _, args| log(web, "warning", args)),
-            call("error", |web, _, args| log(web, "error", args)),
-            call("trace", |web, _, args| log(web, "trace", args)),
-            call("dir", |web, _, args| log(web, "dir", args)),
-            call("dirxml", |web, _, args| log(web, "dirxml", args)),
-            call("table", |web, _, args| log(web, "table", args)),
-            call("group", |web, _, args| log(web, "startGroup", args)),
-            call("groupCollapsed", |web, _, args| {
-                log(web, "startGroupCollapsed", args)
-            }),
-            call("groupEnd", |web, _, _| log(web, "endGroup", &[])),
-            call("clear", |web, _, _| log(web, "clear", &[])),
-            call("assert", |web, _, args| {
-                if args[0] == Value::TRUE {
-                    return Ok(Value::UNDEFINED);
-                }
-                let mut list = vec![web.text("Assertion failed")];
-                list.extend_from_slice(&args[1..]);
-                log(web, "assert", &list)
             }),
         ],
     ),

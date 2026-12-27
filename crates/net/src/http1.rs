@@ -93,6 +93,8 @@ pub(crate) struct Reader {
     bodiless: bool,
     /// Whether the connection can be used again.
     pub(crate) reusable: bool,
+    /// How many bytes stood between those of the body.
+    pub(crate) framing: usize,
 }
 
 /// Returns the first line of `input` without its end, and its whole length.
@@ -120,6 +122,7 @@ impl Reader {
             state: State::Head,
             bodiless: method == "HEAD",
             reusable: true,
+            framing: 0,
         }
     }
 
@@ -168,6 +171,7 @@ impl Reader {
                         return Ok((used, None));
                     };
                     used += length;
+                    self.framing += length;
                     self.state = match chunk_size(text)? {
                         0 => State::Trailers,
                         size => State::Chunk(size),
@@ -184,6 +188,7 @@ impl Reader {
                         return Err(Error::Protocol("bad chunk"));
                     }
                     used += length;
+                    self.framing += length;
                     self.state = State::ChunkSize;
                 }
                 State::Trailers => {
@@ -191,6 +196,7 @@ impl Reader {
                         return Ok((used, None));
                     };
                     used += length;
+                    self.framing += length;
                     if text.is_empty() {
                         self.state = State::Done;
                     }

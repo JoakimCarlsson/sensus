@@ -135,8 +135,9 @@ pub enum Event {
     Head(Box<Head>),
     /// A part of the body came, as it was sent.
     Data(Vec<u8>),
-    /// The response is complete.
-    End,
+    /// The response is complete. Tells how many bytes came besides the
+    /// content and the headers.
+    End(usize),
     /// The request failed; nothing follows.
     Failed(Error),
 }

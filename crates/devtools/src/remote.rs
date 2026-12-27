@@ -259,7 +259,7 @@ fn describe_error(web: &Web, object: Obj, class: &str) -> String {
         let value = web.peek(object, web.key(name));
         value.filter(|value| value.is_string()).map(clean)
     };
-    let stack = Vm::stack_of(object).or_else(|| read("stack"));
+    let stack = web.stack_of(object).or_else(|| read("stack"));
     let message = read("message").unwrap_or_default();
     let Some(stack) = stack.filter(|stack| !stack.is_empty()) else {
         let name = read("name").unwrap_or_else(|| class.to_owned());
