@@ -1,0 +1,479 @@
+//! The state all windows of a page share, and running programs in them.
+
+use crate::bind::{Classes, HOOKS};
+use crate::fetching::{Request, Waiting};
+use crate::idl::Interface;
+use crate::object::{data, is_a};
+use crate::range::WeakList;
+use crate::script::{ImportMap, Modules};
+use crate::task::Tasks;
+use crate::window::Window;
+use css::SelectorList;
+use dom::{FastMap, NodeRef};
+use gc::{AnyGc, Gc, Marker, Trace};
+use js::object::Obj;
+use js::string::JsStr;
+use js::value::{Kind, Result, Thrown, Value};
+use js::vm::{Module, OuterData, Realm, Vm};
+use std::cell::{Cell, RefCell};
+use std::ops::Deref;
+use std::rc::Rc;
+use std::time::Instant;
+use url::Url;
+
+/// The interface of windows.
+pub const WINDOW: Interface = Interface::named("Window");
+
+/// The data of a global object.
+pub struct Scope {
+    /// The interface of the global object.
+    pub interface: Interface,
+    /// Which kind of global it is, as a bit of `Exposed`.
+    pub exposure: u8,
+    /// Whether its address is safe from others.
+    pub is_secure: Cell<bool>,
+    /// The prototypes and constructors.
+    pub classes: Classes,
+    /// The realm.
+    realm: Cell<Option<Gc<Realm>>>,
+    /// When the global was made.
+    pub started: Instant,
+    /// What only windows have.
+    pub window: Option<Window>,
+}
+
+unsafe impl Trace for Scope {
+    fn trace(&self, marker: &mut Marker) {
+        self.classes.trace(marker);
+        self.realm.trace(marker);
+        self.window.trace(marker);
+    }
+}
+
+impl Scope {
+    /// Returns the realm.
+    pub fn realm(&self) -> Gc<Realm> {
+        self.realm.get().expect("a scope belongs to a realm")
+    }
+
+    /// Returns the global object.
+    pub fn global(&self) -> Obj {
+        self.realm().global
+    }
+
+    /// Returns what only windows have.
+    ///
+    /// # Panics
+    ///
+    /// Panics in workers.
+    pub fn window(&self) -> &Window {
+        self.window.as_ref().expect("the global is a window")
+    }
+}
+
+/// What a page tells the program that shows it.
+pub trait Client {
+    /// Something was written to the console.
+    fn console(&self, level: &str, text: &str);
+    /// Something is needed; [`Web::fetched`] is told once it is there.
+    fn fetch(&self, ticket: u32, request: Request);
+    /// Something is not needed anymore.
+    fn stop(&self, ticket: u32);
+    /// The page goes to another address.
+    fn navigate(&self, url: Url);
+    /// The page sends the contents of a form.
+    fn submit(&self, url: Url, body: Vec<u8>);
+    /// Returns what the browser calls itself.
+    fn user_agent(&self) -> String;
+}
+
+/// Everything cells of the heap are kept alive for by the page itself.
+#[derive(Default)]
+pub struct Roots {
+    /// The windows and workers by their global objects.
+    pub globals: RefCell<Vec<Obj>>,
+    /// Elements whose reactions wait, one list for each call that caused some.
+    pub reactions: RefCell<Vec<Vec<NodeRef>>>,
+    /// Elements whose reactions run in a microtask.
+    pub late_reactions: RefCell<Vec<NodeRef>>,
+    /// Observers of mutations.
+    pub observers: RefCell<Vec<Obj>>,
+    /// Slots whose nodes changed.
+    pub slots: RefCell<Vec<NodeRef>>,
+    /// Ranges that follow changes.
+    pub ranges: WeakList,
+    /// Iterators that follow changes.
+    pub iterators: WeakList,
+    /// Anything else.
+    pub others: RefCell<Vec<AnyGc>>,
+    /// What was asked for and is not there yet.
+    pub fetches: RefCell<FastMap<u32, Waiting>>,
+    /// Modules by window, kind and address.
+    pub modules: RefCell<FastMap<(usize, String, String), Gc<Module>>>,
+    /// What is to be done later.
+    pub tasks: Tasks,
+}
+
+unsafe impl Trace for Roots {
+    fn trace(&self, marker: &mut Marker) {
+        self.globals.borrow().trace(marker);
+        for list in &*self.reactions.borrow() {
+            list.trace(marker);
+        }
+        self.late_reactions.borrow().trace(marker);
+        self.observers.borrow().trace(marker);
+        self.slots.borrow().trace(marker);
+        self.ranges.trace(marker);
+        self.iterators.trace(marker);
+        for waiting in self.fetches.borrow().values() {
+            waiting.held.trace(marker);
+        }
+        for module in self.modules.borrow().values() {
+            module.trace(marker);
+        }
+        self.others.borrow().trace(marker);
+        self.tasks.trace(marker);
+    }
+}
+
+/// The engine with all that windows share.
+pub struct Web {
+    /// The engine.
+    vm: Vm,
+    /// What is kept alive.
+    pub roots: Gc<Roots>,
+    /// The program that shows the page.
+    pub client: Box<dyn Client>,
+    /// How many programs of the page run inside each other.
+    depth: Cell<u32>,
+    /// Whether microtasks run.
+    is_flushing: Cell<bool>,
+    /// Whether observers are to be told about mutations.
+    pub notifies: Cell<bool>,
+    /// Whether there was a shadow root.
+    pub has_shadows: Cell<bool>,
+    /// The number of the next listener.
+    pub next_number: Cell<u32>,
+    /// The number of the next request.
+    pub next_ticket: Cell<u32>,
+    /// The repeating timer that runs, or 0 once it was stopped.
+    pub running_timer: Cell<u32>,
+    /// Selectors that were read before.
+    pub known_selectors: RefCell<FastMap<String, Rc<SelectorList>>>,
+    /// The import maps by the address of their window.
+    pub import_maps: RefCell<Vec<(usize, ImportMap)>>,
+}
+
+impl Deref for Web {
+    type Target = Vm;
+
+    fn deref(&self) -> &Vm {
+        &self.vm
+    }
+}
+
+impl Web {
+    /// Makes an engine without windows.
+    pub fn new(client: Box<dyn Client>) -> Rc<Web> {
+        let vm = Vm::new();
+        let roots = vm.heap.alloc(Roots::default());
+        vm.heap.add_root(move |marker| marker.mark(roots));
+        vm.can_block.set(false);
+        let web = Rc::new(Web {
+            vm,
+            roots,
+            client,
+            depth: Cell::new(0),
+            is_flushing: Cell::new(false),
+            notifies: Cell::new(false),
+            has_shadows: Cell::new(false),
+            next_number: Cell::new(1),
+            next_ticket: Cell::new(1),
+            running_timer: Cell::new(0),
+            known_selectors: RefCell::default(),
+            import_maps: RefCell::default(),
+        });
+        let this: *const Web = &*web;
+        web.extra.set(this.cast());
+        web.hooks.set(Some(&HOOKS));
+        *web.host.borrow_mut() = Some(Rc::new(Modules));
+        web
+    }
+
+    /// Returns what an engine belongs to.
+    #[inline]
+    pub fn of(vm: &Vm) -> &Web {
+        unsafe { &*vm.extra.get().cast::<Web>() }
+    }
+
+    /// Makes a realm with a global object.
+    pub fn new_scope(&self, interface: Interface, window: Option<Window>) -> Obj {
+        let exposure = if window.is_some() { 1 } else { 2 };
+        let before = self.state.realm.get();
+        let realm = self.new_realm_with(|shape| {
+            let platform = crate::object::Platform {
+                head: crate::object::Head::new(interface),
+                data: Scope {
+                    interface,
+                    exposure,
+                    is_secure: Cell::new(true),
+                    classes: Classes::default(),
+                    realm: Cell::new(None),
+                    started: Instant::now(),
+                    window,
+                },
+            };
+            js::object::Object::with(self, Kind::Host, shape, platform)
+        });
+        let global = realm.global;
+        self.roots.globals.borrow_mut().push(global);
+        let scope = self.scope_of(global).expect("just made");
+        scope.realm.set(Some(realm));
+        self.state.realm.set(Some(realm));
+        let proto = self.proto_in(scope, interface);
+        global.set_proto(self, Some(proto));
+        global.set_lazy(true);
+        self.state.realm.set(before.or(Some(realm)));
+        global
+    }
+
+    /// Returns the data of a global object.
+    #[inline]
+    pub fn scope_of(&self, global: Obj) -> Option<&Scope> {
+        let scope: *const Scope = data::<Scope>(&global)?;
+        Some(unsafe { &*scope })
+    }
+
+    /// Returns the data of the current global object.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the current realm is none of the web.
+    #[inline]
+    pub fn scope(&self) -> &Scope {
+        self.scope_of(self.realm().global)
+            .expect("the realm belongs to a window or worker")
+    }
+
+    /// Returns the global object behind the object that stands for a window.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the running program must not touch it.
+    pub fn window_behind(&self, outer: Obj) -> Result<Obj> {
+        match outer.data::<OuterData>() {
+            Some(data) => Ok(data.global.get()),
+            None => Ok(outer),
+        }
+    }
+
+    /// Runs a program of the page in a realm and what is to be done after it.
+    /// What it throws is reported.
+    pub fn enter<R>(&self, realm: Gc<Realm>, body: impl FnOnce() -> Result<R>) -> Option<R> {
+        self.depth.set(self.depth.get() + 1);
+        let result = self.in_realm(realm, || {
+            let result = body();
+            if result.is_err() {
+                let error = self.take_exception();
+                crate::error::report(self, error);
+            }
+            result.ok()
+        });
+        self.depth.set(self.depth.get() - 1);
+        self.checkpoint();
+        result
+    }
+
+    /// Calls a function of the page. What it throws is reported.
+    pub fn invoke(&self, function: Value, this: Value, list: &[Value]) -> Option<Value> {
+        let realm = function
+            .as_object()
+            .and_then(|object| self.realm_of(object).ok())
+            .unwrap_or_else(|| self.realm());
+        self.enter(realm, || self.call(function, this, list))
+    }
+
+    /// Calls a function of the page that is one by itself or has a method with
+    /// a name.
+    ///
+    /// # Errors
+    ///
+    /// Fails when it does or there is no such method.
+    pub fn call_object(
+        &self,
+        callback: Value,
+        method: &str,
+        this: Value,
+        list: &[Value],
+    ) -> Result {
+        let object = self.to_object(callback)?;
+        if object.is_callable() {
+            return self.call(callback, this, list);
+        }
+        let function = self.get(object, self.key(method))?;
+        if !function
+            .as_object()
+            .is_some_and(|object| object.is_callable())
+        {
+            let message = format!("The object has no method {method}");
+            return Err(self.fail(js::vm::ErrorKind::Type, &message));
+        }
+        self.call(function, callback, list)
+    }
+
+    /// Reports whether no program of the page runs.
+    pub fn is_idle(&self) -> bool {
+        self.depth.get() == 0
+    }
+
+    /// Runs microtasks if no program runs.
+    pub fn checkpoint(&self) {
+        if self.depth.get() != 0 || self.is_flushing.replace(true) {
+            return;
+        }
+        self.depth.set(1);
+        loop {
+            self.run_jobs();
+            let errors = self.state.errors.take();
+            if errors.is_empty() && self.state.jobs.borrow().is_empty() {
+                break;
+            }
+            for error in errors {
+                crate::error::report(self, error);
+            }
+        }
+        self.depth.set(0);
+        self.is_flushing.set(false);
+        self.state.kept.borrow_mut().clear();
+        crate::error::report_rejections(self);
+    }
+
+    /// Runs a function of the engine in a microtask.
+    pub fn queue_microtask(&self, function: js::vm::NativeFn, captures: Vec<Value>) {
+        let function = self.new_native(self.key(""), 0, function, captures);
+        self.queue_job(js::Job::Call(function.into()));
+    }
+
+    /// Returns milliseconds since the current global was made.
+    pub fn now(&self) -> f64 {
+        let passed = self.scope().started.elapsed();
+        (passed.as_nanos() / 5_000) as f64 / 200.0
+    }
+
+    /// Returns a string of the page as text.
+    pub fn string(&self, value: Value) -> String {
+        value
+            .as_string()
+            .map(|text| text.to_string())
+            .unwrap_or_default()
+    }
+
+    /// Returns text as a value, or `null` if there is none.
+    pub fn optional(&self, text: Option<&str>) -> Value {
+        text.map_or(Value::NULL, |text| self.text(text))
+    }
+
+    /// Throws an exception of the platform.
+    pub fn fail_dom(&self, name: &str, message: &str) -> Thrown {
+        let error = crate::error::new_exception(self, name, message);
+        self.throw(error.into())
+    }
+
+    /// Returns the current document.
+    pub fn document(&self) -> NodeRef {
+        self.scope().window().document()
+    }
+
+    /// Returns the global object of a document, if it is shown.
+    pub fn global_for(&self, document: NodeRef) -> Option<Obj> {
+        crate::document::info(document)?.global.get()
+    }
+
+    /// Returns the realm objects for a node belong to.
+    pub fn realm_for(&self, node: NodeRef) -> Gc<Realm> {
+        self.global_for(node.owner())
+            .and_then(|global| self.scope_of(global))
+            .map_or_else(|| self.realm(), Scope::realm)
+    }
+
+    /// Returns the node an object stands for.
+    #[inline]
+    pub fn node(&self, object: Obj) -> NodeRef {
+        data::<NodeData>(&object)
+            .expect("the object stands for a node")
+            .0
+    }
+
+    /// Returns the node a value stands for, if it does.
+    pub fn as_node(&self, value: Value) -> Option<NodeRef> {
+        let object = value.as_object()?;
+        data::<NodeData>(&object).map(|data| data.0)
+    }
+
+    /// Returns the object that stands for a node.
+    pub fn wrapper(&self, node: NodeRef) -> Obj {
+        if let Some(wrapper) = node.wrapper.get() {
+            return unsafe { Gc::from_ptr(wrapper.as_ptr().cast()) };
+        }
+        let interface = crate::node::interface_of(node);
+        let realm = self.realm_for(node);
+        let scope = self.scope_of(realm.global).unwrap_or_else(|| self.scope());
+        let proto = self.proto_in(scope, interface);
+        self.wrap_with(node, interface, proto)
+    }
+
+    /// Makes the object that stands for a node.
+    pub fn wrap_with(&self, node: NodeRef, interface: Interface, proto: Obj) -> Obj {
+        let rules = (node.kind() == dom::Kind::Document).then_some(&crate::document::RULES);
+        let kind = if rules.is_some() {
+            Kind::Host
+        } else {
+            Kind::Platform
+        };
+        let wrapper = self.new_platform_of(kind, proto, interface, NodeData(node));
+        if let Some(head) = crate::object::head(&wrapper) {
+            head.rules.set(rules);
+        }
+        node.wrapper.set(Some(wrapper.erase()));
+        if node.kind() == dom::Kind::Document {
+            self.add_unforgeable(wrapper, interface);
+        }
+        wrapper
+    }
+
+    /// Returns the object that stands for a node as a value.
+    #[inline]
+    pub fn wrap(&self, node: NodeRef) -> Value {
+        self.wrapper(node).into()
+    }
+
+    /// Returns the object that stands for a node, or `null` if there is none.
+    #[inline]
+    pub fn wrap_or_null(&self, node: Option<NodeRef>) -> Value {
+        node.map_or(Value::NULL, |node| self.wrap(node))
+    }
+
+    /// Returns a string as a key.
+    pub fn key_of(&self, text: JsStr) -> js::symbol::Key {
+        self.atoms.key(&self.heap, text)
+    }
+
+    /// Returns text of any kind as a key.
+    pub fn key_from(&self, text: &str) -> js::symbol::Key {
+        self.key_of(js::string::Str::from_text(&self.heap, text))
+    }
+
+    /// Reports whether an object is a window.
+    pub fn is_window(&self, object: Obj) -> bool {
+        is_a(object, WINDOW)
+    }
+}
+
+/// The data of an object that stands for a node.
+pub struct NodeData(pub NodeRef);
+
+unsafe impl Trace for NodeData {
+    fn trace(&self, marker: &mut Marker) {
+        self.0.trace(marker);
+    }
+}
