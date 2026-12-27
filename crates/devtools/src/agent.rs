@@ -621,6 +621,7 @@ impl Agent {
     fn dispatch(self: &Rc<Self>, session: &Rc<Session>, command: &Command) -> Option<Answer> {
         let (domain, name) = command.method.split_once('.').unwrap_or_default();
         match domain {
+            "Sensus" => Some(crate::read::run(self, session, name, &command.params)),
             "Runtime" => crate::runtime::run(self, session, name, command),
             "Page" => crate::frames::run(self, session, name, command),
             "Network" => Some(crate::traffic::run(self, session, name, &command.params)),

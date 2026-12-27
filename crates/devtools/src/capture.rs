@@ -75,7 +75,7 @@ pub fn screenshot(agent: &Agent, session: &Session, params: &Json) -> Answer {
     let Some(surface) = web.shoot(document, &shot) else {
         return fail("Unable to capture screenshot");
     };
-    let bitmap = surface.to_bitmap();
+    let bitmap = surface.into_bitmap();
     let bytes = match params.get("format").as_str() {
         Some("jpeg") => {
             let quality = params.get("quality").as_i64().unwrap_or(80);

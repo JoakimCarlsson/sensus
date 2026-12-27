@@ -68,8 +68,19 @@ impl Bitmap {
 
     /// Reports whether no pixel lets anything through.
     pub fn is_opaque(&self) -> bool {
-        self.pixels.iter().all(|pixel| pixel[3] == 255)
+        are_opaque(&self.pixels)
     }
+}
+
+/// Reports whether no pixel lets anything shine through.
+pub fn are_opaque(pixels: &[[u8; 4]]) -> bool {
+    let mut parts = pixels.chunks(1024);
+    parts.all(|part| {
+        let least = part.iter().fold([255; 4], |least: [u8; 4], pixel| {
+            std::array::from_fn(|at| least[at] & pixel[at])
+        });
+        least[3] == 255
+    })
 }
 
 /// A frame of a picture, as it is shown.

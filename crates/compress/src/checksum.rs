@@ -53,14 +53,35 @@ pub fn crc32(before: u32, data: &[u8]) -> u32 {
 
 /// Returns the Adler-32 checksum of data.
 pub fn adler32(data: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
+    adler32_from(1, data)
+}
+
+/// Goes on with an Adler-32 checksum.
+pub(crate) fn adler32_from(sum: u32, data: &[u8]) -> u32 {
+    const LANES: usize = 16;
+    let (mut a, mut b) = (u64::from(sum & 0xffff), u64::from(sum >> 16));
     for chunk in data.chunks(5552) {
-        for byte in chunk {
-            a += u32::from(*byte);
+        let (mut sums, mut waits) = ([0u32; LANES], [0u32; LANES]);
+        let blocks = chunk.chunks_exact(LANES);
+        let (count, rest) = (blocks.len() as u64, blocks.remainder());
+        for block in blocks {
+            for lane in 0..LANES {
+                waits[lane] += sums[lane];
+                sums[lane] += u32::from(block[lane]);
+            }
+        }
+        b += a * count * LANES as u64;
+        for lane in 0..LANES {
+            b += u64::from(waits[lane]) * LANES as u64;
+            b += u64::from(sums[lane]) * (LANES - lane) as u64;
+            a += u64::from(sums[lane]);
+        }
+        for byte in rest {
+            a += u64::from(*byte);
             b += a;
         }
         a %= 65521;
         b %= 65521;
     }
-    b << 16 | a
+    (b as u32) << 16 | a as u32
 }

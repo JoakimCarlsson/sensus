@@ -1,10 +1,14 @@
 //! The sensus browser on the command line.
 
+mod agent;
 mod arguments;
 mod chrome;
 mod kept;
+mod mcp;
 mod read;
+mod run;
 mod serve;
+mod signals;
 mod wrap;
 
 use arguments::{Arguments, Command};
@@ -16,8 +20,15 @@ fn main() -> ExitCode {
     if chrome::is_wanted(&words) {
         return chrome::run(&words);
     }
-    if words.first().is_some_and(|word| word == "serve") {
-        return serve::run(&words[1..]);
+    match words.first().map(String::as_str) {
+        Some("mcp") => return mcp::run(&words[1..], false),
+        Some("serve") if words.iter().any(|word| word == "--mcp") => {
+            return mcp::run(&words[1..], true);
+        }
+        Some("serve") => return serve::run(&words[1..]),
+        Some("agent") => return agent::run(&words[1..]),
+        Some("run") => return run::run(&words[1..]),
+        _ => {}
     }
     let arguments = match Arguments::parse(words.into_iter()) {
         Ok(arguments) => arguments,

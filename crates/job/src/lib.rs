@@ -459,7 +459,7 @@ impl Job {
         let surface = web
             .shoot(document, &shot)
             .ok_or_else(|| Failure::new("internal", "there is nothing to paint"))?;
-        let bitmap = surface.to_bitmap();
+        let bitmap = surface.into_bitmap();
         let (kind, bytes) = match self.quality {
             Some(quality) => ("image/jpeg", image::write_jpeg(&bitmap, quality)),
             None => ("image/png", image::write_png(&bitmap)),

@@ -11,8 +11,10 @@ workspace = true
 [dependencies]
 devtools.workspace = true
 job.workspace = true
+js.workspace = true
 json.workspace = true
 net.workspace = true
 page.workspace = true
+tools.workspace = true
 url.workspace = true
 web.workspace = true

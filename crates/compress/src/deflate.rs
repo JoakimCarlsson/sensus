@@ -1,6 +1,7 @@
 //! Compression to deflate data, tuned for speed.
 
 use crate::bits::Writer;
+use crate::checksum::adler32_from;
 use crate::huffman::{codes, lengths};
 use crate::inflate::{DISTANCES, LENGTH_BITS, LENGTHS, ORDER, distance_bits};
 
@@ -12,52 +13,146 @@ const HASH_BITS: u32 = 15;
 const LONGEST: usize = 258;
 /// Items collected before a block is written.
 const BLOCK: usize = 32 * 1024;
+/// How much data a [`Packer`] collects before it works on it.
+const CHUNK: usize = 64 * 1024;
 
 /// Compresses data as zlib data, with a header and checksum.
 pub fn zlib(data: &[u8]) -> Vec<u8> {
-    let mut out = vec![0x78, 0x01];
-    out.extend(deflate(data));
+    let mut packing = Packing::new(vec![0x78, 0x01]);
+    packing.writer.out.reserve(data.len() / 4);
+    packing.run(data, 0);
+    let mut out = packing.finish();
     out.extend(crate::adler32(data).to_be_bytes());
     out
 }
 
 /// Compresses data as raw deflate data.
 pub fn deflate(data: &[u8]) -> Vec<u8> {
-    let mut writer = Writer::default();
-    writer.out.reserve(data.len() / 4);
-    let mut table = vec![0u32; 1 << HASH_BITS];
-    let mut items: Vec<u32> = Vec::with_capacity(BLOCK);
-    let mut at = 0;
-    let mut misses = 0;
-    while at < data.len() {
-        let found = longest_match(data, at, &mut table);
-        match found {
-            Some((distance, length)) => {
-                items.push((length as u32) << 16 | distance as u32);
-                let end = at + length;
-                if length < 32 {
-                    for inside in (at + 1..end).step_by(2) {
-                        remember(data, inside, &mut table);
-                    }
-                }
-                at = end;
-                misses = 0;
-            }
-            None => {
-                let step = (1 + (misses >> 6)).min(data.len() - at);
-                items.extend(data[at..at + step].iter().map(|byte| u32::from(*byte)));
-                at += step;
-                misses += 1;
-            }
-        }
-        if items.len() >= BLOCK - 1024 {
-            write_block(&mut writer, &items, false);
-            items.clear();
+    let mut packing = Packing::new(Vec::with_capacity(data.len() / 4));
+    packing.run(data, 0);
+    packing.finish()
+}
+
+/// Compresses data that comes in parts as zlib data.
+pub struct Packer {
+    /// The data that matches may reach back to, and what is left to do.
+    data: Vec<u8>,
+    /// What was done.
+    packing: Packing,
+    /// The checksum.
+    sum: u32,
+}
+
+impl Default for Packer {
+    fn default() -> Packer {
+        Packer {
+            data: Vec::with_capacity(4 * CHUNK),
+            packing: Packing::new(vec![0x78, 0x01]),
+            sum: 1,
         }
     }
-    write_block(&mut writer, &items, true);
-    writer.align();
-    writer.out
+}
+
+impl Packer {
+    /// Adds data.
+    pub fn write(&mut self, part: &[u8]) {
+        self.sum = adler32_from(self.sum, part);
+        self.data.extend_from_slice(part);
+        if self.data.len() - self.packing.at < CHUNK {
+            return;
+        }
+        self.packing.run(&self.data, LONGEST + 4);
+        if self.packing.at > 2 * CHUNK {
+            let old = self.packing.at - WINDOW;
+            self.data.drain(..old);
+            self.packing.forget(old);
+        }
+    }
+
+    /// Returns everything compressed.
+    pub fn finish(mut self) -> Vec<u8> {
+        self.packing.run(&self.data, 0);
+        let mut out = self.packing.finish();
+        out.extend(self.sum.to_be_bytes());
+        out
+    }
+}
+
+/// Compression that is under way.
+struct Packing {
+    /// Takes the result.
+    writer: Writer,
+    /// One more than where four bytes with a hash were seen last.
+    table: Vec<u32>,
+    /// Literals and matches that were not written yet.
+    items: Vec<u32>,
+    /// Where to go on.
+    at: usize,
+    /// How often nothing was found in a row.
+    misses: usize,
+}
+
+impl Packing {
+    /// Begins behind some bytes.
+    fn new(out: Vec<u8>) -> Packing {
+        let mut writer = Writer::default();
+        writer.out = out;
+        Packing {
+            writer,
+            table: vec![0; 1 << HASH_BITS],
+            items: Vec::with_capacity(BLOCK),
+            at: 0,
+            misses: 0,
+        }
+    }
+
+    /// Compresses all but the last bytes.
+    fn run(&mut self, data: &[u8], left: usize) {
+        let mut at = self.at;
+        while at + left < data.len() {
+            let found = longest_match(data, at, &mut self.table);
+            match found {
+                Some((distance, length)) => {
+                    self.items.push((length as u32) << 16 | distance as u32);
+                    let end = at + length;
+                    if length < 32 {
+                        for inside in (at + 1..end).step_by(2) {
+                            remember(data, inside, &mut self.table);
+                        }
+                    }
+                    at = end;
+                    self.misses = 0;
+                }
+                None => {
+                    let step = (1 + (self.misses >> 6)).min(data.len() - at);
+                    let literals = data[at..at + step].iter();
+                    self.items.extend(literals.map(|byte| u32::from(*byte)));
+                    at += step;
+                    self.misses += 1;
+                }
+            }
+            if self.items.len() >= BLOCK - 1024 {
+                write_block(&mut self.writer, &self.items, false);
+                self.items.clear();
+            }
+        }
+        self.at = at;
+    }
+
+    /// Notes that the first bytes of the data were removed.
+    fn forget(&mut self, count: usize) {
+        self.at -= count;
+        for place in &mut self.table {
+            *place = place.saturating_sub(count as u32);
+        }
+    }
+
+    /// Ends the last block and returns the result.
+    fn finish(mut self) -> Vec<u8> {
+        write_block(&mut self.writer, &self.items, true);
+        self.writer.align();
+        self.writer.out
+    }
 }
 
 /// Returns the hash of the four bytes at an offset.

@@ -230,10 +230,25 @@ impl Surface {
         image::Bitmap {
             width: self.width,
             height: self.height,
-            pixels: match self.pixels.iter().all(|pixel| pixel[3] == 255) {
+            pixels: match image::are_opaque(&self.pixels) {
                 true => self.pixels.clone(),
                 false => self.pixels.iter().map(|own| unpremultiply(*own)).collect(),
             },
+        }
+    }
+
+    /// Turns the surface into a picture.
+    pub fn into_bitmap(self) -> image::Bitmap {
+        let mut pixels = self.pixels;
+        if !image::are_opaque(&pixels) {
+            for pixel in &mut pixels {
+                *pixel = unpremultiply(*pixel);
+            }
+        }
+        image::Bitmap {
+            width: self.width,
+            height: self.height,
+            pixels,
         }
     }
 

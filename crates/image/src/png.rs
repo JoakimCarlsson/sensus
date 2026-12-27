@@ -414,22 +414,21 @@ pub fn write_png(bitmap: &Bitmap) -> Vec<u8> {
     let is_opaque = bitmap.is_opaque();
     let unit = if is_opaque { 3 } else { 4 };
     let stride = bitmap.width as usize * unit;
-    let mut raw = Vec::with_capacity((stride + 1) * bitmap.height as usize);
+    let mut packer = compress::Packer::default();
     let (mut before, mut row) = (vec![0; stride], Vec::with_capacity(stride));
-    let mut tried = vec![0; stride];
+    let (mut tried, mut raw) = (vec![0; stride], vec![0; stride + 1]);
+    let mut same = vec![0; stride + 1];
+    same[0] = 2;
     for y in 0..bitmap.height {
+        if y > 0 && bitmap.row(y) == bitmap.row(y - 1) {
+            packer.write(&same);
+            continue;
+        }
         row.clear();
         for pixel in bitmap.row(y) {
             row.extend_from_slice(&pixel[..unit]);
         }
-        if row == before {
-            raw.push(2);
-            raw.resize(raw.len() + stride, 0);
-            continue;
-        }
         let mut best = u32::MAX;
-        let from = raw.len();
-        raw.resize(from + 1 + stride, 0);
         for filter in [0u8, 1, 2, 4] {
             let cost = wide(
                 #[inline(always)]
@@ -443,10 +442,11 @@ pub fn write_png(bitmap: &Bitmap) -> Vec<u8> {
             );
             if cost < best {
                 best = cost;
-                raw[from] = filter;
-                raw[from + 1..].copy_from_slice(&tried);
+                raw[0] = filter;
+                raw[1..].copy_from_slice(&tried);
             }
         }
+        packer.write(&raw);
         std::mem::swap(&mut before, &mut row);
     }
     let mut out = MARK.to_vec();
@@ -455,7 +455,7 @@ pub fn write_png(bitmap: &Bitmap) -> Vec<u8> {
     header.extend_from_slice(&bitmap.height.to_be_bytes());
     header.extend_from_slice(&[8, if is_opaque { 2 } else { 6 }, 0, 0, 0]);
     write_part(&mut out, *b"IHDR", &header);
-    write_part(&mut out, *b"IDAT", &compress::zlib(&raw));
+    write_part(&mut out, *b"IDAT", &packer.finish());
     write_part(&mut out, *b"IEND", &[]);
     out
 }

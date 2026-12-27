@@ -19,6 +19,9 @@ Commands:
   screenshot  a PNG or JPEG picture
   render      several of these at once as JSON
   serve       an HTTP service (serve --help)
+  mcp         the browser tools for models over MCP (mcp --help)
+  agent       a prompt with the browser tools and a model (agent --help)
+  run         a saved page script without a model (run --help)
   version     print the version
   help        show this help
 
