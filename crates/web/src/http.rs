@@ -906,6 +906,7 @@ pub fn send(web: &Web, object: Obj) -> Result {
         .borrow()
         .as_ref()
         .map(|bytes| bytes.to_vec());
+    asked.is_lasting = given.keepalive;
     let with_cookies = asked.credentials == Credentials::Include;
     let is_head = asked.method == "HEAD";
     let integrity = given.integrity.clone();

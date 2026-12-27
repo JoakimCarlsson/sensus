@@ -20,6 +20,9 @@ use std::rc::Rc;
 use std::time::Duration;
 use url::{Part, Url};
 
+/// How much has to be allocated before a new page is a reason to collect.
+const DEAD_BYTES: usize = 4 << 20;
+
 /// What only windows have.
 pub struct Window {
     /// The document it shows.
@@ -247,6 +250,9 @@ impl Web {
             .globals
             .borrow_mut()
             .retain(|known| *known != old);
+        if to.frame.get().is_none() {
+            self.heap.collect_grown(DEAD_BYTES);
+        }
         (global, to.document())
     }
 
@@ -275,6 +281,7 @@ impl Web {
         self.drop_ports(global);
         self.drop_sockets(global);
         self.drop_databases(global);
+        self.stop_fetches(global);
         self.drop_services(global);
         self.drop_sources(global, false);
         self.stop_workers(Some(global));

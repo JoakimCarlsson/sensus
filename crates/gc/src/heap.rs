@@ -165,6 +165,8 @@ pub struct Heap {
     bytes: Cell<usize>,
     /// Bytes at which the next collection starts.
     threshold: Cell<usize>,
+    /// Bytes the last collection left.
+    live: Cell<usize>,
     /// Nesting depth of [`Heap::pause`].
     paused: Cell<usize>,
     /// Collections run so far.
@@ -202,6 +204,7 @@ impl Heap {
             stack_top: sys::stack_top(),
             bytes: Cell::new(0),
             threshold: Cell::new(FIRST_THRESHOLD),
+            live: Cell::new(0),
             paused: Cell::new(0),
             collections: Cell::new(0),
             roots: RefCell::default(),
@@ -407,6 +410,14 @@ impl Heap {
         }
     }
 
+    /// Collects if at least so many bytes were allocated since the last time,
+    /// for when much of them is likely to be dead.
+    pub fn collect_grown(&self, least: usize) {
+        if self.bytes.get() >= self.live.get() + least {
+            self.collect_if_allowed();
+        }
+    }
+
     /// Finds everything reachable. The rest is freed as space is needed.
     pub fn collect(&self) {
         self.paused.set(self.paused.get() + 1);
@@ -522,6 +533,7 @@ impl Heap {
             }
         }
         self.bytes.set(live);
+        self.live.set(live);
         self.threshold.set((live * 2).max(FIRST_THRESHOLD));
     }
 

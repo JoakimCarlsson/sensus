@@ -5,7 +5,8 @@
  * Usage: node tools/bench.mjs <site> <name=program>... [--rounds N] [--only LIST]
  *
  * The site is the folder `public` of https://github.com/lightpanda-io/demo.
- * It is served from this process, so nothing depends on the network. Rounds
+ * It is served from this process, with the pictures it takes from elsewhere
+ * replaced by one of its own, so nothing depends on the network. Rounds
  * take turns between the programs; medians are printed. Memory is the largest
  * sum of the proportional shares (PSS) of all processes of a program.
  */
@@ -35,10 +36,13 @@ const server = http.createServer((request, response) => {
   let path = join(site, decodeURIComponent(new URL(request.url, "http://x").pathname));
   if (existsSync(path) && statSync(path).isDirectory()) path = join(path, "index.html");
   if (!existsSync(path)) return response.writeHead(404).end();
+  const own = /\/amiibo\/.*\.json$/.test(path);
+  const text = own && readFileSync(path, "utf8").replace(/https:[^"]*/, "/campfire-commerce/images/logo.jpg");
   response.writeHead(200, {
     "Content-Type": KINDS[extname(path)] ?? "application/octet-stream",
-    "Content-Length": statSync(path).size,
+    "Content-Length": own ? Buffer.byteLength(text) : statSync(path).size,
   });
+  if (own) return response.end(text);
   createReadStream(path).pipe(response);
 });
 await new Promise((done) => server.listen(0, "127.0.0.1", done));

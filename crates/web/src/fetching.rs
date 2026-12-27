@@ -7,6 +7,7 @@ use crate::service::registry::{Answer, Asked, News, Version, open, tell};
 use crate::web::Web;
 use dom::NodeRef;
 use gc::{AnyGc, List};
+use js::object::Obj;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use url::Url;
@@ -158,6 +159,8 @@ pub struct Request {
     /// Whether it is for a document that is loaded again or that the history
     /// leads to.
     pub visit: Visit,
+    /// Whether it goes on without the window that asks.
+    pub is_lasting: bool,
 }
 
 /// Why a document is asked for.
@@ -197,6 +200,7 @@ impl Request {
             is_preflight: false,
             client: 0,
             visit: Visit::New,
+            is_lasting: false,
         }
     }
 
@@ -274,6 +278,9 @@ pub struct Flow {
     work: std::rc::Rc<dyn Fn(&Web, &[AnyGc], Piece)>,
     /// The service worker the response comes from.
     server: Option<Arc<Version>>,
+    /// The number of the window or worker that follows it, or 0 if it goes on
+    /// without that.
+    client: u32,
 }
 
 /// Reports whether an address has a port no page may use.
@@ -744,6 +751,10 @@ impl Web {
         work: impl Fn(&Web, &[AnyGc], Piece) + 'static,
     ) -> u32 {
         request.in_pieces = true;
+        let client = match request.is_lasting {
+            true => 0,
+            false => request.client,
+        };
         let number = std::rc::Rc::new(std::cell::Cell::new(0));
         let inner = number.clone();
         let begin = move |web: &Web, _: &[AnyGc], outcome: Outcome| {
@@ -769,6 +780,7 @@ impl Web {
             held: held.clone(),
             work: std::rc::Rc::new(work),
             server: None,
+            client,
         };
         let ticket = self.start(request, held, Box::new(begin), false);
         number.set(ticket);
@@ -874,6 +886,29 @@ impl Web {
         }
         if asked.is_some() || coming.is_some() {
             self.client.stop(ticket);
+        }
+    }
+
+    /// Forgets all requests of a window but those that go on without it.
+    pub fn stop_fetches(&self, global: Obj) {
+        let client = self.scope_of(global).map_or(0, |scope| scope.visitor.get());
+        if client == 0 {
+            return;
+        }
+        let mut tickets: Vec<u32> = Vec::new();
+        for (ticket, asked) in self.roots.fetches.borrow().iter() {
+            if asked.request.client == client && !asked.request.is_lasting {
+                tickets.push(*ticket);
+            }
+        }
+        for (ticket, flow) in self.roots.flows.borrow().iter() {
+            if flow.client == client && !tickets.contains(ticket) {
+                tickets.push(*ticket);
+            }
+        }
+        tickets.sort_unstable();
+        for ticket in tickets {
+            self.stop_fetch(ticket);
         }
     }
 

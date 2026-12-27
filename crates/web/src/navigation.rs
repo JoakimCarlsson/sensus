@@ -488,6 +488,7 @@ impl Web {
         let scope = self.scope_of(from).expect("the object is a window");
         let mut request = self.request(scope.document(), url, "document");
         request.mode = Mode::Navigate;
+        request.is_lasting = true;
         if is_quiet {
             request.policy = "no-referrer".to_owned();
         }
