@@ -16,7 +16,7 @@ use std::rc::Rc;
 use web::Web;
 
 /// How deep values are copied.
-const MOST_DEPTH: usize = 1000;
+const MOST_DEPTH: usize = 296;
 /// How many members a preview shows.
 const SHOWN_MEMBERS: usize = 5;
 /// How many items of a list a preview shows.
@@ -284,7 +284,7 @@ fn describe_error(web: &Web, object: Obj, class: &str) -> String {
 /// Fails when it is too deep or cannot be copied.
 pub fn copy(web: &Web, value: Value, depth: usize) -> Result<Json, Failure> {
     if depth > MOST_DEPTH {
-        return fail("Object reference chain is too long");
+        return fail("CBOR: stack limit exceeded");
     }
     if value.is_nullish() {
         return Ok(Json::Null);

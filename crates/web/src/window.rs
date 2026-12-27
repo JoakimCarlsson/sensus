@@ -650,11 +650,12 @@ pub const CLASSES: &[Class] = &[
             call("now", |web, _, _| Ok(web.now().into())),
             call("timeOrigin", |web, _, _| Ok(web.scope().origin_time.into())),
             call("timing", |web, this, _| {
-                single(web, this, "timing", Interface::named("PerformanceTiming"))
+                let interface = Interface::named("PerformanceTiming");
+                web.kept(this, "timing", || Ok(web.new_platform(interface, ())))
             }),
             call("navigation", |web, this, _| {
                 let interface = Interface::named("PerformanceNavigation");
-                single(web, this, "navigation", interface)
+                web.kept(this, "navigation", || Ok(web.new_platform(interface, ())))
             }),
         ],
     ),

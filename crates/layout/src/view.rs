@@ -1012,7 +1012,7 @@ impl View {
                     let node = if is_text {
                         let around = own.node.and_then(|text| text.parent());
                         around
-                            .filter(|node| node.as_element().is_some())
+                            .filter(|node| node.as_element().is_some() && node.shadow().is_none())
                             .or_else(|| self.element_of(fragment.id))
                     } else {
                         own.node.filter(|node| node.as_element().is_some())

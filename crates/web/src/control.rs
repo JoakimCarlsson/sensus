@@ -10,7 +10,7 @@ use crate::node::{root, unit_count};
 use crate::object::data;
 use crate::reflect::parse_double;
 use crate::web::Web;
-use dom::{NodeRef, Tree, name};
+use dom::{Atom, Namespace, NodeRef, Tree, name};
 use gc::{Marker, Trace};
 use js::object::Obj;
 use js::value::{Result, Value};
@@ -1246,6 +1246,22 @@ pub const CLASSES: &[Class] = &[
                 let found = id.and_then(|id| crate::text::by_id(root(node), &id));
                 Ok(web.wrap_or_null(found.filter(|found| found.is_html(name::datalist))))
             }),
+            both(
+                "webkitdirectory",
+                |web, this, _| {
+                    let own = attribute(web.node(this), Atom::new("webkitdirectory"));
+                    Ok(own.is_some().into())
+                },
+                |web, this, args| {
+                    let (node, local) = (web.node(this), Atom::new("webkitdirectory"));
+                    if args[0] == Value::TRUE {
+                        web.set_attribute(node, local, "");
+                    } else {
+                        web.drop_attribute(node, Namespace::None, local);
+                    }
+                    Ok(Value::UNDEFINED)
+                },
+            ),
             call("showPicker", |web, this, _| {
                 let node = web.node(this);
                 if !web.use_activation() {

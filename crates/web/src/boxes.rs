@@ -187,7 +187,7 @@ impl Web {
                 found.push(view.place(&scene, number).corners(rect));
             }
         } else if let Some(id) = view.box_of(node) {
-            for number in view.spots_of(id) {
+            for number in view.spots_of(id).chain(view.blocks_in(id)) {
                 let fragment = &view.spot(number).fragment;
                 if !matches!(fragment.shape, Shape::Block | Shape::Inline(..)) {
                     continue;
@@ -215,7 +215,12 @@ impl Web {
     /// in the outermost window, and its size.
     pub fn model_of(&self, node: NodeRef) -> Option<([Quad; 4], (f64, f64))> {
         let (scene, view) = self.view_of(node.owner())?;
-        let number = view.first_spot(node)?;
+        let Some(number) = view.first_spot(node) else {
+            let quad = crate::shapes::quad_of(&scene, &view, node)?;
+            let [_, _, width, height] = crate::shapes::rect_of(&scene, &view, node)?;
+            let quad = self.to_outer(node.owner(), quad);
+            return Some(([quad; 4], (width, height)));
+        };
         let fragment = &view.spot(number).fragment;
         let place = view.place(&scene, number);
         let whole = layout::Bounds::new(layout::Offset::default(), fragment.size);

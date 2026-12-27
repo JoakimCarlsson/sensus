@@ -69,9 +69,6 @@ partial interface ShadowRoot {
 };
 partial interface Navigator {
   readonly attribute boolean webdriver;
-};
-partial interface HTMLInputElement {
-  [CEReactions, Reflect] attribute boolean webkitdirectory;
 };`;
 
 for (const spec of [...SPECS, "extras"]) {
