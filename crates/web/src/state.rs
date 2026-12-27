@@ -1,0 +1,61 @@
+//! States of elements that selectors ask for.
+
+use crate::info::info;
+use crate::web::Web;
+use css::{Environment, State};
+use dom::{Atom, NodeRef, name};
+
+/// Answers with what the page looks like now.
+pub struct Live<'w> {
+    /// The engine.
+    pub web: &'w Web,
+}
+
+/// Reports whether an element is known to selectors as defined.
+fn is_defined(node: NodeRef) -> bool {
+    let Some(element) = node.as_element() else {
+        return false;
+    };
+    let is = info(node).map_or(Atom::EMPTY, |info| info.is.get());
+    let may_be_custom = !is.is_empty() || crate::custom::is_valid_name(element.local.as_str());
+    let is_html = element.namespace == dom::Namespace::Html;
+    !(is_html && may_be_custom)
+        || info(node).is_some_and(|info| info.custom.get() == crate::custom::CustomState::Custom)
+}
+
+impl Environment for Live<'_> {
+    fn state(&self, node: NodeRef, state: State) -> Option<bool> {
+        match state.name() {
+            "defined" => Some(is_defined(node)),
+            "checked" => {
+                let is_box = node.is_html(name::input) || node.is_html(name::option);
+                (is_box && info(node).is_some()).then(|| crate::form::is_checked(node))
+            }
+            "indeterminate" if node.is_html(name::input) => {
+                let known = info(node).is_some_and(|info| info.indeterminate.get());
+                known.then_some(true)
+            }
+            "focus" | "focus-visible" => Some(self.focused(node) == Some(node)),
+            "focus-within" => {
+                let focused = self.focused(node);
+                Some(
+                    focused
+                        .is_some_and(|focused| crate::node::contains_with_shadows(node, focused)),
+                )
+            }
+            "target" => {
+                let document = crate::document::info(node.owner())?;
+                Some(document.target.get() == Some(node))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Live<'_> {
+    /// Returns the focused element of a node's document.
+    fn focused(&self, node: NodeRef) -> Option<NodeRef> {
+        let _ = self.web;
+        crate::document::info(node.owner())?.focused.get()
+    }
+}

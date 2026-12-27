@@ -1,0 +1,203 @@
+//! Exceptions of the platform and what happens to errors nobody handles.
+
+use crate::bind::{Class, NEW, call};
+use crate::event;
+use crate::idl::Interface;
+use crate::object::data;
+use crate::web::Web;
+use gc::{Marker, Trace};
+use js::PromiseData;
+use js::object::Obj;
+use js::string::JsStr;
+use js::value::{Result, Value};
+
+/// The interface of exceptions.
+const EXCEPTION: Interface = Interface::named("DOMException");
+
+/// Names of exceptions that have a number.
+const CODES: [(&str, i32); 25] = [
+    ("IndexSizeError", 1),
+    ("HierarchyRequestError", 3),
+    ("WrongDocumentError", 4),
+    ("InvalidCharacterError", 5),
+    ("NoModificationAllowedError", 7),
+    ("NotFoundError", 8),
+    ("NotSupportedError", 9),
+    ("InUseAttributeError", 10),
+    ("InvalidStateError", 11),
+    ("SyntaxError", 12),
+    ("InvalidModificationError", 13),
+    ("NamespaceError", 14),
+    ("InvalidAccessError", 15),
+    ("TypeMismatchError", 17),
+    ("SecurityError", 18),
+    ("NetworkError", 19),
+    ("AbortError", 20),
+    ("URLMismatchError", 21),
+    ("QuotaExceededError", 22),
+    ("TimeoutError", 23),
+    ("InvalidNodeTypeError", 24),
+    ("DataCloneError", 25),
+    ("", 0),
+    ("", 0),
+    ("", 0),
+];
+
+/// The data of an exception.
+pub struct ExceptionData {
+    /// The name.
+    pub name: JsStr,
+    /// The message.
+    pub message: JsStr,
+}
+
+unsafe impl Trace for ExceptionData {
+    fn trace(&self, marker: &mut Marker) {
+        self.name.trace(marker);
+        self.message.trace(marker);
+    }
+}
+
+/// Makes an exception with a prototype.
+fn make(web: &Web, proto: Obj, name: Value, message: Value) -> Result<Obj> {
+    let exception = ExceptionData {
+        name: web.to_str(name)?,
+        message: web.to_str(message)?,
+    };
+    let title = format!("{}: {}", *exception.name, *exception.message);
+    let object = web.new_platform_with(proto, EXCEPTION, exception);
+    web.add_stack(object, &title);
+    Ok(object)
+}
+
+/// Makes an exception of the current realm.
+pub fn new_exception(web: &Web, name: &str, message: &str) -> Obj {
+    let proto = web.proto_of_interface(EXCEPTION);
+    let made = make(web, proto, web.text(name), web.text(message));
+    made.expect("both are strings")
+}
+
+/// Reports whether a value is an exception with a name.
+pub fn is_named(value: Value, name: &str) -> bool {
+    value
+        .as_object()
+        .is_some_and(|object| data::<ExceptionData>(&object).is_some_and(|data| data.name.is(name)))
+}
+
+/// Returns a part of an exception.
+fn read(web: &Web, this: Obj, part: fn(&ExceptionData) -> Value) -> Result {
+    data::<ExceptionData>(&this)
+        .map(part)
+        .ok_or_else(|| web.fail(js::vm::ErrorKind::Type, "Illegal invocation"))
+}
+
+/// The members.
+pub const CLASSES: &[Class] = &[(
+    "DOMException",
+    &[
+        call(NEW, |web, proto, args| {
+            let name = args[1];
+            make(web, proto, name, args[0]).map(Value::from)
+        }),
+        call("name", |web, this, _| {
+            read(web, this, |data| data.name.into())
+        }),
+        call("message", |web, this, _| {
+            read(web, this, |data| data.message.into())
+        }),
+        call("code", |web, this, _| {
+            read(web, this, |data| {
+                let found = CODES.iter().find(|(name, _)| data.name.is(name));
+                found.map_or(0, |(_, code)| *code).into()
+            })
+        }),
+    ],
+)];
+
+/// Describes an error for people: the message, script, line and column.
+pub fn describe(web: &Web, error: Value) -> (String, String, u32, u32) {
+    let mut message = web.show(error);
+    let mut place = (String::new(), 0, 0);
+    if let Some(object) = error.as_object() {
+        if let Some(exception) = data::<ExceptionData>(&object) {
+            message = format!("{}: {}", *exception.name, *exception.message);
+        }
+        let stack = web
+            .get(object, web.state.keys.stack)
+            .unwrap_or(Value::UNDEFINED);
+        web.take_exception();
+        if let Some(found) = place_in(&web.string(stack)) {
+            place = found;
+        }
+    }
+    (message, place.0, place.1, place.2)
+}
+
+/// Finds the first script, line and column in the text of a stack.
+fn place_in(stack: &str) -> Option<(String, u32, u32)> {
+    let line = stack
+        .lines()
+        .find(|line| line.trim_start().starts_with("at "))?;
+    let line = line.trim_start().trim_start_matches("at ");
+    let place = match line.rfind('(') {
+        Some(open) => line[open + 1..].trim_end_matches(')'),
+        None => line,
+    };
+    let (rest, column) = place.rsplit_once(':')?;
+    let (name, row) = rest.rsplit_once(':')?;
+    Some((name.to_owned(), row.parse().ok()?, column.parse().ok()?))
+}
+
+/// Tells the page about an error nobody handled, and the console if the page
+/// does not care.
+pub fn report(web: &Web, error: Value) {
+    let (message, name, line, column) = describe(web, error);
+    let text = format!("Uncaught {message}");
+    let global = web.realm().global;
+    let handled = web.scope_of(global).is_some() && {
+        let fields = [
+            ("message", web.text(&text)),
+            ("filename", web.text(&name)),
+            ("lineno", line.into()),
+            ("colno", column.into()),
+            ("error", error),
+        ];
+        let made = event::new_event(web, Interface::named("ErrorEvent"), "error", 2, &fields);
+        !event::dispatch(web, global, made)
+    };
+    if !handled {
+        web.client
+            .console("error", &format!("{text}\n    at {name}:{line}:{column}"));
+    }
+}
+
+/// Tells the page about promises that were rejected and not handled.
+pub fn report_rejections(web: &Web) {
+    let rejected = web.state.rejections.take();
+    if rejected.is_empty() {
+        return;
+    }
+    let held = rejected.iter().map(|promise| promise.erase()).collect();
+    web.queue_task(held, |web, held| {
+        for cell in held {
+            let promise: Obj = unsafe { gc::Gc::from_ptr(cell.as_ptr().cast()) };
+            let Some(state) = promise.data::<PromiseData>() else {
+                continue;
+            };
+            if state.is_handled() {
+                continue;
+            }
+            state.set_handled();
+            let error = state.result();
+            let fields = [("promise", promise.into()), ("reason", error)];
+            let interface = Interface::named("PromiseRejectionEvent");
+            let made = event::new_event(web, interface, "unhandledrejection", 2, &fields);
+            let global = web.realm().global;
+            if event::dispatch(web, global, made) {
+                let (message, ..) = describe(web, error);
+                let text = format!("Uncaught (in promise) {message}");
+                web.client.console("error", &text);
+            }
+        }
+    });
+}
