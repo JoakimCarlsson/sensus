@@ -1,5 +1,6 @@
 //! `Date`.
 
+use super::intl::Fields;
 use crate::object::{Obj, Object};
 use crate::shape::Attributes;
 use crate::value::{Kind, Result, Value};
@@ -63,7 +64,7 @@ fn make_date(day: f64, time: f64) -> f64 {
 }
 
 /// Returns a time if it is in the range dates have.
-fn clip(time: f64) -> f64 {
+pub(super) fn clip(time: f64) -> f64 {
     if time.abs() <= 8.64e15 {
         time.trunc() + 0.0
     } else {
@@ -686,6 +687,15 @@ fn to_time_string(vm: &Vm, args: &Args) -> Result {
     written(vm, args, |time| vm.time_text(time))
 }
 
+/// Writes a date as people of a language do, with some of its fields.
+fn to_locale(vm: &Vm, args: &Args, fields: Fields) -> Result {
+    let time = vm.this_time(args)?;
+    if time.is_nan() {
+        return Ok(vm.text("Invalid Date"));
+    }
+    vm.date_to_locale(time, args, fields)
+}
+
 /// `Date.prototype.toUTCString`
 fn to_utc_string(vm: &Vm, args: &Args) -> Result {
     written(vm, args, |time| {
@@ -817,6 +827,15 @@ pub(super) fn install(vm: &Vm) {
             ("setUTCSeconds", 2, set::<5, false>),
             ("setYear", 1, set_year),
             ("toDateString", 0, to_date_string),
+            ("toLocaleDateString", 0, |vm, args| {
+                to_locale(vm, args, Fields::Date)
+            }),
+            ("toLocaleString", 0, |vm, args| {
+                to_locale(vm, args, Fields::Any)
+            }),
+            ("toLocaleTimeString", 0, |vm, args| {
+                to_locale(vm, args, Fields::Time)
+            }),
             ("toISOString", 0, to_iso_string),
             ("toTemporalInstant", 0, to_instant),
             ("toJSON", 1, to_json),

@@ -1,5 +1,6 @@
 //! `Temporal.ZonedDateTime`.
 
+use super::super::intl::temporal_to_locale;
 use super::fields::{Fields, Given, HasOffset, Wanted};
 use super::instant::instant_text;
 use super::options::{Group, OffsetOption, Precision, Shows, calendar_text};
@@ -405,7 +406,7 @@ pub(super) fn install(vm: &Vm, space: Obj) {
                 Ok(vm.new_instant(this(vm, args)?.0))
             }),
             ("toJSON", 0, to_json),
-            ("toLocaleString", 0, to_json),
+            ("toLocaleString", 0, temporal_to_locale),
             ("toPlainDate", 0, |vm, args| {
                 let (date, calendar) = this_date(vm, args)?;
                 Ok(vm.new_temporal(Slot::Date(date, calendar)))

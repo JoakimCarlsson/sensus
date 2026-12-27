@@ -1,5 +1,6 @@
 //! `Temporal.PlainYearMonth` and `Temporal.PlainMonthDay`.
 
+use super::super::intl::temporal_to_locale;
 use super::fields::{Fields, Wanted};
 use super::options::{Group, Shows, calendar_text, date_text};
 use super::{Slot, date_getters, slot};
@@ -353,7 +354,7 @@ pub(super) fn install(vm: &Vm, space: Obj) {
             ("since", 1, since),
             ("subtract", 1, subtract),
             ("toJSON", 0, month_to_json),
-            ("toLocaleString", 0, month_to_json),
+            ("toLocaleString", 0, temporal_to_locale),
             ("toPlainDate", 1, month_to_date),
             ("toString", 0, month_to_string),
             ("until", 1, until),
@@ -369,7 +370,7 @@ pub(super) fn install(vm: &Vm, space: Obj) {
         &[
             ("equals", 1, day_equals),
             ("toJSON", 0, day_to_json),
-            ("toLocaleString", 0, day_to_json),
+            ("toLocaleString", 0, temporal_to_locale),
             ("toPlainDate", 1, day_to_date),
             ("toString", 0, day_to_string),
             ("with", 1, day_with),

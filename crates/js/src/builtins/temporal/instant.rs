@@ -1,5 +1,6 @@
 //! `Temporal.Instant`.
 
+use super::super::intl::temporal_to_locale;
 use super::options::{Group, Precision, date_text};
 use super::{Slot, slot};
 use crate::object::Obj;
@@ -258,7 +259,7 @@ pub(super) fn install(vm: &Vm, space: Obj) {
             ("since", 1, since),
             ("subtract", 1, subtract),
             ("toJSON", 0, to_json),
-            ("toLocaleString", 0, to_json),
+            ("toLocaleString", 0, temporal_to_locale),
             ("toString", 0, to_string),
             ("toZonedDateTimeISO", 1, to_zoned),
             ("until", 1, until),

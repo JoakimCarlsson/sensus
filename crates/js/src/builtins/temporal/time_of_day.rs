@@ -1,5 +1,6 @@
 //! `Temporal.PlainTime`.
 
+use super::super::intl::temporal_to_locale;
 use super::fields::Wanted;
 use super::options::{Group, Precision};
 use super::{Slot, slot, time_getters};
@@ -192,7 +193,7 @@ pub(super) fn install(vm: &Vm, space: Obj) {
             ("since", 1, since),
             ("subtract", 1, subtract),
             ("toJSON", 0, to_json),
-            ("toLocaleString", 0, to_json),
+            ("toLocaleString", 0, temporal_to_locale),
             ("toString", 0, to_string),
             ("until", 1, until),
             ("with", 1, with),

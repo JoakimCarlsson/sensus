@@ -2,12 +2,15 @@
 
 mod case;
 mod collator;
+mod date;
 mod locale;
 mod names;
 mod number;
 mod plural;
 mod segment;
 mod words;
+
+pub(super) use date::{Fields, temporal_to_locale};
 
 use crate::object::{Obj, Object};
 use crate::shape::Attributes;
@@ -102,7 +105,7 @@ impl Vm {
             return Ok(own);
         }
         if let Some(object) = object
-            && matches!(proto, Proto::NumberFormat)
+            && matches!(proto, Proto::NumberFormat | Proto::DateTimeFormat)
             && let Some(class) = self.class_of(proto).as_object()
             && self.has_instance(class, value)?
         {
@@ -380,6 +383,7 @@ pub(super) fn install(vm: &Vm) {
     );
     locale::install(vm, space);
     number::install(vm, space);
+    date::install(vm, space);
     plural::install(vm, space);
     collator::install(vm, space);
     words::install(vm, space);

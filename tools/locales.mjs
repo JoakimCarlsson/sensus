@@ -189,7 +189,7 @@ const calendar = (all, prefix, out) => {
     if (at) out[`${prefix}at/${length}`] = pattern(at);
   }
   each(all.dateTimeFormats?.availableFormats, (skeleton, value) => {
-    if (!/count|w|W|Q/.test(skeleton)) out[`${prefix}skeleton/${skeleton}`] = pattern(value);
+    if (!/count|w|W|Q|alt/.test(skeleton)) out[`${prefix}skeleton/${skeleton}`] = pattern(value);
   });
   if (prefix === "") {
     each(all.dateTimeFormats?.appendItems, (item, value) => (out[`append/${item}`] = plain(value)));
@@ -391,7 +391,7 @@ const tz = [];
 for (const [type, about] of Object.entries(load(`${packages}/cldr-bcp47/bcp47/timezone.json`).keyword.u.tz)) {
   if (typeof about === "object" && about._alias) tz.push(`${type}\t${about._alias}`);
 }
-texts.set("zones", tz.join("\n"));
+texts.set("zone/ids", tz.join("\n"));
 const week = shared("weekData").weekData;
 const regionsOf = (list) => Object.entries(list).filter(([region]) => !region.includes("-alt-"));
 /** Returns the number of a day of the week, Monday being 1. */

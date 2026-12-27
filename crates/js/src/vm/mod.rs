@@ -166,6 +166,7 @@ protos! {
     ZonedDateTime,
     Locale,
     NumberFormat,
+    DateTimeFormat,
     PluralRules,
     Collator,
     ListFormat,

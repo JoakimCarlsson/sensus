@@ -2,6 +2,7 @@
 //! and names, and how they sort.
 
 pub mod data;
+pub mod dates;
 pub mod decimal;
 pub mod names;
 pub mod negotiate;
