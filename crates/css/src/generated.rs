@@ -1602,14 +1602,14 @@ pub static PROPERTIES: [Definition; 510] = [
         name: "align-items",
         is_inherited: false,
         initial: "normal",
-        syntax: "normal | stretch | <baseline-position> | <overflow-position>? <self-position> | anchor-center",
+        syntax: "<overflow-position>? normal | stretch | <baseline-position> | <overflow-position>? <self-position>",
         longhands: &[],
     },
     Definition {
         name: "align-self",
         is_inherited: false,
         initial: "auto",
-        syntax: "auto | normal | stretch | <baseline-position> | <overflow-position>? <self-position> | anchor-center",
+        syntax: "auto | <overflow-position>? normal | stretch | <baseline-position> | <overflow-position>? <self-position> | anchor-center",
         longhands: &[],
     },
     Definition {
@@ -1735,14 +1735,14 @@ pub static PROPERTIES: [Definition; 510] = [
         name: "justify-items",
         is_inherited: false,
         initial: "legacy",
-        syntax: "normal | stretch | <baseline-position> | <overflow-position>? [ <self-position> | left | right ] | legacy | legacy && [ left | right | center ] | anchor-center",
+        syntax: "<overflow-position>? normal | stretch | <baseline-position> | <overflow-position>? [ <self-position> | left | right ] | legacy | legacy && [ left | right | center ]",
         longhands: &[],
     },
     Definition {
         name: "justify-self",
         is_inherited: false,
         initial: "auto",
-        syntax: "auto | normal | stretch | <baseline-position> | <overflow-position>? [ <self-position> | left | right ] | anchor-center",
+        syntax: "auto | <overflow-position>? normal | stretch | <baseline-position> | <overflow-position>? [ <self-position> | left | right ] | anchor-center",
         longhands: &[],
     },
     Definition {
@@ -4099,7 +4099,7 @@ pub static TYPES: [(&str, &str); 227] = [
         "[ <line-names>? [ <fixed-size> | <fixed-repeat> ] ]* <line-names>? <auto-repeat> [ <line-names>? [ <fixed-size> | <fixed-repeat> ] ]* <line-names>?",
     ),
     ("axis", "block | inline | x | y"),
-    ("baseline-position", "[ first | last ]? && baseline"),
+    ("baseline-position", "[ first | last ]? baseline"),
     (
         "basic-shape",
         "<basic-shape-rect> | <circle()> | <ellipse()> | <polygon()> | <path()> | <shape()>",

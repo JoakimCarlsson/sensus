@@ -927,22 +927,22 @@
     "justify-items": [
       false,
       "legacy",
-      "normal | stretch | <baseline-position> | <overflow-position>? [ <self-position> | left | right ] | legacy | legacy && [ left | right | center ] | anchor-center"
+      "<overflow-position>? normal | stretch | <baseline-position> | <overflow-position>? [ <self-position> | left | right ] | legacy | legacy && [ left | right | center ]"
     ],
     "align-items": [
       false,
       "normal",
-      "normal | stretch | <baseline-position> | <overflow-position>? <self-position> | anchor-center"
+      "<overflow-position>? normal | stretch | <baseline-position> | <overflow-position>? <self-position>"
     ],
     "align-self": [
       false,
       "auto",
-      "auto | normal | stretch | <baseline-position> | <overflow-position>? <self-position> | anchor-center"
+      "auto | <overflow-position>? normal | stretch | <baseline-position> | <overflow-position>? <self-position> | anchor-center"
     ],
     "justify-self": [
       false,
       "auto",
-      "auto | normal | stretch | <baseline-position> | <overflow-position>? [ <self-position> | left | right ] | anchor-center"
+      "auto | <overflow-position>? normal | stretch | <baseline-position> | <overflow-position>? [ <self-position> | left | right ] | anchor-center"
     ],
     "place-items": [
       false,
@@ -1224,7 +1224,7 @@
     "gradient": "<linear-gradient()> | <repeating-linear-gradient()> | <radial-gradient()> | <repeating-radial-gradient()> | <conic-gradient()> | <repeating-conic-gradient()>",
     "position-one": "left | center | right | top | bottom | x-start | x-end | y-start | y-end | <length-percentage>",
     "track-size": "<track-breadth> | minmax( <inflexible-breadth> , <track-breadth> ) | fit-content( <length-percentage [0,∞]> )",
-    "baseline-position": "[ first | last ]? && baseline",
+    "baseline-position": "[ first | last ]? baseline",
     "line-width": "<length [0,∞]> | thin | medium | thick",
     "shape-box": "<visual-box> | margin-box",
     "paint": "none | context-fill | context-stroke | <color> | <url> [ none | <color> ]?",
