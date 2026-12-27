@@ -103,7 +103,7 @@ impl Loaded {
         let read = || {
             let mut picture = image::read(&self.bytes).ok()?;
             picture.turn();
-            Some(Arc::new(Surface::from_bitmap(picture.first())))
+            Some(Arc::new(Surface::from_bitmap(picture.into_first())))
         };
         self.surface.get_or_init(read).clone()
     }

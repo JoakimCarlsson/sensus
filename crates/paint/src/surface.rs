@@ -214,14 +214,17 @@ impl Surface {
     }
 
     /// Makes a surface from a picture.
-    pub fn from_bitmap(bitmap: &image::Bitmap) -> Surface {
+    pub fn from_bitmap(bitmap: image::Bitmap) -> Surface {
+        let mut pixels = bitmap.pixels;
+        if !image::are_opaque(&pixels) {
+            for pixel in &mut pixels {
+                *pixel = premultiply(*pixel);
+            }
+        }
         Surface {
             width: bitmap.width,
             height: bitmap.height,
-            pixels: match bitmap.is_opaque() {
-                true => bitmap.pixels.clone(),
-                false => bitmap.pixels.iter().map(|own| premultiply(*own)).collect(),
-            },
+            pixels,
         }
     }
 

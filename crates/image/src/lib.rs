@@ -121,6 +121,12 @@ impl Picture {
         &self.frames[0].bitmap
     }
 
+    /// Takes the first frame.
+    pub fn into_first(mut self) -> Bitmap {
+        let first = self.frames.swap_remove(0).bitmap;
+        Arc::try_unwrap(first).unwrap_or_else(|shared| (*shared).clone())
+    }
+
     /// Returns the size.
     pub fn size(&self) -> (u32, u32) {
         (self.first().width, self.first().height)

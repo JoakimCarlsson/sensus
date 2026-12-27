@@ -232,7 +232,8 @@ impl Kept {
         }
         let entry = self.pictures.entry(key).or_insert_with(|| {
             let picture = image::read(data).ok();
-            let surface = picture.map(|picture| Arc::new(Surface::from_bitmap(picture.first())));
+            let surface =
+                picture.map(|picture| Arc::new(Surface::from_bitmap(picture.into_first())));
             (Arc::clone(face), surface)
         });
         entry.1.clone()

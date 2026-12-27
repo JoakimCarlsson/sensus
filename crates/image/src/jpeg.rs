@@ -77,6 +77,19 @@ impl Bits<'_> {
     /// Reads ahead until there are enough bits. Behind a mark there are zeros.
     #[inline]
     fn fill(&mut self) {
+        if let Some(ahead) = self.data.get(self.at..self.at + 8) {
+            let word = u64::from_be_bytes(ahead.try_into().unwrap_or_default());
+            let is_full =
+                (!word).wrapping_sub(0x0101_0101_0101_0101) & word & 0x8080_8080_8080_8080;
+            if is_full == 0 {
+                let bytes = (64 - self.count) / 8;
+                let kept = !0u64 << (64 - bytes * 8);
+                self.held |= (word & kept) >> self.count;
+                self.at += bytes as usize;
+                self.count += bytes * 8;
+                return;
+            }
+        }
         while self.count <= 56 {
             let byte = match self.data.get(self.at) {
                 Some(0xff) => match self.data.get(self.at + 1) {
@@ -193,14 +206,30 @@ struct Part {
     width: usize,
     /// Rows of blocks that show something.
     height: usize,
-    /// The coefficients of all blocks.
+    /// The coefficients of all blocks, or of those in a row of units if there is
+    /// one pass only.
     blocks: Vec<[i16; 64]>,
+    /// The samples, as far as the only pass came.
+    samples: Vec<u8>,
     /// The first coefficient of the block before.
     before: i32,
     /// The code of the first coefficients in this pass.
     first: usize,
     /// The code of the others.
     rest: usize,
+}
+
+impl Part {
+    /// Turns the coefficients of rows of blocks into samples and forgets them.
+    fn flush(&mut self, row: usize, table: &[u16; 64]) {
+        let stride = self.stride * 8;
+        let Some(out) = self.samples.get_mut(row * 8 * stride..) else {
+            return;
+        };
+        let count = self.blocks.len().min(out.len() / 64);
+        transform(&self.blocks[..count], table, out, stride);
+        self.blocks.fill([0; 64]);
+    }
 }
 
 /// A file while it is read.
@@ -420,7 +449,15 @@ impl Reader {
                 rows,
                 width: (self.width * own.0).div_ceil(across).div_ceil(8),
                 height: (self.height * own.1).div_ceil(down).div_ceil(8),
-                blocks: vec![[0; 64]; stride * rows],
+                blocks: vec![[0; 64]; stride * if is_progressive { rows } else { own.1 }],
+                samples: vec![
+                    128;
+                    if is_progressive {
+                        0
+                    } else {
+                        stride * rows * 64
+                    }
+                ],
                 before: 0,
                 first: 0,
                 rest: 0,
@@ -475,6 +512,7 @@ impl Reader {
         };
         let mut run = 0;
         let units = across * down;
+        let mut reached = 0;
         for unit in 0..units {
             if self.interval > 0 && unit > 0 && unit % self.interval == 0 {
                 bits.restart();
@@ -485,8 +523,13 @@ impl Reader {
                 break;
             }
             let (x, y) = (unit % across, unit / across);
+            reached = y;
+            if !self.is_progressive && x == 0 && y > 0 {
+                self.flush(&chosen, y - 1);
+            }
+            let from = if self.is_progressive { y } else { 0 };
             if let [only] = chosen[..] {
-                let at = y * self.parts[only].stride + x;
+                let at = from * self.parts[only].stride + x;
                 self.block(only, at, &mut bits, pass, &mut run)?;
                 continue;
             }
@@ -495,13 +538,25 @@ impl Reader {
                 let (stride, across, down) = (part.stride, part.across, part.down);
                 for row in 0..down {
                     for column in 0..across {
-                        let at = (y * down + row) * stride + x * across + column;
+                        let at = (from * down + row) * stride + x * across + column;
                         self.block(*number, at, &mut bits, pass, &mut run)?;
                     }
                 }
             }
         }
+        if !self.is_progressive {
+            self.flush(&chosen, reached);
+        }
         Ok(bits.at)
+    }
+
+    /// Turns the coefficients of a row of units into samples.
+    fn flush(&mut self, chosen: &[usize], y: usize) {
+        for number in chosen {
+            let part = &mut self.parts[*number];
+            let row = if chosen.len() == 1 { y } else { y * part.down };
+            part.flush(row, &self.tables[part.table]);
+        }
     }
 
     /// Reads the coefficients of a block that a pass has.
@@ -572,14 +627,14 @@ impl Reader {
         let down = self.parts.iter().map(|part| part.down).max().unwrap_or(1);
         let mut planes = Vec::new();
         for part in &mut self.parts {
-            let plane = Plane::new(part, &self.tables[part.table]);
-            let width = (self.width * part.across).div_ceil(across);
-            let height = (self.height * part.down).div_ceil(down);
-            planes.push(plane.widened(
-                (width, height),
-                (across / part.across, down / part.down),
-                (across % part.across == 0, down % part.down == 0),
-                (self.width, self.height),
+            planes.push(Plane::new(
+                part,
+                &self.tables[part.table],
+                (
+                    (self.width * part.across).div_ceil(across),
+                    (self.height * part.down).div_ceil(down),
+                ),
+                (across, down),
             ));
         }
         let is_plain = match self.adobe {
@@ -590,8 +645,12 @@ impl Reader {
                 !self.is_jfif && ids == *b"RGB"
             }
         };
+        let mut lines = vec![vec![0; self.width]; planes.len()];
         for (y, row) in out.pixels.chunks_exact_mut(self.width).enumerate() {
-            let line = |at: usize| &planes[at][y * self.width..(y + 1) * self.width];
+            for (plane, line) in planes.iter_mut().zip(&mut lines) {
+                plane.read(y, self.height, line);
+            }
+            let line = |at: usize| &lines[at][..];
             let first = line(0);
             if planes.len() == 1 {
                 for (place, gray) in row.iter_mut().zip(first) {
@@ -701,76 +760,91 @@ struct Plane {
     stride: usize,
     /// The samples.
     samples: Vec<u8>,
+    /// How many of them show something, across and down.
+    size: (usize, usize),
+    /// For how many pixels a sample stands, across and down.
+    share: (usize, usize),
+    /// Whether samples that stand for two pixels are mixed with neighbors.
+    is_mixed: bool,
+    /// Sums of samples of two rows.
+    sums: Vec<u16>,
 }
 
 impl Plane {
-    /// Turns the blocks of a color into samples.
-    fn new(part: &mut Part, table: &[u16; 64]) -> Plane {
+    /// Turns what was read of a color into samples. `most` is how many blocks a
+    /// color can have in a unit.
+    fn new(
+        part: &mut Part,
+        table: &[u16; 64],
+        size: (usize, usize),
+        most: (usize, usize),
+    ) -> Plane {
         let stride = part.stride * 8;
-        let mut samples = vec![0; stride * part.rows * 8];
-        let blocks = std::mem::take(&mut part.blocks);
-        transform(&blocks, table, &mut samples, stride);
-        Plane { stride, samples }
+        let mut samples = std::mem::take(&mut part.samples);
+        if samples.is_empty() {
+            samples = vec![0; stride * part.rows * 8];
+            transform(&part.blocks, table, &mut samples, stride);
+            part.blocks = Vec::new();
+        }
+        let is_whole = most.0 % part.across == 0 && most.1 % part.down == 0;
+        Plane {
+            stride,
+            samples,
+            size,
+            share: (most.0 / part.across, most.1 / part.down),
+            is_mixed: is_whole && size.0 > 2,
+            sums: vec![0; size.0],
+        }
     }
 
-    /// Returns the samples for every pixel. Those that stand for two pixels
-    /// across or down are mixed with their neighbors.
-    fn widened(
-        self,
-        (width, height): (usize, usize),
-        (across, down): (usize, usize),
-        (is_whole_across, is_whole_down): (bool, bool),
-        (to_width, to_height): (usize, usize),
-    ) -> Vec<u8> {
-        let mut out = vec![0; to_width * to_height];
+    /// Writes the samples for the pixels of a row, of which there are `rows`.
+    /// Those that stand for two pixels across or down are mixed with their
+    /// neighbors.
+    fn read(&mut self, y: usize, rows: usize, line: &mut [u8]) {
+        let (width, height) = self.size;
         let row = |y: usize| &self.samples[y * self.stride..y * self.stride + width];
-        let is_mixed = is_whole_across && is_whole_down && width > 2;
-        if is_mixed && (across, down) == (2, 1) {
-            for (y, line) in out.chunks_exact_mut(to_width).enumerate() {
-                let sums = row(y).iter().map(|sample| u16::from(*sample));
-                mix_across(&sums.collect::<Vec<_>>(), line, 1, (1, 2), 2);
+        let far = |near: usize| match y % 2 {
+            0 => near.saturating_sub(1),
+            _ => (near + 1).min(height - 1),
+        };
+        let sums = &mut self.sums;
+        match self.share {
+            (1, 1) if width == line.len() && height == rows => line.copy_from_slice(row(y)),
+            (2, 1) if self.is_mixed => {
+                for (sum, sample) in sums.iter_mut().zip(row(y)) {
+                    *sum = u16::from(*sample);
+                }
+                mix_across(sums, line, 1, (1, 2), 2);
             }
-        } else if is_mixed && (across, down) == (2, 2) {
-            let mut sums = vec![0; width];
-            for (y, line) in out.chunks_exact_mut(to_width).enumerate() {
+            (2, 2) if self.is_mixed => {
                 let near = y / 2;
-                let far = if y % 2 == 0 {
-                    near.saturating_sub(1)
-                } else {
-                    (near + 1).min(height - 1)
-                };
                 wide(
                     #[inline(always)]
                     || {
-                        let pairs = row(near).iter().zip(row(far));
+                        let pairs = row(near).iter().zip(row(far(near)));
                         for (sum, (near, far)) in sums.iter_mut().zip(pairs) {
                             *sum = u16::from(*near) * 3 + u16::from(*far);
                         }
-                        mix_across(&sums, line, 4, (8, 7), 4);
+                        mix_across(sums, line, 4, (8, 7), 4);
                     },
                 );
             }
-        } else if is_mixed && (across, down) == (1, 2) {
-            for (y, line) in out.chunks_exact_mut(to_width).enumerate() {
+            (1, 2) if self.is_mixed => {
                 let near = y / 2;
-                let (far, bias) = if y % 2 == 0 {
-                    (near.saturating_sub(1), 1)
-                } else {
-                    ((near + 1).min(height - 1), 2)
-                };
-                for (place, (near, far)) in line.iter_mut().zip(row(near).iter().zip(row(far))) {
+                let bias = 1 + (y % 2) as u32;
+                let pairs = row(near).iter().zip(row(far(near)));
+                for (place, (near, far)) in line.iter_mut().zip(pairs) {
                     *place = ((u32::from(*near) * 3 + u32::from(*far) + bias) >> 2) as u8;
                 }
             }
-        } else {
-            for (y, line) in out.chunks_exact_mut(to_width).enumerate() {
-                let own = row((y * height / to_height).min(height - 1));
+            _ => {
+                let own = row((y * height / rows).min(height - 1));
+                let count = line.len();
                 for (x, place) in line.iter_mut().enumerate() {
-                    *place = own[(x * width.max(1) / to_width).min(width - 1)];
+                    *place = own[(x * width.max(1) / count).min(width - 1)];
                 }
             }
         }
-        out
     }
 }
 
