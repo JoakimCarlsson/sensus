@@ -11,6 +11,7 @@ pub mod coding;
 pub mod collection;
 pub mod control;
 pub mod convert;
+pub mod cssom;
 pub mod custom;
 pub mod dialog;
 pub mod document;
@@ -44,6 +45,7 @@ pub mod script;
 pub mod select;
 pub mod shadow;
 pub mod shared;
+pub mod sheets;
 pub mod state;
 pub mod storage;
 pub mod streams;
@@ -90,6 +92,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     http::CLASSES,
     xhr::CLASSES,
     shadow::CLASSES,
+    cssom::CLASSES,
     custom::CLASSES,
     observer::CLASSES,
     range::CLASSES,

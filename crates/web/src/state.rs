@@ -2,8 +2,10 @@
 
 use crate::info::info;
 use crate::web::Web;
+use css::block::LazyBlock;
 use css::{Environment, State};
 use dom::{Atom, NodeRef, name};
+use std::rc::Rc;
 
 /// Answers with what the page looks like now.
 pub struct Live<'w> {
@@ -53,6 +55,23 @@ impl Environment for Live<'_> {
             }
             _ => None,
         }
+    }
+
+    fn address(&self, node: NodeRef, text: &str) -> String {
+        let url = self.web.resolve_url(node.owner(), text.trim());
+        url.map_or_else(|| text.trim().to_owned(), |url| url.to_string())
+    }
+
+    fn slot(&self, node: NodeRef) -> Option<NodeRef> {
+        if self.web.has_shadows.get() {
+            crate::shadow::assigned_slot(node)
+        } else {
+            None
+        }
+    }
+
+    fn inline(&self, node: NodeRef) -> Option<Rc<LazyBlock>> {
+        self.web.inline_block(node)
     }
 }
 

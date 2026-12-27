@@ -1,13 +1,62 @@
 //! What the platform knows about elements beyond their attributes.
 
 use crate::custom::{CustomState, Definition, Reaction};
+use crate::sheets::Owned;
 use crate::web::Web;
+use css::block::LazyBlock;
 use dom::{Atom, NodeRef};
 use gc::{Gc, Marker, Trace};
 use js::object::Obj;
 use js::value::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::rc::Rc;
+
+thread_local! {
+    static VERSION: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Returns a number that grows whenever a state of an element changes that
+/// selectors can ask for.
+pub fn version() -> u64 {
+    VERSION.get()
+}
+
+/// Says that such a state changed.
+pub fn bump() {
+    VERSION.set(VERSION.get() + 1);
+}
+
+/// A state of an element that selectors can ask for.
+#[derive(Default)]
+pub struct Noted<T>(Cell<T>);
+
+impl<T: Copy + PartialEq> Noted<T> {
+    /// Keeps a first value.
+    pub fn new(value: T) -> Noted<T> {
+        Noted(Cell::new(value))
+    }
+
+    /// Returns the value.
+    #[inline]
+    pub fn get(&self) -> T {
+        self.0.get()
+    }
+
+    /// Changes the value.
+    pub fn set(&self, value: T) {
+        self.replace(value);
+    }
+
+    /// Changes the value and returns the one before.
+    pub fn replace(&self, value: T) -> T {
+        let before = self.0.replace(value);
+        if before != value {
+            bump();
+        }
+        before
+    }
+}
 
 /// The part of a text control that is selected.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -24,7 +73,7 @@ pub struct Selected {
 #[derive(Default)]
 pub struct ElementInfo {
     /// Whether it is a custom element.
-    pub custom: Cell<CustomState>,
+    pub custom: Noted<CustomState>,
     /// What defines the custom element.
     pub definition: Cell<Option<Gc<Definition>>>,
     /// The name given with `is`.
@@ -43,13 +92,13 @@ pub struct ElementInfo {
     pub value: RefCell<Option<String>>,
     /// Whether a box is checked or an option selected once it is not as the
     /// attribute says.
-    pub checked: Cell<Option<bool>>,
+    pub checked: Noted<Option<bool>>,
     /// The number of the last time a form was sent.
     pub sending: Cell<u32>,
     /// Whether the user or a program changed that.
     pub is_dirty: Cell<bool>,
     /// Whether a box is neither checked nor unchecked.
-    pub indeterminate: Cell<bool>,
+    pub indeterminate: Noted<bool>,
     /// The selected part of a text control.
     pub selected: Cell<Selected>,
     /// Whether the user changed the value.
@@ -63,9 +112,9 @@ pub struct ElementInfo {
     /// The secret of the element for policies.
     pub nonce: RefCell<Option<String>>,
     /// Whether a dialog blocks the rest of the page.
-    pub is_modal: Cell<bool>,
+    pub is_modal: Noted<bool>,
     /// Whether a popover is shown.
-    pub is_popover_open: Cell<bool>,
+    pub is_popover_open: Noted<bool>,
     /// The element that had the focus before a dialog or popover.
     pub focus_before: Cell<Option<NodeRef>>,
     /// How many `toggle` events wait.
@@ -92,6 +141,20 @@ pub struct ElementInfo {
     pub scroll: Cell<(f64, f64)>,
     /// How often the content of the element was asked for.
     pub ticket: Cell<u32>,
+    /// The style sheet of the element.
+    pub sheet: RefCell<Option<Rc<Owned>>>,
+    /// The object that stands for it.
+    pub sheet_object: Cell<Option<Obj>>,
+    /// How many parts of it are being loaded.
+    pub sheet_wait: Cell<u32>,
+    /// Whether one of them is missing.
+    pub has_failed: Cell<bool>,
+    /// Whether scripts wait for it.
+    pub holds_scripts: Cell<bool>,
+    /// Whether a program chose the sheet among others.
+    pub is_chosen: Cell<bool>,
+    /// The declarations in the `style` attribute.
+    pub style: RefCell<Option<Rc<LazyBlock>>>,
 }
 
 unsafe impl Trace for ElementInfo {
@@ -110,6 +173,7 @@ unsafe impl Trace for ElementInfo {
         self.focus_before.trace(marker);
         self.submission.trace(marker);
         self.files.trace(marker);
+        self.sheet_object.trace(marker);
     }
 }
 

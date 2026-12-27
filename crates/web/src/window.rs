@@ -585,11 +585,17 @@ pub const CLASSES: &[Class] = &[
                 single(web, this, "customElements", interface)
             }),
             call("postMessage", crate::port::post_to_window),
-            call("innerWidth", |_, _, _| Ok(Value::int(1280))),
-            call("innerHeight", |_, _, _| Ok(Value::int(720))),
+            call("innerWidth", |web, this, _| {
+                Ok(web.device_for(Some(this)).width.into())
+            }),
+            call("innerHeight", |web, this, _| {
+                Ok(web.device_for(Some(this)).height.into())
+            }),
             call("outerWidth", |_, _, _| Ok(Value::int(1280))),
             call("outerHeight", |_, _, _| Ok(Value::int(720))),
-            call("devicePixelRatio", |_, _, _| Ok(Value::int(1))),
+            call("devicePixelRatio", |web, _, _| {
+                Ok(web.device.get().ratio.into())
+            }),
         ],
     ),
     (

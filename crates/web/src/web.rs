@@ -58,6 +58,8 @@ pub struct Scope {
     pub callbacks: crate::frame::Callbacks,
     /// What it measured.
     pub timeline: crate::timing::Timeline,
+    /// The media queries it asked about.
+    pub queries: RefCell<Vec<Obj>>,
 }
 
 unsafe impl Trace for Scope {
@@ -70,6 +72,7 @@ unsafe impl Trace for Scope {
         self.strangers.borrow().trace(marker);
         self.callbacks.trace(marker);
         self.timeline.trace(marker);
+        self.queries.borrow().trace(marker);
     }
 }
 
@@ -244,6 +247,10 @@ pub struct Web {
     pub is_frame_due: Cell<bool>,
     /// When the engine was made.
     pub started: Instant,
+    /// What pages are shown on.
+    pub device: Cell<css::media::Device>,
+    /// Whether a `style` attribute is written from its declarations.
+    pub is_writing_style: Cell<bool>,
 }
 
 impl Deref for Web {
@@ -287,6 +294,8 @@ impl Web {
             import_maps: RefCell::default(),
             is_frame_due: Cell::new(false),
             started: Instant::now(),
+            device: Cell::default(),
+            is_writing_style: Cell::new(false),
         });
         let this: *const Web = &*web;
         web.extra.set(this.cast());
@@ -334,6 +343,7 @@ impl Web {
                     strangers: RefCell::default(),
                     callbacks: crate::frame::Callbacks::default(),
                     timeline: crate::timing::Timeline::default(),
+                    queries: RefCell::default(),
                 },
             };
             js::object::Object::with(self, Kind::Host, shape, platform)

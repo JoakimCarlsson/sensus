@@ -21,6 +21,8 @@ impl Web {
             self.prepare_script(node);
         } else if node.is_html(name::iframe) || node.is_html(name::frame) {
             self.load_frame(node);
+        } else {
+            self.update_sheet(node);
         }
     }
 
@@ -33,6 +35,8 @@ impl Web {
         }
         if node.is_html(name::iframe) || node.is_html(name::frame) {
             self.unload_frame(node);
+        } else {
+            self.update_sheet(node);
         }
     }
 
@@ -45,6 +49,9 @@ impl Web {
         }
         if crate::script::is_script(parent) && is_connected(parent) && parent.first().is_some() {
             self.prepare_script(parent);
+        }
+        if !parent.is_html(name::link) {
+            self.update_sheet(parent);
         }
     }
 
@@ -66,6 +73,26 @@ impl Web {
                 .retain(|(known, _)| *known != local);
         }
         match local {
+            name::style => {
+                if let Some(info) = info(node)
+                    && !self.is_writing_style.get()
+                {
+                    info.style.take();
+                }
+            }
+            name::rel | name::href | name::disabled if node.is_html(name::link) => {
+                self.update_sheet(node);
+            }
+            name::type_ if !node.is_html(name::input) => self.update_sheet(node),
+            name::media => {
+                if let Some(owned) = crate::sheets::owned(node) {
+                    *owned.sheet.media.borrow_mut() =
+                        css::media::MediaList::parse(new.unwrap_or(""));
+                    self.sheets_changed(node.owner());
+                } else {
+                    self.update_sheet(node);
+                }
+            }
             name::slot if self.has_shadows.get() => self.slot_wish_changed(node, old),
             name::name if node.is_html(name::slot) && self.has_shadows.get() => {
                 let top = crate::node::root(node);

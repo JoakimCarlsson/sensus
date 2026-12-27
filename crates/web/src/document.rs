@@ -6,8 +6,10 @@ use crate::element::{is_element_name, split_name};
 use crate::event;
 use crate::exotic::Rules;
 use crate::idl::Interface;
+use crate::info::Noted;
 use crate::node::root;
 use crate::object::data;
+use crate::sheets::Looks;
 use crate::web::Web;
 use dom::{Atom, Attribute, Document, Kind, Mode, Namespace, Node, NodeRef, Quirks, Tree, name};
 use gc::{Gc, Marker, Trace};
@@ -15,6 +17,7 @@ use html::Parser;
 use js::object::Obj;
 use js::value::{Result, Value};
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use url::Url;
 
 /// How far a document is loaded.
@@ -48,9 +51,9 @@ pub struct DocumentInfo {
     /// The script that runs.
     pub current_script: Cell<Option<NodeRef>>,
     /// The element with the focus.
-    pub focused: Cell<Option<NodeRef>>,
+    pub focused: Noted<Option<NodeRef>>,
     /// The element the address points at.
-    pub target: Cell<Option<NodeRef>>,
+    pub target: Noted<Option<NodeRef>>,
     /// What reads its source.
     pub parser: RefCell<Option<Parser>>,
     /// What reads its source if that is XML.
@@ -93,14 +96,21 @@ pub struct DocumentInfo {
     pub status: Cell<u16>,
     /// What addresses are relative to if its own does not help.
     pub fallback: RefCell<Option<Url>>,
+    /// The styles of its elements.
+    pub looks: RefCell<Option<Rc<Looks>>>,
+    /// How many style sheets scripts wait for.
+    pub sheets_waiting: Cell<u32>,
+    /// The script that waits for them, if it needs nothing else.
+    pub held_script: Cell<Option<NodeRef>>,
 }
 
 unsafe impl Trace for DocumentInfo {
     fn trace(&self, marker: &mut Marker) {
         self.global.trace(marker);
         self.current_script.trace(marker);
-        self.focused.trace(marker);
-        self.target.trace(marker);
+        self.focused.get().trace(marker);
+        self.target.get().trace(marker);
+        self.held_script.trace(marker);
         if let Some(parser) = &*self.parser.borrow() {
             parser.trace(marker);
         }
@@ -146,8 +156,8 @@ impl Web {
             is_xml: Cell::new(false),
             ready: Cell::new(Ready::Complete),
             current_script: Cell::new(None),
-            focused: Cell::new(None),
-            target: Cell::new(None),
+            focused: Noted::new(None),
+            target: Noted::new(None),
             parser: RefCell::default(),
             xml: RefCell::default(),
             writing: Cell::new(0),
@@ -169,6 +179,9 @@ impl Web {
             is_hidden: Cell::new(false),
             status: Cell::new(200),
             fallback: RefCell::default(),
+            looks: RefCell::default(),
+            sheets_waiting: Cell::new(0),
+            held_script: Cell::new(None),
         };
         let made = self.heap.alloc(made);
         document_of(document).info.set(Some(made.erase()));

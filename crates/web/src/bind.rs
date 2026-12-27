@@ -250,6 +250,9 @@ fn resolve_all(vm: &Vm, object: Obj) {
         for name in iterate::NAMES.iter().chain(&[NEW]) {
             store(name);
         }
+        for name in crate::cssom::names(data.interface) {
+            store(name);
+        }
         let keys = &vm.state.keys;
         for key in [keys.iterator, keys.async_iterator, keys.unscopables] {
             resolve(vm, object, key);
@@ -519,6 +522,9 @@ impl Web {
                 let class = self.class_in(scope, interface);
                 self.put(target, key, class.into(), Attributes::HIDDEN);
             }
+            return;
+        }
+        if !is_static && crate::cssom::resolve(self, target, interface, name, key) {
             return;
         }
         for member in interface.members_named(name) {

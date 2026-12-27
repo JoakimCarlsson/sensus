@@ -108,6 +108,16 @@ pub fn is_loose(web: &Web, node: NodeRef) -> bool {
     !own.is_started.get() && !own.is_parsed.get()
 }
 
+/// Reports whether a script of the parser runs right away, once the style
+/// sheets before it are there.
+fn waits_for_sheets(node: NodeRef) -> bool {
+    let has_src = node.as_element().is_some_and(|element| {
+        element.has_attribute(name::src)
+            || element.namespace == dom::Namespace::Svg && element.has_attribute(name::href)
+    });
+    !has_src && kind_of(node) == Some(Kind::Classic)
+}
+
 /// Returns the kind of script an element holds, if it is one.
 fn kind_of(node: NodeRef) -> Option<Kind> {
     const TYPES: [&str; 16] = [
@@ -234,6 +244,11 @@ impl Web {
                     if self.is_idle() {
                         self.checkpoint();
                     }
+                    if info.sheets_waiting.get() > 0 && waits_for_sheets(node) {
+                        info.held_script.set(Some(node));
+                        info.is_blocked.set(true);
+                        return;
+                    }
                     self.run_parsed(document, node);
                 }
                 Step::Done => {
@@ -243,6 +258,36 @@ impl Web {
                     return;
                 }
             }
+        }
+    }
+
+    /// Runs what waited for style sheets.
+    pub fn sheets_arrived(&self, document: NodeRef) {
+        let info = info(document).expect("the document has data");
+        if info.sheets_waiting.get() > 0 {
+            return;
+        }
+        if let Some(node) = info.held_script.take() {
+            info.is_blocked.set(false);
+            self.run_parsed(document, node);
+            self.checkpoint();
+            self.parse_on(document);
+            return;
+        }
+        let ready = {
+            let blocking = info.blocking.borrow();
+            blocking.as_ref().and_then(|pending| {
+                let source = pending.source.borrow().clone();
+                (!matches!(source, Source::Waiting)).then_some((pending.node, source))
+            })
+        };
+        if let Some((node, source)) = ready {
+            self.script_arrived(node, source);
+        } else if info.parser.borrow().is_none()
+            && info.xml.borrow().is_none()
+            && info.ready.get() == Ready::Interactive
+        {
+            self.run_deferred(document);
         }
     }
 
@@ -345,6 +390,9 @@ impl Web {
     /// Runs the next deferred script, or tells the document that all ran.
     fn run_deferred(&self, document: NodeRef) {
         let info = info(document).expect("the document has data");
+        if info.sheets_waiting.get() > 0 {
+            return;
+        }
         loop {
             let ready = {
                 let deferred = info.deferred.borrow();
@@ -526,6 +574,12 @@ impl Web {
         let info = info(document).expect("the document has data");
         let is_mine = |pending: &Pending| pending.node == node;
         let is_blocking = info.blocking.borrow().as_ref().is_some_and(is_mine);
+        if is_blocking && info.sheets_waiting.get() > 0 {
+            if let Some(pending) = &*info.blocking.borrow() {
+                *pending.source.borrow_mut() = source;
+            }
+            return;
+        }
         if is_blocking {
             let pending = info.blocking.borrow_mut().take().expect("it is there");
             *pending.source.borrow_mut() = source;

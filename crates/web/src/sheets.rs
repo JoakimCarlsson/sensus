@@ -1,0 +1,506 @@
+//! Style sheets of documents: where they come from, loading them, and the
+//! styles of elements.
+
+use crate::document::info;
+use crate::event;
+use crate::fetching::{Outcome, Tainting};
+use crate::form::attribute;
+use crate::node::{is_connected, root};
+use crate::state::Live;
+use crate::web::Web;
+use css::block::{Block, LazyBlock, Source};
+use css::cascade::{PseudoKey, Styles};
+use css::media::{Device, MediaList};
+use css::sheet::{Rule, RuleKind, Sheet};
+use css::style::Style;
+use dom::{NodeRef, Quirks, Tree, name};
+use encoding::Encoding;
+use gc::Gc;
+use js::object::Obj;
+use std::cell::Cell;
+use std::rc::Rc;
+use url::Url;
+
+/// The style sheet of an element.
+pub struct Owned {
+    /// The sheet.
+    pub sheet: Rc<Sheet>,
+    /// The address it was loaded from.
+    pub href: Option<String>,
+    /// The title.
+    pub title: String,
+    /// Whether programs may read its rules.
+    pub is_clean: bool,
+}
+
+/// The styles of a document and when they were worked out.
+#[derive(Default)]
+pub struct Looks {
+    /// The styles.
+    pub styles: Styles,
+    /// The version of the document they are for.
+    version: Cell<u64>,
+    /// The version of states that are not in the document.
+    states: Cell<u64>,
+    /// Whether the rules have to be collected again.
+    is_stale: Cell<bool>,
+}
+
+/// Reports whether an element is a style sheet in its own text.
+fn is_style(node: NodeRef) -> bool {
+    node.as_element().is_some_and(|element| {
+        element.local == name::style
+            && matches!(
+                element.namespace,
+                dom::Namespace::Html | dom::Namespace::Svg
+            )
+    })
+}
+
+/// Returns the words of the `rel` attribute that matter: whether there is a
+/// style sheet and whether it is only offered.
+fn sheet_words(node: NodeRef) -> (bool, bool) {
+    let words = attribute(node, name::rel)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mut words = words.split_ascii_whitespace();
+    let has = |wanted: &str| words.clone().any(|word| word == wanted);
+    let found = (has("stylesheet"), has("alternate"));
+    words.next();
+    found
+}
+
+/// Returns the encoding a sheet declares at its start.
+fn declared_encoding(bytes: &[u8]) -> Option<Encoding> {
+    let rest = bytes.strip_prefix(b"@charset \"")?;
+    let end = rest.iter().take(100).position(|byte| *byte == b'"')?;
+    if rest.get(end + 1) != Some(&b';') {
+        return None;
+    }
+    let found = Encoding::for_label(std::str::from_utf8(&rest[..end]).ok()?)?;
+    let is_wide = found == Encoding::UTF_16LE || found == Encoding::UTF_16BE;
+    Some(if is_wide { Encoding::UTF_8 } else { found })
+}
+
+/// Returns the elements and processing instructions of a tree that have a
+/// style sheet.
+pub fn owners_in(top: NodeRef) -> Vec<NodeRef> {
+    top.descendants()
+        .filter(|node| owned(*node).is_some())
+        .collect()
+}
+
+/// Returns the style sheet of an element.
+pub fn owned(node: NodeRef) -> Option<Rc<Owned>> {
+    let info = crate::info::info(node)?;
+    let owned = info.sheet.borrow().clone();
+    owned
+}
+
+impl Web {
+    /// Returns the size of the frame a window is in, or nothing if it is in
+    /// none.
+    pub fn frame_size(&self, _global: Obj) -> Option<(f64, f64)> {
+        None
+    }
+
+    /// Says that the rules of a document changed.
+    pub fn sheets_changed(&self, document: NodeRef) {
+        if let Some(info) = info(document)
+            && let Some(looks) = &*info.looks.borrow()
+        {
+            looks.is_stale.set(true);
+        }
+        crate::info::bump();
+    }
+
+    /// Returns what the page is shown on.
+    pub fn device_for(&self, global: Option<Obj>) -> Device {
+        let mut device = self.device.get();
+        if let Some(size) = global.and_then(|global| self.frame_size(global)) {
+            (device.width, device.height) = size;
+        }
+        device
+    }
+
+    /// Returns the styles of a document, with its rules as they are now.
+    pub fn looks(&self, document: NodeRef) -> Rc<Looks> {
+        let info = info(document).expect("the document has data");
+        let known = info.looks.borrow().clone();
+        let looks = known.unwrap_or_else(|| {
+            let made = Rc::new(Looks::default());
+            made.is_stale.set(true);
+            *info.looks.borrow_mut() = Some(made.clone());
+            made
+        });
+        let version = crate::document::document_of(document).version.get();
+        let states = crate::info::version();
+        let device = self.device_for(info.global.get());
+        let has_new_device = looks.styles.device.get() != device;
+        if has_new_device {
+            looks.styles.device.set(device);
+            if looks.styles.depends_on_device() {
+                looks.is_stale.set(true);
+            }
+        }
+        if looks.is_stale.replace(false) {
+            looks.styles.clear_rules();
+            self.collect_rules(document, &looks.styles);
+        } else if has_new_device || looks.version.get() != version || looks.states.get() != states {
+            looks.styles.clear();
+        }
+        looks.version.set(version);
+        looks.states.set(states);
+        looks
+    }
+
+    /// Collects the rules of a document and its shadow trees.
+    fn collect_rules(&self, document: NodeRef, styles: &Styles) {
+        let mut tops = vec![document];
+        if self.has_shadows.get() {
+            let nodes = crate::node::with_shadows(document);
+            tops.extend(nodes.filter(|node| node.as_shadow().is_some()));
+        }
+        for top in tops {
+            let owned = owners_in(top).into_iter().filter_map(owned);
+            let mut sheets: Vec<Rc<Sheet>> = owned.map(|owned| owned.sheet.clone()).collect();
+            sheets.extend(self.adopted_sheets(top));
+            if !sheets.is_empty() {
+                styles.set_sheets(top, &sheets);
+            }
+        }
+    }
+
+    /// Returns the style of an element that is shown.
+    pub fn style_of(&self, node: NodeRef) -> Rc<Style> {
+        let looks = self.looks(node.owner());
+        looks.styles.style(node, &Live { web: self })
+    }
+
+    /// Returns the style of a pseudo-element, if rules are for it.
+    pub fn pseudo_style(&self, node: NodeRef, key: PseudoKey) -> Option<Rc<Style>> {
+        let looks = self.looks(node.owner());
+        looks.styles.pseudo(node, key, &Live { web: self })
+    }
+
+    /// Returns the declarations in the `style` attribute.
+    pub fn inline_block(&self, node: NodeRef) -> Option<Rc<LazyBlock>> {
+        let text = attribute(node, name::style)?;
+        let own = self.info(node);
+        if let Some(block) = &*own.style.borrow() {
+            return Some(block.clone());
+        }
+        let base = self.base_url(node.owner()).to_string();
+        let context = css::parse::Context {
+            base: &base,
+            is_quirky: is_quirky(node.owner()),
+        };
+        let block: Rc<LazyBlock> = Rc::new(Block::parse(&css::preprocess(&text), context).into());
+        *own.style.borrow_mut() = Some(block.clone());
+        Some(block)
+    }
+
+    /// Follows an element that may have a style sheet: when it came, left or
+    /// changed.
+    pub fn update_sheet(&self, node: NodeRef) {
+        let is_link = node.is_html(name::link);
+        if !is_link && !is_style(node) {
+            return;
+        }
+        let document = node.owner();
+        let had_sheet = crate::info::info(node).is_some_and(|own| own.sheet.borrow().is_some());
+        if !is_connected(node) && !had_sheet {
+            return;
+        }
+        let own = self.info(node);
+        own.ticket.set(own.ticket.get() + 1);
+        if own.sheet_wait.replace(0) > 0 {
+            self.release_sheet(node);
+        }
+        if own.sheet.take().is_some() {
+            own.sheet_object.set(None);
+            self.sheets_changed(document);
+        }
+        if !is_connected(node) || info(document).is_none_or(|info| info.global.get().is_none()) {
+            return;
+        }
+        if is_link {
+            self.load_link(node);
+            return;
+        }
+        let kind = attribute(node, name::type_).unwrap_or_default();
+        if !kind.is_empty() && !kind.eq_ignore_ascii_case("text/css") {
+            return;
+        }
+        let source = Source {
+            text: css::preprocess(&crate::form::own_text(node)).into_owned(),
+            base: self.base_url(document).to_string(),
+            is_quirky: is_quirky(document),
+        };
+        let sheet = Sheet::parse(source);
+        self.hold_sheet(node, false);
+        self.own_sheet(node, sheet, None, true);
+        let ticket = own.ticket.get();
+        self.queue_task(vec![node.erase()], move |web, held| {
+            let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
+            web.sheet_part_done(node, ticket, true);
+        });
+    }
+
+    /// Loads the style sheet of a `link`.
+    fn load_link(&self, node: NodeRef) {
+        let document = node.owner();
+        let (is_sheet, is_alternate) = sheet_words(node);
+        let href = attribute(node, name::href).unwrap_or_default();
+        let kind = attribute(node, name::type_).unwrap_or_default();
+        let is_css = kind.is_empty() || kind.trim().eq_ignore_ascii_case("text/css");
+        let is_off = attribute(node, name::disabled).is_some();
+        if !is_sheet || href.is_empty() || !is_css || is_off {
+            return;
+        }
+        let own = self.info(node);
+        let ticket = own.ticket.get();
+        let Some(url) = self.resolve_url(document, &href) else {
+            self.queue_task(vec![node.erase()], |web, held| {
+                let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
+                event::fire_at(web, node, "error", 0);
+            });
+            return;
+        };
+        let media = MediaList::parse(&attribute(node, name::media).unwrap_or_default());
+        let is_used = media.matches(&self.device_for(self.global_for(document)));
+        self.hold_sheet(node, is_used && !is_alternate);
+        let shared = attribute(node, name::crossorigin);
+        let mut request = self
+            .request(document, url, "style")
+            .shared_with(shared.as_deref());
+        let policy = attribute(node, name::referrerpolicy)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if crate::fetching::is_policy(&policy) {
+            request.policy = policy;
+        }
+        let integrity = attribute(node, name::integrity).unwrap_or_default();
+        let fallback = attribute(node, name::charset).and_then(|label| Encoding::for_label(&label));
+        self.fetch(request, vec![node.erase()], move |web, held, outcome| {
+            let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
+            if web.info(node).ticket.get() != ticket {
+                return;
+            }
+            let outcome = outcome.and_then(|response| {
+                if crate::integrity::is_intact(&integrity, &response.body) {
+                    Ok(response)
+                } else {
+                    Err("the content is not what was expected".to_owned())
+                }
+            });
+            let found = web.read_sheet(node.owner(), outcome, fallback);
+            let is_there = found.is_some();
+            if let Some((sheet, url, is_clean)) = found {
+                web.own_sheet(node, sheet, Some(url), is_clean);
+            }
+            web.sheet_part_done(node, ticket, is_there);
+        });
+    }
+
+    /// Reads a style sheet that was loaded. Returns it with its address and
+    /// whether programs may read it.
+    fn read_sheet(
+        &self,
+        document: NodeRef,
+        outcome: Outcome,
+        fallback: Option<Encoding>,
+    ) -> Option<(Rc<Sheet>, String, bool)> {
+        let response = outcome.ok()?;
+        let is_quirky = is_quirky(document);
+        let is_css = response
+            .mime()
+            .is_some_and(|mime| mime.essence == "text/css");
+        let is_local = response.url.scheme() == "file" || response.url.scheme() == "data";
+        let is_basic = response.tainting == Tainting::Basic;
+        let has_none = response.header("content-type").is_none();
+        if !(is_css || is_quirky && is_basic || has_none && is_local)
+            || !(response.is_ok() || is_local)
+        {
+            return None;
+        }
+        let kind = response.header("content-type").unwrap_or("").to_owned();
+        let own = info(document).and_then(|info| Encoding::for_label(info.encoding.get()));
+        let encoding = declared_encoding(&response.body)
+            .or(fallback)
+            .or(own)
+            .unwrap_or(Encoding::UTF_8);
+        let text = crate::script::decode(&response.body, &kind, encoding);
+        let source = Source {
+            text: css::preprocess(&text).into_owned(),
+            base: response.url.to_string(),
+            is_quirky,
+        };
+        let is_clean = response.tainting != Tainting::Opaque;
+        Some((Sheet::parse(source), response.url.to_string(), is_clean))
+    }
+
+    /// Gives an element its style sheet and loads those it brings in.
+    fn own_sheet(&self, node: NodeRef, sheet: Rc<Sheet>, href: Option<String>, is_clean: bool) {
+        let own = self.info(node);
+        let document = node.owner();
+        let is_shown = root(node) == document;
+        let title = attribute(node, name::title)
+            .filter(|_| is_shown)
+            .unwrap_or_default();
+        *sheet.media.borrow_mut() =
+            MediaList::parse(&attribute(node, name::media).unwrap_or_default());
+        if !title.is_empty() {
+            let (_, is_alternate) = sheet_words(node);
+            let mut others = owners_in(document).into_iter().filter_map(owned);
+            let is_other = others.any(|other| {
+                !other.title.is_empty() && other.title != title && !other.sheet.is_disabled.get()
+            });
+            let is_chosen = own.is_chosen.get();
+            sheet
+                .is_disabled
+                .set(!is_chosen && (is_other || node.is_html(name::link) && is_alternate));
+        }
+        *own.sheet.borrow_mut() = Some(Rc::new(Owned {
+            sheet: sheet.clone(),
+            href,
+            title,
+            is_clean,
+        }));
+        self.sheets_changed(document);
+        self.load_imports(node, &sheet, 0);
+    }
+
+    /// Loads the sheets that rules of a sheet bring in.
+    pub fn load_imports(&self, node: NodeRef, sheet: &Rc<Sheet>, depth: u32) {
+        let own = self.info(node);
+        let ticket = own.ticket.get();
+        let document = node.owner();
+        let rules = sheet.rules.borrow().clone();
+        for rule in rules {
+            let RuleKind::Import(import) = &rule.kind else {
+                continue;
+            };
+            let is_there = import.sheet.borrow().is_some();
+            let is_unsupported = import.supports.as_ref().is_some_and(|(_, holds)| !holds);
+            let url = Url::parse(&import.address, None);
+            let (Some(url), false, false, true) = (url, is_there, is_unsupported, depth < 16)
+            else {
+                continue;
+            };
+            if own.sheet_wait.get() == 0 {
+                self.hold_sheet(node, true);
+            } else {
+                own.sheet_wait.set(own.sheet_wait.get() + 1);
+                self.hold_scripts(node);
+            }
+            let mut request = self.request(document, url, "style");
+            if let Some(base) = Url::parse(&sheet.source.borrow().base, None) {
+                request.referrer = Some(base);
+            }
+            self.fetch(request, vec![node.erase()], move |web, held, outcome| {
+                let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
+                if web.info(node).ticket.get() != ticket {
+                    return;
+                }
+                let found = web.read_sheet(node.owner(), outcome, None);
+                let is_there = found.is_some();
+                if let Some((sheet, _, _)) = found
+                    && let RuleKind::Import(import) = &rule.kind
+                {
+                    *import.sheet.borrow_mut() = Some(sheet.clone());
+                    web.sheets_changed(node.owner());
+                    web.load_imports(node, &sheet, depth + 1);
+                }
+                web.sheet_part_done(node, ticket, is_there);
+            });
+        }
+    }
+
+    /// Notes that a sheet is being loaded, which scripts may have to wait for.
+    fn hold_sheet(&self, node: NodeRef, holds_scripts: bool) {
+        let own = self.info(node);
+        own.sheet_wait.set(own.sheet_wait.get() + 1);
+        own.has_failed.set(false);
+        self.hold_load(node.owner());
+        if holds_scripts {
+            self.hold_scripts(node);
+        }
+    }
+
+    /// Makes scripts of the parser wait for the sheet of an element.
+    fn hold_scripts(&self, node: NodeRef) {
+        let own = self.info(node);
+        let Some(info) = info(node.owner()) else {
+            return;
+        };
+        let is_parsing = info.parser.borrow().is_some() || info.xml.borrow().is_some();
+        if is_parsing && !own.holds_scripts.replace(true) {
+            info.sheets_waiting.set(info.sheets_waiting.get() + 1);
+        }
+    }
+
+    /// Follows a part of a sheet that was loaded or could not be.
+    fn sheet_part_done(&self, node: NodeRef, ticket: u32, is_there: bool) {
+        let own = self.info(node);
+        if own.ticket.get() != ticket || own.sheet_wait.get() == 0 {
+            return;
+        }
+        if !is_there {
+            own.has_failed.set(true);
+        }
+        own.sheet_wait.set(own.sheet_wait.get() - 1);
+        if own.sheet_wait.get() > 0 {
+            return;
+        }
+        let name = if own.has_failed.get() {
+            "error"
+        } else {
+            "load"
+        };
+        event::fire_at(self, node, name, 0);
+        self.release_sheet(node);
+    }
+
+    /// Lets what waited for the sheet of an element go on.
+    fn release_sheet(&self, node: NodeRef) {
+        let document = node.owner();
+        let own = self.info(node);
+        if own.holds_scripts.replace(false)
+            && let Some(info) = info(document)
+        {
+            let left = info.sheets_waiting.get().saturating_sub(1);
+            info.sheets_waiting.set(left);
+            if left == 0 {
+                self.queue_task(vec![document.erase()], |web, held| {
+                    let document: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
+                    web.sheets_arrived(document);
+                });
+            }
+        }
+        self.release_load(document);
+    }
+
+    /// Shows or hides the sheet of an element.
+    pub fn choose_sheet(&self, node: NodeRef, is_disabled: bool) {
+        if let Some(owned) = owned(node) {
+            owned.sheet.is_disabled.set(is_disabled);
+            self.sheets_changed(node.owner());
+        }
+    }
+}
+
+/// Reports whether a document is as old browsers showed it.
+pub fn is_quirky(document: NodeRef) -> bool {
+    document
+        .as_document()
+        .is_some_and(|document| document.quirks.get() == Quirks::Yes)
+}
+
+/// Calls a function with a rule and all those inside of it.
+pub fn each_rule(rule: &Rc<Rule>, visit: &mut dyn FnMut(&Rc<Rule>)) {
+    visit(rule);
+    for inner in rule.rules.borrow().iter() {
+        each_rule(inner, visit);
+    }
+}

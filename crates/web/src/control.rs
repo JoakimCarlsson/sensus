@@ -403,6 +403,7 @@ pub fn set_value(web: &Web, node: NodeRef, value: &str) -> Result<()> {
     let before = value_of(node);
     let own = web.info(node);
     *own.value.borrow_mut() = Some(value.to_owned());
+    crate::info::bump();
     let now = value_of(node);
     if now != before {
         let end = unit_count(&now);

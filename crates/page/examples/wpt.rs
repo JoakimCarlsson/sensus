@@ -78,7 +78,11 @@ fn run_one(path: &str) {
     };
     let is_done = Arc::new(AtomicBool::new(false));
     let page = Page::new(settings(is_done.clone()));
-    let url = Url::parse(&format!("{host}{path}"), None).expect("the address is valid");
+    let text = match std::fs::canonicalize(path) {
+        Ok(file) => format!("file://{}", file.display()),
+        Err(_) => format!("{host}{path}"),
+    };
+    let url = Url::parse(&text, None).expect("the address is valid");
     page.navigate(url);
     page.run(LIMIT, |_| is_done.load(Ordering::Relaxed));
     let _ = std::io::stdout().flush();
