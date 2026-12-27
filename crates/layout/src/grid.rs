@@ -4,7 +4,7 @@ use crate::align::{self, Placement, Spread};
 use crate::engine::{Builder, Engine, Range, Space, length, size_names};
 use crate::flex::gap;
 use crate::fragment::{Edge, Extra, Fragment, Rules};
-use crate::geometry::{Axes, Len, Logical};
+use crate::geometry::{Axes, Bounds, Len, Logical};
 use crate::tree::{BoxId, flag};
 use css::style::Style;
 use css::value::Value;
@@ -158,6 +158,29 @@ impl Tracks {
         let start = self.starts[span.start];
         let last = span.end - 1;
         (start, self.starts[last] + self.sizes[last] - start)
+    }
+
+    /// Returns the start and size between two lines, or up to an edge of the
+    /// box where there is no line.
+    fn between(&self, lines: LinePair, box_edges: (Len, Len)) -> (Len, Len) {
+        let end_of = |at: usize| Some(*self.starts.get(at)? + *self.sizes.get(at)?);
+        let first = |line: i32| {
+            let line = line as usize;
+            let own = self.starts.get(line).copied();
+            own.or_else(|| end_of(line.checked_sub(1)?))
+        };
+        let last = |line: i32| {
+            let line = line as usize;
+            let own = line.checked_sub(1).and_then(end_of);
+            own.or_else(|| self.starts.get(line).copied())
+        };
+        let from = lines
+            .0
+            .map_or(box_edges.0, |at| first(at).unwrap_or_default());
+        let to = lines
+            .1
+            .map_or(box_edges.1, |at| last(at).unwrap_or_default());
+        (from, (to - from).or_zero())
     }
 }
 
@@ -381,6 +404,9 @@ struct Lines<'a> {
     count: i32,
 }
 
+/// The first and last line around something, where there are any.
+type LinePair = (Option<i32>, Option<i32>);
+
 /// A line an item asks for.
 #[derive(Clone, Copy, PartialEq)]
 enum Asked {
@@ -512,6 +538,19 @@ impl Lines<'_> {
             }
             (Asked::Span(count), _) | (Asked::Auto, Asked::Span(count)) => Place::Free(count),
             _ => Place::Free(1),
+        }
+    }
+
+    /// Finds the lines something that is placed is between. Nothing stands for
+    /// the edge of the box.
+    fn edges(&self, start: &Value, end: &Value) -> LinePair {
+        let asked = (self.read(start, true), self.read(end, false));
+        match (asked, self.place(start, end)) {
+            ((Asked::Line(start), Asked::Line(end)), _) if start == end => (Some(start), None),
+            ((Asked::Line(start), Asked::Auto), _) => (Some(start), None),
+            ((Asked::Auto, Asked::Line(end)), _) => (None, Some(end)),
+            (_, Place::Fixed(start, end)) => (Some(start), Some(end)),
+            (_, Place::Free(_)) => (None, None),
         }
     }
 }
@@ -1131,12 +1170,22 @@ fn size_tracks(
     sized.into_iter().map(|track| track.base).collect()
 }
 
+/// Something placed that is in a grid, with the lines it is between.
+struct PlacedOut {
+    /// Its box.
+    id: BoxId,
+    /// The lines between columns.
+    columns: LinePair,
+    /// The lines between rows.
+    rows: LinePair,
+}
+
 /// The rows and columns of a grid with its items.
 struct Plan {
     /// The items.
     items: Vec<Item>,
     /// What is placed further out.
-    outs: Vec<BoxId>,
+    outs: Vec<PlacedOut>,
     /// The columns.
     columns: Vec<Track>,
     /// The rows.
@@ -1227,6 +1276,32 @@ impl Engine<'_> {
                 id: *id,
                 rows: rows.start as usize..rows.end as usize,
                 columns: columns.start as usize..columns.end as usize,
+            })
+            .collect();
+        let real = |(start, end): LinePair, before: i32, count: i32| {
+            let real = |line: Option<i32>| {
+                line.map(|line| line + before)
+                    .filter(|line| (0..=count).contains(line))
+            };
+            (real(start), real(end))
+        };
+        let outs = outs
+            .into_iter()
+            .map(|id| {
+                let own = self.style(id);
+                let rows = row_lines.edges(
+                    own.get(Property::GRID_ROW_START),
+                    own.get(Property::GRID_ROW_END),
+                );
+                let columns = column_lines.edges(
+                    own.get(Property::GRID_COLUMN_START),
+                    own.get(Property::GRID_COLUMN_END),
+                );
+                PlacedOut {
+                    id,
+                    columns: real(columns, before.1, count.1),
+                    rows: real(rows, before.0, count.0),
+                }
             })
             .collect();
         let fill = |template: &Template,
@@ -1640,22 +1715,52 @@ impl Engine<'_> {
             }
             builder.add(at, fragment);
         }
-        for child in &plan.outs {
-            let places = self.item_places(id, *child);
+        let outer = axes.physical(Logical::new(inline, block));
+        let padding = frame.padding;
+        let (before, after) = if axes.is_reversed {
+            (padding.right, padding.left)
+        } else {
+            (padding.left, padding.right)
+        };
+        for out in &plan.outs {
+            let is_holder = self.tree.holder(out.id) == id;
+            let ((from, own_width), (top, own_height)) = if is_holder {
+                (
+                    columns.between(out.columns, (-before, width + after)),
+                    rows.between(out.rows, (-padding.start, inner + padding.end)),
+                )
+            } else {
+                ((Len::ZERO, width), (Len::ZERO, inner))
+            };
+            let from = if axes.is_reversed {
+                width - from - own_width
+            } else {
+                from
+            };
+            let places = self.item_places(id, out.id);
+            let is_turned = self.axes(out.id).is_reversed != axes.is_reversed;
             let two = Len(2);
             let none = (Some(Len::ZERO), Some(Len::ZERO));
             let is_left = Some(!axes.is_reversed);
-            let along = place_in(places.inline, two, Len::ZERO, none, false, is_left);
+            let along = place_in(places.inline, two, Len::ZERO, none, is_turned, is_left);
             let down = place_in(places.block, two, Len::ZERO, none, false, None);
             let pick = |own: Len, whole: Len, is_turned: bool| match (own.0, is_turned) {
                 (1, _) => (whole.half(), Edge::Center),
                 (0, false) | (2, true) => (Len::ZERO, Edge::Start),
                 _ => (whole, Edge::End),
             };
-            let along = pick(along, width, axes.is_reversed);
-            let down = pick(down, inner, false);
-            let at = Logical::new(left + along.0, start + down.0);
-            builder.add_out(*child, at, Logical::new(along.1, down.1));
+            let along = pick(along, own_width, axes.is_reversed);
+            let down = pick(down, own_height, false);
+            let corner = Logical::new(left + from, start + top);
+            let at = Logical::new(corner.inline + along.0, corner.block + down.0);
+            let edges = Logical::new(along.1, down.1);
+            if is_holder {
+                let size = axes.physical(Logical::new(own_width, own_height));
+                let area = Bounds::new(axes.offset(corner, size, outer), size);
+                builder.add_out_in(out.id, at, edges, area);
+            } else {
+                builder.add_out(out.id, at, edges);
+            }
         }
         let turn = |at: Len, size: Len| {
             if axes.is_reversed {

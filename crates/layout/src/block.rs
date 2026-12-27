@@ -1,6 +1,7 @@
 //! Blocks below each other, with margins that share their space and boxes that
 //! float beside them.
 
+use crate::align::{self, Placement};
 use crate::engine::{Builder, Engine, Frame, INSETS, Pages, Space, length, size_names};
 use crate::fragment::{Child, Edge, Fragment};
 use crate::geometry::{Axes, Bounds, Len, Logical, Offset, Sides, Size};
@@ -726,6 +727,45 @@ impl Engine<'_> {
         flow.cursor = line - margin;
     }
 
+    /// Returns where a block says it is along the lines of the block around it,
+    /// if it does not fill them.
+    pub fn self_justify(&self, id: BoxId) -> Option<Placement> {
+        let own = &self.tree[id];
+        let around = &self.tree[own.parent];
+        if own.is(flag::ANONYMOUS | flag::OUT) || !matches!(around.kind, Kind::Block) {
+            return None;
+        }
+        let names = (Property::JUSTIFY_SELF, Property::JUSTIFY_ITEMS);
+        let place = align::of_item(&own.style, &around.style, names);
+        let is_plain = matches!(place.word, Word::AUTO | Word::NORMAL | Word::STRETCH);
+        (!is_plain).then_some(place)
+    }
+
+    /// Returns how far a block is moved along the lines around it because of
+    /// where it says it is.
+    fn justified(&self, child: BoxId, axes: Axes, place: Placement, free: Len) -> Len {
+        if place.is_safe == Some(true) && free < Len::ZERO {
+            return if axes.is_reversed { free } else { Len::ZERO };
+        }
+        let own = self.axes(child);
+        let is_own_reversed = if own.is_parallel(axes) {
+            own.is_reversed
+        } else {
+            axes.is_reversed
+        };
+        let at_right = match place.word {
+            Word::CENTER => return free.half(),
+            Word::END | Word::FLEX_END => !axes.is_reversed,
+            Word::SELF_START => is_own_reversed,
+            Word::SELF_END => !is_own_reversed,
+            Word::LEFT => false,
+            Word::RIGHT => true,
+            Word::BASELINE => place.is_last != axes.is_reversed,
+            _ => axes.is_reversed,
+        };
+        if at_right { free } else { Len::ZERO }
+    }
+
     /// Returns the left side of a box in a room, and the room that is left.
     fn left_in(&self, id: BoxId, child: BoxId, width: Len, from: Len, to: Len, base: Len) -> Len {
         let axes = self.axes(id);
@@ -757,6 +797,9 @@ impl Engine<'_> {
                     }
             }
             (Some(left), Some(_)) => {
+                if let Some(place) = self.self_justify(child) {
+                    return from + left + self.justified(child, axes, place, free);
+                }
                 let shift = match self.style(id).word(Property::TEXT_ALIGN) {
                     Word::WEBKIT_CENTER => free.or_zero().half(),
                     Word::WEBKIT_RIGHT => free.or_zero(),
@@ -1002,7 +1045,7 @@ impl Engine<'_> {
         while let Some(out) = open.pop() {
             let holder = self.tree.holder(out.id);
             let area = if holder == id {
-                self.out_area(out.id, fragment)
+                out.area.unwrap_or_else(|| fragment.padding_box())
             } else if has_lines && self.tree[holder].is_inline_box() {
                 let mut found = None;
                 find_inline(fragment, holder, Offset::default(), &mut found);
@@ -1027,11 +1070,6 @@ impl Engine<'_> {
         }
         let _ = space;
         fragment.outs = kept;
-    }
-
-    /// Returns the rectangle something that is placed is in.
-    fn out_area(&self, _child: BoxId, fragment: &Fragment) -> Bounds {
-        fragment.padding_box()
     }
 
     /// Lays out something that is placed in a rectangle.
@@ -1090,103 +1128,132 @@ impl Engine<'_> {
             } else {
                 Property::JUSTIFY_SELF
             };
-            let value = style.get(property);
-            let words = value.items().iter().filter_map(Value::word);
-            let mut words = words.filter(|word| !matches!(*word, Word::SAFE | Word::UNSAFE));
-            words.next().unwrap_or(Word::AUTO)
+            align::read(style.get(property))
         };
-        let is_plain = |word: Word| matches!(word, Word::AUTO | Word::NORMAL | Word::STRETCH);
         let (align_x, align_y) = (align(true), align(false));
         let (align_inline, align_block) = if axes.is_vertical {
-            (align_y, align_x)
+            (align_y.word, align_x.word)
         } else {
-            (align_x, align_y)
+            (align_x.word, align_y.word)
         };
-        let is_apart =
-            own.is_replaced() || own.control.is_some() && !matches!(own.kind, Kind::Block);
-        let stretches_inline =
-            stretches_inline && !is_apart && is_plain(align_inline) && own.control.is_none();
+        let is_apart = own.is_replaced() || own.control.is_some();
+        let fills = |word: Word| {
+            word == Word::STRETCH || matches!(word, Word::AUTO | Word::NORMAL) && !is_apart
+        };
+        let stretches_inline = stretches_inline && fills(align_inline);
         let mut space = Space::of(logical_room.inline, Some(logical_room.block));
         space.percent = Logical::new(Some(whole_size.inline), Some(whole_size.block));
         space.base = Some(base);
         space.is_tight = !stretches_inline;
         space.is_definite = true;
-        let (_, (size_name, ..)) = size_names(axes);
-        let is_open = style.get(size_name).is(Word::AUTO);
-        if stretches_block
-            && is_open
-            && !is_apart
-            && own.control.is_none()
-            && is_plain(align_block)
-            && self.asked_ratio(id).is_none()
-            && !matches!(own.kind, Kind::Table)
+        let ((inline_name, ..), (block_name, ..)) = size_names(axes);
+        let frame = self.frame(id, space.base);
+        let margins = axes.edges(&margin);
+        if stretches_inline
+            && align_inline == Word::STRETCH
+            && style.get(inline_name).is(Word::AUTO)
         {
-            let frame = self.frame(id, space.base);
-            let margins = axes.edges(&margin);
+            let inline = (logical_room.inline - margins.inline()).max(frame.inline());
+            let (min, max) = self.inline_limits(id, &space, &frame, inline);
+            space.fixed.inline = Some(max.map_or(inline, |max| inline.min(max)).max(min));
+        }
+        let is_table = matches!(own.kind, Kind::Table);
+        let has_ratio = self.asked_ratio(id).is_some();
+        if stretches_block
+            && style.get(block_name).is(Word::AUTO)
+            && fills(align_block)
+            && (align_block == Word::STRETCH || !has_ratio && !is_table)
+        {
             let block = (logical_room.block - margins.block()).max(frame.block());
             let (min, max) = self.block_limits(id, &space, &frame, block);
             space.fixed.block = Some(max.map_or(block, |max| block.min(max)).max(min));
         }
         let fragment = self.layout(id, &space);
         let size = fragment.size;
-        let solve = |first: usize,
-                     last: usize,
-                     size: Len,
-                     spot: Len,
-                     edge: Edge,
-                     is_reversed: bool,
-                     align: Word| {
-            let all = whole(first);
-            match (inset[first], inset[last]) {
-                (None, None) => match edge {
-                    Edge::Start => spot + margin[first],
-                    Edge::End => spot - size - margin[last],
-                    Edge::Center => spot - (size + margin[first] + margin[last]).half(),
-                },
-                (Some(one), None) => one + margin[first],
-                (None, Some(other)) => all - other - margin[last] - size,
-                (Some(one), Some(other)) => {
-                    let free = all - one - other - size - margin[first] - margin[last];
-                    let start = one + margin[first];
-                    match (given[first], given[last]) {
-                        (None, None) if free >= Len::ZERO => start + free.half(),
-                        (None, None) if is_reversed => start + free,
-                        (None, None) => start,
-                        (None, Some(_)) => start + free,
-                        (Some(_), None) => start,
-                        _ => match align {
-                            Word::CENTER => start + free.half(),
-                            Word::END | Word::FLEX_END | Word::SELF_END => {
-                                if is_reversed {
-                                    start
-                                } else {
-                                    start + free
-                                }
-                            }
-                            Word::RIGHT => start + free,
-                            Word::LEFT => start,
-                            _ if is_reversed => start + free,
-                            _ => start,
-                        },
-                    }
-                }
-            }
-        };
         let holder_axes = Axes::of(self.style(holder));
-        let reversed_x = if holder_axes.is_vertical {
-            holder_axes.is_flipped
-        } else {
-            holder_axes.is_reversed
+        let solve = |is_x: bool, size: Len, spot: Len, edge: Edge, align: Placement| {
+            let (first, last) = if is_x { (3, 1) } else { (0, 2) };
+            let is_reversed = is_reversed_on(holder_axes, is_x);
+            let all = whole(first);
+            let (one, other) = match (inset[first], inset[last]) {
+                (None, None) => {
+                    return match edge {
+                        Edge::Start => spot + margin[first],
+                        Edge::End => spot - size - margin[last],
+                        Edge::Center => {
+                            spot - (size + margin[first] + margin[last]).half() + margin[first]
+                        }
+                    };
+                }
+                (Some(one), None) => return one + margin[first],
+                (None, Some(other)) => return all - other - margin[last] - size,
+                (Some(one), Some(other)) => (one, other),
+            };
+            let outer = size + margin[first] + margin[last];
+            let free = all - one - other - outer;
+            let start = one + margin[first];
+            match (given[first], given[last]) {
+                (None, None) if free >= Len::ZERO => return start + free.half(),
+                (None, None) if is_reversed => return start + free,
+                (None, None) | (Some(_), None) => return start,
+                (None, Some(_)) => return start + free,
+                _ => {}
+            }
+            let is_own_reversed = is_reversed_on(axes, is_x);
+            let is_forced = align.is_safe == Some(true) && free < Len::ZERO;
+            let at_end = match align.word {
+                _ if is_forced => is_reversed,
+                Word::CENTER => {
+                    return start + kept(free.half(), free, (one, other), align, is_reversed);
+                }
+                Word::END | Word::FLEX_END => !is_reversed,
+                Word::SELF_START => is_own_reversed,
+                Word::SELF_END => !is_own_reversed,
+                Word::BASELINE => align.is_last != is_reversed,
+                Word::LEFT if is_x => false,
+                Word::RIGHT if is_x => true,
+                _ => is_reversed,
+            };
+            let shift = if at_end { free } else { Len::ZERO };
+            if is_forced || matches!(align.word, Word::AUTO | Word::NORMAL | Word::STRETCH) {
+                return start + shift;
+            }
+            start + kept(shift, free, (one, other), align, is_reversed)
         };
-        let reversed_y =
-            holder_axes.is_vertical && (holder_axes.is_reversed != holder_axes.is_rising);
-        let x = solve(3, 1, size.width, spot.x, edges.inline, reversed_x, align_x);
-        let y = solve(0, 2, size.height, spot.y, edges.block, reversed_y, align_y);
+        let x = solve(true, size.width, spot.x, edges.inline, align_x);
+        let y = solve(false, size.height, spot.y, edges.block, align_y);
         Child {
             at: area.at + Offset::new(x, y),
             moved: Offset::default(),
             fragment,
         }
+    }
+}
+
+/// Reports whether the first edge is at the right, or at the bottom, for some
+/// direction of lines.
+fn is_reversed_on(axes: Axes, is_x: bool) -> bool {
+    match (axes.is_vertical, is_x) {
+        (true, true) => axes.is_flipped,
+        (false, true) => axes.is_reversed,
+        (true, false) => axes.is_reversed != axes.is_rising,
+        (false, false) => false,
+    }
+}
+
+/// Returns how far something that is aligned is moved so that it does not stick
+/// out of the box around it more than it must. `free` is the room that is left
+/// between `insets`.
+fn kept(shift: Len, free: Len, insets: (Len, Len), align: Placement, is_reversed: bool) -> Len {
+    if align.is_safe == Some(false) || free >= Len::ZERO {
+        return shift;
+    }
+    let least = Len::ZERO.min(-insets.0);
+    let most = free + insets.1.max(Len::ZERO);
+    if is_reversed {
+        shift.max(least).min(most)
+    } else {
+        shift.min(most).max(least)
     }
 }
 

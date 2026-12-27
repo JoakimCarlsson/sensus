@@ -286,6 +286,7 @@ dependencies = [
  "css",
  "dom",
  "encoding",
+ "font",
  "gc",
  "html",
  "image",

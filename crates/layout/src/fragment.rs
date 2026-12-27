@@ -134,6 +134,9 @@ pub struct Out {
     pub edges: Logical<Edge>,
     /// How the lines around it run.
     pub axes: Axes,
+    /// The part of the box it is in that it is placed in, if that is not all of
+    /// it. Only the box that notes it may use this.
+    pub area: Option<Bounds>,
 }
 
 /// An edge of a box.

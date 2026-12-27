@@ -305,8 +305,17 @@ impl Builder {
             at: Offset::default(),
             edges,
             axes,
+            area: None,
         };
         self.outs.push((at, out));
+    }
+
+    /// Notes something that is placed in a part of this box.
+    pub fn add_out_in(&mut self, id: BoxId, at: Logical, edges: Logical<Edge>, area: Bounds) {
+        self.add_out(id, at, edges);
+        if let Some((_, out)) = self.outs.last_mut() {
+            out.area = Some(area);
+        }
     }
 }
 
@@ -705,6 +714,7 @@ impl<'a> Engine<'a> {
         let size = self.inline_of(id, value, space, frame, room);
         let size = size.unwrap_or_else(|| {
             let is_tight = space.is_tight
+                || self.self_justify(id).is_some()
                 || own.is(flag::OUTSIDE)
                 || matches!(own.kind, Kind::Table)
                 || own.control.is_some()
