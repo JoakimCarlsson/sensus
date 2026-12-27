@@ -1,0 +1,995 @@
+//! `Headers`, `Request`, `Response` and `fetch`.
+
+use crate::abort;
+use crate::bind::{Class, NEW, call};
+use crate::coding::from_utf8;
+use crate::fetching::{self, Credentials, Mode, Redirect, Tainting, is_safe_header};
+use crate::files::{Blob, blob_of};
+use crate::formdata::{Entry, entries_of};
+use crate::idl::Interface;
+use crate::iterate::PAIR;
+use crate::mime::{Mime, is_token_text, split_list};
+use crate::object::data;
+use crate::web::Web;
+use gc::{Gc, Marker, Trace};
+use js::object::Obj;
+use js::value::{Result, Value};
+use js::vm::ErrorKind;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use url::Url;
+
+/// Which changes of headers are possible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Guard {
+    /// All.
+    None,
+    /// None.
+    Immutable,
+    /// Those of a request.
+    Request,
+    /// Those of a request nobody asks the server about.
+    NoCors,
+    /// Those of a response.
+    Response,
+}
+
+/// The data of a `Headers`.
+struct HeadersData {
+    /// The names and values.
+    list: RefCell<Vec<(String, String)>>,
+    /// Which changes are possible.
+    guard: Cell<Guard>,
+}
+
+unsafe impl Trace for HeadersData {
+    fn trace(&self, _: &mut Marker) {}
+}
+
+/// Returns the data of a `Headers`.
+fn headers(object: &Obj) -> &HeadersData {
+    data::<HeadersData>(object).expect("the object is a list of headers")
+}
+
+/// Returns a value without blanks around it.
+pub fn trim_value(value: &str) -> &str {
+    value.trim_matches(['\t', '\n', '\r', ' '])
+}
+
+/// Reports whether a text can be the value of a header.
+pub fn is_value(value: &str) -> bool {
+    !value.contains(['\0', '\r', '\n'])
+}
+
+/// Reports whether only the browser itself may send a header.
+pub fn is_forbidden(name: &str, value: &str) -> bool {
+    const NAMES: [&str; 21] = [
+        "accept-charset",
+        "accept-encoding",
+        "access-control-request-headers",
+        "access-control-request-method",
+        "connection",
+        "content-length",
+        "cookie",
+        "cookie2",
+        "date",
+        "dnt",
+        "expect",
+        "host",
+        "keep-alive",
+        "origin",
+        "referer",
+        "set-cookie",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "via",
+    ];
+    let name = name.to_ascii_lowercase();
+    if NAMES.contains(&&*name) || name.starts_with("proxy-") || name.starts_with("sec-") {
+        return true;
+    }
+    let is_method = [
+        "x-http-method",
+        "x-http-method-override",
+        "x-method-override",
+    ];
+    is_method.contains(&&*name)
+        && split_list(value)
+            .iter()
+            .any(|method| ["connect", "trace", "track"].contains(&&*method.to_ascii_lowercase()))
+}
+
+/// Returns all values of a header as one.
+pub fn joined(list: &[(String, String)], name: &str) -> Option<String> {
+    let values: Vec<&str> = list
+        .iter()
+        .filter(|(known, _)| known.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+        .collect();
+    (!values.is_empty()).then(|| values.join(", "))
+}
+
+/// Returns headers sorted, with one entry for each name except `set-cookie`.
+pub fn sorted(list: &[(String, String)]) -> Vec<(String, String)> {
+    let mut names: Vec<String> = list
+        .iter()
+        .map(|(name, _)| name.to_ascii_lowercase())
+        .collect();
+    names.sort();
+    names.dedup();
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        if name == "set-cookie" {
+            let cookies = list
+                .iter()
+                .filter(|(known, _)| known.eq_ignore_ascii_case(&name));
+            out.extend(cookies.map(|(_, value)| (name.clone(), value.clone())));
+        } else if let Some(value) = joined(list, &name) {
+            out.push((name, value));
+        }
+    }
+    out
+}
+
+impl HeadersData {
+    /// Checks a change. Returns whether to make it.
+    fn check(&self, web: &Web, name: &str, value: &str) -> Result<bool> {
+        if !is_token_text(name) || !is_value(value) {
+            return Err(web.fail(ErrorKind::Type, "Invalid header name or value"));
+        }
+        match self.guard.get() {
+            Guard::None => Ok(true),
+            Guard::Immutable => Err(web.fail(ErrorKind::Type, "Headers are immutable")),
+            Guard::Request => Ok(!is_forbidden(name, value)),
+            Guard::NoCors => Ok(!is_forbidden(name, value)),
+            Guard::Response => Ok(!["set-cookie", "set-cookie2"]
+                .iter()
+                .any(|known| name.eq_ignore_ascii_case(known))),
+        }
+    }
+
+    /// Adds a header.
+    fn append(&self, web: &Web, name: &str, value: &str) -> Result<()> {
+        let value = trim_value(value);
+        if !self.check(web, name, value)? {
+            return Ok(());
+        }
+        if self.guard.get() == Guard::NoCors {
+            let all = joined(&self.list.borrow(), name);
+            let all = all.map_or(value.to_owned(), |all| format!("{all}, {value}"));
+            if name.eq_ignore_ascii_case("range") || !is_safe_header(name, &all) {
+                return Ok(());
+            }
+        }
+        let mut list = self.list.borrow_mut();
+        list.push((name.to_owned(), value.to_owned()));
+        self.drop_range(&mut list);
+        Ok(())
+    }
+
+    /// Forgets the header for ranges where programs may not change it.
+    fn drop_range(&self, list: &mut Vec<(String, String)>) {
+        if self.guard.get() == Guard::NoCors {
+            list.retain(|(name, _)| !name.eq_ignore_ascii_case("range"));
+        }
+    }
+
+    /// Adds all a program gave.
+    fn fill(&self, web: &Web, given: Value) -> Result<()> {
+        let Some(given) = given.as_object() else {
+            return Ok(());
+        };
+        let given = given.dense();
+        if given.first().is_some_and(|first| first.is_object()) {
+            for pair in given {
+                let pair = pair.as_object().expect("the argument was converted");
+                let [name, value] = pair.dense() else {
+                    let message = "Each header must have a name and a value";
+                    return Err(web.fail(ErrorKind::Type, message));
+                };
+                self.append(web, &web.string(*name), &web.string(*value))?;
+            }
+            return Ok(());
+        }
+        for pair in given.as_chunks::<2>().0 {
+            self.append(web, &web.string(pair[0]), &web.string(pair[1]))?;
+        }
+        Ok(())
+    }
+}
+
+/// Makes a `Headers`.
+fn new_headers(web: &Web, list: Vec<(String, String)>, guard: Guard) -> Obj {
+    let made = HeadersData {
+        list: RefCell::new(list),
+        guard: Cell::new(guard),
+    };
+    web.new_platform(Interface::named("Headers"), made)
+}
+
+/// The body of a request or response.
+#[derive(Default)]
+struct Body {
+    /// The bytes, if there is a body.
+    bytes: RefCell<Option<Rc<Vec<u8>>>>,
+    /// Whether somebody read it.
+    is_used: Cell<bool>,
+}
+
+/// The data of a `Request`.
+struct RequestData {
+    /// The request without its headers and body.
+    inner: fetching::Request,
+    /// The headers.
+    headers: Obj,
+    /// The body.
+    body: Body,
+    /// What stops it.
+    signal: Obj,
+    /// What programs see as the referrer.
+    referrer: String,
+    /// The hash the content must have.
+    integrity: String,
+    /// Whether it goes on when the page is gone.
+    keepalive: bool,
+}
+
+unsafe impl Trace for RequestData {
+    fn trace(&self, marker: &mut Marker) {
+        self.headers.trace(marker);
+        self.signal.trace(marker);
+    }
+}
+
+/// The data of a `Response`.
+struct ResponseData {
+    /// The type as programs see it.
+    kind: &'static str,
+    /// The address, unless it is unknown.
+    url: Option<Url>,
+    /// Whether the server named another address on the way.
+    is_redirected: bool,
+    /// The status.
+    status: u16,
+    /// The text of the status.
+    status_text: String,
+    /// The headers.
+    headers: Obj,
+    /// The body.
+    body: Body,
+}
+
+unsafe impl Trace for ResponseData {
+    fn trace(&self, marker: &mut Marker) {
+        self.headers.trace(marker);
+    }
+}
+
+/// Returns the data of a `Request`.
+fn request(object: &Obj) -> &RequestData {
+    data::<RequestData>(object).expect("the interface was checked")
+}
+
+/// Returns the data of a `Response`.
+fn response(object: &Obj) -> &ResponseData {
+    data::<ResponseData>(object).expect("the interface was checked")
+}
+
+/// Returns the body and headers of a request or response.
+fn body_of(object: &Obj) -> (&Body, Obj) {
+    match data::<RequestData>(object) {
+        Some(request) => (&request.body, request.headers),
+        None => {
+            let response = response(object);
+            (&response.body, response.headers)
+        }
+    }
+}
+
+/// Turns what a program gives as a body into bytes and their type.
+pub fn extract(web: &Web, value: Value) -> (Vec<u8>, Option<String>) {
+    let object = value.as_object();
+    if let Some(blob) = object.as_ref().and_then(blob_of) {
+        let kind = Some(blob.blob.kind.clone()).filter(|kind| !kind.is_empty());
+        return (blob.blob.bytes().to_vec(), kind);
+    }
+    if let Some(entries) = object.as_ref().and_then(entries_of) {
+        let boundary = crate::formdata::new_boundary();
+        let bytes = crate::formdata::write_multipart(&entries.borrow(), &boundary);
+        return (
+            bytes,
+            Some(format!("multipart/form-data; boundary={boundary}")),
+        );
+    }
+    if let Some(text) = object.and_then(crate::address::params_text) {
+        let kind = "application/x-www-form-urlencoded;charset=UTF-8";
+        return (text.into_bytes(), Some(kind.to_owned()));
+    }
+    if let Some(bytes) = web.copy_bytes(value) {
+        return (bytes, None);
+    }
+    let kind = "text/plain;charset=UTF-8".to_owned();
+    (web.string(value).into_bytes(), Some(kind))
+}
+
+/// Returns a method as it is sent, or nothing if it cannot be.
+pub fn clean_method(method: &str) -> Option<String> {
+    let upper = method.to_ascii_uppercase();
+    if !is_token_text(method) || ["CONNECT", "TRACE", "TRACK"].contains(&&*upper) {
+        return None;
+    }
+    let is_usual = ["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"].contains(&&*upper);
+    Some(if is_usual { upper } else { method.to_owned() })
+}
+
+/// Makes a `Request`.
+fn new_request(web: &Web, proto: Obj, args: &[Value]) -> Result<Obj> {
+    let fail = |message: &str| Err(web.fail(ErrorKind::Type, message));
+    let init = args[1];
+    let source = args[0].as_object();
+    let source = source.filter(|object| data::<RequestData>(object).is_some());
+    let old = source.as_ref().map(request);
+    let mut keepalive = false;
+    let (mut inner, mut shown, mut integrity) = match old {
+        Some(old) => {
+            keepalive = old.keepalive;
+            let integrity = old.integrity.clone();
+            (old.inner.clone(), old.referrer.clone(), integrity)
+        }
+        None => {
+            let text = web.string(args[0]);
+            let Some(url) = web.resolve_url(web.document(), &text) else {
+                return fail(&format!("Failed to parse URL from {text}"));
+            };
+            if url.has_credentials() {
+                return fail("Request cannot be constructed from a URL that includes credentials");
+            }
+            let mut inner = web.request(web.document(), url, "");
+            inner.mode = Mode::Cors;
+            inner.credentials = Credentials::SameOrigin;
+            (inner, "about:client".to_owned(), String::new())
+        }
+    };
+    let text = |name: &str| web.string_field(init, name);
+    let is_changed = init
+        .as_object()
+        .is_some_and(|init| web.own_keys(init).is_ok_and(|keys| !keys.is_empty()));
+    if is_changed && inner.mode == Mode::Navigate {
+        inner.mode = Mode::SameOrigin;
+    }
+    if let Some(referrer) = text("referrer") {
+        let base = web.base_url(web.document());
+        if referrer.is_empty() {
+            inner.referrer = None;
+            shown = String::new();
+        } else {
+            let Some(url) = Url::parse(&referrer, Some(&base)) else {
+                return fail("The referrer is not a valid URL");
+            };
+            let is_client = url.scheme() == "about" && url.path() == "client";
+            if is_client || url.origin() != inner.origin {
+                inner.referrer = Some(web.referrer_url(web.document()));
+                shown = "about:client".to_owned();
+            } else {
+                shown = url.to_string();
+                inner.referrer = Some(url);
+            }
+        }
+    }
+    if let Some(policy) = text("referrerPolicy") {
+        inner.policy = policy;
+    }
+    if let Some(mode) = text("mode") {
+        if mode == "navigate" {
+            return fail("Cannot construct a Request with a mode of 'navigate'");
+        }
+        inner.mode = Mode::named(&mode);
+    }
+    if let Some(credentials) = text("credentials") {
+        inner.credentials = Credentials::named(&credentials);
+    }
+    if let Some(cache) = text("cache") {
+        inner.cache = cache;
+    }
+    if inner.cache == "only-if-cached" && inner.mode != Mode::SameOrigin {
+        return fail("'only-if-cached' can be set only with 'same-origin' mode");
+    }
+    if let Some(redirect) = text("redirect") {
+        inner.redirect = Redirect::named(&redirect);
+    }
+    if let Some(given) = text("integrity") {
+        integrity = given;
+    }
+    if web.field(init, "keepalive").is_bool() {
+        keepalive = web.flag(init, "keepalive");
+    }
+    if let Some(method) = text("method") {
+        let Some(method) = clean_method(&method) else {
+            return fail(&format!("'{method}' is not a valid HTTP method"));
+        };
+        inner.method = method;
+    }
+    let given = web.field(init, "signal");
+    let signal = if given.is_undefined() {
+        old.map(|old| old.signal)
+    } else {
+        given.as_object()
+    };
+    let sources: Vec<Value> = signal.iter().map(|signal| (*signal).into()).collect();
+    let sources = web.new_array(&sources);
+    let signal = web.to_object(abort::any(web, sources, &[sources.into()])?)?;
+    let mut guard = Guard::Request;
+    if inner.mode == Mode::NoCors {
+        if !["GET", "HEAD", "POST"].contains(&&*inner.method) {
+            return fail(&format!(
+                "'{}' is unsupported in no-cors mode",
+                inner.method
+            ));
+        }
+        guard = Guard::NoCors;
+    }
+    let list = new_headers(web, Vec::new(), guard);
+    let given = web.field(init, "headers");
+    if given.is_undefined() {
+        if let Some(old) = old {
+            let known = headers(&old.headers).list.borrow().clone();
+            for (name, value) in &known {
+                headers(&list).append(web, name, value)?;
+            }
+        }
+    } else {
+        headers(&list).fill(web, given)?;
+    }
+    let given = web.field(init, "body");
+    let old_body = old.and_then(|old| old.body.bytes.borrow().clone());
+    let has_body = !given.is_nullish() || old_body.is_some();
+    if has_body && ["GET", "HEAD"].contains(&&*inner.method) {
+        return fail("Request with GET/HEAD method cannot have body.");
+    }
+    let body = Body::default();
+    if !given.is_nullish() {
+        let (bytes, kind) = extract(web, given);
+        *body.bytes.borrow_mut() = Some(Rc::new(bytes));
+        if let Some(kind) = kind
+            && joined(&headers(&list).list.borrow(), "content-type").is_none()
+        {
+            headers(&list).append(web, "Content-Type", &kind)?;
+        }
+    } else if let (Some(bytes), Some(old)) = (old_body, old) {
+        if old.body.is_used.replace(true) {
+            return fail(
+                "Cannot construct a Request with a Request object that has already been used.",
+            );
+        }
+        *body.bytes.borrow_mut() = Some(bytes);
+    }
+    let made = RequestData {
+        inner,
+        headers: list,
+        body,
+        signal,
+        referrer: shown,
+        integrity,
+        keepalive,
+    };
+    Ok(web.new_platform_with(proto, Interface::named("Request"), made))
+}
+
+/// Reports whether responses with a status have no body.
+fn is_bodiless(status: u16) -> bool {
+    [101, 103, 204, 205, 304].contains(&status)
+}
+
+/// Makes a `Response` with a body and what a program wants to be different.
+fn new_response(
+    web: &Web,
+    proto: Obj,
+    body: Option<(Vec<u8>, Option<String>)>,
+    init: Value,
+) -> Result {
+    let status = web.field(init, "status").as_number().unwrap_or(200.0);
+    if !(200.0..=599.0).contains(&status) {
+        let message = "The status provided is outside the range [200, 599].";
+        return Err(web.fail(ErrorKind::Range, message));
+    }
+    let status = status as u16;
+    let status_text = web.string_field(init, "statusText").unwrap_or_default();
+    let is_plain = |c: char| c == '\t' || c >= ' ' && c != '\x7f';
+    if !status_text.chars().all(is_plain) {
+        return Err(web.fail(ErrorKind::Type, "Invalid statusText"));
+    }
+    let list = new_headers(web, Vec::new(), Guard::Response);
+    headers(&list).fill(web, web.field(init, "headers"))?;
+    let made = Body::default();
+    if let Some((bytes, kind)) = body {
+        if is_bodiless(status) {
+            let message = "Response with null body status cannot have body";
+            return Err(web.fail(ErrorKind::Type, message));
+        }
+        *made.bytes.borrow_mut() = Some(Rc::new(bytes));
+        if let Some(kind) = kind
+            && joined(&headers(&list).list.borrow(), "content-type").is_none()
+        {
+            headers(&list).append(web, "Content-Type", &kind)?;
+        }
+    }
+    let made = ResponseData {
+        kind: "default",
+        url: None,
+        is_redirected: false,
+        status,
+        status_text,
+        headers: list,
+        body: made,
+    };
+    let interface = Interface::named("Response");
+    Ok(web.new_platform_with(proto, interface, made).into())
+}
+
+/// Returns the headers of a response a page may see.
+pub fn visible_headers(response: &fetching::Response, with_cookies: bool) -> Vec<(String, String)> {
+    const SAFE: [&str; 7] = [
+        "cache-control",
+        "content-language",
+        "content-length",
+        "content-type",
+        "expires",
+        "last-modified",
+        "pragma",
+    ];
+    let exposed = response.all("access-control-expose-headers");
+    let exposed: Vec<&str> = exposed.flat_map(split_list).collect();
+    let is_visible = |name: &str| {
+        let name = name.to_ascii_lowercase();
+        if ["set-cookie", "set-cookie2"].contains(&&*name) {
+            return false;
+        }
+        response.tainting != Tainting::Cors
+            || SAFE.contains(&&*name)
+            || exposed
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(&name))
+            || (!with_cookies && exposed.contains(&"*"))
+    };
+    let mut headers = response.headers.clone();
+    headers.retain(|(name, _)| is_visible(name));
+    headers
+}
+
+/// Makes the `Response` for what a server returned.
+fn show_response(web: &Web, found: fetching::Response, with_cookies: bool, is_head: bool) -> Obj {
+    let is_hidden = matches!(found.tainting, Tainting::Opaque | Tainting::Redirect);
+    let list = if is_hidden {
+        Vec::new()
+    } else {
+        visible_headers(&found, with_cookies)
+    };
+    let body = Body::default();
+    if !is_hidden && !is_bodiless(found.status) && !is_head {
+        *body.bytes.borrow_mut() = Some(Rc::new(found.body));
+    }
+    let made = ResponseData {
+        kind: match found.tainting {
+            Tainting::Basic => "basic",
+            Tainting::Cors => "cors",
+            Tainting::Opaque => "opaque",
+            Tainting::Redirect => "opaqueredirect",
+        },
+        url: (found.tainting != Tainting::Opaque).then_some(found.url),
+        is_redirected: found.is_redirected && !is_hidden,
+        status: if is_hidden { 0 } else { found.status },
+        status_text: if is_hidden {
+            String::new()
+        } else {
+            found.status_text
+        },
+        headers: new_headers(web, list, Guard::Immutable),
+        body,
+    };
+    web.new_platform(Interface::named("Response"), made)
+}
+
+/// Stops a `fetch` whose signal was aborted.
+fn stop(vm: &js::vm::Vm, args: &js::vm::Args) -> Result {
+    let web = Web::of(vm);
+    let ticket = args.capture(0).as_object();
+    let number = ticket.and_then(|holder| holder.dense().first()?.as_number());
+    web.stop_fetch(number.unwrap_or(0.0) as u32);
+    if let Some(promise) = args.capture(1).as_object() {
+        web.reject_promise(promise, args.get(0));
+    }
+    Ok(Value::UNDEFINED)
+}
+
+/// `fetch`
+fn fetch(web: &Web, _: Obj, args: &[Value]) -> Result {
+    let proto = web.proto_of_interface(Interface::named("Request"));
+    let object = new_request(web, proto, args)?;
+    let given = request(&object);
+    if let Some(reason) = abort::reason(given.signal) {
+        return Err(web.throw(reason));
+    }
+    let mut asked = given.inner.clone();
+    asked.headers = headers(&given.headers).list.borrow().clone();
+    asked.body = given
+        .body
+        .bytes
+        .borrow()
+        .as_ref()
+        .map(|bytes| bytes.to_vec());
+    let with_cookies = asked.credentials == Credentials::Include;
+    let is_head = asked.method == "HEAD";
+    let integrity = given.integrity.clone();
+    let promise = web.new_promise();
+    let ticket = web.new_array(&[]);
+    let stopper = web.new_native(web.key(""), 1, stop, vec![ticket.into(), promise.into()]);
+    abort::add_algorithm(given.signal, stopper.into());
+    let held = vec![
+        promise.erase(),
+        web.realm().erase(),
+        given.signal.erase(),
+        stopper.erase(),
+    ];
+    let number = web.fetch(asked, held, move |web, held, outcome| {
+        let object = |at: usize| -> Obj { unsafe { Gc::from_ptr(held[at].as_ptr().cast()) } };
+        let realm = unsafe { Gc::from_ptr(held[1].as_ptr().cast()) };
+        abort::remove_algorithm(object(2), object(3).into());
+        web.in_realm(realm, || {
+            let outcome = outcome.and_then(|found| {
+                let is_right = crate::integrity::is_intact(&integrity, &found.body);
+                let is_visible = !matches!(found.tainting, Tainting::Opaque);
+                if integrity.is_empty() || (is_right && is_visible) {
+                    Ok(found)
+                } else {
+                    Err("the content is not what was expected".to_owned())
+                }
+            });
+            match outcome {
+                Ok(found) => {
+                    let shown = show_response(web, found, with_cookies, is_head);
+                    web.resolve_promise(object(0), shown.into());
+                }
+                Err(message) => {
+                    let message = format!("Failed to fetch: {message}");
+                    let error = web.new_error(ErrorKind::Type, &message);
+                    web.reject_promise(object(0), error.into());
+                }
+            }
+        });
+    });
+    web.push(ticket, number.into());
+    Ok(promise.into())
+}
+
+/// Takes the bytes of a body, which can be done once.
+fn take(web: &Web, this: Obj) -> Result<Rc<Vec<u8>>> {
+    let (body, _) = body_of(&this);
+    if body.is_used.get() {
+        return Err(web.fail(ErrorKind::Type, "body stream already read"));
+    }
+    let bytes = body.bytes.borrow().clone();
+    body.is_used.set(bytes.is_some());
+    Ok(bytes.unwrap_or_default())
+}
+
+/// Returns the type of a body.
+fn mime_of(this: Obj) -> Option<Mime> {
+    let (_, list) = body_of(&this);
+    let list = headers(&list).list.borrow();
+    let kinds = list
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+    Mime::from_headers(kinds.map(|(_, value)| value.as_str()))
+}
+
+/// Reads a body as a form.
+fn read_form(web: &Web, this: Obj, _: &[Value]) -> Result {
+    let bytes = take(web, this)?;
+    let kind = mime_of(this);
+    let entries = match kind.as_ref().map(|kind| kind.essence.as_str()) {
+        Some("multipart/form-data") => {
+            let boundary = kind.as_ref().and_then(|kind| kind.parameter("boundary"));
+            boundary.and_then(|boundary| web.read_multipart(&bytes, boundary))
+        }
+        Some("application/x-www-form-urlencoded") => {
+            let pairs = url::parse_form(&bytes).into_iter();
+            Some(
+                pairs
+                    .map(|(name, value)| (name, Entry::Text(value)))
+                    .collect(),
+            )
+        }
+        _ => None,
+    };
+    match entries {
+        Some(entries) => Ok(web.new_form_data(entries).into()),
+        None => Err(web.fail(ErrorKind::Type, "Failed to fetch: the body is no form")),
+    }
+}
+
+/// Copies a request or response.
+fn clone_body(web: &Web, body: &Body) -> Result<Body> {
+    if body.is_used.get() {
+        return Err(web.fail(ErrorKind::Type, "The body is already used"));
+    }
+    Ok(Body {
+        bytes: RefCell::new(body.bytes.borrow().clone()),
+        is_used: Cell::new(false),
+    })
+}
+
+/// Copies headers.
+fn clone_headers(web: &Web, object: Obj) -> Obj {
+    let old = headers(&object);
+    new_headers(web, old.list.borrow().clone(), old.guard.get())
+}
+
+/// The members.
+pub const CLASSES: &[Class] = &[
+    (
+        "Headers",
+        &[
+            call(NEW, |web, proto, args| {
+                let made = HeadersData {
+                    list: RefCell::default(),
+                    guard: Cell::new(Guard::None),
+                };
+                made.fill(web, args[0])?;
+                let interface = Interface::named("Headers");
+                Ok(web.new_platform_with(proto, interface, made).into())
+            }),
+            call(PAIR, |web, this, args| {
+                let index = args[0].as_number().unwrap_or(0.0) as usize;
+                let list = sorted(&headers(&this).list.borrow());
+                Ok(list.get(index).map_or(Value::UNDEFINED, |(name, value)| {
+                    let name = web.text(name);
+                    web.new_array(&[name, web.text(value)]).into()
+                }))
+            }),
+            call("append", |web, this, args| {
+                headers(&this).append(web, &web.string(args[0]), &web.string(args[1]))?;
+                Ok(Value::UNDEFINED)
+            }),
+            call("delete", |web, this, args| {
+                let (name, own) = (web.string(args[0]), headers(&this));
+                if own.check(web, &name, "")?
+                    && (own.guard.get() != Guard::NoCors
+                        || [
+                            "accept",
+                            "accept-language",
+                            "content-language",
+                            "content-type",
+                        ]
+                        .iter()
+                        .any(|known| known.eq_ignore_ascii_case(&name)))
+                {
+                    let mut list = own.list.borrow_mut();
+                    list.retain(|(known, _)| !known.eq_ignore_ascii_case(&name));
+                    own.drop_range(&mut list);
+                }
+                Ok(Value::UNDEFINED)
+            }),
+            call("get", |web, this, args| {
+                let name = web.string(args[0]);
+                if !is_token_text(&name) {
+                    return Err(web.fail(ErrorKind::Type, "Invalid header name"));
+                }
+                let found = joined(&headers(&this).list.borrow(), &name);
+                Ok(web.optional(found.as_deref()))
+            }),
+            call("getSetCookie", |web, this, _| {
+                let found = web.new_array(&[]);
+                for (name, value) in &*headers(&this).list.borrow() {
+                    if name.eq_ignore_ascii_case("set-cookie") {
+                        web.push(found, web.text(value));
+                    }
+                }
+                Ok(found.into())
+            }),
+            call("has", |web, this, args| {
+                let name = web.string(args[0]);
+                if !is_token_text(&name) {
+                    return Err(web.fail(ErrorKind::Type, "Invalid header name"));
+                }
+                Ok(joined(&headers(&this).list.borrow(), &name)
+                    .is_some()
+                    .into())
+            }),
+            call("set", |web, this, args| {
+                let (name, value) = (web.string(args[0]), web.string(args[1]));
+                let (value, own) = (trim_value(&value), headers(&this));
+                if own.check(web, &name, value)?
+                    && (own.guard.get() != Guard::NoCors
+                        || !name.eq_ignore_ascii_case("range") && is_safe_header(&name, value))
+                {
+                    let mut list = own.list.borrow_mut();
+                    let is_same = |(known, _): &(String, String)| known.eq_ignore_ascii_case(&name);
+                    let place = list.iter().position(is_same).unwrap_or(list.len());
+                    list.retain(|entry| !is_same(entry));
+                    list.insert(place, (name.clone(), value.to_owned()));
+                    own.drop_range(&mut list);
+                }
+                Ok(Value::UNDEFINED)
+            }),
+        ],
+    ),
+    (
+        "Request Response",
+        &[
+            call("headers", |_, this, _| Ok(body_of(&this).1.into())),
+            call("bodyUsed", |_, this, _| {
+                Ok(body_of(&this).0.is_used.get().into())
+            }),
+            call("text", |web, this, _| {
+                Ok(web.text(&from_utf8(&take(web, this)?)))
+            }),
+            call("json", |web, this, _| {
+                let text = from_utf8(&take(web, this)?);
+                let text = web.to_str(web.text(&text))?;
+                js::vm::Vm::parse_json(web, text)
+            }),
+            call("arrayBuffer", |web, this, _| {
+                web.new_bytes(&take(web, this)?)
+            }),
+            call("bytes", |web, this, _| {
+                web.new_byte_array(&take(web, this)?)
+            }),
+            call("blob", |web, this, _| {
+                let bytes = take(web, this)?;
+                let kind = mime_of(this).map(|kind| kind.to_string());
+                let blob = Blob::new(bytes.to_vec(), &kind.unwrap_or_default());
+                Ok(web.new_blob(blob).into())
+            }),
+            call("formData", read_form),
+        ],
+    ),
+    (
+        "Request",
+        &[
+            call(NEW, |web, proto, args| {
+                new_request(web, proto, args).map(Value::from)
+            }),
+            call("method", |web, this, _| {
+                Ok(web.text(&request(&this).inner.method))
+            }),
+            call("url", |web, this, _| {
+                Ok(web.text(&request(&this).inner.url.to_string()))
+            }),
+            call("destination", |web, this, _| {
+                Ok(web.text(request(&this).inner.destination))
+            }),
+            call("referrer", |web, this, _| {
+                Ok(web.text(&request(&this).referrer))
+            }),
+            call("referrerPolicy", |web, this, _| {
+                Ok(web.text(&request(&this).inner.policy))
+            }),
+            call("mode", |web, this, _| {
+                Ok(web.text(request(&this).inner.mode.name()))
+            }),
+            call("credentials", |web, this, _| {
+                Ok(web.text(request(&this).inner.credentials.name()))
+            }),
+            call("cache", |web, this, _| {
+                Ok(web.text(&request(&this).inner.cache))
+            }),
+            call("redirect", |web, this, _| {
+                Ok(web.text(request(&this).inner.redirect.name()))
+            }),
+            call("integrity", |web, this, _| {
+                Ok(web.text(&request(&this).integrity))
+            }),
+            call("keepalive", |_, this, _| {
+                Ok(request(&this).keepalive.into())
+            }),
+            call("isReloadNavigation", |_, _, _| Ok(Value::FALSE)),
+            call("isHistoryNavigation", |_, _, _| Ok(Value::FALSE)),
+            call("duplex", |web, _, _| Ok(web.text("half"))),
+            call("signal", |_, this, _| Ok(request(&this).signal.into())),
+            call("clone", |web, this, _| {
+                let old = request(&this);
+                let body = clone_body(web, &old.body)?;
+                let sources = web.new_array(&[old.signal.into()]);
+                let signal = abort::any(web, sources, &[sources.into()])?;
+                let made = RequestData {
+                    inner: old.inner.clone(),
+                    headers: clone_headers(web, old.headers),
+                    body,
+                    signal: web.to_object(signal)?,
+                    referrer: old.referrer.clone(),
+                    integrity: old.integrity.clone(),
+                    keepalive: old.keepalive,
+                };
+                Ok(web.new_platform(Interface::named("Request"), made).into())
+            }),
+        ],
+    ),
+    (
+        "Response",
+        &[
+            call(NEW, |web, proto, args| {
+                let body = (!args[0].is_nullish()).then(|| extract(web, args[0]));
+                new_response(web, proto, body, args[1])
+            }),
+            call("error", |web, _, _| {
+                let made = ResponseData {
+                    kind: "error",
+                    url: None,
+                    is_redirected: false,
+                    status: 0,
+                    status_text: String::new(),
+                    headers: new_headers(web, Vec::new(), Guard::Immutable),
+                    body: Body::default(),
+                };
+                Ok(web.new_platform(Interface::named("Response"), made).into())
+            }),
+            call("redirect", |web, _, args| {
+                let text = web.string(args[0]);
+                let Some(url) = web.resolve_url(web.document(), &text) else {
+                    let message = format!("Failed to parse URL from {text}");
+                    return Err(web.fail(ErrorKind::Type, &message));
+                };
+                let status = args[1].as_number().unwrap_or(302.0) as u16;
+                if ![301, 302, 303, 307, 308].contains(&status) {
+                    return Err(web.fail(ErrorKind::Range, "Invalid status code"));
+                }
+                let location = vec![("Location".to_owned(), url.to_string())];
+                let made = ResponseData {
+                    kind: "default",
+                    url: None,
+                    is_redirected: false,
+                    status,
+                    status_text: String::new(),
+                    headers: new_headers(web, location, Guard::Immutable),
+                    body: Body::default(),
+                };
+                Ok(web.new_platform(Interface::named("Response"), made).into())
+            }),
+            call("static json", |web, _, args| {
+                let text = web.stringify(args[0], Value::UNDEFINED, Value::UNDEFINED)?;
+                if text.is_undefined() {
+                    let message = "The data is not JSON serializable";
+                    return Err(web.fail(ErrorKind::Type, message));
+                }
+                let kind = Some("application/json".to_owned());
+                let proto = web.proto_of_interface(Interface::named("Response"));
+                let body = (web.string(text).into_bytes(), kind);
+                new_response(web, proto, Some(body), args[1])
+            }),
+            call("type", |web, this, _| Ok(web.text(response(&this).kind))),
+            call("url", |web, this, _| {
+                let url = response(&this).url.as_ref();
+                let url = url.map(|url| url.without_fragment().to_string());
+                Ok(web.text(&url.unwrap_or_default()))
+            }),
+            call("redirected", |_, this, _| {
+                Ok(response(&this).is_redirected.into())
+            }),
+            call("status", |_, this, _| {
+                Ok(u32::from(response(&this).status).into())
+            }),
+            call("ok", |_, this, _| {
+                Ok((200..300).contains(&response(&this).status).into())
+            }),
+            call("statusText", |web, this, _| {
+                Ok(web.text(&response(&this).status_text))
+            }),
+            call("clone", |web, this, _| {
+                let old = response(&this);
+                let made = ResponseData {
+                    kind: old.kind,
+                    url: old.url.clone(),
+                    is_redirected: old.is_redirected,
+                    status: old.status,
+                    status_text: old.status_text.clone(),
+                    headers: clone_headers(web, old.headers),
+                    body: clone_body(web, &old.body)?,
+                };
+                Ok(web.new_platform(Interface::named("Response"), made).into())
+            }),
+        ],
+    ),
+    ("Window WorkerGlobalScope", &[call("fetch", fetch)]),
+];

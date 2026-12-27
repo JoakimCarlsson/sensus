@@ -159,7 +159,7 @@ fn new_params(web: &Web, proto: Obj, args: &[Value]) -> Result {
                     list.push((web.string(*name), web.string(*value)));
                 }
             } else {
-                for pair in given.chunks_exact(2) {
+                for pair in given.as_chunks::<2>().0 {
                     let (name, value) = (web.string(pair[0]), web.string(pair[1]));
                     match list.iter_mut().find(|(known, _)| *known == name) {
                         Some((_, known)) => *known = value,

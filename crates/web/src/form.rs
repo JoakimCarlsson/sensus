@@ -295,67 +295,70 @@ pub fn reset(web: &Web, form: NodeRef) {
 impl Web {
     /// Sends what is in a form.
     fn send_form(&self, form: NodeRef, button: Option<NodeRef>) {
-        let mut pairs: Vec<(String, String)> = Vec::new();
-        for node in controls(form) {
-            let kind = control_type(node);
-            let is_button = node.is_html(name::button)
-                || ["submit", "image", "reset", "button"].contains(&kind.as_str());
-            let is_box =
-                node.is_html(name::input) && ["checkbox", "radio"].contains(&kind.as_str());
-            let is_left_out = css::is_disabled(node)
-                || (node.is_html(name::input) || node.is_html(name::button))
-                    && is_button
-                    && Some(node) != button
-                || is_box && !is_checked(node)
-                || node.is_html(name::fieldset)
-                || node.is_html(name::output)
-                || node.is_html(name::object);
-            let Some(name) = attribute(node, name::name).filter(|name| !name.is_empty()) else {
-                continue;
-            };
-            if is_left_out {
-                continue;
-            }
-            if node.is_html(name::select) {
-                for option in node.descendants() {
-                    if option.is_html(name::option)
-                        && is_selected(option)
-                        && !css::is_disabled(option)
-                    {
-                        pairs.push((name.clone(), value_of(option)));
-                    }
-                }
-                continue;
-            }
-            pairs.push((name, value_of(node)));
+        let Some(data) = self.collect_form(form, button) else {
+            return;
+        };
+        if !crate::node::is_connected(form) {
+            return;
         }
         let read = |local: Atom, own: Atom| {
             let by_button = button.and_then(|button| attribute(button, own));
             by_button.or_else(|| attribute(form, local))
         };
+        let method = read(name::method, name::formmethod).unwrap_or_default();
+        if method.eq_ignore_ascii_case("dialog") {
+            let mut outer = form.ancestors();
+            let dialog = outer.find(|node| node.is_html(name::dialog));
+            if let Some(dialog) = dialog.filter(|node| attribute(*node, name::open).is_some()) {
+                let value = button.and_then(|button| attribute(button, name::value));
+                crate::html::close_dialog(self, dialog, value);
+            }
+            return;
+        }
         let action = read(name::action, name::formaction).unwrap_or_default();
         let Some(mut url) = self.resolve_url(form.owner(), &action) else {
             return;
         };
-        let method = read(name::method, name::formmethod).unwrap_or_default();
-        let query = url::serialize_form(
-            pairs
-                .iter()
-                .map(|(name, value)| (name.as_str(), value.as_str())),
-            encoding::Encoding::UTF_8,
-        );
-        let Some(global) = self.global_for(form.owner()) else {
+        let target = read(name::target, name::formtarget).unwrap_or_default();
+        let named = self.window_named(&target).filter(|_| !target.is_empty());
+        let Some(global) = named.or_else(|| self.global_for(form.owner())) else {
             return;
         };
-        if method.eq_ignore_ascii_case("dialog") {
+        let entries = crate::formdata::entries_of(&data).expect("it was just made");
+        let entries = entries.borrow();
+        let encoding = read(name::enctype, name::formenctype).unwrap_or_default();
+        let pairs = crate::formdata::flatten(&entries);
+        let query = || {
+            let pairs = pairs.iter();
+            let pairs = pairs.map(|(name, value)| (name.as_str(), value.as_str()));
+            url::serialize_form(pairs, encoding::Encoding::UTF_8)
+        };
+        if !method.eq_ignore_ascii_case("post") {
+            url.set_raw_query(Some(query()));
+            self.go(global, url);
             return;
         }
-        if method.eq_ignore_ascii_case("post") {
-            self.client.submit(url, query.into_bytes());
-            return;
-        }
-        url.set_raw_query(Some(query));
-        self.go(global, url);
+        let (kind, body) = if encoding.eq_ignore_ascii_case("multipart/form-data") {
+            let boundary = crate::formdata::new_boundary();
+            let body = crate::formdata::write_multipart(&entries, &boundary);
+            (format!("multipart/form-data; boundary={boundary}"), body)
+        } else if encoding.eq_ignore_ascii_case("text/plain") {
+            let lines = pairs.iter();
+            let lines = lines.map(|(name, value)| format!("{name}={value}\r\n"));
+            (
+                "text/plain".to_owned(),
+                lines.collect::<String>().into_bytes(),
+            )
+        } else {
+            let kind = "application/x-www-form-urlencoded".to_owned();
+            (kind, query().into_bytes())
+        };
+        let mut request = self.request(form.owner(), url, "document");
+        request.mode = crate::fetching::Mode::Navigate;
+        request.method = "POST".to_owned();
+        request.headers.push(("Content-Type".to_owned(), kind));
+        request.body = Some(body);
+        self.go_with(global, request);
     }
 }
 

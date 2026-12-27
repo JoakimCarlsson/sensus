@@ -14,6 +14,10 @@ use js::vm::{Descriptor, ErrorKind, Property};
 type Get<K, T> = Option<fn(&Web, Obj, K) -> T>;
 /// Changes something of an object by index or name.
 type Set<K> = Option<fn(&Web, Obj, K, Value) -> Result<()>>;
+/// Changes something of an object by name.
+type SetNamed = fn(&Web, Obj, &str, Value) -> Result<()>;
+/// Finds something of an object by name.
+type Named<R> = Option<fn(&Web, Obj, &str) -> R>;
 
 /// The functions behind such properties. Those missing do nothing.
 pub struct Rules {
@@ -22,15 +26,15 @@ pub struct Rules {
     /// Returns the number of indexes.
     pub count: Option<fn(&Web, Obj) -> u32>,
     /// Returns the value for a name.
-    pub named: Option<fn(&Web, Obj, &str) -> Option<Value>>,
+    pub named: Named<Option<Value>>,
     /// Returns all names.
     pub names: Option<fn(&Web, Obj) -> Vec<String>>,
     /// Changes the value at an index.
     pub set_item: Set<u32>,
     /// Changes the value for a name.
-    pub set_named: Option<fn(&Web, Obj, &str, Value) -> Result<()>>,
+    pub set_named: Option<SetNamed>,
     /// Removes a name.
-    pub delete_named: Option<fn(&Web, Obj, &str) -> Result<()>>,
+    pub delete_named: Named<Result<()>>,
 }
 
 impl Rules {

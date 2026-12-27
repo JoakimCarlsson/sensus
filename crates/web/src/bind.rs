@@ -524,7 +524,11 @@ impl Web {
     /// Adds a member to a prototype, constructor or object if it is
     /// implemented.
     pub fn add_member(&self, target: Obj, interface: Interface, member: Member, key: Key) {
-        let part = find_part(interface, member.name());
+        let part = match member.kind() {
+            MemberKind::StaticMethod => find_part(interface, &format!("static {}", member.name())),
+            _ => None,
+        };
+        let part = part.or_else(|| find_part(interface, member.name()));
         let main = part.and_then(|part| part.main);
         let flags = member.flags();
         match member.kind() {

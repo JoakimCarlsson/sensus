@@ -1,8 +1,112 @@
-//! Getting things from elsewhere. The program around the page does the work.
+//! Getting things from elsewhere. The program around the page moves the bytes;
+//! what may be asked for and seen is decided here.
 
+use crate::files::Blob;
+use crate::mime::{Mime, split_list};
 use crate::web::Web;
+use dom::NodeRef;
 use gc::{AnyGc, List};
 use url::Url;
+
+/// How often a request follows the server to another address.
+const MOST_REDIRECTS: u32 = 20;
+
+/// Who may see the response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Only the browser itself: it shows the response.
+    Navigate,
+    /// Only pages of the same origin.
+    SameOrigin,
+    /// Anybody may use it, but nobody of another origin may look inside.
+    NoCors,
+    /// Those the server allows.
+    Cors,
+}
+
+impl Mode {
+    /// Returns the name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Navigate => "navigate",
+            Mode::SameOrigin => "same-origin",
+            Mode::NoCors => "no-cors",
+            Mode::Cors => "cors",
+        }
+    }
+
+    /// Returns the mode with a name.
+    pub fn named(name: &str) -> Mode {
+        match name {
+            "navigate" => Mode::Navigate,
+            "same-origin" => Mode::SameOrigin,
+            "no-cors" => Mode::NoCors,
+            _ => Mode::Cors,
+        }
+    }
+}
+
+/// When cookies are sent and kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Credentials {
+    /// Never.
+    Omit,
+    /// Only within the origin.
+    SameOrigin,
+    /// Always.
+    Include,
+}
+
+impl Credentials {
+    /// Returns the name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Credentials::Omit => "omit",
+            Credentials::SameOrigin => "same-origin",
+            Credentials::Include => "include",
+        }
+    }
+
+    /// Returns the choice with a name.
+    pub fn named(name: &str) -> Credentials {
+        match name {
+            "omit" => Credentials::Omit,
+            "include" => Credentials::Include,
+            _ => Credentials::SameOrigin,
+        }
+    }
+}
+
+/// What to do when the server names another address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Redirect {
+    /// Go there.
+    Follow,
+    /// Fail.
+    Error,
+    /// Return that response.
+    Manual,
+}
+
+impl Redirect {
+    /// Returns the name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Redirect::Follow => "follow",
+            Redirect::Error => "error",
+            Redirect::Manual => "manual",
+        }
+    }
+
+    /// Returns the choice with a name.
+    pub fn named(name: &str) -> Redirect {
+        match name {
+            "error" => Redirect::Error,
+            "manual" => Redirect::Manual,
+            _ => Redirect::Follow,
+        }
+    }
+}
 
 /// What a page asks for.
 #[derive(Clone, Debug)]
@@ -17,10 +121,28 @@ pub struct Request {
     pub body: Option<Vec<u8>>,
     /// What it is for, as `Sec-Fetch-Dest` names it.
     pub destination: &'static str,
+    /// Who may see the response.
+    pub mode: Mode,
+    /// When cookies are sent.
+    pub credentials: Credentials,
+    /// What to do about redirects.
+    pub redirect: Redirect,
+    /// The origin that asks.
+    pub origin: String,
+    /// The address of the page that asks, unless it is to be hidden.
+    pub referrer: Option<Url>,
+    /// How much of that address the server is told.
+    pub policy: String,
+    /// How caches are used.
+    pub cache: String,
+    /// Whether the client sends and keeps cookies.
+    pub sends_cookies: bool,
+    /// Whether the server is always asked for permission first.
+    pub is_careful: bool,
 }
 
 impl Request {
-    /// Asks for an address.
+    /// Asks for an address on behalf of nobody.
     pub fn get(url: Url, destination: &'static str) -> Request {
         Request {
             url,
@@ -28,8 +150,46 @@ impl Request {
             headers: Vec::new(),
             body: None,
             destination,
+            mode: Mode::NoCors,
+            credentials: Credentials::Include,
+            redirect: Redirect::Follow,
+            origin: "null".to_owned(),
+            referrer: None,
+            policy: String::new(),
+            cache: "default".to_owned(),
+            sends_cookies: true,
+            is_careful: false,
         }
     }
+
+    /// Returns the request for what an element with a `crossorigin` attribute
+    /// loads.
+    #[must_use]
+    pub fn shared_with(mut self, cross_origin: Option<&str>) -> Request {
+        if let Some(value) = cross_origin {
+            self.mode = Mode::Cors;
+            self.credentials = if value.eq_ignore_ascii_case("use-credentials") {
+                Credentials::Include
+            } else {
+                Credentials::SameOrigin
+            };
+        }
+        self
+    }
+}
+
+/// How much of a response a page may see.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tainting {
+    /// All.
+    #[default]
+    Basic,
+    /// The headers the server allows.
+    Cors,
+    /// Nothing.
+    Opaque,
+    /// Nothing but that the server named another address.
+    Redirect,
 }
 
 /// What came back.
@@ -45,20 +205,48 @@ pub struct Response {
     pub headers: Vec<(String, String)>,
     /// The body.
     pub body: Vec<u8>,
+    /// How much of it the page may see.
+    pub tainting: Tainting,
+    /// Whether the server named another address on the way.
+    pub is_redirected: bool,
 }
 
 impl Response {
+    /// Makes the response of a server.
+    pub fn new(url: Url, status: u16, headers: Vec<(String, String)>, body: Vec<u8>) -> Response {
+        Response {
+            url,
+            status,
+            status_text: String::new(),
+            headers,
+            body,
+            tainting: Tainting::Basic,
+            is_redirected: false,
+        }
+    }
+
     /// Returns the first header with a name.
     pub fn header(&self, name: &str) -> Option<&str> {
         let mut headers = self.headers.iter();
-        headers
-            .find(|(known, _)| known.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
+        let found = headers.find(|(known, _)| known.eq_ignore_ascii_case(name));
+        found.map(|(_, value)| value.as_str())
+    }
+
+    /// Returns all headers with a name.
+    pub fn all<'r>(&'r self, name: &'r str) -> impl Iterator<Item = &'r str> {
+        let headers = self.headers.iter();
+        let named = headers.filter(move |(known, _)| known.eq_ignore_ascii_case(name));
+        named.map(|(_, value)| value.as_str())
     }
 
     /// Reports whether the status is one of success.
     pub fn is_ok(&self) -> bool {
         (200..300).contains(&self.status)
+    }
+
+    /// Returns the type of the content.
+    pub fn mime(&self) -> Option<Mime> {
+        Mime::from_headers(self.all("content-type"))
     }
 }
 
@@ -74,9 +262,375 @@ pub struct Waiting {
     pub held: Vec<AnyGc>,
     /// What to do with the response.
     work: Work,
+    /// The request as it is now.
+    request: Request,
+    /// How often the server named another address.
+    hops: u32,
+    /// How much of the response the page may see.
+    tainting: Tainting,
+    /// Whether the permission of the server is being asked for.
+    is_asking: bool,
+    /// Whether the server gave its permission.
+    is_allowed: bool,
+    /// Whether the page waits and nothing else happens meanwhile.
+    is_blocking: bool,
+}
+
+/// Reports whether a header can be sent to anybody.
+pub fn is_safe_header(name: &str, value: &str) -> bool {
+    if value.len() > 128 {
+        return false;
+    }
+    let is_strange = |c: char| (c < ' ' && c != '\t') || "\"():<>?@[\\]{}\x7f".contains(c);
+    match name.to_ascii_lowercase().as_str() {
+        "accept" => !value.contains(is_strange),
+        "accept-language" | "content-language" => value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || " *,-.;=".contains(c)),
+        "content-type" => {
+            const KNOWN: [&str; 3] = [
+                "application/x-www-form-urlencoded",
+                "multipart/form-data",
+                "text/plain",
+            ];
+            let kind = Mime::parse(value);
+            !value.contains(is_strange) && kind.is_some_and(|kind| KNOWN.contains(&&*kind.essence))
+        }
+        "range" => {
+            let range = value
+                .strip_prefix("bytes=")
+                .and_then(|range| range.split_once('-'));
+            range.is_some_and(|(start, end)| {
+                let is_number = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
+                !start.is_empty() && is_number(start) && is_number(end)
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Reports whether an address cannot be read or changed on the way.
+fn is_trustworthy(url: &Url) -> bool {
+    let host = url.hostname();
+    ["https", "wss", "file"].contains(&url.scheme())
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.starts_with("127.")
+        || host == "[::1]"
+}
+
+/// Returns what the server is told about the page that asks.
+pub fn referrer_for(request: &Request) -> Option<String> {
+    let from = request.referrer.as_ref()?;
+    if !["http", "https"].contains(&from.scheme()) {
+        return None;
+    }
+    let is_same = from.origin() == request.url.origin();
+    let is_downgrade = is_trustworthy(from) && !is_trustworthy(&request.url);
+    let full = || {
+        let mut url = from.without_fragment();
+        url.clear_credentials();
+        let text = url.to_string();
+        if text.len() > 4096 {
+            format!("{}/", from.origin())
+        } else {
+            text
+        }
+    };
+    let origin = || format!("{}/", from.origin());
+    match request.policy.as_str() {
+        "no-referrer" => None,
+        "unsafe-url" => Some(full()),
+        "origin" => Some(origin()),
+        "same-origin" => is_same.then(full),
+        "strict-origin" => (!is_downgrade).then(origin),
+        "no-referrer-when-downgrade" => (!is_downgrade).then(full),
+        "origin-when-cross-origin" => Some(if is_same { full() } else { origin() }),
+        _ if is_same => Some(full()),
+        _ => (!is_downgrade).then(origin),
+    }
+}
+
+/// Reports whether a text is a policy about referrers.
+pub fn is_policy(text: &str) -> bool {
+    [
+        "no-referrer",
+        "no-referrer-when-downgrade",
+        "same-origin",
+        "origin",
+        "strict-origin",
+        "origin-when-cross-origin",
+        "strict-origin-when-cross-origin",
+        "unsafe-url",
+    ]
+    .contains(&text)
+}
+
+/// Reads an address that has all in it. Returns its type and content.
+pub fn read_data_url(url: &Url) -> Option<(Mime, Vec<u8>)> {
+    let text = url.without_fragment().to_string();
+    let (kind, data) = text.strip_prefix("data:")?.split_once(',')?;
+    let mut body = url::percent_decode(data.as_bytes());
+    let mut kind = kind
+        .trim_matches([' ', '\t', '\n', '\x0c', '\r'])
+        .to_owned();
+    let marked = kind.rfind(';').filter(|at| {
+        kind[at + 1..]
+            .trim_start_matches(' ')
+            .eq_ignore_ascii_case("base64")
+    });
+    if let Some(at) = marked {
+        body = crate::coding::from_base64(&body)?;
+        kind.truncate(at);
+    }
+    if kind.starts_with(';') {
+        kind.insert_str(0, "text/plain");
+    }
+    let plain = || Mime {
+        essence: "text/plain".to_owned(),
+        parameters: vec![("charset".to_owned(), "US-ASCII".to_owned())],
+    };
+    Some((Mime::parse(&kind).unwrap_or_else(plain), body))
+}
+
+impl Waiting {
+    /// Reports whether the address is of another origin than the page.
+    fn is_cross(&self) -> bool {
+        self.request.url.origin() != self.request.origin
+    }
+
+    /// Reports whether the server must be asked for permission first.
+    fn needs_permission(&self) -> bool {
+        let is_simple = ["GET", "HEAD", "POST"].contains(&&*self.request.method);
+        let headers = &self.request.headers;
+        let is_safe = headers
+            .iter()
+            .all(|(name, value)| is_safe_header(name, value));
+        !is_simple || !is_safe || self.request.is_careful
+    }
+
+    /// Returns the names of headers the server must allow.
+    fn unsafe_names(&self) -> Vec<String> {
+        let headers = self.request.headers.iter();
+        let mut names: Vec<String> = headers
+            .filter(|(name, value)| !is_safe_header(name, value))
+            .map(|(name, _)| name.to_ascii_lowercase())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Checks that the server lets the page see a response.
+    fn is_shared(&self, response: &Response) -> bool {
+        let allowed: Vec<&str> = response.all("access-control-allow-origin").collect();
+        let with_cookies = self.request.credentials == Credentials::Include;
+        match allowed[..] {
+            ["*"] if !with_cookies => true,
+            [origin] if origin == self.request.origin => {
+                let allows = response.header("access-control-allow-credentials");
+                !with_cookies || allows == Some("true")
+            }
+            _ => false,
+        }
+    }
+
+    /// Checks that the server gives its permission.
+    fn is_permitted(&self, response: &Response) -> bool {
+        if !response.is_ok() || !self.is_shared(response) {
+            return false;
+        }
+        let with_cookies = self.request.credentials == Credentials::Include;
+        let list = |name: &str| -> Vec<String> {
+            let values = response.all(name).flat_map(split_list);
+            values.map(str::to_owned).collect()
+        };
+        let methods = list("access-control-allow-methods");
+        let method = &self.request.method;
+        let any = |list: &[String]| !with_cookies && list.iter().any(|item| item == "*");
+        let is_known = ["GET", "HEAD", "POST"].contains(&&**method) || methods.contains(method);
+        if !is_known && !any(&methods) {
+            return false;
+        }
+        let names = list("access-control-allow-headers");
+        self.unsafe_names().iter().all(|name| {
+            let is_named = names.iter().any(|known| known.eq_ignore_ascii_case(name));
+            is_named || (any(&names) && name != "authorization")
+        })
+    }
+
+    /// Returns the request as it is sent.
+    fn packed(&self) -> Request {
+        let mut request = self.request.clone();
+        let is_cross = self.is_cross();
+        request.sends_cookies = match request.credentials {
+            Credentials::Omit => false,
+            Credentials::Include => true,
+            Credentials::SameOrigin => !is_cross && self.tainting == Tainting::Basic,
+        };
+        let is_cors = self.tainting == Tainting::Cors;
+        if self.is_asking {
+            let names = self.unsafe_names();
+            request.headers = vec![
+                ("Accept".to_owned(), "*/*".to_owned()),
+                ("Access-Control-Request-Method".to_owned(), request.method),
+            ];
+            if !names.is_empty() {
+                let name = "Access-Control-Request-Headers".to_owned();
+                request.headers.push((name, names.join(",")));
+            }
+            request.method = "OPTIONS".to_owned();
+            request.body = None;
+            request.sends_cookies = false;
+        }
+        let mut add = |name: &str, value: &str| {
+            let has = |(known, _): &(String, String)| known.eq_ignore_ascii_case(name);
+            if !request.headers.iter().any(has) {
+                request.headers.push((name.to_owned(), value.to_owned()));
+            }
+        };
+        let is_quiet = ["GET", "HEAD"].contains(&&*self.request.method);
+        add(
+            "Accept",
+            match request.destination {
+                "document" | "iframe" | "frame" => {
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"
+                }
+                "image" => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+                "style" => "text/css,*/*;q=0.1",
+                _ => "*/*",
+            },
+        );
+        if is_cors || !is_quiet {
+            let is_hidden = !is_cors
+                && match self.request.policy.as_str() {
+                    "no-referrer" => true,
+                    "same-origin" => is_cross,
+                    _ => false,
+                };
+            let origin = if is_hidden {
+                "null"
+            } else {
+                &self.request.origin
+            };
+            add("Origin", origin);
+        }
+        if let Some(referrer) = referrer_for(&self.request) {
+            add("Referer", &referrer);
+        }
+        if is_trustworthy(&self.request.url) {
+            let destination = match request.destination {
+                "" => "empty",
+                other => other,
+            };
+            add("Sec-Fetch-Dest", destination);
+            add("Sec-Fetch-Mode", self.request.mode.name());
+            let site = if self.request.referrer.is_none() && self.request.mode == Mode::Navigate {
+                "none"
+            } else if is_cross {
+                "cross-site"
+            } else {
+                "same-origin"
+            };
+            add("Sec-Fetch-Site", site);
+        }
+        request
+    }
+
+    /// Goes to the address a server named. Returns why that is not possible.
+    fn follow(&mut self, response: &Response, location: &str) -> Result<(), &'static str> {
+        self.hops += 1;
+        if self.hops > MOST_REDIRECTS {
+            return Err("too many redirects");
+        }
+        let request = &mut self.request;
+        let mut url = Url::parse(location, Some(&request.url)).ok_or("a broken redirect")?;
+        if url.fragment().is_none() {
+            url.set_raw_fragment(request.url.fragment().map(str::to_owned));
+        }
+        if !["http", "https"].contains(&url.scheme()) {
+            return Err("a redirect to somewhere else");
+        }
+        let is_leaving = url.origin() != request.url.origin();
+        let is_cross = request.url.origin() != request.origin;
+        if request.mode == Mode::Cors && url.has_credentials() && (is_leaving || is_cross) {
+            return Err("a redirect with a password");
+        }
+        if is_leaving && is_cross && self.tainting != Tainting::Basic {
+            request.origin = "null".to_owned();
+        }
+        let turns = match response.status {
+            303 => !["GET", "HEAD"].contains(&&*request.method),
+            301 | 302 => request.method == "POST",
+            _ => false,
+        };
+        if turns {
+            request.method = "GET".to_owned();
+            request.body = None;
+            request.headers.retain(|(name, _)| {
+                let name = name.to_ascii_lowercase();
+                !name.starts_with("content-")
+            });
+        }
+        if is_leaving {
+            let is_secret = |name: &str| name.eq_ignore_ascii_case("authorization");
+            request.headers.retain(|(name, _)| !is_secret(name));
+        }
+        for policy in response.all("referrer-policy").flat_map(split_list) {
+            if is_policy(policy) {
+                request.policy = policy.to_owned();
+            }
+        }
+        request.url = url;
+        self.is_allowed = false;
+        Ok(())
+    }
+}
+
+/// What to do next for a request.
+#[expect(clippy::large_enum_variant, reason = "it never leaves the stack")]
+enum Next {
+    /// Send this.
+    Send(Request),
+    /// It is over.
+    Done(Outcome),
 }
 
 impl Web {
+    /// Returns a request of a document.
+    pub fn request(&self, document: NodeRef, url: Url, destination: &'static str) -> Request {
+        let mut request = Request::get(url, destination);
+        if let Some(global) = self.global_for(document) {
+            request.origin = self.origin_of(global);
+        }
+        if let Some(info) = crate::document::info(document) {
+            request.referrer = Some(self.referrer_url(document));
+            request.policy = info.policy.borrow().clone();
+        }
+        request
+    }
+
+    /// Returns the address a document tells others about.
+    pub fn referrer_url(&self, document: NodeRef) -> Url {
+        let mut document = document;
+        loop {
+            let info = crate::document::info(document);
+            let Some(info) = info else {
+                return crate::document::blank();
+            };
+            let url = info.url.borrow().clone();
+            let outer = (url.scheme() == "about")
+                .then(|| info.global.get())
+                .flatten()
+                .and_then(|global| self.scope_of(global)?.window.as_ref()?.parent.get())
+                .and_then(|parent| Some(self.scope_of(parent)?.window.as_ref()?.document()));
+            match outer {
+                Some(outer) => document = outer,
+                None => return url,
+            }
+        }
+    }
+
     /// Asks for something and does something with it once it is there. Returns
     /// the number of the request.
     pub fn fetch(
@@ -85,14 +639,43 @@ impl Web {
         held: Vec<AnyGc>,
         work: impl FnOnce(&Web, &[AnyGc], Outcome) + 'static,
     ) -> u32 {
+        let ticket = self.start(request, held, Box::new(work), false);
+        self.advance(ticket);
+        ticket
+    }
+
+    /// Asks for something and waits for it.
+    pub fn fetch_now(&self, request: Request) -> Outcome {
+        let result = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let inner = result.clone();
+        let work = Box::new(move |_: &Web, _: &[AnyGc], outcome| {
+            *inner.borrow_mut() = Some(outcome);
+        });
+        let ticket = self.start(request, Vec::new(), work, true);
+        self.advance(ticket);
+        while result.borrow().is_none() {
+            let outcome = self.client.wait(ticket);
+            self.handle(ticket, outcome);
+        }
+        let outcome = result.borrow_mut().take();
+        outcome.expect("the loop ended")
+    }
+
+    /// Notes a new request.
+    fn start(&self, request: Request, held: Vec<AnyGc>, work: Work, is_blocking: bool) -> u32 {
         let ticket = self.next_ticket.get();
         self.next_ticket.set(ticket + 1);
         let waiting = Waiting {
             held,
-            work: Box::new(work),
+            work,
+            request,
+            hops: 0,
+            tainting: Tainting::Basic,
+            is_asking: false,
+            is_allowed: false,
+            is_blocking,
         };
         self.roots.fetches.borrow_mut().insert(ticket, waiting);
-        self.client.fetch(ticket, request);
         ticket
     }
 
@@ -103,18 +686,208 @@ impl Web {
         }
     }
 
+    /// Sends a request or answers it without a server.
+    fn advance(&self, ticket: u32) {
+        let next = {
+            let mut fetches = self.roots.fetches.borrow_mut();
+            let Some(waiting) = fetches.get_mut(&ticket) else {
+                return;
+            };
+            self.next_step(waiting)
+        };
+        match next {
+            Next::Send(request) => self.client.fetch(ticket, request),
+            Next::Done(outcome) => {
+                let is_blocking = {
+                    let fetches = self.roots.fetches.borrow();
+                    fetches.get(&ticket).is_some_and(|it| it.is_blocking)
+                };
+                if is_blocking {
+                    self.finish(ticket, outcome);
+                } else {
+                    self.queue_task(Vec::new(), move |web, _| web.finish(ticket, outcome));
+                }
+            }
+        }
+    }
+
+    /// Finds out what to do for a request.
+    fn next_step(&self, waiting: &mut Waiting) -> Next {
+        let url = waiting.request.url.clone();
+        let request = &waiting.request;
+        let fail = |message: &str| Next::Done(Err(message.to_owned()));
+        let local = |kind: String, body: Vec<u8>| {
+            let headers = vec![("Content-Type".to_owned(), kind)];
+            let mut response = Response::new(url.clone(), 200, headers, body);
+            response.status_text = "OK".to_owned();
+            Next::Done(Ok(response))
+        };
+        match url.scheme() {
+            "http" | "https" => {}
+            "file" => return Next::Send(request.clone()),
+            "about" if url.path() == "blank" => {
+                return local("text/html;charset=utf-8".to_owned(), Vec::new());
+            }
+            "data" if request.mode == Mode::SameOrigin => {
+                return fail("the address is of another origin");
+            }
+            "data" => {
+                return match read_data_url(&url) {
+                    Some((kind, body)) => local(kind.to_string(), body),
+                    None => fail("the address is broken"),
+                };
+            }
+            "blob" => return self.read_blob_url(request, local),
+            _ => return fail("nobody knows the scheme of the address"),
+        }
+        let is_free = request.mode == Mode::Navigate;
+        if is_free || (!waiting.is_cross() && waiting.tainting == Tainting::Basic) {
+            return Next::Send(waiting.packed());
+        }
+        match request.mode {
+            Mode::SameOrigin => return fail("the address is of another origin"),
+            Mode::NoCors => {
+                if request.redirect != Redirect::Follow {
+                    return fail("redirects cannot be watched");
+                }
+                waiting.tainting = Tainting::Opaque;
+            }
+            _ => {
+                waiting.tainting = Tainting::Cors;
+                waiting.is_asking = !waiting.is_allowed && waiting.needs_permission();
+            }
+        }
+        Next::Send(waiting.packed())
+    }
+
+    /// Returns what is behind the address of a `Blob`.
+    fn read_blob_url(
+        &self,
+        request: &Request,
+        local: impl FnOnce(String, Vec<u8>) -> Next,
+    ) -> Next {
+        let fail = |message: &str| Next::Done(Err(message.to_owned()));
+        let name = request.url.without_fragment().to_string();
+        let blobs = self.blobs.borrow();
+        let Some(blob) = blobs.get(&name).filter(|_| request.method == "GET") else {
+            return fail("there is no such blob");
+        };
+        let blob: &Blob = blob;
+        let bytes = blob.bytes();
+        let ranges = request.headers.iter();
+        let mut ranges = ranges.filter(|(name, _)| name.eq_ignore_ascii_case("range"));
+        let length = ("Content-Length".to_owned(), bytes.len().to_string());
+        let Some((_, range)) = ranges.next() else {
+            let mut done = local(blob.kind.clone(), bytes.to_vec());
+            if let Next::Done(Ok(response)) = &mut done {
+                response.headers.insert(0, length);
+                if blob.kind.is_empty() {
+                    response.headers.truncate(1);
+                }
+            }
+            return done;
+        };
+        let range = range.trim().strip_prefix("bytes");
+        let range = range.and_then(|range| range.trim_start().strip_prefix('='));
+        let Some((start, end)) = range.and_then(|range| range.trim().split_once('-')) else {
+            return fail("the range is broken");
+        };
+        let (start, end) = (start.trim().parse::<usize>(), end.trim().parse::<usize>());
+        let last = bytes.len().saturating_sub(1);
+        let (start, end) = match (start, end) {
+            (Ok(start), Ok(end)) => (start, end.min(last)),
+            (Ok(start), Err(_)) => (start, last),
+            (Err(_), Ok(count)) => (bytes.len().saturating_sub(count), last),
+            _ => return fail("the range is broken"),
+        };
+        let Some(part) = bytes.get(start..=end) else {
+            return fail("the range is outside of the blob");
+        };
+        let mut done = local(blob.kind.clone(), part.to_vec());
+        if let Next::Done(Ok(response)) = &mut done {
+            let range = format!("bytes {start}-{end}/{}", bytes.len());
+            response.status = 206;
+            response.status_text = "Partial Content".to_owned();
+            let length = ("Content-Length".to_owned(), part.len().to_string());
+            response.headers.insert(0, length);
+            response.headers.push(("Content-Range".to_owned(), range));
+        }
+        done
+    }
+
     /// Hands over what was asked for.
     pub fn fetched(&self, ticket: u32, outcome: Outcome) {
-        let Some(waiting) = self.roots.fetches.borrow_mut().remove(&ticket) else {
-            return;
-        };
-        let held = List::from_vec(&self.heap, waiting.held);
-        (waiting.work)(self, &held, outcome);
+        self.handle(ticket, outcome);
         self.checkpoint();
+    }
+
+    /// Looks at what a server returned.
+    fn handle(&self, ticket: u32, outcome: Outcome) {
+        let result = {
+            let mut fetches = self.roots.fetches.borrow_mut();
+            let Some(waiting) = fetches.get_mut(&ticket) else {
+                return;
+            };
+            match outcome {
+                Ok(response) => judge(waiting, response),
+                Err(message) => Some(Err(message)),
+            }
+        };
+        match result {
+            Some(outcome) => self.finish(ticket, outcome),
+            None => self.advance(ticket),
+        }
+    }
+
+    /// Ends a request.
+    fn finish(&self, ticket: u32, outcome: Outcome) {
+        let waiting = self.roots.fetches.borrow_mut().remove(&ticket);
+        if let Some(waiting) = waiting {
+            let held = List::from_vec(&self.heap, waiting.held);
+            (waiting.work)(self, &held, outcome);
+        }
     }
 
     /// Reports whether anything is still to come.
     pub fn is_fetching(&self) -> bool {
         !self.roots.fetches.borrow().is_empty()
     }
+}
+
+/// Decides about a response. Returns nothing if another request is needed.
+fn judge(waiting: &mut Waiting, mut response: Response) -> Option<Outcome> {
+    let fail = |message: &str| Some(Err(message.to_owned()));
+    if waiting.is_asking {
+        if !waiting.is_permitted(&response) {
+            return fail("the server gave no permission");
+        }
+        waiting.is_asking = false;
+        waiting.is_allowed = true;
+        return None;
+    }
+    if waiting.tainting == Tainting::Cors && !waiting.is_shared(&response) {
+        return fail("the server does not share the response");
+    }
+    let is_redirect = [301, 302, 303, 307, 308].contains(&response.status);
+    if is_redirect {
+        match waiting.request.redirect {
+            Redirect::Error => return fail("there is a redirect"),
+            Redirect::Manual => {
+                response.tainting = Tainting::Redirect;
+                response.url = waiting.request.url.clone();
+                return Some(Ok(response));
+            }
+            Redirect::Follow => {}
+        }
+        if let Some(location) = response.header("location").map(str::to_owned) {
+            return match waiting.follow(&response, &location) {
+                Ok(()) => None,
+                Err(message) => fail(message),
+            };
+        }
+    }
+    response.tainting = waiting.tainting;
+    response.url = waiting.request.url.clone();
+    response.is_redirected = waiting.hops > 0;
+    Some(Ok(response))
 }

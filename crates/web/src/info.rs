@@ -5,6 +5,7 @@ use crate::web::Web;
 use dom::{Atom, NodeRef};
 use gc::{Gc, Marker, Trace};
 use js::object::Obj;
+use js::value::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 
@@ -69,6 +70,12 @@ pub struct ElementInfo {
     pub toggles: Cell<u32>,
     /// Whether it was open before the first of those.
     pub was_open: Cell<bool>,
+    /// Whether what a form sends is being collected.
+    pub is_collecting: Cell<bool>,
+    /// What a custom element adds to what a form sends.
+    pub submission: Cell<Option<Value>>,
+    /// The chosen files as a `FileList`.
+    pub files: Cell<Option<Obj>>,
     /// What a program said is wrong with the control.
     pub complaint: RefCell<String>,
     /// Whether a script already started.
@@ -99,6 +106,8 @@ unsafe impl Trace for ElementInfo {
         self.manual_slot.trace(marker);
         self.window.trace(marker);
         self.focus_before.trace(marker);
+        self.submission.trace(marker);
+        self.files.trace(marker);
     }
 }
 

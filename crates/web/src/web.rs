@@ -79,10 +79,17 @@ pub trait Client {
     fn fetch(&self, ticket: u32, request: Request);
     /// Something is not needed anymore.
     fn stop(&self, ticket: u32);
+    /// Waits for what a request returns, which [`Client::fetch`] was told
+    /// about.
+    fn wait(&self, ticket: u32) -> crate::fetching::Outcome;
     /// The page goes to another address.
     fn navigate(&self, url: Url);
     /// The page sends the contents of a form.
-    fn submit(&self, url: Url, body: Vec<u8>);
+    fn submit(&self, request: Request);
+    /// Returns the cookies programs of an address see.
+    fn cookies(&self, url: &Url) -> String;
+    /// Changes a cookie the way a program of an address says.
+    fn set_cookie(&self, url: &Url, text: &str);
     /// Returns what the browser calls itself.
     fn user_agent(&self) -> String;
 }
@@ -143,7 +150,7 @@ pub struct Web {
     /// What is kept alive.
     pub roots: Gc<Roots>,
     /// The program that shows the page.
-    pub client: Box<dyn Client>,
+    pub client: Rc<dyn Client>,
     /// How many programs of the page run inside each other.
     depth: Cell<u32>,
     /// Whether microtasks run.
@@ -160,6 +167,8 @@ pub struct Web {
     pub running_timer: Cell<u32>,
     /// Selectors that were read before.
     pub known_selectors: RefCell<FastMap<String, Rc<SelectorList>>>,
+    /// Blobs that have an address.
+    pub blobs: crate::files::Blobs,
     /// The import maps by the address of their window.
     pub import_maps: RefCell<Vec<(usize, ImportMap)>>,
 }
@@ -174,7 +183,7 @@ impl Deref for Web {
 
 impl Web {
     /// Makes an engine without windows.
-    pub fn new(client: Box<dyn Client>) -> Rc<Web> {
+    pub fn new(client: Rc<dyn Client>) -> Rc<Web> {
         let vm = Vm::new();
         let roots = vm.heap.alloc(Roots::default());
         vm.heap.add_root(move |marker| marker.mark(roots));
@@ -191,6 +200,7 @@ impl Web {
             next_ticket: Cell::new(1),
             running_timer: Cell::new(0),
             known_selectors: RefCell::default(),
+            blobs: RefCell::default(),
             import_maps: RefCell::default(),
         });
         let this: *const Web = &*web;

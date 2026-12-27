@@ -5,6 +5,7 @@ pub mod abort;
 pub mod activation;
 pub mod address;
 pub mod bind;
+pub mod coding;
 pub mod collection;
 pub mod control;
 pub mod convert;
@@ -15,15 +16,21 @@ pub mod error;
 pub mod event;
 pub mod exotic;
 pub mod fetching;
+pub mod files;
 pub mod form;
+pub mod formdata;
 pub mod html;
+pub mod http;
 pub mod idl;
 pub mod info;
+pub mod integrity;
 pub mod iterate;
 pub mod lifecycle;
+pub mod mime;
 pub mod node;
 pub mod object;
 pub mod observer;
+pub mod random;
 pub mod range;
 pub mod reflect;
 pub mod script;
@@ -37,6 +44,7 @@ pub mod tokens;
 pub mod tree;
 pub mod web;
 pub mod window;
+pub mod xhr;
 pub mod xml;
 
 pub use web::{Client, Web};
@@ -57,6 +65,11 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     select::CLASSES,
     table::CLASSES,
     address::CLASSES,
+    coding::CLASSES,
+    files::CLASSES,
+    formdata::CLASSES,
+    http::CLASSES,
+    xhr::CLASSES,
     shadow::CLASSES,
     custom::CLASSES,
     observer::CLASSES,

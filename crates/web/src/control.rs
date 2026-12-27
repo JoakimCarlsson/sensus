@@ -358,7 +358,12 @@ pub fn input_value(node: NodeRef) -> String {
     let own = attribute(node, name::value);
     match kind.as_str() {
         "checkbox" | "radio" => own.unwrap_or_else(|| "on".to_owned()),
-        "file" => String::new(),
+        "file" => {
+            let files = info(node).and_then(|info| info.files.get());
+            let first = files.and_then(|files| crate::files::files_of(&files).first().copied());
+            let name = first.and_then(|file| Some(crate::files::blob_of(&file)?.name.clone()));
+            name.map_or(String::new(), |name| format!("C:\\fakepath\\{name}"))
+        }
         _ if !has_own_value(&kind) => own.unwrap_or_default(),
         _ => {
             let known = info(node).and_then(|info| info.value.borrow().clone());
@@ -384,6 +389,7 @@ pub fn set_value(web: &Web, node: NodeRef, value: &str) -> Result<()> {
         let kind = control_type(node);
         if kind == "file" {
             if value.is_empty() {
+                web.info(node).files.set(None);
                 return Ok(());
             }
             let message = "This input element accepts a filename, which may only be programmatically set to the empty string.";
@@ -525,7 +531,7 @@ fn problems(node: NodeRef) -> u16 {
             "checkbox" => !is_checked(node),
             "radio" => !is_checked(node) && crate::form::checked_in_group(node).is_none(),
             "hidden" | "range" | "color" | "submit" | "image" | "reset" | "button" => false,
-            "file" => true,
+            "file" => value.is_empty(),
             _ if node.is_html(name::select) => is_placeholder_chosen(node),
             _ => value.is_empty() && is_mutable,
         };
@@ -1194,6 +1200,29 @@ pub const CLASSES: &[Class] = &[
                 Ok(web.wrap_or_null(found.filter(|found| found.is_html(name::datalist))))
             }),
             call("showPicker", crate::lifecycle::NOTHING),
+            both(
+                "files",
+                |web, this, _| {
+                    let node = web.node(this);
+                    if control_type(node) != "file" {
+                        return Ok(Value::NULL);
+                    }
+                    let own = web.info(node);
+                    let files = own.files.get();
+                    let files = files.unwrap_or_else(|| web.new_file_list(Vec::new()));
+                    own.files.set(Some(files));
+                    Ok(files.into())
+                },
+                |web, this, args| {
+                    let node = web.node(this);
+                    if let Some(files) = args[0].as_object()
+                        && control_type(node) == "file"
+                    {
+                        web.info(node).files.set(Some(files));
+                    }
+                    Ok(Value::UNDEFINED)
+                },
+            ),
         ],
     ),
     (
@@ -1313,8 +1342,16 @@ pub const CLASSES: &[Class] = &[
             }),
             call("setFormValue", |web, this, args| {
                 let node = form_inner(web, this)?;
-                let text = args[0].as_string().map(|text| text.to_string());
-                *web.info(node).value.borrow_mut() = text;
+                let value = args[0];
+                let object = value.as_object();
+                let entries = object.as_ref().and_then(crate::formdata::entries_of);
+                let value = match entries {
+                    Some(entries) => web.new_form_data(entries.borrow().clone()).into(),
+                    None => value,
+                };
+                web.info(node)
+                    .submission
+                    .set(Some(value).filter(|value| !value.is_null()));
                 Ok(Value::UNDEFINED)
             }),
             call("form", |web, this, _| {

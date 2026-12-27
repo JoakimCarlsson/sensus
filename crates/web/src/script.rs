@@ -2,7 +2,7 @@
 
 use crate::document::{Ready, info};
 use crate::event;
-use crate::fetching::Request;
+use crate::fetching::{Mode, Request};
 use crate::node::is_connected;
 use crate::web::Web;
 use dom::{NodeRef, name};
@@ -83,6 +83,11 @@ pub fn decode(bytes: &[u8], content_type: &str, fallback: Encoding) -> String {
             .then(|| Encoding::for_label(value))?
     });
     encoding::decode(bytes, named.unwrap_or(fallback))
+}
+
+/// Reports whether a server says that something is a script.
+fn is_script_response(response: &crate::fetching::Response) -> bool {
+    response.mime().is_some_and(|mime| mime.is_script())
 }
 
 /// Reports whether an element is a script.
@@ -457,22 +462,37 @@ impl Web {
             .attribute(name::charset)
             .and_then(|label| Encoding::for_label(&label))
             .unwrap_or(Encoding::UTF_8);
-        self.fetch(
-            Request::get(url, "script"),
-            vec![node.erase()],
-            move |web, held, outcome| {
-                let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
-                let source = match outcome {
-                    Ok(response) if response.is_ok() => {
-                        let kind = response.header("content-type").unwrap_or("").to_owned();
-                        let text = decode(&response.body, &kind, fallback);
-                        Source::Classic(Rc::new(text), response.url.to_string())
-                    }
-                    _ => Source::Missing,
-                };
-                web.script_arrived(node, source);
-            },
-        );
+        let request = self.script_request(node, url);
+        let integrity = crate::form::attribute(node, name::integrity).unwrap_or_default();
+        self.fetch(request, vec![node.erase()], move |web, held, outcome| {
+            let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
+            let source = match outcome {
+                Ok(response)
+                    if response.is_ok()
+                        && crate::integrity::is_intact(&integrity, &response.body) =>
+                {
+                    let kind = response.header("content-type").unwrap_or("").to_owned();
+                    let text = decode(&response.body, &kind, fallback);
+                    Source::Classic(Rc::new(text), response.url.to_string())
+                }
+                _ => Source::Missing,
+            };
+            web.script_arrived(node, source);
+        });
+    }
+
+    /// Returns the request for the script of an element.
+    fn script_request(&self, node: NodeRef, url: Url) -> Request {
+        let request = self.request(node.owner(), url, "script");
+        let shared = crate::form::attribute(node, name::crossorigin);
+        let mut request = request.shared_with(shared.as_deref());
+        let policy = crate::form::attribute(node, name::referrerpolicy);
+        if let Some(policy) = policy.map(|policy| policy.to_ascii_lowercase())
+            && crate::fetching::is_policy(&policy)
+        {
+            request.policy = policy;
+        }
+        request
     }
 
     /// Notes a script that is being loaded.
@@ -669,7 +689,10 @@ impl Web {
 
     /// Loads the module of an element.
     fn load_module_script(&self, node: NodeRef, global: Obj, url: Url) {
-        let request = Request::get(url, "script");
+        let mut request = self.script_request(node, url);
+        if request.mode != Mode::Cors {
+            request = request.shared_with(Some(""));
+        }
         self.fetch(
             request,
             vec![node.erase(), global.erase()],
@@ -677,7 +700,7 @@ impl Web {
                 let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
                 let global: Obj = unsafe { Gc::from_ptr(held[1].as_ptr().cast()) };
                 let response = match outcome {
-                    Ok(response) if response.is_ok() => response,
+                    Ok(response) if response.is_ok() && is_script_response(&response) => response,
                     _ => return web.script_arrived(node, Source::Missing),
                 };
                 let text = encoding::decode(&response.body, Encoding::UTF_8);
@@ -887,8 +910,16 @@ impl Host for Modules {
             return web.finish_load_module(ticket, Ok(known));
         }
         let name = url.to_string();
+        let document = web.document();
+        let destination = match kind.as_str() {
+            "json" => "json",
+            "css" => "style",
+            "text" => "text",
+            _ => "script",
+        };
+        let request = web.request(document, url, destination);
         web.fetch(
-            Request::get(url, "script"),
+            request.shared_with(Some("")),
             vec![global.erase()],
             move |web, held, outcome| {
                 let global: Obj = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
@@ -898,7 +929,16 @@ impl Host for Modules {
                         return web.finish_load_module(ticket, Ok(known));
                     }
                     let response = match outcome {
-                        Ok(response) if response.is_ok() => response,
+                        Ok(response)
+                            if response.is_ok()
+                                && match kind.as_str() {
+                                    "json" => response.mime().is_some_and(|mime| mime.is_json()),
+                                    "text" => true,
+                                    _ => is_script_response(&response),
+                                } =>
+                        {
+                            response
+                        }
                         _ => {
                             let message =
                                 format!("Failed to fetch dynamically imported module: {name}");

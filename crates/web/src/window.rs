@@ -308,13 +308,39 @@ impl Web {
 
     /// Loads an address into a frame.
     pub fn navigate_frame(&self, node: NodeRef, url: Url) {
+        let mut request = self.request(node.owner(), url, "iframe");
+        request.mode = crate::fetching::Mode::Navigate;
+        self.request_frame(node, request);
+    }
+
+    /// Returns the window with a name.
+    pub fn window_named(&self, name: &str) -> Option<Obj> {
+        let globals = self.roots.globals.borrow();
+        let mut globals = globals.iter().copied();
+        globals.find(|global| {
+            let scope = self.scope_of(*global);
+            let window = scope.and_then(|scope| scope.window.as_ref());
+            window.is_some_and(|window| *window.name.borrow() == name)
+        })
+    }
+
+    /// Takes a window to what a request returns.
+    pub fn go_with(&self, global: Obj, request: Request) {
+        match window(self, global).frame.get() {
+            Some(frame) => self.request_frame(frame, request),
+            None => self.client.submit(request),
+        }
+    }
+
+    /// Loads what a request returns into a frame.
+    fn request_frame(&self, node: NodeRef, request: Request) {
+        let url = request.url.clone();
         if url.scheme() == "javascript" {
             return;
         }
         let ticket = self.info(node).ticket.get();
         self.stop_fetch(ticket);
         self.hold_load(node.owner());
-        let request = Request::get(url.clone(), "iframe");
         let ticket = self.fetch(request, vec![node.erase()], move |web, held, outcome| {
             let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
             match outcome {
@@ -592,64 +618,26 @@ fn read_url(web: &Web, value: Value) -> Result<Url> {
 
 /// Encodes bytes given as characters.
 fn btoa(web: &Web, _: Obj, args: &[Value]) -> Result {
-    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let text = web.to_str(args[0])?;
-    let units = text.chars().to_units();
-    if units.iter().any(|unit| *unit > 255) {
+    let bytes: Option<Vec<u8>> = text
+        .chars()
+        .units()
+        .map(|unit| u8::try_from(unit).ok())
+        .collect();
+    let Some(bytes) = bytes else {
         let message = "The string to be encoded contains characters outside of the Latin1 range.";
         return Err(web.fail_dom("InvalidCharacterError", message));
-    }
-    let mut out = String::with_capacity(units.len().div_ceil(3) * 4);
-    for chunk in units.chunks(3) {
-        let byte = |at: usize| u32::from(chunk.get(at).copied().unwrap_or(0));
-        let bits = byte(0) << 16 | byte(1) << 8 | byte(2);
-        for at in 0..4 {
-            let digit = DIGITS[(bits >> (18 - 6 * at) & 63) as usize];
-            out.push(if at <= chunk.len() {
-                char::from(digit)
-            } else {
-                '='
-            });
-        }
-    }
-    Ok(web.text(&out))
+    };
+    Ok(web.text(&crate::coding::to_base64(&bytes)))
 }
 
 /// Decodes bytes to characters.
 fn atob(web: &Web, _: Obj, args: &[Value]) -> Result {
     let text = web.string(args[0]);
-    let mut clean: Vec<u8> = text
-        .bytes()
-        .filter(|byte| !b"\t\n\x0c\r ".contains(byte))
-        .collect();
-    if clean.len().is_multiple_of(4) {
-        for _ in 0..2 {
-            if clean.last() == Some(&b'=') {
-                clean.pop();
-            }
-        }
-    }
-    let digit = |byte: u8| match byte {
-        b'A'..=b'Z' => Some(byte - b'A'),
-        b'a'..=b'z' => Some(byte - b'a' + 26),
-        b'0'..=b'9' => Some(byte - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    };
-    let digits: Option<Vec<u8>> = clean.iter().map(|byte| digit(*byte)).collect();
-    let Some(digits) = digits.filter(|digits| digits.len() % 4 != 1) else {
+    let Some(bytes) = crate::coding::from_base64(text.as_bytes()) else {
         let message = "The string to be decoded is not correctly encoded.";
         return Err(web.fail_dom("InvalidCharacterError", message));
     };
-    let mut bytes = Vec::with_capacity(digits.len() * 3 / 4);
-    for chunk in digits.chunks(4) {
-        let bits = chunk
-            .iter()
-            .fold(0u32, |bits, digit| bits << 6 | u32::from(*digit));
-        let bits = bits << (6 * (4 - chunk.len()));
-        bytes.extend((0..chunk.len() - 1).map(|at| (bits >> (16 - 8 * at)) as u8));
-    }
     Ok(js::string::Str::latin1(&web.heap, &bytes).into())
 }
 

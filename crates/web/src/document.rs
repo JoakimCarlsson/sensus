@@ -73,6 +73,8 @@ pub struct DocumentInfo {
     pub blockers: Cell<u32>,
     /// The address of the page that led here.
     pub referrer: RefCell<String>,
+    /// How much others are told about the address.
+    pub policy: RefCell<String>,
     /// When it changed last, as text.
     pub modified: RefCell<String>,
     /// How many scripts must not write.
@@ -145,6 +147,7 @@ impl Web {
             ordered: RefCell::default(),
             blockers: Cell::new(0),
             referrer: RefCell::default(),
+            policy: RefCell::default(),
             modified: RefCell::default(),
             no_write: Cell::new(0),
             is_editable: Cell::new(false),
@@ -845,6 +848,18 @@ pub const CLASSES: &[Class] = &[
             call("referrer", |web, this, _| {
                 Ok(web.text(&own_info(web, this).referrer.borrow()))
             }),
+            both(
+                "cookie",
+                |web, this, _| {
+                    let url = own_info(web, this).url.borrow().clone();
+                    Ok(web.text(&web.client.cookies(&url)))
+                },
+                |web, this, args| {
+                    let url = own_info(web, this).url.borrow().clone();
+                    web.client.set_cookie(&url, &web.string(args[0]));
+                    Ok(Value::UNDEFINED)
+                },
+            ),
             call("lastModified", |web, this, _| {
                 Ok(web.text(&own_info(web, this).modified.borrow()))
             }),

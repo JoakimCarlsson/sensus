@@ -573,7 +573,7 @@ pub const CLASSES: &[Class] = &[(
         }),
         call("ownerDocument", |web, this, _| {
             let node = web.node(this);
-            let owner = Some(node.owner()).filter(|_| node.kind() != Kind::Document);
+            let owner = (node.kind() != Kind::Document).then(|| node.owner());
             Ok(web.wrap_or_null(owner))
         }),
         call("getRootNode", |web, this, args| {

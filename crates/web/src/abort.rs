@@ -114,7 +114,11 @@ fn abort(web: &Web, object: Obj, reason: Value) {
 }
 
 /// Makes a signal that follows others.
-fn any(web: &Web, _: Obj, args: &[Value]) -> Result {
+///
+/// # Errors
+///
+/// Fails if the argument is no list.
+pub fn any(web: &Web, _: Obj, args: &[Value]) -> Result {
     let made = new_signal(web);
     let list = web.to_object(args[0])?;
     for source in list.dense() {
