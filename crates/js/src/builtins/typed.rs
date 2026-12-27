@@ -1470,10 +1470,8 @@ fn install_typed(vm: &Vm) {
     );
     let method = vm.add_method(proto, vm.key("values"), "values", 0, values);
     vm.put(proto, keys.iterator, method.into(), Attributes::HIDDEN);
-    let shared = vm.own_ordinary(vm.proto(Proto::Array), keys.to_string);
-    if let Some(shared) = shared {
-        vm.put(proto, keys.to_string, shared.value, Attributes::HIDDEN);
-    }
+    let shared = vm.realm().array_text.get();
+    vm.put(proto, keys.to_string, shared, Attributes::HIDDEN);
     for (element, function) in Element::ALL.into_iter().zip(CLASSES) {
         let proto = vm.proto(proto_of(element));
         let own = vm.add_constructor(element.name(), 3, function, proto);

@@ -27,6 +27,7 @@ pub use source::Place;
 pub(crate) use source::global_eval;
 pub use state::{Keys, State};
 
+use crate::builtins::{ALL_PARTS, Waiting};
 use crate::object::{ArrayData, Obj, Object};
 use crate::shape::Shape;
 use crate::symbol::{Atoms, Key};
@@ -246,6 +247,10 @@ pub struct Realm {
     pub exec: Cell<Value>,
     /// The first value of `Iterator`.
     pub iterator_class: Cell<Value>,
+    /// The first value of `Array.prototype.toString`.
+    pub(crate) array_text: Cell<Value>,
+    /// One bit for each part of the library that was not made yet.
+    pub(crate) waiting: Cell<u8>,
     /// The functions of the library that are written in the language.
     pub(crate) hosted: Cell<Option<Obj>>,
     /// The first constructors of the prototypes.
@@ -280,6 +285,15 @@ impl Realm {
     fn lazy_shape(&self, proto: Proto) -> Gc<Shape> {
         self.lazy_shapes[proto as usize]
     }
+
+    /// Notes the first constructors of prototypes.
+    pub(crate) fn note_classes(&self, vm: &Vm, protos: &[Proto]) {
+        for proto in protos {
+            let own = vm.own_ordinary(self.proto(*proto), vm.state.keys.constructor);
+            let class = own.map_or(Value::UNDEFINED, |own| own.value);
+            self.classes.borrow_mut()[*proto as usize] = class;
+        }
+    }
 }
 
 unsafe impl Trace for Realm {
@@ -300,6 +314,7 @@ unsafe impl Trace for Realm {
         self.eval.trace(marker);
         self.exec.trace(marker);
         self.iterator_class.trace(marker);
+        self.array_text.trace(marker);
         self.protos.trace(marker);
         self.lazy_shapes.trace(marker);
         for (key, lexical) in &*self.lexicals.borrow() {
@@ -442,7 +457,13 @@ impl Vm {
     /// Creates a realm with prototypes that have no properties yet, and makes it
     /// the current one.
     pub fn new_realm(&self) -> Gc<Realm> {
-        self.new_realm_with(|shape| Object::plain(self, shape, 0))
+        let realm = self
+            .new_realm_with(|shape| Object::with(self, Kind::Object, shape, Waiting::default()));
+        if let Some(waiting) = realm.global.data::<Waiting>() {
+            waiting.realm.set(Some(realm));
+        }
+        realm.global.set_lazy(true);
+        realm
     }
 
     /// Creates a realm like [`Vm::new_realm`] whose global object a function
@@ -451,7 +472,8 @@ impl Vm {
         self.heap.pause(|| {
             let mut protos: Vec<Obj> = Vec::with_capacity(Proto::ALL.len());
             for _ in 0..Proto::ALL.len() {
-                protos.push(Object::plain(self, self.bare_shape, 0));
+                let waiting = Waiting::default();
+                protos.push(Object::with(self, Kind::Object, self.bare_shape, waiting));
             }
             let nothing = NativeData {
                 function: |_, _| Ok(Value::UNDEFINED),
@@ -493,13 +515,15 @@ impl Vm {
                 outer: Cell::new(None),
                 lexicals: RefCell::default(),
                 hosted: Cell::new(None),
-                classes: RefCell::default(),
+                classes: RefCell::new(vec![Value::UNDEFINED; Proto::ALL.len()]),
                 modules: RefCell::default(),
                 metas: RefCell::default(),
                 thrower: Cell::new(Value::UNDEFINED),
                 eval: Cell::new(Value::EMPTY),
                 exec: Cell::new(Value::EMPTY),
                 iterator_class: Cell::new(Value::UNDEFINED),
+                array_text: Cell::new(Value::UNDEFINED),
+                waiting: Cell::new(ALL_PARTS),
                 protos,
                 lazy_shapes,
             });
@@ -507,13 +531,15 @@ impl Vm {
                 data.realm.set(Some(realm));
             }
             self.state.realm.set(Some(realm));
+            for proto in &realm.protos {
+                if let Some(waiting) = proto.data::<Waiting>() {
+                    waiting.realm.set(Some(realm));
+                }
+            }
             crate::builtins::install(self);
-            let constructor = self.state.keys.constructor;
-            let classes = realm.protos.iter().map(|proto| {
-                let own = self.own_ordinary(*proto, constructor);
-                own.map_or(Value::UNDEFINED, |own| own.value)
-            });
-            *realm.classes.borrow_mut() = classes.collect();
+            let made = Proto::ALL.iter().copied();
+            let made = made.filter(|proto| !realm.proto(*proto).is_lazy());
+            realm.note_classes(self, &made.collect::<Vec<_>>());
             realm
         })
     }
@@ -558,11 +584,8 @@ impl Vm {
     /// Returns the constructor whose instances have a prototype.
     pub fn class_of(&self, proto: Proto) -> Value {
         let realm = self.realm();
-        let classes = realm.classes.borrow();
-        classes
-            .get(proto as usize)
-            .copied()
-            .unwrap_or(Value::UNDEFINED)
+        self.complete(realm.proto(proto));
+        realm.classes.borrow()[proto as usize]
     }
 
     /// Returns the shape without properties for a prototype.

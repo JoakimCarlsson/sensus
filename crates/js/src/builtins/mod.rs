@@ -28,9 +28,202 @@ use crate::shape::Attributes;
 use crate::string::Chars;
 use crate::symbol::Key;
 use crate::value::{Kind, Result, Value};
-use crate::vm::{Args, NativeFn, Vm};
+use crate::vm::{Args, NativeFn, Proto, Realm, Vm};
+use gc::{Gc, Marker, Trace};
+use std::cell::Cell;
+
+/// A part of the library that is made once something of it is used.
+struct Part {
+    /// Makes it.
+    install: fn(&Vm),
+    /// The global variables it has.
+    names: &'static [&'static str],
+    /// The prototypes it fills.
+    protos: &'static [Proto],
+}
+
+/// The parts of the library that wait.
+const PARTS: [Part; 7] = [
+    Part {
+        install: math::install,
+        names: &["Math"],
+        protos: &[],
+    },
+    Part {
+        install: collection::install,
+        names: &[
+            "Map",
+            "Set",
+            "WeakMap",
+            "WeakSet",
+            "WeakRef",
+            "FinalizationRegistry",
+        ],
+        protos: &[
+            Proto::Map,
+            Proto::Set,
+            Proto::MapIterator,
+            Proto::SetIterator,
+            Proto::WeakMap,
+            Proto::WeakSet,
+            Proto::WeakRef,
+            Proto::FinalizationRegistry,
+        ],
+    },
+    Part {
+        install: regexp::install,
+        names: &["RegExp"],
+        protos: &[Proto::RegExp, Proto::RegExpStringIterator],
+    },
+    Part {
+        install: |vm| {
+            typed::install(vm);
+            bytes::install(vm);
+        },
+        names: &[
+            "ArrayBuffer",
+            "SharedArrayBuffer",
+            "DataView",
+            "Atomics",
+            "Int8Array",
+            "Uint8Array",
+            "Uint8ClampedArray",
+            "Int16Array",
+            "Uint16Array",
+            "Int32Array",
+            "Uint32Array",
+            "Float16Array",
+            "Float32Array",
+            "Float64Array",
+            "BigInt64Array",
+            "BigUint64Array",
+        ],
+        protos: &[
+            Proto::ArrayBuffer,
+            Proto::SharedArrayBuffer,
+            Proto::DataView,
+            Proto::TypedArray,
+            Proto::Int8Array,
+            Proto::Uint8Array,
+            Proto::Uint8ClampedArray,
+            Proto::Int16Array,
+            Proto::Uint16Array,
+            Proto::Int32Array,
+            Proto::Uint32Array,
+            Proto::Float16Array,
+            Proto::Float32Array,
+            Proto::Float64Array,
+            Proto::BigInt64Array,
+            Proto::BigUint64Array,
+        ],
+    },
+    Part {
+        install: date::install,
+        names: &["Date"],
+        protos: &[Proto::Date],
+    },
+    Part {
+        install: dispose::install,
+        names: &["DisposableStack", "AsyncDisposableStack"],
+        protos: &[Proto::DisposableStack, Proto::AsyncDisposableStack],
+    },
+    Part {
+        install: temporal::install,
+        names: &["Temporal"],
+        protos: &[
+            Proto::Duration,
+            Proto::Instant,
+            Proto::PlainDate,
+            Proto::PlainTime,
+            Proto::PlainDateTime,
+            Proto::PlainYearMonth,
+            Proto::PlainMonthDay,
+            Proto::ZonedDateTime,
+        ],
+    },
+];
+/// One bit for each of [`PARTS`].
+pub(crate) const ALL_PARTS: u8 = (1 << PARTS.len()) - 1;
+
+/// The data of prototypes and plain global objects, whose properties may still
+/// have to be made.
+#[derive(Default)]
+pub(crate) struct Waiting {
+    /// The realm they belong to.
+    pub realm: Cell<Option<Gc<Realm>>>,
+}
+
+unsafe impl Trace for Waiting {
+    fn trace(&self, marker: &mut Marker) {
+        self.realm.trace(marker);
+    }
+}
 
 impl Vm {
+    /// Makes a part of the library of a realm unless that was done.
+    fn install_part(&self, realm: Gc<Realm>, at: usize) {
+        let left = realm.waiting.get();
+        if left & 1 << at == 0 {
+            return;
+        }
+        realm.waiting.set(left & !(1 << at));
+        let part = &PARTS[at];
+        for proto in part.protos {
+            realm.proto(*proto).set_lazy(false);
+        }
+        let before = self.state.realm.replace(Some(realm));
+        self.heap.pause(|| (part.install)(self));
+        realm.note_classes(self, part.protos);
+        self.state.realm.set(before);
+    }
+
+    /// Makes the part of the library of a realm that has a global variable.
+    /// Returns whether there was one that waited.
+    pub fn install_named(&self, realm: Gc<Realm>, key: Key) -> bool {
+        let Some(atom) = key.as_atom() else {
+            return false;
+        };
+        let Chars::Latin1(name) = atom.chars() else {
+            return false;
+        };
+        let mut parts = PARTS.iter();
+        let at = parts.position(|part| part.names.iter().any(|known| known.as_bytes() == name));
+        let at = at.filter(|at| realm.waiting.get() & 1 << at != 0);
+        if let Some(at) = at {
+            self.install_part(realm, at);
+        }
+        at.is_some()
+    }
+
+    /// Makes all of the library of a realm.
+    pub fn install_all(&self, realm: Gc<Realm>) {
+        for at in 0..PARTS.len() {
+            self.install_part(realm, at);
+        }
+    }
+
+    /// Makes what a prototype or plain global object has, of which a property
+    /// is wanted, or everything.
+    pub(crate) fn install_for(&self, object: Obj, waiting: &Waiting, key: Option<Key>) {
+        let Some(realm) = waiting.realm.get() else {
+            return;
+        };
+        if object == realm.global {
+            match key {
+                Some(key) => drop(self.install_named(realm, key)),
+                None => self.install_all(realm),
+            }
+            return;
+        }
+        let is_there = |proto: &Proto| realm.proto(*proto) == object;
+        if let Some(at) = PARTS
+            .iter()
+            .position(|part| part.protos.iter().any(is_there))
+        {
+            self.install_part(realm, at);
+        }
+    }
+
     /// Returns the key ASCII text stands for.
     pub fn key(&self, text: &str) -> Key {
         self.atoms
@@ -174,28 +367,28 @@ pub(crate) fn install(vm: &Vm) {
     }
     let key = vm.key("globalThis");
     vm.put(global, key, global.into(), Attributes::HIDDEN);
-    let install: [fn(&Vm); 19] = [
+    let install: [fn(&Vm); 11] = [
         object::install,
         function::install,
         error::install,
         primitive::install,
-        math::install,
         array::install,
         iterator::install,
-        collection::install,
         promise::install,
-        regexp::install,
         string::install,
         json::install,
-        typed::install,
         helper::install,
-        date::install,
-        dispose::install,
-        bytes::install,
         hosted::install,
-        temporal::install,
     ];
     install.iter().for_each(|install| install(vm));
+    let part = vm.own_ordinary(vm.proto(Proto::Array), vm.state.keys.to_string);
+    let text = part.map_or(Value::UNDEFINED, |own| own.value);
+    vm.realm().array_text.set(text);
+    for part in &PARTS {
+        for proto in part.protos {
+            vm.proto(*proto).set_lazy(true);
+        }
+    }
     vm.add_methods(global, &[("eval", 1, crate::vm::global_eval)]);
     vm.realm().eval.set(
         vm.own_ordinary(global, vm.key("eval"))

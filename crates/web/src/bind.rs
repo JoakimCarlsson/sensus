@@ -197,17 +197,25 @@ pub static HOOKS: Hooks = Hooks {
     enter,
 };
 
+/// Returns the realm of a global object.
+fn realm_of_global(web: &Web, global: Obj) -> Option<gc::Gc<js::vm::Realm>> {
+    match crate::object::data::<crate::watch::Twin>(&global) {
+        Some(twin) => twin.realm.get(),
+        None => web.scope_of(global).map(Scope::realm),
+    }
+}
+
 /// Stores a member of a prototype or global object that has it.
 fn resolve(vm: &Vm, object: Obj, key: Key) {
     let web = Web::of(vm);
     let realm = match object.data::<ProtoData>() {
         Some(data) => Some(data.realm),
-        None => match crate::object::data::<crate::watch::Twin>(&object) {
-            Some(twin) => twin.realm.get(),
-            None => web.scope_of(object).map(Scope::realm),
-        },
+        None => realm_of_global(web, object),
     };
     if let Some(realm) = realm {
+        if object.data::<ProtoData>().is_none() && web.install_named(realm, key) {
+            return;
+        }
         web.in_realm(realm, || resolve_here(web, object, key));
     }
 }
@@ -272,6 +280,9 @@ fn resolve_all(vm: &Vm, object: Obj) {
             }
         }
         return;
+    }
+    if let Some(realm) = realm_of_global(web, object) {
+        web.install_all(realm);
     }
     if let Some(scope) = web.scope_of(object) {
         let mut next = Some(scope.interface);
