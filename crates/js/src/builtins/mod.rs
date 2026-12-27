@@ -18,6 +18,7 @@ mod primitive;
 pub(crate) mod promise;
 pub(crate) mod regexp;
 mod string;
+pub(crate) mod temporal;
 mod typed;
 
 use crate::object::Accessor;
@@ -60,20 +61,21 @@ impl Vm {
     /// Makes a constructor for objects with a prototype and adds it to the
     /// global object.
     pub fn add_constructor(&self, name: &str, length: u32, function: NativeFn, proto: Obj) -> Obj {
-        let key = self.key(name);
-        let constructor = self.new_native(key, length, function, Vec::new());
+        let class = self.new_constructor(name, length, function, proto);
+        let global = self.realm().global;
+        self.put(global, self.key(name), class.into(), Attributes::HIDDEN);
+        class
+    }
+
+    /// Makes a constructor for objects with a prototype.
+    fn new_constructor(&self, name: &str, length: u32, function: NativeFn, proto: Obj) -> Obj {
+        let constructor = self.new_native(self.key(name), length, function, Vec::new());
         constructor.set_callable(true);
         let keys = &self.state.keys;
         self.put(constructor, keys.prototype, proto.into(), Attributes::NONE);
         self.put(
             proto,
             keys.constructor,
-            constructor.into(),
-            Attributes::HIDDEN,
-        );
-        self.put(
-            self.realm().global,
-            key,
             constructor.into(),
             Attributes::HIDDEN,
         );
@@ -171,7 +173,7 @@ pub(crate) fn install(vm: &Vm) {
     }
     let key = vm.key("globalThis");
     vm.put(global, key, global.into(), Attributes::HIDDEN);
-    let install: [fn(&Vm); 18] = [
+    let install: [fn(&Vm); 19] = [
         object::install,
         function::install,
         error::install,
@@ -190,6 +192,7 @@ pub(crate) fn install(vm: &Vm) {
         dispose::install,
         bytes::install,
         hosted::install,
+        temporal::install,
     ];
     install.iter().for_each(|install| install(vm));
     vm.add_methods(global, &[("eval", 1, crate::vm::global_eval)]);

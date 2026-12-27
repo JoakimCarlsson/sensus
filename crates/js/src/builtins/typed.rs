@@ -139,7 +139,7 @@ impl Vm {
             Kind::TypedArray => view(&object),
             _ => &object.data::<DataViewData>()?.0,
         };
-        let count = view.len().unwrap_or(0);
+        let count = view.count().unwrap_or(0);
         Some((view.buffer, view.offset, count * view.element.size()))
     }
 }
@@ -562,7 +562,7 @@ fn check_array(vm: &Vm, value: Value, method: &str) -> Result<(Obj, usize)> {
     let Some(object) = object else {
         return Err(vm.fail(ErrorKind::Type, "this is not a typed array."));
     };
-    match view(&object).len() {
+    match view(&object).count() {
         Some(length) => Ok((object, length)),
         None => Err(vm.fail_detached(&format!("%TypedArray%.prototype.{method}"))),
     }
@@ -856,20 +856,20 @@ fn buffer(vm: &Vm, args: &Args) -> Result {
 fn typed_byte_length(vm: &Vm, args: &Args) -> Result {
     let object = getter_view(vm, args, "byteLength")?;
     let view = view(&object);
-    Ok((view.len().unwrap_or(0) * view.element.size()).into())
+    Ok((view.count().unwrap_or(0) * view.element.size()).into())
 }
 
 /// `%TypedArray%.prototype.byteOffset`
 fn typed_byte_offset(vm: &Vm, args: &Args) -> Result {
     let object = getter_view(vm, args, "byteOffset")?;
     let view = view(&object);
-    Ok(view.len().map_or(0, |_| view.offset).into())
+    Ok(view.count().map_or(0, |_| view.offset).into())
 }
 
 /// `%TypedArray%.prototype.length`
 fn length(vm: &Vm, args: &Args) -> Result {
     let object = getter_view(vm, args, "length")?;
-    Ok(view(&object).len().unwrap_or(0).into())
+    Ok(view(&object).count().unwrap_or(0).into())
 }
 
 /// `%TypedArray%.prototype[Symbol.toStringTag]`
@@ -905,7 +905,7 @@ fn copy_within(vm: &Vm, args: &Args) -> Result {
     if count <= 0.0 {
         return Ok(args.this);
     }
-    let Some(now) = view(&array).len() else {
+    let Some(now) = view(&array).count() else {
         return Err(vm.fail_detached("%TypedArray%.prototype.copyWithin"));
     };
     let (to, from) = (to as usize, from as usize);
@@ -1002,7 +1002,7 @@ fn fill(vm: &Vm, args: &Args) -> Result {
     let size = length as f64;
     let start = vm.relative(args.get(1), size, 0.0)? as usize;
     let end = vm.relative(args.get(2), size, size)? as usize;
-    let Some(now) = view(&array).len() else {
+    let Some(now) = view(&array).count() else {
         return Err(vm.fail_detached("%TypedArray%.prototype.fill"));
     };
     for at in start..end.min(now) {
@@ -1071,7 +1071,7 @@ fn index_of(vm: &Vm, args: &Args) -> Result {
         return Ok(Value::int(-1));
     }
     let start = vm.relative(args.get(1), length as f64, 0.0)? as usize;
-    let now = view(&array).len().unwrap_or(0).min(length);
+    let now = view(&array).count().unwrap_or(0).min(length);
     for at in start..now {
         if Vm::strict_equals(element_at(vm, array, at), args.get(0)) {
             return Ok(at.into());
@@ -1096,7 +1096,7 @@ fn last_index_of(vm: &Vm, args: &Args) -> Result {
         };
         end = (last + 1.0).max(0.0) as usize;
     }
-    let now = view(&array).len().unwrap_or(0);
+    let now = view(&array).count().unwrap_or(0);
     for at in (0..end.min(now)).rev() {
         if Vm::strict_equals(element_at(vm, array, at), args.get(0)) {
             return Ok(at.into());
@@ -1218,7 +1218,7 @@ fn set(vm: &Vm, args: &Args) -> Result {
     if offset < 0.0 {
         return Err(vm.fail(ErrorKind::Range, "offset is out of bounds"));
     }
-    let Some(length) = view(&array).len() else {
+    let Some(length) = view(&array).count() else {
         return Err(vm.fail_detached("%TypedArray%.prototype.set"));
     };
     let source = vm.to_object(args.get(0))?;
@@ -1258,7 +1258,7 @@ fn slice(vm: &Vm, args: &Args) -> Result {
     if count == 0 {
         return Ok(made.into());
     }
-    let Some(now) = view(&array).len() else {
+    let Some(now) = view(&array).count() else {
         return Err(vm.fail_detached("%TypedArray%.prototype.slice"));
     };
     let start = start as usize;
@@ -1267,7 +1267,7 @@ fn slice(vm: &Vm, args: &Args) -> Result {
     if from.element == to.element
         && let (Some(source), Some(target)) = (from.place(start), to.place(0))
     {
-        let count = count.min(to.len().unwrap_or(0));
+        let count = count.min(to.count().unwrap_or(0));
         for byte in 0..count * from.element.size() {
             unsafe { target.add(byte).write(source.add(byte).read()) };
         }
@@ -1331,7 +1331,7 @@ fn to_sorted(vm: &Vm, args: &Args) -> Result {
 fn subarray(vm: &Vm, args: &Args) -> Result {
     let array = getter_view(vm, args, "subarray")?;
     let data = view(&array);
-    let size = data.len().unwrap_or(0) as f64;
+    let size = data.count().unwrap_or(0) as f64;
     let start = vm.relative(args.get(0), size, 0.0)?;
     let follows = data.fixed.is_none() && args.get(1).is_undefined();
     let end = vm.relative(args.get(1), size, size)?;
@@ -1361,7 +1361,7 @@ fn with(vm: &Vm, args: &Args) -> Result {
     } else {
         vm.to_number(value)?.into()
     };
-    let now = view(&array).len().unwrap_or(0);
+    let now = view(&array).count().unwrap_or(0);
     if at < 0.0 || at >= now as f64 {
         return Err(vm.fail(ErrorKind::Range, "Invalid typed array index"));
     }
@@ -1548,7 +1548,7 @@ fn view_buffer(vm: &Vm, args: &Args) -> Result {
 /// `DataView.prototype.byteLength`
 fn view_byte_length(vm: &Vm, args: &Args) -> Result {
     let object = this_view(vm, args, "byteLength")?;
-    match view_data(&object).len() {
+    match view_data(&object).count() {
         Some(length) => Ok(length.into()),
         None => Ok(Value::ZERO),
     }
@@ -1558,7 +1558,7 @@ fn view_byte_length(vm: &Vm, args: &Args) -> Result {
 fn view_byte_offset(vm: &Vm, args: &Args) -> Result {
     let object = this_view(vm, args, "byteOffset")?;
     let view = view_data(&object);
-    match view.len() {
+    match view.count() {
         Some(_) => Ok(view.offset.into()),
         None => Ok(Value::ZERO),
     }
@@ -1566,7 +1566,7 @@ fn view_byte_offset(vm: &Vm, args: &Args) -> Result {
 
 /// Returns the address of a value in a data view.
 fn view_place(vm: &Vm, view: &ViewData, at: usize, size: usize) -> Result<*mut u8> {
-    let Some(length) = view.len() else {
+    let Some(length) = view.count() else {
         return Err(vm.fail_detached("DataView method"));
     };
     if at.checked_add(size).is_none_or(|end| end > length) {
@@ -1662,7 +1662,7 @@ fn atomic_target(vm: &Vm, args: &Args) -> Result<(Obj, usize)> {
 
 /// Checks again that an element is there after programs could run.
 fn atomic_check(vm: &Vm, array: Obj, at: usize) -> Result<()> {
-    match view(&array).len() {
+    match view(&array).count() {
         None => Err(vm.fail_detached("Atomics operation")),
         Some(length) if at >= length => {
             Err(vm.fail(ErrorKind::Range, "Invalid atomic access index"))

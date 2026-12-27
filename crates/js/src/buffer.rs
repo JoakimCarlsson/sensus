@@ -325,7 +325,7 @@ impl ViewData {
     /// Returns the number of elements, or nothing if the buffer is too small
     /// or gone.
     #[inline]
-    pub fn len(&self) -> Option<usize> {
+    pub fn count(&self) -> Option<usize> {
         let buffer = self.buffer();
         let block = buffer.block.borrow();
         let bytes = block.as_ref()?.len();
@@ -338,7 +338,7 @@ impl ViewData {
     /// Returns the address of an element that exists.
     #[inline]
     pub fn place(&self, index: usize) -> Option<*mut u8> {
-        if index >= self.len()? {
+        if index >= self.count()? {
             return None;
         }
         let at = self.offset + index * self.element.size();

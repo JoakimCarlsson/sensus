@@ -802,7 +802,7 @@ impl Vm {
             Kind::Proxy => return self.proxy_keys(object),
             Kind::Namespace => self.namespace_keys(object, &mut keys)?,
             Kind::TypedArray => {
-                let count = Self::view(&object).len().unwrap_or(0);
+                let count = Self::view(&object).count().unwrap_or(0);
                 keys.extend((0..count as u32).map(Key::index));
             }
             Kind::StringObject => {

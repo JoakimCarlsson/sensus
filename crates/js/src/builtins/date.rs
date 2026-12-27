@@ -363,7 +363,7 @@ impl Legacy {
         let word = word.to_ascii_lowercase();
         let start = word.get(..3).unwrap_or(&word);
         let is = |name: &&str| name.eq_ignore_ascii_case(start);
-        if let Some(month) = MONTHS.iter().position(|name| is(name)) {
+        if let Some(month) = MONTHS.iter().position(&is) {
             self.month = Some(month as f64);
             return true;
         }
@@ -763,6 +763,15 @@ fn to_primitive(vm: &Vm, args: &Args) -> Result {
     Err(vm.fail(ErrorKind::Type, "Cannot convert object to primitive value"))
 }
 
+/// `Date.prototype.toTemporalInstant`
+fn to_instant(vm: &Vm, args: &Args) -> Result {
+    let time = vm.this_time(args)?;
+    if time.is_nan() {
+        return Err(vm.fail(ErrorKind::Range, "Invalid time value"));
+    }
+    Ok(vm.new_instant(time as i128 * 1_000_000))
+}
+
 /// Adds everything here.
 pub(super) fn install(vm: &Vm) {
     let proto = vm.proto(Proto::Date);
@@ -811,6 +820,7 @@ pub(super) fn install(vm: &Vm) {
             ("setYear", 1, set_year),
             ("toDateString", 0, to_date_string),
             ("toISOString", 0, to_iso_string),
+            ("toTemporalInstant", 0, to_instant),
             ("toJSON", 1, to_json),
             ("toString", 0, to_string),
             ("toTimeString", 0, to_time_string),

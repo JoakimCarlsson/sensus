@@ -145,7 +145,7 @@ fn from_hex(chars: Chars, limit: usize) -> Decoded {
         read: 0,
         error: None,
     };
-    if chars.len() % 2 != 0 {
+    if !chars.len().is_multiple_of(2) {
         done.error = Some("The number of hexadecimal digits is odd");
         return done;
     }
@@ -248,7 +248,7 @@ fn made(vm: &Vm, decoded: &Decoded) -> Result {
 /// Returns the number of elements of an array that can be written to.
 fn room(vm: &Vm, array: Obj) -> Result<usize> {
     let view = unsafe { array.data_unchecked::<ViewData>() };
-    let length = view.len();
+    let length = view.count();
     length.ok_or_else(|| wrong_type(vm, "The buffer of the array is detached"))
 }
 

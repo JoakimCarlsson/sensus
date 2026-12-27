@@ -78,7 +78,7 @@ fn array_next(vm: &Vm, args: &Args) -> Result {
     let index = data.next.get();
     let length = if array.kind() == Kind::TypedArray {
         let view = unsafe { array.data_unchecked::<ViewData>() };
-        let Some(length) = view.len() else {
+        let Some(length) = view.count() else {
             let message = "Cannot iterate over a typed array whose buffer is detached";
             return Err(vm.fail(ErrorKind::Type, message));
         };

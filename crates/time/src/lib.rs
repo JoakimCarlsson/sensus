@@ -1,5 +1,11 @@
-//! Dates of the Gregorian calendar and time zones.
+//! Dates, calendars, durations and time zones.
 
+pub mod calendar;
+pub mod duration;
+pub mod instant;
+pub mod parse;
+pub mod plain;
+pub mod round;
 mod zone;
 
 pub use zone::{Span, Zone};
