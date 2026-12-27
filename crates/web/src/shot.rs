@@ -1,0 +1,89 @@
+//! Pictures of documents.
+
+use crate::canvas::element_canvas;
+use crate::info::info as element_info;
+use crate::picture::{drawn, with_picture};
+use crate::scene::Scene;
+use crate::state::Live;
+use crate::web::Web;
+use css::style::Style;
+use dom::{NodeRef, Tree, name};
+use layout::tree::Page;
+use paint::Surface;
+use render::{Shot, Stage};
+use std::rc::Rc;
+use std::sync::Arc;
+
+impl Stage for Scene<'_> {
+    fn shown(&self, node: NodeRef, size: (u32, u32)) -> Option<Arc<Surface>> {
+        if node.is_html(name::canvas) {
+            return Some(element_canvas(self.web, node).snapshot());
+        }
+        let window = element_info(node).and_then(|info| info.window.get());
+        if let Some(window) = window {
+            let document = self.web.scope_of(window)?.document();
+            let (width, height) = self.web.frame_size(window)?;
+            let shot = Shot {
+                area: [0.0, 0.0, width, height],
+                scale: f64::from(size.0) / width.max(1.0),
+                base: [0; 4],
+            };
+            return self.web.shoot(document, &shot).map(Arc::new);
+        }
+        let loaded = with_picture(node, |shown| shown.loaded.clone())??;
+        let Some(document) = loaded.vector else {
+            return loaded.surface();
+        };
+        let ratio = self.device().ratio.max(0.1);
+        let own = (f64::from(size.0) / ratio, f64::from(size.1) / ratio);
+        Some(self.drawn(document, own, size))
+    }
+
+    fn drawn(&self, document: NodeRef, size: (f64, f64), pixels: (u32, u32)) -> Arc<Surface> {
+        drawn(document, size, pixels, || {
+            let Some(root) = crate::document::root_element(document) else {
+                return Surface::new(1, 1);
+            };
+            let scene = self.web.bare_scene(document, self.book());
+            render::draw(&scene, root, size, pixels)
+        })
+    }
+
+    fn style_in(&self, node: NodeRef, around: &Rc<Style>) -> Rc<Style> {
+        let live = Live { web: self.web };
+        self.looks.styles.style_in(node, around, &live)
+    }
+
+    fn address(&self, near: NodeRef, address: &str) -> Option<String> {
+        if address.starts_with("data:") {
+            return Some(address.to_owned());
+        }
+        let base = self.web.base_url(near.owner());
+        url::Url::parse(address, Some(&base)).map(|url| url.to_string())
+    }
+
+    fn target(&self, near: Option<NodeRef>, address: &str) -> Option<NodeRef> {
+        let (_, id) = address.split_once('#')?;
+        let mut top = near.unwrap_or(self.document);
+        while let Some(parent) = top.parent() {
+            top = parent;
+        }
+        let find = |id: &str| {
+            let mut nodes = Tree::descendants(top);
+            nodes.find(|node| {
+                let element = node.as_element();
+                let own = element.and_then(|own| own.attribute(name::id));
+                own.is_some_and(|own| &*own == id)
+            })
+        };
+        find(id)
+    }
+}
+
+impl Web {
+    /// Paints a part of a document, if a window shows it.
+    pub fn shoot(&self, document: NodeRef, shot: &Shot) -> Option<Surface> {
+        let (scene, view) = self.view_of(document)?;
+        Some(render::paint(&view, &scene, shot))
+    }
+}

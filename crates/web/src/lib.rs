@@ -57,6 +57,7 @@ pub mod select;
 pub mod shadow;
 pub mod shared;
 pub mod sheets;
+pub mod shot;
 pub mod state;
 pub mod storage;
 pub mod streams;

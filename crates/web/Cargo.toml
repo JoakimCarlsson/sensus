@@ -18,6 +18,7 @@ json = { workspace = true }
 layout = { workspace = true }
 paint = { workspace = true }
 regex = { workspace = true }
+render = { workspace = true }
 ring = { workspace = true }
 time = { workspace = true }
 unicode = { workspace = true }

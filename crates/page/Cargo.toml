@@ -11,5 +11,11 @@ net = { workspace = true }
 url = { workspace = true }
 web = { workspace = true }
 
+[dev-dependencies]
+dom = { workspace = true }
+image = { workspace = true }
+paint = { workspace = true }
+render = { workspace = true }
+
 [lints]
 workspace = true

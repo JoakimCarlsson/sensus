@@ -74,7 +74,7 @@ pub enum Space {
 
 impl Space {
     /// Returns the space with a name.
-    fn named(word: Word) -> Option<Space> {
+    pub fn named(word: Word) -> Option<Space> {
         Some(match word {
             Word::SRGB => Space::Srgb,
             Word::SRGB_LINEAR => Space::SrgbLinear,

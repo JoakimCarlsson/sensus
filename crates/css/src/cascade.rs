@@ -929,6 +929,17 @@ impl Styles {
         parent_style.expect("there was one element")
     }
 
+    /// Returns the style an element has in something that is not its parent.
+    pub fn style_in(
+        &self,
+        node: NodeRef,
+        around: &Rc<Style>,
+        environment: &dyn Environment,
+    ) -> Rc<Style> {
+        self.compute(node, None, Some(around), environment)
+            .expect("elements always have one")
+    }
+
     /// Returns the style of a pseudo-element, or nothing if no rule is for it.
     pub fn pseudo(
         &self,

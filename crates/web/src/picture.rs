@@ -36,6 +36,43 @@ pub struct Loaded {
     surface: OnceCell<Option<Arc<Surface>>>,
 }
 
+thread_local! {
+    /// What documents made of shapes looked like last, with the version of the
+    /// document and the size.
+    static DRAWN: RefCell<Vec<(DrawnKey, Arc<Surface>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// What a drawing was made for: the document, its version, its size and the
+/// number of pixels.
+type DrawnKey = (usize, u64, (u64, u64), (u32, u32));
+
+/// Returns a drawing that was made before, or makes it.
+pub fn drawn(
+    document: NodeRef,
+    size: (f64, f64),
+    pixels: (u32, u32),
+    make: impl FnOnce() -> Surface,
+) -> Arc<Surface> {
+    let version = crate::document::document_of(document).version.get();
+    let size = (size.0.to_bits(), size.1.to_bits());
+    let key = (document.as_ptr().addr().into(), version, size, pixels);
+    let known = DRAWN.with_borrow(|all| {
+        let found = all.iter().find(|(own, _)| *own == key);
+        found.map(|own| own.1.clone())
+    });
+    if let Some(known) = known {
+        return known;
+    }
+    let made = Arc::new(make());
+    DRAWN.with_borrow_mut(|all| {
+        if all.len() >= 32 {
+            all.remove(0);
+        }
+        all.push((key, made.clone()));
+    });
+    made
+}
+
 unsafe impl Trace for Loaded {
     fn trace(&self, marker: &mut Marker) {
         self.vector.trace(marker);

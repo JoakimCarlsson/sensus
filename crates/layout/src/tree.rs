@@ -104,6 +104,8 @@ pub struct Picture {
     pub natural: Natural,
     /// Its pixels, if it is there.
     pub surface: Option<Arc<Surface>>,
+    /// The document of one that is made of shapes, which has no pixels.
+    pub vector: Option<NodeRef>,
 }
 
 /// What layout asks about a page.

@@ -597,6 +597,7 @@ input,
 select,
 button,
 textarea {
+  appearance: auto;
   margin: 0;
   letter-spacing: initial;
   word-spacing: initial;

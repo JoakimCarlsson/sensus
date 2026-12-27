@@ -2463,7 +2463,7 @@ pub static PROPERTIES: [Definition; 510] = [
         name: "d",
         is_inherited: false,
         initial: "none",
-        syntax: "none | <string>",
+        syntax: "none | <path()>",
         longhands: &[],
     },
     Definition {

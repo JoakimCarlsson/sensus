@@ -40,13 +40,13 @@ pub struct Kept {
 /// A document as layout sees it.
 pub struct Scene<'w> {
     /// The engine.
-    web: &'w Web,
+    pub web: &'w Web,
     /// What is known about the document.
     info: Gc<DocumentInfo>,
     /// The document.
-    document: NodeRef,
+    pub document: NodeRef,
     /// Its styles.
-    looks: Rc<Looks>,
+    pub looks: Rc<Looks>,
     /// Its fonts.
     book: Rc<layout::Book>,
 }
@@ -334,7 +334,11 @@ impl Page for Scene<'_> {
         let (width, height) = (f64::from(loaded.width), f64::from(loaded.height));
         Some(Picture {
             natural: Natural::sized(width, height),
-            surface: loaded.surface(),
+            surface: match loaded.vector {
+                Some(_) => None,
+                None => loaded.surface(),
+            },
+            vector: loaded.vector,
         })
     }
 
@@ -417,6 +421,17 @@ pub fn counter_styles(sheets: &[Rc<Sheet>]) -> CounterStyles {
 }
 
 impl Web {
+    /// Returns a document that no window shows as layout sees it.
+    pub fn bare_scene(&self, document: NodeRef, book: Rc<layout::Book>) -> Scene<'_> {
+        Scene {
+            web: self,
+            info: info(document).expect("the document has data"),
+            document,
+            looks: self.looks(document),
+            book,
+        }
+    }
+
     /// Returns a document as layout sees it, if a window shows it.
     pub fn scene(&self, document: NodeRef) -> Option<Scene<'_>> {
         let info = info(document)?;

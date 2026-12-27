@@ -3,9 +3,13 @@
 //!
 //! Usage: `wpt <suite> [filter]...`. Results go to `build/wpt.txt`, one test
 //! to a line. With `--one <path>` a single test runs in this process and prints
-//! what it reports.
+//! what it reports. With `PICTURES` in the environment pages are compared with
+//! those they should look like instead.
 
+use dom::{NodeRef, Tree};
 use page::{Page, Settings};
+use paint::Surface;
+use render::Shot;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -74,6 +78,16 @@ fn settings(is_done: Arc<AtomicBool>) -> Settings {
 
 /// Runs one test in this process.
 fn run_one(path: &str) {
+    let is_done = Arc::new(AtomicBool::new(false));
+    let page = Page::new(settings(is_done.clone()));
+    page.navigate(address(path));
+    page.run(LIMIT, |_| is_done.load(Ordering::Relaxed));
+    let _ = std::io::stdout().flush();
+    std::process::exit(0);
+}
+
+/// Returns the address of a test.
+fn address(path: &str) -> Url {
     let is_safe = [".https.", ".serviceworker.", "wpt_flags=https"];
     let host = if path.contains(".h2.") || path.contains("wpt_flags=h2") {
         HTTP2_HOST
@@ -82,17 +96,205 @@ fn run_one(path: &str) {
     } else {
         HOST
     };
-    let is_done = Arc::new(AtomicBool::new(false));
-    let page = Page::new(settings(is_done.clone()));
     let text = match std::fs::canonicalize(path) {
         Ok(file) => format!("file://{}", file.display()),
         Err(_) => format!("{host}{path}"),
     };
-    let url = Url::parse(&text, None).expect("the address is valid");
-    page.navigate(url);
-    page.run(LIMIT, |_| is_done.load(Ordering::Relaxed));
-    let _ = std::io::stdout().flush();
-    std::process::exit(0);
+    Url::parse(&text, None).expect("the address is valid")
+}
+
+/// Reports whether an element has a class.
+fn has_class(node: NodeRef, wanted: &str) -> bool {
+    let element = node.as_element();
+    let classes = element.and_then(|own| own.attribute(dom::name::class));
+    classes.is_some_and(|own| own.split_ascii_whitespace().any(|own| own == wanted))
+}
+
+/// Shows a page and takes a picture of it once it says it is ready. Returns
+/// also the pages it should look like or not, with how far it may be off.
+fn picture(url: Url) -> Option<(Surface, Vec<Reference>)> {
+    let page = Page::new(settings(Arc::new(AtomicBool::new(false))));
+    let mut device = page.web.device.get();
+    (device.width, device.height) = (800.0, 600.0);
+    page.web.device.set(device);
+    page.navigate(url.clone());
+    let document = || {
+        let window = page.web.main_window()?;
+        Some(page.web.scope_of(window)?.document())
+    };
+    let is_there = || {
+        document().filter(|document| {
+            web::document::info(*document).is_some_and(|info| {
+                info.is_over.get() && info.url.borrow().to_string() != "about:blank"
+            })
+        })
+    };
+    let settle = || {
+        for _ in 0..3 {
+            let _ = page.web.view_of(document()?);
+            let seen = AtomicUsize::new(0);
+            page.run(Duration::from_millis(400), |_| {
+                let is_loading = document()
+                    .and_then(web::document::info)
+                    .is_some_and(|info| info.blockers.get() > 0);
+                !is_loading && seen.fetch_add(1, Ordering::Relaxed) > 30
+            });
+        }
+        Some(())
+    };
+    page.run(LIMIT, |_| is_there().is_some());
+    let root = web::document::root_element(is_there()?)?;
+    let is_waiting = || {
+        document()
+            .and_then(web::document::root_element)
+            .is_some_and(|root| has_class(root, "reftest-wait"))
+    };
+    settle();
+    if is_waiting() {
+        let window = page.web.main_window()?;
+        let scope = page.web.scope_of(window)?;
+        page.web.enter(scope.realm(), || {
+            web::event::fire_at(&page.web, root, "TestRendered", web::event::flag::BUBBLES);
+            Ok(())
+        });
+        page.run(LIMIT, |_| !is_waiting());
+        settle();
+    }
+    let shot = Shot {
+        area: [0.0, 0.0, 800.0, 600.0],
+        scale: 1.0,
+        base: [255; 4],
+    };
+    let made = page.web.shoot(document()?, &shot)?;
+    let mut references = Vec::new();
+    let mut fuzzy: Vec<(Option<String>, (u8, usize))> = Vec::new();
+    for node in Tree::descendants(document()?) {
+        let read = |name: &str| {
+            let element = node.as_element()?;
+            let own = element.attribute(dom::Atom::new(name));
+            own.map(|own| own.to_string())
+        };
+        if read("name").as_deref() == Some("fuzzy") {
+            fuzzy.extend(read("content").as_deref().map(read_fuzzy));
+        }
+        let is_match = match read("rel").as_deref() {
+            Some("match") => true,
+            Some("mismatch") => false,
+            _ => continue,
+        };
+        if let Some(url) = read("href").and_then(|href| Url::parse(&href, Some(&url))) {
+            references.push(Reference {
+                url,
+                is_match,
+                most: (0, 0),
+            });
+        }
+    }
+    for reference in &mut references {
+        for (name, most) in &fuzzy {
+            let fits = name
+                .as_ref()
+                .is_none_or(|name| reference.url.to_string().ends_with(name.as_str()));
+            if fits {
+                reference.most = *most;
+            }
+        }
+    }
+    Some((made, references))
+}
+
+/// A page another one should look like or not.
+struct Reference {
+    /// Its address.
+    url: Url,
+    /// Whether it should.
+    is_match: bool,
+    /// How much a pixel and how many pixels may differ.
+    most: (u8, usize),
+}
+
+/// Reads how far a page may be off, and from which one.
+fn read_fuzzy(text: &str) -> (Option<String>, (u8, usize)) {
+    let (name, rest) = match text.rsplit_once(':') {
+        Some((name, rest)) => (Some(name.trim().to_owned()), rest),
+        None => (None, text),
+    };
+    let mut parts = rest.split(';').map(|part| {
+        let own = part.rsplit(['=', '-']).next().unwrap_or("0");
+        own.trim().parse::<usize>().unwrap_or(0)
+    });
+    let most = parts.next().unwrap_or(0).min(255) as u8;
+    (name, (most, parts.next().unwrap_or(0)))
+}
+
+/// Writes a picture for somebody to look at.
+fn keep(surface: &Surface, name: &str) {
+    if let Ok(folder) = std::env::var("SHOTS") {
+        let bytes = image::write_png(&surface.to_bitmap());
+        let _ = std::fs::write(Path::new(&folder).join(name), bytes);
+    }
+}
+
+/// Compares a page with those it should look like, in this process.
+fn run_picture(path: &str) {
+    let finish = |line: String| {
+        println!("{line}");
+        let _ = std::io::stdout().flush();
+        std::process::exit(0);
+    };
+    let Some((own, references)) = picture(address(path)) else {
+        return finish("WPT 1 0 1 no picture".to_owned());
+    };
+    keep(&own, "own.png");
+    let mut is_good = !references.iter().any(|reference| reference.is_match);
+    let mut why = String::new();
+    for (number, reference) in references.iter().enumerate() {
+        let Some((other, _)) = picture(reference.url.clone()) else {
+            return finish("WPT 1 0 1 no reference".to_owned());
+        };
+        keep(&other, &format!("other{number}.png"));
+        let far = |(one, other): (&[u8; 4], &[u8; 4])| {
+            let parts = one.iter().zip(other);
+            parts
+                .map(|(one, other)| one.abs_diff(*other))
+                .max()
+                .unwrap_or(0)
+        };
+        let all = own.pixels.iter().zip(&other.pixels).map(far);
+        let (count, most) = all.fold((0, 0), |(count, most), far| {
+            (count + usize::from(far > 0), most.max(far))
+        });
+        let is_same = count == 0 || most <= reference.most.0 && count <= reference.most.1;
+        if reference.is_match && is_same {
+            is_good = true;
+        }
+        if is_same != reference.is_match {
+            why = format!("{count} pixels are off by up to {most}");
+            if !reference.is_match {
+                is_good = false;
+                break;
+            }
+        }
+    }
+    finish(if is_good {
+        "WPT 0 1 1".to_owned()
+    } else {
+        format!("WPT 0 0 1\nBAD {} :: {why}", references[0].url.path())
+    });
+}
+
+/// Reports whether tests are pictures.
+fn has_pictures() -> bool {
+    std::env::var_os("PICTURES").is_some()
+}
+
+/// Reports whether the source of a page names one it should look like.
+fn is_picture(source: &str) -> bool {
+    source.match_indices("match").any(|(at, _)| {
+        let before = source[..at].trim_end_matches("mis");
+        let before = before.trim_end_matches(['"', '\'', ' ']);
+        before.ends_with("rel=")
+    }) && !source.contains("/resources/testharness.js")
 }
 
 /// Adds the tests below a folder.
@@ -113,7 +315,19 @@ fn collect(root: &Path, folder: &Path, tests: &mut Vec<String>) {
         if name.contains(".tentative.") {
             continue;
         }
-        let source = || std::fs::read_to_string(&path).unwrap_or_default();
+        let source = || {
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        if has_pictures() {
+            let is_page = [".html", ".htm", ".xhtml", ".xht", ".svg"]
+                .iter()
+                .any(|end| name.ends_with(end));
+            if is_page && is_picture(&source()) {
+                tests.push(shown);
+            }
+            continue;
+        }
         if let Some(start) = shown.strip_suffix(".js") {
             let is_test = start.ends_with(".window") || start.ends_with(".any");
             if is_test {
@@ -165,7 +379,7 @@ fn collect(root: &Path, folder: &Path, tests: &mut Vec<String>) {
 fn run_apart(test: &str) -> (bool, String) {
     let program = std::env::current_exe().expect("the program has a path");
     let child = Command::new(program)
-        .args(["--one", test])
+        .args([if has_pictures() { "--picture" } else { "--one" }, test])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn();
@@ -189,7 +403,8 @@ fn run_apart(test: &str) -> (bool, String) {
         if let Ok(Some(status)) = child.try_wait() {
             break Some(status);
         }
-        if start.elapsed() > LIMIT + Duration::from_secs(5) {
+        let longest = LIMIT * if has_pictures() { 5 } else { 2 };
+        if start.elapsed() > longest {
             let _ = child.kill();
             let _ = child.wait();
             break None;
@@ -249,6 +464,9 @@ fn main() {
     if args[0] == "--one" {
         return run_one(&args[1]);
     }
+    if args[0] == "--picture" {
+        return run_picture(&args[1]);
+    }
     let root = std::fs::canonicalize(&args[0]).expect("the suite is there");
     let mut tests = Vec::new();
     for filter in &args[1..] {
@@ -277,6 +495,11 @@ fn main() {
         }
     });
     let lines = lines.into_inner().expect("nobody panics");
-    std::fs::write("build/wpt.txt", lines.join("\n")).expect("the folder is there");
+    let out = if has_pictures() {
+        "build/pictures.txt"
+    } else {
+        "build/wpt.txt"
+    };
+    std::fs::write(out, lines.join("\n")).expect("the folder is there");
     println!("{} of {} pass", passed.into_inner(), tests.len());
 }

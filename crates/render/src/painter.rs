@@ -1,0 +1,680 @@
+//! Goes through the steps of painting, with surfaces for what is painted as a
+//! whole.
+
+use crate::plane::Plane;
+use crate::{Shot, Stage};
+use css::color::Surroundings;
+use css::style::Style;
+use css::value::Value;
+use css::{Property, Word};
+use dom::NodeRef;
+use layout::effects;
+use layout::fragment::Shape;
+use layout::shape::{self, border_box};
+use layout::tree::flag;
+use layout::{Place, Spot, Step, View};
+use paint::{Area, Blend, Clip, Filter, Matrix, Outline, Paint, Rect, Rule, Smoothing, Source};
+use paint::{Surface, Tile};
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::Arc;
+
+/// The most pixels a side of a surface has.
+const MOST: i32 = 16_384;
+
+/// A surface that is painted on.
+pub(crate) struct Layer {
+    /// The pixels.
+    pub surface: Surface,
+    /// The map from the window to them.
+    pub map: Plane,
+    /// Where painting has an effect, the last one now.
+    pub clips: Vec<Clip>,
+}
+
+/// How something painted as a whole is put onto what is below.
+struct Group {
+    /// Its spot.
+    spot: u32,
+    /// How opaque it is.
+    opacity: f32,
+    /// How colors are mixed.
+    blend: Blend,
+    /// How many pixels one of the page has, if something changes them.
+    change: Option<f32>,
+    /// The map from its pixels to those of the layer below.
+    onto: Plane,
+    /// The outline it is cut to, in the box.
+    clip: Option<(Outline, Rule)>,
+    /// Whether it has masks.
+    has_mask: bool,
+}
+
+/// What a step that starts something left to be ended.
+enum Open {
+    /// Nothing.
+    Plain,
+    /// A clip.
+    Clip,
+    /// A layer.
+    Group(Box<Group>),
+}
+
+/// Paints a page.
+pub(crate) struct Painter<'a> {
+    /// The page.
+    pub view: &'a View,
+    /// What is asked about it.
+    pub stage: &'a dyn Stage,
+    /// How many pixels a pixel of the page has.
+    pub scale: f64,
+    /// Where all spots are.
+    pub places: Vec<Place>,
+    /// The surfaces, the last one on top.
+    pub layers: Vec<Layer>,
+    /// What was started.
+    opens: Vec<Open>,
+    /// What has something in it whose colors are mixed with it.
+    isolated: HashSet<u32>,
+    /// The fonts.
+    pub book: Rc<layout::Book>,
+    /// Whether the page is dark.
+    pub is_dark: bool,
+}
+
+impl<'a> Painter<'a> {
+    /// Gets ready to paint a part of a page.
+    pub fn new(view: &'a View, stage: &'a dyn Stage, shot: &Shot) -> Painter<'a> {
+        let [x, y, width, height] = shot.area;
+        let side = |own: f64| ((own * shot.scale).round() as i32).clamp(1, MOST * 2) as u32;
+        let mut surface = Surface::new(side(width), side(height));
+        if shot.base[3] > 0 {
+            surface.pixels.fill(paint::premultiply(shot.base));
+        }
+        let clip = Clip::new(surface.area());
+        Painter {
+            view,
+            stage,
+            scale: shot.scale,
+            places: view.places(stage),
+            layers: vec![Layer {
+                surface,
+                map: Plane::scaling(shot.scale).after(&Plane::translation(-x, -y)),
+                clips: vec![clip],
+            }],
+            opens: Vec::new(),
+            isolated: HashSet::new(),
+            book: stage.book(),
+            is_dark: stage.device().is_dark,
+        }
+    }
+
+    /// Paints everything and returns it.
+    pub fn run(mut self) -> Surface {
+        let steps = self.view.steps();
+        self.find_isolated(steps);
+        let mut at = 0;
+        while at < steps.len() {
+            match steps[at] {
+                Step::Enter(spot) => {
+                    if !self.enter(spot) {
+                        at += steps[at..]
+                            .iter()
+                            .position(|step| *step == Step::Leave(spot))
+                            .unwrap_or(0);
+                    }
+                }
+                Step::Leave(_) => self.leave(),
+                Step::Clip(spot) => self.clip_to(spot),
+                Step::Unclip => {
+                    self.layer().clips.pop();
+                }
+                Step::Decor(spot) if self.is_seen(spot) => self.decor(spot),
+                Step::Content(spot) if self.is_seen(spot) => self.content(spot),
+                Step::Outline(spot) if self.is_seen(spot) => self.frame(spot),
+                _ => {}
+            }
+            at += 1;
+        }
+        self.end()
+    }
+
+    /// Returns what was painted.
+    pub fn end(mut self) -> Surface {
+        self.layers.swap_remove(0).surface
+    }
+
+    /// Returns the pixels of a document made of shapes that is shown with some
+    /// size.
+    pub fn vector(&self, document: NodeRef, size: (f64, f64)) -> Option<Arc<Surface>> {
+        let side = |own: f64| (own * self.scale).round().clamp(1.0, 4096.0) as u32;
+        (size.0 > 0.0 && size.1 > 0.0).then(|| {
+            self.stage
+                .drawn(document, size, (side(size.0), side(size.1)))
+        })
+    }
+
+    /// Finds what is mixed with colors of something in it.
+    fn find_isolated(&mut self, steps: &[Step]) {
+        let mut open: Vec<u32> = Vec::new();
+        for step in steps {
+            match step {
+                Step::Enter(spot) => {
+                    let is_mixed = !self
+                        .view
+                        .style(*spot)
+                        .get(Property::MIX_BLEND_MODE)
+                        .is(Word::NORMAL);
+                    if is_mixed
+                        && let Some(around) = open.last()
+                        && *around != 0
+                    {
+                        self.isolated.insert(*around);
+                    }
+                    open.push(*spot);
+                }
+                Step::Leave(_) => {
+                    open.pop();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Returns the layer on top.
+    pub fn layer(&mut self) -> &mut Layer {
+        self.layers.last_mut().expect("there is always one")
+    }
+
+    /// Returns a spot.
+    pub fn spot(&self, number: u32) -> &'a Spot {
+        self.view.spot(number)
+    }
+
+    /// Returns the style of a spot.
+    pub fn style(&self, number: u32) -> &'a Rc<Style> {
+        self.view.style(number)
+    }
+
+    /// Returns what colors of a style are worked out with.
+    pub fn around(&self, style: &Style) -> Surroundings<'static> {
+        Surroundings {
+            basis: None,
+            current: style.color(),
+            is_dark: self.is_dark,
+        }
+    }
+
+    /// Reports whether a spot can be seen.
+    fn is_seen(&self, number: u32) -> bool {
+        if self.style(number).word(Property::VISIBILITY) != Word::VISIBLE {
+            return false;
+        }
+        self.layers
+            .last()
+            .and_then(|layer| layer.clips.last())
+            .is_some_and(|clip| !clip.area.is_empty())
+    }
+
+    /// Returns the map from a spot to the pixels of the layer on top.
+    pub fn plane(&self, number: u32) -> Plane {
+        let layer = self.layers.last().expect("there is always one");
+        layer
+            .map
+            .after(&Plane::of_place(&self.places[number as usize]))
+    }
+
+    /// Returns that map if it is flat.
+    pub fn matrix(&self, number: u32) -> Option<Matrix> {
+        self.plane(number).flat()
+    }
+
+    /// Fills an outline.
+    pub fn fill(&mut self, outline: &Outline, matrix: &Matrix, rule: Rule, paint: &Paint) {
+        let layer = self.layers.last_mut().expect("there is always one");
+        let clip = layer.clips.last().expect("there is always one");
+        layer.surface.fill(outline, matrix, rule, paint, clip);
+    }
+
+    /// Fills a rectangle.
+    pub fn fill_rect(&mut self, rect: &Rect, matrix: &Matrix, paint: &Paint) {
+        if rect.is_empty() {
+            return;
+        }
+        let mut outline = Outline::default();
+        paint::add_rect(&mut outline, rect);
+        self.fill(&outline, matrix, Rule::NonZero, paint);
+    }
+
+    /// Paints with what is outside of an outline left alone.
+    pub fn within(
+        &mut self,
+        outline: &Outline,
+        matrix: &Matrix,
+        rule: Rule,
+        paint: impl FnOnce(&mut Self),
+    ) {
+        let layer = self.layer();
+        let clip = layer.clips.last().expect("there is always one");
+        let own = clip.within(outline, matrix, rule, true);
+        if own.area.is_empty() {
+            return;
+        }
+        layer.clips.push(own);
+        paint(self);
+        self.layer().clips.pop();
+    }
+
+    /// Paints onto a surface of its own, which covers a rectangle of pixels,
+    /// and returns it with its first pixel.
+    pub fn apart(
+        &mut self,
+        area: Area,
+        paint: impl FnOnce(&mut Self),
+    ) -> Option<(Surface, (i32, i32))> {
+        let area = Area::new(
+            area.left,
+            area.top,
+            area.right.min(area.left.saturating_add(MOST)),
+            area.bottom.min(area.top.saturating_add(MOST)),
+        );
+        if area.is_empty() {
+            return None;
+        }
+        let map = self.layer().map;
+        self.push_layer(area, map);
+        paint(self);
+        let layer = self.layers.pop().expect("it was added");
+        Some((layer.surface, (area.left, area.top)))
+    }
+
+    /// Adds a layer for some pixels of the one a map leads to.
+    fn push_layer(&mut self, area: Area, map: Plane) {
+        let surface = Surface::new(area.width() as u32, area.height() as u32);
+        let moved = Plane::translation(-f64::from(area.left), -f64::from(area.top));
+        self.layers.push(Layer {
+            clips: vec![Clip::new(surface.area())],
+            surface,
+            map: moved.after(&map),
+        });
+    }
+
+    /// Puts a surface onto the layer on top.
+    pub fn draw(&mut self, surface: Surface, at: (i32, i32), alpha: f32, blend: Blend) {
+        let layer = self.layers.last_mut().expect("there is always one");
+        let clip = layer.clips.last().expect("there is always one");
+        layer
+            .surface
+            .draw(&Arc::new(surface), at.0, at.1, alpha, blend, clip);
+    }
+
+    /// Returns the area painting has an effect on.
+    pub fn clip_area(&self) -> Area {
+        let layer = self.layers.last().expect("there is always one");
+        let clip = layer.clips.last().expect("there is always one");
+        clip.area.shared(&layer.surface.area())
+    }
+
+    /// Moves the sides of a rectangle to whole pixels, if they are straight.
+    pub fn snap(&self, rect: &Rect, matrix: &Matrix) -> Rect {
+        if matrix.xy != 0.0 || matrix.yx != 0.0 || matrix.xx <= 0.0 || matrix.yy <= 0.0 {
+            return *rect;
+        }
+        let near = |at: f32, scale: f32, shift: f32| {
+            let own = f64::from(at) * f64::from(scale) + f64::from(shift);
+            ((own + 1e-4).round() - f64::from(shift)) / f64::from(scale)
+        };
+        let (left, right) = (
+            near(rect.x, matrix.xx, matrix.dx),
+            near(rect.right(), matrix.xx, matrix.dx),
+        );
+        let (top, bottom) = (
+            near(rect.y, matrix.yy, matrix.dy),
+            near(rect.bottom(), matrix.yy, matrix.dy),
+        );
+        Rect::new(
+            left as f32,
+            top as f32,
+            (right - left) as f32,
+            (bottom - top) as f32,
+        )
+    }
+
+    /// Returns the pixels a spot and all in it may change.
+    fn ink(&self, spot: u32, map: &Plane) -> Rect {
+        let end = self.view.spot(spot).end;
+        let mut all: Option<Rect> = None;
+        for number in spot..end {
+            let fragment = &self.spot(number).fragment;
+            let style = self.style(number);
+            let size = fragment.size;
+            let mut far = [0.0f32; 4];
+            let mut reach = |by: f32| far = far.map(|own| own.max(by));
+            match &fragment.shape {
+                Shape::Text(_) => {
+                    reach(style.font_size() as f32);
+                    for shadow in crate::decor::shadows(style.get(Property::TEXT_SHADOW)) {
+                        let own = shadow.blur * 1.5 + style.font_size() as f32;
+                        reach(own + shadow.x.abs().max(shadow.y.abs()));
+                    }
+                }
+                Shape::Line(_) => continue,
+                _ => {
+                    for shadow in crate::decor::shadows(style.get(Property::BOX_SHADOW)) {
+                        let own = shadow.blur * 1.5 + shadow.spread.max(0.0);
+                        reach(own + shadow.x.abs().max(shadow.y.abs()));
+                    }
+                    if style.word(Property::OUTLINE_STYLE) != Word::NONE {
+                        let own = style.px(Property::OUTLINE_WIDTH) + 2.0;
+                        reach((own + style.px(Property::OUTLINE_OFFSET).max(0.0)) as f32);
+                    }
+                    if !style.get(Property::BORDER_IMAGE_SOURCE).is(Word::NONE) {
+                        reach(crate::border::outset(style).into_iter().fold(0.0, f32::max));
+                    }
+                }
+            }
+            let [top, right, bottom, left] = far;
+            let rect = Rect::new(
+                -left,
+                -top,
+                size.width.to_f32() + left + right,
+                size.height.to_f32() + top + bottom,
+            );
+            let mut own = rect;
+            if matches!(fragment.shape, Shape::Block) && fragment.children.is_empty() {
+                own = own.joined(&fragment.spill.to_rect());
+            }
+            let place = Plane::of_place(&self.places[number as usize]);
+            let own = map.after(&place).bounds(&own);
+            all = Some(all.map_or(own, |known| known.joined(&own)));
+        }
+        all.unwrap_or_default()
+    }
+
+    /// Starts something painted as a whole and reports whether any of it can be
+    /// seen.
+    fn enter(&mut self, spot: u32) -> bool {
+        if spot == 0 {
+            self.opens.push(Open::Plain);
+            return true;
+        }
+        let style = self.style(spot);
+        let own = &self.view.tree[self.spot(spot).fragment.id];
+        let plane = self.plane(spot);
+        let is_transformed = self.places[spot as usize].map.is_some();
+        if is_transformed {
+            let is_hidden =
+                plane.size() < 0.0 && style.word(Property::BACKFACE_VISIBILITY) == Word::HIDDEN;
+            if is_hidden || plane.size().abs() < 1e-12 {
+                return false;
+            }
+        }
+        let is_element = !own.is(flag::ANONYMOUS) && own.node.is_some();
+        let flat = plane.flat();
+        let is = |property: Property, usual: Word| !is_element || style.get(property).is(usual);
+        let opacity = if is_element {
+            style.number(Property::OPACITY) as f32
+        } else {
+            1.0
+        };
+        if opacity <= 0.0 && is(Property::BACKDROP_FILTER, Word::NONE) {
+            return false;
+        }
+        let blend = if is(Property::MIX_BLEND_MODE, Word::NORMAL) {
+            Blend::Over
+        } else {
+            let word = style.word(Property::MIX_BLEND_MODE);
+            Blend::named(word.name()).unwrap_or(Blend::Over)
+        };
+        let grows = plane.size().abs().sqrt() as f32;
+        let has_filter = !is(Property::FILTER, Word::NONE);
+        let mut far = [0.0; 4];
+        if has_filter {
+            let value = style.get(Property::FILTER);
+            let own = effects::filters(value, &self.around(style));
+            let own: Vec<Filter> = own.into_iter().map(|own| scaled(own, grows)).collect();
+            far = paint::grown_by_filter(&own);
+            if value
+                .items()
+                .iter()
+                .any(|item| matches!(item, Value::Url(_)))
+            {
+                far = far.map(|own| own + 64.0 * grows);
+            }
+        }
+        let clip = if is(Property::CLIP_PATH, Word::NONE) {
+            None
+        } else {
+            self.clip_outline(spot, style.get(Property::CLIP_PATH))
+        };
+        if !is(Property::BACKDROP_FILTER, Word::NONE)
+            && let Some(matrix) = &flat
+        {
+            let own = effects::filters(style.get(Property::BACKDROP_FILTER), &self.around(style));
+            let own: Vec<Filter> = own.into_iter().map(|own| scaled(own, grows)).collect();
+            self.change_backdrop(spot, matrix, &own, opacity);
+        }
+        let has_mask = !is(Property::MASK_IMAGE, Word::NONE);
+        let needs_layer = flat.is_none()
+            || opacity < 1.0
+            || blend != Blend::Over
+            || has_filter
+            || has_mask
+            || self.isolated.contains(&spot);
+        if !needs_layer {
+            let Some((outline, rule)) = clip else {
+                self.opens.push(Open::Plain);
+                return true;
+            };
+            let matrix = flat.unwrap_or(Matrix::IDENTITY);
+            let layer = self.layer();
+            let before = layer.clips.last().expect("there is always one");
+            let own = before.within(&outline, &matrix, rule, true);
+            if own.area.is_empty() {
+                return false;
+            }
+            layer.clips.push(own);
+            self.opens.push(Open::Clip);
+            return true;
+        }
+        let below = self.layer().map;
+        let map = if flat.is_some() {
+            below
+        } else {
+            let place = Plane::of_place(&self.places[spot as usize]);
+            let Some(back) = place.inverse() else {
+                return false;
+            };
+            Plane::scaling(self.scale).after(&back)
+        };
+        let grow = |area: Area, by: [f32; 4]| {
+            Area::new(
+                area.left.saturating_sub(by[0] as i32),
+                area.top.saturating_sub(by[1] as i32),
+                area.right.saturating_add(by[2] as i32),
+                area.bottom.saturating_add(by[3] as i32),
+            )
+        };
+        let ink = Area::around(&self.ink(spot, &map));
+        let mut area = grow(ink, far);
+        if flat.is_some() {
+            let back = [far[2], far[3], far[0], far[1]];
+            area = area.shared(&grow(self.clip_area(), back));
+        }
+        if area.is_empty() {
+            return false;
+        }
+        area.right = area.right.min(area.left.saturating_add(MOST));
+        area.bottom = area.bottom.min(area.top.saturating_add(MOST));
+        self.push_layer(area, map);
+        let own = self.layer().map;
+        let Some(back) = own.inverse() else {
+            self.layers.pop();
+            return false;
+        };
+        self.opens.push(Open::Group(Box::new(Group {
+            spot,
+            opacity,
+            blend,
+            change: has_filter.then_some(grows),
+            onto: below.after(&back),
+            clip,
+            has_mask,
+        })));
+        true
+    }
+
+    /// Ends something painted as a whole.
+    fn leave(&mut self) {
+        let group = match self.opens.pop() {
+            Some(Open::Group(group)) => group,
+            Some(Open::Clip) => {
+                self.layer().clips.pop();
+                return;
+            }
+            _ => return,
+        };
+        if let Some(grows) = group.change {
+            let style = self.style(group.spot);
+            let fragment = &self.spot(group.spot).fragment;
+            let own = border_box(fragment).to_rect();
+            let matrix = self.matrix(group.spot).unwrap_or(Matrix::IDENTITY);
+            let node = self.view.tree[fragment.id].node;
+            let mut surface = std::mem::take(&mut self.layer().surface);
+            if let Some(node) = node {
+                let value = style.get(Property::FILTER);
+                self.change(&mut surface, node, style, value, grows, Some(&own), &matrix);
+            }
+            self.layer().surface = surface;
+        }
+        if group.has_mask {
+            self.mask(group.spot);
+        }
+        let layer = self.layers.pop().expect("it was added");
+        let mut clipped = false;
+        if let Some((outline, rule)) = &group.clip
+            && let Some(matrix) = self.matrix(group.spot)
+        {
+            let own = self.layer();
+            let before = own.clips.last().expect("there is always one");
+            let clip = before.within(outline, &matrix, *rule, true);
+            own.clips.push(clip);
+            clipped = true;
+        }
+        self.put(layer.surface, &group);
+        if clipped {
+            self.layer().clips.pop();
+        }
+    }
+
+    /// Puts the surface of a group onto the layer below.
+    fn put(&mut self, surface: Surface, group: &Group) {
+        if let Some(matrix) = group.onto.flat()
+            && [matrix.xx, matrix.yy] == [1.0, 1.0]
+            && [matrix.xy, matrix.yx] == [0.0, 0.0]
+        {
+            let at = (matrix.dx.round() as i32, matrix.dy.round() as i32);
+            self.draw(surface, at, group.opacity, group.blend);
+            return;
+        }
+        let (width, height) = (surface.width as f32, surface.height as f32);
+        let outline = group.onto.outline(&Rect::new(0.0, 0.0, width, height));
+        let paint = Paint {
+            source: Source::Tile(Tile {
+                surface: Arc::new(surface),
+                part: [0.0, 0.0, width, height],
+                projection: group.onto.projection(),
+                repeats: (false, false),
+                smoothing: Smoothing::Smooth,
+            }),
+            alpha: group.opacity,
+            blend: group.blend,
+            is_smooth: true,
+        };
+        self.fill(&outline, &Matrix::IDENTITY, Rule::NonZero, &paint);
+    }
+
+    /// Changes what is below a box.
+    fn change_backdrop(&mut self, spot: u32, matrix: &Matrix, filters: &[Filter], opacity: f32) {
+        let fragment = &self.spot(spot).fragment;
+        let rect = self.snap(&border_box(fragment).to_rect(), matrix);
+        let corners = shape::radii(self.style(spot), &rect);
+        let area = Area::around(&rect.mapped(matrix)).shared(&self.clip_area());
+        if area.is_empty() || filters.is_empty() {
+            return;
+        }
+        let layer = self.layer();
+        let mut below = Surface::new(area.width() as u32, area.height() as u32);
+        for y in area.top..area.bottom {
+            let row = &layer.surface.row(y as u32)[area.left as usize..area.right as usize];
+            below.row_mut((y - area.top) as u32).copy_from_slice(row);
+        }
+        paint::apply_filter(&mut below, filters);
+        let mut outline = Outline::default();
+        shape::add(&mut outline, &rect, &corners);
+        self.within(&outline, matrix, Rule::NonZero, |painter| {
+            painter.draw(below, (area.left, area.top), opacity, Blend::Over);
+        });
+    }
+
+    /// Lets only what is inside of a box be seen.
+    fn clip_to(&mut self, spot: u32) {
+        let outline = (spot != 0)
+            .then(|| self.matrix(spot))
+            .flatten()
+            .map(|matrix| (self.clip_shape(spot, &matrix), matrix));
+        let layer = self.layer();
+        let before = layer.clips.last().expect("there is always one");
+        let own = match outline {
+            Some((outline, matrix)) => before.within(&outline, &matrix, Rule::NonZero, true),
+            None => before.clone(),
+        };
+        layer.clips.push(own);
+    }
+
+    /// Returns what of a box that cuts off its content is seen.
+    fn clip_shape(&self, spot: u32, matrix: &Matrix) -> Outline {
+        let fragment = &self.spot(spot).fragment;
+        let style = self.style(spot);
+        let border = self.snap(&border_box(fragment).to_rect(), matrix);
+        let sides = shape::sides(&fragment.border);
+        let mut rect = self.snap(&fragment.padding_box().to_rect(), matrix);
+        let mut corners = shape::inner_radii(&shape::radii(style, &border), sides);
+        let is_open = |property: Property| style.word(property) == Word::CLIP;
+        if is_open(Property::OVERFLOW_X) || is_open(Property::OVERFLOW_Y) {
+            let value = style.get(Property::OVERFLOW_CLIP_MARGIN);
+            for item in value.items() {
+                match item {
+                    Value::Word(Word::CONTENT_BOX) => rect = fragment.content_box().to_rect(),
+                    Value::Word(Word::BORDER_BOX) => rect = border,
+                    other => {
+                        let by = other.resolve(0.0).unwrap_or(0.0) as f32;
+                        rect = rect.grown(by);
+                        corners = shape::outer_radii(&corners, by);
+                    }
+                }
+            }
+        }
+        let far = 1e6;
+        if style.word(Property::OVERFLOW_X) == Word::VISIBLE && is_open(Property::OVERFLOW_Y) {
+            rect = Rect::new(rect.x - far, rect.y, rect.width + far * 2.0, rect.height);
+            corners = Default::default();
+        }
+        if style.word(Property::OVERFLOW_Y) == Word::VISIBLE && is_open(Property::OVERFLOW_X) {
+            rect = Rect::new(rect.x, rect.y - far, rect.width, rect.height + far * 2.0);
+            corners = Default::default();
+        }
+        let mut outline = Outline::default();
+        shape::add(&mut outline, &rect, &corners);
+        outline
+    }
+}
+
+/// Returns a filter for a page with more pixels.
+pub(crate) fn scaled(filter: Filter, by: f32) -> Filter {
+    match filter {
+        Filter::Blur(across, down) => Filter::Blur(across * by, down * by),
+        Filter::Shadow(x, y, blur, color) => Filter::Shadow(x * by, y * by, blur * by, color),
+        other => other,
+    }
+}

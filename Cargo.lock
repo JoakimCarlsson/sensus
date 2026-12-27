@@ -154,8 +154,12 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 name = "page"
 version = "0.1.0"
 dependencies = [
+ "dom",
  "encoding",
+ "image",
  "net",
+ "paint",
+ "render",
  "url",
  "web",
 ]
@@ -172,6 +176,18 @@ dependencies = [
 name = "regex"
 version = "0.1.0"
 dependencies = [
+ "unicode",
+]
+
+[[package]]
+name = "render"
+version = "0.1.0"
+dependencies = [
+ "css",
+ "dom",
+ "font",
+ "layout",
+ "paint",
  "unicode",
 ]
 
@@ -295,6 +311,7 @@ dependencies = [
  "layout",
  "paint",
  "regex",
+ "render",
  "ring",
  "time",
  "unicode",
