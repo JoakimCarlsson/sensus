@@ -164,6 +164,9 @@ protos! {
     PlainYearMonth,
     PlainMonthDay,
     ZonedDateTime,
+    Locale,
+    NumberFormat,
+    PluralRules,
     DisposableStack,
     AsyncDisposableStack,
     Error,
@@ -268,6 +271,8 @@ pub struct Realm {
     pub iterator_class: Cell<Value>,
     /// The first value of `Array.prototype.toString`.
     pub(crate) array_text: Cell<Value>,
+    /// The symbol under which old constructors of `Intl` keep their objects.
+    pub(crate) fallback: Cell<Value>,
     /// One bit for each part of the library that was not made yet.
     pub(crate) waiting: Cell<u8>,
     /// The functions of the library that are written in the language.
@@ -334,6 +339,7 @@ unsafe impl Trace for Realm {
         self.exec.trace(marker);
         self.iterator_class.trace(marker);
         self.array_text.trace(marker);
+        self.fallback.trace(marker);
         self.protos.trace(marker);
         self.lazy_shapes.trace(marker);
         for (key, lexical) in &*self.lexicals.borrow() {
@@ -545,6 +551,7 @@ impl Vm {
                 exec: Cell::new(Value::EMPTY),
                 iterator_class: Cell::new(Value::UNDEFINED),
                 array_text: Cell::new(Value::UNDEFINED),
+                fallback: Cell::new(Value::UNDEFINED),
                 waiting: Cell::new(ALL_PARTS),
                 protos,
                 lazy_shapes,

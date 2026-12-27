@@ -437,6 +437,10 @@ fn install_number(vm: &Vm) {
         &[
             ("toExponential", 1, to_exponential),
             ("toFixed", 1, to_fixed),
+            ("toLocaleString", 0, |vm, args| {
+                let value = this_number(vm, args, "toLocaleString")?;
+                vm.number_to_locale(Value::number(value), args)
+            }),
             ("toPrecision", 1, to_precision),
             ("toString", 1, number_to_string),
             ("valueOf", 0, number_value_of),
@@ -701,6 +705,10 @@ pub(super) fn install(vm: &Vm) {
     vm.add_methods(
         proto,
         &[
+            ("toLocaleString", 0, |vm, args| {
+                let value = this_bigint(vm, args, "toLocaleString")?;
+                vm.number_to_locale(value, args)
+            }),
             ("toString", 0, bigint_to_string),
             ("valueOf", 0, bigint_value_of),
         ],

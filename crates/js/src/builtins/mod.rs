@@ -11,6 +11,7 @@ mod function;
 mod helper;
 mod hosted;
 pub(crate) mod inspect;
+mod intl;
 mod iterator;
 mod json;
 mod math;
@@ -43,7 +44,7 @@ struct Part {
 }
 
 /// The parts of the library that wait.
-const PARTS: [Part; 7] = [
+const PARTS: [Part; 8] = [
     Part {
         install: math::install,
         names: &["Math"],
@@ -141,9 +142,14 @@ const PARTS: [Part; 7] = [
             Proto::ZonedDateTime,
         ],
     },
+    Part {
+        install: intl::install,
+        names: &["Intl"],
+        protos: &[Proto::Locale, Proto::NumberFormat, Proto::PluralRules],
+    },
 ];
 /// One bit for each of [`PARTS`].
-pub(crate) const ALL_PARTS: u8 = (1 << PARTS.len()) - 1;
+pub(crate) const ALL_PARTS: u8 = u8::MAX >> (8 - PARTS.len());
 
 /// The data of prototypes and plain global objects, whose properties may still
 /// have to be made.

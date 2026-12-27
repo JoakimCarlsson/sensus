@@ -640,6 +640,24 @@ fn to_lower_case(vm: &Vm, args: &Args) -> Result {
     Ok(change_case(vm, text, false))
 }
 
+/// Changes the case of text as a language does it.
+fn change_locale_case(vm: &Vm, args: &Args, name: &str, upper: bool) -> Result {
+    let text = this_string(vm, args, name)?;
+    let prepared = vm.prepare_case(&text.to_string(), args, upper)?;
+    let text = prepared.map_or(text, |text| Str::from_text(&vm.heap, &text));
+    Ok(change_case(vm, text, upper))
+}
+
+/// `String.prototype.toLocaleLowerCase`
+fn to_locale_lower_case(vm: &Vm, args: &Args) -> Result {
+    change_locale_case(vm, args, "toLocaleLowerCase", false)
+}
+
+/// `String.prototype.toLocaleUpperCase`
+fn to_locale_upper_case(vm: &Vm, args: &Args) -> Result {
+    change_locale_case(vm, args, "toLocaleUpperCase", true)
+}
+
 /// `String.prototype.toUpperCase`
 fn to_upper_case(vm: &Vm, args: &Args) -> Result {
     let text = this_string(vm, args, "toUpperCase")?;
@@ -819,8 +837,8 @@ pub(super) fn install(vm: &Vm) {
             ("startsWith", 1, starts_with),
             ("substr", 2, substr),
             ("substring", 2, substring),
-            ("toLocaleLowerCase", 0, to_lower_case),
-            ("toLocaleUpperCase", 0, to_upper_case),
+            ("toLocaleLowerCase", 0, to_locale_lower_case),
+            ("toLocaleUpperCase", 0, to_locale_upper_case),
             ("toLowerCase", 0, to_lower_case),
             ("toString", 0, to_string),
             ("toUpperCase", 0, to_upper_case),

@@ -18,6 +18,7 @@ gc = { path = "crates/gc" }
 html = { path = "crates/html" }
 image = { path = "crates/image" }
 layout = { path = "crates/layout" }
+locale = { path = "crates/locale" }
 job = { path = "crates/job" }
 js = { path = "crates/js" }
 json = { path = "crates/json" }

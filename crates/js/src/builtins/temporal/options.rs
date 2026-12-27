@@ -135,11 +135,11 @@ pub(super) fn calendar_text(calendar: Calendar, shows: Shows) -> String {
 }
 
 /// Whether a missing option is an error or stands for something.
-pub(super) type Default<T> = Option<T>;
+pub(in crate::builtins) type Default<T> = Option<T>;
 
 impl Vm {
     /// Returns options, which may be missing.
-    pub(super) fn to_options(&self, value: Value) -> Result<Option<Obj>> {
+    pub(in crate::builtins) fn to_options(&self, value: Value) -> Result<Option<Obj>> {
         if value.is_undefined() {
             return Ok(None);
         }
@@ -164,7 +164,7 @@ impl Vm {
     }
 
     /// Returns an option.
-    pub(super) fn option(&self, options: Option<Obj>, name: &str) -> Result {
+    pub(in crate::builtins) fn option(&self, options: Option<Obj>, name: &str) -> Result {
         match options {
             Some(options) => self.get(options, self.key(name)),
             None => Ok(Value::UNDEFINED),
@@ -172,7 +172,7 @@ impl Vm {
     }
 
     /// Returns an option that is one of some strings.
-    pub(super) fn choice<T: Copy>(
+    pub(in crate::builtins) fn choice<T: Copy>(
         &self,
         options: Option<Obj>,
         name: &str,
