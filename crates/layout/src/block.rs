@@ -1,0 +1,1245 @@
+//! Blocks below each other, with margins that share their space and boxes that
+//! float beside them.
+
+use crate::engine::{Builder, Engine, Frame, INSETS, Pages, Space, length, size_names};
+use crate::fragment::{Child, Edge, Fragment};
+use crate::geometry::{Axes, Bounds, Len, Logical, Offset, Sides, Size};
+use crate::tree::{BoxId, Control, Kind, flag};
+use css::value::Value;
+use css::{Property, Word};
+use std::rc::Rc;
+
+/// Margins that share their space.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Strut {
+    /// The largest.
+    most: Len,
+    /// The smallest, if one is less than nothing.
+    least: Len,
+}
+
+impl Strut {
+    /// Adds a margin.
+    pub fn add(&mut self, margin: Len) {
+        self.most = self.most.max(margin);
+        self.least = self.least.min(margin);
+    }
+
+    /// Returns the space all need together.
+    pub fn sum(self) -> Len {
+        self.most + self.least
+    }
+}
+
+/// A box that floats, with its margins.
+#[derive(Clone, Copy, Debug)]
+struct Floating {
+    /// Its left side on the line.
+    left: Len,
+    /// Its right side.
+    right: Len,
+    /// Where it starts.
+    start: Len,
+    /// Where it ends.
+    end: Len,
+    /// Whether it is at the left.
+    is_left: bool,
+}
+
+/// How far the blocks of a box are laid out. Places are from the corner of the
+/// box that holds all of them.
+#[derive(Clone, Debug, Default)]
+pub struct Flow {
+    /// The boxes that float.
+    floats: Vec<Floating>,
+    /// Where the next thing goes, without margins.
+    pub cursor: Len,
+    /// The margins before it.
+    pub strut: Strut,
+    /// Where the open blocks start, as far as that is known.
+    pub tops: Vec<Option<Len>>,
+    /// Where blocks turned out to start that were guessed wrong before.
+    hints: Vec<Option<Len>>,
+    /// How many starts became known.
+    count: usize,
+    /// Where the open blocks were guessed to start.
+    guess: Option<Len>,
+    /// Whether a guess was wrong.
+    is_wrong: bool,
+    /// Where columns or pages end.
+    pub pages: Option<Pages>,
+    /// Whether the next thing starts a new column or page.
+    must_break: bool,
+}
+
+impl Flow {
+    /// Returns where the next thing starts if it has no margin.
+    pub fn next(&self) -> Len {
+        self.cursor + self.strut.sum()
+    }
+
+    /// Settles where the open blocks start, and that margins from here on are
+    /// others.
+    pub fn commit(&mut self) {
+        let at = self.next();
+        if self.tops.last().is_some_and(Option::is_none) {
+            if self.guess.take().is_some_and(|guess| guess != at) {
+                self.hints.resize(self.count + 1, None);
+                self.hints[self.count] = Some(at);
+                self.is_wrong = true;
+            }
+            self.count += 1;
+            for top in self.tops.iter_mut().rev() {
+                if top.is_some() {
+                    break;
+                }
+                *top = Some(at);
+            }
+        }
+        self.cursor = at;
+        self.strut = Strut::default();
+    }
+
+    /// Returns where something starts that floats or is placed. Guesses that
+    /// if it is not known.
+    fn place_now(&mut self) -> Len {
+        if self.tops.last().is_some_and(Option::is_some) {
+            return self.next();
+        }
+        let hint = self.hints.get(self.count).copied().flatten();
+        let at = hint.unwrap_or(self.next());
+        self.guess = Some(at);
+        at
+    }
+
+    /// Returns where a box floats that is met at a place.
+    pub fn start_of_float(&mut self, at: Len) -> Len {
+        if self.tops.last().is_some_and(Option::is_some) {
+            at
+        } else {
+            self.place_now()
+        }
+    }
+
+    /// Returns how far down the boxes go that float on some sides.
+    fn clear_line(&self, left: bool, right: bool) -> Option<Len> {
+        let floats = self.floats.iter();
+        let own = floats.filter(|own| if own.is_left { left } else { right });
+        own.map(|own| own.end).max()
+    }
+
+    /// Returns the left and right side of the room between floating boxes.
+    pub fn room(&self, start: Len, end: Len, left: Len, right: Len) -> (Len, Len) {
+        let (mut from, mut to) = (left, right);
+        let end = end.max(start + Len::STEP);
+        for own in &self.floats {
+            if own.start < end && own.end > start && own.end > own.start {
+                if own.is_left {
+                    from = from.max(own.right);
+                } else {
+                    to = to.min(own.left);
+                }
+            }
+        }
+        (from, to)
+    }
+
+    /// Returns the next place further down where there is more room.
+    pub fn next_room(&self, start: Len) -> Option<Len> {
+        let ends = self.floats.iter().map(|own| own.end);
+        ends.filter(|end| *end > start).min()
+    }
+
+    /// Reports whether something floats.
+    pub fn has_floats(&self) -> bool {
+        !self.floats.is_empty()
+    }
+
+    /// Moves down to the next column or page if something of a height does not
+    /// fit into this one.
+    pub fn make_room(&mut self, height: Len) {
+        let Some(pages) = self.pages else { return };
+        let into = (pages.at + self.cursor).0.rem_euclid(pages.height.0.max(1));
+        let into = Len(into);
+        let is_forced = std::mem::take(&mut self.must_break);
+        if into > Len::ZERO && (is_forced || into + height > pages.height) {
+            self.cursor += pages.height - into;
+        }
+    }
+
+    /// Returns the pages for a box that starts at a place.
+    pub fn pages_at(&self, at: Len) -> Option<Pages> {
+        let pages = self.pages?;
+        Some(Pages {
+            height: pages.height,
+            at: pages.at + at,
+        })
+    }
+}
+
+/// Something in a block: where it is, or was guessed to be.
+struct Placed {
+    /// Its left side.
+    left: Len,
+    /// Where it starts.
+    start: Len,
+    /// What it is.
+    what: What,
+}
+
+/// What is in a block.
+enum What {
+    /// A fragment, with whether its base lines are those of the block.
+    Fragment(Rc<Fragment>, bool),
+    /// Something placed further out.
+    Out(BoxId, Logical<Edge>),
+}
+
+/// The content of a block while it is filled.
+pub struct Filling {
+    /// What is in it.
+    placed: Vec<Placed>,
+}
+
+impl Filling {
+    /// Adds a fragment.
+    pub fn add(&mut self, left: Len, start: Len, fragment: Rc<Fragment>, has_baseline: bool) {
+        self.placed.push(Placed {
+            left,
+            start,
+            what: What::Fragment(fragment, has_baseline),
+        });
+    }
+
+    /// Adds something placed further out.
+    pub fn add_out(&mut self, left: Len, start: Len, id: BoxId, edges: Logical<Edge>) {
+        self.placed.push(Placed {
+            left,
+            start,
+            what: What::Out(id, edges),
+        });
+    }
+}
+
+/// Content that was laid out for columns, one below the other.
+pub struct Strip {
+    /// What is in it, with whether its base lines count.
+    pub children: Vec<(Logical, Rc<Fragment>, bool)>,
+    /// What is placed further out.
+    pub outs: Vec<(Logical, BoxId, Logical<Edge>)>,
+    /// How high it is.
+    pub height: Len,
+    /// The height of the highest thing that cannot be cut.
+    pub tallest: Len,
+    /// Whether something asks for a new column.
+    pub has_breaks: bool,
+}
+
+impl Strip {
+    /// Returns how many columns of a height it takes.
+    pub fn columns(&self, height: Len) -> usize {
+        let height = height.0.max(1);
+        (self.height.0.saturating_add(height - 1) / height).max(1) as usize
+    }
+}
+
+/// Returns the height of the highest line or picture in a fragment.
+fn tallest(fragment: &Fragment, axes: Axes) -> Len {
+    let is_whole = !matches!(fragment.shape, crate::fragment::Shape::Block);
+    if is_whole {
+        return fragment.logical(axes).block;
+    }
+    let children = fragment.children.iter();
+    let inner = children.map(|child| tallest(&child.fragment, axes));
+    inner.max().unwrap_or_default()
+}
+
+/// The content box of a block.
+#[derive(Clone, Copy, Debug)]
+pub struct Room {
+    /// Its left side.
+    pub left: Len,
+    /// Its width.
+    pub width: Len,
+    /// What percentages of the height are of.
+    pub height: Option<Len>,
+}
+
+/// A side for `float` and `clear`.
+fn is_left(word: Word, axes: Axes) -> bool {
+    match word {
+        Word::LEFT => true,
+        Word::RIGHT => false,
+        Word::INLINE_END => axes.is_reversed,
+        _ => !axes.is_reversed,
+    }
+}
+
+impl Engine<'_> {
+    /// Returns the size percentages of heights in a box are of.
+    pub fn inner_height(&self, id: BoxId, space: &Space, frame: &Frame) -> Option<Len> {
+        let own = &self.tree[id];
+        if own.is(flag::ANONYMOUS) && own.control.is_none() && matches!(own.kind, Kind::Block) {
+            return space.percent.block;
+        }
+        if space.fixed.block.is_some() && !space.is_definite {
+            return None;
+        }
+        if let Some(known) = self.known_block(id, space, frame) {
+            return Some((known - frame.block()).or_zero());
+        }
+        let is_plain = matches!(own.kind, Kind::Block) && !own.is(flag::OUT);
+        let (_, (size, ..)) = size_names(self.axes(id));
+        if self.tree.is_quirky && is_plain && own.style.get(size).is(Word::AUTO) {
+            return space.percent.block;
+        }
+        None
+    }
+
+    /// Lays out children of a box, or its lines, in a strip of a width that is
+    /// cut into columns of a height.
+    pub fn fill_strip(
+        &self,
+        id: BoxId,
+        children: Option<&[BoxId]>,
+        width: Len,
+        height: Option<Len>,
+    ) -> Strip {
+        let axes = self.axes(id);
+        let room = Room {
+            left: Len::ZERO,
+            width,
+            height: None,
+        };
+        let mut hints = Vec::new();
+        let (filling, flow) = loop {
+            let mut flow = Flow {
+                tops: vec![Some(Len::ZERO)],
+                hints: std::mem::take(&mut hints),
+                pages: height.map(|height| Pages {
+                    height,
+                    at: Len::ZERO,
+                }),
+                ..Flow::default()
+            };
+            let mut filling = Filling { placed: Vec::new() };
+            match children {
+                Some(children) => {
+                    for child in children {
+                        self.fill_child(id, *child, &room, &mut flow, &mut filling);
+                    }
+                }
+                None => self.fill(id, &room, &mut flow, &mut filling),
+            }
+            if !flow.is_wrong || flow.hints.len() > 64 {
+                break (filling, flow);
+            }
+            hints = flow.hints;
+        };
+        let floats = flow.clear_line(true, true).unwrap_or_default();
+        let own = children.unwrap_or(&self.tree[id].children);
+        let has_breaks = own.iter().any(|child| {
+            let style = self.style(*child);
+            is_forced(style.word(Property::BREAK_BEFORE))
+                || is_forced(style.word(Property::BREAK_AFTER))
+        });
+        let mut strip = Strip {
+            children: Vec::with_capacity(filling.placed.len()),
+            outs: Vec::new(),
+            height: flow.next().max(floats).or_zero(),
+            tallest: Len::ZERO,
+            has_breaks,
+        };
+        for placed in filling.placed {
+            let at = Logical::new(placed.left, placed.start);
+            match placed.what {
+                What::Fragment(fragment, has_line) => {
+                    strip.tallest = strip.tallest.max(tallest(&fragment, axes));
+                    strip.children.push((at, fragment, has_line));
+                }
+                What::Out(child, edges) => strip.outs.push((at, child, edges)),
+            }
+        }
+        strip
+    }
+
+    /// Lays out a block whose content does not mix with what is around it.
+    pub fn layout_block(&self, id: BoxId, space: &Space) -> Fragment {
+        let axes = self.axes(id);
+        let own = &self.tree[id];
+        let mut frame = self.frame(id, space.base);
+        let inline = self.inline_size(id, space, &frame);
+        let room = Room {
+            left: frame.left(),
+            width: (inline - frame.inline()).or_zero(),
+            height: self.inner_height(id, space, &frame),
+        };
+        let legend = own.marker.filter(|_| own.is(flag::FIELDSET));
+        let legend = legend.map(|legend| self.layout_legend(legend, axes, &room));
+        let mut shift = Len::ZERO;
+        if let Some((_, fragment, margins)) = &legend {
+            let height = fragment.logical(axes).block + margins.end;
+            if height > frame.border.start {
+                shift = height - frame.border.start;
+                frame.padding.start += shift;
+            }
+        }
+        let mut hints = Vec::new();
+        let (mut filling, mut flow) = loop {
+            let mut flow = Flow {
+                cursor: frame.start(),
+                tops: vec![Some(Len::ZERO)],
+                hints: std::mem::take(&mut hints),
+                pages: space.pages,
+                ..Flow::default()
+            };
+            let mut filling = Filling { placed: Vec::new() };
+            self.fill(id, &room, &mut flow, &mut filling);
+            if !flow.is_wrong || flow.hints.len() > 64 {
+                break (filling, flow);
+            }
+            hints = flow.hints;
+        };
+        if own.is(flag::LINES) && flow.cursor == frame.start() && self.has_empty_line(id) {
+            flow.cursor += self.line_height(own.style.clone().as_ref(), id);
+        }
+        let floats = flow.clear_line(true, true).unwrap_or_default();
+        let end = flow.next().max(floats).max(frame.start());
+        let content = end + frame.end();
+        let mut size = self.block_size(id, space, &frame, inline, content);
+        if self.tree.is_quirky
+            && own.is(flag::ROOT | flag::BODY)
+            && !own.is(flag::OUT | flag::FLOATS)
+            && let Some(height) = space.height
+            && own.style.get(Property::HEIGHT).is(Word::AUTO)
+        {
+            let margins = self.plain_margins(id, axes, space.base);
+            size = size.max(height - margins.block());
+        }
+        let free = size - content;
+        let line = filling.placed.iter().find_map(|placed| match &placed.what {
+            What::Fragment(own, true) => own.baseline.map(|own| placed.start + own),
+            _ => None,
+        });
+        let line = line.unwrap_or(end);
+        let shifted = match own.kind {
+            Kind::Cell if own.style.get(Property::ALIGN_CONTENT).is(Word::NORMAL) => {
+                match own.style.get(Property::VERTICAL_ALIGN) {
+                    Value::Word(Word::MIDDLE) => free.half(),
+                    Value::Word(Word::BOTTOM) => free,
+                    Value::Word(Word::TOP) => Len::ZERO,
+                    _ => space.baseline.map_or(Len::ZERO, |wanted| wanted - line),
+                }
+            }
+            _ => self.block_shift(id, free),
+        };
+        if shifted != Len::ZERO {
+            for placed in &mut filling.placed {
+                placed.start += shifted;
+            }
+        }
+        let mut builder = Builder::new(id, axes, frame);
+        builder.is_definite = room.height.is_some();
+        self.unload(filling, Len::ZERO, Len::ZERO, &mut builder);
+        if let Some((left, fragment, _)) = legend {
+            let own = fragment.logical(axes).block;
+            let start = ((frame.border.start - own).half()).or_zero();
+            builder
+                .children
+                .insert(0, (Logical::new(left, start), fragment));
+            builder.frame.padding.start -= shift;
+        }
+        self.finish(builder, Logical::new(inline, size), space)
+    }
+
+    /// Returns how far the content of a block moves because of the room that
+    /// is left across lines.
+    fn block_shift(&self, id: BoxId, free: Len) -> Len {
+        let own = &self.tree[id];
+        let value = own.style.get(Property::ALIGN_CONTENT);
+        let mut words = value.items().iter().filter_map(Value::word);
+        let is_safe = value.items().iter().any(|item| item.is(Word::SAFE));
+        let is_unsafe = value.items().iter().any(|item| item.is(Word::UNSAFE));
+        let place = words.find(|word| !matches!(*word, Word::SAFE | Word::UNSAFE | Word::LAST));
+        let place = place.unwrap_or(Word::NORMAL);
+        if place == Word::NORMAL {
+            let is_centered = matches!(
+                own.control.as_deref(),
+                Some(
+                    Control::Button
+                        | Control::Field(..)
+                        | Control::Label(_)
+                        | Control::Menu(..)
+                        | Control::File(..)
+                )
+            );
+            if is_centered {
+                return free.half();
+            }
+            return Len::ZERO;
+        }
+        let shift = match place {
+            Word::CENTER | Word::SPACE_AROUND | Word::SPACE_EVENLY => free.half(),
+            Word::END | Word::FLEX_END => free,
+            _ => Len::ZERO,
+        };
+        let is_distributed = matches!(place, Word::SPACE_AROUND | Word::SPACE_EVENLY);
+        let is_held = is_safe || is_distributed || own.is(flag::CLIPS) && !is_unsafe;
+        if is_held { shift.or_zero() } else { shift }
+    }
+
+    /// Lays out the legend of a group. Returns it with its left side and its
+    /// margins.
+    fn layout_legend(
+        &self,
+        legend: BoxId,
+        axes: Axes,
+        room: &Room,
+    ) -> (Len, Rc<Fragment>, crate::geometry::Edges) {
+        let space = self.space_in(legend, axes, Logical::new(Some(room.width), room.height));
+        let fragment = self.layout(legend, &space);
+        let given = self.margins(legend, axes, space.base);
+        let margins = self.plain_margins(legend, axes, space.base);
+        let width = fragment.logical(axes).inline;
+        let free = room.width - width - margins.inline();
+        let style = self.style(legend);
+        let align = match style.word(Property::JUSTIFY_SELF) {
+            Word::AUTO | Word::NONE | Word::NORMAL => style.word(Property::TEXT_ALIGN),
+            other => other,
+        };
+        let align = if given.left.is_none() && given.right.is_none() {
+            Word::CENTER
+        } else {
+            align
+        };
+        let left = match align {
+            Word::CENTER | Word::WEBKIT_CENTER => free.half(),
+            Word::RIGHT | Word::WEBKIT_RIGHT => free,
+            Word::END if !axes.is_reversed => Len::ZERO,
+            Word::LEFT | Word::WEBKIT_LEFT => Len::ZERO,
+            _ if axes.is_reversed => free,
+            _ => Len::ZERO,
+        };
+        (room.left + margins.left + left, fragment, margins)
+    }
+
+    /// Hands what is in a block over to its builder. `left` and `top` are where
+    /// the block is.
+    fn unload(&self, filling: Filling, left: Len, top: Len, builder: &mut Builder) {
+        for placed in filling.placed {
+            let at = Logical::new(placed.left - left, placed.start - top);
+            match placed.what {
+                What::Fragment(fragment, true) => builder.add_with_baseline(at, fragment),
+                What::Fragment(fragment, false) => builder.add(at, fragment),
+                What::Out(id, edges) => builder.add_out(id, at, edges),
+            }
+        }
+    }
+
+    /// Lays out what is in a block.
+    pub fn fill(&self, id: BoxId, room: &Room, flow: &mut Flow, filling: &mut Filling) {
+        let own = &self.tree[id];
+        if own.is(flag::LINES) {
+            self.fill_lines(id, room, flow, filling);
+        } else {
+            for child in &own.children {
+                self.fill_child(id, *child, room, flow, filling);
+            }
+        }
+        if let Some(marker) = own.marker
+            && !own.is(flag::FIELDSET)
+        {
+            self.fill_marker(id, marker, room, flow, filling);
+        }
+    }
+
+    /// Puts a marker beside the first line of an item.
+    fn fill_marker(
+        &self,
+        id: BoxId,
+        marker: BoxId,
+        room: &Room,
+        flow: &mut Flow,
+        filling: &mut Filling,
+    ) {
+        let axes = self.axes(id);
+        let space = self.space_in(marker, axes, Logical::new(Some(room.width), None));
+        let fragment = self.layout(marker, &space);
+        let size = fragment.logical(axes);
+        let first = filling.placed.iter().find_map(|placed| match &placed.what {
+            What::Fragment(own, true) => own.baseline.map(|own| placed.start + own),
+            _ => None,
+        });
+        let own = fragment.baseline.unwrap_or(size.block);
+        let start = match first {
+            Some(line) => line - own,
+            None => {
+                flow.commit();
+                let start = flow.cursor;
+                flow.cursor += size.block;
+                start
+            }
+        };
+        let gap = self.marker_gap(id, marker);
+        let left = if axes.is_reversed {
+            room.left + room.width + gap
+        } else {
+            room.left - size.inline - gap
+        };
+        filling.add(left, start, fragment, first.is_none());
+    }
+
+    /// Returns the space between a marker and its item.
+    fn marker_gap(&self, id: BoxId, marker: BoxId) -> Len {
+        let is_picture = self.tree[marker]
+            .children
+            .iter()
+            .any(|child| self.tree[*child].is_replaced());
+        let kind = self.style(id).get(Property::LIST_STYLE_TYPE);
+        let is_symbol = matches!(
+            kind,
+            Value::Name(name) if matches!(name.as_str(), "disc" | "circle" | "square")
+        );
+        let is_usual = self.style(marker).get(Property::CONTENT).is(Word::NORMAL);
+        if is_picture || is_symbol && is_usual {
+            Len::px(7.0)
+        } else {
+            Len::ZERO
+        }
+    }
+
+    /// Lays out something in a block.
+    pub fn fill_child(
+        &self,
+        id: BoxId,
+        child: BoxId,
+        room: &Room,
+        flow: &mut Flow,
+        filling: &mut Filling,
+    ) {
+        let axes = self.axes(id);
+        let own = &self.tree[child];
+        if own.is(flag::OUT) {
+            let start = flow.place_now();
+            let align = if own.is(flag::WAS_INLINE) {
+                self.style(id).word(Property::TEXT_ALIGN)
+            } else {
+                Word::START
+            };
+            let (left, edge) = static_edge(align, axes, room);
+            filling.add_out(left, start, child, Logical::new(edge, Edge::Start));
+            return;
+        }
+        let content = Logical::new(Some(room.width), room.height);
+        if own.is(flag::FLOATS) {
+            let start = flow.place_now();
+            self.fill_float(child, axes, room, start, flow, filling);
+            return;
+        }
+        let space = self.space_in(child, axes, content);
+        let margins = self.plain_margins(child, axes, space.base);
+        let style = &own.style;
+        let breaks = style.word(Property::BREAK_BEFORE);
+        if flow.pages.is_some() && is_forced(breaks) {
+            flow.commit();
+            flow.must_break = true;
+            flow.make_room(Len::ZERO);
+        }
+        let clear = style.word(Property::CLEAR);
+        if clear != Word::NONE {
+            self.clear(clear, margins.start, axes, flow);
+        }
+        let is_apart = own.is(flag::CONTEXT) || !matches!(own.kind, Kind::Block);
+        if is_apart {
+            flow.strut.add(margins.start);
+            flow.commit();
+            self.fill_apart(id, child, &space, room, flow, filling);
+            flow.strut.add(margins.end);
+        } else {
+            let before = flow.clone_for_retry(style.word(Property::BREAK_INSIDE));
+            let (first, count) = (flow.cursor, filling.placed.len());
+            flow.strut.add(margins.start);
+            self.fill_block(id, child, &space, room, flow, filling);
+            if let Some(mut before) = before
+                && let Some(pages) = before.pages
+            {
+                let _ = first;
+                let placed = &filling.placed[count];
+                let height = match &placed.what {
+                    What::Fragment(fragment, _) => fragment.logical(axes).block,
+                    What::Out(..) => Len::ZERO,
+                };
+                let into = (pages.at + placed.start)
+                    .0
+                    .rem_euclid(pages.height.0.max(1));
+                if Len(into) + height > pages.height && height <= pages.height && into > 0 {
+                    filling.placed.truncate(count);
+                    before.strut.add(margins.start);
+                    before.commit();
+                    before.make_room(height);
+                    *flow = before;
+                    self.fill_block(id, child, &space, room, flow, filling);
+                }
+            }
+            flow.strut.add(margins.end);
+        }
+        if flow.pages.is_some() && is_forced(style.word(Property::BREAK_AFTER)) {
+            flow.commit();
+            flow.must_break = true;
+            flow.make_room(Len::ZERO);
+        }
+    }
+
+    /// Moves down below boxes that float.
+    fn clear(&self, clear: Word, margin: Len, axes: Axes, flow: &mut Flow) {
+        let (left, right) = match clear {
+            Word::BOTH => (true, true),
+            other => {
+                let left = is_left(other, axes);
+                (left, !left)
+            }
+        };
+        let Some(line) = flow.clear_line(left, right) else {
+            return;
+        };
+        let mut strut = flow.strut;
+        strut.add(margin);
+        if flow.cursor + strut.sum() >= line {
+            return;
+        }
+        flow.commit();
+        flow.cursor = line - margin;
+    }
+
+    /// Returns the left side of a box in a room, and the room that is left.
+    fn left_in(&self, id: BoxId, child: BoxId, width: Len, from: Len, to: Len, base: Len) -> Len {
+        let axes = self.axes(id);
+        let margins = self.margins(child, axes, Some(base));
+        let (left, right) = (margins.left, margins.right);
+        let free = to - from - width - left.unwrap_or_default() - right.unwrap_or_default();
+        match (left, right) {
+            (None, None) => {
+                let half = free.or_zero().half();
+                if free < Len::ZERO && axes.is_reversed {
+                    from + free
+                } else {
+                    from + half
+                }
+            }
+            (None, Some(_)) => {
+                from + if axes.is_reversed {
+                    free
+                } else {
+                    free.or_zero()
+                }
+            }
+            (Some(left), None) => {
+                from + left
+                    + if axes.is_reversed && free < Len::ZERO {
+                        free
+                    } else {
+                        Len::ZERO
+                    }
+            }
+            (Some(left), Some(_)) => {
+                let shift = match self.style(id).word(Property::TEXT_ALIGN) {
+                    Word::WEBKIT_CENTER => free.or_zero().half(),
+                    Word::WEBKIT_RIGHT => free.or_zero(),
+                    Word::WEBKIT_LEFT => Len::ZERO,
+                    _ if axes.is_reversed => free,
+                    _ => Len::ZERO,
+                };
+                from + left + shift
+            }
+        }
+    }
+
+    /// Lays out a block whose content mixes with what is around it.
+    fn fill_block(
+        &self,
+        id: BoxId,
+        child: BoxId,
+        space: &Space,
+        around: &Room,
+        flow: &mut Flow,
+        filling: &mut Filling,
+    ) {
+        let axes = self.axes(child);
+        let frame = self.frame(child, space.base);
+        let inline = self.inline_size(child, space, &frame);
+        let left = self.left_in(
+            id,
+            child,
+            inline,
+            around.left,
+            around.left + around.width,
+            around.width,
+        );
+        let height = self.inner_height(child, space, &frame);
+        let room = Room {
+            left: left + frame.left(),
+            width: (inline - frame.inline()).or_zero(),
+            height,
+        };
+        flow.tops.push(None);
+        if frame.start() > Len::ZERO {
+            flow.commit();
+            flow.cursor += frame.start();
+        }
+        let mut inner = Filling { placed: Vec::new() };
+        self.fill(child, &room, flow, &mut inner);
+        let own = &self.tree[child];
+        if own.is(flag::LINES)
+            && inner
+                .placed
+                .iter()
+                .all(|own| matches!(own.what, What::Out(..)))
+            && self.has_empty_line(child)
+        {
+            flow.commit();
+            flow.cursor += self.line_height(&own.style.clone(), child);
+        }
+        let is_known = self.known_block(child, space, &frame);
+        let top = *flow.tops.last().expect("it was opened");
+        let block;
+        match top {
+            Some(top) => {
+                let keeps_margins = frame.end() == Len::ZERO && is_known.is_none();
+                let end = if keeps_margins {
+                    flow.cursor
+                } else {
+                    flow.next()
+                };
+                let content = end - top + frame.end();
+                block = self.block_size(child, space, &frame, inline, content);
+                if !keeps_margins || block != content {
+                    flow.strut = Strut::default();
+                }
+                flow.cursor = top + block;
+            }
+            None => {
+                block = self.block_size(child, space, &frame, inline, frame.block());
+                if block > Len::ZERO {
+                    flow.commit();
+                    flow.cursor += block;
+                }
+            }
+        }
+        let top = flow.tops.pop().expect("it was opened");
+        let start = top.unwrap_or(flow.next());
+        let mut builder = Builder::new(child, axes, frame);
+        builder.is_definite = height.is_some();
+        self.unload(inner, left, start, &mut builder);
+        let fragment = self.finish(builder, Logical::new(inline, block), space);
+        filling.add(left, start, Rc::new(fragment), true);
+    }
+
+    /// Lays out a box whose content does not mix with what is around it, beside
+    /// boxes that float.
+    fn fill_apart(
+        &self,
+        id: BoxId,
+        child: BoxId,
+        space: &Space,
+        room: &Room,
+        flow: &mut Flow,
+        filling: &mut Filling,
+    ) {
+        let axes = self.axes(id);
+        let own = &self.tree[child];
+        let margins = self.plain_margins(child, axes, space.base);
+        let is_whole = !matches!(own.kind, Kind::Block);
+        let (left, right) = (room.left, room.left + room.width);
+        let mut start = flow.cursor;
+        let mut height = Len::ZERO;
+        loop {
+            let (from, to) = flow.room(start, start + height, left, right);
+            let is_narrow = from > left || to < right;
+            let mut own_space = *space;
+            if is_narrow && space.fixed.inline.is_none() && self.axes(child).is_parallel(axes) {
+                let from = from.max(left + margins.left);
+                let to = to.min(right - margins.right);
+                own_space.available = (to - from).or_zero() + margins.inline();
+            }
+            if matches!(own.kind, Kind::Block) {
+                own_space.pages = flow.pages_at(start);
+            }
+            let fragment = self.layout(child, &own_space);
+            let size = fragment.logical(axes);
+            let bounds = if is_narrow {
+                (
+                    from.max(left + margins.left) - margins.left,
+                    to.min(right - margins.right) + margins.right,
+                )
+            } else {
+                (left, right)
+            };
+            let has_room = size.inline <= bounds.1 - bounds.0 - margins.inline();
+            if is_narrow
+                && !has_room
+                && let Some(next) = flow.next_room(start)
+            {
+                start = next;
+                height = Len::ZERO;
+                continue;
+            }
+            if flow.has_floats() && height < size.block {
+                let checked = flow.room(start, start + size.block, left, right);
+                height = size.block;
+                if checked != (from, to) {
+                    continue;
+                }
+            }
+            if is_whole && flow.pages.is_some() {
+                flow.cursor = start;
+                flow.make_room(size.block);
+                start = flow.cursor;
+            }
+            let left = self.left_in(id, child, size.inline, bounds.0, bounds.1, room.width);
+            flow.cursor = start + size.block;
+            filling.add(left, start, fragment, true);
+            return;
+        }
+    }
+
+    /// Lays out a box that floats, from a place on.
+    pub fn fill_float(
+        &self,
+        child: BoxId,
+        axes: Axes,
+        room: &Room,
+        start: Len,
+        flow: &mut Flow,
+        filling: &mut Filling,
+    ) {
+        let content = Logical::new(Some(room.width), room.height);
+        let (fragment, margins) = self.float_fragment(child, axes, content);
+        let size = fragment.logical(axes);
+        let width = size.inline + margins.inline();
+        let height = size.block + margins.block();
+        let own = &self.tree[child];
+        let mut start = start;
+        let clear = own.style.word(Property::CLEAR);
+        if clear != Word::NONE {
+            let left = clear == Word::BOTH || is_left(clear, axes);
+            let right = clear == Word::BOTH || !is_left(clear, axes);
+            start = start.max(flow.clear_line(left, right).unwrap_or(start));
+        }
+        if let Some(last) = flow.floats.last() {
+            start = start.max(last.start);
+        }
+        let goes_left = is_left(own.style.word(Property::FLOAT), axes);
+        let (left, right) = (room.left, room.left + room.width);
+        let at = loop {
+            let (from, to) = flow.room(start, start + height, left, right);
+            let is_free = from == left && to == right;
+            if width <= to - from || is_free {
+                break if goes_left { from } else { to - width };
+            }
+            match flow.next_room(start) {
+                Some(next) => start = next,
+                None => break if goes_left { left } else { right - width },
+            }
+        };
+        if let Some(pages) = flow.pages_at(start) {
+            let into = Len(pages.at.0.rem_euclid(pages.height.0.max(1)));
+            if into > Len::ZERO && into + height > pages.height && height <= pages.height {
+                start += pages.height - into;
+            }
+        }
+        flow.floats.push(Floating {
+            left: at,
+            right: at + width.or_zero(),
+            start,
+            end: start + height.or_zero(),
+            is_left: goes_left,
+        });
+        filling.add(at + margins.left, start + margins.start, fragment, false);
+    }
+
+    /// Lays out a box that floats and returns it with its margins.
+    pub fn float_fragment(
+        &self,
+        child: BoxId,
+        axes: Axes,
+        content: Logical<Option<Len>>,
+    ) -> (Rc<Fragment>, crate::geometry::Edges) {
+        let mut space = self.space_in(child, axes, content);
+        space.is_tight = true;
+        let fragment = self.layout(child, &space);
+        (fragment, self.plain_margins(child, axes, space.base))
+    }
+
+    /// Places what a box holds that is out of the flow.
+    pub fn place_outs(&self, fragment: &mut Fragment, space: &Space) {
+        if fragment.outs.is_empty() {
+            return;
+        }
+        let id = fragment.id;
+        let holds = self.tree[id].is(flag::HOLDS_OUT | flag::HOLDS_FIXED);
+        let has_lines = self.tree[id].is(flag::LINES);
+        if !holds && !has_lines {
+            return;
+        }
+        let mut open = std::mem::take(&mut fragment.outs);
+        open.reverse();
+        let mut kept = Vec::new();
+        while let Some(out) = open.pop() {
+            let holder = self.tree.holder(out.id);
+            let area = if holder == id {
+                self.out_area(out.id, fragment)
+            } else if has_lines && self.tree[holder].is_inline_box() {
+                let mut found = None;
+                find_inline(fragment, holder, Offset::default(), &mut found);
+                match found {
+                    Some(area) => area,
+                    None => {
+                        kept.push(out);
+                        continue;
+                    }
+                }
+            } else {
+                kept.push(out);
+                continue;
+            };
+            let mut child = self.place_out(&out, area, fragment.axes, holder);
+            let inner = Rc::make_mut(&mut child.fragment);
+            for mut own in std::mem::take(&mut inner.outs) {
+                own.at += child.at;
+                open.push(own);
+            }
+            fragment.children.push(child);
+        }
+        let _ = space;
+        fragment.outs = kept;
+    }
+
+    /// Returns the rectangle something that is placed is in.
+    fn out_area(&self, _child: BoxId, fragment: &Fragment) -> Bounds {
+        fragment.padding_box()
+    }
+
+    /// Lays out something that is placed in a rectangle.
+    fn place_out(
+        &self,
+        out: &crate::fragment::Out,
+        area: Bounds,
+        around: Axes,
+        holder: BoxId,
+    ) -> Child {
+        let id = out.id;
+        let axes = self.axes(id);
+        let style = self.style(id);
+        let own = &self.tree[id];
+        let whole = |side: usize| {
+            if side % 2 == 1 {
+                area.size.width
+            } else {
+                area.size.height
+            }
+        };
+        let inset = Sides::from_fn(|side| length(style.get(INSETS[side]), Some(whole(side))));
+        let base = around.size(area.size).inline;
+        let page = Axes::default();
+        let given = page.from_edges(&self.margins(id, page, Some(base)));
+        let margin = Sides::from_fn(|side| given[side].unwrap_or_default());
+        let spot = out.at - area.at;
+        let edges = physical_edges(out.edges, out.axes);
+        let room = |first: usize, last: usize, spot: Len, edge: Edge| {
+            let size = whole(first);
+            match (inset[first], inset[last]) {
+                (None, None) => match edge {
+                    Edge::Start => size - spot,
+                    Edge::End => spot,
+                    Edge::Center => spot.min(size - spot) + spot.min(size - spot),
+                },
+                (one, other) => size - one.unwrap_or_default() - other.unwrap_or_default(),
+            }
+        };
+        let room = Size::new(
+            room(3, 1, spot.x, edges.inline),
+            room(0, 2, spot.y, edges.block),
+        );
+        let has_both = |first: usize, last: usize| inset[first].is_some() && inset[last].is_some();
+        let (across, down) = (has_both(3, 1), has_both(0, 2));
+        let logical_room = axes.size(room);
+        let whole_size = axes.size(area.size);
+        let (stretches_inline, stretches_block) = if axes.is_vertical {
+            (down, across)
+        } else {
+            (across, down)
+        };
+        let align = |is_x: bool| {
+            let property = if is_x == around.is_vertical {
+                Property::ALIGN_SELF
+            } else {
+                Property::JUSTIFY_SELF
+            };
+            let value = style.get(property);
+            let words = value.items().iter().filter_map(Value::word);
+            let mut words = words.filter(|word| !matches!(*word, Word::SAFE | Word::UNSAFE));
+            words.next().unwrap_or(Word::AUTO)
+        };
+        let is_plain = |word: Word| matches!(word, Word::AUTO | Word::NORMAL | Word::STRETCH);
+        let (align_x, align_y) = (align(true), align(false));
+        let (align_inline, align_block) = if axes.is_vertical {
+            (align_y, align_x)
+        } else {
+            (align_x, align_y)
+        };
+        let is_apart =
+            own.is_replaced() || own.control.is_some() && !matches!(own.kind, Kind::Block);
+        let stretches_inline =
+            stretches_inline && !is_apart && is_plain(align_inline) && own.control.is_none();
+        let mut space = Space::of(logical_room.inline, Some(logical_room.block));
+        space.percent = Logical::new(Some(whole_size.inline), Some(whole_size.block));
+        space.base = Some(base);
+        space.is_tight = !stretches_inline;
+        space.is_definite = true;
+        let (_, (size_name, ..)) = size_names(axes);
+        let is_open = style.get(size_name).is(Word::AUTO);
+        if stretches_block
+            && is_open
+            && !is_apart
+            && own.control.is_none()
+            && is_plain(align_block)
+            && self.asked_ratio(id).is_none()
+            && !matches!(own.kind, Kind::Table)
+        {
+            let frame = self.frame(id, space.base);
+            let margins = axes.edges(&margin);
+            let block = (logical_room.block - margins.block()).max(frame.block());
+            let (min, max) = self.block_limits(id, &space, &frame, block);
+            space.fixed.block = Some(max.map_or(block, |max| block.min(max)).max(min));
+        }
+        let fragment = self.layout(id, &space);
+        let size = fragment.size;
+        let solve = |first: usize,
+                     last: usize,
+                     size: Len,
+                     spot: Len,
+                     edge: Edge,
+                     is_reversed: bool,
+                     align: Word| {
+            let all = whole(first);
+            match (inset[first], inset[last]) {
+                (None, None) => match edge {
+                    Edge::Start => spot + margin[first],
+                    Edge::End => spot - size - margin[last],
+                    Edge::Center => spot - (size + margin[first] + margin[last]).half(),
+                },
+                (Some(one), None) => one + margin[first],
+                (None, Some(other)) => all - other - margin[last] - size,
+                (Some(one), Some(other)) => {
+                    let free = all - one - other - size - margin[first] - margin[last];
+                    let start = one + margin[first];
+                    match (given[first], given[last]) {
+                        (None, None) if free >= Len::ZERO => start + free.half(),
+                        (None, None) if is_reversed => start + free,
+                        (None, None) => start,
+                        (None, Some(_)) => start + free,
+                        (Some(_), None) => start,
+                        _ => match align {
+                            Word::CENTER => start + free.half(),
+                            Word::END | Word::FLEX_END | Word::SELF_END => {
+                                if is_reversed {
+                                    start
+                                } else {
+                                    start + free
+                                }
+                            }
+                            Word::RIGHT => start + free,
+                            Word::LEFT => start,
+                            _ if is_reversed => start + free,
+                            _ => start,
+                        },
+                    }
+                }
+            }
+        };
+        let holder_axes = Axes::of(self.style(holder));
+        let reversed_x = if holder_axes.is_vertical {
+            holder_axes.is_flipped
+        } else {
+            holder_axes.is_reversed
+        };
+        let reversed_y =
+            holder_axes.is_vertical && (holder_axes.is_reversed != holder_axes.is_rising);
+        let x = solve(3, 1, size.width, spot.x, edges.inline, reversed_x, align_x);
+        let y = solve(0, 2, size.height, spot.y, edges.block, reversed_y, align_y);
+        Child {
+            at: area.at + Offset::new(x, y),
+            moved: Offset::default(),
+            fragment,
+        }
+    }
+}
+
+impl Flow {
+    /// Returns a copy to start again from, if a block must not be split.
+    fn clone_for_retry(&self, inside: Word) -> Option<Flow> {
+        let avoids = matches!(inside, Word::AVOID | Word::AVOID_COLUMN | Word::AVOID_PAGE);
+        (self.pages.is_some() && avoids).then(|| self.clone())
+    }
+}
+
+/// Reports whether a new column or page is asked for.
+fn is_forced(word: Word) -> bool {
+    matches!(
+        word,
+        Word::ALWAYS | Word::ALL | Word::PAGE | Word::COLUMN | Word::LEFT | Word::RIGHT
+    )
+}
+
+/// Returns where something would be in a line that is empty otherwise, and
+/// which of its edges is there.
+pub fn static_edge(align: Word, axes: Axes, room: &Room) -> (Len, Edge) {
+    let at_end = match align {
+        Word::CENTER | Word::WEBKIT_CENTER => {
+            return (room.left + room.width.half(), Edge::Center);
+        }
+        Word::RIGHT | Word::WEBKIT_RIGHT => true,
+        Word::LEFT | Word::WEBKIT_LEFT => false,
+        Word::END => !axes.is_reversed,
+        _ => axes.is_reversed,
+    };
+    if at_end {
+        (room.left + room.width, Edge::End)
+    } else {
+        (room.left, Edge::Start)
+    }
+}
+
+/// Returns the edges across and down the page for those along lines.
+fn physical_edges(edges: Logical<Edge>, axes: Axes) -> Logical<Edge> {
+    let turn = |edge: Edge, is_turned: bool| match edge {
+        Edge::Start if is_turned => Edge::End,
+        Edge::End if is_turned => Edge::Start,
+        other => other,
+    };
+    if !axes.is_vertical {
+        return edges;
+    }
+    Logical {
+        inline: turn(edges.block, axes.is_flipped),
+        block: turn(edges.inline, axes.is_rising),
+    }
+}
+
+/// Finds the rectangle around the parts of an element in lines, inside its
+/// borders.
+fn find_inline(fragment: &Fragment, wanted: BoxId, at: Offset, found: &mut Option<Bounds>) {
+    for child in &fragment.children {
+        let place = at + child.place();
+        if child.fragment.id == wanted
+            && matches!(child.fragment.shape, crate::fragment::Shape::Inline(..))
+        {
+            let own = child.fragment.padding_box().moved(place);
+            *found = Some(found.map_or(own, |known| known.joined(&own)));
+            continue;
+        }
+        if !matches!(child.fragment.shape, crate::fragment::Shape::Text(_)) {
+            find_inline(&child.fragment, wanted, place, found);
+        }
+    }
+}

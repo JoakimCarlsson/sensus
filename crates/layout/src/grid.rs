@@ -1,0 +1,1718 @@
+//! Boxes whose items are in rows and columns.
+
+use crate::align::{self, Placement, Spread};
+use crate::engine::{Builder, Engine, Range, Space, length, size_names};
+use crate::flex::gap;
+use crate::fragment::{Edge, Extra, Fragment, Rules};
+use crate::geometry::{Axes, Len, Logical};
+use crate::tree::{BoxId, flag};
+use css::style::Style;
+use css::value::Value;
+use css::{Property, Unit, Word};
+use dom::Atom;
+use std::ops::Range as Span;
+use std::rc::Rc;
+
+/// The largest number of rows or columns.
+const MOST: i32 = 10_000;
+
+/// The smallest or largest size of a track.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Limit {
+    /// A length.
+    Fixed(Len),
+    /// A share of what is left.
+    Flex(f64),
+    /// That of content whose lines are broken wherever that is possible.
+    Min,
+    /// That of content whose lines are not broken.
+    Max,
+    /// What the content needs.
+    Auto,
+    /// What the content needs up to a length.
+    Fit(Len),
+}
+
+/// How large a row or column may be.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Track {
+    /// At least.
+    min: Limit,
+    /// At most.
+    max: Limit,
+}
+
+impl Track {
+    /// One that is as large as its content.
+    const AUTO: Track = Track {
+        min: Limit::Auto,
+        max: Limit::Auto,
+    };
+}
+
+/// The rows or columns a style asks for.
+#[derive(Default, Debug)]
+struct Template {
+    /// The tracks.
+    tracks: Vec<Track>,
+    /// The names of the lines before, between and after them.
+    lines: Vec<Vec<Atom>>,
+    /// The tracks that go if nothing is in them.
+    fitting: Span<usize>,
+}
+
+/// The named areas of a grid.
+#[derive(Default)]
+struct Areas {
+    /// The areas with their rows and columns.
+    all: Vec<(Atom, Span<i32>, Span<i32>)>,
+    /// How many rows there are.
+    rows: usize,
+    /// How many columns.
+    columns: usize,
+}
+
+/// Where an item is along one direction.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Place {
+    /// Between two lines.
+    Fixed(i32, i32),
+    /// Anywhere, over a number of tracks.
+    Free(i32),
+}
+
+/// What an item needs from the tracks it is in.
+struct Need {
+    /// The tracks.
+    span: Span<usize>,
+    /// The least it takes.
+    least: Len,
+    /// The size with lines broken wherever that is possible.
+    min: Len,
+    /// That without broken lines.
+    max: Len,
+}
+
+/// The room tracks are given.
+#[derive(Clone, Copy, PartialEq)]
+enum Given {
+    /// A size.
+    Size(Len),
+    /// As little as possible.
+    Min,
+    /// As much as the content likes.
+    Max,
+}
+
+/// A track while its size is looked for.
+#[derive(Clone, Copy)]
+struct Sized {
+    /// What is asked for.
+    track: Track,
+    /// Its size so far.
+    base: Len,
+    /// How large it can get, if there is a limit.
+    limit: Option<Len>,
+    /// Whether that limit can still be raised.
+    is_growing: bool,
+    /// What is added at the end of a step.
+    planned: Len,
+}
+
+/// An item with its place.
+struct Item {
+    /// Its box.
+    id: BoxId,
+    /// Its rows.
+    rows: Span<usize>,
+    /// Its columns.
+    columns: Span<usize>,
+}
+
+/// Rows or columns with sizes and places.
+struct Tracks {
+    /// The sizes.
+    sizes: Vec<Len>,
+    /// Where they start.
+    starts: Vec<Len>,
+}
+
+impl Tracks {
+    /// Puts tracks one after the other.
+    fn place(sizes: Vec<Len>, gap: Len, spread: Spread, gone: &[bool]) -> Tracks {
+        let mut at = spread.before;
+        let mut starts = Vec::with_capacity(sizes.len());
+        let mut count = 0;
+        for (number, size) in sizes.iter().enumerate() {
+            starts.push(at);
+            if gone.get(number).copied().unwrap_or(false) {
+                continue;
+            }
+            at += *size + gap + spread.after(count);
+            count += 1;
+        }
+        Tracks { sizes, starts }
+    }
+
+    /// Returns where some tracks start and how large they are together.
+    fn area(&self, span: &Span<usize>) -> (Len, Len) {
+        let start = self.starts[span.start];
+        let last = span.end - 1;
+        (start, self.starts[last] + self.sizes[last] - start)
+    }
+}
+
+/// Reads one limit of a track.
+fn read_limit(value: &Value, whole: Option<Len>) -> Limit {
+    match value {
+        Value::Size(share, Unit::Fr) => Limit::Flex(share.max(0.0)),
+        Value::Word(Word::MIN_CONTENT) => Limit::Min,
+        Value::Word(Word::MAX_CONTENT) => Limit::Max,
+        Value::Word(_) => Limit::Auto,
+        other => length(other, whole).map_or(Limit::Auto, |own| Limit::Fixed(own.or_zero())),
+    }
+}
+
+/// Reads the size of a track.
+fn read_track(value: &Value, whole: Option<Len>) -> Track {
+    if let Some(function) = value.as_function() {
+        if function.name == Word::MINMAX {
+            let mut parts = function
+                .items
+                .iter()
+                .filter(|item| **item != Value::Mark(','));
+            let min = parts
+                .next()
+                .map_or(Limit::Auto, |own| read_limit(own, whole));
+            let max = parts
+                .next()
+                .map_or(Limit::Auto, |own| read_limit(own, whole));
+            let min = if matches!(min, Limit::Flex(_)) {
+                Limit::Auto
+            } else {
+                min
+            };
+            return Track { min, max };
+        }
+        if function.name == Word::FIT_CONTENT {
+            let own = function.items.first().and_then(|own| length(own, whole));
+            return Track {
+                min: Limit::Auto,
+                max: own.map_or(Limit::Auto, Limit::Fit),
+            };
+        }
+    }
+    let own = read_limit(value, whole);
+    let min = if matches!(own, Limit::Flex(_)) {
+        Limit::Auto
+    } else {
+        own
+    };
+    Track { min, max: own }
+}
+
+impl Template {
+    /// Reads a list of tracks. `room` is the size of the grid, if it is known,
+    /// or the smallest it can have with `is_least`.
+    fn read(value: &Value, whole: Option<Len>, room: Option<(Len, bool)>, gap: Len) -> Template {
+        let mut made = Template {
+            lines: vec![Vec::new()],
+            ..Template::default()
+        };
+        if value.is(Word::NONE) {
+            return made;
+        }
+        let items = value.items();
+        if items.first().is_some_and(|item| item.is(Word::SUBGRID)) {
+            return made;
+        }
+        let is_automatic = |item: &Value| {
+            item.as_function().is_some_and(|function| {
+                function.name == Word::REPEAT
+                    && function
+                        .items
+                        .first()
+                        .is_some_and(|own| own.is(Word::AUTO_FILL) || own.is(Word::AUTO_FIT))
+            })
+        };
+        let mut fixed = Template {
+            lines: vec![Vec::new()],
+            ..Template::default()
+        };
+        for item in items.iter().filter(|item| !is_automatic(item)) {
+            fixed.add(item, whole);
+        }
+        let mut is_named = false;
+        for item in items {
+            if !is_automatic(item) {
+                match item {
+                    Value::Mark('[') => is_named = true,
+                    Value::Mark(']') => is_named = false,
+                    Value::Name(name) if is_named => {
+                        made.lines.last_mut().expect("there is one").push(*name);
+                    }
+                    other => made.add(other, whole),
+                }
+                continue;
+            }
+            let function = item.as_function().expect("it is a function");
+            let mut own = Template {
+                lines: vec![Vec::new()],
+                ..Template::default()
+            };
+            own.add_list(&function.items[1..], whole);
+            let size = |track: &Track| match (track.min, track.max) {
+                (Limit::Fixed(min), Limit::Fixed(max)) => max.max(min),
+                (_, Limit::Fixed(max)) => max,
+                (Limit::Fixed(min), _) => min,
+                _ => Len::ZERO,
+            };
+            let own_size: Len = own.tracks.iter().map(size).sum();
+            let others: Len = fixed.tracks.iter().map(size).sum();
+            let count = (own.tracks.len() as i32).max(1);
+            let step = (own_size + Len(gap.0 * count)).max(Len::px(1.0));
+            let used = others + Len(gap.0 * (fixed.tracks.len() as i32));
+            let count = match room {
+                Some((room, is_least)) => {
+                    let left = room + gap - used;
+                    let count = if is_least {
+                        (left.0 + step.0 - 1) / step.0
+                    } else {
+                        left.0 / step.0
+                    };
+                    count.clamp(1, MOST)
+                }
+                None => 1,
+            };
+            let first = made.tracks.len();
+            for _ in 0..count {
+                made.append(&own);
+            }
+            if function.items[0].is(Word::AUTO_FIT) {
+                made.fitting = first..made.tracks.len();
+            }
+        }
+        made
+    }
+
+    /// Adds the tracks and names of a list.
+    fn add_list(&mut self, items: &[Value], whole: Option<Len>) {
+        let mut is_named = false;
+        for item in items {
+            match item {
+                Value::Mark('[') => is_named = true,
+                Value::Mark(']') => is_named = false,
+                Value::Name(name) if is_named => {
+                    self.lines.last_mut().expect("there is one").push(*name);
+                }
+                other => self.add(other, whole),
+            }
+        }
+    }
+
+    /// Adds a track, or several that repeat.
+    fn add(&mut self, item: &Value, whole: Option<Len>) {
+        match item {
+            Value::Mark(_) | Value::Name(_) => {}
+            Value::Function(function) if function.name == Word::REPEAT => {
+                let count = function.items[0].number().unwrap_or(1.0);
+                let count = (count as i32).clamp(1, MOST);
+                let mut own = Template {
+                    lines: vec![Vec::new()],
+                    ..Template::default()
+                };
+                own.add_list(&function.items[1..], whole);
+                for _ in 0..count {
+                    if self.tracks.len() >= MOST as usize {
+                        break;
+                    }
+                    self.append(&own);
+                }
+            }
+            other => {
+                self.tracks.push(read_track(other, whole));
+                self.lines.push(Vec::new());
+            }
+        }
+    }
+
+    /// Adds all tracks of another list.
+    fn append(&mut self, other: &Template) {
+        let last = self.lines.last_mut().expect("there is one");
+        last.extend(&other.lines[0]);
+        self.tracks.extend(&other.tracks);
+        self.lines.extend(other.lines[1..].iter().cloned());
+    }
+}
+
+impl Areas {
+    /// Reads `grid-template-areas`.
+    fn read(value: &Value) -> Areas {
+        let mut made = Areas::default();
+        for (row, line) in value.items().iter().enumerate() {
+            let Value::Text(line) = line else { continue };
+            made.rows = row + 1;
+            for (column, name) in line.split_whitespace().enumerate() {
+                made.columns = made.columns.max(column + 1);
+                if name.starts_with('.') {
+                    continue;
+                }
+                let name = Atom::from(name);
+                let (row, column) = (row as i32, column as i32);
+                match made.all.iter_mut().find(|own| own.0 == name) {
+                    Some((_, rows, columns)) => {
+                        rows.end = rows.end.max(row + 1);
+                        columns.end = columns.end.max(column + 1);
+                    }
+                    None => made.all.push((name, row..row + 1, column..column + 1)),
+                }
+            }
+        }
+        made
+    }
+}
+
+/// The lines of a grid along one direction, to find those with a name.
+struct Lines<'a> {
+    /// The names of explicit lines.
+    names: &'a [Vec<Atom>],
+    /// The areas, with where they start and end.
+    areas: Vec<(Atom, Span<i32>)>,
+    /// How many explicit tracks there are.
+    count: i32,
+}
+
+/// A line an item asks for.
+#[derive(Clone, Copy, PartialEq)]
+enum Asked {
+    /// None.
+    Auto,
+    /// A line.
+    Line(i32),
+    /// A number of tracks.
+    Span(i32),
+    /// Up to the line with a name and number.
+    Named(i32, Atom),
+}
+
+impl Lines<'_> {
+    /// Reports whether a line has a name.
+    fn has(&self, line: i32, name: Atom) -> bool {
+        let own = usize::try_from(line).ok().and_then(|at| self.names.get(at));
+        if own.is_some_and(|names| names.contains(&name)) {
+            return true;
+        }
+        let text = name.as_str();
+        self.areas.iter().any(|(area, span)| {
+            let suffix = text.strip_prefix(area.as_str());
+            suffix == Some("-start") && span.start == line
+                || suffix == Some("-end") && span.end == line
+        })
+    }
+
+    /// Returns the line with a name and number, counted from the end if the
+    /// number is negative. All lines outside have every name.
+    fn nth(&self, number: i32, name: Atom) -> i32 {
+        let mut left = number.abs();
+        if number > 0 {
+            for line in 0..=self.count {
+                if self.has(line, name) {
+                    left -= 1;
+                    if left == 0 {
+                        return line;
+                    }
+                }
+            }
+            self.count + left
+        } else {
+            for line in (0..=self.count).rev() {
+                if self.has(line, name) {
+                    left -= 1;
+                    if left == 0 {
+                        return line;
+                    }
+                }
+            }
+            -left
+        }
+    }
+
+    /// Reads what an item asks for at one side.
+    fn read(&self, value: &Value, is_start: bool) -> Asked {
+        if value.is(Word::AUTO) {
+            return Asked::Auto;
+        }
+        let items = value.items();
+        let name = items.iter().find_map(|item| match item {
+            Value::Name(name) => Some(*name),
+            _ => None,
+        });
+        let number = items.iter().find_map(Value::number);
+        let number = number.map(|own| own.clamp(-f64::from(MOST), f64::from(MOST)) as i32);
+        if items.iter().any(|item| item.is(Word::SPAN)) {
+            let count = number.unwrap_or(1).max(1);
+            return match name {
+                Some(name) => Asked::Named(count, name),
+                None => Asked::Span(count),
+            };
+        }
+        match (number, name) {
+            (Some(number), None) if number > 0 => Asked::Line(number - 1),
+            (Some(number), None) => Asked::Line(self.count + 1 + number),
+            (Some(number), Some(name)) => Asked::Line(self.nth(number, name)),
+            (None, Some(name)) => {
+                let suffix = if is_start { "-start" } else { "-end" };
+                let whole = Atom::from(format!("{}{suffix}", name.as_str()).as_str());
+                let found = (0..=self.count).find(|line| self.has(*line, whole));
+                Asked::Line(found.unwrap_or_else(|| self.nth(1, name)))
+            }
+            (None, None) => Asked::Auto,
+        }
+    }
+
+    /// Finds the place of an item from what it asks for.
+    fn place(&self, start: &Value, end: &Value) -> Place {
+        let (start, end) = (self.read(start, true), self.read(end, false));
+        let forward = |from: i32, count: i32, name: Atom| {
+            let mut left = count;
+            let mut line = from;
+            while left > 0 {
+                line += 1;
+                if line > self.count || self.has(line, name) {
+                    left -= 1;
+                }
+            }
+            line
+        };
+        let backward = |from: i32, count: i32, name: Atom| {
+            let mut left = count;
+            let mut line = from;
+            while left > 0 {
+                line -= 1;
+                if line < 0 || self.has(line, name) {
+                    left -= 1;
+                }
+            }
+            line
+        };
+        match (start, end) {
+            (Asked::Line(start), Asked::Line(end)) => match start.cmp(&end) {
+                std::cmp::Ordering::Less => Place::Fixed(start, end),
+                std::cmp::Ordering::Equal => Place::Fixed(start, start + 1),
+                std::cmp::Ordering::Greater => Place::Fixed(end, start),
+            },
+            (Asked::Line(start), Asked::Auto) => Place::Fixed(start, start + 1),
+            (Asked::Line(start), Asked::Span(count)) => Place::Fixed(start, start + count),
+            (Asked::Line(start), Asked::Named(count, name)) => {
+                Place::Fixed(start, forward(start, count, name))
+            }
+            (Asked::Auto, Asked::Line(end)) => Place::Fixed(end - 1, end),
+            (Asked::Span(count), Asked::Line(end)) => Place::Fixed(end - count, end),
+            (Asked::Named(count, name), Asked::Line(end)) => {
+                Place::Fixed(backward(end, count, name), end)
+            }
+            (Asked::Span(count), _) | (Asked::Auto, Asked::Span(count)) => Place::Free(count),
+            _ => Place::Free(1),
+        }
+    }
+}
+
+/// Which cells are taken while items are placed.
+#[derive(Default)]
+struct Taken {
+    /// The cells by the direction items follow each other last, and first.
+    rows: Vec<Vec<bool>>,
+}
+
+impl Taken {
+    /// Reports whether nothing is in some cells.
+    fn is_free(&self, major: Span<i32>, minor: Span<i32>) -> bool {
+        major.into_iter().all(|row| {
+            self.rows.get(row as usize).is_none_or(|row| {
+                minor
+                    .clone()
+                    .all(|column| !row.get(column as usize).copied().unwrap_or(false))
+            })
+        })
+    }
+
+    /// Takes some cells.
+    fn take(&mut self, major: Span<i32>, minor: Span<i32>) {
+        if self.rows.len() < major.end as usize {
+            self.rows.resize_with(major.end as usize, Vec::new);
+        }
+        for row in major {
+            let row = &mut self.rows[row as usize];
+            if row.len() < minor.end as usize {
+                row.resize(minor.end as usize, false);
+            }
+            row[minor.start as usize..minor.end as usize].fill(true);
+        }
+    }
+}
+
+/// Finds places for items. Returns them by row and column, with how many tracks
+/// were added before the first explicit ones, and how many there are in all.
+fn place_items(
+    places: &[(Place, Place)],
+    explicit: (i32, i32),
+    is_column: bool,
+    is_dense: bool,
+) -> (Vec<(Span<i32>, Span<i32>)>, (i32, i32), (i32, i32)) {
+    let turn = |own: (Place, Place)| if is_column { (own.1, own.0) } else { own };
+    let explicit = if is_column {
+        (explicit.1, explicit.0)
+    } else {
+        explicit
+    };
+    let least = |pick: &dyn Fn(&(Place, Place)) -> Place| {
+        let starts = places.iter().map(|own| match pick(&turn(*own)) {
+            Place::Fixed(start, _) => start,
+            Place::Free(_) => 0,
+        });
+        starts.min().unwrap_or(0).min(0)
+    };
+    let (before_major, before_minor) = (-least(&|own| own.0), -least(&|own| own.1));
+    let places: Vec<(Place, Place)> = places
+        .iter()
+        .map(|own| {
+            let shift = |place: Place, by: i32| match place {
+                Place::Fixed(start, end) => {
+                    Place::Fixed((start + by).min(MOST), (end + by).min(MOST + 1))
+                }
+                free => free,
+            };
+            let own = turn(*own);
+            (shift(own.0, before_major), shift(own.1, before_minor))
+        })
+        .collect();
+    let mut minor_count = explicit.1 + before_minor;
+    let mut major_count = explicit.0 + before_major;
+    for (major, minor) in &places {
+        match minor {
+            Place::Fixed(_, end) => minor_count = minor_count.max(*end),
+            Place::Free(count) => minor_count = minor_count.max(*count),
+        }
+        if let Place::Fixed(_, end) = major {
+            major_count = major_count.max(*end);
+        }
+    }
+    let minor_count = minor_count.max(1);
+    let mut taken = Taken::default();
+    let mut made: Vec<Option<(Span<i32>, Span<i32>)>> = vec![None; places.len()];
+    for (at, own) in places.iter().enumerate() {
+        if let (Place::Fixed(a, b), Place::Fixed(c, d)) = *own {
+            taken.take(a..b, c..d);
+            made[at] = Some((a..b, c..d));
+        }
+    }
+    let mut cursors: Vec<(i32, i32)> = Vec::new();
+    let mut extra = minor_count;
+    for (at, own) in places.iter().enumerate() {
+        let (Place::Fixed(a, b), Place::Free(count)) = *own else {
+            continue;
+        };
+        let from = cursors.iter().find(|cursor| cursor.0 == a);
+        let mut start = if is_dense {
+            0
+        } else {
+            from.map_or(0, |cursor| cursor.1)
+        };
+        while !taken.is_free(a..b, start..start + count) {
+            start += 1;
+        }
+        extra = extra.max(start + count);
+        cursors.retain(|cursor| cursor.0 != a);
+        cursors.push((a, start + count));
+        taken.take(a..b, start..start + count);
+        made[at] = Some((a..b, start..start + count));
+    }
+    let minor_count = extra;
+    let (mut row, mut column) = (0, 0);
+    for (at, own) in places.iter().enumerate() {
+        let Place::Free(rows) = own.0 else { continue };
+        if is_dense {
+            (row, column) = (0, 0);
+        }
+        match own.1 {
+            Place::Fixed(start, end) => {
+                if !is_dense && start < column {
+                    row += 1;
+                }
+                column = start;
+                while !taken.is_free(row..row + rows, start..end) {
+                    row += 1;
+                }
+                taken.take(row..row + rows, start..end);
+                made[at] = Some((row..row + rows, start..end));
+            }
+            Place::Free(count) => {
+                loop {
+                    if column + count > minor_count {
+                        row += 1;
+                        column = 0;
+                        continue;
+                    }
+                    if taken.is_free(row..row + rows, column..column + count) {
+                        break;
+                    }
+                    column += 1;
+                }
+                taken.take(row..row + rows, column..column + count);
+                made[at] = Some((row..row + rows, column..column + count));
+            }
+        }
+    }
+    let made: Vec<(Span<i32>, Span<i32>)> = made
+        .into_iter()
+        .map(|own| {
+            let (major, minor) = own.expect("every item has a place");
+            if is_column {
+                (minor, major)
+            } else {
+                (major, minor)
+            }
+        })
+        .collect();
+    let major_count = made.iter().fold(major_count, |count, own| {
+        count.max(if is_column { own.1.end } else { own.0.end })
+    });
+    let (before, count) = (
+        (before_major, before_minor),
+        (major_count, extra.max(explicit.1 + before_minor)),
+    );
+    let used_minor = made.iter().fold(explicit.1 + before_minor, |count, own| {
+        count.max(if is_column { own.0.end } else { own.1.end })
+    });
+    let count = (count.0, used_minor);
+    if is_column {
+        (made, (before.1, before.0), (count.1, count.0))
+    } else {
+        (made, before, count)
+    }
+}
+
+/// Which part of the size of tracks is made larger for items.
+#[derive(Clone, Copy, PartialEq)]
+enum Step {
+    /// The size of those that are as large as their content.
+    Intrinsic,
+    /// The size of those that ask for the size of content.
+    Content,
+    /// The size of those that ask for that without broken lines.
+    MaxContent,
+    /// The limit of those that depend on content.
+    Limit,
+    /// The limit of those that depend on that without broken lines.
+    MaxLimit,
+}
+
+impl Sized {
+    /// Reports whether its share grows with the room.
+    fn is_flex(&self) -> bool {
+        matches!(self.track.max, Limit::Flex(_))
+    }
+
+    /// Reports whether a step is about it.
+    fn is_in(&self, step: Step, given: Given) -> bool {
+        let (min, max) = (self.track.min, self.track.max);
+        match step {
+            Step::Intrinsic => matches!(min, Limit::Min | Limit::Max | Limit::Auto),
+            Step::Content => {
+                matches!(min, Limit::Min | Limit::Max)
+                    || min == Limit::Auto && given != Given::Size(Len::ZERO) && is_open(given)
+            }
+            Step::MaxContent => {
+                min == Limit::Max || min == Limit::Auto && matches!(given, Given::Max)
+            }
+            Step::Limit => {
+                matches!(max, Limit::Min | Limit::Max | Limit::Auto | Limit::Fit(_))
+            }
+            Step::MaxLimit => matches!(max, Limit::Max | Limit::Auto | Limit::Fit(_)),
+        }
+    }
+}
+
+/// Reports whether the room is not a size.
+fn is_open(given: Given) -> bool {
+    !matches!(given, Given::Size(_))
+}
+
+/// Makes the tracks of an item larger by some room, for one step.
+fn hand_out(tracks: &mut [Sized], step: Step, given: Given, room: Len, is_flex: bool) {
+    if room <= Len::ZERO {
+        return;
+    }
+    let chosen: Vec<usize> = (0..tracks.len())
+        .filter(|at| tracks[*at].is_in(step, given) && (!is_flex || tracks[*at].is_flex()))
+        .collect();
+    if chosen.is_empty() {
+        return;
+    }
+    let is_base = matches!(step, Step::Intrinsic | Step::Content | Step::MaxContent);
+    let mut more = vec![Len::ZERO; tracks.len()];
+    let mut left = room.0;
+    if is_flex {
+        let sum: f64 = chosen.iter().map(|at| share_of(&tracks[*at])).sum();
+        let mut given = 0.0;
+        let mut used = 0;
+        for at in &chosen {
+            given += if sum > 0.0 {
+                share_of(&tracks[*at]) / sum
+            } else {
+                1.0 / chosen.len() as f64
+            };
+            let end = (f64::from(room.0) * given).round() as i32;
+            more[*at] = Len(end - used);
+            used = end;
+        }
+        left = 0;
+    }
+    let top = |own: &Sized| {
+        let limit = if is_base || !own.is_growing {
+            own.limit
+        } else {
+            None
+        };
+        match own.track.max {
+            Limit::Fit(most) => Some(limit.unwrap_or(most.max(own.base)).min(most.max(own.base))),
+            _ => limit,
+        }
+    };
+    let start = |own: &Sized| {
+        if is_base {
+            own.base
+        } else {
+            own.limit.unwrap_or(own.base)
+        }
+    };
+    let mut open = chosen.clone();
+    while left > 0 && !open.is_empty() {
+        let part = left / open.len() as i32;
+        let mut rest = left % open.len() as i32;
+        let mut next = Vec::with_capacity(open.len());
+        for at in &open {
+            let own = part + i32::from(rest > 0);
+            rest -= 1;
+            let room =
+                top(&tracks[*at]).map(|top| (top - start(&tracks[*at]) - more[*at]).0.max(0));
+            let taken = room.map_or(own, |room| own.min(room));
+            more[*at] += Len(taken);
+            left -= taken;
+            if taken == own && own > 0 {
+                next.push(*at);
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        open = next;
+    }
+    if left > 0 {
+        let beyond: Vec<usize> = chosen
+            .iter()
+            .copied()
+            .filter(|at| {
+                let max = tracks[*at].track.max;
+                match step {
+                    Step::Intrinsic | Step::Content => !matches!(max, Limit::Fixed(_)),
+                    Step::MaxContent => matches!(max, Limit::Max | Limit::Auto | Limit::Fit(_)),
+                    _ => true,
+                }
+            })
+            .collect();
+        let beyond = if beyond.is_empty() { chosen } else { beyond };
+        let part = left / beyond.len() as i32;
+        let mut rest = left % beyond.len() as i32;
+        for at in beyond {
+            more[at] += Len(part + i32::from(rest > 0));
+            rest -= 1;
+        }
+    }
+    for (track, more) in tracks.iter_mut().zip(more) {
+        track.planned = track.planned.max(more);
+    }
+}
+
+/// Returns the share of the room a track asks for.
+fn share_of(track: &Sized) -> f64 {
+    match track.track.max {
+        Limit::Flex(share) => share,
+        _ => 0.0,
+    }
+}
+
+/// Makes tracks larger for all items over the same number of tracks.
+fn fit_items(tracks: &mut [Sized], items: &[&Need], given: Given, gap: Len, is_flex: bool) {
+    let steps = [
+        Step::Intrinsic,
+        Step::Content,
+        Step::MaxContent,
+        Step::Limit,
+        Step::MaxLimit,
+    ];
+    for step in steps {
+        if is_flex && matches!(step, Step::Limit | Step::MaxLimit) {
+            continue;
+        }
+        for item in items {
+            let own = &mut tracks[item.span.clone()];
+            if !own
+                .iter()
+                .any(|track| track.is_in(step, given) && (!is_flex || track.is_flex()))
+            {
+                continue;
+            }
+            let is_base = matches!(step, Step::Intrinsic | Step::Content | Step::MaxContent);
+            let used: Len = own
+                .iter()
+                .map(|track| {
+                    if is_base {
+                        track.base
+                    } else {
+                        track.limit.unwrap_or(track.base)
+                    }
+                })
+                .sum();
+            let gaps = Len(gap.0 * (own.len() as i32 - 1));
+            let wanted = match step {
+                Step::Intrinsic if is_open(given) => item.min.max(item.least),
+                Step::Intrinsic => item.least,
+                Step::Content | Step::Limit => item.min,
+                Step::MaxContent | Step::MaxLimit => item.max,
+            };
+            hand_out(own, step, given, wanted - gaps - used, is_flex);
+        }
+        for track in tracks.iter_mut() {
+            let more = std::mem::take(&mut track.planned);
+            match step {
+                Step::Intrinsic | Step::Content | Step::MaxContent => {
+                    track.base += more;
+                    track.limit = track.limit.map(|limit| limit.max(track.base));
+                    track.is_growing = false;
+                }
+                Step::Limit | Step::MaxLimit => {
+                    if more > Len::ZERO {
+                        if track.limit.is_none() && step == Step::Limit {
+                            track.is_growing = true;
+                        }
+                        track.limit = Some(track.limit.unwrap_or(track.base) + more);
+                    } else if track.limit.is_none()
+                        && items.iter().any(|item| {
+                            let at = item.span.clone();
+                            at.into_iter().any(|own| own == usize::MAX)
+                        })
+                    {
+                        track.limit = Some(track.base);
+                    }
+                }
+            }
+        }
+        if step == Step::Limit {
+            for item in items {
+                for track in &mut tracks[item.span.clone()] {
+                    if track.limit.is_none() && track.is_in(Step::Limit, given) {
+                        track.limit = Some(track.base);
+                        track.is_growing = true;
+                    }
+                }
+            }
+        }
+    }
+    for track in tracks {
+        track.is_growing = false;
+    }
+}
+
+/// Finds the size of a share of the room so that some tracks fill it.
+fn find_share(tracks: &[Sized], room: Len) -> f64 {
+    let mut fixed: Vec<bool> = tracks.iter().map(|track| !track.is_flex()).collect();
+    loop {
+        let used: Len = tracks
+            .iter()
+            .zip(&fixed)
+            .filter(|(_, fixed)| **fixed)
+            .map(|(track, _)| track.base)
+            .sum();
+        let sum: f64 = tracks
+            .iter()
+            .zip(&fixed)
+            .filter(|(_, fixed)| !**fixed)
+            .map(|(track, _)| share_of(track))
+            .sum();
+        let own = (room - used).to_f64() / sum.max(1.0);
+        let mut has_changed = false;
+        for (track, fixed) in tracks.iter().zip(&mut fixed) {
+            if !*fixed && own * share_of(track) < track.base.to_f64() {
+                *fixed = true;
+                has_changed = true;
+            }
+        }
+        if !has_changed {
+            return own.max(0.0);
+        }
+    }
+}
+
+/// Finds the sizes of tracks. `least` and `most` limit their sum.
+fn size_tracks(
+    tracks: &[Track],
+    items: &[Need],
+    given: Given,
+    gap: Len,
+    limits: (Len, Option<Len>),
+    stretches: bool,
+) -> Vec<Len> {
+    let mut sized: Vec<Sized> = tracks
+        .iter()
+        .map(|track| {
+            let base = match track.min {
+                Limit::Fixed(own) => own,
+                _ => Len::ZERO,
+            };
+            let limit = match track.max {
+                Limit::Fixed(own) => Some(own.max(base)),
+                Limit::Flex(_) => Some(base),
+                _ => None,
+            };
+            Sized {
+                track: *track,
+                base,
+                limit,
+                is_growing: false,
+                planned: Len::ZERO,
+            }
+        })
+        .collect();
+    let crosses_flex = |need: &Need| sized[need.span.clone()].iter().any(Sized::is_flex);
+    let (flexible, mut plain): (Vec<&Need>, Vec<&Need>) =
+        items.iter().partition(|need| crosses_flex(need));
+    plain.sort_by_key(|need| need.span.len());
+    for group in plain.chunk_by(|one, other| one.span.len() == other.span.len()) {
+        fit_items(&mut sized, group, given, gap, false);
+    }
+    if !flexible.is_empty() {
+        fit_items(&mut sized, &flexible, given, gap, true);
+    }
+    for track in &mut sized {
+        if track.limit.is_none() {
+            track.limit = Some(track.base);
+        }
+        if let Limit::Fit(most) = track.track.max {
+            let limit = track.limit.expect("it was set").min(most);
+            track.limit = Some(limit.max(track.base));
+        }
+    }
+    let gaps = Len(gap.0 * (tracks.len() as i32 - 1).max(0));
+    let sum = |sized: &[Sized]| sized.iter().map(|track| track.base).sum::<Len>() + gaps;
+    let grow = |sized: &mut [Sized], room: Len| {
+        let mut left = room.0;
+        while left > 0 {
+            let open: Vec<usize> = (0..sized.len())
+                .filter(|at| {
+                    sized[*at]
+                        .limit
+                        .is_some_and(|limit| limit > sized[*at].base)
+                })
+                .collect();
+            if open.is_empty() {
+                break;
+            }
+            let part = left / open.len() as i32;
+            let mut rest = left % open.len() as i32;
+            for at in open {
+                let own = part + i32::from(rest > 0);
+                rest -= 1;
+                let limit = sized[at].limit.expect("it has one");
+                let taken = own.min((limit - sized[at].base).0);
+                sized[at].base += Len(taken);
+                left -= taken;
+            }
+        }
+    };
+    match given {
+        Given::Size(room) => {
+            let left = room - sum(&sized);
+            grow(&mut sized, left);
+        }
+        Given::Max => {
+            for track in &mut sized {
+                track.base = track.base.max(track.limit.expect("it was set"));
+            }
+        }
+        Given::Min => {}
+    }
+    if let (true, Some(most)) = (is_open(given), limits.1)
+        && sum(&sized) > most
+        && given == Given::Max
+    {
+        for (track, own) in sized.iter_mut().zip(size_tracks(
+            tracks,
+            items,
+            Given::Size(most),
+            gap,
+            (Len::ZERO, None),
+            false,
+        )) {
+            track.base = own;
+        }
+    }
+    if sized.iter().any(Sized::is_flex) {
+        let share = match given {
+            Given::Size(room) => find_share(&sized, room - gaps),
+            Given::Min => 0.0,
+            Given::Max => {
+                let own = sized.iter().filter(|track| track.is_flex()).map(|track| {
+                    let base = track.base.to_f64();
+                    let share = share_of(track);
+                    if share > 1.0 { base / share } else { base }
+                });
+                let own = own.fold(0.0, f64::max);
+                let from_items = flexible.iter().map(|need| {
+                    let gaps = Len(gap.0 * (need.span.len() as i32 - 1));
+                    find_share(&sized[need.span.clone()], need.max - gaps)
+                });
+                from_items.fold(own, f64::max)
+            }
+        };
+        let apply = |sized: &[Sized], share: f64| -> Vec<Len> {
+            let mut given = 0.0;
+            let mut used = Len::ZERO;
+            sized
+                .iter()
+                .map(|track| {
+                    if !track.is_flex() {
+                        return track.base;
+                    }
+                    let own = share * share_of(track);
+                    if own < track.base.to_f64() {
+                        return track.base;
+                    }
+                    given += own;
+                    let size = Len::px((given * 64.0).round() / 64.0) - used;
+                    used += size;
+                    size
+                })
+                .collect()
+        };
+        let mut sizes = apply(&sized, share);
+        let whole = sizes.iter().copied().sum::<Len>() + gaps;
+        if is_open(given) {
+            let target = if whole < limits.0 {
+                Some(limits.0)
+            } else {
+                limits.1.filter(|most| whole > *most)
+            };
+            if let Some(target) = target {
+                sizes = apply(&sized, find_share(&sized, target - gaps));
+            }
+        }
+        for (track, size) in sized.iter_mut().zip(sizes) {
+            track.base = size;
+        }
+    }
+    if stretches {
+        let room = match given {
+            Given::Size(room) => room,
+            _ => limits.0,
+        };
+        let left = room - sum(&sized);
+        let open: Vec<usize> = (0..sized.len())
+            .filter(|at| matches!(sized[*at].track.max, Limit::Auto))
+            .collect();
+        if left > Len::ZERO && !open.is_empty() {
+            let count = open.len() as i32;
+            let mut rest = left.0 % count;
+            for at in open {
+                sized[at].base += Len(left.0 / count + i32::from(rest > 0));
+                rest -= 1;
+            }
+        }
+    }
+    sized.into_iter().map(|track| track.base).collect()
+}
+
+/// The rows and columns of a grid with its items.
+struct Plan {
+    /// The items.
+    items: Vec<Item>,
+    /// What is placed further out.
+    outs: Vec<BoxId>,
+    /// The columns.
+    columns: Vec<Track>,
+    /// The rows.
+    rows: Vec<Track>,
+    /// The columns without items that are gone.
+    gone_columns: Vec<bool>,
+    /// The rows.
+    gone_rows: Vec<bool>,
+}
+
+/// Returns the size of a track that no list asks for.
+fn implicit(style: &Style, property: Property, at: i32, count: i32, whole: Option<Len>) -> Track {
+    let items = style.get(property).items();
+    if items.is_empty() {
+        return Track::AUTO;
+    }
+    let length = items.len() as i32;
+    let number = if at < 0 {
+        at.rem_euclid(length)
+    } else {
+        (at - count).rem_euclid(length)
+    };
+    read_track(&items[number as usize], whole)
+}
+
+impl Engine<'_> {
+    /// Finds the rows, columns and places of the items of a grid. `room` is the
+    /// size of its content where that is known, or the smallest it can be.
+    fn grid_plan(
+        &self,
+        id: BoxId,
+        content: Logical<Option<Len>>,
+        room: Logical<Option<(Len, bool)>>,
+        gaps: Logical,
+    ) -> Plan {
+        let style = self.style(id);
+        let columns = Template::read(
+            style.get(Property::GRID_TEMPLATE_COLUMNS),
+            content.inline,
+            room.inline,
+            gaps.inline,
+        );
+        let rows = Template::read(
+            style.get(Property::GRID_TEMPLATE_ROWS),
+            content.block,
+            room.block,
+            gaps.block,
+        );
+        let areas = Areas::read(style.get(Property::GRID_TEMPLATE_AREAS));
+        let row_areas = areas.all.iter().map(|own| (own.0, own.1.clone())).collect();
+        let column_areas = areas.all.iter().map(|own| (own.0, own.2.clone())).collect();
+        let row_lines = Lines {
+            names: &rows.lines,
+            areas: row_areas,
+            count: rows.tracks.len().max(areas.rows) as i32,
+        };
+        let column_lines = Lines {
+            names: &columns.lines,
+            areas: column_areas,
+            count: columns.tracks.len().max(areas.columns) as i32,
+        };
+        let (children, outs) = self.ordered_items(id);
+        let places: Vec<(Place, Place)> = children
+            .iter()
+            .map(|child| {
+                let own = self.style(*child);
+                (
+                    row_lines.place(
+                        own.get(Property::GRID_ROW_START),
+                        own.get(Property::GRID_ROW_END),
+                    ),
+                    column_lines.place(
+                        own.get(Property::GRID_COLUMN_START),
+                        own.get(Property::GRID_COLUMN_END),
+                    ),
+                )
+            })
+            .collect();
+        let flow = style.get(Property::GRID_AUTO_FLOW).items();
+        let has = |word: Word| flow.iter().any(|item| item.is(word));
+        let explicit = (row_lines.count, column_lines.count);
+        let (made, before, count) =
+            place_items(&places, explicit, has(Word::COLUMN), has(Word::DENSE));
+        let items: Vec<Item> = children
+            .iter()
+            .zip(made)
+            .map(|(id, (rows, columns))| Item {
+                id: *id,
+                rows: rows.start as usize..rows.end as usize,
+                columns: columns.start as usize..columns.end as usize,
+            })
+            .collect();
+        let fill = |template: &Template,
+                    property: Property,
+                    explicit: i32,
+                    before: i32,
+                    count: i32,
+                    whole: Option<Len>| {
+            (0..count)
+                .map(|at| {
+                    let at = at - before;
+                    let own = usize::try_from(at)
+                        .ok()
+                        .and_then(|at| template.tracks.get(at));
+                    own.copied().unwrap_or_else(|| {
+                        let count = if at < 0 {
+                            explicit
+                        } else {
+                            template.tracks.len() as i32
+                        };
+                        implicit(style, property, at, count, whole)
+                    })
+                })
+                .collect::<Vec<Track>>()
+        };
+        let column_tracks = fill(
+            &columns,
+            Property::GRID_AUTO_COLUMNS,
+            explicit.1,
+            before.1,
+            count.1,
+            content.inline,
+        );
+        let row_tracks = fill(
+            &rows,
+            Property::GRID_AUTO_ROWS,
+            explicit.0,
+            before.0,
+            count.0,
+            content.block,
+        );
+        let gone =
+            |template: &Template, before: i32, spans: &dyn Fn(&Item) -> Span<usize>, count| {
+                let mut gone = vec![false; count];
+                for at in template.fitting.clone() {
+                    let at = at + before as usize;
+                    gone[at] = !items.iter().any(|item| spans(item).contains(&at));
+                }
+                gone
+            };
+        let gone_columns = gone(
+            &columns,
+            before.1,
+            &|item| item.columns.clone(),
+            column_tracks.len(),
+        );
+        let gone_rows = gone(&rows, before.0, &|item| item.rows.clone(), row_tracks.len());
+        let clear = |tracks: Vec<Track>, gone: &[bool]| {
+            tracks
+                .into_iter()
+                .zip(gone)
+                .map(|(track, gone)| {
+                    if *gone {
+                        Track {
+                            min: Limit::Fixed(Len::ZERO),
+                            max: Limit::Fixed(Len::ZERO),
+                        }
+                    } else {
+                        track
+                    }
+                })
+                .collect()
+        };
+        Plan {
+            columns: clear(column_tracks, &gone_columns),
+            rows: clear(row_tracks, &gone_rows),
+            items,
+            outs,
+            gone_columns,
+            gone_rows,
+        }
+    }
+
+    /// Returns the space between columns and between rows.
+    fn grid_gaps(&self, id: BoxId, content: Logical<Option<Len>>) -> Logical {
+        let style = self.style(id);
+        Logical::new(
+            gap(style.get(Property::COLUMN_GAP), content.inline),
+            gap(style.get(Property::ROW_GAP), content.block),
+        )
+    }
+
+    /// Returns what an item needs from its columns.
+    fn column_need(&self, item: &Item, axes: Axes, tracks: &[Track]) -> Need {
+        let id = item.id;
+        let own = self.outer_range(id, axes);
+        let style = self.style(id);
+        let ((size, least, _), _) = size_names(axes);
+        let span = &tracks[item.columns.clone()];
+        let is_flexible = span.iter().any(|track| matches!(track.max, Limit::Flex(_)));
+        let has_auto = span.iter().any(|track| matches!(track.min, Limit::Auto));
+        let is_open = style.get(size).is(Word::AUTO) || style.get(size).has_percent();
+        let margins = self.plain_margins(id, axes, None).inline();
+        let smallest = if !is_open {
+            own.min
+        } else if style.get(least).is(Word::AUTO) {
+            let is_free =
+                self.tree[id].is(flag::CLIPS) || !has_auto || is_flexible && item.columns.len() > 1;
+            if is_free {
+                margins + self.frame(id, None).inline()
+            } else {
+                let limit = span
+                    .iter()
+                    .try_fold(Len::ZERO, |sum, track| match track.max {
+                        Limit::Fixed(own) => Some(sum + own),
+                        _ => None,
+                    });
+                limit.map_or(own.min, |limit| own.min.min(limit))
+            }
+        } else {
+            let frame = self.frame(id, None);
+            let given = length(style.get(least), None);
+            let given = given.unwrap_or_default();
+            let given = if style.word(Property::BOX_SIZING) == Word::BORDER_BOX {
+                given.max(frame.inline())
+            } else {
+                given + frame.inline()
+            };
+            (margins + given).min(own.max.max(margins + given))
+        };
+        Need {
+            span: item.columns.clone(),
+            least: smallest,
+            min: own.min,
+            max: own.max,
+        }
+    }
+
+    /// Returns the sizes a grid asks for.
+    pub fn grid_range(&self, id: BoxId) -> Range {
+        let axes = self.axes(id);
+        let none = Logical::new(None, None);
+        let gaps = self.grid_gaps(id, none);
+        let plan = self.grid_plan(id, none, Logical::new(None, None), gaps);
+        let needs: Vec<Need> = plan
+            .items
+            .iter()
+            .map(|item| self.column_need(item, axes, &plan.columns))
+            .collect();
+        let count = plan.gone_columns.iter().filter(|gone| !**gone).count() as i32;
+        let all = Len(gaps.inline.0 * (count - 1).max(0));
+        let sum = |given: Given| {
+            let gap = gaps.inline;
+            let sizes = size_tracks(&plan.columns, &needs, given, gap, (Len::ZERO, None), false);
+            sizes.into_iter().sum::<Len>() + all
+        };
+        let (min, max) = (sum(Given::Min), sum(Given::Max));
+        Range {
+            min,
+            max: max.max(min),
+        }
+    }
+
+    /// Reads how an item is put along and across lines.
+    fn item_places(&self, id: BoxId, child: BoxId) -> Logical<Placement> {
+        let (own, around) = (self.style(child), self.style(id));
+        let justify = (Property::JUSTIFY_SELF, Property::JUSTIFY_ITEMS);
+        let align = (Property::ALIGN_SELF, Property::ALIGN_ITEMS);
+        let is_natural = self.tree[child].is_replaced();
+        let settle = |mut place: Placement| {
+            if place.word == Word::NORMAL {
+                place.word = if is_natural || self.asked_ratio(child).is_some() {
+                    Word::START
+                } else {
+                    Word::STRETCH
+                };
+            }
+            place
+        };
+        Logical::new(
+            settle(align::of_item(own, around, justify)),
+            settle(align::of_item(own, around, align)),
+        )
+    }
+
+    /// Returns the room for an item in an area whose height may not be known.
+    fn area_space(&self, id: BoxId, item: BoxId, axes: Axes, area: Logical<Option<Len>>) -> Space {
+        let own = self.axes(item);
+        let mut space = self.space_in(item, axes, area);
+        let places = self.item_places(id, item);
+        let margins = self.margins(item, axes, area.inline);
+        let plain = self.plain_margins(item, axes, area.inline);
+        let ((width, ..), (height, ..)) = size_names(axes);
+        let style = self.style(item);
+        let frame = self.frame(item, area.inline);
+        space.is_tight = true;
+        space.is_definite = true;
+        let is_parallel = own.is_parallel(axes);
+        let mut fixed = Logical::new(None, None);
+        if places.inline.word == Word::STRETCH
+            && style.get(width).is(Word::AUTO)
+            && margins.left.is_some()
+            && margins.right.is_some()
+            && let Some(room) = area.inline
+        {
+            let size = (room - plain.inline()).or_zero();
+            let (min, max) = if is_parallel {
+                self.inline_limits(item, &space, &frame, size)
+            } else {
+                self.block_limits(item, &space, &frame, size)
+            };
+            fixed.inline = Some(max.map_or(size, |max| size.min(max)).max(min));
+        }
+        if places.block.word == Word::STRETCH
+            && style.get(height).is(Word::AUTO)
+            && margins.start.is_some()
+            && margins.end.is_some()
+            && let Some(room) = area.block
+        {
+            let size = (room - plain.block()).or_zero();
+            let (min, max) = if is_parallel {
+                self.block_limits(item, &space, &frame, size)
+            } else {
+                self.inline_limits(item, &space, &frame, size)
+            };
+            fixed.block = Some(max.map_or(size, |max| size.min(max)).max(min));
+        }
+        space.fixed = if is_parallel {
+            fixed
+        } else {
+            Logical::new(fixed.block, fixed.inline)
+        };
+        space
+    }
+
+    /// Lays out a grid.
+    pub fn layout_grid(&self, id: BoxId, space: &Space) -> Fragment {
+        let axes = self.axes(id);
+        let style = self.style(id).clone();
+        let frame = self.frame(id, space.base);
+        let inline = self.inline_size(id, space, &frame);
+        let width = (inline - frame.inline()).or_zero();
+        let height = self.inner_height(id, space, &frame);
+        let content = Logical::new(Some(width), height);
+        let gaps = self.grid_gaps(id, content);
+        let (least, most) = self.block_limits(id, space, &frame, Len::ZERO);
+        let least = (least - frame.block()).or_zero();
+        let most = most.map(|most| (most - frame.block()).or_zero());
+        let room = Logical::new(
+            Some((width, false)),
+            height
+                .or(most)
+                .map(|own| (own, false))
+                .or_else(|| (least > Len::ZERO).then_some((least, true))),
+        );
+        let plan = self.grid_plan(id, content, room, gaps);
+        let justify = align::read(style.get(Property::JUSTIFY_CONTENT));
+        let align = align::read(style.get(Property::ALIGN_CONTENT));
+        let is_stretched = |own: Placement| matches!(own.word, Word::NORMAL | Word::STRETCH);
+        let needs: Vec<Need> = plan
+            .items
+            .iter()
+            .map(|item| self.column_need(item, axes, &plan.columns))
+            .collect();
+        let shown = |gone: &[bool]| gone.iter().filter(|gone| !**gone).count();
+        let hidden_gaps = |gone: &[bool], gap: Len| {
+            let hidden = gone.len() - shown(gone);
+            Len(gap.0 * hidden as i32)
+        };
+        let column_sizes = size_tracks(
+            &plan.columns,
+            &needs,
+            Given::Size(width + hidden_gaps(&plan.gone_columns, gaps.inline)),
+            gaps.inline,
+            (Len::ZERO, None),
+            is_stretched(justify),
+        );
+        let sum = |sizes: &[Len], gone: &[bool], gap: Len| {
+            let gaps = Len(gap.0 * (shown(gone) as i32 - 1).max(0));
+            sizes.iter().copied().sum::<Len>() + gaps
+        };
+        let free = width - sum(&column_sizes, &plan.gone_columns, gaps.inline);
+        let spread = align::spread(
+            justify,
+            free,
+            shown(&plan.gone_columns),
+            false,
+            Some(!axes.is_reversed),
+        );
+        let columns = Tracks::place(column_sizes, gaps.inline, spread, &plan.gone_columns);
+        let mut baselines: Vec<Option<Len>> = Vec::with_capacity(plan.items.len());
+        let mut lines = vec![Len::ZERO; plan.rows.len()];
+        let mut needs: Vec<Need> = plan
+            .items
+            .iter()
+            .map(|item| {
+                let (_, own) = columns.area(&item.columns);
+                let area = Logical::new(Some(own), None);
+                let room = self.area_space(id, item.id, axes, area);
+                let fragment = self.layout(item.id, &room);
+                let margins = self.plain_margins(item.id, axes, area.inline);
+                let size = fragment.logical(axes).block;
+                let place = self.item_places(id, item.id).block;
+                let line = (place.word == Word::BASELINE && !place.is_last).then(|| {
+                    let own = fragment
+                        .baseline
+                        .filter(|_| fragment.axes.is_parallel(axes));
+                    margins.start + own.unwrap_or(size)
+                });
+                if let Some(line) = line {
+                    lines[item.rows.start] = lines[item.rows.start].max(line);
+                }
+                baselines.push(line);
+                let whole = size + margins.block();
+                let (_, (_, least, _)) = size_names(axes);
+                let is_free = self.tree[item.id].is(flag::CLIPS)
+                    && self.style(item.id).get(least).is(Word::AUTO)
+                    && self
+                        .known_block(item.id, &room, &self.frame(item.id, area.inline))
+                        .is_none();
+                Need {
+                    span: item.rows.clone(),
+                    least: if is_free {
+                        margins.block() + self.frame(item.id, area.inline).block()
+                    } else {
+                        whole
+                    },
+                    min: whole,
+                    max: whole,
+                }
+            })
+            .collect();
+        for (need, line) in needs.iter_mut().zip(&baselines) {
+            if let Some(line) = line {
+                let more = lines[need.span.start] - *line;
+                need.least += more;
+                need.min += more;
+                need.max += more;
+            }
+        }
+        let given = match height {
+            Some(height) => Given::Size(height + hidden_gaps(&plan.gone_rows, gaps.block)),
+            None => Given::Max,
+        };
+        let row_sizes = size_tracks(
+            &plan.rows,
+            &needs,
+            given,
+            gaps.block,
+            (least, most),
+            is_stretched(align),
+        );
+        let used = sum(&row_sizes, &plan.gone_rows, gaps.block);
+        let block = self.block_size(id, space, &frame, inline, used + frame.block());
+        let inner = (block - frame.block()).or_zero();
+        let spread = align::spread(align, inner - used, shown(&plan.gone_rows), false, None);
+        let rows = Tracks::place(row_sizes, gaps.block, spread, &plan.gone_rows);
+        let mut builder = Builder::new(id, axes, frame);
+        builder.is_definite = height.is_some();
+        let (left, start) = (frame.left(), frame.start());
+        let first_row = plan.items.iter().map(|item| item.rows.start).min();
+        let last_row = plan.items.iter().map(|item| item.rows.end).max();
+        for (item, line) in plan.items.iter().zip(&baselines) {
+            let (from, own_width) = columns.area(&item.columns);
+            let (top, own_height) = rows.area(&item.rows);
+            let area = Logical::new(Some(own_width), Some(own_height));
+            let room = self.area_space(id, item.id, axes, area);
+            let fragment = self.layout(item.id, &room);
+            let size = fragment.logical(axes);
+            let margins = self.margins(item.id, axes, area.inline);
+            let places = self.item_places(id, item.id);
+            let own = self.axes(item.id);
+            let (before, after) = if axes.is_reversed {
+                (margins.right, margins.left)
+            } else {
+                (margins.left, margins.right)
+            };
+            let along = place_in(
+                places.inline,
+                own_width,
+                size.inline,
+                (before, after),
+                own.is_reversed != axes.is_reversed,
+                Some(!axes.is_reversed),
+            );
+            let mut down = place_in(
+                places.block,
+                own_height,
+                size.block,
+                (margins.start, margins.end),
+                false,
+                None,
+            );
+            if let Some(line) = line {
+                down += lines[item.rows.start] - *line;
+            }
+            let along = from + along;
+            let along = if axes.is_reversed {
+                width - along - size.inline
+            } else {
+                along
+            };
+            let at = Logical::new(left + along, start + top + down);
+            if Some(item.rows.start) == first_row && builder.baseline.is_none() {
+                let own = fragment.baseline.filter(|_| own.is_parallel(axes));
+                builder.baseline = Some(at.block + own.unwrap_or(size.block));
+            }
+            if Some(item.rows.end) == last_row {
+                let own = fragment.last_baseline.filter(|_| own.is_parallel(axes));
+                builder.last_baseline = Some(at.block + own.unwrap_or(size.block));
+            }
+            builder.add(at, fragment);
+        }
+        for child in &plan.outs {
+            let places = self.item_places(id, *child);
+            let two = Len(2);
+            let none = (Some(Len::ZERO), Some(Len::ZERO));
+            let is_left = Some(!axes.is_reversed);
+            let along = place_in(places.inline, two, Len::ZERO, none, false, is_left);
+            let down = place_in(places.block, two, Len::ZERO, none, false, None);
+            let pick = |own: Len, whole: Len, is_turned: bool| match (own.0, is_turned) {
+                (1, _) => (whole.half(), Edge::Center),
+                (0, false) | (2, true) => (Len::ZERO, Edge::Start),
+                _ => (whole, Edge::End),
+            };
+            let along = pick(along, width, axes.is_reversed);
+            let down = pick(down, inner, false);
+            let at = Logical::new(left + along.0, start + down.0);
+            builder.add_out(*child, at, Logical::new(along.1, down.1));
+        }
+        let turn = |at: Len, size: Len| {
+            if axes.is_reversed {
+                width - at - size
+            } else {
+                at
+            }
+        };
+        let pairs = |tracks: &Tracks| -> Vec<(Len, Len)> {
+            let starts = tracks.starts.iter().copied();
+            starts.zip(tracks.sizes.iter().copied()).collect()
+        };
+        let rules = Rules {
+            across: pairs(&columns)
+                .into_iter()
+                .map(|(at, size)| (left + turn(at, size), size))
+                .collect(),
+            down: pairs(&rows)
+                .into_iter()
+                .map(|(at, size)| (start + at, size))
+                .collect(),
+        };
+        builder.extra = Some(Box::new(Extra::Grid(rules)));
+        self.finish(builder, Logical::new(inline, block), space)
+    }
+}
+
+/// Returns where something of a size is in an area, from the start of it.
+fn place_in(
+    place: Placement,
+    room: Len,
+    size: Len,
+    margins: (Option<Len>, Option<Len>),
+    is_turned: bool,
+    is_left: Option<bool>,
+) -> Len {
+    let (before, after) = (margins.0.unwrap_or_default(), margins.1.unwrap_or_default());
+    let free = room - size - before - after;
+    match margins {
+        (None, None) => return free.or_zero().half(),
+        (None, Some(_)) => return free.or_zero(),
+        (Some(before), None) => return before,
+        _ => {}
+    }
+    if place.is_safe == Some(true) && free < Len::ZERO {
+        return before;
+    }
+    let shift = match place.word {
+        Word::CENTER => free.half(),
+        Word::END | Word::FLEX_END => free,
+        Word::SELF_START if is_turned => free,
+        Word::SELF_END if !is_turned => free,
+        Word::RIGHT if is_left == Some(true) => free,
+        Word::LEFT if is_left == Some(false) => free,
+        Word::BASELINE if place.is_last => free,
+        _ => Len::ZERO,
+    };
+    before + shift
+}

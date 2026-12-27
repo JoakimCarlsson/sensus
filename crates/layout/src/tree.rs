@@ -1,0 +1,1819 @@
+//! The boxes elements make.
+
+use crate::counters::{CounterStyles, Counters};
+use crate::fonts::Book;
+use css::cascade::{PseudoKey, as_block};
+use css::media::Device;
+use css::style::Style;
+use css::value::Value;
+use css::{Property, Word};
+use dom::{Atom, FastMap, Kind as NodeKind, Namespace, NodeRef, name};
+use paint::Surface;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+/// The number of a box.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct BoxId(pub u32);
+
+impl BoxId {
+    /// The box of what the page is shown in.
+    pub const VIEW: BoxId = BoxId(0);
+}
+
+/// The size a picture or something like it has by itself.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Natural {
+    /// Its width.
+    pub width: Option<f64>,
+    /// Its height.
+    pub height: Option<f64>,
+    /// Its width for a height of 1.
+    pub ratio: Option<f64>,
+}
+
+impl Natural {
+    /// Returns the size of something with a width and height.
+    pub fn sized(width: f64, height: f64) -> Natural {
+        Natural {
+            width: Some(width),
+            height: Some(height),
+            ratio: (width > 0.0 && height > 0.0).then(|| width / height),
+        }
+    }
+}
+
+/// What a control shows.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Control {
+    /// A line of text that can be changed: the text, whether it is only a hint,
+    /// and how many letters fit.
+    Field(String, bool, u32),
+    /// Several lines: also how many there are.
+    Area(String, bool, u32, u32),
+    /// A button with a text.
+    Label(String),
+    /// A button with elements.
+    Button,
+    /// A box to tick: whether it is ticked, or neither.
+    Check(Option<bool>),
+    /// One of several choices.
+    Radio(bool),
+    /// A slider, by how far it is.
+    Range(f64),
+    /// A colour.
+    Color([u8; 4]),
+    /// How much is done, if that is known.
+    Progress(Option<f64>),
+    /// A measure: how full it is and whether that is good, fair or bad.
+    Meter(f64, u8),
+    /// A button for files with its text and what was chosen.
+    File(String, String),
+    /// One of several texts, with all that are offered.
+    Menu(String, Vec<String>),
+    /// A list with a number of rows.
+    List(u32),
+}
+
+/// What is in an element instead of its children.
+#[derive(Clone, Debug)]
+pub enum Content {
+    /// Its children.
+    Children,
+    /// Nothing.
+    Nothing,
+    /// A picture or something like it.
+    Replaced(Natural),
+    /// A control.
+    Control(Rc<Control>),
+    /// The end of a line.
+    Break,
+    /// A place where a line may end.
+    WordBreak,
+    /// A text instead of a picture.
+    Text(String),
+    /// Shapes of SVG.
+    Shapes(Natural),
+}
+
+/// A picture for a style.
+#[derive(Clone, Debug)]
+pub struct Picture {
+    /// Its size.
+    pub natural: Natural,
+    /// Its pixels, if it is there.
+    pub surface: Option<Arc<Surface>>,
+}
+
+/// What layout asks about a page.
+pub trait Page {
+    /// Returns the style of an element.
+    fn style(&self, node: NodeRef) -> Rc<Style>;
+
+    /// Returns the style of a pseudo-element, if rules are for it.
+    fn pseudo(&self, node: NodeRef, key: PseudoKey) -> Option<Rc<Style>>;
+
+    /// Returns the nodes shown in an element: those of its shadow tree or slot.
+    fn children(&self, node: NodeRef) -> Vec<NodeRef>;
+
+    /// Returns what is in an element instead of its children.
+    fn content(&self, node: NodeRef) -> Content;
+
+    /// Returns the picture at an address.
+    fn picture(&self, node: Option<NodeRef>, address: &str) -> Option<Picture>;
+
+    /// Returns the fonts.
+    fn book(&self) -> Rc<Book>;
+
+    /// Returns the ways counters are written.
+    fn counter_styles(&self) -> Rc<CounterStyles>;
+
+    /// Returns what the page is shown on.
+    fn device(&self) -> Device;
+
+    /// Returns how far the content of an element is scrolled.
+    fn scroll(&self, node: NodeRef) -> (f64, f64);
+
+    /// Reports whether the page is shown as old browsers did.
+    fn is_quirky(&self) -> bool;
+}
+
+/// Where the text of a box comes from.
+#[derive(Clone, Debug)]
+pub enum Source {
+    /// A node.
+    Node(NodeRef),
+    /// The browser.
+    Own(Rc<str>),
+    /// A part of a node, from a byte to a byte.
+    Part(NodeRef, usize, usize),
+}
+
+impl Source {
+    /// Calls a function with the text and where in the node it starts.
+    pub fn read<R>(&self, visit: impl FnOnce(&str, usize) -> R) -> R {
+        match self {
+            Source::Node(node) => match node.as_text() {
+                Some(text) => visit(&text, 0),
+                None => visit("", 0),
+            },
+            Source::Own(text) => visit(text, 0),
+            Source::Part(node, start, end) => match node.as_text() {
+                Some(text) => visit(text.get(*start..*end).unwrap_or(""), *start),
+                None => visit("", 0),
+            },
+        }
+    }
+}
+
+/// What a box is.
+#[derive(Clone, Debug)]
+pub enum Kind {
+    /// One with blocks or lines in it.
+    Block,
+    /// A part of lines.
+    Inline,
+    /// Text.
+    Text(Source),
+    /// The end of a line.
+    Break,
+    /// A place where a line may end.
+    WordBreak,
+    /// One with items along lines.
+    Flex,
+    /// One with items in rows and columns.
+    Grid,
+    /// A table with its captions.
+    Table,
+    /// Some rows of a table: those of the head, body or foot.
+    Rows(Section),
+    /// A row.
+    Row,
+    /// A cell.
+    Cell,
+    /// A caption.
+    Caption,
+    /// Some columns.
+    ColumnGroup,
+    /// A column.
+    Column,
+    /// A picture or something like it.
+    Replaced(Natural),
+    /// Shapes of SVG.
+    Shapes(Natural),
+    /// Letters with notes.
+    Ruby,
+    /// The notes.
+    RubyText,
+}
+
+/// A part of a table.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Section {
+    /// The head.
+    Head,
+    /// The body.
+    Body,
+    /// The foot.
+    Foot,
+}
+
+/// Whether something is true about a box, as bits.
+pub mod flag {
+    /// It is a part of a line.
+    pub const INLINE: u32 = 1;
+    /// It floats at a side.
+    pub const FLOATS: u32 = 1 << 1;
+    /// It is placed on its own.
+    pub const OUT: u32 = 1 << 2;
+    /// No element made it.
+    pub const ANONYMOUS: u32 = 1 << 3;
+    /// Its children are parts of lines.
+    pub const LINES: u32 = 1 << 4;
+    /// It holds `position: absolute`.
+    pub const HOLDS_OUT: u32 = 1 << 5;
+    /// It holds `position: fixed`.
+    pub const HOLDS_FIXED: u32 = 1 << 6;
+    /// Nothing in it mixes with what is around.
+    pub const CONTEXT: u32 = 1 << 7;
+    /// It is a marker beside its item.
+    pub const OUTSIDE: u32 = 1 << 8;
+    /// It is the legend of a group.
+    pub const LEGEND: u32 = 1 << 9;
+    /// It is a group with a legend.
+    pub const FIELDSET: u32 = 1 << 10;
+    /// Its size does not depend on what is in it, along lines.
+    pub const SIZED_INLINE: u32 = 1 << 11;
+    /// Nor across lines.
+    pub const SIZED_BLOCK: u32 = 1 << 12;
+    /// It is the root element.
+    pub const ROOT: u32 = 1 << 13;
+    /// It is the `body` of the page.
+    pub const BODY: u32 = 1 << 14;
+    /// It is a marker.
+    pub const MARKER: u32 = 1 << 15;
+    /// It has columns.
+    pub const COLUMNS: u32 = 1 << 16;
+    /// It spans all columns.
+    pub const SPANS: u32 = 1 << 17;
+    /// It scrolls or cuts off what does not fit.
+    pub const CLIPS: u32 = 1 << 18;
+    /// It is moved from where it is.
+    pub const MOVED: u32 = 1 << 19;
+    /// It is an item of a flexible box or grid.
+    pub const ITEM: u32 = 1 << 20;
+    /// It is placed along lines before it is taken out.
+    pub const WAS_INLINE: u32 = 1 << 21;
+    /// Its content is not shown.
+    pub const SKIPS: u32 = 1 << 22;
+}
+
+/// A box.
+#[derive(Debug)]
+pub struct LayoutBox {
+    /// What it is.
+    pub kind: Kind,
+    /// Its style.
+    pub style: Rc<Style>,
+    /// The style of its first line.
+    pub first_line: Option<Rc<Style>>,
+    /// The element or text it is made for.
+    pub node: Option<NodeRef>,
+    /// The pseudo-element it is made for.
+    pub pseudo: Option<PseudoKey>,
+    /// The box around it.
+    pub parent: BoxId,
+    /// The boxes in it.
+    pub children: Vec<BoxId>,
+    /// What is true about it.
+    pub flags: u32,
+    /// The control it is.
+    pub control: Option<Rc<Control>>,
+    /// The marker beside it.
+    pub marker: Option<BoxId>,
+}
+
+impl LayoutBox {
+    /// Reports whether something is true.
+    #[inline]
+    pub fn is(&self, flag: u32) -> bool {
+        self.flags & flag != 0
+    }
+
+    /// Reports whether it is where its parent puts it: not floating or placed.
+    #[inline]
+    pub fn is_in_flow(&self) -> bool {
+        self.flags & (flag::FLOATS | flag::OUT) == 0
+    }
+
+    /// Reports whether it is a part of lines.
+    #[inline]
+    pub fn is_inline_level(&self) -> bool {
+        self.is(flag::INLINE)
+    }
+
+    /// Reports whether it is an element with letters around and in it.
+    #[inline]
+    pub fn is_inline_box(&self) -> bool {
+        matches!(self.kind, Kind::Inline | Kind::Ruby | Kind::RubyText)
+    }
+
+    /// Reports whether it is a row or column of a table, or several.
+    pub fn is_table_part(&self) -> bool {
+        matches!(
+            self.kind,
+            Kind::Rows(_) | Kind::Row | Kind::Column | Kind::ColumnGroup
+        )
+    }
+
+    /// Reports whether it is a picture or something like it.
+    pub fn is_replaced(&self) -> bool {
+        matches!(self.kind, Kind::Replaced(_) | Kind::Shapes(_))
+    }
+
+    /// Returns the size it has by itself, for pictures.
+    pub fn natural(&self) -> Option<Natural> {
+        match &self.kind {
+            Kind::Replaced(natural) | Kind::Shapes(natural) => Some(*natural),
+            _ => None,
+        }
+    }
+}
+
+/// The boxes of a page.
+#[derive(Debug, Default)]
+pub struct Tree {
+    /// The boxes. The first one is the view.
+    pub boxes: Vec<LayoutBox>,
+    /// The boxes of nodes.
+    pub by_node: FastMap<NodeRef, BoxId>,
+    /// The boxes of pseudo-elements.
+    pub by_pseudo: FastMap<(NodeRef, PseudoKey), BoxId>,
+    /// Whether the page is shown as old browsers did.
+    pub is_quirky: bool,
+}
+
+impl std::ops::Index<BoxId> for Tree {
+    type Output = LayoutBox;
+
+    #[inline]
+    fn index(&self, id: BoxId) -> &LayoutBox {
+        &self.boxes[id.0 as usize]
+    }
+}
+
+impl std::ops::IndexMut<BoxId> for Tree {
+    #[inline]
+    fn index_mut(&mut self, id: BoxId) -> &mut LayoutBox {
+        &mut self.boxes[id.0 as usize]
+    }
+}
+
+impl Tree {
+    /// Returns the box that places another one that is out of the flow.
+    pub fn holder(&self, id: BoxId) -> BoxId {
+        let is_fixed = self[id].style.word(Property::POSITION) == Word::FIXED;
+        let wanted = if is_fixed {
+            flag::HOLDS_FIXED
+        } else {
+            flag::HOLDS_OUT | flag::HOLDS_FIXED
+        };
+        let mut at = self[id].parent;
+        while at != BoxId::VIEW && !self[at].is(wanted) {
+            at = self[at].parent;
+        }
+        at
+    }
+
+    /// Reports whether a box is another one or in it.
+    pub fn is_inside(&self, inner: BoxId, outer: BoxId) -> bool {
+        let mut at = inner;
+        loop {
+            if at == outer {
+                return true;
+            }
+            if at == BoxId::VIEW {
+                return false;
+            }
+            at = self[at].parent;
+        }
+    }
+}
+
+/// How an element is shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Display {
+    /// How it goes with what is around it.
+    outer: Outer,
+    /// How what is in it is shown.
+    inner: Word,
+    /// Whether it has a marker.
+    is_item: bool,
+}
+
+/// How an element goes with what is around it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Outer {
+    /// Not at all.
+    Nothing,
+    /// Only its children do.
+    Contents,
+    /// As a block.
+    Block,
+    /// As a part of lines.
+    Inline,
+    /// As a part of a table.
+    Table,
+}
+
+/// Reads `display`.
+fn read_display(value: &Value) -> Display {
+    let mut display = Display {
+        outer: Outer::Block,
+        inner: Word::FLOW,
+        is_item: false,
+    };
+    let mut has_outer = false;
+    for word in value.items().iter().filter_map(Value::word) {
+        let (outer, inner) = match word {
+            Word::NONE => (Outer::Nothing, Word::FLOW),
+            Word::CONTENTS => (Outer::Contents, Word::FLOW),
+            Word::BLOCK => (Outer::Block, display.inner),
+            Word::INLINE => (Outer::Inline, display.inner),
+            Word::INLINE_BLOCK => (Outer::Inline, Word::FLOW_ROOT),
+            Word::INLINE_FLEX | Word::WEBKIT_INLINE_BOX => (Outer::Inline, Word::FLEX),
+            Word::INLINE_GRID => (Outer::Inline, Word::GRID),
+            Word::INLINE_TABLE => (Outer::Inline, Word::TABLE),
+            Word::LIST_ITEM => {
+                display.is_item = true;
+                continue;
+            }
+            Word::RUBY if !has_outer => (Outer::Inline, Word::RUBY),
+            Word::RUBY_TEXT | Word::RUBY_BASE => (Outer::Inline, word),
+            Word::MATH if !has_outer => (Outer::Inline, Word::FLOW_ROOT),
+            Word::MATH => (display.outer, Word::FLOW_ROOT),
+            Word::WEBKIT_BOX => (Outer::Block, Word::FLEX),
+            Word::TABLE_ROW_GROUP
+            | Word::TABLE_HEADER_GROUP
+            | Word::TABLE_FOOTER_GROUP
+            | Word::TABLE_ROW
+            | Word::TABLE_CELL
+            | Word::TABLE_COLUMN_GROUP
+            | Word::TABLE_COLUMN
+            | Word::TABLE_CAPTION => (Outer::Table, word),
+            other => (display.outer, other),
+        };
+        has_outer |= outer != display.outer || word == Word::BLOCK;
+        display.outer = outer;
+        display.inner = inner;
+    }
+    display
+}
+
+/// Reports whether a style has a property of one of some groups changed.
+fn has(style: &Style, property: Property, usual: Word) -> bool {
+    !style.get(property).is(usual)
+}
+
+/// Reports whether an element is drawn as a whole and moved, which makes it
+/// hold what is fixed.
+pub fn is_transformed(style: &Style) -> bool {
+    [
+        Property::TRANSFORM,
+        Property::TRANSLATE,
+        Property::ROTATE,
+        Property::SCALE,
+        Property::PERSPECTIVE,
+    ]
+    .into_iter()
+    .any(|property| has(style, property, Word::NONE))
+}
+
+/// Reports whether a kind of containment is asked for.
+pub fn contains(style: &Style, wanted: Word) -> bool {
+    let items = style.get(Property::CONTAIN).items();
+    if items[0].is(Word::NONE) {
+        return style.word(Property::CONTENT_VISIBILITY) == Word::AUTO
+            && matches!(wanted, Word::LAYOUT | Word::STYLE | Word::PAINT);
+    }
+    items.iter().any(|item| match item.word() {
+        Some(Word::STRICT) => wanted != Word::INLINE_SIZE,
+        Some(Word::CONTENT) => {
+            matches!(wanted, Word::LAYOUT | Word::STYLE | Word::PAINT)
+        }
+        Some(word) => word == wanted,
+        None => false,
+    })
+}
+
+/// Reports whether only `white-space` characters that can go are in a text.
+fn is_blank(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c))
+}
+
+/// Builds the boxes of a page.
+struct Builder<'p> {
+    /// The page.
+    page: &'p dyn Page,
+    /// What was built.
+    tree: Tree,
+    /// The counters.
+    counters: Counters,
+    /// How many quotes are open.
+    quotes: usize,
+    /// The ways counters are written.
+    styles: Rc<CounterStyles>,
+    /// The styles of blocks no element made, by that around them.
+    plain: RefCell<FastMap<usize, (Rc<Style>, Rc<Style>)>>,
+}
+
+/// Builds the boxes of a page.
+pub fn build(page: &dyn Page, root: Option<NodeRef>) -> Tree {
+    let mut style = Style::child_of(&Style::initial());
+    style.set(Property::DISPLAY, Word::BLOCK.into());
+    let root_style = root.map(|root| page.style(root));
+    if let Some(root) = &root_style {
+        let body = root_body(page);
+        let source = body.as_ref().unwrap_or(root);
+        for property in [Property::WRITING_MODE, Property::DIRECTION] {
+            style.set(property, source.get(property).clone());
+        }
+    }
+    let mut builder = Builder {
+        page,
+        tree: Tree {
+            is_quirky: page.is_quirky(),
+            ..Tree::default()
+        },
+        counters: Counters::default(),
+        quotes: 0,
+        styles: page.counter_styles(),
+        plain: RefCell::default(),
+    };
+    builder.tree.boxes.push(LayoutBox {
+        kind: Kind::Block,
+        style: Rc::new(style),
+        first_line: None,
+        node: None,
+        pseudo: None,
+        parent: BoxId::VIEW,
+        children: Vec::new(),
+        flags: flag::HOLDS_OUT | flag::HOLDS_FIXED | flag::CONTEXT | flag::ANONYMOUS,
+        control: None,
+        marker: None,
+    });
+    if let Some(root) = root {
+        builder.element(BoxId::VIEW, root);
+        builder.settle_block(BoxId::VIEW);
+    }
+    builder.tree
+}
+
+/// Returns the style of `body` where that decides how the view runs.
+fn root_body(_page: &dyn Page) -> Option<Rc<Style>> {
+    None
+}
+
+impl Builder<'_> {
+    /// Adds a box to another one.
+    fn add(&mut self, parent: BoxId, kind: Kind, style: Rc<Style>, flags: u32) -> BoxId {
+        let id = BoxId(self.tree.boxes.len() as u32);
+        self.tree.boxes.push(LayoutBox {
+            kind,
+            style,
+            first_line: None,
+            node: None,
+            pseudo: None,
+            parent,
+            children: Vec::new(),
+            flags,
+            control: None,
+            marker: None,
+        });
+        self.tree[parent].children.push(id);
+        id
+    }
+
+    /// Returns the style of a box without an element in another one.
+    fn plain_style(&self, around: &Rc<Style>) -> Rc<Style> {
+        let key = Rc::as_ptr(around) as usize;
+        if let Some((_, style)) = self.plain.borrow().get(&key) {
+            return style.clone();
+        }
+        let mut style = Style::child_of(around);
+        style.set(Property::DISPLAY, Word::BLOCK.into());
+        style.set(
+            Property::UNICODE_BIDI,
+            around.get(Property::UNICODE_BIDI).clone(),
+        );
+        let style = Rc::new(style);
+        let mut plain = self.plain.borrow_mut();
+        plain.insert(key, (around.clone(), style.clone()));
+        style
+    }
+
+    /// Adds a text of the browser.
+    fn add_text(&mut self, parent: BoxId, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let style = self.tree[parent].style.clone();
+        self.add(
+            parent,
+            Kind::Text(Source::Own(text.into())),
+            style,
+            flag::INLINE,
+        );
+    }
+
+    /// Adds the box of a node.
+    fn node(&mut self, parent: BoxId, node: NodeRef) {
+        match node.kind() {
+            NodeKind::Element => self.element(parent, node),
+            NodeKind::Text | NodeKind::CData => {
+                if node.as_text().is_none_or(|text| text.is_empty()) {
+                    return;
+                }
+                let style = self.tree[parent].style.clone();
+                let id = self.add(parent, Kind::Text(Source::Node(node)), style, flag::INLINE);
+                self.tree[id].node = Some(node);
+                self.tree.by_node.insert(node, id);
+            }
+            _ => {}
+        }
+    }
+
+    /// Adds the boxes of an element.
+    fn element(&mut self, parent: BoxId, node: NodeRef) {
+        let style = self.page.style(node);
+        let display = read_display(style.get(Property::DISPLAY));
+        if display.outer == Outer::Nothing {
+            return;
+        }
+        let content = self.page.content(node);
+        if matches!(content, Content::Nothing) {
+            return;
+        }
+        self.count(node, &style, display.is_item);
+        if display.outer == Outer::Contents {
+            if matches!(content, Content::Children) {
+                self.counters.enter();
+                self.contents(parent, node, &style);
+                self.counters.leave();
+            }
+            return;
+        }
+        let id = self.make(parent, &style, display, &content);
+        self.tree[id].node = Some(node);
+        self.tree.by_node.insert(node, id);
+        self.set_flags(id, Some(node));
+        if let Content::Control(control) = &content {
+            self.tree[id].control = Some(control.clone());
+        }
+        if self.tree[id].is(flag::SKIPS) {
+            return;
+        }
+        self.counters.enter();
+        match &content {
+            Content::Children => {
+                if display.is_item {
+                    self.marker(id, node, &style);
+                }
+                self.contents(id, node, &style);
+            }
+            Content::Control(control) => self.control(id, node, &style, control),
+            Content::Text(text) => self.add_text(id, text),
+            _ => {}
+        }
+        self.counters.leave();
+        self.settle(id);
+        if matches!(self.tree[id].kind, Kind::Block | Kind::Cell | Kind::Caption) {
+            self.tree[id].first_line = self.page.pseudo(node, PseudoKey::FirstLine);
+            if let Some(letter) = self.page.pseudo(node, PseudoKey::FirstLetter) {
+                self.first_letter(id, node, &letter);
+            }
+        }
+    }
+
+    /// Changes the counters for an element.
+    fn count(&mut self, node: NodeRef, style: &Rc<Style>, is_item: bool) {
+        let is_touched = is_item
+            || !style.shares_group(&Style::initial(), Property::COUNTER_RESET)
+            || !style.shares_group(&Style::initial(), Property::COUNTER_INCREMENT);
+        if !is_touched {
+            return;
+        }
+        let number = |local: &str| {
+            let element = node.as_element()?;
+            let value = element.attribute(Atom::new(local))?;
+            let text = value.trim_start();
+            let end = text
+                .char_indices()
+                .find(|(at, c)| !c.is_ascii_digit() && !(*at == 0 && matches!(c, '-' | '+')))
+                .map_or(text.len(), |(at, _)| at);
+            text[..end].parse::<i64>().ok()
+        };
+        let mut own_start = None;
+        let mut own_value = None;
+        if node.is_html(name::ol) {
+            let element = node.as_element().expect("it is an element");
+            let is_reversed = element.has_attribute(Atom::new("reversed"));
+            own_start = match (number("start"), is_reversed) {
+                (Some(start), false) => Some((start - 1, false)),
+                (Some(start), true) => Some((start + 1, true)),
+                (None, true) => Some((self.items_in(node, Atom::new("list-item")) + 1, true)),
+                (None, false) => None,
+            };
+        } else if node.is_html(name::li) {
+            own_value = number("value");
+        }
+        let items = |name: Atom| self.items_in(node, name);
+        let counts = RefCell::new(Vec::new());
+        for item in style.get(Property::COUNTER_RESET).items() {
+            if let Value::Function(function) = item
+                && let Some(Value::Name(name)) = function.items.first()
+            {
+                counts.borrow_mut().push((*name, items(*name)));
+            }
+        }
+        let counts = counts.into_inner();
+        self.counters
+            .apply(style, is_item, own_start, own_value, |name| {
+                let known = counts.iter().find(|(known, _)| *known == name);
+                known.map_or(0, |(_, count)| *count)
+            });
+    }
+
+    /// Returns how much the elements in another one count a counter down.
+    fn items_in(&self, node: NodeRef, name: Atom) -> i64 {
+        let is_list = name.as_str() == "list-item";
+        let mut count = 0;
+        for child in self.page.children(node) {
+            if child.kind() != NodeKind::Element {
+                continue;
+            }
+            let style = self.page.style(child);
+            let display = read_display(style.get(Property::DISPLAY));
+            if display.outer == Outer::Nothing {
+                continue;
+            }
+            count += i64::from(is_list && display.is_item);
+            let resets = style.get(Property::COUNTER_RESET).items().iter();
+            let starts_own = resets
+                .filter_map(|item| match item {
+                    Value::Name(own) => Some(own.as_str()),
+                    Value::Word(own) => Some(own.name()),
+                    _ => None,
+                })
+                .any(|own| own == name.as_str());
+            if !starts_own {
+                count += self.items_in(child, name);
+            }
+        }
+        count
+    }
+
+    /// Makes the box for a way to be shown.
+    fn make(
+        &mut self,
+        parent: BoxId,
+        style: &Rc<Style>,
+        display: Display,
+        content: &Content,
+    ) -> BoxId {
+        let is_inline = display.outer == Outer::Inline;
+        let is_out = matches!(style.word(Property::POSITION), Word::ABSOLUTE | Word::FIXED);
+        let floats = has(style, Property::FLOAT, Word::NONE);
+        let around = &self.tree[parent].kind;
+        let is_item = matches!(around, Kind::Flex | Kind::Grid);
+        let mut display = display;
+        let mut style = style.clone();
+        if (is_item || is_out || floats) && display.outer != Outer::Block {
+            let mut own = (*style).clone();
+            own.set(Property::DISPLAY, as_block(own.get(Property::DISPLAY)));
+            display = read_display(own.get(Property::DISPLAY));
+            style = Rc::new(own);
+        }
+        let mut flags = if display.outer == Outer::Inline {
+            flag::INLINE
+        } else {
+            0
+        };
+        if is_inline || is_out && style.original_display == Word::INLINE {
+            flags |= flag::WAS_INLINE;
+        }
+        if is_item {
+            flags |= flag::ITEM;
+        }
+        let kind = match content {
+            Content::Replaced(natural) => Kind::Replaced(*natural),
+            Content::Shapes(natural) => Kind::Shapes(*natural),
+            Content::Break => Kind::Break,
+            Content::WordBreak => Kind::WordBreak,
+            Content::Control(control) if !matches!(**control, Control::Button) => {
+                if display.outer == Outer::Table {
+                    flags |= flag::INLINE;
+                }
+                Kind::Block
+            }
+            _ => match (display.outer, display.inner) {
+                (Outer::Table, Word::TABLE_ROW_GROUP) => Kind::Rows(Section::Body),
+                (Outer::Table, Word::TABLE_HEADER_GROUP) => Kind::Rows(Section::Head),
+                (Outer::Table, Word::TABLE_FOOTER_GROUP) => Kind::Rows(Section::Foot),
+                (Outer::Table, Word::TABLE_ROW) => Kind::Row,
+                (Outer::Table, Word::TABLE_CELL) => Kind::Cell,
+                (Outer::Table, Word::TABLE_CAPTION) => Kind::Caption,
+                (Outer::Table, Word::TABLE_COLUMN_GROUP) => Kind::ColumnGroup,
+                (Outer::Table, Word::TABLE_COLUMN) => Kind::Column,
+                (_, Word::FLEX) => Kind::Flex,
+                (_, Word::GRID | Word::GRID_LANES) => Kind::Grid,
+                (_, Word::TABLE) => Kind::Table,
+                (Outer::Inline, Word::RUBY) => Kind::Ruby,
+                (Outer::Inline, Word::RUBY_TEXT) if matches!(around, Kind::Ruby) => Kind::RubyText,
+                (Outer::Inline, Word::FLOW | Word::RUBY_BASE | Word::RUBY_TEXT)
+                    if !matches!(content, Content::Control(_)) =>
+                {
+                    Kind::Inline
+                }
+                _ => Kind::Block,
+            },
+        };
+        if is_out {
+            flags |= flag::OUT;
+        } else if floats {
+            flags |= flag::FLOATS;
+        }
+        if display.inner == Word::FLOW_ROOT || matches!(content, Content::Control(_)) {
+            flags |= flag::CONTEXT;
+        }
+        self.add(parent, kind, style, flags)
+    }
+
+    /// Notes what is true about a box because of its style.
+    fn set_flags(&mut self, id: BoxId, node: Option<NodeRef>) {
+        let own = &self.tree[id];
+        let style = own.style.clone();
+        let mut flags = own.flags;
+        let is_line_part = own.is_inline_box();
+        let is_positioned = has(&style, Property::POSITION, Word::STATIC);
+        if is_positioned {
+            flags |= flag::HOLDS_OUT;
+            if style.word(Property::POSITION) == Word::RELATIVE {
+                flags |= flag::MOVED;
+            }
+        }
+        let wanted = style.get(Property::WILL_CHANGE).items();
+        let will = |word: &str| {
+            wanted.iter().any(|item| match item {
+                Value::Name(name) => name.as_str() == word,
+                Value::Word(own) => own.name() == word,
+                _ => false,
+            })
+        };
+        let has_filter = has(&style, Property::FILTER, Word::NONE)
+            || has(&style, Property::BACKDROP_FILTER, Word::NONE);
+        let is_root = node.is_some_and(|node| {
+            node.parent()
+                .is_some_and(|parent| parent.kind() == NodeKind::Document)
+        });
+        if will("position") {
+            flags |= flag::HOLDS_OUT;
+        }
+        if !is_line_part {
+            let is_contained = contains(&style, Word::LAYOUT) || contains(&style, Word::PAINT);
+            if is_transformed(&style)
+                || is_contained
+                || has(&style, Property::TRANSFORM_STYLE, Word::FLAT)
+                || [
+                    "transform",
+                    "translate",
+                    "rotate",
+                    "scale",
+                    "perspective",
+                    "filter",
+                    "contain",
+                ]
+                .into_iter()
+                .any(will)
+            {
+                flags |= flag::HOLDS_FIXED;
+            }
+            if is_contained {
+                flags |= flag::CONTEXT;
+            }
+            if contains(&style, Word::SIZE) {
+                flags |= flag::SIZED_INLINE | flag::SIZED_BLOCK;
+            }
+            if contains(&style, Word::INLINE_SIZE) {
+                flags |= flag::SIZED_INLINE;
+            }
+            let is_open =
+                |property: Property| matches!(style.word(property), Word::VISIBLE | Word::CLIP);
+            if !is_open(Property::OVERFLOW_X) || !is_open(Property::OVERFLOW_Y) {
+                flags |= flag::CLIPS | flag::CONTEXT;
+            }
+            let has_columns = has(&style, Property::COLUMN_COUNT, Word::AUTO)
+                || has(&style, Property::COLUMN_WIDTH, Word::AUTO);
+            if has_columns && matches!(own.kind, Kind::Block | Kind::Cell | Kind::Caption) {
+                flags |= flag::COLUMNS | flag::CONTEXT;
+            }
+            if style.word(Property::COLUMN_SPAN) == Word::ALL && own.is_in_flow() {
+                flags |= flag::SPANS | flag::CONTEXT;
+            }
+            if let Some(size) = style.get(Property::CONTAINER_TYPE).word()
+                && matches!(size, Word::SIZE | Word::INLINE_SIZE)
+            {
+                flags |= flag::SIZED_INLINE | flag::CONTEXT;
+                if size == Word::SIZE {
+                    flags |= flag::SIZED_BLOCK;
+                }
+            }
+            if style.word(Property::CONTENT_VISIBILITY) == Word::HIDDEN {
+                flags |= flag::SKIPS
+                    | flag::SIZED_INLINE
+                    | flag::SIZED_BLOCK
+                    | flag::CONTEXT
+                    | flag::HOLDS_FIXED;
+            }
+            if has(&style, Property::ALIGN_CONTENT, Word::NORMAL) && matches!(own.kind, Kind::Block)
+            {
+                flags |= flag::CONTEXT;
+            }
+            if self.tree[own.parent].style.get(Property::WRITING_MODE)
+                != style.get(Property::WRITING_MODE)
+            {
+                flags |= flag::CONTEXT;
+            }
+        }
+        if has_filter && !is_root {
+            flags |= flag::HOLDS_FIXED;
+        }
+        if flags & (flag::FLOATS | flag::OUT | flag::ITEM) != 0
+            || flags & flag::INLINE != 0 && !is_line_part
+            || matches!(own.kind, Kind::Cell | Kind::Caption)
+        {
+            flags |= flag::CONTEXT;
+        }
+        if is_root {
+            flags |= flag::ROOT | flag::CONTEXT;
+        }
+        if let Some(node) = node {
+            let is_child_of_root =
+                own.parent != BoxId::VIEW && self.tree[own.parent].is(flag::ROOT);
+            if node.is_html(name::body) && is_child_of_root {
+                flags |= flag::BODY;
+            }
+            if node.is_html(name::fieldset) {
+                flags |= flag::FIELDSET | flag::CONTEXT;
+            }
+        }
+        self.tree[id].flags = flags;
+    }
+
+    /// Adds a pseudo-element.
+    fn pseudo(&mut self, parent: BoxId, node: NodeRef, key: PseudoKey) {
+        let Some(style) = self.page.pseudo(node, key) else {
+            return;
+        };
+        let content = style.get(Property::CONTENT);
+        if matches!(content.word(), Some(Word::NONE | Word::NORMAL)) {
+            return;
+        }
+        let display = read_display(style.get(Property::DISPLAY));
+        if display.outer == Outer::Nothing {
+            return;
+        }
+        self.count(node, &style, display.is_item);
+        if display.outer == Outer::Contents {
+            self.generated(parent, node, &style, content);
+            return;
+        }
+        let id = self.make(parent, &style, display, &Content::Children);
+        self.tree[id].node = Some(node);
+        self.tree[id].pseudo = Some(key);
+        self.tree.by_pseudo.insert((node, key), id);
+        self.set_flags(id, None);
+        self.counters.enter();
+        self.generated(id, node, &style, content);
+        self.counters.leave();
+        self.settle(id);
+    }
+
+    /// Adds what `content` asks for.
+    fn generated(&mut self, parent: BoxId, node: NodeRef, style: &Rc<Style>, content: &Value) {
+        let items = content.items();
+        let end = items.iter().position(|item| *item == Value::Mark('/'));
+        let mut text = String::new();
+        for item in &items[..end.unwrap_or(items.len())] {
+            match item {
+                Value::Text(own) => text.push_str(own),
+                Value::Word(
+                    word @ (Word::OPEN_QUOTE
+                    | Word::CLOSE_QUOTE
+                    | Word::NO_OPEN_QUOTE
+                    | Word::NO_CLOSE_QUOTE),
+                ) => self.quote(*word, style, node, &mut text),
+                Value::Function(function)
+                    if matches!(function.name, Word::COUNTER | Word::COUNTERS) =>
+                {
+                    self.counter_text(function, &mut text);
+                }
+                Value::Url(_) | Value::Function(_) => {
+                    self.add_text(parent, &std::mem::take(&mut text));
+                    self.add_picture(parent, style, item, node);
+                }
+                _ => {}
+            }
+        }
+        self.add_text(parent, &text);
+    }
+
+    /// Adds a picture that has no element.
+    fn add_picture(&mut self, parent: BoxId, style: &Rc<Style>, image: &Value, node: NodeRef) {
+        let natural = match image {
+            Value::Url(address) => self
+                .page
+                .picture(Some(node), &address.full)
+                .map(|picture| picture.natural),
+            _ => Some(Natural::default()),
+        };
+        let Some(natural) = natural else { return };
+        let mut own = Style::child_of(style);
+        own.set(Property::CONTENT, image.clone());
+        self.add(
+            parent,
+            Kind::Replaced(natural),
+            Rc::new(own),
+            flag::INLINE | flag::ANONYMOUS,
+        );
+    }
+
+    /// Writes a counter.
+    fn counter_text(&mut self, function: &css::value::Function, out: &mut String) {
+        let mut items = function
+            .items
+            .iter()
+            .filter(|item| **item != Value::Mark(','));
+        let name = match items.next() {
+            Some(Value::Name(name)) => *name,
+            Some(Value::Word(word)) => Atom::new(word.name()),
+            _ => return,
+        };
+        let separator = if function.name == Word::COUNTERS {
+            match items.next() {
+                Some(Value::Text(text)) => Some(text.to_string()),
+                _ => return,
+            }
+        } else {
+            None
+        };
+        let usual = Value::Name(Atom::new("decimal"));
+        let style = items.next().unwrap_or(&usual);
+        let numbers = match separator {
+            Some(_) => self.counters.numbers(name),
+            None => vec![self.counters.number(name)],
+        };
+        let texts: Vec<String> = numbers
+            .into_iter()
+            .map(|number| self.styles.write_as(style, number))
+            .collect();
+        out.push_str(&texts.join(separator.as_deref().unwrap_or("")));
+    }
+
+    /// Opens or closes a quote.
+    fn quote(&mut self, word: Word, style: &Style, node: NodeRef, out: &mut String) {
+        let is_open = matches!(word, Word::OPEN_QUOTE | Word::NO_OPEN_QUOTE);
+        if !is_open {
+            if self.quotes == 0 {
+                return;
+            }
+            self.quotes -= 1;
+        }
+        let level = self.quotes;
+        if is_open {
+            self.quotes += 1;
+        }
+        if matches!(word, Word::NO_OPEN_QUOTE | Word::NO_CLOSE_QUOTE) {
+            return;
+        }
+        let value = style.get(Property::QUOTES);
+        let list: Vec<&str> = value
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                Value::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let side = usize::from(!is_open);
+        if !list.is_empty() {
+            let pair = level.min(list.len() / 2 - 1);
+            out.push_str(list[pair * 2 + side]);
+        } else if !value.is(Word::NONE) {
+            let parent = node.parent().unwrap_or(node);
+            let marks = quotes_of(&css::language(parent));
+            out.push_str(marks[level.min(1) * 2 + side]);
+        }
+    }
+
+    /// Adds the marker of a list item.
+    fn marker(&mut self, item: BoxId, node: NodeRef, style: &Rc<Style>) {
+        let own = self.page.pseudo(node, PseudoKey::Marker);
+        let marker_style = own.unwrap_or_else(|| {
+            let mut own = Style::child_of(style);
+            own.set(Property::UNICODE_BIDI, Word::ISOLATE.into());
+            own.set(Property::TEXT_TRANSFORM, Word::NONE.into());
+            own.set(Property::FONT_VARIANT_NUMERIC, Word::TABULAR_NUMS.into());
+            Rc::new(own)
+        });
+        let content = marker_style.get(Property::CONTENT).clone();
+        if content.is(Word::NONE)
+            || read_display(marker_style.get(Property::DISPLAY)).outer == Outer::Nothing
+        {
+            return;
+        }
+        let kind = style.get(Property::LIST_STYLE_TYPE).clone();
+        let image = style.get(Property::LIST_STYLE_IMAGE).clone();
+        let has_image = match &image {
+            Value::Url(address) => self
+                .page
+                .picture(Some(node), &address.full)
+                .is_some_and(|picture| picture.surface.is_some()),
+            Value::Word(_) => false,
+            _ => true,
+        };
+        if content.is(Word::NORMAL) && kind.is(Word::NONE) && !has_image {
+            return;
+        }
+        let is_inside = style.word(Property::LIST_STYLE_POSITION) == Word::INSIDE
+            || !matches!(self.tree[item].kind, Kind::Block);
+        let (kind_of_box, flags) = if is_inside {
+            (Kind::Inline, flag::INLINE)
+        } else {
+            (Kind::Block, flag::OUTSIDE | flag::CONTEXT)
+        };
+        let mut marker_style = (*marker_style).clone();
+        let white = matches!(
+            marker_style.word(Property::WHITE_SPACE_COLLAPSE),
+            Word::COLLAPSE
+        );
+        if white {
+            marker_style.set(Property::WHITE_SPACE_COLLAPSE, Word::PRESERVE.into());
+            marker_style.set(Property::TEXT_WRAP_MODE, Word::NOWRAP.into());
+        }
+        let marker_style = Rc::new(marker_style);
+        let id = self.add(
+            item,
+            kind_of_box,
+            marker_style.clone(),
+            flags | flag::MARKER,
+        );
+        self.tree[id].node = Some(node);
+        self.tree[id].pseudo = Some(PseudoKey::Marker);
+        self.tree.by_pseudo.insert((node, PseudoKey::Marker), id);
+        if !content.is(Word::NORMAL) {
+            self.generated(id, node, &marker_style, &content);
+        } else if has_image {
+            self.add_picture(id, &marker_style, &image, node);
+        } else {
+            let number = self.counters.number(Atom::new("list-item"));
+            let text = self.styles.marker(&kind, number);
+            self.add_text(id, &text);
+        }
+        if !is_inside {
+            self.settle(id);
+            self.tree[item].children.pop();
+            self.tree[item].marker = Some(id);
+        }
+    }
+
+    /// Adds what is in an element.
+    fn contents(&mut self, id: BoxId, node: NodeRef, style: &Rc<Style>) {
+        self.pseudo(id, node, PseudoKey::Before);
+        let children = self.page.children(node);
+        if node.is_html(name::details) && node.shadow().is_none() {
+            let summary = children
+                .iter()
+                .find(|child| child.is_html(name::summary))
+                .copied();
+            if let Some(summary) = summary {
+                self.element(id, summary);
+            } else {
+                let plain = self.plain_style(style);
+                let own = self.add(id, Kind::Block, plain, flag::ANONYMOUS);
+                self.add_text(own, "▸ Details");
+                self.settle(own);
+            }
+            let element = node.as_element().expect("it is an element");
+            if element.has_attribute(name::open) {
+                let own = self.page.pseudo(node, PseudoKey::DetailsContent);
+                let own = own.unwrap_or_else(|| self.plain_style(style));
+                let inner = self.add(id, Kind::Block, own, 0);
+                self.tree[inner].node = Some(node);
+                self.tree[inner].pseudo = Some(PseudoKey::DetailsContent);
+                self.set_flags(inner, None);
+                self.counters.enter();
+                for child in children {
+                    if Some(child) != summary {
+                        self.node(inner, child);
+                    }
+                }
+                self.counters.leave();
+                self.settle(inner);
+            }
+        } else {
+            for child in children {
+                self.node(id, child);
+            }
+        }
+        self.pseudo(id, node, PseudoKey::After);
+    }
+
+    /// Adds what a control shows.
+    fn control(&mut self, id: BoxId, node: NodeRef, style: &Rc<Style>, control: &Control) {
+        match control {
+            Control::Button => self.contents(id, node, style),
+            Control::Field(text, is_hint, _) | Control::Area(text, is_hint, ..) => {
+                let hint = is_hint
+                    .then(|| self.page.pseudo(node, PseudoKey::Placeholder))
+                    .flatten();
+                let mut own = match &hint {
+                    Some(hint) => (**hint).clone(),
+                    None => (*self.plain_style(style)).clone(),
+                };
+                if matches!(control, Control::Field(..)) {
+                    own.set(Property::WHITE_SPACE_COLLAPSE, Word::PRESERVE.into());
+                    own.set(Property::TEXT_WRAP_MODE, Word::NOWRAP.into());
+                }
+                own.set(Property::DISPLAY, Word::BLOCK.into());
+                let inner = self.add(id, Kind::Block, Rc::new(own), flag::ANONYMOUS);
+                if hint.is_some() {
+                    self.tree[inner].node = Some(node);
+                    self.tree[inner].pseudo = Some(PseudoKey::Placeholder);
+                }
+                self.add_text(inner, text);
+                self.settle(inner);
+            }
+            Control::Label(text) | Control::Menu(text, _) => {
+                let plain = self.plain_style(style);
+                let inner = self.add(id, Kind::Block, plain, flag::ANONYMOUS);
+                self.add_text(inner, text);
+                self.settle(inner);
+            }
+            Control::File(label, name) => {
+                let button = self.page.pseudo(node, PseudoKey::FileSelectorButton);
+                let button = button.unwrap_or_else(|| self.plain_style(style));
+                let own = self.add(id, Kind::Block, button, flag::INLINE | flag::CONTEXT);
+                self.tree[own].node = Some(node);
+                self.tree[own].pseudo = Some(PseudoKey::FileSelectorButton);
+                self.add_text(own, label);
+                self.settle(own);
+                self.add_text(id, &format!(" {name}"));
+            }
+            Control::List(_) => {
+                for child in self.page.children(node) {
+                    if child.kind() == NodeKind::Element {
+                        self.option(id, child);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Adds an option of a list, or a group of them.
+    fn option(&mut self, parent: BoxId, node: NodeRef) {
+        let is_group = node.is_html(name::optgroup);
+        if !is_group && !node.is_html(name::option) {
+            return;
+        }
+        let style = self.page.style(node);
+        if style.word(Property::DISPLAY) == Word::NONE {
+            return;
+        }
+        let id = self.add(parent, Kind::Block, style, 0);
+        self.tree[id].node = Some(node);
+        self.tree.by_node.insert(node, id);
+        self.set_flags(id, Some(node));
+        let label = node.as_element().and_then(|element| {
+            element
+                .attribute(Atom::new("label"))
+                .map(|own| own.to_string())
+        });
+        if is_group {
+            let plain = self.plain_style(&self.tree[id].style.clone());
+            let inner = self.add(id, Kind::Block, plain, flag::ANONYMOUS);
+            self.add_text(inner, &label.unwrap_or_default());
+            self.settle(inner);
+            for child in node.children() {
+                self.option(id, child);
+            }
+        } else {
+            let text = label.filter(|label| !label.is_empty());
+            let text = text.unwrap_or_else(|| node.text_content());
+            let words: Vec<&str> = text.split_ascii_whitespace().collect();
+            self.add_text(id, &words.join(" "));
+        }
+        self.settle(id);
+    }
+
+    /// Splits off the first letter of a block.
+    fn first_letter(&mut self, block: BoxId, node: NodeRef, style: &Rc<Style>) {
+        let Some(text) = self.first_text(block) else {
+            return;
+        };
+        let Kind::Text(source) = self.tree[text].kind.clone() else {
+            return;
+        };
+        let (start, end, length) = source.read(|text, _| {
+            let is_mark = |c: char| {
+                use unicode::Category::{
+                    ClosePunctuation, DashPunctuation, FinalPunctuation, InitialPunctuation,
+                    OpenPunctuation, OtherPunctuation,
+                };
+                matches!(
+                    unicode::category(c),
+                    ClosePunctuation
+                        | DashPunctuation
+                        | FinalPunctuation
+                        | InitialPunctuation
+                        | OpenPunctuation
+                        | OtherPunctuation
+                )
+            };
+            let start = text.len() - text.trim_start_matches([' ', '\t', '\n', '\r']).len();
+            let rest = &text[start..];
+            let before = rest.len() - rest.trim_start_matches(is_mark).len();
+            let mut end = rest.len();
+            unicode::segment::graphemes(&rest[before..], |at| {
+                if at > 0 && end == rest.len() {
+                    end = before + at;
+                }
+            });
+            let after = &rest[end..];
+            let after = after.len()
+                - after
+                    .trim_start_matches(|c| {
+                        is_mark(c)
+                            && !matches!(
+                                unicode::category(c),
+                                unicode::Category::OpenPunctuation
+                                    | unicode::Category::DashPunctuation
+                            )
+                    })
+                    .len();
+            (start, start + end + after, text.len())
+        });
+        if start >= length {
+            return;
+        }
+        let part = |from: usize, to: usize| match &source {
+            Source::Node(node) => Source::Part(*node, from, to),
+            Source::Own(text) => Source::Own(text[from..to].into()),
+            Source::Part(node, first, _) => Source::Part(*node, first + from, first + to),
+        };
+        let parent = self.tree[text].parent;
+        let place = self.tree[parent]
+            .children
+            .iter()
+            .position(|child| *child == text)
+            .expect("it is a child");
+        let floats = has(style, Property::FLOAT, Word::NONE);
+        let own_flags = if floats {
+            flag::FLOATS | flag::CONTEXT
+        } else {
+            flag::INLINE
+        };
+        let kind = if floats { Kind::Block } else { Kind::Inline };
+        let letter = self.add(parent, kind, style.clone(), own_flags);
+        self.tree[letter].node = Some(node);
+        self.tree[letter].pseudo = Some(PseudoKey::FirstLetter);
+        self.tree
+            .by_pseudo
+            .insert((node, PseudoKey::FirstLetter), letter);
+        if floats {
+            self.tree[letter].flags |= flag::LINES;
+        }
+        self.tree[parent].children.pop();
+        let inner = self.add(
+            letter,
+            Kind::Text(part(start, end)),
+            style.clone(),
+            flag::INLINE,
+        );
+        self.tree[inner].node = self.tree[text].node;
+        self.tree[parent].children.insert(place, letter);
+        if end < length {
+            self.tree[text].kind = Kind::Text(part(end, length));
+        } else {
+            self.tree[parent].children.remove(place + 1);
+        }
+    }
+
+    /// Returns the first text of a block that shows something.
+    fn first_text(&self, id: BoxId) -> Option<BoxId> {
+        for child in &self.tree[id].children {
+            let own = &self.tree[*child];
+            match &own.kind {
+                Kind::Text(source) => {
+                    if !source.read(|text, _| is_blank(text)) {
+                        return Some(*child);
+                    }
+                }
+                Kind::Inline if own.is(flag::MARKER) => {}
+                Kind::Inline => {
+                    if let Some(found) = self.first_text(*child) {
+                        return Some(found);
+                    }
+                }
+                Kind::Block if own.is_in_flow() && !own.is_inline_level() => {
+                    return self.first_text(*child);
+                }
+                _ if !own.is_in_flow() => {}
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Brings the children of a box into the shape its kind needs.
+    fn settle(&mut self, id: BoxId) {
+        match self.tree[id].kind {
+            Kind::Flex | Kind::Grid => self.settle_items(id),
+            Kind::Table => self.settle_table(id),
+            Kind::Rows(_) => self.settle_rows(id),
+            Kind::Row => self.settle_row(id),
+            Kind::ColumnGroup => {
+                let children = std::mem::take(&mut self.tree[id].children);
+                let is_column = |child: &BoxId| matches!(self.tree[*child].kind, Kind::Column);
+                let columns = children.into_iter().filter(is_column).collect();
+                self.tree[id].children = columns;
+            }
+            Kind::Column => self.tree[id].children.clear(),
+            Kind::Inline | Kind::Ruby | Kind::RubyText => self.wrap_table_parts(id, true),
+            Kind::Block | Kind::Cell | Kind::Caption => {
+                self.wrap_table_parts(id, false);
+                self.settle_block(id);
+            }
+            _ => {}
+        }
+    }
+
+    /// Reports whether a box is a text without anything to show between
+    /// blocks.
+    fn is_gap(&self, id: BoxId) -> bool {
+        let own = &self.tree[id];
+        let Kind::Text(source) = &own.kind else {
+            return false;
+        };
+        let keeps = !matches!(
+            own.style.word(Property::WHITE_SPACE_COLLAPSE),
+            Word::COLLAPSE | Word::PRESERVE_BREAKS
+        );
+        let keeps_breaks = own.style.word(Property::WHITE_SPACE_COLLAPSE) == Word::PRESERVE_BREAKS;
+        source.read(|text, _| is_blank(text) && !keeps && !(keeps_breaks && text.contains('\n')))
+    }
+
+    /// Puts boxes into a new one that takes their place. `range` tells where
+    /// they are among the children.
+    fn wrap(
+        &mut self,
+        parent: BoxId,
+        range: std::ops::Range<usize>,
+        kind: Kind,
+        display: Word,
+        flags: u32,
+    ) -> BoxId {
+        let around = self.tree[parent].style.clone();
+        let mut style = self.plain_style(&around);
+        if display != Word::BLOCK {
+            let mut own = (*style).clone();
+            own.set(Property::DISPLAY, display.into());
+            style = Rc::new(own);
+        }
+        let id = self.add(parent, kind, style, flags | flag::ANONYMOUS);
+        self.tree[parent].children.pop();
+        let at = range.start;
+        let moved: Vec<BoxId> = self.tree[parent].children.splice(range, [id]).collect();
+        debug_assert_eq!(self.tree[parent].children[at], id);
+        for child in &moved {
+            self.tree[*child].parent = id;
+        }
+        self.tree[id].children = moved;
+        id
+    }
+
+    /// Decides whether a block has lines or blocks, and puts lines between
+    /// blocks into blocks of their own.
+    fn settle_block(&mut self, id: BoxId) {
+        if self.tree[id].is(flag::FIELDSET) {
+            self.settle_fieldset(id);
+        }
+        let children = &self.tree[id].children;
+        let is_block = |child: &BoxId| {
+            let own = &self.tree[*child];
+            own.is_in_flow() && !own.is_inline_level()
+        };
+        let has_blocks = children.iter().any(is_block);
+        let has_lines = children
+            .iter()
+            .any(|child| self.tree[*child].is_inline_level() && !self.is_gap(*child));
+        if !has_blocks {
+            if has_lines {
+                self.tree[id].flags |= flag::LINES;
+            } else {
+                let mut children = std::mem::take(&mut self.tree[id].children);
+                children.retain(|child| !self.is_gap(*child));
+                self.tree[id].children = children;
+            }
+            return;
+        }
+        let mut at = 0;
+        while at < self.tree[id].children.len() {
+            let start = at;
+            let mut end = at;
+            let mut shows = false;
+            while at < self.tree[id].children.len() {
+                let child = self.tree[id].children[at];
+                let own = &self.tree[child];
+                if own.is_inline_level() {
+                    if !self.is_gap(child) {
+                        shows = true;
+                    }
+                    end = at + 1;
+                } else if own.is_in_flow() || !shows {
+                    break;
+                }
+                at += 1;
+            }
+            if end == start {
+                at = start + 1;
+                continue;
+            }
+            if shows {
+                let made = self.wrap(id, start..end, Kind::Block, Word::BLOCK, flag::LINES);
+                debug_assert!(self.tree[made].is(flag::LINES));
+                at = start + 1;
+            } else {
+                self.tree[id].children.drain(start..end);
+                at = start;
+            }
+        }
+    }
+
+    /// Finds the legend of a group and puts everything else into a box.
+    fn settle_fieldset(&mut self, id: BoxId) {
+        let legend = self.tree[id].children.iter().position(|child| {
+            let own = &self.tree[*child];
+            own.is_in_flow() && own.node.is_some_and(|node| node.is_html(name::legend))
+        });
+        if let Some(at) = legend {
+            let child = self.tree[id].children.remove(at);
+            self.tree[child].flags |= flag::LEGEND | flag::CONTEXT;
+            self.tree[child].flags &= !flag::INLINE;
+            self.tree[id].marker = Some(child);
+        }
+    }
+
+    /// Makes every child of a flexible box or grid a block.
+    fn settle_items(&mut self, id: BoxId) {
+        let mut at = 0;
+        while at < self.tree[id].children.len() {
+            let child = self.tree[id].children[at];
+            let is_text = |tree: &Tree, child: BoxId| {
+                let own = &tree[child];
+                matches!(own.kind, Kind::Text(_) | Kind::Break | Kind::WordBreak)
+                    || own.is(flag::ANONYMOUS) && own.is_inline_level()
+            };
+            if !is_text(&self.tree, child) {
+                at += 1;
+                continue;
+            }
+            let mut end = at + 1;
+            while end < self.tree[id].children.len()
+                && is_text(&self.tree, self.tree[id].children[end])
+            {
+                end += 1;
+            }
+            let is_gap = (at..end).all(|at| {
+                let child = self.tree[id].children[at];
+                let Kind::Text(source) = &self.tree[child].kind else {
+                    return false;
+                };
+                source.read(|text, _| is_blank(text))
+            });
+            if is_gap {
+                self.tree[id].children.drain(at..end);
+                continue;
+            }
+            self.wrap(
+                id,
+                at..end,
+                Kind::Block,
+                Word::BLOCK,
+                flag::LINES | flag::ITEM | flag::CONTEXT,
+            );
+            at += 1;
+        }
+    }
+
+    /// Reports whether a box is a part of a table that needs a table around.
+    fn is_table_part(&self, id: BoxId) -> bool {
+        matches!(
+            self.tree[id].kind,
+            Kind::Rows(_)
+                | Kind::Row
+                | Kind::Cell
+                | Kind::Caption
+                | Kind::Column
+                | Kind::ColumnGroup
+        ) && self.tree[id].is_in_flow()
+    }
+
+    /// Puts parts of tables that are in no table into one.
+    fn wrap_table_parts(&mut self, id: BoxId, is_inline: bool) {
+        let mut at = 0;
+        while at < self.tree[id].children.len() {
+            if !self.is_table_part(self.tree[id].children[at]) {
+                at += 1;
+                continue;
+            }
+            let end = self.run_end(id, at, Self::is_table_part);
+            let (display, flags) = if is_inline {
+                (Word::INLINE_TABLE, flag::INLINE | flag::CONTEXT)
+            } else {
+                (Word::TABLE, flag::CONTEXT)
+            };
+            let table = self.wrap(id, at..end, Kind::Table, display, flags);
+            self.settle_table(table);
+            at += 1;
+        }
+    }
+
+    /// Returns where a run of children ends that all are of a kind, with gaps
+    /// between them.
+    fn run_end(&self, id: BoxId, start: usize, is: fn(&Self, BoxId) -> bool) -> usize {
+        let children = &self.tree[id].children;
+        let mut end = start + 1;
+        let mut at = end;
+        while at < children.len() {
+            if is(self, children[at]) {
+                end = at + 1;
+            } else if !self.is_gap(children[at]) {
+                break;
+            }
+            at += 1;
+        }
+        end
+    }
+
+    /// Removes texts without anything to show from a part of a table.
+    fn drop_gaps(&mut self, id: BoxId) {
+        let mut children = std::mem::take(&mut self.tree[id].children);
+        let count = children.len();
+        let gaps: Vec<bool> = children.iter().map(|child| self.is_gap(*child)).collect();
+        let is_part = |at: usize| {
+            let own = &self.tree[children[at]];
+            !own.is_in_flow() || self.is_table_part(children[at])
+        };
+        let keep: Vec<bool> = (0..count)
+            .map(|at| {
+                if !gaps[at] {
+                    return true;
+                }
+                let before = (0..at).rev().find(|at| !gaps[*at]);
+                let after = (at + 1..count).find(|at| !gaps[*at]);
+                before.is_some_and(|at| !is_part(at)) && after.is_some_and(|at| !is_part(at))
+            })
+            .collect();
+        let mut at = 0;
+        children.retain(|_| {
+            at += 1;
+            keep[at - 1]
+        });
+        self.tree[id].children = children;
+    }
+
+    /// Puts runs of children that do not belong into a table into boxes that
+    /// do.
+    fn wrap_others(
+        &mut self,
+        id: BoxId,
+        fits: fn(&Self, BoxId) -> bool,
+        kind: Kind,
+        display: Word,
+        settle: fn(&mut Self, BoxId),
+    ) {
+        self.drop_gaps(id);
+        let mut at = 0;
+        while at < self.tree[id].children.len() {
+            let child = self.tree[id].children[at];
+            if fits(self, child) || self.tree[child].is(flag::OUT) {
+                at += 1;
+                continue;
+            }
+            let mut end = at + 1;
+            while end < self.tree[id].children.len() && !fits(self, self.tree[id].children[end]) {
+                end += 1;
+            }
+            let flags = if matches!(kind, Kind::Cell) {
+                flag::CONTEXT
+            } else {
+                0
+            };
+            let made = self.wrap(id, at..end, kind.clone(), display, flags);
+            settle(self, made);
+            at += 1;
+        }
+    }
+
+    /// Brings the children of a table into rows.
+    fn settle_table(&mut self, id: BoxId) {
+        self.wrap_others(
+            id,
+            |own, child| !matches!(own.tree[child].kind, Kind::Cell) && own.is_table_part(child),
+            Kind::Row,
+            Word::TABLE_ROW,
+            Self::settle_row,
+        );
+        let mut at = 0;
+        while at < self.tree[id].children.len() {
+            let is_row = |own: &Self, child: BoxId| matches!(own.tree[child].kind, Kind::Row);
+            if !is_row(self, self.tree[id].children[at]) {
+                at += 1;
+                continue;
+            }
+            let end = self.run_end(id, at, is_row);
+            self.wrap(
+                id,
+                at..end,
+                Kind::Rows(Section::Body),
+                Word::TABLE_ROW_GROUP,
+                0,
+            );
+            at += 1;
+        }
+    }
+
+    /// Brings the children of a group of rows into rows.
+    fn settle_rows(&mut self, id: BoxId) {
+        self.wrap_others(
+            id,
+            |own, child| matches!(own.tree[child].kind, Kind::Row),
+            Kind::Row,
+            Word::TABLE_ROW,
+            Self::settle_row,
+        );
+    }
+
+    /// Brings the children of a row into cells.
+    fn settle_row(&mut self, id: BoxId) {
+        self.wrap_others(
+            id,
+            |own, child| matches!(own.tree[child].kind, Kind::Cell),
+            Kind::Cell,
+            Word::TABLE_CELL,
+            Self::settle,
+        );
+    }
+}
+
+/// Returns the quotes of a language: the outer and the inner pair.
+fn quotes_of(language: &str) -> [&'static str; 4] {
+    let language = language.to_ascii_lowercase();
+    let mut parts = language.split('-');
+    let first = parts.next().unwrap_or("");
+    let region = parts.next().unwrap_or("");
+    match (first, region) {
+        ("de", "ch") | ("it", "ch") | ("fr", "ch") => ["«", "»", "‹", "›"],
+        ("de" | "cs" | "sk" | "sl" | "bg" | "is" | "sq" | "lt" | "et" | "lb" | "ka", _) => {
+            ["„", "“", "‚", "‘"]
+        }
+        ("fr", "ca") => ["«", "»", "”", "“"],
+        ("fr", _) => ["«", "»", "«", "»"],
+        ("es" | "it" | "pt" | "ca" | "gl" | "eu" | "el" | "ast", region) if region != "br" => {
+            ["«", "»", "“", "”"]
+        }
+        ("no" | "nb" | "nn" | "da", _) if first != "da" => ["«", "»", "‘", "’"],
+        ("ru" | "be", _) => ["«", "»", "„", "“"],
+        ("uk", _) => ["«", "»", "„", "“"],
+        ("pl" | "hu" | "ro" | "hr", _) => ["„", "”", "«", "»"],
+        ("nl", _) => ["‘", "’", "“", "”"],
+        ("sv" | "fi", _) => ["”", "”", "’", "’"],
+        ("he", _) => ["”", "”", "’", "’"],
+        ("ja", _) | ("zh", "tw" | "hant" | "hk") => ["「", "」", "『", "』"],
+        ("fa", _) => ["«", "»", "‹", "›"],
+        ("ar", _) => ["”", "“", "’", "‘"],
+        ("tr", _) => ["“", "”", "‘", "’"],
+        ("af", _) => ["“", "”", "‘", "’"],
+        _ => ["“", "”", "‘", "’"],
+    }
+}
+
+/// Reports whether an element is one of HTML.
+pub fn is_html(node: NodeRef) -> bool {
+    node.as_element()
+        .is_some_and(|element| element.namespace == Namespace::Html)
+}

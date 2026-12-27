@@ -1,0 +1,932 @@
+//! Putting what is in a line at its place: in the order it is read, on its base
+//! lines and aligned to a side.
+
+use crate::block::Room;
+use crate::engine::{Engine, length};
+use crate::fragment::{Child, Edge, Fragment, Out, Shape, TextPart};
+use crate::geometry::{Axes, Edges, Len, Logical, Offset, Sides, Size};
+use crate::inline::{ItemKind, Line, LineItem, Paragraph, is_central, other_fonts};
+use crate::tree::{BoxId, Kind, flag};
+use css::value::Value;
+use css::{Property, Word};
+use std::rc::Rc;
+use unicode::bidi;
+
+/// A line with everything at its place.
+pub struct MadeLine {
+    /// Its left side.
+    pub left: Len,
+    /// The line.
+    pub fragment: Rc<Fragment>,
+    /// What is placed further out: where it would be from the start of the
+    /// line, and which edges would be there.
+    pub outs: Vec<(BoxId, Logical, Logical<Edge>)>,
+}
+
+/// An element that is open in a line. The first one stands for the block.
+struct Span {
+    /// Its box.
+    id: BoxId,
+    /// The one around it.
+    parent: usize,
+    /// Whether it starts in the line.
+    has_start: bool,
+    /// Whether it ends in the line.
+    has_end: bool,
+    /// Its margins.
+    margin: Edges,
+    /// Its borders.
+    border: Edges,
+    /// Its paddings.
+    padding: Edges,
+    /// How far its letters go up from the base line.
+    ascent: Len,
+    /// How far they go down.
+    descent: Len,
+    /// How far up the line has to go for it.
+    over: Len,
+    /// How far down.
+    under: Len,
+    /// Where its base line is, down from that of its group.
+    shift: Len,
+    /// The group it is in.
+    group: usize,
+    /// Whether it makes the line higher.
+    counts: bool,
+    /// How many parts it still gets, from left to right.
+    parts: usize,
+    /// How many it gets in all.
+    all: usize,
+}
+
+/// Elements that are put on a line together: those on its base line, or one
+/// that is at its top or bottom.
+struct Group {
+    /// Where it is put.
+    align: Word,
+    /// How far up from its base line it goes.
+    top: Len,
+    /// How far down.
+    bottom: Len,
+    /// Whether something is in it.
+    is_used: bool,
+    /// Where its base line is, down from that of the line.
+    shift: Len,
+}
+
+impl Group {
+    /// Starts an empty one.
+    fn new(align: Word) -> Group {
+        Group {
+            align,
+            top: Len::ZERO,
+            bottom: Len::ZERO,
+            is_used: false,
+            shift: Len::ZERO,
+        }
+    }
+
+    /// Makes room between two places.
+    fn add(&mut self, top: Len, bottom: Len) {
+        if self.is_used {
+            self.top = self.top.min(top);
+            self.bottom = self.bottom.max(bottom);
+        } else {
+            (self.top, self.bottom) = (top, bottom);
+            self.is_used = true;
+        }
+    }
+}
+
+/// Something in a line without anything in it.
+struct Leaf {
+    /// The element it is in.
+    span: usize,
+    /// The part of the line, or nothing for an element that is empty.
+    part: Option<usize>,
+    /// The level of its direction.
+    level: u8,
+    /// Where its base line is, down from that of its group.
+    shift: Len,
+    /// The group it is in.
+    group: usize,
+}
+
+/// What is in a line, in the order it is seen.
+enum Node {
+    /// Something without anything in it.
+    Leaf(usize),
+    /// A part of an element.
+    Span(usize, Vec<Node>),
+}
+
+/// How a line is filled from left to right.
+struct Placing<'p> {
+    /// The text.
+    paragraph: &'p Rc<Paragraph>,
+    /// The line.
+    line: &'p Line,
+    /// The elements in it.
+    spans: Vec<Span>,
+    /// The groups.
+    groups: Vec<Group>,
+    /// Everything that is not an element.
+    leaves: Vec<Leaf>,
+    /// How much wider spaces are made.
+    stretch: f32,
+    /// Where its base line is, down from its top.
+    baseline: Len,
+    /// Its height.
+    height: Len,
+    /// How the lines run.
+    axes: Axes,
+    /// The size percentages of places are of.
+    content: Logical<Option<Len>>,
+    /// Where text is cut off, with the width of the dots.
+    cut: Option<(Len, Len)>,
+    /// Whether the dots are there.
+    has_dots: bool,
+}
+
+/// A fragment with its place on a line, from its left and top.
+type Seen = (Logical, Rc<Fragment>);
+
+/// Reports whether the first line is at the side letters go down to.
+fn is_under_first(axes: Axes) -> bool {
+    axes.is_vertical && !axes.is_flipped && !axes.is_rising
+}
+
+/// Returns the sides above and below letters.
+fn over_under(axes: Axes, edges: &Edges) -> (Len, Len) {
+    if is_under_first(axes) {
+        (edges.end, edges.start)
+    } else {
+        (edges.start, edges.end)
+    }
+}
+
+/// Returns how far letters go up and down, both the same if the base line goes
+/// through their middle.
+fn balance(ascent: Len, descent: Len, is_central: bool) -> (Len, Len) {
+    if !is_central {
+        return (ascent, descent);
+    }
+    let all = ascent + descent;
+    (all - all.half(), all.half())
+}
+
+/// Puts the space between lines around letters.
+fn lead(ascent: Len, descent: Len, height: Len) -> (Len, Len) {
+    let free = height - ascent - descent;
+    let over = Len(free.0.div_euclid(2)).floor();
+    (ascent + over, height - ascent - over)
+}
+
+impl Engine<'_> {
+    /// Returns how far the letters of a box go up and down, and how far a line
+    /// goes for it.
+    fn letter_sizes(&self, id: BoxId) -> (Len, Len, Len, Len) {
+        let style = self.style(id);
+        let set = self.book.set(style);
+        let first = set.first();
+        let ascent = Len::px(first.ascent.into());
+        let descent = Len::px(first.descent.into());
+        let (ascent, descent) = balance(ascent, descent, is_central(style));
+        let (over, under) = lead(ascent, descent, self.line_height(style, id));
+        (ascent, descent, over, under)
+    }
+
+    /// Returns where the base line of a box between letters is, down from the
+    /// top of its margins.
+    fn atom_baseline(&self, id: BoxId, part: &LineItem, axes: Axes) -> Len {
+        let fragment = part.fragment.as_ref().expect("it is a box");
+        let size = fragment.logical(axes).block;
+        let (over, under) = over_under(axes, &part.margins);
+        let whole = over + size + under;
+        let own = &self.tree[id];
+        let around = self.style(own.parent);
+        let synthesized = if is_central(around) {
+            whole.half()
+        } else {
+            whole
+        };
+        if own.is_replaced() || !fragment.axes.is_parallel(axes) {
+            return synthesized;
+        }
+        let is_block = matches!(own.kind, Kind::Block);
+        let is_cut = is_block && own.is(flag::CLIPS) && own.control.is_none();
+        let found = if !is_block {
+            fragment.baseline
+        } else {
+            fragment.last_baseline
+        };
+        match found {
+            Some(line) if !is_cut => {
+                if is_under_first(axes) {
+                    over + size - line
+                } else {
+                    over + line
+                }
+            }
+            _ => synthesized,
+        }
+    }
+
+    /// Returns how far down something is moved by `vertical-align`, or the side
+    /// of the line it is at. `top` and `bottom` are how far it goes from its
+    /// base line.
+    fn vertical_shift(&self, id: BoxId, parent: &Span, top: Len, bottom: Len) -> Result<Len, Word> {
+        let style = self.style(id);
+        let value = style.get(Property::VERTICAL_ALIGN);
+        let around = self.style(parent.id);
+        let size = Len::px(around.font_size());
+        Ok(match value {
+            Value::Word(Word::BASELINE) => Len::ZERO,
+            Value::Word(word @ (Word::TOP | Word::BOTTOM)) => return Err(*word),
+            Value::Word(Word::SUB) => Len((size.0 / 5 + 64) & !63),
+            Value::Word(Word::SUPER) => -Len((size.0 / 3 + 64) & !63),
+            Value::Word(Word::TEXT_TOP) => top - parent.ascent,
+            Value::Word(Word::TEXT_BOTTOM) => parent.descent - bottom,
+            Value::Word(Word::MIDDLE) => {
+                let middle = Len((top.0 - bottom.0) / 2);
+                if is_central(around) {
+                    middle
+                } else {
+                    let set = self.book.set(around);
+                    middle - Len::px(set.sizes().ex / 2.0)
+                }
+            }
+            value => {
+                let whole = self.line_height(style, id);
+                -length(value, Some(whole)).unwrap_or_default()
+            }
+        })
+    }
+
+    /// Puts something on a line that goes up and down from its base line. Tells
+    /// where that is, and in which group.
+    fn put(
+        &self,
+        id: BoxId,
+        parent: &Span,
+        sizes: (Len, Len),
+        groups: &mut Vec<Group>,
+    ) -> (Len, usize) {
+        match self.vertical_shift(id, parent, sizes.0, sizes.1) {
+            Ok(shift) => (parent.shift + shift, parent.group),
+            Err(side) => {
+                groups.push(Group::new(side));
+                (Len::ZERO, groups.len() - 1)
+            }
+        }
+    }
+
+    /// Opens an element in a line.
+    fn open_span(
+        &self,
+        id: BoxId,
+        parent: usize,
+        has_start: bool,
+        placing: &mut Placing,
+        base: Option<Len>,
+    ) -> usize {
+        let axes = placing.axes;
+        let is_plain = matches!(self.tree[id].kind, Kind::WordBreak);
+        let frame = if is_plain {
+            Default::default()
+        } else {
+            self.frame(id, base)
+        };
+        let margin = if is_plain {
+            Edges::default()
+        } else {
+            self.plain_margins(id, axes, base)
+        };
+        let (ascent, descent, over, under) = self.letter_sizes(id);
+        let around = &placing.spans[parent];
+        let (shift, group) = self.put(id, around, (over, under), &mut placing.groups);
+        placing.spans.push(Span {
+            id,
+            parent,
+            has_start,
+            has_end: false,
+            margin,
+            border: frame.border,
+            padding: frame.padding,
+            ascent,
+            descent,
+            over,
+            under,
+            shift,
+            group,
+            counts: !self.tree.is_quirky || frame.inline() + margin.inline() != Len::ZERO,
+            parts: 0,
+            all: 0,
+        });
+        placing.spans.len() - 1
+    }
+
+    /// Puts what is in a line at its place. `bounds` are the sides of the room
+    /// for it.
+    pub fn make_line(
+        &self,
+        id: BoxId,
+        paragraph: &Rc<Paragraph>,
+        line: &Line,
+        indent: Len,
+        bounds: (Len, Len),
+        room: &Room,
+    ) -> MadeLine {
+        let axes = self.axes(id);
+        let base = Some(room.width);
+        let (ascent, descent, over, under) = self.letter_sizes(id);
+        let mut placing = Placing {
+            paragraph,
+            line,
+            spans: vec![Span {
+                id,
+                parent: 0,
+                has_start: false,
+                has_end: false,
+                margin: Edges::default(),
+                border: Edges::default(),
+                padding: Edges::default(),
+                ascent,
+                descent,
+                over,
+                under,
+                shift: Len::ZERO,
+                group: 0,
+                counts: !self.tree.is_quirky || self.tree[id].is(flag::MARKER),
+                parts: 0,
+                all: 0,
+            }],
+            groups: vec![Group::new(Word::BASELINE)],
+            leaves: Vec::with_capacity(line.items.len()),
+            stretch: 0.0,
+            baseline: Len::ZERO,
+            height: Len::ZERO,
+            axes,
+            content: Logical::new(Some(room.width), room.height),
+            cut: None,
+            has_dots: false,
+        };
+        self.collect(&mut placing, base);
+        self.find_height(&mut placing);
+        let is_reversed = self.runs_left(paragraph, line, axes);
+        let mut outs = Vec::new();
+        let free = bounds.1 - bounds.0 - line.width;
+        let shift = self.align(id, &mut placing, is_reversed, free);
+        let start = if is_reversed { shift } else { shift + indent };
+        self.find_cut(id, &mut placing, bounds.1 - bounds.0, start);
+        let nodes = placing.nodes();
+        let mut at = start;
+        let mut seen = Vec::with_capacity(nodes.len());
+        let mut places = vec![Len::ZERO; line.items.len()];
+        for node in nodes {
+            self.place(node, &mut placing, &mut at, &mut seen, &mut places);
+        }
+        let mut before = start;
+        let mut has_content = false;
+        for (part, place) in line.items.iter().zip(&places) {
+            let item = &paragraph.items[part.item];
+            if !matches!(item.kind, ItemKind::Out) {
+                if matches!(item.kind, ItemKind::Text(_) | ItemKind::Atom) {
+                    before = if is_reversed {
+                        *place
+                    } else {
+                        *place + part.width
+                    };
+                    has_content |= part.width != Len::ZERO;
+                }
+                continue;
+            }
+            let (left, edge) = self.static_place(id, item.id, bounds.0 + before, room);
+            let is_below = has_content && !self.tree[item.id].is(flag::WAS_INLINE);
+            let down = if is_below { placing.height } else { Len::ZERO };
+            let edges = Logical::new(edge, Edge::Start);
+            outs.push((item.id, Logical::new(left, down), edges));
+        }
+        let size = Logical::new(bounds.1 - bounds.0, placing.height);
+        let baseline = if is_under_first(axes) {
+            placing.height - placing.baseline
+        } else {
+            placing.baseline
+        };
+        let size = axes.physical(size);
+        let mut fragment = Fragment::new(id, Shape::Line(baseline), size, axes);
+        fragment.baseline = Some(baseline);
+        fragment.last_baseline = Some(baseline);
+        self.hold(&mut fragment, seen, &placing);
+        MadeLine {
+            left: bounds.0,
+            fragment: Rc::new(fragment),
+            outs,
+        }
+    }
+
+    /// Finds the elements of a line and puts everything on base lines.
+    fn collect(&self, placing: &mut Placing, base: Option<Len>) {
+        let (line, paragraph) = (placing.line, placing.paragraph);
+        let axes = placing.axes;
+        let mut open = 0;
+        for id in &line.open {
+            open = self.open_span(*id, open, false, placing, base);
+        }
+        let mut is_used = vec![false; placing.spans.len()];
+        for (at, part) in line.items.iter().enumerate() {
+            let item = &paragraph.items[part.item];
+            match &item.kind {
+                ItemKind::Open => {
+                    open = self.open_span(item.id, open, true, placing, base);
+                    is_used.push(false);
+                }
+                ItemKind::Close => {
+                    if !is_used[open] {
+                        let own = &placing.spans[open];
+                        placing.leaves.push(Leaf {
+                            span: open,
+                            part: None,
+                            level: item.level,
+                            shift: own.shift,
+                            group: own.group,
+                        });
+                    }
+                    placing.spans[open].has_end = true;
+                    open = placing.spans[open].parent;
+                    is_used[open] = true;
+                }
+                ItemKind::Text(run) => {
+                    is_used[open] = true;
+                    let span = &mut placing.spans[open];
+                    span.counts = true;
+                    if let Some((up, down)) = other_fonts(run)
+                        && self.style(span.id).line_height().is_none()
+                    {
+                        let (up, down) = balance(up, down, is_central(self.style(span.id)));
+                        span.over = span.over.max(up);
+                        span.under = span.under.max(down);
+                    }
+                    let leaf = Leaf {
+                        span: open,
+                        part: Some(at),
+                        level: item.level,
+                        shift: span.shift,
+                        group: span.group,
+                    };
+                    placing.leaves.push(leaf);
+                }
+                ItemKind::Tab | ItemKind::Newline => {
+                    is_used[open] = true;
+                    let span = &mut placing.spans[open];
+                    span.counts = true;
+                    let leaf = Leaf {
+                        span: open,
+                        part: Some(at),
+                        level: item.level,
+                        shift: span.shift,
+                        group: span.group,
+                    };
+                    placing.leaves.push(leaf);
+                }
+                ItemKind::Atom => {
+                    is_used[open] = true;
+                    let fragment = part.fragment.as_ref().expect("it was laid out");
+                    let (over, under) = over_under(axes, &part.margins);
+                    let whole = over + fragment.logical(axes).block + under;
+                    let line = self.atom_baseline(item.id, part, axes);
+                    let sizes = (line, whole - line);
+                    let around = &placing.spans[open];
+                    let (shift, group) = self.put(item.id, around, sizes, &mut placing.groups);
+                    placing.groups[group].add(shift - sizes.0, shift + sizes.1);
+                    placing.leaves.push(Leaf {
+                        span: open,
+                        part: Some(at),
+                        level: item.level,
+                        shift,
+                        group,
+                    });
+                }
+                ItemKind::Out | ItemKind::Float | ItemKind::Block => {}
+            }
+        }
+        while open != 0 {
+            if !is_used[open] {
+                let own = &placing.spans[open];
+                placing.leaves.push(Leaf {
+                    span: open,
+                    part: None,
+                    level: 0,
+                    shift: own.shift,
+                    group: own.group,
+                });
+            }
+            open = placing.spans[open].parent;
+            is_used[open] = true;
+        }
+    }
+
+    /// Finds how high a line is and where its base line is.
+    fn find_height(&self, placing: &mut Placing) {
+        for span in &placing.spans {
+            if span.counts {
+                let group = &mut placing.groups[span.group];
+                group.add(span.shift - span.over, span.shift + span.under);
+            }
+        }
+        let (mut top, mut bottom) = (placing.groups[0].top, placing.groups[0].bottom);
+        for group in &placing.groups[1..] {
+            let height = group.bottom - group.top;
+            if group.align == Word::TOP {
+                bottom = bottom.max(top + height);
+            }
+        }
+        for group in &placing.groups[1..] {
+            let height = group.bottom - group.top;
+            if group.align == Word::BOTTOM {
+                top = top.min(bottom - height);
+            }
+        }
+        for group in &mut placing.groups[1..] {
+            group.shift = if group.align == Word::TOP {
+                top - group.top
+            } else {
+                bottom - group.bottom
+            };
+        }
+        placing.baseline = -top;
+        placing.height = if placing.line.is_empty {
+            Len::ZERO
+        } else {
+            (bottom - top).or_zero()
+        };
+    }
+
+    /// Reports whether a line starts at the right.
+    fn runs_left(&self, paragraph: &Paragraph, line: &Line, axes: Axes) -> bool {
+        if !paragraph.is_plain {
+            return axes.is_reversed;
+        }
+        let Some(first) = line.items.first() else {
+            return axes.is_reversed;
+        };
+        let at = first.start as usize;
+        let start = paragraph.text[..at].rfind('\n').map_or(0, |at| at + 1);
+        let text = &paragraph.text[start..];
+        let text = text.split('\n').next().unwrap_or("");
+        bidi::first_direction(text).unwrap_or(0) == 1
+    }
+
+    /// Returns how far right a line starts, and makes its spaces wider if both
+    /// sides are to be straight.
+    fn align(&self, id: BoxId, placing: &mut Placing, is_reversed: bool, free: Len) -> Len {
+        let style = self.style(id);
+        let align = style.word(Property::TEXT_ALIGN);
+        let last = style.word(Property::TEXT_ALIGN_LAST);
+        let align = match (placing.line.is_last, last) {
+            (true, Word::AUTO) if align == Word::JUSTIFY => Word::START,
+            (true, other) if other != Word::AUTO => other,
+            _ => align,
+        };
+        let hanging = placing.line.hanging;
+        let left = match align {
+            Word::CENTER | Word::WEBKIT_CENTER => {
+                if free > Len::ZERO {
+                    free.half()
+                } else if is_reversed {
+                    free
+                } else {
+                    Len::ZERO
+                }
+            }
+            Word::RIGHT | Word::WEBKIT_RIGHT => {
+                if is_reversed {
+                    free
+                } else {
+                    free.or_zero()
+                }
+            }
+            Word::LEFT | Word::WEBKIT_LEFT => {
+                if is_reversed {
+                    free.min(Len::ZERO)
+                } else {
+                    Len::ZERO
+                }
+            }
+            Word::END => {
+                if is_reversed {
+                    free.min(Len::ZERO)
+                } else {
+                    free.or_zero()
+                }
+            }
+            Word::JUSTIFY
+                if free > Len::ZERO && style.word(Property::TEXT_JUSTIFY) != Word::NONE =>
+            {
+                let count = placing.spaces();
+                if count > 0 {
+                    placing.stretch = free.to_f32() / count as f32;
+                    Len::ZERO
+                } else if is_reversed {
+                    free
+                } else {
+                    Len::ZERO
+                }
+            }
+            _ if is_reversed => free,
+            _ => Len::ZERO,
+        };
+        if is_reversed { left - hanging } else { left }
+    }
+
+    /// Finds where text is cut off that does not fit into its block.
+    fn find_cut(&self, id: BoxId, placing: &mut Placing, width: Len, start: Len) {
+        let own = &self.tree[id];
+        let id = if own.is(flag::ANONYMOUS) {
+            own.parent
+        } else {
+            id
+        };
+        let style = self.style(id);
+        let value = style.get(Property::TEXT_OVERFLOW);
+        let is_cut = self.tree[id].is(flag::CLIPS)
+            && value
+                .items()
+                .last()
+                .is_some_and(|last| !last.is(Word::CLIP));
+        if !is_cut || start + placing.line.width <= width {
+            return;
+        }
+        let dots = self.dots(id);
+        placing.cut = Some((width, dots));
+    }
+
+    /// Returns the width of the dots after text that is cut off.
+    fn dots(&self, id: BoxId) -> Len {
+        let style = self.style(id);
+        let text = match style.get(Property::TEXT_OVERFLOW).items().last() {
+            Some(Value::Text(text)) => text.to_string(),
+            _ => "\u{2026}".to_owned(),
+        };
+        let set = self.book.set(style);
+        let shaped = set.shape_line(&text, "", Default::default(), Default::default());
+        Len::above(shaped.width)
+    }
+
+    /// Puts a part of a line at its place and moves on to the right.
+    fn place(
+        &self,
+        node: Node,
+        placing: &mut Placing,
+        at: &mut Len,
+        seen: &mut Vec<Seen>,
+        places: &mut [Len],
+    ) {
+        match node {
+            Node::Leaf(leaf) => self.place_leaf(leaf, placing, at, seen, places),
+            Node::Span(number, nodes) => {
+                let span = &mut placing.spans[number];
+                let is_first = span.parts == span.all;
+                span.parts -= 1;
+                let is_last = span.parts == 0;
+                let is_reversed = self.axes(span.id).is_reversed;
+                let (has_left, has_right) = if is_reversed {
+                    (is_first && span.has_end, is_last && span.has_start)
+                } else {
+                    (is_first && span.has_start, is_last && span.has_end)
+                };
+                let (mut margin, mut border, mut padding) =
+                    (span.margin, span.border, span.padding);
+                if !has_left {
+                    (margin.left, border.left, padding.left) = Default::default();
+                }
+                if !has_right {
+                    (margin.right, border.right, padding.right) = Default::default();
+                }
+                let (id, ascent, descent) = (span.id, span.ascent, span.descent);
+                let line = span.shift + placing.groups[span.group].shift + placing.baseline;
+                *at += margin.left;
+                let left = *at;
+                *at += border.left + padding.left;
+                let mut inner = Vec::with_capacity(nodes.len());
+                for node in nodes {
+                    self.place(node, placing, at, &mut inner, places);
+                }
+                *at += padding.right + border.right;
+                let axes = placing.axes;
+                let (border_over, border_under) = over_under(axes, &border);
+                let (padding_over, padding_under) = over_under(axes, &padding);
+                let top = line - ascent - border_over - padding_over;
+                let bottom = line + descent + border_under + padding_under;
+                let size = axes.physical(Logical::new(*at - left, bottom - top));
+                *at += margin.right;
+                if matches!(self.tree[id].kind, Kind::WordBreak) {
+                    return;
+                }
+                let shape = Shape::Inline(has_left, has_right);
+                let mut fragment = Fragment::new(id, shape, size, axes);
+                fragment.border = axes.from_edges(&border);
+                fragment.padding = axes.from_edges(&padding);
+                fragment.margin = axes.from_edges(&margin);
+                for (place, _) in &mut inner {
+                    place.inline -= left;
+                    place.block -= top;
+                }
+                self.hold(&mut fragment, inner, placing);
+                seen.push((Logical::new(left, top), Rc::new(fragment)));
+            }
+        }
+    }
+
+    /// Puts a text or box at its place.
+    fn place_leaf(
+        &self,
+        leaf: usize,
+        placing: &mut Placing,
+        at: &mut Len,
+        seen: &mut Vec<Seen>,
+        places: &mut [Len],
+    ) {
+        let leaf = &placing.leaves[leaf];
+        let Some(number) = leaf.part else { return };
+        let part = &placing.line.items[number];
+        let item = &placing.paragraph.items[part.item];
+        let axes = placing.axes;
+        let line = leaf.shift + placing.groups[leaf.group].shift + placing.baseline;
+        places[number] = *at;
+        if let Some(fragment) = &part.fragment {
+            let whole = self.atom_baseline(item.id, part, axes);
+            let (over, _) = over_under(axes, &part.margins);
+            let place = Logical::new(*at + part.margins.left, line - whole + over);
+            *at += part.width;
+            seen.push((place, fragment.clone()));
+            return;
+        }
+        let span = &placing.spans[leaf.span];
+        let (ascent, descent) = (span.ascent, span.descent);
+        let mut width = part.width;
+        if placing.stretch != 0.0 && matches!(item.kind, ItemKind::Text(_)) {
+            let text = &placing.paragraph.text[part.start as usize..part.end as usize];
+            let count = text.matches([' ', '\u{a0}']).count();
+            let count = count.min(placing.stretched(number, count));
+            width += Len::px(f64::from(placing.stretch) * count as f64);
+        }
+        let mut cut = None;
+        if let Some((limit, dots)) = placing.cut
+            && *at + width > limit - dots
+        {
+            cut = Some((
+                self.cut_at(placing, number, limit - dots - *at),
+                !placing.has_dots,
+            ));
+            placing.has_dots = true;
+        }
+        let size = axes.physical(Logical::new(width, ascent + descent));
+        let text = TextPart {
+            paragraph: placing.paragraph.clone(),
+            item: part.item as u32,
+            start: part.start,
+            end: part.end,
+            stretch: placing.stretch,
+            baseline: if axes.is_rising { ascent } else { descent },
+            has_hyphen: part.has_hyphen,
+            cut,
+        };
+        let fragment = Fragment::new(item.id, Shape::Text(text), size, axes);
+        let place = Logical::new(*at, line - ascent);
+        *at += width;
+        seen.push((place, Rc::new(fragment)));
+    }
+
+    /// Returns the byte a text is cut off at, so that no more than some room is
+    /// taken.
+    fn cut_at(&self, placing: &Placing, number: usize, room: Len) -> u32 {
+        let part = &placing.line.items[number];
+        let item = &placing.paragraph.items[part.item];
+        let ItemKind::Text(run) = &item.kind else {
+            return part.start;
+        };
+        let text = &placing.paragraph.text[part.start as usize..part.end as usize];
+        let from = part.start - item.start;
+        let mut best = 0;
+        unicode::segment::graphemes(text, |end| {
+            if Len::above(run.width(from, from + end as u32)) <= room {
+                best = best.max(end as u32);
+            }
+        });
+        part.start + best
+    }
+
+    /// Puts fragments into another one, by their places on the line.
+    fn hold(&self, fragment: &mut Fragment, seen: Vec<Seen>, placing: &Placing) {
+        let axes = placing.axes;
+        let outer = fragment.size;
+        let height = axes.size(outer).block;
+        fragment.children.reserve_exact(seen.len());
+        for (mut place, child) in seen {
+            if is_under_first(axes) {
+                place.block = height - place.block - child.logical(axes).block;
+            }
+            let at = axes.offset(place, child.size, outer);
+            let moved = self.moved(&child, axes, placing.content);
+            for out in &child.outs {
+                let mut out: Out = out.clone();
+                out.at += at + moved;
+                fragment.outs.push(out);
+            }
+            fragment.children.push(Child {
+                at,
+                moved,
+                fragment: child,
+            });
+        }
+        self.find_spill(fragment);
+    }
+}
+
+impl Placing<'_> {
+    /// Returns how many spaces can be made wider.
+    fn spaces(&self) -> usize {
+        let parts = self.line.items.iter().enumerate();
+        let own = parts.filter_map(|(number, part)| {
+            let item = &self.paragraph.items[part.item];
+            matches!(item.kind, ItemKind::Text(_)).then(|| {
+                let text = &self.paragraph.text[part.start as usize..part.end as usize];
+                let count = text.matches([' ', '\u{a0}']).count();
+                count.min(self.stretched(number, count))
+            })
+        });
+        own.sum()
+    }
+
+    /// Returns how many of the spaces of a text are made wider: not those at
+    /// the end of the line.
+    fn stretched(&self, number: usize, count: usize) -> usize {
+        let is_shown = |part: &LineItem| {
+            let item = &self.paragraph.items[part.item];
+            match item.kind {
+                ItemKind::Text(_) => {
+                    let text = &self.paragraph.text[part.start as usize..part.end as usize];
+                    !text.trim_end_matches(' ').is_empty()
+                }
+                ItemKind::Atom | ItemKind::Tab => true,
+                _ => false,
+            }
+        };
+        if self.line.items[number + 1..].iter().any(is_shown) {
+            return count;
+        }
+        let part = &self.line.items[number];
+        let text = &self.paragraph.text[part.start as usize..part.end as usize];
+        let shown = text.trim_end_matches(' ');
+        shown.matches([' ', '\u{a0}']).count()
+    }
+
+    /// Brings what is in the line into the order it is seen, from left to
+    /// right, in the elements it is in.
+    fn nodes(&mut self) -> Vec<Node> {
+        let levels: Vec<u8> = self.leaves.iter().map(|leaf| leaf.level).collect();
+        let order = if self.paragraph.has_bidi && levels.iter().any(|level| *level > 0) {
+            bidi::visual_order(&levels)
+        } else {
+            (0..levels.len()).collect()
+        };
+        let mut open: Vec<(usize, Vec<Node>)> = vec![(0, Vec::new())];
+        let mut chain = Vec::new();
+        for leaf in order {
+            chain.clear();
+            let mut at = self.leaves[leaf].span;
+            while at != 0 {
+                chain.push(at);
+                at = self.spans[at].parent;
+            }
+            chain.reverse();
+            let shared = open[1..]
+                .iter()
+                .zip(&chain)
+                .take_while(|((own, _), wanted)| own == *wanted)
+                .count();
+            while open.len() > shared + 1 {
+                close(&mut open);
+            }
+            for span in &chain[shared..] {
+                open.push((*span, Vec::new()));
+                self.spans[*span].parts += 1;
+                self.spans[*span].all += 1;
+            }
+            let (_, nodes) = open.last_mut().expect("the block is open");
+            nodes.push(Node::Leaf(leaf));
+        }
+        while open.len() > 1 {
+            close(&mut open);
+        }
+        open.pop().expect("the block is open").1
+    }
+}
+
+/// Puts the innermost open element into the one around it.
+fn close(open: &mut Vec<(usize, Vec<Node>)>) {
+    let (span, nodes) = open.pop().expect("one is open");
+    let (_, around) = open.last_mut().expect("the block is open");
+    around.push(Node::Span(span, nodes));
+}

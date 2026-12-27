@@ -638,6 +638,12 @@ impl Face {
         (weight, u16_at(os2, 6).clamp(1, 9), is_slanted)
     }
 
+    /// Returns the width letters have on average, in units of the font.
+    pub fn average_width(&self) -> f32 {
+        let own = self.os2().get(2..4);
+        own.map_or(0.0, |own| f32::from(i16::from_be_bytes([own[0], own[1]])))
+    }
+
     /// Reports whether all letters have the same width.
     pub fn is_monospaced(&self) -> bool {
         u32_at(self.post(), 12) != 0

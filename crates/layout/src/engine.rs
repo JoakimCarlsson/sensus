@@ -1,0 +1,1322 @@
+//! Finding out how large boxes are, whatever is in them.
+
+use crate::fonts::Book;
+use crate::fragment::{Child, Edge, Extra, Fragment, Out, Shape};
+use crate::geometry::{Axes, Bounds, Edges, Len, Logical, Offset, Sides, Size};
+use crate::inline::Paragraph;
+use crate::table::Plan;
+use crate::tree::{BoxId, Control, Kind, Natural, Page, Tree, flag};
+use css::media::Device;
+use css::style::Style;
+use css::value::Value;
+use css::{Property, Word};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// Where columns or pages end, for what is laid out in them.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Pages {
+    /// How high one is.
+    pub height: Len,
+    /// How far down in all of them the box starts.
+    pub at: Len,
+}
+
+/// The room a box is given, by how its own lines run.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Space {
+    /// The room along lines.
+    pub available: Len,
+    /// The room across lines, if it is known.
+    pub height: Option<Len>,
+    /// What percentages are of.
+    pub percent: Logical<Option<Len>>,
+    /// What percentages of margins and paddings are of.
+    pub base: Option<Len>,
+    /// The size with borders it must have.
+    pub fixed: Logical<Option<Len>>,
+    /// Whether what is in it may take percentages of a height it must have.
+    pub is_definite: bool,
+    /// Whether it is only as wide as it has to be.
+    pub is_tight: bool,
+    /// Whether only the content decides about the size across lines.
+    pub is_item: bool,
+    /// Where columns or pages end.
+    pub pages: Option<Pages>,
+    /// Where the first base line of a cell is to be.
+    pub baseline: Option<Len>,
+}
+
+impl Space {
+    /// Returns the room in a box of a size.
+    pub fn of(inline: Len, block: Option<Len>) -> Space {
+        Space {
+            available: inline,
+            height: block,
+            percent: Logical::new(Some(inline), block),
+            base: Some(inline),
+            fixed: Logical::new(None, None),
+            is_definite: false,
+            is_tight: false,
+            is_item: false,
+            pages: None,
+            baseline: None,
+        }
+    }
+}
+
+/// The borders and paddings of a box.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Frame {
+    /// The borders.
+    pub border: Edges,
+    /// The paddings.
+    pub padding: Edges,
+}
+
+impl Frame {
+    /// Returns both along lines.
+    pub fn inline(&self) -> Len {
+        self.border.inline() + self.padding.inline()
+    }
+
+    /// Returns both across lines.
+    pub fn block(&self) -> Len {
+        self.border.block() + self.padding.block()
+    }
+
+    /// Returns both before the first line.
+    pub fn start(&self) -> Len {
+        self.border.start + self.padding.start
+    }
+
+    /// Returns both after the last line.
+    pub fn end(&self) -> Len {
+        self.border.end + self.padding.end
+    }
+
+    /// Returns both at the left of lines.
+    pub fn left(&self) -> Len {
+        self.border.left + self.padding.left
+    }
+
+    /// Returns both at the right of lines.
+    pub fn right(&self) -> Len {
+        self.border.right + self.padding.right
+    }
+}
+
+/// The smallest and largest size content asks for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Range {
+    /// Without anything sticking out.
+    pub min: Len,
+    /// Without breaking lines.
+    pub max: Len,
+}
+
+impl Range {
+    /// Makes one that is always the same.
+    pub fn just(size: Len) -> Range {
+        Range {
+            min: size,
+            max: size,
+        }
+    }
+
+    /// Returns it with something added.
+    #[must_use]
+    pub fn plus(self, more: Len) -> Range {
+        Range {
+            min: self.min + more,
+            max: self.max + more,
+        }
+    }
+
+    /// Returns the largest of two.
+    #[must_use]
+    pub fn joined(self, other: Range) -> Range {
+        Range {
+            min: self.min.max(other.min),
+            max: self.max.max(other.max),
+        }
+    }
+
+    /// Returns the size that fits into some room.
+    pub fn fit(self, room: Len) -> Len {
+        self.max.min(self.min.max(room))
+    }
+}
+
+/// What was found out about a box.
+#[derive(Default)]
+struct Known {
+    /// Its lines.
+    paragraph: Option<Rc<Paragraph>>,
+    /// Its cells.
+    plan: Option<Rc<Plan>>,
+    /// The sizes its content asks for.
+    range: Option<Range>,
+    /// How it was laid out for some rooms.
+    layouts: Vec<(Space, Rc<Fragment>)>,
+}
+
+/// Lays out the boxes of a page.
+pub struct Engine<'a> {
+    /// The boxes.
+    pub tree: &'a Tree,
+    /// The page.
+    pub page: &'a dyn Page,
+    /// The fonts.
+    pub book: Rc<Book>,
+    /// What the page is shown on.
+    pub device: Device,
+    /// What is known about boxes.
+    known: RefCell<Vec<Known>>,
+}
+
+/// Returns the length of a value, where 100% are `whole`. Nothing is returned
+/// for keywords and for percentages of something unknown.
+#[inline]
+pub fn length(value: &Value, whole: Option<Len>) -> Option<Len> {
+    match value {
+        Value::Size(pixels, css::Unit::Px) => Some(Len::px(*pixels)),
+        Value::Word(_) => None,
+        Value::Percent(percent) => {
+            let whole = whole?.to_f64();
+            Some(Len::px(percent * whole / 100.0))
+        }
+        _ => match whole {
+            Some(whole) => value.resolve(whole.to_f64()).map(Len::px),
+            None if value.has_percent() => None,
+            None => value.resolve(0.0).map(Len::px),
+        },
+    }
+}
+
+/// The properties for a size along the page: the size, the smallest and the
+/// largest.
+type SizeNames = (Property, Property, Property);
+
+/// Those for the width.
+const WIDTHS: SizeNames = (Property::WIDTH, Property::MIN_WIDTH, Property::MAX_WIDTH);
+/// Those for the height.
+const HEIGHTS: SizeNames = (Property::HEIGHT, Property::MIN_HEIGHT, Property::MAX_HEIGHT);
+
+/// The margins by side.
+const MARGINS: [Property; 4] = [
+    Property::MARGIN_TOP,
+    Property::MARGIN_RIGHT,
+    Property::MARGIN_BOTTOM,
+    Property::MARGIN_LEFT,
+];
+/// The paddings by side.
+const PADDINGS: [Property; 4] = [
+    Property::PADDING_TOP,
+    Property::PADDING_RIGHT,
+    Property::PADDING_BOTTOM,
+    Property::PADDING_LEFT,
+];
+/// The widths of borders by side.
+const BORDERS: [Property; 4] = [
+    Property::BORDER_TOP_WIDTH,
+    Property::BORDER_RIGHT_WIDTH,
+    Property::BORDER_BOTTOM_WIDTH,
+    Property::BORDER_LEFT_WIDTH,
+];
+/// The places of moved boxes by side.
+pub const INSETS: [Property; 4] = [
+    Property::TOP,
+    Property::RIGHT,
+    Property::BOTTOM,
+    Property::LEFT,
+];
+
+/// Returns the names of the size along lines and that across them.
+pub fn size_names(axes: Axes) -> (SizeNames, SizeNames) {
+    if axes.is_vertical {
+        (HEIGHTS, WIDTHS)
+    } else {
+        (WIDTHS, HEIGHTS)
+    }
+}
+
+/// Collects what is in a box until its size is known.
+pub struct Builder {
+    /// The box.
+    pub id: BoxId,
+    /// How its lines run.
+    pub axes: Axes,
+    /// What is in it, with places along lines.
+    pub children: Vec<(Logical, Rc<Fragment>)>,
+    /// What is placed further out, with places along lines.
+    pub outs: Vec<(Logical, Out)>,
+    /// The base line of the first line.
+    pub baseline: Option<Len>,
+    /// That of the last line.
+    pub last_baseline: Option<Len>,
+    /// Borders and paddings.
+    pub frame: Frame,
+    /// Whether percentages of the height mean something.
+    pub is_definite: bool,
+    /// More about it.
+    pub extra: Option<Box<Extra>>,
+}
+
+impl Builder {
+    /// Starts a box.
+    pub fn new(id: BoxId, axes: Axes, frame: Frame) -> Builder {
+        Builder {
+            id,
+            axes,
+            children: Vec::new(),
+            outs: Vec::new(),
+            baseline: None,
+            last_baseline: None,
+            frame,
+            is_definite: false,
+            extra: None,
+        }
+    }
+
+    /// Adds a fragment.
+    pub fn add(&mut self, at: Logical, fragment: Rc<Fragment>) {
+        self.children.push((at, fragment));
+    }
+
+    /// Adds a fragment whose base lines are those of the box.
+    pub fn add_with_baseline(&mut self, at: Logical, fragment: Rc<Fragment>) {
+        if fragment.axes.is_parallel(self.axes) {
+            if self.baseline.is_none() {
+                self.baseline = fragment.baseline.map(|own| own + at.block);
+            }
+            if let Some(own) = fragment.last_baseline {
+                self.last_baseline = Some(own + at.block);
+            }
+        }
+        self.add(at, fragment);
+    }
+
+    /// Notes something that is placed further out.
+    pub fn add_out(&mut self, id: BoxId, at: Logical, edges: Logical<Edge>) {
+        let axes = self.axes;
+        let out = Out {
+            id,
+            at: Offset::default(),
+            edges,
+            axes,
+        };
+        self.outs.push((at, out));
+    }
+}
+
+impl<'a> Engine<'a> {
+    /// Gets ready to lay out boxes.
+    pub fn new(tree: &'a Tree, page: &'a dyn Page) -> Engine<'a> {
+        let mut known = Vec::new();
+        known.resize_with(tree.boxes.len(), Known::default);
+        Engine {
+            tree,
+            page,
+            book: page.book(),
+            device: page.device(),
+            known: RefCell::new(known),
+        }
+    }
+
+    /// Returns the style of a box.
+    #[inline]
+    pub fn style(&self, id: BoxId) -> &Rc<Style> {
+        &self.tree[id].style
+    }
+
+    /// Returns how the lines of a box run.
+    pub fn axes(&self, id: BoxId) -> Axes {
+        Axes::of(&self.tree[id].style)
+    }
+
+    /// Returns the lines of a box, which are prepared once.
+    pub fn paragraph(&self, id: BoxId) -> Rc<Paragraph> {
+        if let Some(known) = &self.known.borrow()[id.0 as usize].paragraph {
+            return known.clone();
+        }
+        let made = Rc::new(self.prepare(id));
+        self.known.borrow_mut()[id.0 as usize].paragraph = Some(made.clone());
+        made
+    }
+
+    /// Returns the cells of a table, which are found once.
+    pub fn plan_of(&self, id: BoxId) -> Rc<Plan> {
+        if let Some(known) = &self.known.borrow()[id.0 as usize].plan {
+            return known.clone();
+        }
+        let made = Rc::new(self.make_plan(id));
+        self.known.borrow_mut()[id.0 as usize].plan = Some(made.clone());
+        made
+    }
+
+    /// Returns the borders and paddings of a box, where percentages are of
+    /// `base`.
+    pub fn frame(&self, id: BoxId, base: Option<Len>) -> Frame {
+        let style = self.style(id);
+        let axes = self.axes(id);
+        if let Some(border) = self.shared_border(id) {
+            let is_table = matches!(self.tree[id].kind, Kind::Table);
+            let padding = if is_table {
+                Edges::default()
+            } else {
+                self.padding(id, base)
+            };
+            return Frame { border, padding };
+        }
+        if style.shares_group(&Style::initial(), Property::PADDING_TOP)
+            && style.shares_group(&Style::initial(), Property::BORDER_TOP_WIDTH)
+        {
+            return Frame::default();
+        }
+        if self.tree[id].is_table_part() {
+            return Frame::default();
+        }
+        let padding = self.padding(id, base);
+        let border = Sides::from_fn(|side| Len::px(style.px(BORDERS[side])));
+        Frame {
+            border: axes.edges(&border),
+            padding,
+        }
+    }
+
+    /// Returns the paddings of a box.
+    fn padding(&self, id: BoxId, base: Option<Len>) -> Edges {
+        let style = self.style(id);
+        let base = base.unwrap_or(Len::ZERO);
+        let padding = Sides::from_fn(|side| {
+            length(style.get(PADDINGS[side]), Some(base))
+                .unwrap_or_default()
+                .or_zero()
+        });
+        self.axes(id).edges(&padding)
+    }
+
+    /// Returns the margins of a box, nothing for `auto`, by how the lines of
+    /// `axes` run.
+    pub fn margins(&self, id: BoxId, axes: Axes, base: Option<Len>) -> Edges<Option<Len>> {
+        let style = self.style(id);
+        let own = &self.tree[id];
+        if style.shares_group(&Style::initial(), Property::MARGIN_TOP)
+            || own.is_table_part()
+            || matches!(own.kind, Kind::Cell)
+        {
+            return Edges {
+                left: Some(Len::ZERO),
+                right: Some(Len::ZERO),
+                start: Some(Len::ZERO),
+                end: Some(Len::ZERO),
+            };
+        }
+        let base = base.unwrap_or(Len::ZERO);
+        let sides = Sides::from_fn(|side| length(style.get(MARGINS[side]), Some(base)));
+        axes.edges(&sides)
+    }
+
+    /// Returns the margins of a box, where `auto` is nothing.
+    pub fn plain_margins(&self, id: BoxId, axes: Axes, base: Option<Len>) -> Edges {
+        let own = self.margins(id, axes, base);
+        Edges {
+            left: own.left.unwrap_or_default(),
+            right: own.right.unwrap_or_default(),
+            start: own.start.unwrap_or_default(),
+            end: own.end.unwrap_or_default(),
+        }
+    }
+
+    /// Reports whether sizes of a box are those with borders.
+    fn counts_borders(&self, id: BoxId) -> bool {
+        self.style(id).word(Property::BOX_SIZING) == Word::BORDER_BOX
+    }
+
+    /// Returns the size with borders for a size that was asked for.
+    fn with_frame(&self, id: BoxId, size: Len, frame: Len) -> Len {
+        if self.counts_borders(id) {
+            size.max(frame)
+        } else {
+            size.or_zero() + frame
+        }
+    }
+
+    /// Returns the width for a height of 1 that a style asks for, and whether
+    /// that of a picture is preferred.
+    pub fn asked_ratio(&self, id: BoxId) -> Option<(f64, bool)> {
+        let value = self.style(id).get(Property::ASPECT_RATIO);
+        if value.is(Word::AUTO) {
+            return None;
+        }
+        let numbers: Vec<f64> = value.items().iter().filter_map(Value::number).collect();
+        let ratio = numbers.first()? / numbers.get(1).copied().unwrap_or(1.0);
+        let is_auto = value.items().iter().any(|item| item.is(Word::AUTO));
+        (ratio.is_finite() && ratio > 0.0).then_some((ratio, is_auto))
+    }
+
+    /// Returns the size along lines for a size across them of 1 a box keeps,
+    /// and whether that is about the size with borders.
+    pub fn ratio(&self, id: BoxId) -> Option<(f64, bool)> {
+        let axes = self.axes(id);
+        let natural = self.tree[id].natural().and_then(|own| own.ratio);
+        let (ratio, with_borders) = match (self.asked_ratio(id), natural) {
+            (Some((_, true)), Some(natural)) => (natural, false),
+            (Some((asked, is_auto)), _) => (asked, !is_auto && self.counts_borders(id)),
+            (None, Some(natural)) => (natural, false),
+            (None, None) => return None,
+        };
+        let ratio = if axes.is_vertical { 1.0 / ratio } else { ratio };
+        Some((ratio, with_borders))
+    }
+
+    /// Returns the size with borders along lines that goes with one across
+    /// them.
+    pub fn from_block(&self, id: BoxId, frame: &Frame, block: Len) -> Option<Len> {
+        let (ratio, with_borders) = self.ratio(id)?;
+        Some(if with_borders {
+            block.times(ratio).max(frame.inline())
+        } else {
+            (block - frame.block()).or_zero().times(ratio) + frame.inline()
+        })
+    }
+
+    /// Returns the size with borders across lines that goes with one along
+    /// them.
+    pub fn from_inline(&self, id: BoxId, frame: &Frame, inline: Len) -> Option<Len> {
+        let (ratio, with_borders) = self.ratio(id)?;
+        Some(if with_borders {
+            inline.times(1.0 / ratio).max(frame.block())
+        } else {
+            (inline - frame.inline()).or_zero().times(1.0 / ratio) + frame.block()
+        })
+    }
+
+    /// Returns the size with borders along lines that a value stands for, or
+    /// nothing for `auto`, `none` and what cannot be known.
+    pub fn inline_of(
+        &self,
+        id: BoxId,
+        value: &Value,
+        space: &Space,
+        frame: &Frame,
+        room: Len,
+    ) -> Option<Len> {
+        if let Some(size) = length(value, space.percent.inline) {
+            return Some(self.with_frame(id, size, frame.inline()));
+        }
+        let content = || {
+            let own = self.sized_range(id, space, frame);
+            own.plus(frame.inline())
+        };
+        match value {
+            Value::Word(Word::MIN_CONTENT) => Some(content().min),
+            Value::Word(Word::MAX_CONTENT) => Some(content().max),
+            Value::Word(Word::FIT_CONTENT) => Some(content().fit(room)),
+            Value::Word(Word::STRETCH | Word::WEBKIT_FILL_AVAILABLE) => {
+                (!room.is_endless()).then(|| room.max(frame.inline()))
+            }
+            Value::Function(function) if function.name == Word::FIT_CONTENT => {
+                let limit = length(function.items.first()?, space.percent.inline)?;
+                let limit = self.with_frame(id, limit, frame.inline());
+                Some(content().fit(limit))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the sizes the content of a box asks for, where a height that is
+    /// known decides if the box keeps a ratio.
+    pub fn sized_range(&self, id: BoxId, space: &Space, frame: &Frame) -> Range {
+        if self.ratio(id).is_some()
+            && let Some(block) = self.known_block(id, space, frame)
+            && let Some(inline) = self.from_block(id, frame, block)
+        {
+            return Range::just(inline - frame.inline());
+        }
+        self.range(id)
+    }
+
+    /// Returns the smallest and largest size with borders along lines.
+    pub fn inline_limits(
+        &self,
+        id: BoxId,
+        space: &Space,
+        frame: &Frame,
+        room: Len,
+    ) -> (Len, Option<Len>) {
+        let style = self.style(id);
+        let ((_, least, most), _) = size_names(self.axes(id));
+        let max = self.inline_of(id, style.get(most), space, frame, room);
+        let value = style.get(least);
+        let min = if value.is(Word::AUTO) {
+            let is_replaced = self.tree[id].is_replaced();
+            let is_flexible = self.asked_ratio(id).is_some()
+                && !is_replaced
+                && !self.tree[id].is(flag::CLIPS)
+                && !space.is_item
+                && self
+                    .style(id)
+                    .get(size_names(self.axes(id)).0.0)
+                    .is(Word::AUTO)
+                && self.known_block(id, space, frame).is_some();
+            if is_flexible {
+                self.range(id).min + frame.inline()
+            } else {
+                frame.inline()
+            }
+        } else {
+            self.inline_of(id, value, space, frame, room)
+                .unwrap_or(frame.inline())
+        };
+        (min.max(frame.inline()), max)
+    }
+
+    /// Returns the size with borders across lines that is known without looking
+    /// at the content.
+    pub fn known_block(&self, id: BoxId, space: &Space, frame: &Frame) -> Option<Len> {
+        if let Some(fixed) = space.fixed.block {
+            return Some(fixed);
+        }
+        let (_, (size, least, most)) = size_names(self.axes(id));
+        let style = self.style(id);
+        let known = self.block_of(id, style.get(size), space, frame)?;
+        let max = self.block_of(id, style.get(most), space, frame);
+        let min = self.block_of(id, style.get(least), space, frame);
+        let known = max.map_or(known, |max| known.min(max));
+        Some(min.map_or(known, |min| known.max(min)))
+    }
+
+    /// Returns the size with borders across lines that a value stands for, or
+    /// nothing if that depends on the content.
+    pub fn block_of(&self, id: BoxId, value: &Value, space: &Space, frame: &Frame) -> Option<Len> {
+        if let Some(size) = length(value, space.percent.block) {
+            return Some(self.with_frame(id, size, frame.block()));
+        }
+        let is_stretch = matches!(
+            value,
+            Value::Word(Word::STRETCH | Word::WEBKIT_FILL_AVAILABLE)
+        );
+        if is_stretch && let Some(height) = space.height {
+            let margins = self.plain_margins(id, self.axes(id), space.base);
+            return Some((height - margins.block()).max(frame.block()));
+        }
+        None
+    }
+
+    /// Returns the smallest and largest size with borders across lines, where
+    /// that of the content may matter.
+    pub fn block_limits(
+        &self,
+        id: BoxId,
+        space: &Space,
+        frame: &Frame,
+        content: Len,
+    ) -> (Len, Option<Len>) {
+        let style = self.style(id);
+        let (_, (_, least, most)) = size_names(self.axes(id));
+        let read = |value: &Value| {
+            self.block_of(id, value, space, frame).or_else(|| {
+                matches!(
+                    value,
+                    Value::Word(Word::MIN_CONTENT | Word::MAX_CONTENT | Word::FIT_CONTENT)
+                )
+                .then_some(content)
+            })
+        };
+        let max = read(style.get(most));
+        let min = read(style.get(least)).unwrap_or(frame.block());
+        (min.max(frame.block()), max)
+    }
+
+    /// Returns the size with borders across lines. `content` is what the
+    /// content needs, with borders, and `inline` the size along lines.
+    pub fn block_size(
+        &self,
+        id: BoxId,
+        space: &Space,
+        frame: &Frame,
+        inline: Len,
+        content: Len,
+    ) -> Len {
+        if let Some(fixed) = space.fixed.block {
+            return fixed.max(frame.block());
+        }
+        if space.is_item {
+            return content.max(frame.block());
+        }
+        let (_, (size, least, _)) = size_names(self.axes(id));
+        let value = self.style(id).get(size);
+        let known = self.block_of(id, value, space, frame);
+        let known = known.or_else(|| {
+            let is_open = matches!(value, Value::Word(_) | Value::Percent(_) | Value::Calc(_));
+            let is_content = matches!(
+                value,
+                Value::Word(Word::MIN_CONTENT | Word::MAX_CONTENT | Word::FIT_CONTENT)
+            );
+            if !is_open || is_content {
+                return None;
+            }
+            let own = self.from_inline(id, frame, inline)?;
+            let holds = self.style(id).get(least).is(Word::AUTO)
+                && !self.tree[id].is(flag::CLIPS)
+                && !self.tree[id].is_replaced();
+            Some(if holds { own.max(content) } else { own })
+        });
+        let content = if self.tree[id].is(flag::SIZED_BLOCK) {
+            self.contained_size(id, false) + frame.block()
+        } else {
+            content
+        };
+        let (min, max) = self.block_limits(id, space, frame, content);
+        let size = known.unwrap_or(content);
+        max.map_or(size, |max| size.min(max)).max(min)
+    }
+
+    /// Returns the size of the content of a box whose content must not matter.
+    pub fn contained_size(&self, id: BoxId, is_inline: bool) -> Len {
+        let axes = self.axes(id);
+        let property = if is_inline != axes.is_vertical {
+            Property::CONTAIN_INTRINSIC_WIDTH
+        } else {
+            Property::CONTAIN_INTRINSIC_HEIGHT
+        };
+        let value = self.style(id).get(property);
+        let size = value.items().iter().find_map(|item| length(item, None));
+        size.unwrap_or_default()
+    }
+
+    /// Returns the size with borders along lines.
+    pub fn inline_size(&self, id: BoxId, space: &Space, frame: &Frame) -> Len {
+        if let Some(fixed) = space.fixed.inline {
+            return fixed.max(frame.inline());
+        }
+        let own = &self.tree[id];
+        let axes = self.axes(id);
+        let margins = self.plain_margins(id, axes, space.base);
+        let room = if space.available.is_endless() {
+            space.available
+        } else {
+            (space.available - margins.inline()).or_zero()
+        };
+        let ((size, ..), _) = size_names(axes);
+        let value = self.style(id).get(size);
+        let size = self.inline_of(id, value, space, frame, room);
+        let size = size.unwrap_or_else(|| {
+            let is_tight = space.is_tight
+                || own.is(flag::OUTSIDE)
+                || matches!(own.kind, Kind::Table)
+                || own.control.is_some()
+                || own.is(flag::LEGEND);
+            if self.asked_ratio(id).is_some()
+                && let Some(block) = self.known_block(id, space, frame)
+                && let Some(inline) = self.from_block(id, frame, block)
+            {
+                return inline;
+            }
+            if is_tight || room.is_endless() {
+                let range = self.sized_range(id, space, frame);
+                return range.plus(frame.inline()).fit(room);
+            }
+            room
+        });
+        let (min, max) = self.inline_limits(id, space, frame, room);
+        max.map_or(size, |max| size.min(max)).max(min)
+    }
+
+    /// Returns the sizes the content of a box asks for along lines.
+    pub fn range(&self, id: BoxId) -> Range {
+        if let Some(range) = self.known.borrow()[id.0 as usize].range {
+            return range;
+        }
+        let own = &self.tree[id];
+        let range = if own.is(flag::SIZED_INLINE) {
+            Range::just(self.contained_size(id, true))
+        } else {
+            self.find_range(id)
+        };
+        self.known.borrow_mut()[id.0 as usize].range = Some(range);
+        range
+    }
+
+    /// Works out the sizes the content of a box asks for.
+    fn find_range(&self, id: BoxId) -> Range {
+        let own = &self.tree[id];
+        if let Some(control) = &own.control
+            && let Some(range) = self.control_range(id, control)
+        {
+            return range;
+        }
+        match &own.kind {
+            Kind::Replaced(natural) | Kind::Shapes(natural) => {
+                let axes = self.axes(id);
+                Range::just(axes.size(self.natural_size(natural)).inline)
+            }
+            Kind::Flex => self.flex_range(id),
+            Kind::Grid => self.grid_range(id),
+            Kind::Table => self.table_range(id),
+            _ if own.is(flag::COLUMNS) => self.columns_range(id),
+            _ => self.flow_range(id),
+        }
+    }
+
+    /// Returns the sizes lines or blocks in a box ask for.
+    pub fn flow_range(&self, id: BoxId) -> Range {
+        if self.tree[id].is(flag::LINES) {
+            self.lines_range(id)
+        } else {
+            self.blocks_range(id)
+        }
+    }
+
+    /// Returns the sizes the content of a control asks for, unless its children
+    /// decide.
+    fn control_range(&self, id: BoxId, control: &Control) -> Option<Range> {
+        let set = || self.book.set(self.style(id));
+        let letters = |count: u32| {
+            let first = set().first();
+            let width = first.font.face.average_width() * first.scale();
+            Len::above(width.max(0.0) * count as f32)
+        };
+        Some(match control {
+            Control::Field(_, _, count) | Control::Area(_, _, count, _) => {
+                Range::just(letters(*count))
+            }
+            Control::Menu(_, all) => {
+                let set = set();
+                let widths = all.iter().map(|text| {
+                    let shaped = set.shape_line(text, "", Default::default(), Default::default());
+                    Len::above(shaped.width)
+                });
+                Range::just(widths.max().unwrap_or_default() + Len::px(20.0))
+            }
+            _ => return None,
+        })
+    }
+
+    /// Returns the size of a picture that nothing else decides about.
+    pub fn natural_size(&self, natural: &Natural) -> Size {
+        let (width, height) = match (natural.width, natural.height, natural.ratio) {
+            (Some(width), Some(height), _) => (width, height),
+            (Some(width), None, Some(ratio)) => (width, width / ratio),
+            (None, Some(height), Some(ratio)) => (height * ratio, height),
+            (Some(width), None, None) => (width, 150.0),
+            (None, Some(height), None) => (300.0, height),
+            (None, None, Some(ratio)) => (300.0, 300.0 / ratio),
+            (None, None, None) => (300.0, 150.0),
+        };
+        Size::new(Len::px(width), Len::px(height))
+    }
+
+    /// Returns the sizes blocks ask for that are in another one.
+    fn blocks_range(&self, id: BoxId) -> Range {
+        let axes = self.axes(id);
+        let mut range = Range::default();
+        let (mut left, mut right) = (Len::ZERO, Len::ZERO);
+        let own = &self.tree[id];
+        let legend = own.marker.filter(|_| own.is(flag::FIELDSET));
+        for child in own.children.iter().copied().chain(legend) {
+            let inner = &self.tree[child];
+            if inner.is(flag::OUT) {
+                continue;
+            }
+            let size = self.outer_range(child, axes);
+            let clear = inner.style.word(Property::CLEAR);
+            if matches!(clear, Word::LEFT | Word::BOTH | Word::INLINE_START) {
+                left = Len::ZERO;
+            }
+            if matches!(clear, Word::RIGHT | Word::BOTH | Word::INLINE_END) {
+                right = Len::ZERO;
+            }
+            range.min = range.min.max(size.min);
+            if inner.is(flag::FLOATS) {
+                if inner.style.word(Property::FLOAT) == Word::RIGHT {
+                    right += size.max;
+                } else {
+                    left += size.max;
+                }
+                range.max = range.max.max(left + right);
+            } else {
+                let beside = if inner.is(flag::CONTEXT) || inner.is_replaced() {
+                    left + right
+                } else {
+                    Len::ZERO
+                };
+                range.max = range.max.max(size.max + beside);
+                if !inner.is(flag::CONTEXT) {
+                    continue;
+                }
+                (left, right) = (Len::ZERO, Len::ZERO);
+            }
+        }
+        range.max = range.max.max(range.min);
+        range
+    }
+
+    /// Returns the sizes a box asks for with its margins, along the lines of
+    /// the box around it.
+    pub fn outer_range(&self, id: BoxId, around: Axes) -> Range {
+        let margins = self.plain_margins(id, around, None);
+        self.border_range(id, around).plus(margins.inline())
+    }
+
+    /// Returns the sizes a box asks for with its borders, along the lines of
+    /// the box around it.
+    pub fn border_range(&self, id: BoxId, around: Axes) -> Range {
+        let axes = self.axes(id);
+        let mut space = Space::of(Len::MAX, None);
+        space.percent.inline = None;
+        space.base = None;
+        space.is_tight = true;
+        if !axes.is_parallel(around) {
+            let view = Size::new(Len::px(self.device.width), Len::px(self.device.height));
+            space.available = axes.size(view).inline;
+            let fragment = self.layout(id, &space);
+            return Range::just(fragment.logical(around).inline);
+        }
+        let frame = self.frame(id, None);
+        let style = self.style(id);
+        let ((size, least, most), _) = size_names(axes);
+        let own = &self.tree[id];
+        let value = style.get(size);
+        let is_replaced = own.is_replaced();
+        let mut range = match self.inline_of(id, value, &space, &frame, Len::MAX) {
+            Some(_) if value.is(Word::FIT_CONTENT) => {
+                self.sized_range(id, &space, &frame).plus(frame.inline())
+            }
+            Some(size) => Range::just(size),
+            None if is_replaced => {
+                let size = self.replaced_size(id, &space, &frame);
+                let mut range = Range::just(size.inline);
+                if value.has_percent() || style.get(most).has_percent() {
+                    range.min = frame.inline();
+                }
+                range
+            }
+            None => self.sized_range(id, &space, &frame).plus(frame.inline()),
+        };
+        if matches!(own.kind, Kind::Table) {
+            let content = self.range(id).min + frame.inline();
+            range = range.joined(Range::just(content));
+        }
+        let max = self.inline_of(id, style.get(most), &space, &frame, Len::MAX);
+        let min = self.inline_of(id, style.get(least), &space, &frame, Len::MAX);
+        if let Some(max) = max {
+            range.min = range.min.min(max);
+            range.max = range.max.min(max);
+        }
+        if let Some(min) = min {
+            range = range.joined(Range::just(min));
+        }
+        range
+    }
+
+    /// Returns the size with borders of a picture or something like it.
+    pub fn replaced_size(&self, id: BoxId, space: &Space, frame: &Frame) -> Logical {
+        let axes = self.axes(id);
+        let own = &self.tree[id];
+        let style = &own.style;
+        let natural = own.natural().unwrap_or_default();
+        let (inline_names, block_names) = size_names(axes);
+        let margins = self.plain_margins(id, axes, space.base);
+        let room = (space.available - margins.inline()).or_zero();
+        let inline = space
+            .fixed
+            .inline
+            .or_else(|| self.inline_of(id, style.get(inline_names.0), space, frame, room));
+        let block = space
+            .fixed
+            .block
+            .or_else(|| self.block_of(id, style.get(block_names.0), space, frame));
+        let least = self.inline_of(id, style.get(inline_names.1), space, frame, room);
+        let most = self.inline_of(id, style.get(inline_names.2), space, frame, room);
+        let lowest = self.block_of(id, style.get(block_names.1), space, frame);
+        let highest = self.block_of(id, style.get(block_names.2), space, frame);
+        let limit = |size: Len, min: Option<Len>, max: Option<Len>, frame: Len| {
+            let size = max.map_or(size, |max| size.min(max));
+            min.map_or(size, |min| size.max(min)).max(frame)
+        };
+        let limit_inline = |size: Len| {
+            if space.fixed.inline.is_some() {
+                size
+            } else {
+                limit(size, least, most, frame.inline())
+            }
+        };
+        let limit_block = |size: Len| {
+            if space.fixed.block.is_some() {
+                size
+            } else {
+                limit(size, lowest, highest, frame.block())
+            }
+        };
+        let is_contained = own.is(flag::SIZED_INLINE);
+        let (usual, has_natural) = if is_contained {
+            let size = Logical::new(
+                self.contained_size(id, true),
+                self.contained_size(id, false),
+            );
+            (size, (true, true))
+        } else {
+            let (width, height) = (natural.width.is_some(), natural.height.is_some());
+            let has = if axes.is_vertical {
+                (height, width)
+            } else {
+                (width, height)
+            };
+            (axes.size(self.natural_size(&natural)), has)
+        };
+        let has_ratio = !is_contained && self.ratio(id).is_some() || self.asked_ratio(id).is_some();
+        match (inline, block) {
+            (Some(inline), Some(block)) => {
+                return Logical::new(limit_inline(inline), limit_block(block));
+            }
+            (Some(inline), None) => {
+                let inline = limit_inline(inline);
+                let block = self.from_inline(id, frame, inline).filter(|_| has_ratio);
+                let block = block.unwrap_or(usual.block + frame.block());
+                return Logical::new(inline, limit_block(block));
+            }
+            (None, Some(block)) => {
+                let block = limit_block(block);
+                let inline = self.from_block(id, frame, block).filter(|_| has_ratio);
+                let inline = inline.unwrap_or(usual.inline + frame.inline());
+                return Logical::new(limit_inline(inline), block);
+            }
+            (None, None) => {}
+        }
+        let mut size = Logical::new(usual.inline + frame.inline(), usual.block + frame.block());
+        if !has_ratio {
+            return Logical::new(limit_inline(size.inline), limit_block(size.block));
+        }
+        if !has_natural.0 && !has_natural.1 {
+            if !room.is_endless() && !space.is_tight {
+                size.inline = room;
+            }
+            size.block = self
+                .from_inline(id, frame, size.inline)
+                .unwrap_or(size.block);
+        } else if !has_natural.0 {
+            size.inline = self
+                .from_block(id, frame, size.block)
+                .unwrap_or(size.inline);
+        } else {
+            size.block = self
+                .from_inline(id, frame, size.inline)
+                .unwrap_or(size.block);
+        }
+        let (least, lowest) = (
+            least.unwrap_or(frame.inline()),
+            lowest.unwrap_or(frame.block()),
+        );
+        let most = most.unwrap_or(Len::MAX).max(least);
+        let highest = highest.unwrap_or(Len::MAX).max(lowest);
+        let to_block = |inline: Len| self.from_inline(id, frame, inline).unwrap_or_default();
+        let to_inline = |block: Len| self.from_block(id, frame, block).unwrap_or_default();
+        let share = |own: Len, limit: Len| limit.to_f64() / own.to_f64().max(1e-6);
+        let Logical { inline, block } = size;
+        let made = match (
+            inline > most,
+            inline < least,
+            block > highest,
+            block < lowest,
+        ) {
+            (false, false, false, false) => (inline, block),
+            (true, _, true, _) => {
+                if share(inline, most) <= share(block, highest) {
+                    (most, to_block(most).max(lowest))
+                } else {
+                    (to_inline(highest).max(least), highest)
+                }
+            }
+            (_, true, _, true) => {
+                if share(inline, least) <= share(block, lowest) {
+                    (to_inline(lowest).min(most), lowest)
+                } else {
+                    (least, to_block(least).min(highest))
+                }
+            }
+            (_, true, true, _) => (least, highest),
+            (true, _, _, true) => (most, lowest),
+            (true, ..) => (most, to_block(most).max(lowest)),
+            (_, true, ..) => (least, to_block(least).min(highest)),
+            (_, _, true, _) => (to_inline(highest).max(least), highest),
+            (_, _, _, true) => (to_inline(lowest).min(most), lowest),
+        };
+        Logical::new(made.0, made.1)
+    }
+
+    /// Returns the room for a box in the content of another one.
+    pub fn space_in(&self, child: BoxId, around: Axes, content: Logical<Option<Len>>) -> Space {
+        let axes = self.axes(child);
+        if axes.is_parallel(around) {
+            let inline = content.inline.unwrap_or(Len::MAX);
+            let mut space = Space::of(inline, content.block);
+            space.percent.inline = content.inline;
+            space.base = content.inline;
+            return space;
+        }
+        let view = Size::new(Len::px(self.device.width), Len::px(self.device.height));
+        let fallback = axes.size(view).inline;
+        Space {
+            available: content.block.unwrap_or(fallback),
+            height: content.inline,
+            percent: Logical::new(content.block, content.inline),
+            base: content.inline,
+            is_tight: true,
+            ..Space::of(Len::ZERO, None)
+        }
+    }
+
+    /// Lays out a box that does not mix with what is around it.
+    pub fn layout(&self, id: BoxId, space: &Space) -> Rc<Fragment> {
+        let place = id.0 as usize;
+        {
+            let known = self.known.borrow();
+            let layouts = &known[place].layouts;
+            if let Some((_, fragment)) = layouts.iter().find(|(known, _)| known == space) {
+                return fragment.clone();
+            }
+        }
+        let fragment = Rc::new(self.make_layout(id, space));
+        let mut known = self.known.borrow_mut();
+        let layouts = &mut known[place].layouts;
+        if layouts.len() >= 4 {
+            layouts.remove(0);
+        }
+        layouts.push((*space, fragment.clone()));
+        fragment
+    }
+
+    /// Lays out a box in the way its kind asks for.
+    fn make_layout(&self, id: BoxId, space: &Space) -> Fragment {
+        let own = &self.tree[id];
+        match own.kind {
+            Kind::Replaced(_) | Kind::Shapes(_) => self.layout_replaced(id, space),
+            Kind::Flex => self.layout_flex(id, space),
+            Kind::Grid => self.layout_grid(id, space),
+            Kind::Table => self.layout_table(id, space),
+            _ if own.is(flag::COLUMNS) => self.layout_columns(id, space),
+            _ => self.layout_block(id, space),
+        }
+    }
+
+    /// Lays out a picture or something like it.
+    fn layout_replaced(&self, id: BoxId, space: &Space) -> Fragment {
+        let axes = self.axes(id);
+        let frame = self.frame(id, space.base);
+        let size = self.replaced_size(id, space, &frame);
+        let builder = Builder::new(id, axes, frame);
+        let mut fragment = self.finish(builder, size, space);
+        let picture = self.picture_place(id, &fragment);
+        if picture != fragment.content_box() {
+            fragment.extra = Some(Box::new(Extra::Picture(picture)));
+        }
+        fragment
+    }
+
+    /// Returns where a picture is in its box.
+    fn picture_place(&self, id: BoxId, fragment: &Fragment) -> Bounds {
+        let content = fragment.content_box();
+        let style = self.style(id);
+        let natural = self.tree[id].natural().unwrap_or_default();
+        let fit = style.word(Property::OBJECT_FIT);
+        let ratio = natural.ratio;
+        let (width, height) = (content.size.width.to_f64(), content.size.height.to_f64());
+        let scaled = |ratio: f64, covers: bool| {
+            if (width / height.max(1e-9) > ratio) == covers {
+                (width, width / ratio)
+            } else {
+                (height * ratio, height)
+            }
+        };
+        let own = (
+            natural.width.unwrap_or(width),
+            natural.height.unwrap_or(height),
+        );
+        let size = match (fit, ratio) {
+            (Word::CONTAIN, Some(ratio)) => scaled(ratio, false),
+            (Word::COVER, Some(ratio)) => scaled(ratio, true),
+            (Word::NONE, _) => own,
+            (Word::SCALE_DOWN, Some(ratio)) => {
+                let made = scaled(ratio, false);
+                if made.0 < own.0 { made } else { own }
+            }
+            _ => (width, height),
+        };
+        if size == (width, height) {
+            return content;
+        }
+        let position = style.get(Property::OBJECT_POSITION).items();
+        let place = |at: usize, room: f64| {
+            let value = position.get(at).and_then(|value| value.resolve(room));
+            Len::px(value.unwrap_or(room / 2.0))
+        };
+        let at = Offset::new(place(0, width - size.0), place(1, height - size.1));
+        Bounds::new(content.at + at, Size::new(Len::px(size.0), Len::px(size.1)))
+    }
+
+    /// Ends a box: puts everything on the page and places what it holds.
+    pub fn finish(&self, builder: Builder, size: Logical, space: &Space) -> Fragment {
+        let Builder {
+            id,
+            axes,
+            children,
+            outs,
+            baseline,
+            last_baseline,
+            frame,
+            is_definite,
+            extra,
+        } = builder;
+        let outer = axes.physical(size);
+        let mut fragment = Fragment::new(id, Shape::Block, outer, axes);
+        fragment.border = axes.from_edges(&frame.border);
+        fragment.padding = axes.from_edges(&frame.padding);
+        let margins = self.plain_margins(id, axes, space.base);
+        fragment.margin = axes.from_edges(&margins);
+        fragment.baseline = baseline;
+        fragment.last_baseline = last_baseline;
+        fragment.extra = extra;
+        let content = Logical::new(
+            Some((size.inline - frame.inline()).or_zero()),
+            is_definite.then(|| (size.block - frame.block()).or_zero()),
+        );
+        fragment.children.reserve_exact(children.len());
+        for (at, child) in children {
+            let at = axes.offset(at, child.size, outer);
+            let moved = self.moved(&child, axes, content);
+            for out in &child.outs {
+                let mut out = out.clone();
+                out.at += at + moved;
+                fragment.outs.push(out);
+            }
+            fragment.children.push(Child {
+                at,
+                moved,
+                fragment: child,
+            });
+        }
+        for (at, mut out) in outs {
+            out.at = axes.offset(at, Size::default(), outer);
+            fragment.outs.push(out);
+        }
+        self.place_outs(&mut fragment, space);
+        self.find_spill(&mut fragment);
+        fragment
+    }
+
+    /// Returns how far a fragment is moved because of `position: relative`.
+    /// The content of the box around it has the size `content`.
+    pub fn moved(&self, child: &Fragment, around: Axes, content: Logical<Option<Len>>) -> Offset {
+        let own = &self.tree[child.id];
+        if !own.is(flag::MOVED) || matches!(child.shape, Shape::Text(_) | Shape::Line(_)) {
+            return Offset::default();
+        }
+        let (width, height) = if around.is_vertical {
+            (content.block, content.inline)
+        } else {
+            (content.inline, content.block)
+        };
+        let inset = |side: usize| {
+            let whole = if side % 2 == 1 { width } else { height };
+            length(own.style.get(INSETS[side]), whole)
+        };
+        let along = |first: Option<Len>, last: Option<Len>, prefers_last: bool| match (first, last)
+        {
+            (Some(_), Some(last)) if prefers_last => -last,
+            (Some(first), _) => first,
+            (None, Some(last)) => -last,
+            (None, None) => Len::ZERO,
+        };
+        let reversed_x = if around.is_vertical {
+            around.is_flipped
+        } else {
+            around.is_reversed
+        };
+        let reversed_y = around.is_vertical && (around.is_reversed != around.is_rising);
+        Offset::new(
+            along(inset(3), inset(1), reversed_x),
+            along(inset(0), inset(2), reversed_y),
+        )
+    }
+
+    /// Finds the rectangle around everything in a fragment.
+    pub fn find_spill(&self, fragment: &mut Fragment) {
+        let own = Bounds::new(Offset::default(), fragment.size);
+        let mut spill = own;
+        let id = fragment.id;
+        let is_scroller = self.tree[id].is(flag::CLIPS) && matches!(fragment.shape, Shape::Block);
+        if is_scroller {
+            spill = fragment.padding_box();
+        }
+        let axes = fragment.axes;
+        let mut flow: Option<Bounds> = None;
+        for child in &fragment.children {
+            let inner = &self.tree[child.fragment.id];
+            let place = child.place();
+            let mut own = Bounds::new(Offset::default(), child.fragment.size);
+            if !self.hides_spill(&child.fragment) {
+                own = own.joined(&child.fragment.spill);
+            }
+            let is_hidden = own.is_empty() && child.fragment.children.is_empty();
+            if is_scroller && !inner.is(flag::OUT) {
+                let margin = child.fragment.margin;
+                let around = Bounds::new(Offset::default(), child.fragment.size);
+                let positive = Sides::from_fn(|side| margin[side].or_zero());
+                let around = around.outside(&positive).moved(child.at);
+                flow = Some(flow.map_or(around, |known| known.joined(&around)));
+            }
+            if is_hidden {
+                continue;
+            }
+            spill = spill.joined(&own.moved(place));
+        }
+        if is_scroller {
+            if let Some(flow) = flow {
+                spill = spill.joined(&flow.outside(&fragment.padding));
+            }
+            spill = clip_unreachable(spill, fragment.padding_box(), axes);
+        }
+        fragment.spill = spill;
+    }
+
+    /// Reports whether what sticks out of a fragment cannot be seen.
+    pub fn hides_spill(&self, fragment: &Fragment) -> bool {
+        if !matches!(fragment.shape, Shape::Block) {
+            return false;
+        }
+        let own = &self.tree[fragment.id];
+        let style = &own.style;
+        let is_line_part = own.is_inline_box();
+        !is_line_part
+            && !own.is(flag::ANONYMOUS)
+            && (style.word(Property::OVERFLOW_X) != Word::VISIBLE
+                || crate::tree::contains(style, Word::PAINT))
+    }
+}
+
+/// Cuts off what nobody can scroll to: what is before the start of a box.
+fn clip_unreachable(spill: Bounds, view: Bounds, axes: Axes) -> Bounds {
+    let from_right = if axes.is_vertical {
+        axes.is_flipped
+    } else {
+        axes.is_reversed
+    };
+    let from_bottom = axes.is_vertical && (axes.is_reversed != axes.is_rising);
+    let (left, right) = if from_right {
+        (spill.at.x, view.right())
+    } else {
+        (view.at.x, spill.right())
+    };
+    let (top, bottom) = if from_bottom {
+        (spill.at.y, view.bottom())
+    } else {
+        (view.at.y, spill.bottom())
+    };
+    Bounds::new(
+        Offset::new(left, top),
+        Size::new((right - left).or_zero(), (bottom - top).or_zero()),
+    )
+}
