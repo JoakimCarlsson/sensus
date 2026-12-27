@@ -1,8 +1,10 @@
 //! Where documents come from and what those of one origin see of another.
 
+use crate::bind::{Class, NEW, call};
 use crate::idl::Interface;
 use crate::object::data;
 use crate::web::{WINDOW, Web};
+use dom::NodeRef;
 use gc::{List, Marker, Trace};
 use js::object::{Accessor, Obj, Object};
 use js::shape::Attributes;
@@ -96,6 +98,24 @@ impl Origin {
             0 => Arc::clone(&self.text),
             number => format!("null {number}").into(),
         }
+    }
+
+    /// Returns the scheme with the part of the host that has one owner.
+    pub fn site(&self) -> String {
+        if self.is_opaque() {
+            return self.key().to_string();
+        }
+        let Some(url) = Url::parse(&self.text, None) else {
+            return self.text.to_string();
+        };
+        let host = url.hostname();
+        let host = url::registrable_domain(&host).unwrap_or(&host);
+        format!("{}://{host}", url.scheme())
+    }
+
+    /// Reports whether both have one owner.
+    pub fn is_same_site(&self, other: &Origin) -> bool {
+        self.site() == other.site()
     }
 
     /// Reports whether programs of one see everything of the other.
@@ -263,6 +283,142 @@ pub fn keys(web: &Web, object: Obj, keys: &mut List<'_, Key>) {
     let scope = behind(&object).and_then(|target| web.scope_of(target));
     let count = scope.map_or(0, |scope| web.frames(scope.document()).len());
     keys.extend((0..count as u32).map(Key::index));
+}
+
+/// The data of an origin a program can compare.
+struct OriginData(Origin);
+
+unsafe impl Trace for OriginData {
+    fn trace(&self, _: &mut Marker) {}
+}
+
+/// Returns the origin of an object.
+fn origin(object: &Obj) -> &Origin {
+    &data::<OriginData>(object)
+        .expect("the interface was checked")
+        .0
+}
+
+/// Returns the origin a value has or names.
+fn find_origin(web: &Web, value: Value) -> Option<Origin> {
+    let read = |text: &str| Url::parse(text, None).map(|url| Origin::of(&url).unwrap_or_default());
+    let Some(object) = value.as_object() else {
+        let text = value.as_string()?.to_string();
+        return read(&text);
+    };
+    if let Some(known) = data::<OriginData>(&object) {
+        return Some(known.0.clone());
+    }
+    let inner = web.inner_of(object);
+    if let Some(scope) = web.scope_of(inner) {
+        return Some(scope.origin.borrow().clone());
+    }
+    if let Some(node) = web.as_node(value) {
+        let href = node
+            .as_element()
+            .filter(|_| node.is_html(dom::name::a) || node.is_html(dom::name::area))?;
+        let href = href.attribute(dom::name::href)?.to_string();
+        let url = web.resolve_url(node.owner(), &href)?;
+        return Some(Origin::of(&url).unwrap_or_default());
+    }
+    let name = crate::object::head(&object)?.interface.get().name();
+    match name {
+        "URL" => read(&web.string(web.get(object, web.key("href")).ok()?)),
+        "MessageEvent" => {
+            let text = web.string(web.get(object, web.key("origin")).ok()?);
+            if text.is_empty() {
+                return None;
+            }
+            Some(read(&text).unwrap_or_default())
+        }
+        _ => None,
+    }
+}
+
+/// The members.
+pub const CLASSES: &[Class] = &[(
+    "Origin",
+    &[
+        call(NEW, |web, proto, _| {
+            let made = OriginData(Origin::opaque());
+            Ok(web
+                .new_platform_with(proto, Interface::named("Origin"), made)
+                .into())
+        }),
+        call("from", |web, _, args| {
+            let Some(found) = find_origin(web, args[0]) else {
+                return Err(web.fail(js::vm::ErrorKind::Type, "The value has no origin."));
+            };
+            Ok(web
+                .new_platform(Interface::named("Origin"), OriginData(found))
+                .into())
+        }),
+        call("opaque", |_, this, _| Ok(origin(&this).is_opaque().into())),
+        call("isSameOrigin", |_, this, args| {
+            let other = args[0].as_object().expect("the argument was converted");
+            let (one, two) = (origin(&this), origin(&other));
+            Ok((one.key() == two.key()).into())
+        }),
+        call("isSameSite", |_, this, args| {
+            let other = args[0].as_object().expect("the argument was converted");
+            Ok(origin(&this).is_same_site(origin(&other)).into())
+        }),
+    ],
+)];
+
+/// Returns the domain of a document.
+pub fn domain_of(web: &Web, document: NodeRef) -> String {
+    let scope = web
+        .global_for(document)
+        .and_then(|global| web.scope_of(global));
+    let Some(scope) = scope else {
+        return String::new();
+    };
+    let origin = scope.origin.borrow();
+    match &origin.domain {
+        Some(domain) => domain.to_string(),
+        None => Url::parse(&origin.text, None).map_or_else(String::new, |url| url.hostname()),
+    }
+}
+
+/// Changes the domain of a document to one it belongs to.
+///
+/// # Errors
+///
+/// Fails if it does not belong to it.
+pub fn set_domain(web: &Web, document: NodeRef, text: &str) -> Result<()> {
+    let fail = |why: &str| {
+        let message = format!("Failed to set the 'domain' property on 'Document': {why}");
+        web.fail_dom("SecurityError", &message)
+    };
+    let scope = web
+        .global_for(document)
+        .and_then(|global| web.scope_of(global))
+        .filter(|scope| scope.document() == document && !scope.window().is_closed.get())
+        .ok_or_else(|| fail("the document has no window."))?;
+    let frame = scope.window().frame.get();
+    let is_apart = |frame: NodeRef| crate::form::attribute(frame, dom::name::sandbox).is_some();
+    if frame.is_some_and(is_apart) {
+        return Err(fail("the document is sandboxed."));
+    }
+    let own = domain_of(web, document);
+    let host = Url::parse(&format!("http://{text}/"), None)
+        .filter(|_| !text.is_empty() && !own.is_empty())
+        .map(|url| url.hostname())
+        .ok_or_else(|| fail(&format!("'{text}' is not a domain of the document.")))?;
+    let is_numeric = own.starts_with('[') || own.bytes().all(|b| b == b'.' || b.is_ascii_digit());
+    let is_within = own
+        .strip_suffix(&host)
+        .is_some_and(|rest| rest.ends_with('.'))
+        && !is_numeric
+        && url::public_suffix(&own).len() < host.len();
+    if host != own && !is_within {
+        return Err(fail(&format!("'{text}' is not a domain of the document.")));
+    }
+    if !scope.window().is_keyed.get() {
+        scope.origin.borrow_mut().domain = Some(host.into());
+    }
+    Ok(())
 }
 
 impl Web {

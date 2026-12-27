@@ -156,17 +156,3 @@ pub fn click(web: &Web, node: NodeRef) {
         event::dispatch_to(web, event::Target::Node(node), made, None);
     });
 }
-
-impl Web {
-    /// Goes where a link leads.
-    fn follow_link(&self, node: NodeRef) {
-        let href = node.as_element().and_then(|link| {
-            let href = link.attribute(name::href)?;
-            Some(href.to_string())
-        });
-        let url = href.and_then(|href| self.resolve_url(node.owner(), &href));
-        if let (Some(url), Some(global)) = (url, self.global_for(node.owner())) {
-            self.go(global, url);
-        }
-    }
-}

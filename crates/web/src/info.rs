@@ -44,6 +44,8 @@ pub struct ElementInfo {
     /// Whether a box is checked or an option selected once it is not as the
     /// attribute says.
     pub checked: Cell<Option<bool>>,
+    /// The number of the last time a form was sent.
+    pub sending: Cell<u32>,
     /// Whether the user or a program changed that.
     pub is_dirty: Cell<bool>,
     /// Whether a box is neither checked nor unchecked.

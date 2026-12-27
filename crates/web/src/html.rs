@@ -795,7 +795,7 @@ fn get_own_text(web: &Web, this: Obj, _: &[Value]) -> Result {
 }
 
 /// Replaces the content of an element by text.
-fn set_all_text(web: &Web, this: Obj, args: &[Value]) -> Result {
+pub fn set_all_text(web: &Web, this: Obj, args: &[Value]) -> Result {
     crate::node::set_text(web, web.node(this), &web.string(args[0]));
     Ok(Value::UNDEFINED)
 }

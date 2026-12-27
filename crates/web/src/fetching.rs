@@ -643,6 +643,19 @@ impl Web {
         ticket
     }
 
+    /// Hands over an answer that is there already as if it was fetched.
+    pub fn answer(
+        &self,
+        held: Vec<AnyGc>,
+        outcome: Outcome,
+        work: impl FnOnce(&Web, &[AnyGc], Outcome) + 'static,
+    ) -> u32 {
+        let request = Request::get(crate::document::blank(), "document");
+        let ticket = self.start(request, held, Box::new(work), false);
+        self.queue_task(Vec::new(), move |web, _| web.finish(ticket, outcome));
+        ticket
+    }
+
     /// Asks for something and waits for it.
     pub fn fetch_now(&self, request: Request) -> Outcome {
         let result = std::rc::Rc::new(std::cell::RefCell::new(None));

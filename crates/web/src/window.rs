@@ -2,19 +2,21 @@
 
 use crate::bind::{Class, both, call};
 use crate::custom::Registry;
-use crate::document::{self, Ready, blank, document_of, info};
+use crate::document::{blank, document_of, info};
 use crate::exotic::Rules;
-use crate::fetching::Request;
 use crate::idl::Interface;
+use crate::navigation::{How, Place, Source};
 use crate::object::Platform;
 use crate::origin::Origin;
 use crate::web::{WINDOW, Web};
 use dom::{Mode, NodeRef, Tree, name};
 use gc::{Gc, List, Marker, Trace};
 use js::object::{Obj, Object};
+use js::shape::Attributes;
 use js::value::{Kind as ValueKind, Result, Value};
-use js::vm::{OuterData, Realm};
+use js::vm::{Descriptor, OuterData, Realm};
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::time::Duration;
 use url::{Part, Url};
 
@@ -30,12 +32,18 @@ pub struct Window {
     pub parent: Cell<Option<Obj>>,
     /// The element it is shown in.
     pub frame: Cell<Option<NodeRef>>,
-    /// The window that opened it.
+    /// The object that stands for the window that opened it.
     pub opener: Cell<Option<Obj>>,
     /// Its name.
     pub name: RefCell<String>,
     /// Whether it is gone.
     pub is_closed: Cell<bool>,
+    /// Where it is shown.
+    pub place: Rc<Place>,
+    /// What a program keeps with the shown entry of the history.
+    pub state: Cell<Value>,
+    /// Whether it shares nothing with other origins of its site.
+    pub is_keyed: Cell<bool>,
 }
 
 unsafe impl Trace for Window {
@@ -46,12 +54,13 @@ unsafe impl Trace for Window {
         self.parent.trace(marker);
         self.frame.trace(marker);
         self.opener.trace(marker);
+        self.state.trace(marker);
     }
 }
 
 impl Window {
     /// Makes the data of a window without a document.
-    fn new() -> Window {
+    fn new(place: Rc<Place>) -> Window {
         Window {
             document: Cell::new(None),
             event: Cell::new(Value::UNDEFINED),
@@ -61,6 +70,9 @@ impl Window {
             opener: Cell::new(None),
             name: RefCell::default(),
             is_closed: Cell::new(false),
+            place,
+            state: Cell::new(Value::NULL),
+            is_keyed: Cell::new(false),
         }
     }
 
@@ -141,13 +153,19 @@ impl Web {
     }
 
     /// Makes a window with an empty document.
-    pub fn new_window(&self, parent: Option<Obj>, frame: Option<NodeRef>) -> Obj {
-        let global = self.new_scope(WINDOW, Some(Window::new()), None);
+    pub fn new_window(
+        &self,
+        parent: Option<Obj>,
+        frame: Option<NodeRef>,
+        source: Option<&Source>,
+        place: Rc<Place>,
+    ) -> Obj {
+        let global = self.new_scope(WINDOW, Some(Window::new(place)), None);
         let outer = self.new_outer(global);
-        self.set_up_window(global, outer, blank(), parent, frame);
         let window = self.scope_of(global).expect("just made").window();
         window.parent.set(parent);
         window.frame.set(frame);
+        self.set_up_window(global, outer, blank(), source, false);
         global
     }
 
@@ -157,20 +175,20 @@ impl Web {
         global: Obj,
         outer: Obj,
         url: Url,
-        near: Option<Obj>,
-        frame: Option<NodeRef>,
+        source: Option<&Source>,
+        is_broken: bool,
     ) {
         let scope = self.scope_of(global).expect("the object is a window");
         scope.realm().outer.set(Some(outer));
         if let Some(head) = crate::object::head(&global) {
             head.rules.set(Some(&FRAMES));
         }
-        let near = near.and_then(|near| self.scope_of(near));
         let is_secure = ["https", "wss", "file", "data"].contains(&url.scheme())
             || ["localhost", "127.0.0.1", "[::1]"].contains(&url.hostname().as_str())
             || url.hostname().ends_with(".localhost")
-            || url.scheme() == "about" && near.is_none_or(|near| near.is_secure.get());
+            || url.scheme() == "about" && source.is_none_or(|source| source.is_secure);
         scope.is_secure.set(is_secure);
+        let frame = scope.window().frame.get();
         let is_apart = frame.is_some_and(|frame| {
             let allowed = crate::form::attribute(frame, name::sandbox);
             allowed.is_some_and(|allowed| {
@@ -179,15 +197,17 @@ impl Web {
                     .any(|word| word.eq_ignore_ascii_case("allow-same-origin"))
             })
         });
-        *scope.origin.borrow_mut() = if is_apart {
+        *scope.origin.borrow_mut() = if is_apart || is_broken {
             Origin::opaque()
         } else {
             let own = Origin::of(&url);
-            own.or_else(|| Some(near?.origin.borrow().clone()))
+            own.or_else(|| source.map(|source| source.origin.clone()))
                 .unwrap_or_default()
         };
         let document = self.new_document(Mode::Html, url, "text/html");
-        info(document).expect("just made").global.set(Some(global));
+        let own = info(document).expect("just made");
+        own.global.set(Some(global));
+        *own.fallback.borrow_mut() = source.map(|source| source.base.clone());
         scope.window().document.set(Some(document));
         scope.set_document(document);
         self.in_realm(scope.realm(), || self.add_unforgeable(global, WINDOW));
@@ -195,22 +215,22 @@ impl Web {
 
     /// Replaces what a window shows. Returns the new global object and
     /// document.
-    pub fn navigate_window(&self, old: Obj, url: Url) -> (Obj, NodeRef) {
+    pub fn navigate_window(
+        &self,
+        old: Obj,
+        url: Url,
+        source: Option<&Source>,
+        is_broken: bool,
+    ) -> (Obj, NodeRef) {
         let before = self.scope_of(old).expect("the object is a window");
         let outer = before.realm().outer.get();
         self.destroy_window(old);
-        let global = self.new_scope(WINDOW, Some(Window::new()), None);
+        let window = Window::new(Rc::clone(&before.window().place));
+        let global = self.new_scope(WINDOW, Some(window), None);
         let outer = outer.unwrap_or_else(|| self.new_outer(global));
         if let Some(data) = outer.data::<OuterData>() {
             data.global.set(global);
         }
-        let near = before
-            .window()
-            .frame
-            .get()
-            .and_then(|frame| self.global_for(frame.owner()));
-        let near = near.or_else(|| before.window().opener.get());
-        self.set_up_window(global, outer, url, near, before.window().frame.get());
         let (from, to) = (
             before.window(),
             self.scope_of(global).expect("just made").window(),
@@ -219,6 +239,7 @@ impl Web {
         to.frame.set(from.frame.get());
         to.opener.set(from.opener.get());
         *to.name.borrow_mut() = from.name.borrow().clone();
+        self.set_up_window(global, outer, url, source, is_broken);
         from.is_closed.set(true);
         if let Some(frame) = to.frame.get() {
             self.info(frame).window.set(Some(global));
@@ -246,6 +267,10 @@ impl Web {
             info.ordered.borrow_mut().clear();
         }
         window.is_closed.set(true);
+        self.roots
+            .globals
+            .borrow_mut()
+            .retain(|known| *known != global);
         self.roots.tasks.drop_for(global);
         self.drop_ports(global);
         self.stop_workers(Some(global));
@@ -268,137 +293,14 @@ impl Web {
             .collect()
     }
 
-    /// Loads the content of a frame.
-    pub fn load_frame(&self, node: NodeRef) {
-        let Some(parent) = self.global_for(node.owner()) else {
-            return;
-        };
-        let info = self.info(node);
-        let is_new = info.window.get().is_none();
-        let global = match info.window.get() {
-            Some(global) => global,
-            None => {
-                let global = self.new_window(Some(parent), Some(node));
-                info.window.set(Some(global));
-                self.fill_blank(global);
-                global
-            }
-        };
-        let element = node.as_element().expect("frames are elements");
-        let read = |local| element.attribute(local).map(|value| value.to_string());
-        if let Some(name) = read(name::name) {
-            let scope = self.scope_of(global).expect("the object is a window");
-            *scope.window().name.borrow_mut() = name;
-        }
-        if let Some(source) = read(name::srcdoc) {
-            let url = Url::parse("about:srcdoc", None).expect("the address is valid");
-            self.hold_load(node.owner());
-            self.queue_task(vec![node.erase()], move |web, held| {
-                let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
-                web.show_in_frame(node, url, &source, "text/html");
-            });
-            return;
-        }
-        let src = read(name::src).filter(|src| !src.is_empty());
-        let url = src.and_then(|src| self.resolve_url(node.owner(), &src));
-        let Some(url) = url.filter(|url| url.scheme() != "about") else {
-            if is_new {
-                crate::event::fire_at(self, node, "load", 0);
-            }
-            return;
-        };
-        self.navigate_frame(node, url);
-    }
-
-    /// Loads an address into a frame.
-    pub fn navigate_frame(&self, node: NodeRef, url: Url) {
-        let mut request = self.request(node.owner(), url, "iframe");
-        request.mode = crate::fetching::Mode::Navigate;
-        self.request_frame(node, request);
-    }
-
-    /// Returns the window with a name.
-    pub fn window_named(&self, name: &str) -> Option<Obj> {
-        let globals = self.roots.globals.borrow();
-        let mut globals = globals.iter().copied();
-        globals.find(|global| {
-            let scope = self.scope_of(*global);
-            let window = scope.and_then(|scope| scope.window.as_ref());
-            window.is_some_and(|window| *window.name.borrow() == name)
-        })
-    }
-
-    /// Takes a window to what a request returns.
-    pub fn go_with(&self, global: Obj, request: Request) {
-        match window(self, global).frame.get() {
-            Some(frame) => self.request_frame(frame, request),
-            None => self.client.submit(request),
-        }
-    }
-
-    /// Loads what a request returns into a frame.
-    fn request_frame(&self, node: NodeRef, request: Request) {
-        let url = request.url.clone();
-        if url.scheme() == "javascript" {
-            return;
-        }
-        let ticket = self.info(node).ticket.get();
-        self.stop_fetch(ticket);
-        self.hold_load(node.owner());
-        let ticket = self.fetch(request, vec![node.erase()], move |web, held, outcome| {
-            let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
-            match outcome {
-                Ok(response) => {
-                    let mut shown = response.url.clone();
-                    if shown.fragment().is_none() {
-                        shown.set_raw_fragment(url.fragment().map(str::to_owned));
-                    }
-                    let kind = response
-                        .header("content-type")
-                        .unwrap_or("text/html")
-                        .to_owned();
-                    let text =
-                        crate::script::decode(&response.body, &kind, encoding::Encoding::UTF_8);
-                    web.show_in_frame(node, shown, &text, &kind);
-                }
-                Err(_) => web.show_in_frame(node, url, "", "text/html"),
-            }
-        });
-        self.info(node).ticket.set(ticket);
-    }
-
-    /// Shows a source in a frame.
-    fn show_in_frame(&self, node: NodeRef, url: Url, source: &str, kind: &str) {
-        let Some(global) = self.info(node).window.get() else {
-            self.release_load(node.owner());
-            return;
-        };
-        let (global, document) = self.navigate_window(global, url);
-        let _ = global;
-        self.load_source(document, source, kind);
-    }
-
     /// Gives an empty window the elements all documents have.
-    fn fill_blank(&self, global: Obj) {
+    pub fn fill_blank(&self, global: Obj) {
         let scope = self.scope_of(global).expect("the object is a window");
         let document = scope.window().document();
         let mut parser = html::Parser::new(document, html::Options::default());
         parser.finish();
         while !matches!(parser.run(&self.heap), html::Step::Done) {}
         document_of(document).quirks.set(dom::Quirks::Yes);
-    }
-
-    /// Forgets the window of a frame that was removed.
-    pub fn unload_frame(&self, node: NodeRef) {
-        let info = self.info(node);
-        if let Some(global) = info.window.take() {
-            self.stop_fetch(info.ticket.get());
-            self.destroy_window(global);
-            self.roots
-                .globals
-                .borrow_mut()
-                .retain(|known| *known != global);
-        }
     }
 
     /// Keeps a document from being complete.
@@ -414,45 +316,6 @@ impl Web {
             info.blockers.set(info.blockers.get().saturating_sub(1));
             self.finish_load(document);
         }
-    }
-
-    /// Completes a document if nothing is missing.
-    pub fn finish_load(&self, document: NodeRef) {
-        let Some(info) = info(document) else { return };
-        if info.ready.get() != Ready::Interactive || info.blockers.get() > 0 {
-            return;
-        }
-        info.blockers.set(1);
-        self.queue_task(vec![document.erase()], |web, held| {
-            let document: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
-            let info = document::info(document).expect("the document has data");
-            info.blockers.set(info.blockers.get() - 1);
-            if info.blockers.get() > 0 {
-                return;
-            }
-            let Some(global) = info.global.get() else {
-                return;
-            };
-            let scope = web.scope_of(global).expect("the object is a window");
-            if scope.window().is_closed.get() {
-                return;
-            }
-            web.set_ready(document, Ready::Complete);
-            web.in_realm(scope.realm(), || {
-                let made = crate::event::new_event(web, crate::event::EVENT, "load", 0, &[]);
-                let target = crate::event::Target::Object(global);
-                let named = crate::event::Target::Node(document);
-                crate::event::dispatch_to(web, target, made, Some(named));
-                let interface = Interface::named("PageTransitionEvent");
-                let fields = [("persisted", Value::FALSE)];
-                let shown = crate::event::new_event(web, interface, "pageshow", 0, &fields);
-                crate::event::dispatch_to(web, target, shown, Some(named));
-            });
-            if let Some(frame) = scope.window().frame.get() {
-                crate::event::fire_at(web, frame, "load", 0);
-                web.release_load(frame.owner());
-            }
-        });
     }
 
     /// Returns the realm of a window.
@@ -553,48 +416,16 @@ fn location(web: &Web, this: Obj) -> Url {
     info(scope.document()).map_or_else(blank, |info| info.url.borrow().clone())
 }
 
-impl Web {
-    /// Takes a window to another address.
-    pub fn go(&self, global: Obj, url: Url) {
-        go(self, global, url);
-    }
-}
-
-/// Goes to another address.
+/// Takes a window to another address for the running program.
 fn go(web: &Web, global: Obj, url: Url) {
-    let document = window(web, global).document();
-    let own = info(document).expect("the document has data");
-    let old = own.url.borrow().clone();
-    if url.fragment().is_some() && url.without_fragment() == old.without_fragment() {
-        *own.url.borrow_mut() = url.clone();
-        if old == url {
-            return;
-        }
-        let target = url.fragment().and_then(|name| {
-            let decoded =
-                String::from_utf8_lossy(&url::percent_decode(name.as_bytes())).into_owned();
-            crate::text::by_id(document, name).or_else(|| crate::text::by_id(document, &decoded))
-        });
-        own.target.set(target);
-        web.queue_task(vec![global.erase()], move |web, held| {
-            let global: Obj = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
-            let realm = web.realm_of_window(global);
-            web.in_realm(realm, || {
-                let fields = [
-                    ("oldURL", web.text(&old.to_string())),
-                    ("newURL", web.text(&url.to_string())),
-                ];
-                let interface = Interface::named("HashChangeEvent");
-                let made = crate::event::new_event(web, interface, "hashchange", 0, &fields);
-                crate::event::dispatch(web, global, made);
-            });
-        });
-        return;
-    }
-    match window(web, global).frame.get() {
-        Some(frame) => web.navigate_frame(frame, url),
-        None => web.client.navigate(url),
-    }
+    let from = web.running_realm().unwrap_or_else(|| web.realm()).global;
+    let is_over = info(window(web, global).document()).is_some_and(|info| info.is_over.get());
+    web.go(
+        global,
+        from,
+        url,
+        if is_over { How::Push } else { How::Replace },
+    );
 }
 
 /// Changes a part of the address.
@@ -680,44 +511,51 @@ pub const CLASSES: &[Class] = &[
             call("document", |web, this, _| {
                 Ok(web.wrap(window(web, this).document()))
             }),
-            both(
-                "location",
-                |web, this, _| {
-                    web.kept(this, "location", || {
-                        web.in_realm(web.realm_of_window(this), || {
-                            let made = crate::origin::LocationData(this);
-                            let made = web.new_platform(crate::origin::LOCATION, made);
-                            web.add_unforgeable(made, crate::origin::LOCATION);
-                            Ok(web.new_outer(made))
-                        })
+            call("location", |web, this, _| {
+                web.kept(this, "location", || {
+                    web.in_realm(web.realm_of_window(this), || {
+                        let made = crate::origin::LocationData(this);
+                        let made = web.new_platform(crate::origin::LOCATION, made);
+                        web.add_unforgeable(made, crate::origin::LOCATION);
+                        Ok(web.new_outer(made))
                     })
-                },
-                |web, this, args| {
-                    let text = web.to_str(args[0])?;
-                    go(web, this, read_url(web, text.into())?);
-                    Ok(Value::UNDEFINED)
-                },
-            ),
+                })
+            }),
             call("parent", |web, this, _| {
-                Ok(web.outer_of(window(web, this).parent.get().unwrap_or(this)))
+                let own = window(web, this);
+                if own.is_closed.get() {
+                    return Ok(Value::NULL);
+                }
+                Ok(web.outer_of(own.parent.get().unwrap_or(this)))
             }),
             call("top", |web, this, _| {
+                if window(web, this).is_closed.get() {
+                    return Ok(Value::NULL);
+                }
                 let up = |at: &Obj| window(web, *at).parent.get();
                 let top = std::iter::successors(Some(this), up).last();
                 Ok(web.outer_of(top.unwrap_or(this)))
             }),
             call("frameElement", |web, this, _| {
-                Ok(web.wrap_or_null(window(web, this).frame.get()))
+                let own = window(web, this);
+                let near = own.parent.get();
+                let near = near.filter(|_| !own.is_closed.get());
+                let near = near.filter(|parent| web.is_near(*parent, this));
+                Ok(web.wrap_or_null(near.and(own.frame.get())))
             }),
             both(
                 "opener",
                 |web, this, _| {
-                    let opener = window(web, this).opener.get();
-                    Ok(opener.map_or(Value::NULL, |opener| web.outer_of(opener)))
+                    let own = window(web, this);
+                    let opener = own.opener.get().filter(|_| !own.is_closed.get());
+                    Ok(opener.map_or(Value::NULL, Into::into))
                 },
                 |web, this, args| {
                     if args[0].is_null() {
                         window(web, this).opener.set(None);
+                    } else {
+                        let own = Descriptor::data(args[0], Attributes::ALL);
+                        web.define(this, web.key("opener"), own)?;
                     }
                     Ok(Value::UNDEFINED)
                 },
@@ -733,11 +571,6 @@ pub const CLASSES: &[Class] = &[
             call("length", |web, this, _| {
                 Ok((web.frames(window(web, this).document()).len() as u32).into())
             }),
-            call("closed", |web, this, _| {
-                Ok(window(web, this).is_closed.get().into())
-            }),
-            call("close", |_, _, _| Ok(Value::UNDEFINED)),
-            call("stop", |_, _, _| Ok(Value::UNDEFINED)),
             call("focus", |_, _, _| Ok(Value::UNDEFINED)),
             call("blur", |_, _, _| Ok(Value::UNDEFINED)),
             call("event", |web, this, _| Ok(window(web, this).event.get())),
@@ -908,17 +741,28 @@ pub const CLASSES: &[Class] = &[
                 Ok(Value::UNDEFINED)
             }),
             call("replace", |web, this, args| {
-                go(web, owner(this), read_url(web, args[0])?);
+                let url = read_url(web, args[0])?;
+                let from = web.running_realm().unwrap_or_else(|| web.realm()).global;
+                web.go(owner(this), from, url, How::Replace);
                 Ok(Value::UNDEFINED)
             }),
             call("reload", |web, this, _| {
-                let url = location(web, this);
-                let global = owner(this);
-                match window(web, global).frame.get() {
-                    Some(frame) => web.navigate_frame(frame, url),
-                    None => web.client.navigate(url),
-                }
+                web.reload(owner(this));
                 Ok(Value::UNDEFINED)
+            }),
+            call("ancestorOrigins", |web, this, _| {
+                let global = owner(this);
+                if window(web, global).is_closed.get() {
+                    return Ok(crate::dialog::new_texts(web, Vec::new()).into());
+                }
+                web.kept(global, "ancestorOrigins", || {
+                    let up = |at: &Obj| window(web, *at).parent.get();
+                    let above = std::iter::successors(up(&global), up);
+                    let list = above.map(|above| web.origin_of(above)).collect();
+                    web.in_realm(web.realm_of_window(global), || {
+                        Ok(crate::dialog::new_texts(web, list))
+                    })
+                })
             }),
             call("toString", |web, this, _| {
                 Ok(web.text(&location(web, this).to_string()))

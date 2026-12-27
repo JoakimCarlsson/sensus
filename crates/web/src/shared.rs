@@ -149,6 +149,8 @@ pub struct Shared {
     pub channels: Mutex<Vec<Listener>>,
     /// The shared workers.
     pub workers: Mutex<Vec<SharedWorker>>,
+    /// What pages stored for good, by origin.
+    pub areas: Mutex<crate::storage::Areas>,
 }
 
 impl Web {

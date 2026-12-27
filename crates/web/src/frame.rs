@@ -1,0 +1,179 @@
+//! What happens before each picture of the page, and when there is nothing else
+//! to do.
+
+use crate::bind::{Class, call};
+use crate::idl::Interface;
+use crate::object::data;
+use crate::web::Web;
+use gc::{Gc, Marker, Trace};
+use js::object::Obj;
+use js::value::Value;
+use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
+
+/// How many pictures there are in a second.
+const RATE: u64 = 60;
+/// How long a program may work when there is nothing else to do.
+const IDLE: Duration = Duration::from_millis(50);
+
+/// The functions of a global object that wait for the next picture.
+#[derive(Default)]
+pub struct Callbacks {
+    /// The number of the last one.
+    last: Cell<u32>,
+    /// Those that wait.
+    waiting: RefCell<Vec<(u32, Value)>>,
+    /// Those that run now.
+    running: RefCell<Vec<(u32, Value)>>,
+}
+
+unsafe impl Trace for Callbacks {
+    fn trace(&self, marker: &mut Marker) {
+        for (_, function) in self.waiting.borrow().iter().chain(&*self.running.borrow()) {
+            function.trace(marker);
+        }
+    }
+}
+
+/// The data of an object that tells a program how long it may work.
+struct DeadlineData {
+    /// When it should end.
+    end: Instant,
+    /// Whether it runs because it waited for long enough.
+    is_late: bool,
+}
+
+unsafe impl Trace for DeadlineData {
+    fn trace(&self, _: &mut Marker) {}
+}
+
+impl Web {
+    /// Makes sure that there is a next picture.
+    pub fn want_frame(&self) {
+        if self.is_frame_due.replace(true) {
+            return;
+        }
+        let step = 1_000_000_000 / RATE;
+        let passed = self.started.elapsed().as_nanos() as u64;
+        let wait = Duration::from_nanos(step - passed % step);
+        self.queue_timer(wait, 0, Vec::new(), |web, _| {
+            web.is_frame_due.set(false);
+            web.run_frame();
+        });
+    }
+
+    /// Does what happens before each picture.
+    pub fn run_frame(&self) {
+        let globals = self.roots.globals.borrow().clone();
+        for global in globals {
+            let Some(scope) = self.scope_of(global) else {
+                continue;
+            };
+            let calls = &scope.callbacks;
+            let waiting = std::mem::take(&mut *calls.waiting.borrow_mut());
+            if waiting.is_empty() {
+                continue;
+            }
+            *calls.running.borrow_mut() = waiting;
+            let now = self.in_realm(scope.realm(), || self.now());
+            loop {
+                let next = {
+                    let mut running = calls.running.borrow_mut();
+                    if running.is_empty() {
+                        break;
+                    }
+                    running.remove(0).1
+                };
+                self.enter(scope.realm(), || {
+                    self.call_object(next, "", Value::UNDEFINED, &[now.into()])
+                });
+            }
+        }
+    }
+}
+
+/// Runs a function when there is nothing else to do.
+fn queue_idle(web: &Web, this: Obj, function: Value, timeout: f64) -> u32 {
+    let holder = web.new_array(&[function]);
+    let since = Instant::now();
+    web.queue_timer(
+        Duration::from_millis(1),
+        0,
+        vec![this.erase(), holder.erase()],
+        move |web, held| {
+            let this: Obj = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
+            let holder: Obj = unsafe { Gc::from_ptr(held[1].as_ptr().cast()) };
+            let Some(scope) = web.scope_of(this) else {
+                return;
+            };
+            web.enter(scope.realm(), || {
+                let now = Instant::now();
+                let end = web.next_task().map_or(IDLE, |wait| wait.min(IDLE));
+                let is_late = timeout > 0.0
+                    && (now - since).as_secs_f64() * 1000.0 >= timeout
+                    && end.is_zero();
+                let made = DeadlineData {
+                    end: now + end,
+                    is_late,
+                };
+                let deadline = web.new_platform(Interface::named("IdleDeadline"), made);
+                let function = holder.dense()[0];
+                web.call_object(function, "", Value::UNDEFINED, &[deadline.into()])
+            });
+        },
+    )
+}
+
+/// The members.
+pub const CLASSES: &[Class] = &[
+    (
+        "Window DedicatedWorkerGlobalScope",
+        &[
+            call("requestAnimationFrame", |web, this, args| {
+                let scope = web.scope_of(this).expect("the interface was checked");
+                let calls = &scope.callbacks;
+                let number = calls.last.get() + 1;
+                calls.last.set(number);
+                calls.waiting.borrow_mut().push((number, args[0]));
+                web.want_frame();
+                Ok(number.into())
+            }),
+            call("cancelAnimationFrame", |web, this, args| {
+                let scope = web.scope_of(this).expect("the interface was checked");
+                let number = args[0].as_number().unwrap_or(0.0) as u32;
+                let calls = &scope.callbacks;
+                for list in [&calls.waiting, &calls.running] {
+                    list.borrow_mut().retain(|(known, _)| *known != number);
+                }
+                Ok(Value::UNDEFINED)
+            }),
+        ],
+    ),
+    (
+        "Window",
+        &[
+            call("requestIdleCallback", |web, this, args| {
+                let timeout = web.field(args[1], "timeout").as_number();
+                Ok(queue_idle(web, this, args[0], timeout.unwrap_or(0.0)).into())
+            }),
+            call("cancelIdleCallback", |web, _, args| {
+                web.stop_timer(args[0].as_number().unwrap_or(0.0) as u32);
+                Ok(Value::UNDEFINED)
+            }),
+        ],
+    ),
+    (
+        "IdleDeadline",
+        &[
+            call("timeRemaining", |_, this, _| {
+                let own = data::<DeadlineData>(&this).expect("the interface was checked");
+                let left = own.end.saturating_duration_since(Instant::now());
+                Ok((left.as_secs_f64() * 1000.0).into())
+            }),
+            call("didTimeout", |_, this, _| {
+                let own = data::<DeadlineData>(&this).expect("the interface was checked");
+                Ok(own.is_late.into())
+            }),
+        ],
+    ),
+];

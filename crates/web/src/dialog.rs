@@ -1,0 +1,152 @@
+//! Questions a page asks the user, random numbers and lists of texts.
+
+use crate::bind::{Class, call};
+use crate::exotic::Rules;
+use crate::idl::Interface;
+use crate::object::data;
+use crate::web::Web;
+use gc::{Marker, Trace};
+use js::buffer::BufferData;
+use js::object::Obj;
+use js::value::{Kind, Result, Value};
+
+/// A question of a page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Question {
+    /// It only tells something.
+    Alert,
+    /// It wants a yes or no.
+    Confirm,
+    /// It wants a text.
+    Prompt,
+    /// It asks whether it can be left.
+    Leave,
+}
+
+/// Asks the user something. Returns the answer, or nothing for no.
+fn ask(web: &Web, kind: Question, text: &str, given: &str) -> Option<String> {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    web.client.ask(kind, &text, given)
+}
+
+/// The data of a list of texts.
+struct TextsData(Vec<String>);
+
+unsafe impl Trace for TextsData {
+    fn trace(&self, _: &mut Marker) {}
+}
+
+/// Returns the texts of a list.
+fn texts(object: &Obj) -> &[String] {
+    &data::<TextsData>(object)
+        .expect("the interface was checked")
+        .0
+}
+
+/// The properties of a list of texts.
+static TEXTS: Rules = Rules {
+    item: Some(|web, object, index| {
+        let text = texts(&object).get(index as usize)?;
+        Some(web.text(text))
+    }),
+    count: Some(|_, object| texts(&object).len() as u32),
+    ..Rules::NONE
+};
+
+/// Makes a list of texts.
+pub fn new_texts(web: &Web, list: Vec<String>) -> Obj {
+    web.new_exotic(Interface::named("DOMStringList"), &TEXTS, TextsData(list))
+}
+
+/// Fills an array with random bytes.
+fn fill(web: &Web, _: Obj, args: &[Value]) -> Result {
+    let object = args[0].as_object().expect("the argument was converted");
+    let is_whole = object.kind() == Kind::TypedArray
+        && object
+            .data::<js::buffer::ViewData>()
+            .is_some_and(|view| !view.element.name().starts_with("Float"));
+    if !is_whole {
+        let message = "The array must hold integers.";
+        return Err(web.fail_dom("TypeMismatchError", message));
+    }
+    let Some((buffer, start, count)) = web.bytes_of(args[0]) else {
+        return Ok(args[0]);
+    };
+    if count > 65_536 {
+        let message = format!("The array has {count} bytes, more than the 65536 allowed.");
+        return Err(web.throw(crate::error::new_quota_error(web, &message).into()));
+    }
+    let mut bytes = vec![0; count];
+    crate::random::fill(&mut bytes);
+    if let Some(memory) = buffer
+        .data::<BufferData>()
+        .filter(|memory| memory.len() >= start + count)
+    {
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), memory.start().add(start), count);
+        }
+    }
+    Ok(args[0])
+}
+
+/// The members.
+pub const CLASSES: &[Class] = &[
+    (
+        "Window",
+        &[
+            call("alert", |web, _, args| {
+                let text = args
+                    .first()
+                    .map_or_else(String::new, |text| web.string(*text));
+                ask(web, Question::Alert, &text, "");
+                Ok(Value::UNDEFINED)
+            }),
+            call("confirm", |web, _, args| {
+                let answer = ask(web, Question::Confirm, &web.string(args[0]), "");
+                Ok(answer.is_some().into())
+            }),
+            call("prompt", |web, _, args| {
+                let given = web.string(args[1]);
+                let answer = ask(web, Question::Prompt, &web.string(args[0]), &given);
+                Ok(web.optional(answer.as_deref()))
+            }),
+            call("print", |_, _, _| Ok(Value::UNDEFINED)),
+        ],
+    ),
+    (
+        "Window WorkerGlobalScope",
+        &[call("crypto", |web, this, _| {
+            web.kept(this, "crypto", || {
+                let scope = web.scope_of(this).expect("the interface was checked");
+                web.in_realm(scope.realm(), || {
+                    Ok(web.new_platform(Interface::named("Crypto"), ()))
+                })
+            })
+        })],
+    ),
+    (
+        "Crypto",
+        &[
+            call("getRandomValues", fill),
+            call("randomUUID", |web, _, _| {
+                Ok(web.text(&crate::random::uuid()))
+            }),
+        ],
+    ),
+    (
+        "DOMStringList",
+        &[
+            call(
+                "length",
+                |_, this, _| Ok((texts(&this).len() as u32).into()),
+            ),
+            call("item", |web, this, args| {
+                let index = args[0].as_number().unwrap_or(0.0) as usize;
+                Ok(web.optional(texts(&this).get(index).map(String::as_str)))
+            }),
+            call("contains", |web, this, args| {
+                Ok(texts(&this).contains(&web.string(args[0])).into())
+            }),
+        ],
+    ),
+];

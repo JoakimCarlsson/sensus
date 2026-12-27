@@ -436,16 +436,9 @@ fn put_handler(web: &Web, owner: Obj, kind: Key, callback: Value) {
         once: false,
         passive: None,
         is_handler: true,
-        number: next_number(web),
+        number: web.next_number(),
     };
     extras.listeners.push(listener);
-}
-
-/// Returns a number no listener has.
-fn next_number(web: &Web) -> u32 {
-    let number = web.next_number.get();
-    web.next_number.set(number + 1);
-    number
 }
 
 /// Notes the handlers in attributes of an element, once.
@@ -568,7 +561,7 @@ fn add_listener(web: &Web, this: Obj, args: &[Value]) -> Result {
     if extras.listeners.iter().any(is_same) {
         return Ok(Value::UNDEFINED);
     }
-    listener.number = next_number(web);
+    listener.number = web.next_number();
     extras.listeners.push(listener);
     drop(extras);
     if let Some(signal) = signal.as_object() {

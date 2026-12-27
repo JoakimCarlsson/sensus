@@ -4,6 +4,7 @@
 pub mod abort;
 pub mod activation;
 pub mod address;
+pub mod attributes;
 pub mod bind;
 pub mod clone;
 pub mod coding;
@@ -11,6 +12,7 @@ pub mod collection;
 pub mod control;
 pub mod convert;
 pub mod custom;
+pub mod dialog;
 pub mod document;
 pub mod element;
 pub mod error;
@@ -20,6 +22,7 @@ pub mod fetching;
 pub mod files;
 pub mod form;
 pub mod formdata;
+pub mod frame;
 pub mod html;
 pub mod http;
 pub mod idl;
@@ -28,6 +31,7 @@ pub mod integrity;
 pub mod iterate;
 pub mod lifecycle;
 pub mod mime;
+pub mod navigation;
 pub mod node;
 pub mod object;
 pub mod observer;
@@ -41,10 +45,12 @@ pub mod select;
 pub mod shadow;
 pub mod shared;
 pub mod state;
+pub mod storage;
 pub mod streams;
 pub mod table;
 pub mod task;
 pub mod text;
+pub mod timing;
 pub mod tokens;
 pub mod tree;
 pub mod web;
@@ -62,6 +68,13 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     document::CLASSES,
     event::CLASSES,
     window::CLASSES,
+    navigation::CLASSES,
+    storage::CLASSES,
+    frame::CLASSES,
+    timing::CLASSES,
+    attributes::CLASSES,
+    dialog::CLASSES,
+    origin::CLASSES,
     text::CLASSES,
     collection::CLASSES,
     tokens::CLASSES,

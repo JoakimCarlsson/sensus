@@ -640,7 +640,9 @@ impl Web {
         if !flags.readonly() && (flags.reflects() || flags.reflects_setter()) {
             set = set.or(Some(reflect::SET));
         }
-        if flags.replaceable() || flags.forwards() || flags.lenient_setter() {
+        if flags.forwards() {
+            set = Some(0);
+        } else if flags.replaceable() || flags.lenient_setter() {
             set = set.or(Some(0));
         }
         (get, set)

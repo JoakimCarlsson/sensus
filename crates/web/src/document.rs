@@ -81,6 +81,18 @@ pub struct DocumentInfo {
     pub no_write: Cell<u32>,
     /// Whether `document.designMode` is on.
     pub is_editable: Cell<bool>,
+    /// Tells it from others in the history.
+    pub number: Cell<u32>,
+    /// How many frames it had so far.
+    pub children: Cell<u32>,
+    /// Whether its window was told that it is complete.
+    pub is_over: Cell<bool>,
+    /// Whether it is not shown anymore.
+    pub is_hidden: Cell<bool>,
+    /// The status the server answered with.
+    pub status: Cell<u16>,
+    /// What addresses are relative to if its own does not help.
+    pub fallback: RefCell<Option<Url>>,
 }
 
 unsafe impl Trace for DocumentInfo {
@@ -151,6 +163,12 @@ impl Web {
             modified: RefCell::default(),
             no_write: Cell::new(0),
             is_editable: Cell::new(false),
+            number: Cell::new(self.next_number()),
+            children: Cell::new(0),
+            is_over: Cell::new(false),
+            is_hidden: Cell::new(false),
+            status: Cell::new(200),
+            fallback: RefCell::default(),
         };
         let made = self.heap.alloc(made);
         document_of(document).info.set(Some(made.erase()));
@@ -182,8 +200,7 @@ impl Web {
         }
         let own = info.url.borrow().clone();
         let fallback = if own.scheme() == "about" {
-            self.parent_document(document)
-                .map_or(own, |parent| self.base_url(parent))
+            info.fallback.borrow().clone().unwrap_or(own)
         } else {
             own
         };
@@ -202,13 +219,6 @@ impl Web {
         let url = href.unwrap_or(fallback);
         *info.base.borrow_mut() = Some((version, url.clone()));
         url
-    }
-
-    /// Returns the document around the frame a document is in.
-    fn parent_document(&self, document: NodeRef) -> Option<NodeRef> {
-        let scope = self.scope_of(self.global_for(document)?)?;
-        let frame = scope.window().frame.get()?;
-        Some(frame.owner())
     }
 
     /// Returns the address a text in a document stands for.
@@ -254,6 +264,14 @@ pub fn document_of(node: NodeRef) -> &'static Document {
 fn own_info(web: &Web, this: Obj) -> Gc<DocumentInfo> {
     let node = web.node(this);
     info(node).expect("documents programs see have such data")
+}
+
+/// Returns the window that still shows a document.
+fn shown_global(web: &Web, this: Obj) -> Option<Obj> {
+    let global = own_info(web, this).global.get()?;
+    let scope = web.scope_of(global)?;
+    let is_shown = scope.document() == web.node(this) && !scope.window().is_closed.get();
+    is_shown.then_some(global)
 }
 
 /// Returns the first element of a document.
@@ -834,7 +852,14 @@ pub const CLASSES: &[Class] = &[
             }),
             call("write", |web, this, args| write(web, this, args, "")),
             call("writeln", |web, this, args| write(web, this, args, "\n")),
-            call("open", |web, this, _| {
+            call("open", |web, this, args| {
+                if args.len() > 2 {
+                    let Some(global) = own_info(web, this).global.get() else {
+                        let message = "The document has no window.";
+                        return Err(web.fail_dom("InvalidAccessError", message));
+                    };
+                    return crate::navigation::open(web, global, args);
+                }
                 web.open_document(web.node(this));
                 Ok(this.into())
             }),
@@ -843,8 +868,25 @@ pub const CLASSES: &[Class] = &[
                 Ok(Value::UNDEFINED)
             }),
             call("hasFocus", |_, _, _| Ok(Value::TRUE)),
-            call("hidden", |_, _, _| Ok(Value::FALSE)),
-            call("visibilityState", |web, _, _| Ok(web.text("visible"))),
+            call("hidden", |web, this, _| {
+                Ok(own_info(web, this).is_hidden.get().into())
+            }),
+            call("visibilityState", |web, this, _| {
+                let is_hidden = own_info(web, this).is_hidden.get();
+                Ok(web.text(if is_hidden { "hidden" } else { "visible" }))
+            }),
+            call("location", |web, this, _| match shown_global(web, this) {
+                Some(global) => web.get_value(web.outer_of(global), web.key("location")),
+                None => Ok(Value::NULL),
+            }),
+            both(
+                "domain",
+                |web, this, _| Ok(web.text(&crate::origin::domain_of(web, web.node(this)))),
+                |web, this, args| {
+                    crate::origin::set_domain(web, web.node(this), &web.string(args[0]))?;
+                    Ok(Value::UNDEFINED)
+                },
+            ),
             call("referrer", |web, this, _| {
                 Ok(web.text(&own_info(web, this).referrer.borrow()))
             }),

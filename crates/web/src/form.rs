@@ -4,11 +4,14 @@ use crate::bind::{Class, both, call};
 use crate::collection::{self, Filter, elements_as};
 use crate::event::{self, flag};
 use crate::exotic::Rules;
+use crate::fetching::Request;
 use crate::idl::Interface;
 use crate::info::info;
+use crate::navigation::{How, Opening};
 use crate::node::root;
 use crate::web::Web;
 use dom::{Atom, Kind, NodeRef, Tree, name};
+use gc::Gc;
 use js::object::Obj;
 use js::value::Value;
 
@@ -319,10 +322,22 @@ impl Web {
         let Some(mut url) = self.resolve_url(form.owner(), &action) else {
             return;
         };
-        let target = read(name::target, name::formtarget).unwrap_or_default();
-        let named = self.window_named(&target).filter(|_| !target.is_empty());
-        let Some(global) = named.or_else(|| self.global_for(form.owner())) else {
+        let target = read(name::target, name::formtarget);
+        let target = target.unwrap_or_else(|| self.base_target(form.owner()));
+        let Some(from) = self.global_for(form.owner()) else {
             return;
+        };
+        let rel = attribute(form, name::rel).unwrap_or_default();
+        let has = |word: &str| {
+            let mut words = rel.split_ascii_whitespace();
+            words.any(|known| known.eq_ignore_ascii_case(word))
+        };
+        let is_quiet = has("noreferrer");
+        let is_new = target.eq_ignore_ascii_case("_blank");
+        let how = Opening {
+            is_apart: is_quiet || has("noopener") || is_new && !has("opener"),
+            is_quiet,
+            is_popup: false,
         };
         let entries = crate::formdata::entries_of(&data).expect("it was just made");
         let entries = entries.borrow();
@@ -334,8 +349,11 @@ impl Web {
             url::serialize_form(pairs, encoding::Encoding::UTF_8)
         };
         if !method.eq_ignore_ascii_case("post") {
-            url.set_raw_query(Some(query()));
-            self.go(global, url);
+            if url.scheme() != "javascript" {
+                url.set_raw_query(Some(query()));
+            }
+            let request = self.request_for(from, url, is_quiet);
+            self.queue_form(form, target, request, how);
             return;
         }
         let (kind, body) = if encoding.eq_ignore_ascii_case("multipart/form-data") {
@@ -353,12 +371,29 @@ impl Web {
             let kind = "application/x-www-form-urlencoded".to_owned();
             (kind, query().into_bytes())
         };
-        let mut request = self.request(form.owner(), url, "document");
-        request.mode = crate::fetching::Mode::Navigate;
+        let mut request = self.request_for(from, url, is_quiet);
         request.method = "POST".to_owned();
         request.headers.push(("Content-Type".to_owned(), kind));
         request.body = Some(body);
-        self.go_with(global, request);
+        self.queue_form(form, target, request, how);
+    }
+
+    /// Sends a form in a task, unless it is sent again before.
+    fn queue_form(&self, form: NodeRef, target: String, request: Request, how: Opening) {
+        let own = self.info(form);
+        let number = own.sending.get() + 1;
+        own.sending.set(number);
+        self.queue_task(vec![form.erase()], move |web, held| {
+            let form: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
+            if web.info(form).sending.get() == number
+                && let Some(from) = web.global_for(form.owner())
+            {
+                let is_over =
+                    crate::document::info(form.owner()).is_some_and(|info| info.is_over.get());
+                let step = if is_over { How::Push } else { How::Replace };
+                web.open_window(from, &target, Some(request), how, step);
+            }
+        });
     }
 }
 

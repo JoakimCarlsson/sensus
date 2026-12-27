@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use url::Url;
 use web::Web;
 use web::fetching::{Mode, Request};
+use web::navigation::{How, Opening};
 
 /// How long to wait for something that may never come.
 const LONGEST: Duration = Duration::from_secs(3600);
@@ -26,7 +27,7 @@ impl Page {
     pub fn new(settings: Settings) -> Page {
         let loader = Rc::new(Loader::new(settings));
         let web = Web::new(loader.clone());
-        web.new_window(None, None);
+        web.new_top(None, Opening::default());
         Page { web, loader }
     }
 
@@ -34,53 +35,15 @@ impl Page {
     pub fn navigate(&self, url: Url) {
         let mut request = Request::get(url, "document");
         request.mode = Mode::Navigate;
-        self.load(request);
-    }
-
-    /// Shows what a request returns.
-    fn load(&self, request: Request) {
-        let url = request.url.clone();
-        self.web.fetch(request, Vec::new(), move |web, _, outcome| {
-            let first = web.roots.globals.borrow()[0];
-            let (url, kind, body) = match outcome {
-                Ok(mut response) => {
-                    if response.url.fragment().is_none() {
-                        let fragment = url.fragment().map(str::to_owned);
-                        response.url.set_raw_fragment(fragment);
-                    }
-                    let kind = response.header("content-type").unwrap_or("text/html");
-                    let kind = kind.to_owned();
-                    (response.url, kind, response.body)
-                }
-                Err(message) => {
-                    let message = format!("Failed to load {url}: {message}");
-                    web.client.console("error", &message);
-                    (url, "text/html".to_owned(), Vec::new())
-                }
-            };
-            let named = encoding::from_content_type(&kind);
-            let encoding = encoding::sniff(
-                &body,
-                named,
-                encoding::Encoding::for_label("windows-1252").expect("the encoding is known"),
-            );
-            let text = encoding::decode(&body, encoding);
-            let (_, document) = web.navigate_window(first, url);
-            if let Some(info) = web::document::info(document) {
-                info.encoding.set(encoding.name());
-            }
-            web.load_source(document, &text, &kind);
-        });
+        if let Some(main) = self.web.main_window() {
+            self.web.visit(main, main, request, None, How::Replace);
+        }
     }
 
     /// Does the next thing there is to do, or waits for it. Returns whether
     /// there may be more.
     pub fn step(&self, most: Duration) -> bool {
         let is_new = self.loader.deliver(&self.web, Duration::ZERO);
-        if let Some(request) = self.loader.take_navigation() {
-            self.load(request);
-            return true;
-        }
         if self.web.run_task() || is_new {
             return true;
         }

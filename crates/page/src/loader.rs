@@ -4,7 +4,7 @@ use net::{
     ACCEPT_ENCODING, Client, Config, Cookie, Event, Handle, Head, Headers, Jar, Proxy, SiteContext,
     decode_body,
 };
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -82,8 +82,6 @@ pub struct Loader {
     transfers: RefCell<HashMap<u32, Transfer>>,
     /// What is there but was not handed over.
     ready: RefCell<VecDeque<(u32, Outcome)>>,
-    /// Where the page wants to go.
-    navigation: Cell<Option<Request>>,
 }
 
 impl Loader {
@@ -104,13 +102,7 @@ impl Loader {
             receiver,
             transfers: RefCell::default(),
             ready: RefCell::default(),
-            navigation: Cell::new(None),
         }
-    }
-
-    /// Returns where the page wants to go and forgets it.
-    pub fn take_navigation(&self) -> Option<Request> {
-        self.navigation.take()
     }
 
     /// Hands responses to the page. Waits for the first one if none is there.
@@ -325,16 +317,6 @@ impl web::Client for Loader {
         }
     }
 
-    fn navigate(&self, url: Url) {
-        let mut request = Request::get(url, "document");
-        request.mode = Mode::Navigate;
-        self.navigation.set(Some(request));
-    }
-
-    fn submit(&self, request: Request) {
-        self.navigation.set(Some(request));
-    }
-
     fn cookies(&self, url: &Url) -> String {
         lock(&self.jar).header(url, true, SiteContext::Same)
     }
@@ -343,6 +325,10 @@ impl web::Client for Loader {
         if let Some(cookie) = Cookie::parse(text, url, true, SiteContext::Same) {
             lock(&self.jar).store(cookie, true);
         }
+    }
+
+    fn ask(&self, _: web::dialog::Question, _: &str, _: &str) -> Option<String> {
+        None
     }
 
     fn user_agent(&self) -> String {

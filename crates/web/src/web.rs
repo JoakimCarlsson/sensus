@@ -54,6 +54,10 @@ pub struct Scope {
     pub nesting: Cell<u32>,
     /// What it sees of windows and locations of other origins.
     pub strangers: RefCell<Vec<(Obj, Obj)>>,
+    /// What it does before the next picture.
+    pub callbacks: crate::frame::Callbacks,
+    /// What it measured.
+    pub timeline: crate::timing::Timeline,
 }
 
 unsafe impl Trace for Scope {
@@ -64,6 +68,8 @@ unsafe impl Trace for Scope {
         self.worker.trace(marker);
         self.document.trace(marker);
         self.strangers.borrow().trace(marker);
+        self.callbacks.trace(marker);
+        self.timeline.trace(marker);
     }
 }
 
@@ -122,14 +128,12 @@ pub trait Client {
     /// Waits for what a request returns, which [`Client::fetch`] was told
     /// about. Returns nothing if it was woken up before.
     fn wait(&self, ticket: u32) -> Option<crate::fetching::Outcome>;
-    /// The page goes to another address.
-    fn navigate(&self, url: Url);
-    /// The page sends the contents of a form.
-    fn submit(&self, request: Request);
     /// Returns the cookies programs of an address see.
     fn cookies(&self, url: &Url) -> String;
     /// Changes a cookie the way a program of an address says.
     fn set_cookie(&self, url: &Url, text: &str);
+    /// Asks the user something. Returns the answer, or nothing for no.
+    fn ask(&self, kind: crate::dialog::Question, text: &str, given: &str) -> Option<String>;
     /// Returns what the browser calls itself.
     fn user_agent(&self) -> String;
     /// Returns a function that ends the wait for something new.
@@ -144,6 +148,9 @@ pub trait Client {
 pub struct Roots {
     /// The windows and workers by their global objects.
     pub globals: RefCell<Vec<Obj>>,
+    /// The objects that stand for windows of their own, in the order in which
+    /// they were opened.
+    pub tops: RefCell<Vec<Obj>>,
     /// Elements whose reactions wait, one list for each call that caused some.
     pub reactions: RefCell<Vec<Vec<NodeRef>>>,
     /// Elements whose reactions run in a microtask.
@@ -173,6 +180,7 @@ pub struct Roots {
 unsafe impl Trace for Roots {
     fn trace(&self, marker: &mut Marker) {
         self.globals.borrow().trace(marker);
+        self.tops.borrow().trace(marker);
         for list in &*self.reactions.borrow() {
             list.trace(marker);
         }
@@ -232,6 +240,10 @@ pub struct Web {
     pub is_reporting: Cell<bool>,
     /// The import maps by the address of their window.
     pub import_maps: RefCell<Vec<(usize, ImportMap)>>,
+    /// Whether there will be another picture.
+    pub is_frame_due: Cell<bool>,
+    /// When the engine was made.
+    pub started: Instant,
 }
 
 impl Deref for Web {
@@ -273,6 +285,8 @@ impl Web {
             next_port: Cell::new(0),
             is_reporting: Cell::new(false),
             import_maps: RefCell::default(),
+            is_frame_due: Cell::new(false),
+            started: Instant::now(),
         });
         let this: *const Web = &*web;
         web.extra.set(this.cast());
@@ -318,6 +332,8 @@ impl Web {
                     document: Cell::new(None),
                     nesting: Cell::new(0),
                     strangers: RefCell::default(),
+                    callbacks: crate::frame::Callbacks::default(),
+                    timeline: crate::timing::Timeline::default(),
                 },
             };
             js::object::Object::with(self, Kind::Host, shape, platform)
@@ -332,6 +348,13 @@ impl Web {
         global.set_lazy(true);
         self.state.realm.set(before.or(Some(realm)));
         global
+    }
+
+    /// Returns a number that was not used before.
+    pub fn next_number(&self) -> u32 {
+        let number = self.next_number.get();
+        self.next_number.set(number + 1);
+        number
     }
 
     /// Returns the data of a global object.

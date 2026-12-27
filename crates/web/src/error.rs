@@ -14,6 +14,8 @@ use js::value::{Result, Value};
 
 /// The interface of exceptions.
 const EXCEPTION: Interface = Interface::named("DOMException");
+/// The interface of exceptions for too much of something.
+const QUOTA_ERROR: Interface = Interface::named("QuotaExceededError");
 
 /// Names of exceptions that have a number.
 const CODES: [(&str, i32); 25] = [
@@ -101,28 +103,82 @@ fn read(web: &Web, this: Obj, part: fn(&ExceptionData) -> Value) -> Result {
         .ok_or_else(|| web.fail(js::vm::ErrorKind::Type, "Illegal invocation"))
 }
 
+/// Returns what is kept with an exception, or `null`.
+fn kept(this: Obj, name: &str) -> Value {
+    crate::object::head(&this)
+        .and_then(|head| head.kept(name))
+        .unwrap_or(Value::NULL)
+}
+
+/// Makes the exception for something that takes too much room.
+pub fn new_quota_error(web: &Web, message: &str) -> Obj {
+    let proto = web.proto_of_interface(QUOTA_ERROR);
+    let made = make(
+        web,
+        proto,
+        web.text("QuotaExceededError"),
+        web.text(message),
+    );
+    let made = made.expect("both are strings");
+    if let Some(head) = crate::object::head(&made) {
+        head.interface.set(QUOTA_ERROR);
+    }
+    made
+}
+
 /// The members.
-pub const CLASSES: &[Class] = &[(
-    "DOMException",
-    &[
-        call(NEW, |web, proto, args| {
-            let name = args[1];
-            make(web, proto, name, args[0]).map(Value::from)
-        }),
-        call("name", |web, this, _| {
-            read(web, this, |data| data.name.into())
-        }),
-        call("message", |web, this, _| {
-            read(web, this, |data| data.message.into())
-        }),
-        call("code", |web, this, _| {
-            read(web, this, |data| {
-                let found = CODES.iter().find(|(name, _)| data.name.is(name));
-                found.map_or(0, |(_, code)| *code).into()
-            })
-        }),
-    ],
-)];
+pub const CLASSES: &[Class] = &[
+    (
+        "DOMException",
+        &[
+            call(NEW, |web, proto, args| {
+                let name = args[1];
+                make(web, proto, name, args[0]).map(Value::from)
+            }),
+            call("name", |web, this, _| {
+                read(web, this, |data| data.name.into())
+            }),
+            call("message", |web, this, _| {
+                read(web, this, |data| data.message.into())
+            }),
+            call("code", |web, this, _| {
+                read(web, this, |data| {
+                    let found = CODES.iter().find(|(name, _)| data.name.is(name));
+                    found.map_or(0, |(_, code)| *code).into()
+                })
+            }),
+        ],
+    ),
+    (
+        "QuotaExceededError",
+        &[
+            call(NEW, |web, proto, args| {
+                let read = |name: &str| web.field(args[1], name).as_number();
+                let (quota, requested) = (read("quota"), read("requested"));
+                let is_bad = [quota, requested]
+                    .iter()
+                    .flatten()
+                    .any(|number| *number < 0.0)
+                    || matches!((quota, requested), (Some(quota), Some(requested)) if requested < quota);
+                if is_bad {
+                    let message = "The quota or the requested amount is out of range.";
+                    return Err(web.fail(js::vm::ErrorKind::Range, message));
+                }
+                let name = web.text("QuotaExceededError");
+                let made = make(web, proto, name, args[0])?;
+                if let Some(head) = crate::object::head(&made) {
+                    let show = |number: Option<f64>| number.map_or(Value::NULL, Value::from);
+                    head.interface.set(QUOTA_ERROR);
+                    head.keep("quota", show(quota));
+                    head.keep("requested", show(requested));
+                }
+                Ok(made.into())
+            }),
+            call("quota", |_, this, _| Ok(kept(this, "quota"))),
+            call("requested", |_, this, _| Ok(kept(this, "requested"))),
+        ],
+    ),
+];
 
 /// Describes an error for people: the message, script, line and column.
 pub fn describe(web: &Web, error: Value) -> (String, String, u32, u32) {
