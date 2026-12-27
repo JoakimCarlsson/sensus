@@ -856,7 +856,7 @@ fn whole(web: &Web) -> Point {
 /// The members.
 pub const CLASSES: &[Class] = &[
     (
-        "AbstractRange",
+        "AbstractRange NodeRange",
         &[
             call("startContainer", |web, this, _| {
                 Ok(web.wrap(range(&this).start.get().0))

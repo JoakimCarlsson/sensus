@@ -23,6 +23,7 @@ const HOST: &str = "http://web-platform.test:8000";
 const SECURE_HOST: &str = "https://web-platform.test:8443";
 /// Replaces the script that shows results.
 const REPORT: &str = "
+setup({ output: false });
 add_completion_callback(function (tests, status) {
     var bad = tests.filter(function (test) { return test.status !== 0; });
     console.log('WPT ' + status.status + ' ' + (tests.length - bad.length) + ' ' + tests.length

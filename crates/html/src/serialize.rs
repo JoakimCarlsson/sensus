@@ -76,6 +76,13 @@ pub fn escape_attribute(out: &mut String, value: &str) {
 /// `scripting` says whether scripts run, in which case the text of `noscript`
 /// elements is not escaped.
 pub fn inner_html(node: NodeRef, scripting: bool) -> String {
+    inner_html_with(node, scripting, &|_| false)
+}
+
+/// Returns the markup of what is inside a node together with the shadow roots
+/// for which `shows` is true, as templates that declare them.
+pub fn inner_html_with(node: NodeRef, scripting: bool, shows: &dyn Fn(NodeRef) -> bool) -> String {
+    let style = Style { scripting, shows };
     let mut out = String::new();
     if !node.is_html(name::template)
         && let Some(element) = node.as_element()
@@ -84,7 +91,12 @@ pub fn inner_html(node: NodeRef, scripting: bool) -> String {
     {
         return out;
     }
-    write_children(&mut out, node, scripting);
+    let mut open = vec![Frame {
+        next: contents(node).first(),
+        end: None,
+    }];
+    write_shadow(&mut out, node, &style, &mut open);
+    write_from(&mut out, &style, &mut open);
     out
 }
 
@@ -92,18 +104,49 @@ pub fn inner_html(node: NodeRef, scripting: bool) -> String {
 pub fn outer_html(node: NodeRef, scripting: bool) -> String {
     let mut out = String::new();
     let mut open = Vec::new();
-    write_open(&mut out, node, scripting, &mut open);
-    write_from(&mut out, scripting, &mut open);
+    let style = Style {
+        scripting,
+        shows: &|_| false,
+    };
+    write_open(&mut out, node, &style, &mut open);
+    write_from(&mut out, &style, &mut open);
     out
 }
 
-/// Appends the markup of a node's children.
-fn write_children(out: &mut String, node: NodeRef, scripting: bool) {
-    let mut open = vec![Frame {
-        next: contents(node).first(),
-        end: None,
-    }];
-    write_from(out, scripting, &mut open);
+/// How markup is written.
+struct Style<'a> {
+    /// Whether scripts run.
+    scripting: bool,
+    /// Tells which shadow roots are written.
+    shows: &'a dyn Fn(NodeRef) -> bool,
+}
+
+/// Opens the template that declares the shadow root of an element, if it is
+/// written.
+fn write_shadow(out: &mut String, node: NodeRef, style: &Style<'_>, open: &mut Vec<Frame>) {
+    let Some(root) = node.shadow().filter(|root| (style.shows)(*root)) else {
+        return;
+    };
+    let options = root.as_shadow().expect("it is a shadow root").options.get();
+    out.push_str("<template shadowrootmode=\"");
+    out.push_str(if options.open { "open" } else { "closed" });
+    out.push('"');
+    for (is_on, name) in [
+        (options.delegates_focus, "delegatesfocus"),
+        (options.serializable, "serializable"),
+        (options.clonable, "clonable"),
+    ] {
+        if is_on {
+            out.push_str(" shadowroot");
+            out.push_str(name);
+            out.push_str("=\"\"");
+        }
+    }
+    out.push('>');
+    open.push(Frame {
+        next: root.first(),
+        end: Some(name::template),
+    });
 }
 
 /// A node whose children are being written.
@@ -123,11 +166,11 @@ fn contents(node: NodeRef) -> NodeRef {
 }
 
 /// Writes nodes until every open one is closed.
-fn write_from(out: &mut String, scripting: bool, open: &mut Vec<Frame>) {
+fn write_from(out: &mut String, style: &Style<'_>, open: &mut Vec<Frame>) {
     while let Some(frame) = open.last_mut() {
         if let Some(node) = frame.next {
             frame.next = node.next();
-            write_open(out, node, scripting, open);
+            write_open(out, node, style, open);
             continue;
         }
         if let Some(end) = frame.end {
@@ -140,7 +183,7 @@ fn write_from(out: &mut String, scripting: bool, open: &mut Vec<Frame>) {
 }
 
 /// Writes a node up to its children, which are left to `open`.
-fn write_open(out: &mut String, node: NodeRef, scripting: bool, open: &mut Vec<Frame>) {
+fn write_open(out: &mut String, node: NodeRef, style: &Style<'_>, open: &mut Vec<Frame>) {
     if let Some(element) = node.as_element() {
         let known = matches!(
             element.namespace,
@@ -180,6 +223,7 @@ fn write_open(out: &mut String, node: NodeRef, scripting: bool, open: &mut Vec<F
             next: contents(node).first(),
             end: Some(tag),
         });
+        write_shadow(out, node, style, open);
         return;
     }
     let Some(text) = node.as_character() else {
@@ -195,7 +239,8 @@ fn write_open(out: &mut String, node: NodeRef, scripting: bool, open: &mut Vec<F
             let raw = node.parent().is_some_and(|parent| {
                 parent.as_element().is_some_and(|parent| {
                     parent.namespace == Namespace::Html
-                        && (is_raw(parent.local) || (scripting && parent.local == name::noscript))
+                        && (is_raw(parent.local)
+                            || (style.scripting && parent.local == name::noscript))
                 })
             });
             if raw {

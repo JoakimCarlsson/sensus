@@ -31,6 +31,7 @@ pub mod info;
 pub mod integrity;
 pub mod iterate;
 pub mod lifecycle;
+pub mod markup;
 pub mod mime;
 pub mod navigation;
 pub mod node;
@@ -92,6 +93,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     http::CLASSES,
     xhr::CLASSES,
     shadow::CLASSES,
+    markup::CLASSES,
     cssom::CLASSES,
     custom::CLASSES,
     observer::CLASSES,

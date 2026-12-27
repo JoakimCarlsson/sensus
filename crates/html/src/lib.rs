@@ -8,7 +8,7 @@ mod token;
 mod tree;
 
 pub use entity::entities;
-pub use serialize::{escape_attribute, escape_text, inner_html, outer_html};
+pub use serialize::{escape_attribute, escape_text, inner_html, inner_html_with, outer_html};
 pub use token::{Doctype, State, Tag, Token, Tokenizer};
 pub use tree::{Options, Parser, Step};
 
@@ -43,9 +43,19 @@ pub fn parse_fragment(heap: &Heap, context: NodeRef, text: &str, options: Option
         let fragment = Node::fragment(heap, owner);
         let root = parser.document().first().expect("a fragment has a root");
         while let Some(child) = root.first() {
-            child.adopt(heap, owner);
+            adopt(heap, child, owner);
             fragment.append(child);
         }
         fragment
     })
+}
+
+/// Moves a node with everything inside, shadow trees too, to a document.
+fn adopt(heap: &Heap, node: NodeRef, owner: NodeRef) {
+    node.adopt(heap, owner);
+    for inner in std::iter::once(node).chain(node.descendants()) {
+        if let Some(root) = inner.shadow() {
+            adopt(heap, root, owner);
+        }
+    }
 }

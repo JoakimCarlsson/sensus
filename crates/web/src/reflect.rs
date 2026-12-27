@@ -335,7 +335,10 @@ fn plain_type(reader: &mut Reader) -> u8 {
 /// Fails when an object cannot be made.
 pub fn get(web: &Web, this: Obj, member: Member) -> Result {
     let reflection = member.reflection();
-    let node = web.node(this);
+    let Some(node) = web.as_node(this.into()) else {
+        let head = crate::object::head(&this).expect("the interface was checked");
+        return Ok(head.kept(member.name()).unwrap_or(Value::NULL));
+    };
     let element = node.as_element().expect("only elements reflect");
     let local = Atom::new(reflection.name);
     let value = element.attribute(local);
@@ -421,7 +424,11 @@ fn show_linked(web: &Web, this: Obj, name: &'static str, nodes: &[NodeRef]) -> R
 /// Fails when the value is out of range.
 pub fn set(web: &Web, this: Obj, member: Member, value: Value) -> Result {
     let reflection = member.reflection();
-    let node = web.node(this);
+    let Some(node) = web.as_node(this.into()) else {
+        let head = crate::object::head(&this).expect("the interface was checked");
+        head.keep(member.name(), value);
+        return Ok(Value::UNDEFINED);
+    };
     let local = Atom::new(reflection.name);
     let mut reader = reflection.value;
     let mut kind = plain_type(&mut reader);

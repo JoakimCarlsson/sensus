@@ -60,6 +60,8 @@ pub struct DocumentInfo {
     pub xml: RefCell<Option<crate::xml::Parser>>,
     /// How many scripts of it write into the source right now.
     pub writing: Cell<u32>,
+    /// Whether programs opened it to write it anew.
+    pub is_open: Cell<bool>,
     /// Whether the parser waits for a script.
     pub is_blocked: Cell<bool>,
     /// Whether it was told that everything is parsed.
@@ -161,6 +163,7 @@ impl Web {
             parser: RefCell::default(),
             xml: RefCell::default(),
             writing: Cell::new(0),
+            is_open: Cell::new(false),
             is_blocked: Cell::new(false),
             is_loaded: Cell::new(false),
             blocking: RefCell::default(),
@@ -276,7 +279,16 @@ pub fn document_of(node: NodeRef) -> &'static Document {
 /// Returns what is known about the document of an object.
 fn own_info(web: &Web, this: Obj) -> Gc<DocumentInfo> {
     let node = web.node(this);
-    info(node).expect("documents programs see have such data")
+    if let Some(info) = info(node) {
+        return info;
+    }
+    let (mode, kind) = match document_of(node).mode {
+        Mode::Html => (Mode::Html, "text/html"),
+        Mode::Xml => (Mode::Xml, "application/xhtml+xml"),
+    };
+    let made = web.new_document(mode, blank(), kind);
+    document_of(node).info.set(document_of(made).info.get());
+    info(node).expect("it was just set")
 }
 
 /// Returns the window that still shows a document.
@@ -583,13 +595,35 @@ fn has_names(document: NodeRef) -> bool {
     document.descendants().any(|node| has(node, name::name))
 }
 
+/// Fails for documents whose source programs cannot write.
+fn check_writable(web: &Web, this: Obj, method: &str) -> Result<()> {
+    if document_of(web.node(this)).mode == Mode::Html {
+        return Ok(());
+    }
+    let message = format!("Only HTML documents support {method}().");
+    Err(web.fail_dom("InvalidStateError", &message))
+}
+
+/// Opens a document to be written anew.
+fn open(web: &Web, this: Obj, args: &[Value]) -> Result {
+    if args.len() > 2 {
+        let Some(global) = own_info(web, this).global.get() else {
+            let message = "The document has no window.";
+            return Err(web.fail_dom("InvalidAccessError", message));
+        };
+        return crate::navigation::open(web, global, args);
+    }
+    check_writable(web, this, "open")?;
+    let from = web.running_realm().unwrap_or_else(|| web.realm()).global;
+    let from = web.scope_of(from).map(|scope| scope.document());
+    web.open_document(web.node(this), from);
+    Ok(this.into())
+}
+
 /// Writes into the source of a document.
 fn write(web: &Web, this: Obj, args: &[Value], end: &str) -> Result {
     let document = web.node(this);
-    if document_of(document).mode == Mode::Xml {
-        let message = "Only HTML documents support write().";
-        return Err(web.fail_dom("InvalidStateError", message));
-    }
+    check_writable(web, this, "write")?;
     let info = own_info(web, this);
     let mut text = String::new();
     for value in args {
@@ -599,8 +633,9 @@ fn write(web: &Web, this: Obj, args: &[Value], end: &str) -> Result {
     if info.no_write.get() > 0 {
         return Ok(Value::UNDEFINED);
     }
-    if info.parser.borrow().is_none() {
-        web.open_document(document);
+    let is_reading = info.parser.borrow().is_some() || info.xml.borrow().is_some();
+    if !is_reading || (info.writing.get() == 0 && !info.is_open.get()) {
+        open(web, this, &[])?;
     }
     web.write_source(document, &text);
     Ok(Value::UNDEFINED)
@@ -865,18 +900,9 @@ pub const CLASSES: &[Class] = &[
             }),
             call("write", |web, this, args| write(web, this, args, "")),
             call("writeln", |web, this, args| write(web, this, args, "\n")),
-            call("open", |web, this, args| {
-                if args.len() > 2 {
-                    let Some(global) = own_info(web, this).global.get() else {
-                        let message = "The document has no window.";
-                        return Err(web.fail_dom("InvalidAccessError", message));
-                    };
-                    return crate::navigation::open(web, global, args);
-                }
-                web.open_document(web.node(this));
-                Ok(this.into())
-            }),
+            call("open", open),
             call("close", |web, this, _| {
+                check_writable(web, this, "close")?;
                 web.close_document(web.node(this));
                 Ok(Value::UNDEFINED)
             }),
@@ -986,17 +1012,7 @@ pub const CLASSES: &[Class] = &[
                 let (text, kind) = (web.string(args[0]), web.string(args[1]));
                 let url = info(web.document()).map_or_else(blank, |info| info.url.borrow().clone());
                 if kind == "text/html" {
-                    let document = web.new_document(Mode::Html, url, &kind);
-                    let options = html::Options::default();
-                    let mut parser = Parser::new(document, options);
-                    parser.feed(&text);
-                    parser.finish();
-                    web.heap.pause(
-                        || {
-                            while !matches!(parser.run(&web.heap), html::Step::Done) {}
-                        },
-                    );
-                    return Ok(web.wrap(document));
+                    return Ok(web.wrap(crate::markup::parse_document(web, &text, url, false)));
                 }
                 let document = web.new_document(Mode::Xml, url, &kind);
                 info(document).expect("just made").is_xml.set(true);

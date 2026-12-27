@@ -441,6 +441,27 @@ fn put_handler(web: &Web, owner: Obj, kind: Key, callback: Value) {
     extras.listeners.push(listener);
 }
 
+/// Takes all listeners from an object.
+pub fn forget_listeners(object: Obj) {
+    if let Some(head) = head(&object)
+        && head.listeners().is_some()
+    {
+        head.extras_mut().listeners.clear();
+    }
+}
+
+/// Hands the handlers in attributes of a `body` to its window.
+pub fn note_body(web: &Web, node: NodeRef) {
+    let has_any = node.as_element().is_some_and(|element| {
+        let attributes = element.attributes();
+        let mut names = attributes.iter().map(|attribute| attribute.local.as_str());
+        names.any(|name| name.starts_with("on"))
+    });
+    if has_any {
+        note_handlers(web, web.wrapper(node));
+    }
+}
+
 /// Notes the handlers in attributes of an element, once.
 fn note_handlers(web: &Web, object: Obj) {
     let Some(node) = web.as_node(object.into()) else {

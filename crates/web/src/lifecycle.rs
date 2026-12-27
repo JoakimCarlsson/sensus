@@ -22,6 +22,9 @@ impl Web {
         } else if node.is_html(name::iframe) || node.is_html(name::frame) {
             self.load_frame(node);
         } else {
+            if node.is_html(name::body) || node.is_html(name::frameset) {
+                event::note_body(self, node);
+            }
             self.update_sheet(node);
         }
     }

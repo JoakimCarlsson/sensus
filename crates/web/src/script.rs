@@ -234,7 +234,7 @@ impl Web {
             } else {
                 let mut parser = info.parser.borrow_mut();
                 let Some(parser) = &mut *parser else { return };
-                parser.run(&self.heap)
+                self.heap.pause(|| parser.run(&self.heap))
             };
             self.follow_parser(document);
             match step {
@@ -254,6 +254,7 @@ impl Web {
                 Step::Done => {
                     info.parser.borrow_mut().take();
                     info.xml.borrow_mut().take();
+                    info.is_open.set(false);
                     self.end_parsing(document);
                     return;
                 }
@@ -361,22 +362,60 @@ impl Web {
         self.parse_on(document);
     }
 
-    /// Empties a document to be written anew.
-    pub fn open_document(&self, document: NodeRef) {
+    /// Empties a document to be written anew by a program of the document
+    /// `from`.
+    pub fn open_document(&self, document: NodeRef, from: Option<NodeRef>) {
         let info = info(document).expect("the document has data");
-        if info.parser.borrow().is_some() || info.no_write.get() > 0 {
+        let is_reading = info.parser.borrow().is_some() || info.xml.borrow().is_some();
+        if (is_reading && info.writing.get() > 0) || info.no_write.get() > 0 {
             return;
         }
+        let global = info.global.get();
+        if let Some(global) = global {
+            self.stop_visit(global);
+        }
+        self.forget_source(document);
+        for node in crate::node::with_shadows(document) {
+            if let Some(wrapper) = node.wrapper.get() {
+                event::forget_listeners(unsafe { Gc::from_ptr(wrapper.as_ptr().cast()) });
+            }
+        }
+        if let Some(global) = global {
+            event::forget_listeners(global);
+        }
         self.replace_all(document, None);
-        info.ready.set(Ready::Loading);
-        info.blockers.set(0);
+        if let Some(from) = from.filter(|from| *from != document)
+            && global.is_some()
+            && let Some(from) = crate::document::info(from)
+        {
+            let url = from.url.borrow().without_fragment();
+            *info.url.borrow_mut() = url;
+        }
+        crate::document::document_of(document)
+            .quirks
+            .set(dom::Quirks::No);
+        info.is_open.set(true);
         self.start_parser(document);
+        self.set_ready(document, Ready::Loading);
+    }
+
+    /// Forgets the source of a document and the scripts it waits for.
+    fn forget_source(&self, document: NodeRef) {
+        let info = info(document).expect("the document has data");
+        info.parser.borrow_mut().take();
+        info.xml.borrow_mut().take();
+        info.blocking.borrow_mut().take();
+        info.deferred.borrow_mut().clear();
+        info.held_script.set(None);
+        info.is_blocked.set(false);
+        info.is_loaded.set(false);
+        info.blockers.set(0);
     }
 
     /// Ends what was written into a document.
     pub fn close_document(&self, document: NodeRef) {
         let info = info(document).expect("the document has data");
-        if info.writing.get() == 0 && info.parser.borrow().is_some() {
+        if info.is_open.get() && info.writing.get() == 0 && info.parser.borrow().is_some() {
             self.end_source(document);
         }
     }
