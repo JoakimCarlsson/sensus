@@ -122,7 +122,8 @@ const measure = async (program, list, path, body) => {
   const cpu = work(child.pid) - before;
   clearInterval(watch);
   most = Math.max(most, memory(child.pid));
-  child.kill("SIGKILL");
+  child.kill();
+  await new Promise((done) => child.on("exit", done));
   return { wall, cpu, memory: most };
 };
 

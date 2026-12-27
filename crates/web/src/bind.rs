@@ -15,6 +15,7 @@ use js::symbol::Key;
 use js::value::{Kind, Result, Value};
 use js::vm::{Args, Descriptor, ErrorKind, Hooks, Property, Proto, Vm};
 use std::cell::Cell;
+use std::sync::OnceLock;
 
 /// What a member does. It is given the object, whose interface was checked, and
 /// the arguments, which were converted; those missing are `undefined`. A
@@ -69,10 +70,7 @@ pub const NEW: &str = "constructor";
 /// own description.
 pub fn find_part(interface: Interface, name: &str) -> Option<Part> {
     let mut found: Option<Part> = None;
-    for class in crate::CLASSES.iter().copied().flatten() {
-        if !is_for(class, interface) {
-            continue;
-        }
+    for class in classes_of(interface) {
         for part in class.1.iter().filter(|part| part.name == name) {
             let before = found.unwrap_or(Part {
                 name: part.name,
@@ -89,10 +87,21 @@ pub fn find_part(interface: Interface, name: &str) -> Option<Part> {
     found
 }
 
-/// Reports whether a class describes an interface.
-fn is_for(class: &Class, interface: Interface) -> bool {
-    let name = interface.name();
-    class.0.len() >= name.len() && class.0.split(' ').any(|known| known == name)
+/// Returns the classes that describe an interface.
+fn classes_of(interface: Interface) -> &'static [&'static Class] {
+    static KNOWN: OnceLock<Vec<Vec<&'static Class>>> = OnceLock::new();
+    let known = KNOWN.get_or_init(|| {
+        let mut known = vec![Vec::new(); COUNT];
+        for class in crate::CLASSES.iter().copied().flatten() {
+            for name in class.0.split(' ') {
+                if let Some(interface) = Interface::find(name.as_bytes()) {
+                    known[usize::from(interface.0)].push(class);
+                }
+            }
+        }
+        known
+    });
+    &known[usize::from(interface.0)]
 }
 
 /// Reports whether anything describes an interface.
@@ -100,8 +109,7 @@ pub fn is_known(interface: Interface) -> bool {
     if interface.is_element_class() {
         return true;
     }
-    let mut classes = crate::CLASSES.iter().copied().flatten();
-    classes.any(|class| is_for(class, interface))
+    !classes_of(interface).is_empty()
 }
 
 /// Marks a prototype whose members are made when they are needed.

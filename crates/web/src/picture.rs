@@ -707,6 +707,7 @@ impl Web {
         if kind.as_deref() == Some("image/svg+xml") {
             return self.read_vector(&response.body, is_clean);
         }
+        self.heap.add_external(response.body.len());
         Loaded::new(response.body, is_clean)
     }
 
