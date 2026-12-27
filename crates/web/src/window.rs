@@ -334,6 +334,22 @@ impl Web {
     }
 }
 
+/// Returns when the document of a window got somewhere, in milliseconds since
+/// 1970, or when the window was made.
+fn moment(web: &Web, number: Option<usize>) -> Value {
+    let scope = web.scope();
+    let origin = scope.origin_time.floor();
+    let Some(number) = number else {
+        return origin.into();
+    };
+    let own = scope.window.as_ref().and_then(|own| info(own.document()));
+    let passed = own.map_or(0.0, |own| own.moments.get()[number]);
+    match passed {
+        0.0 => Value::int(0),
+        _ => (origin + passed.floor()).into(),
+    }
+}
+
 /// Starts a timer.
 fn set_timer(web: &Web, args: &[Value], repeats: bool) -> Result {
     let delay = args[1].as_number().unwrap_or(0.0).max(0.0);
@@ -632,12 +648,51 @@ pub const CLASSES: &[Class] = &[
         "Performance",
         &[
             call("now", |web, _, _| Ok(web.now().into())),
-            call("timeOrigin", |web, _, _| {
-                let since = std::time::SystemTime::UNIX_EPOCH
-                    .elapsed()
-                    .unwrap_or_default();
-                Ok((since.as_secs_f64() * 1000.0 - web.now()).into())
+            call("timeOrigin", |web, _, _| Ok(web.scope().origin_time.into())),
+            call("timing", |web, this, _| {
+                single(web, this, "timing", Interface::named("PerformanceTiming"))
             }),
+            call("navigation", |web, this, _| {
+                let interface = Interface::named("PerformanceNavigation");
+                single(web, this, "navigation", interface)
+            }),
+        ],
+    ),
+    (
+        "PerformanceNavigation",
+        &[
+            call("type", |_, _, _| Ok(Value::int(0))),
+            call("redirectCount", |_, _, _| Ok(Value::int(0))),
+        ],
+    ),
+    (
+        "PerformanceTiming",
+        &[
+            call("navigationStart", |web, _, _| Ok(moment(web, None))),
+            call("unloadEventStart", |_, _, _| Ok(Value::int(0))),
+            call("unloadEventEnd", |_, _, _| Ok(Value::int(0))),
+            call("redirectStart", |_, _, _| Ok(Value::int(0))),
+            call("redirectEnd", |_, _, _| Ok(Value::int(0))),
+            call("fetchStart", |web, _, _| Ok(moment(web, None))),
+            call("domainLookupStart", |web, _, _| Ok(moment(web, None))),
+            call("domainLookupEnd", |web, _, _| Ok(moment(web, None))),
+            call("connectStart", |web, _, _| Ok(moment(web, None))),
+            call("connectEnd", |web, _, _| Ok(moment(web, None))),
+            call("secureConnectionStart", |_, _, _| Ok(Value::int(0))),
+            call("requestStart", |web, _, _| Ok(moment(web, None))),
+            call("responseStart", |web, _, _| Ok(moment(web, None))),
+            call("responseEnd", |web, _, _| Ok(moment(web, None))),
+            call("domLoading", |web, _, _| Ok(moment(web, None))),
+            call("domInteractive", |web, _, _| Ok(moment(web, Some(0)))),
+            call("domContentLoadedEventStart", |web, _, _| {
+                Ok(moment(web, Some(1)))
+            }),
+            call("domContentLoadedEventEnd", |web, _, _| {
+                Ok(moment(web, Some(2)))
+            }),
+            call("domComplete", |web, _, _| Ok(moment(web, Some(3)))),
+            call("loadEventStart", |web, _, _| Ok(moment(web, Some(4)))),
+            call("loadEventEnd", |web, _, _| Ok(moment(web, Some(5)))),
         ],
     ),
     (

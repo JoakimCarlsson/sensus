@@ -51,7 +51,7 @@ pub fn element_rects(scene: &Scene, view: &View, node: NodeRef) -> Vec<Rect> {
         return shape.into_iter().collect();
     };
     let mut rects = Vec::new();
-    for number in view.spots_of(id) {
+    for number in view.spots_of(id).chain(view.blocks_in(id)) {
         let fragment = &view.spot(number).fragment;
         if !matches!(fragment.shape, Shape::Block | Shape::Inline(..)) {
             continue;

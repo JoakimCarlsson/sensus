@@ -452,7 +452,10 @@ pub const CLASSES: &[Class] = &[
             }),
         ],
     ),
-    ("Performance PerformanceEntry", &[call("toJSON", to_json)]),
+    (
+        "Performance PerformanceEntry PerformanceTiming PerformanceNavigation",
+        &[call("toJSON", to_json)],
+    ),
     (
         "PerformanceEntry",
         &[

@@ -26,6 +26,19 @@ impl Web {
                 event::note_body(self, node);
             }
             self.update_sheet(node);
+            if node.is_html(name::link) {
+                self.load_ahead(node);
+            }
+            let wants_focus = |own: &dom::Element| own.has_attribute(name::autofocus);
+            if node.as_element().is_some_and(wants_focus) {
+                self.queue_task(vec![node.erase()], |web, held| {
+                    let node: NodeRef = unsafe { gc::Gc::from_ptr(held[0].as_ptr().cast()) };
+                    let info = crate::document::info(node.owner());
+                    if info.is_some_and(|info| info.focused.get().is_none()) {
+                        web.focus(node);
+                    }
+                });
+            }
             let is_new = info(node).is_none_or(|info| info.picture.borrow().is_none());
             if is_new && node.is_html(name::img) {
                 self.update_picture(node);
@@ -35,6 +48,43 @@ impl Web {
                 self.picture_moved(node, Some(parent));
             }
         }
+    }
+
+    /// Loads what a `link` element says will be needed soon.
+    fn load_ahead(&self, node: NodeRef) {
+        let read = |name| crate::form::attribute(node, name);
+        let rel = read(name::rel).unwrap_or_default().to_ascii_lowercase();
+        let has = |word: &str| rel.split_ascii_whitespace().any(|own| own == word);
+        let kind = read(Atom::new("as")).unwrap_or_default();
+        let kind = match kind.to_ascii_lowercase().as_str() {
+            _ if has("modulepreload") => "script",
+            "script" => "script",
+            "style" => "style",
+            "image" => "image",
+            "font" => "font",
+            "fetch" => "",
+            _ if has("prefetch") => "",
+            _ => return,
+        };
+        if !has("preload") && !has("prefetch") && !has("modulepreload") {
+            return;
+        }
+        let href = read(name::href).filter(|href| !href.is_empty());
+        let Some(url) = href.and_then(|href| self.resolve_url(node.owner(), &href)) else {
+            return;
+        };
+        let request = self.request(node.owner(), url, kind);
+        let shared = read(name::crossorigin);
+        let shared = match has("modulepreload") {
+            true => shared.or(Some(String::new())),
+            false => shared,
+        };
+        let request = request.shared_with(shared.as_deref());
+        self.fetch(request, vec![node.erase()], |web, held, outcome| {
+            let node: NodeRef = unsafe { gc::Gc::from_ptr(held[0].as_ptr().cast()) };
+            let is_there = outcome.is_ok_and(|response| response.is_ok());
+            event::fire_at(web, node, if is_there { "load" } else { "error" }, 0);
+        });
     }
 
     /// Follows an element that left a document.

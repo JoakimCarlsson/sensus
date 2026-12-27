@@ -478,10 +478,22 @@ impl Watcher for Eyes {
                 agent.visited(place, ticket, None);
             }
             agent.add_context(global, None);
-            agent.preload_all(global, place);
+            if response.is_some() || agent.top_of(place) == place {
+                agent.preload_all(global, place);
+            }
             if agent.top_of(place) == place {
                 agent.tell_target(place);
             }
+        });
+    }
+
+    fn stays_blank(&self, web: &Web, global: Obj) {
+        self.with(|agent| {
+            let place = web.place_number(global);
+            agent.emit(place, Topic::Page, "Page.frameNavigated", || {
+                object! { "frame": describe(agent, place), "type": "Navigation" }
+            });
+            agent.preload_all(global, place);
         });
     }
 

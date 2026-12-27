@@ -30,6 +30,8 @@ pub trait Watcher {
     fn window_gone(&self, web: &Web, global: Obj) {}
     /// A frame left its document.
     fn frame_gone(&self, web: &Web, global: Obj) {}
+    /// A new frame shows the empty document it began with, not another one soon.
+    fn stays_blank(&self, web: &Web, global: Obj) {}
     /// A window asks for another document.
     fn visit_began(&self, web: &Web, global: Obj, ticket: u32, request: &Request) {}
     /// A window did not get the document it asked for, for a reason if it was a

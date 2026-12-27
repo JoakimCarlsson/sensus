@@ -122,6 +122,8 @@ pub struct Tokenizer {
     last_start: Atom,
     /// A replacement text to hand out before anything else.
     replacement: String,
+    /// Up to where line ends were counted and how many there were.
+    counted: (usize, u32),
 }
 
 /// Reports whether HTML treats the byte as white space.
@@ -176,14 +178,17 @@ impl Tokenizer {
             hyphens: 0,
             last_start: Atom::EMPTY,
             replacement: String::new(),
+            counted: (0, 0),
         }
     }
 
     /// Adds input at the end.
     pub fn feed(&mut self, text: &str) {
         if self.at > 64 * 1024 && self.insertion.is_none() {
+            self.line();
             self.buffer.drain(..self.at);
             self.at = 0;
+            self.counted.0 = 0;
         }
         let text = match text.strip_prefix('\n') {
             Some(rest) if self.after_return => rest,
@@ -193,6 +198,15 @@ impl Tokenizer {
             self.after_return = text.ends_with('\r');
         }
         push_lines(&mut self.buffer, text);
+    }
+
+    /// Returns the line that is read, counted from 1.
+    pub fn line(&mut self) -> u32 {
+        let (from, count) = self.counted;
+        let passed = &self.buffer.as_bytes()[from.min(self.at)..self.at];
+        let ends = passed.iter().filter(|byte| **byte == b'\n').count();
+        self.counted = (self.at, count + ends as u32);
+        self.counted.1 + 1
     }
 
     /// Adds text at the insertion point, before input that was not read yet.

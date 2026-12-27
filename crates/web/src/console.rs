@@ -70,7 +70,13 @@ pub const CLASSES: &[Class] = &[(
         call("warn", |web, _, args| log(web, "warning", args)),
         call("error", |web, _, args| log(web, "error", args)),
         call("trace", |web, _, args| log(web, "trace", args)),
-        call("dir", |web, _, args| log(web, "dir", args)),
+        call("dir", |web, _, args| {
+            let args = match args {
+                [first, last] if last.is_undefined() => std::slice::from_ref(first),
+                args => args,
+            };
+            log(web, "dir", args)
+        }),
         call("dirxml", |web, _, args| log(web, "dirxml", args)),
         call("table", |web, _, args| log(web, "table", args)),
         call("group", |web, _, args| log(web, "startGroup", args)),

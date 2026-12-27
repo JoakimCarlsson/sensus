@@ -1248,6 +1248,10 @@ pub const CLASSES: &[Class] = &[
             }),
             call("showPicker", |web, this, _| {
                 let node = web.node(this);
+                if !web.use_activation() {
+                    let message = "HTMLInputElement::showPicker() requires a user gesture.";
+                    return Err(web.fail_dom("NotAllowedError", message));
+                }
                 if control_type(node) == "file" {
                     web.ask_watcher(|watcher| watcher.chooses_files(web, node));
                 }

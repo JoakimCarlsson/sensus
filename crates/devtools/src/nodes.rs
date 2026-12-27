@@ -5,7 +5,7 @@ use crate::message::{Answer, Failure, fail, invalid, is_set, nothing, text, unkn
 use crate::remote::Look;
 use dom::{Atom, Kind, NodeRef, Quirks};
 use json::{Json, object};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use web::boxes::Quad;
 use web::files::Blob;
 
@@ -210,6 +210,32 @@ pub fn show_quad(quad: &Quad) -> Json {
     Json::Array(numbers.map(Json::from).collect())
 }
 
+/// Returns the files in a folder, each with its path from there, or a file alone.
+fn files_in(path: &Path) -> Vec<(PathBuf, String)> {
+    let mut found = Vec::new();
+    let mut folders = vec![path.to_owned()];
+    let top = path.parent().unwrap_or(path);
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten().map(|entry| entry.path()) {
+            if entry.is_dir() {
+                folders.push(entry);
+            } else {
+                let shown = entry.strip_prefix(top).unwrap_or(&entry);
+                let shown = shown.to_string_lossy().into_owned();
+                found.push((entry, shown));
+            }
+        }
+    }
+    if !path.is_dir() {
+        found.push((path.to_owned(), String::new()));
+    }
+    found.sort();
+    found
+}
+
 /// Returns files with the content of others on the disk.
 ///
 /// # Errors
@@ -218,22 +244,22 @@ pub fn show_quad(quad: &Quad) -> Json {
 pub fn read_files(agent: &Agent, paths: &[String]) -> Result<Vec<js::object::Obj>, Failure> {
     let web = agent.web();
     let list = web.new_array(&[]);
-    for path in paths {
-        let Ok(bytes) = std::fs::read(path) else {
-            return fail(format!("Could not read {path}"));
+    for (path, shown) in paths.iter().flat_map(|path| files_in(Path::new(path))) {
+        let Ok(bytes) = std::fs::read(&path) else {
+            return fail(format!("Could not read {}", path.display()));
         };
-        let path = Path::new(path);
         let name = path.file_name().map(|name| name.to_string_lossy());
         let kind = web::mime::kind_for_name(&name.clone().unwrap_or_default());
-        let modified = std::fs::metadata(path).and_then(|data| data.modified());
+        let modified = std::fs::metadata(&path).and_then(|data| data.modified());
         let modified = modified.ok().and_then(|time| {
             let since = time.duration_since(std::time::UNIX_EPOCH).ok()?;
             Some(since.as_millis() as f64)
         });
-        let made = web.new_file_of(
+        let made = web.new_file_in(
             Blob::new(bytes, kind),
             &name.unwrap_or_default(),
             modified.unwrap_or(0.0),
+            &shown,
         );
         web.push(list, made.into());
     }

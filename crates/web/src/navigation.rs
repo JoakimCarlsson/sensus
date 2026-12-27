@@ -394,15 +394,15 @@ impl Web {
             let source = self.source_of(parent);
             let made = self.new_window(Some(parent), Some(node), Some(&source), place);
             own.window.set(Some(made));
+            if let Some(name) = crate::form::attribute(node, name::name) {
+                let scope = self.scope_of(made).expect("just made");
+                *scope.window().name.borrow_mut() = name;
+            }
             self.begin(made);
             made
         });
         let element = node.as_element().expect("frames are elements");
         let read = |local| element.attribute(local).map(|value| value.to_string());
-        if is_new && let Some(name) = read(name::name) {
-            let scope = self.scope_of(global).expect("the object is a window");
-            *scope.window().name.borrow_mut() = name;
-        }
         if let Some(entry) = before {
             let request = entry.request.clone();
             self.visit(
@@ -437,6 +437,7 @@ impl Web {
                     *self.shown_in(global).url.borrow_mut() = url;
                 }
                 if is_new {
+                    self.tell(|watcher| watcher.stays_blank(self, global));
                     self.shown_in(global).is_over.set(true);
                     event::fire_at(self, node, "load", 0);
                 }
@@ -592,6 +593,37 @@ impl Web {
         }
         let scope = self.scope_of(global).expect("the object is a window");
         self.let_go(&place, scope.window().frame.get());
+    }
+
+    /// Gives up what a window is about to show and what its document still
+    /// needs. Such a document is never told that it was loaded.
+    fn stop_loading(&self, global: Obj) {
+        let place = self.place(global);
+        let is_holding = place.is_holding.replace(false);
+        self.stop_visit(global);
+        let own = self.shown_in(global);
+        if own.ready.get() != Ready::Complete {
+            own.parser.borrow_mut().take();
+            own.xml.borrow_mut().take();
+            own.blocking.borrow_mut().take();
+            own.soon.borrow_mut().clear();
+            own.deferred.borrow_mut().clear();
+            own.ordered.borrow_mut().clear();
+            own.is_loaded.set(true);
+            own.ready.set(Ready::Complete);
+        }
+        let scope = self.scope_of(global).expect("the object is a window");
+        if let Some(frame) = scope.window().frame.get().filter(|_| is_holding)
+            && let Some(around) = info(frame.owner())
+        {
+            around.blockers.set(around.blockers.get().saturating_sub(1));
+            if around.ready.get() == Ready::Interactive
+                && around.blockers.get() == 0
+                && let Some(global) = around.global.get()
+            {
+                self.tell_loaded(global);
+            }
+        }
     }
 
     /// Takes a window to another document: what a request returns, or a text.
@@ -1403,8 +1435,10 @@ pub const CLASSES: &[Class] = &[
                 Ok((is_closed || web.place(this).is_closing.get()).into())
             }),
             call("stop", |web, this, _| {
-                for global in web.windows_in(this) {
-                    web.stop_visit(global);
+                let mut windows = web.windows_in(this);
+                windows.reverse();
+                for global in windows {
+                    web.stop_loading(global);
                     web.drop_sources(global, true);
                 }
                 Ok(Value::UNDEFINED)
@@ -1496,11 +1530,13 @@ impl Web {
         let own = self.shown_in(global);
         self.set_ready(document, Ready::Complete);
         self.flush_motion(document);
+        self.note_moment(document, 4);
         self.in_realm(scope.realm(), || {
             let target = event::Target::Object(global);
             let named = Some(event::Target::Node(document));
             let made = event::new_event(self, event::EVENT, "load", 0, &[]);
             event::dispatch_to(self, target, made, named);
+            self.note_moment(document, 5);
             own.is_over.set(true);
             let interface = Interface::named("PageTransitionEvent");
             let fields = [("persisted", Value::FALSE)];

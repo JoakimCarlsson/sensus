@@ -401,7 +401,10 @@ impl Engine<'_> {
             }
             hints = flow.hints;
         };
-        if own.is(flag::LINES) && flow.cursor == frame.start() && self.has_empty_line(id) {
+        if (own.is(flag::LINES) || own.children.is_empty())
+            && flow.cursor == frame.start()
+            && self.has_empty_line(id)
+        {
             flow.cursor += self.line_height(own.style.clone().as_ref(), id);
         }
         let floats = flow.clear_line(true, true).unwrap_or_default();
@@ -838,7 +841,7 @@ impl Engine<'_> {
         let mut inner = Filling { placed: Vec::new() };
         self.fill(child, &room, flow, &mut inner);
         let own = &self.tree[child];
-        if own.is(flag::LINES)
+        if (own.is(flag::LINES) || own.children.is_empty())
             && inner
                 .placed
                 .iter()

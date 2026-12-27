@@ -43,6 +43,8 @@ pub struct Scope {
     realm: Cell<Option<Gc<Realm>>>,
     /// When the global was made.
     pub started: Instant,
+    /// The milliseconds from 1970 to then.
+    pub origin_time: f64,
     /// What only windows have.
     pub window: Option<Window>,
     /// What only workers have.
@@ -388,6 +390,7 @@ impl Web {
                     classes: Classes::default(),
                     realm: Cell::new(None),
                     started: Instant::now(),
+                    origin_time: crate::files::wall_time(),
                     window,
                     worker,
                     origin: RefCell::default(),

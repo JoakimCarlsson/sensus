@@ -23,6 +23,9 @@ use std::cell::{Cell, RefCell};
 /// How far the mouse moves before something is dragged.
 const DRAG_DISTANCE: f64 = 3.0;
 
+/// How long the page may open things after the user did something.
+const ACTIVATION: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Keys that are held, as bits.
 pub mod held {
     #![allow(missing_docs)]
@@ -117,6 +120,11 @@ pub struct Hand {
     pub by_mouse: Cell<bool>,
     /// Whether it only does what a finger did, which was told already.
     pub is_tapping: Cell<bool>,
+    /// When the user last did something that lets the page open things, until
+    /// it did.
+    activated: Cell<Option<std::time::Instant>>,
+    /// Whether the user ever did something.
+    was_active: Cell<bool>,
 }
 
 unsafe impl Trace for Hand {
@@ -391,7 +399,11 @@ impl Web {
             if family == "mouse" && hand.is_quiet.get() {
                 continue;
             }
-            for level in (0..count).rev() {
+            for step in 0..count {
+                let level = match spots.len() >= nodes.len() {
+                    true => step,
+                    false => count - 1 - step,
+                };
                 let old = nodes.get(level).copied();
                 let new = spots.get(level).copied();
                 let own = Moment {
@@ -486,6 +498,7 @@ impl Web {
                 }
             }
             Act::Press => {
+                self.activate();
                 let kind = if before == 0 {
                     "pointerdown"
                 } else {
@@ -821,6 +834,26 @@ impl Web {
         }
     }
 
+    /// Notes that the user did something, which lets the page open things.
+    pub fn activate(&self) {
+        let hand = &self.roots.hand;
+        hand.activated.set(Some(std::time::Instant::now()));
+        hand.was_active.set(true);
+    }
+
+    /// Reports whether the user did something short ago.
+    fn is_activated(&self) -> bool {
+        let last = self.roots.hand.activated.get();
+        last.is_some_and(|last| last.elapsed() < ACTIVATION)
+    }
+
+    /// Uses up that the user did something short ago. Returns whether so.
+    pub fn use_activation(&self) -> bool {
+        let is_active = self.is_activated();
+        self.roots.hand.activated.set(None);
+        is_active
+    }
+
     /// Returns whether what is dragged is to be handled by a tool.
     fn hands_over(&self, source: NodeRef, transfer: Obj) -> bool {
         self.ask_watcher(|watcher| watcher.drags(self, source, transfer))
@@ -836,7 +869,14 @@ impl Web {
             let url = url.map_or(address, |url| url.to_string());
             crate::transfer::put_text(&transfer, "text/uri-list", &url);
         }
+        let start = hand.start.get();
+        let spots = self.spots_at(global, start.0, start.1);
+        let spot = spots
+            .iter()
+            .find(|spot| spot.node.owner() == source.owner());
         let moment = Moment {
+            at: spot.map_or(start, |spot| (spot.x, spot.y)),
+            outer: start,
             buttons: hand.buttons.get(),
             ..self.idle_moment()
         };
@@ -918,23 +958,25 @@ impl Web {
             self.tell_drag(source, "drag", drag.transfer, &moment, None);
         }
         let before = hand.drag_over.replace(Some(spot.node));
-        if before != Some(spot.node) {
-            self.tell_drag(spot.node, "dragenter", drag.transfer, &moment, before);
-            if let Some(before) = before.filter(|node| crate::node::is_connected(*node)) {
-                self.tell_drag(before, "dragleave", drag.transfer, &moment, Some(spot.node));
-            }
-        }
         let (allowed, _) = crate::transfer::effects_of(&drag.transfer);
         crate::transfer::set_effect(
             &drag.transfer,
             match allowed {
                 "none" => "none",
-                "link" | "linkMove" => "link",
-                "move" => "move",
+                "link" => "link",
+                "move" | "copyMove" | "linkMove" => "move",
                 _ => "copy",
             },
         );
-        let is_taken = !self.tell_drag(spot.node, "dragover", drag.transfer, &moment, None);
+        let is_taken = if before == Some(spot.node) {
+            !self.tell_drag(spot.node, "dragover", drag.transfer, &moment, None)
+        } else {
+            let is_free = self.tell_drag(spot.node, "dragenter", drag.transfer, &moment, before);
+            if let Some(before) = before.filter(|node| crate::node::is_connected(*node)) {
+                self.tell_drag(before, "dragleave", drag.transfer, &moment, Some(spot.node));
+            }
+            !is_free
+        };
         let (_, effect) = crate::transfer::effects_of(&drag.transfer);
         let is_allowed = match allowed {
             "all" | "uninitialized" => true,
@@ -980,8 +1022,7 @@ impl Web {
     /// Ends a drag without dropping anything.
     pub fn cancel_drag(&self) {
         let hand = &self.roots.hand;
-        if let (Some(drag), Some(over)) = (hand.drag.get(), hand.drag_over.get()) {
-            self.tell_drag(over, "dragleave", drag.transfer, &self.idle_moment(), None);
+        if let Some(drag) = hand.drag.get() {
             crate::transfer::set_effect(&drag.transfer, "none");
         }
         self.end_drag();
@@ -1048,33 +1089,52 @@ pub fn is_pressed(web: &Web, node: NodeRef) -> bool {
 }
 
 /// The members.
-pub const CLASSES: &[Class] = &[(
-    "Element",
-    &[
-        call("setPointerCapture", |web, this, args| {
-            let id = args[0].as_number().unwrap_or(0.0);
-            if id != 1.0 && id != 2.0 {
-                let message = "No active pointer with the given id is found.";
-                return Err(web.fail_dom("NotFoundError", message));
-            }
-            if web.roots.hand.buttons.get() != 0 {
-                web.capture_pointer(web.node(this));
-            }
-            Ok(Value::UNDEFINED)
-        }),
-        call("releasePointerCapture", |web, this, args| {
-            let id = args[0].as_number().unwrap_or(0.0);
-            if id != 1.0 && id != 2.0 {
-                let message = "No active pointer with the given id is found.";
-                return Err(web.fail_dom("NotFoundError", message));
-            }
-            if web.roots.hand.captured.get() == Some(web.node(this)) {
-                web.release_pointer();
-            }
-            Ok(Value::UNDEFINED)
-        }),
-        call("hasPointerCapture", |web, this, _| {
-            Ok((web.roots.hand.captured.get() == Some(web.node(this))).into())
-        }),
-    ],
-)];
+pub const CLASSES: &[Class] = &[
+    (
+        "Navigator",
+        &[call("userActivation", |web, this, _| {
+            web.kept(this, "userActivation", || {
+                Ok(web.new_platform(Interface::named("UserActivation"), ()))
+            })
+        })],
+    ),
+    (
+        "UserActivation",
+        &[
+            call("hasBeenActive", |web, _, _| {
+                Ok(web.roots.hand.was_active.get().into())
+            }),
+            call("isActive", |web, _, _| Ok(web.is_activated().into())),
+        ],
+    ),
+    (
+        "Element",
+        &[
+            call("setPointerCapture", |web, this, args| {
+                let id = args[0].as_number().unwrap_or(0.0);
+                if id != 1.0 && id != 2.0 {
+                    let message = "No active pointer with the given id is found.";
+                    return Err(web.fail_dom("NotFoundError", message));
+                }
+                if web.roots.hand.buttons.get() != 0 {
+                    web.capture_pointer(web.node(this));
+                }
+                Ok(Value::UNDEFINED)
+            }),
+            call("releasePointerCapture", |web, this, args| {
+                let id = args[0].as_number().unwrap_or(0.0);
+                if id != 1.0 && id != 2.0 {
+                    let message = "No active pointer with the given id is found.";
+                    return Err(web.fail_dom("NotFoundError", message));
+                }
+                if web.roots.hand.captured.get() == Some(web.node(this)) {
+                    web.release_pointer();
+                }
+                Ok(Value::UNDEFINED)
+            }),
+            call("hasPointerCapture", |web, this, _| {
+                Ok((web.roots.hand.captured.get() == Some(web.node(this))).into())
+            }),
+        ],
+    ),
+];

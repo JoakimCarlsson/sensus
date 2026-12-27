@@ -55,6 +55,8 @@ pub struct BlobData {
     pub name: String,
     /// When a file was changed, in milliseconds.
     pub modified: f64,
+    /// Its path in the folder a user chose, if one did.
+    pub path: String,
 }
 
 unsafe impl Trace for BlobData {
@@ -78,6 +80,7 @@ impl Web {
             blob,
             name: String::new(),
             modified: 0.0,
+            path: String::new(),
         };
         self.new_platform(Interface::named("Blob"), made)
     }
@@ -89,10 +92,16 @@ impl Web {
 
     /// Makes a `File` that was changed at a time.
     pub fn new_file_of(&self, blob: Blob, name: &str, modified: f64) -> Obj {
+        self.new_file_in(blob, name, modified, "")
+    }
+
+    /// Makes a `File` with its path in the folder a user chose.
+    pub fn new_file_in(&self, blob: Blob, name: &str, modified: f64, path: &str) -> Obj {
         let made = BlobData {
             blob,
             name: name.to_owned(),
             modified,
+            path: path.to_owned(),
         };
         self.new_platform(Interface::named("File"), made)
     }
@@ -361,6 +370,7 @@ pub const CLASSES: &[Class] = &[
                     blob: gather(web, args[0], args[1]),
                     name: String::new(),
                     modified: 0.0,
+                    path: String::new(),
                 };
                 let interface = Interface::named("Blob");
                 Ok(web.new_platform_with(proto, interface, made).into())
@@ -401,6 +411,7 @@ pub const CLASSES: &[Class] = &[
                     blob: gather(web, args[0], args[2]),
                     name: web.string(args[1]),
                     modified: modified.unwrap_or_else(wall_time),
+                    path: String::new(),
                 };
                 let interface = Interface::named("File");
                 Ok(web.new_platform_with(proto, interface, made).into())
@@ -409,7 +420,9 @@ pub const CLASSES: &[Class] = &[
             call("lastModified", |_, this, _| {
                 Ok(Value::number(known(&this).modified))
             }),
-            call("webkitRelativePath", |web, _, _| Ok(web.text(""))),
+            call("webkitRelativePath", |web, this, _| {
+                Ok(web.text(&known(&this).path))
+            }),
         ],
     ),
     (

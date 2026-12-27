@@ -232,7 +232,10 @@ fn drag(agent: &Agent, session: &Session, params: &Json) -> Answer {
         "dragEnter" | "dragOver" => {
             web.drag_over(window, at, held);
         }
-        "drop" => web.drop(window, at, held),
+        "drop" => {
+            web.drag_over(window, at, held);
+            web.drop(window, at, held);
+        }
         "dragCancel" => web.cancel_drag(),
         kind => return invalid(format!("Unexpected event type '{kind}'")),
     }

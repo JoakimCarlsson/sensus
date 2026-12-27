@@ -139,7 +139,7 @@ fn run_control(web: &Web, node: NodeRef) {
                 form::submit(web, form, Some(node));
             }
         }
-        "file" => {
+        "file" if web.use_activation() => {
             web.ask_watcher(|watcher| watcher.chooses_files(web, node));
         }
         "reset" => {

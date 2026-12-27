@@ -286,6 +286,9 @@ fn evaluate(
     let web = agent.web();
     let is_loose = is_set(params, "replMode") && source.contains("await");
     let wrapped = format!("(async () => ({source}\n))()");
+    if is_set(params, "userGesture") {
+        web.activate();
+    }
     let result = web.probe(realm, || {
         if is_loose && web.read_script(wrapped.as_bytes(), "", 1).is_ok() {
             return web.run_script(wrapped.as_bytes(), "");
@@ -346,6 +349,9 @@ fn call_function(
             given.iter().map(|one| argument(agent, one)).collect();
         list.map(|list| web.new_array(&list))
     })?;
+    if is_set(params, "userGesture") {
+        web.activate();
+    }
     let result = web.probe(realm, || {
         let function = web.run_script(format!("({source}\n)").as_bytes(), "")?;
         let is_callable = function

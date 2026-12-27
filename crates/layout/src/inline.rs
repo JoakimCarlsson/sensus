@@ -917,7 +917,12 @@ impl Engine<'_> {
     pub fn has_empty_line(&self, id: BoxId) -> bool {
         let own = &self.tree[id];
         let parent = &self.tree[own.parent];
+        let is_edited = |node: dom::NodeRef| {
+            let value = node.as_element()?.attribute(dom::name::contenteditable)?;
+            Some(!value.eq_ignore_ascii_case("false"))
+        };
         parent.control.is_some() && own.is(flag::ANONYMOUS)
+            || own.pseudo.is_none() && own.node.and_then(is_edited) == Some(true)
     }
 
     /// Returns the sizes the lines of a block ask for.

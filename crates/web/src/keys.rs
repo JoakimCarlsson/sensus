@@ -118,6 +118,7 @@ impl Web {
     /// Presses a key. Returns whether the page did not stop it.
     pub fn key_down(&self, global: Obj, stroke: &Stroke) -> bool {
         self.roots.hand.by_mouse.set(false);
+        self.activate();
         let Some((_, target)) = self.focus_in(global) else {
             return false;
         };
@@ -149,6 +150,21 @@ impl Web {
         let is_letter = stroke.text.chars().all(|letter| !letter.is_control());
         if is_command || !is_letter {
             return;
+        }
+        if self.editing_place(document).is_some() {
+            let is_free = self.in_realm(self.realm_for(target), || {
+                let fields = [
+                    ("view", self.realm().this()),
+                    ("data", self.text(&stroke.text)),
+                ];
+                let interface = Interface::named("TextEvent");
+                let flags = flag::BUBBLES | flag::CANCELABLE | flag::COMPOSED;
+                let made = event::new_event(self, interface, "textInput", flags, &fields);
+                event::dispatch_to(self, Target::Node(target), made, None)
+            });
+            if !is_free {
+                return;
+            }
         }
         if !self.type_text(document, &stroke.text, "insertText") {
             if target.is_html(name::select) {

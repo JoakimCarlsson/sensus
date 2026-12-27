@@ -120,6 +120,10 @@ pub struct DocumentInfo {
     pub motion: crate::motion::Motion,
     /// What is selected in it, as a `Selection`.
     pub selection: Cell<Option<Obj>>,
+    /// When it was read, when programs were told that, and when it was complete.
+    pub moments: Cell<[f64; 6]>,
+    /// The line in the source where the script starts that the parser found.
+    pub script_line: Cell<u32>,
 }
 
 unsafe impl Trace for DocumentInfo {
@@ -211,6 +215,8 @@ impl Web {
             view: RefCell::default(),
             motion: crate::motion::Motion::default(),
             selection: Cell::new(None),
+            moments: Cell::default(),
+            script_line: Cell::new(0),
             scroll: Cell::default(),
             scrolled: RefCell::default(),
             scroll_events: RefCell::default(),
@@ -276,8 +282,23 @@ impl Web {
     pub fn set_ready(&self, document: NodeRef, ready: Ready) {
         let Some(info) = info(document) else { return };
         if info.ready.replace(ready) != ready {
+            match ready {
+                Ready::Interactive => self.note_moment(document, 0),
+                Ready::Complete => self.note_moment(document, 3),
+                Ready::Loading => {}
+            }
             event::fire_at(self, document, "readystatechange", 0);
             self.check_fonts(document);
+        }
+    }
+
+    /// Notes when a document got somewhere, by the number of that.
+    pub fn note_moment(&self, document: NodeRef, number: usize) {
+        let scope = self.global_for(document).and_then(|own| self.scope_of(own));
+        if let (Some(info), Some(scope)) = (info(document), scope) {
+            let mut moments = info.moments.get();
+            moments[number] = scope.started.elapsed().as_secs_f64() * 1000.0;
+            info.moments.set(moments);
         }
     }
 
@@ -937,7 +958,19 @@ pub const CLASSES: &[Class] = &[
                 web.close_document(web.node(this));
                 Ok(Value::UNDEFINED)
             }),
-            call("hasFocus", |_, _, _| Ok(Value::TRUE)),
+            call("hasFocus", |web, this, _| {
+                let mut document = web.node(this);
+                while let Some(global) = web.global_for(document)
+                    && let Some(scope) = web.scope_of(global)
+                    && let Some(frame) = scope.window().frame.get()
+                {
+                    document = frame.owner();
+                    if info(document).and_then(|info| info.focused.get()) != Some(frame) {
+                        return Ok(Value::FALSE);
+                    }
+                }
+                Ok(web.global_for(document).is_some().into())
+            }),
             call("hidden", |web, this, _| {
                 Ok(own_info(web, this).is_hidden.get().into())
             }),

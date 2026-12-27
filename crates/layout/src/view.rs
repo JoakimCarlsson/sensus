@@ -538,6 +538,22 @@ impl View {
             .map(|(_, spot)| *spot)
     }
 
+    /// Returns the spots of the blocks that are in a box in a line.
+    pub fn blocks_in(&self, id: BoxId) -> Vec<u32> {
+        let own = &self.tree[id];
+        if !matches!(own.kind, crate::tree::Kind::Inline) {
+            return Vec::new();
+        }
+        let blocks = own.children.iter().flat_map(|child| {
+            let own = &self.tree[*child];
+            match own.is_in_flow() && !own.is_inline_level() {
+                true => self.spots_of(*child).collect(),
+                false => self.blocks_in(*child),
+            }
+        });
+        blocks.collect()
+    }
+
     /// Returns the box of a node.
     pub fn box_of(&self, node: NodeRef) -> Option<BoxId> {
         self.tree.by_node.get(&node).copied()

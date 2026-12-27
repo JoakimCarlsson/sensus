@@ -342,6 +342,14 @@ impl Web {
                 .map(|parser| parser.tokenizer().open_insertion())
         };
         info.writing.set(info.writing.get() + 1);
+        let end = {
+            let mut parser = info.parser.borrow_mut();
+            let end = parser.as_mut().map(|parser| parser.tokenizer().line());
+            end.unwrap_or(1)
+        };
+        let count = crate::form::own_text(node).matches('\n').count();
+        info.script_line
+            .set(end.saturating_sub(count as u32).max(1));
         self.prepare_script(node);
         info.writing.set(info.writing.get() - 1);
         if let (Some(old), Some(parser)) = (old, &mut *info.parser.borrow_mut()) {
@@ -451,7 +459,9 @@ impl Web {
         }
         self.queue_task(vec![document.erase()], |web, held| {
             let document: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
+            web.note_moment(document, 1);
             event::fire_at(web, document, "DOMContentLoaded", event::flag::BUBBLES);
+            web.note_moment(document, 2);
             if let Some(global) = web.global_for(document) {
                 web.tell(|watcher| watcher.became(web, global, Ready::Interactive));
             }
@@ -515,7 +525,7 @@ impl Web {
         }
         let base = self.base_url(document);
         let Some(turn) = turn else {
-            let line = 1;
+            let line = info(document).map_or(1, |info| info.script_line.replace(0).max(1));
             let name = info(document)
                 .map(|info| info.url.borrow().to_string())
                 .unwrap_or_default();

@@ -249,6 +249,11 @@ impl Web {
             return;
         }
         if let Some(from) = from {
+            if let Some(inner) = crate::info::info(from).and_then(|info| info.window.get())
+                && let Some(scope) = self.scope_of(inner)
+            {
+                self.move_focus(scope.document(), None);
+            }
             crate::control::commit(self, from);
             info.focused.set(None);
             document.touch();
@@ -264,6 +269,13 @@ impl Web {
         info.focused.set(Some(to));
         document.touch();
         crate::control::note_value(self, to);
+        if crate::caret::host_of(to) == Some(to)
+            && !self
+                .selected(document)
+                .is_some_and(|(_, focus)| crate::node::contains_with_shadows(to, focus.0))
+        {
+            self.select(document, (to, 0), (to, 0));
+        }
         tell_focus(self, to, "focus", from);
         if info.focused.get() == Some(to) {
             tell_focus(self, to, "focusin", from);
