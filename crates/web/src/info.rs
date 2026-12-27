@@ -49,6 +49,26 @@ pub struct ElementInfo {
     pub indeterminate: Cell<bool>,
     /// The selected part of a text control.
     pub selected: Cell<Selected>,
+    /// Whether the user changed the value.
+    pub is_edited: Cell<bool>,
+    /// The value when the control got the focus.
+    pub noted: RefCell<Option<String>>,
+    /// What a custom element said is wrong with it, as bits.
+    pub problems: Cell<u16>,
+    /// Whether a custom element has its `ElementInternals`.
+    pub has_internals: Cell<bool>,
+    /// The secret of the element for policies.
+    pub nonce: RefCell<Option<String>>,
+    /// Whether a dialog blocks the rest of the page.
+    pub is_modal: Cell<bool>,
+    /// Whether a popover is shown.
+    pub is_popover_open: Cell<bool>,
+    /// The element that had the focus before a dialog or popover.
+    pub focus_before: Cell<Option<NodeRef>>,
+    /// How many `toggle` events wait.
+    pub toggles: Cell<u32>,
+    /// Whether it was open before the first of those.
+    pub was_open: Cell<bool>,
     /// What a program said is wrong with the control.
     pub complaint: RefCell<String>,
     /// Whether a script already started.
@@ -78,6 +98,7 @@ unsafe impl Trace for ElementInfo {
         self.assigned.borrow().trace(marker);
         self.manual_slot.trace(marker);
         self.window.trace(marker);
+        self.focus_before.trace(marker);
     }
 }
 

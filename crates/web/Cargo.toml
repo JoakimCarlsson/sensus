@@ -13,6 +13,7 @@ gc = { workspace = true }
 html = { workspace = true }
 js = { workspace = true }
 json = { workspace = true }
+regex = { workspace = true }
 time = { workspace = true }
 unicode = { workspace = true }
 url = { workspace = true }

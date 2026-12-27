@@ -244,6 +244,7 @@ dependencies = [
  "html",
  "js",
  "json",
+ "regex",
  "time",
  "unicode",
  "url",

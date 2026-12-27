@@ -96,6 +96,13 @@ pub fn is_script(node: NodeRef) -> bool {
     })
 }
 
+/// Reports whether a script was made by a program, which does not wait for
+/// others.
+pub fn is_loose(web: &Web, node: NodeRef) -> bool {
+    let own = web.info(node);
+    !own.is_started.get() && !own.is_parsed.get()
+}
+
 /// Returns the kind of script an element holds, if it is one.
 fn kind_of(node: NodeRef) -> Option<Kind> {
     const TYPES: [&str; 16] = [

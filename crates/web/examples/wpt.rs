@@ -17,7 +17,7 @@ use web::fetching::{Request, Response};
 use web::{Client, Web};
 
 /// How long a test may take.
-const LIMIT: Duration = Duration::from_secs(10);
+const LIMIT: Duration = Duration::from_secs(5);
 /// The address tests are at.
 const HOST: &str = "http://web-platform.test:8000";
 /// Replaces the script that shows results.
@@ -374,7 +374,7 @@ fn main() {
     let (next, passed) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let lines = Mutex::new(vec![String::new(); tests.len()]);
     let root = root.display().to_string();
-    let count = std::thread::available_parallelism().map_or(4, |count| count.get() / 2 + 1);
+    let count = std::thread::available_parallelism().map_or(4, |count| count.get() * 2);
     std::thread::scope(|scope| {
         for _ in 0..count {
             scope.spawn(|| {

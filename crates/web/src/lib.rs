@@ -5,6 +5,7 @@ pub mod abort;
 pub mod activation;
 pub mod bind;
 pub mod collection;
+pub mod control;
 pub mod convert;
 pub mod custom;
 pub mod document;
@@ -14,6 +15,7 @@ pub mod event;
 pub mod exotic;
 pub mod fetching;
 pub mod form;
+pub mod html;
 pub mod idl;
 pub mod info;
 pub mod iterate;
@@ -24,8 +26,10 @@ pub mod observer;
 pub mod range;
 pub mod reflect;
 pub mod script;
+pub mod select;
 pub mod shadow;
 pub mod state;
+pub mod table;
 pub mod task;
 pub mod text;
 pub mod tokens;
@@ -46,7 +50,11 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     text::CLASSES,
     collection::CLASSES,
     tokens::CLASSES,
+    control::CLASSES,
     form::CLASSES,
+    html::CLASSES,
+    select::CLASSES,
+    table::CLASSES,
     shadow::CLASSES,
     custom::CLASSES,
     observer::CLASSES,

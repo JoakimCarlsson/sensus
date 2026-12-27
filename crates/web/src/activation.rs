@@ -34,7 +34,7 @@ pub fn has_behavior(node: NodeRef) -> bool {
 }
 
 /// Reports whether a `summary` is the one its `details` shows.
-fn is_first_summary(node: NodeRef) -> bool {
+pub fn is_first_summary(node: NodeRef) -> bool {
     let Some(parent) = node.parent().filter(|parent| parent.is_html(name::details)) else {
         return false;
     };

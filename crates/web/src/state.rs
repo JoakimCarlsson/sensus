@@ -43,6 +43,10 @@ impl Environment for Live<'_> {
                         .is_some_and(|focused| crate::node::contains_with_shadows(node, focused)),
                 )
             }
+            "valid" => Some(crate::control::is_valid(node) == Some(true)),
+            "invalid" => Some(crate::control::is_valid(node) == Some(false)),
+            "modal" => Some(info(node).is_some_and(|info| info.is_modal.get())),
+            "popover-open" => Some(info(node).is_some_and(|info| info.is_popover_open.get())),
             "target" => {
                 let document = crate::document::info(node.owner())?;
                 Some(document.target.get() == Some(node))

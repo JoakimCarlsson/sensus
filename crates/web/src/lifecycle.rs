@@ -38,6 +38,11 @@ impl Web {
 
     /// Follows a change of the children of a node.
     pub fn children_changed(&self, parent: NodeRef) {
+        if parent.is_html(name::select)
+            && let Some(info) = info(parent)
+        {
+            info.is_dirty.set(false);
+        }
         if crate::script::is_script(parent) && is_connected(parent) && parent.first().is_some() {
             self.prepare_script(parent);
         }

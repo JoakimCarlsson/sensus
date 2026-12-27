@@ -302,16 +302,21 @@ pub fn interface_behind(web: &Web, proto: Obj) -> Interface {
 
 /// Returns a member of the dictionary an event was made with. This is what all
 /// attributes do that nothing else describes.
-pub fn get_field(web: &Web, this: Obj, name: &str) -> Result {
+pub fn get_field(web: &Web, this: Obj, name: &str, kind: u8) -> Result {
     let data = event(&this);
     if name == "relatedTarget" {
         return Ok(data.related.get().map_or(Value::NULL, |to| to.value(web)));
     }
     let value = web.field(data.fields.get(), name);
-    Ok(if value.is_undefined() {
-        Value::NULL
-    } else {
-        value
+    if !value.is_undefined() {
+        return Ok(value);
+    }
+    Ok(match kind {
+        tag::BOOLEAN => Value::FALSE,
+        tag::BYTE..=tag::UNRESTRICTED_DOUBLE => Value::ZERO,
+        tag::STRING | tag::USV_STRING => web.text(""),
+        tag::ANY => Value::UNDEFINED,
+        _ => Value::NULL,
     })
 }
 
@@ -362,6 +367,9 @@ fn handler_owner(web: &Web, this: Obj, kind: &str) -> Option<Obj> {
 pub const GET_HANDLER: usize = 4;
 /// Marks the setter of such an attribute. Never called itself.
 pub const SET_HANDLER: usize = 5;
+/// Marks an attribute that shows a member of the dictionary an event was made
+/// with. Never called itself.
+pub const GET_FIELD: usize = 6;
 
 /// Returns a handler such as `onclick`.
 ///

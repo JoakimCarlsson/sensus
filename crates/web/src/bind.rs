@@ -559,7 +559,7 @@ impl Web {
                 self.put(target, key, method.into(), Attributes::ALL);
             }
             MemberKind::Getter | MemberKind::StaticGetter => {
-                let (get, set) = self.accessors(member, part);
+                let (get, set) = self.accessors(interface, member, part);
                 let Some(get) = get else { return };
                 let make = |prefix: &str, length: u32, function, native| -> Value {
                     let name = self.key(&format!("{prefix} {}", member.name()));
@@ -588,7 +588,12 @@ impl Web {
 
     /// Returns the addresses of the functions of an attribute; 0 stands for one
     /// that needs no function of its own.
-    fn accessors(&self, member: Member, part: Option<Part>) -> (Option<usize>, Option<usize>) {
+    fn accessors(
+        &self,
+        interface: Interface,
+        member: Member,
+        part: Option<Part>,
+    ) -> (Option<usize>, Option<usize>) {
         let flags = member.flags();
         let is_handler =
             member.name().starts_with("on") && member.attribute_type().peek() == tag::NULLABLE && {
@@ -603,6 +608,9 @@ impl Web {
             set = Some(event::SET_HANDLER);
         } else if flags.reflects() {
             get = get.or(Some(reflect::GET));
+        }
+        if get.is_none() && interface.is(event::EVENT) {
+            get = Some(event::GET_FIELD);
         }
         if !flags.readonly() && (flags.reflects() || flags.reflects_setter()) {
             set = set.or(Some(reflect::SET));
@@ -805,6 +813,9 @@ fn call_getter(vm: &Vm, args: &Args) -> Result {
     if address == event::GET_HANDLER {
         return event::get_handler(web, this, member.name());
     }
+    if address == event::GET_FIELD {
+        return event::get_field(web, this, member.name(), member.attribute_type().peek());
+    }
     unsafe { run(address, web, this, &[]) }
 }
 
@@ -837,7 +848,11 @@ fn call_setter(vm: &Vm, args: &Args) -> Result {
             let Some(target) = target.as_object() else {
                 return Err(web.fail(ErrorKind::Type, "The value is not an object"));
             };
-            let key = web.key(member.target());
+            let key = web.key(if flags.reflects() {
+                "value"
+            } else {
+                member.target()
+            });
             web.set(target, key, value, target.into())?;
             return Ok(Value::UNDEFINED);
         }

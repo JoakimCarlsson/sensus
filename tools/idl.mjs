@@ -88,6 +88,12 @@ for (const spec of SPECS) {
       typedefs.set(item.name, item.idlType);
     } else if (item.type === "callback" || item.type === "callback interface") {
       callbacks.set(item.name, item);
+      const constants = item.type === "callback interface" ? item.members.filter((member) => member.type === "const") : [];
+      if (constants.length > 0) {
+        const seen = exposure(item, undefined);
+        const members = constants.map((member) => ({ member, seen, secure: false }));
+        interfaces.set(item.name, { name: item.name, type: "interface", parent: null, members, extAttrs: item.extAttrs, seen });
+      }
     } else if (item.type === "includes") {
       includes.push([item.target, item.includes]);
     }
@@ -210,7 +216,6 @@ const putType = (out, type, owner) => {
   if (name === "WindowProxy") return void out.put(INTERFACE, 1).put(interfaceNumbers.get("Window"), 2);
   if (name in PLAIN) return void out.put(PLAIN[name], 1);
   if (typedefs.has(name)) return putType(out, typedefs.get(name));
-  if (interfaceNumbers.has(name)) return void out.put(INTERFACE, 1).put(interfaceNumbers.get(name), 2);
   if (dictionaryNumbers.has(name)) return void out.put(DICTIONARY, 1).put(dictionaryNumbers.get(name), 2);
   if (enumNumbers.has(name)) return void out.put(ENUM, 1).put(enumNumbers.get(name), 2);
   if (callbacks.has(name)) {
@@ -218,6 +223,7 @@ const putType = (out, type, owner) => {
     const isObject = callbacks.get(name).type === "callback interface";
     return void out.put(isObject ? CALLBACK_OBJECT : CALLBACK, 1).put(legacy ? 1 : 0, 1);
   }
+  if (interfaceNumbers.has(name)) return void out.put(INTERFACE, 1).put(interfaceNumbers.get(name), 2);
   if (name === "ArrayBufferView") return void out.put(BUFFER_VIEW, 1);
   if (name === "ArrayBuffer") return void out.put(BUFFER, 1).put(0, 1);
   if (name === "SharedArrayBuffer") return void out.put(BUFFER, 1).put(1, 1);
@@ -355,7 +361,33 @@ const flags = (member, secure) => {
 };
 
 /** Attributes of all elements that reflect though the standard says so only in its text. */
-const ELEMENT = { id: "id", className: "class", slot: "slot" };
+const ELEMENT = { id: "id", className: "class", slot: "slot", classList: "class", part: "part" };
+/** Attributes of any element with a few known values. */
+const FEW_VALUES = {
+  dir: "dir",
+  autocapitalize: "autocapitalize",
+  inputMode: "inputmode",
+  enterKeyHint: "enterkeyhint",
+  crossOrigin: "crossorigin",
+  referrerPolicy: "referrerpolicy",
+  fetchPriority: "fetchpriority",
+  formMethod: "formmethod",
+  formEnctype: "formenctype",
+  popoverTargetAction: "popovertargetaction",
+  as: "as",
+  kind: "kind",
+  scope: "scope",
+  shadowRootMode: "shadowrootmode",
+  method: "method",
+  enctype: "enctype",
+  encoding: "enctype",
+  autocomplete: "autocomplete",
+  colorSpace: "colorspace",
+  loading: "loading",
+  decoding: "decoding",
+};
+/** Attributes named `type` of elements whose types are known. */
+const TYPED_ELEMENTS = ["HTMLInputElement", "HTMLButtonElement"];
 /** The interface whose members are being described. */
 let owner = "";
 
@@ -363,8 +395,8 @@ let owner = "";
 const reflected = (member) => {
   const entry = member.extAttrs.find((item) => /^Reflect(Setter|URL|NonNegative|Positive|PositiveWithFallback)?$/.test(item.name));
   if (!entry) {
-    const name = ELEMENT[member.name];
-    return member.type === "attribute" && owner === "Element" && name ? { kind: "Reflect", name } : undefined;
+    const name = (owner === "Element" && ELEMENT[member.name]) || (owner.endsWith("Element") && owner !== "HTMLSelectElement" && FEW_VALUES[member.name]) || (TYPED_ELEMENTS.includes(owner) && member.name === "type" && "type");
+    return member.type === "attribute" && name ? { kind: "Reflect", name } : undefined;
   }
   return { kind: entry.name, name: argument(entry) ?? member.name.toLowerCase() };
 };
@@ -434,7 +466,7 @@ for (const name of interfaceNames) {
           extra = reflection(member);
           flagged |= mirror.kind === "ReflectSetter" ? 0 : FLAG.reflects;
         }
-        if (forwards) extra = text(argument(forwards));
+        if (forwards && !mirror) extra = text(argument(forwards));
         putMember(member.name, isStatic ? STATIC_GETTER : GETTER, visible, flagged, store(type), extra);
         if (member.special === "stringifier") putMember("toString", STRINGIFIER, visible, 0, 0, text(member.name));
         break;

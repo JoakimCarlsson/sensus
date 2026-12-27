@@ -424,7 +424,12 @@ impl Web {
 
     /// Makes the object that stands for a node.
     pub fn wrap_with(&self, node: NodeRef, interface: Interface, proto: Obj) -> Obj {
-        let rules = (node.kind() == dom::Kind::Document).then_some(&crate::document::RULES);
+        let rules = match node.kind() {
+            dom::Kind::Document => Some(&crate::document::RULES),
+            _ if node.is_html(dom::name::select) => Some(&crate::select::SELECT),
+            _ if node.is_html(dom::name::form) => Some(&crate::form::RULES),
+            _ => None,
+        };
         let kind = if rules.is_some() {
             Kind::Host
         } else {

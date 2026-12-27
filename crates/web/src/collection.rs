@@ -29,6 +29,8 @@ pub enum Filter {
     Picked(fn(NodeRef, NodeRef) -> bool),
     /// Nodes below that go by a name in the way a function says.
     Goes(fn(NodeRef, &str) -> bool, Atom),
+    /// The nodes a function returns for the root.
+    Listed(fn(NodeRef) -> Vec<NodeRef>),
     /// Always the same nodes.
     Fixed,
 }
@@ -68,6 +70,7 @@ impl ListData {
             Filter::Children => {
                 nodes.extend(root.children().filter(|node| node.kind() == Kind::Element));
             }
+            Filter::Listed(list) => *nodes = list(root),
             filter => nodes.extend(root.descendants().filter(|node| fits(filter, root, *node))),
         }
     }
@@ -140,6 +143,8 @@ fn make(
     };
     let rules = if interface == Interface::named("NodeList") {
         &NODES
+    } else if interface == Interface::named("HTMLOptionsCollection") {
+        &crate::select::OPTIONS
     } else {
         &ELEMENTS
     };
@@ -220,7 +225,7 @@ pub fn has_name(node: NodeRef, wanted: &str) -> bool {
 }
 
 /// Returns the element with an `id` or `name`.
-fn named(object: Obj, wanted: &str) -> Option<NodeRef> {
+pub fn named(object: Obj, wanted: &str) -> Option<NodeRef> {
     if wanted.is_empty() {
         return None;
     }
@@ -283,7 +288,7 @@ fn get_item(web: &Web, this: Obj, args: &[Value]) -> Result {
 /// The members.
 pub const CLASSES: &[Class] = &[
     (
-        "NodeList HTMLCollection",
+        "NodeList HTMLCollection RadioNodeList",
         &[
             call("length", |_, this, _| Ok(count(this).into())),
             call("item", get_item),

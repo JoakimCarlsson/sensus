@@ -3,6 +3,7 @@
 use crate::bind::{Class, both, call};
 use crate::collection::{self, Filter, elements_as};
 use crate::event::{self, flag};
+use crate::exotic::Rules;
 use crate::idl::Interface;
 use crate::info::info;
 use crate::node::root;
@@ -131,6 +132,12 @@ fn group(node: NodeRef) -> Vec<NodeRef> {
         .collect()
 }
 
+/// Reports whether a button of a group must be checked.
+pub fn is_group_required(node: NodeRef) -> bool {
+    let mut others = group(node).into_iter();
+    others.any(|node| attribute(node, name::required).is_some())
+}
+
 /// Returns the button that is checked in a group.
 pub fn checked_in_group(node: NodeRef) -> Option<NodeRef> {
     group(node).into_iter().find(|node| is_checked(*node))
@@ -184,15 +191,17 @@ pub fn controls(form: NodeRef) -> Vec<NodeRef> {
 
 /// Returns the value of a control.
 pub fn value_of(node: NodeRef) -> String {
+    if node.is_html(name::input) {
+        return crate::control::input_value(node);
+    }
+    if node.is_html(name::textarea) {
+        return crate::control::area_value(node);
+    }
     if let Some(value) = info(node).and_then(|info| info.value.borrow().clone()) {
         return value;
     }
-    if node.is_html(name::textarea) {
-        return own_text(node);
-    }
     if node.is_html(name::option) {
-        return attribute(node, name::value)
-            .unwrap_or_else(|| crate::document::collapse(&node.text_content()));
+        return attribute(node, name::value).unwrap_or_else(|| crate::select::option_text(node));
     }
     if node.is_html(name::select) {
         let chosen = node
@@ -200,11 +209,7 @@ pub fn value_of(node: NodeRef) -> String {
             .find(|node| node.is_html(name::option) && is_selected(*node));
         return chosen.map(value_of).unwrap_or_default();
     }
-    let fallback = match control_type(node).as_str() {
-        "checkbox" | "radio" if node.is_html(name::input) => "on",
-        _ => "",
-    };
-    attribute(node, name::value).unwrap_or_else(|| fallback.to_owned())
+    attribute(node, name::value).unwrap_or_default()
 }
 
 /// Reports whether an option is selected, also because no other is.
@@ -222,6 +227,9 @@ pub fn is_selected(option: NodeRef) -> bool {
     let Some(select) = option.ancestors().find(|node| node.is_html(name::select)) else {
         return false;
     };
+    if info(select).is_some_and(|info| info.is_dirty.get()) {
+        return false;
+    }
     let size = attribute(select, name::size).and_then(|size| crate::reflect::parse_integer(&size));
     if attribute(select, name::multiple).is_some() || size.unwrap_or(1) > 1 {
         return false;
@@ -372,6 +380,52 @@ pub fn named_controls(web: &Web, object: Obj, wanted: &str) -> Option<Value> {
     }
 }
 
+/// Returns the elements a form shows by index and name.
+fn shown(object: Obj, web: &Web) -> Vec<NodeRef> {
+    let form = web.node(object);
+    let mut nodes = controls(form);
+    nodes.retain(|node| is_control_of(form, *node));
+    nodes
+}
+
+/// Returns the elements of a form that go by a name.
+fn form_named(web: &Web, object: Obj, wanted: &str) -> Option<Value> {
+    if wanted.is_empty() {
+        return None;
+    }
+    let form = web.node(object);
+    let mut nodes = shown(object, web);
+    nodes.retain(|node| collection::has_name(*node, wanted));
+    if nodes.is_empty() {
+        let images = root(form).descendants();
+        nodes = images
+            .filter(|node| node.is_html(name::img) && owner_of(*node) == Some(form))
+            .filter(|node| collection::has_name(*node, wanted))
+            .collect();
+    }
+    match nodes[..] {
+        [] => None,
+        [one] => Some(web.wrap(one)),
+        _ => {
+            let filter = Filter::Goes(collection::has_name, Atom::new(wanted));
+            let interface = Interface::named("RadioNodeList");
+            Some(elements_as(web, interface, form, filter).into())
+        }
+    }
+}
+
+/// The properties of a `form` element.
+pub static RULES: Rules = Rules {
+    item: Some(|web, object, index| {
+        let nodes = shown(object, web);
+        nodes.get(index as usize).map(|node| web.wrap(*node))
+    }),
+    count: Some(|web, object| shown(object, web).len() as u32),
+    named: Some(form_named),
+    names: Some(|web, object| collection::names_of(&shown(object, web))),
+    ..Rules::NONE
+};
+
 /// The members.
 pub const CLASSES: &[Class] = &[
     (
@@ -409,19 +463,6 @@ pub const CLASSES: &[Class] = &[
                 },
             ),
         ],
-    ),
-    (
-        "HTMLInputElement HTMLTextAreaElement",
-        &[both(
-            "value",
-            |web, this, _| Ok(web.text(&value_of(web.node(this)))),
-            |web, this, args| {
-                let node = web.node(this);
-                *web.info(node).value.borrow_mut() = Some(web.string(args[0]));
-                node.touch();
-                Ok(Value::UNDEFINED)
-            },
-        )],
     ),
     (
         "HTMLFormElement",
