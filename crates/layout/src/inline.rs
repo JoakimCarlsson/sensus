@@ -2024,6 +2024,9 @@ impl Engine<'_> {
                 cursor.at = 0;
             } else {
                 cursor = next;
+                while !usual.text.is_char_boundary(cursor.at as usize) {
+                    cursor.at += 1;
+                }
             }
         }
         tops
