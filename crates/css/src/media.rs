@@ -670,9 +670,7 @@ pub fn compare(
     let (sign, _) = split_name(&feature.name);
     Some(match &feature.test {
         Test::Exists => own != 0.0,
-        Test::Is(value) => sign
-            .unwrap_or(Sign::Same)
-            .compare(own, number(value)?),
+        Test::Is(value) => sign.unwrap_or(Sign::Same).compare(own, number(value)?),
         Test::Range(low, high) => {
             let is_above = match low {
                 Some((value, sign)) => sign.compare(number(value)?, own),

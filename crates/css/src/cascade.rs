@@ -6,6 +6,7 @@ use crate::container::{
 };
 use crate::generated::LONGHANDS;
 use crate::hints;
+use crate::marks::Marks;
 use crate::matching::{Environment, Matcher, Moved};
 use crate::media::{self, Device, Feature, compare, compare_word, number_of};
 use crate::parse;
@@ -132,7 +133,7 @@ struct Setting {
 }
 
 /// A selector of a rule.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Entry {
     /// The rule and the number of the selector.
     selectors: Rc<SelectorList>,
@@ -144,6 +145,8 @@ struct Entry {
     order: u32,
     /// What is around the rule.
     setting: Rc<Setting>,
+    /// What the selector needs of the element and of those around it.
+    wanted: (Marks, Marks),
 }
 
 impl Entry {
@@ -168,6 +171,7 @@ struct Buckets {
 }
 
 /// What a selector is looked up by.
+#[derive(Clone, Copy, PartialEq)]
 enum Key {
     /// The id.
     Id(Atom),
@@ -175,39 +179,54 @@ enum Key {
     Class(Atom),
     /// The name.
     Name(Atom),
-    /// Nothing.
-    None,
 }
 
-/// Returns what a compound is looked up by.
-fn key_of(compound: &Compound) -> Key {
-    let mut best = Key::None;
+/// Finds what a compound is looked up by. A list of alternatives leads to one
+/// for each of them.
+fn keys_of(compound: &Compound, is_quirky: bool) -> Vec<Key> {
+    let mut best = Vec::new();
+    let mut is_name = true;
     for simple in &compound.0 {
         match simple {
-            Simple::Id(id) => return Key::Id(*id),
-            Simple::Class(class) => best = Key::Class(*class),
-            Simple::Name(_, name) if matches!(best, Key::None) => best = Key::Name(name.lower),
+            Simple::Id(id) if !is_quirky => return vec![Key::Id(*id)],
+            Simple::Class(class) if !is_quirky => {
+                (best, is_name) = (vec![Key::Class(*class)], false)
+            }
+            Simple::Name(_, name) if best.is_empty() => best = vec![Key::Name(name.lower)],
             Simple::Is(list) | Simple::Parent(list) | Simple::Where(list)
-                if matches!(best, Key::None) && list.0.len() == 1 =>
+                if is_name && (best.is_empty() || list.0.len() == 1) =>
             {
-                best = key_of(&list.0[0].parts[0].0);
+                let all = list.0.iter();
+                let all = all.map(|own| keys_of(&own.parts[0].0, is_quirky));
+                let all: Vec<Vec<Key>> = all.collect();
+                if !all.is_empty() && all.iter().all(|keys| !keys.is_empty()) {
+                    best = all.into_iter().flatten().collect();
+                    is_name = best.iter().any(|key| matches!(key, Key::Name(_)));
+                }
             }
             _ => {}
         }
     }
+    best.dedup();
     best
 }
 
 impl Buckets {
     /// Adds a selector.
     fn add(&mut self, entry: Entry, is_quirky: bool) {
-        let list = match key_of(&entry.selector().parts[0].0) {
-            Key::Id(id) if !is_quirky => self.ids.entry(id).or_default(),
-            Key::Class(class) if !is_quirky => self.classes.entry(class).or_default(),
-            Key::Name(name) => self.names.entry(name).or_default(),
-            _ => &mut self.others,
-        };
-        list.push(entry);
+        let keys = keys_of(&entry.selector().parts[0].0, is_quirky);
+        if keys.is_empty() {
+            self.others.push(entry);
+            return;
+        }
+        for key in keys {
+            let list = match key {
+                Key::Id(id) => self.ids.entry(id).or_default(),
+                Key::Class(class) => self.classes.entry(class).or_default(),
+                Key::Name(name) => self.names.entry(name).or_default(),
+            };
+            list.push(entry.clone());
+        }
     }
 
     /// Calls a function with every selector that can match an element.
@@ -392,6 +411,7 @@ impl RuleSet {
                 block: block.clone(),
                 order: self.count,
                 setting: setting.clone(),
+                wanted: Marks::wanted(selector, self.is_quirky),
             };
             let is_host = selector.parts.iter().any(|(compound, _)| {
                 let mut tests = compound.0.iter();
@@ -685,6 +705,8 @@ pub struct Styles {
     is_inside: Cell<bool>,
     /// Styles without what animations change.
     calm: RefCell<FastMap<NodeRef, Rc<Style>>>,
+    /// What elements and all around them have.
+    marks: RefCell<FastMap<NodeRef, Marks>>,
 }
 
 thread_local! {
@@ -986,6 +1008,7 @@ impl Default for Styles {
             root: Cell::new((16.0, FontSizes::guess(16.0), 18.0)),
             is_starting: Cell::new(false),
             calm: RefCell::default(),
+            marks: RefCell::default(),
             is_inside: Cell::new(false),
         }
     }
@@ -998,6 +1021,7 @@ impl Styles {
         self.pseudos.borrow_mut().clear();
         self.shared.borrow_mut().clear();
         self.calm.borrow_mut().clear();
+        self.marks.borrow_mut().clear();
     }
 
     /// Forgets the style of an element and its pseudo-elements. Nothing inside
@@ -1164,6 +1188,23 @@ impl Styles {
         style
     }
 
+    /// Returns what an element and all around it have, hosts of shadow trees
+    /// included.
+    fn marks(&self, node: NodeRef) -> Marks {
+        if let Some(marks) = self.marks.borrow().get(&node) {
+            return *marks;
+        }
+        let parent = node.parent().map(|parent| match parent.as_shadow() {
+            Some(shadow) => shadow.host,
+            None => parent,
+        });
+        let around = parent.filter(|parent| parent.as_element().is_some());
+        let around = around.map_or(Marks::default(), |parent| self.marks(parent));
+        let marks = Marks::of(node).and(around);
+        self.marks.borrow_mut().insert(node, marks);
+        marks
+    }
+
     /// Collects the rules of a set that match an element.
     #[allow(clippy::too_many_arguments)]
     fn collect(
@@ -1176,8 +1217,11 @@ impl Styles {
         environment: &dyn Environment,
         out: &mut Vec<Match>,
     ) {
+        let (own, all) = (Marks::of(node), self.marks(node));
         buckets.each(node, |entry| {
-            self.check(rules, entry, node, matcher, base, environment, out);
+            if own.have(entry.wanted.0) && all.have(entry.wanted.1) {
+                self.check(rules, entry, node, matcher, base, environment, out);
+            }
         });
     }
 

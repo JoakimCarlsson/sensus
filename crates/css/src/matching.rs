@@ -2,13 +2,13 @@
 
 use crate::block::{Block, LazyBlock};
 use crate::cascade::PseudoKey;
+use crate::container::ScrollState;
 use crate::parse::Context;
 use crate::selector::{
     AttributeTest, CaseRule, Combinator, Comparison, Compound, NamespaceRule, Nth, Selector,
     SelectorList, Simple, State,
 };
 use crate::style::{FontSizes, Style};
-use crate::container::ScrollState;
 use crate::token::preprocess;
 use dom::{Atom, Element, Kind, Mode, Namespace, NodeRef, Quirks, Tree, name};
 use std::rc::Rc;
