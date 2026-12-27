@@ -112,6 +112,8 @@ enum Record {
     Blob(PackedBlob),
     /// A `FileList`.
     Files(Vec<PackedBlob>),
+    /// A point, rectangle, quadrilateral or matrix.
+    Geometry(crate::geometry::Packed),
     /// An exception of the platform: its name and message.
     Exception(Vec<u8>, Vec<u8>),
 }
@@ -390,7 +392,9 @@ impl Packer<'_> {
             let (name, message) = (error.name.to_wtf8(), error.message.to_wtf8());
             return Ok(Record::Exception(name, message));
         }
-        Err(self.fail(object.into()))
+        crate::geometry::pack(object)
+            .map(Record::Geometry)
+            .ok_or_else(|| self.fail(object.into()))
     }
 }
 
@@ -523,6 +527,7 @@ impl Unpacker<'_, '_> {
                 object
             }
             Record::Blob(packed) => unpack_blob(web, packed),
+            Record::Geometry(packed) => crate::geometry::unpack(web, packed),
             Record::Files(files) => {
                 let mut list = List::new(&web.heap);
                 list.extend(files.iter().map(|file| unpack_blob(web, file)));

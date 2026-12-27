@@ -281,7 +281,9 @@ impl Vm {
             _ => rest,
         };
         let length = rest.iter().take_while(|byte| is_part(byte)).count();
-        let name = String::from_utf8_lossy(&rest[..length]);
+        let own = String::from_utf8_lossy(&rest[..length]);
+        let before = script.source.get(..from).unwrap_or_default();
+        let name = format!("{}{own}", owner_text(before));
         let name = if name.is_empty() { "The value" } else { &name };
         let what = if is_new { "constructor" } else { "function" };
         self.fail(ErrorKind::Type, &format!("{name} is not a {what}"))
@@ -847,4 +849,46 @@ impl Vm {
         }
         self.to_str(primitive).map(Value::from)
     }
+}
+
+/// Returns the source of what a method is called on, with the dot, given the
+/// source before the name of the method. Arguments are left out.
+fn owner_text(before: &[u8]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut rest = before;
+    while let Some(owner) = rest.strip_suffix(b".") {
+        parts.push(".".to_owned());
+        rest = owner.trim_ascii_end();
+        if let Some(chained) = rest.strip_suffix(b"?") {
+            parts.push("?".to_owned());
+            rest = chained;
+        }
+        while let Some(last @ (b')' | b']')) = rest.last() {
+            let mut depth = 0;
+            let start = rest.iter().rposition(|byte| {
+                match byte {
+                    b')' | b']' => depth += 1,
+                    b'(' | b'[' => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            });
+            let Some(start) = start else {
+                return "(intermediate value).".to_owned();
+            };
+            parts.push(if *last == b')' { "(...)" } else { "[...]" }.to_owned());
+            rest = &rest[..start];
+        }
+        let is_part = |byte: &u8| byte.is_ascii_alphanumeric() || b"_$#".contains(byte);
+        let length = rest.iter().rev().take_while(|byte| is_part(byte)).count();
+        let (left, name) = rest.split_at(rest.len() - length);
+        if name.is_empty() {
+            parts.push("(intermediate value)".to_owned());
+            break;
+        }
+        parts.push(String::from_utf8_lossy(name).into_owned());
+        rest = left;
+    }
+    parts.reverse();
+    parts.concat()
 }

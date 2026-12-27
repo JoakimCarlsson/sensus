@@ -22,6 +22,7 @@ pub mod shorthand;
 pub mod style;
 pub mod substitute;
 mod token;
+pub mod transform;
 pub mod value;
 mod word;
 

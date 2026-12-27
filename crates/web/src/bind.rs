@@ -472,7 +472,10 @@ impl Web {
 
     /// Stores another name of an interface, or a factory function.
     fn resolve_alias(&self, global: Obj, scope: &Scope, name: &[u8], key: Key) {
-        const ALIASES: [(&str, Interface); 5] = [
+        const ALIASES: [(&str, Interface); 8] = [
+            ("SVGPoint", Interface::named("DOMPoint")),
+            ("SVGRect", Interface::named("DOMRect")),
+            ("SVGMatrix", Interface::named("DOMMatrix")),
             ("webkitURL", Interface::named("URL")),
             ("WebKitCSSMatrix", Interface::named("DOMMatrix")),
             ("Image", Interface::named("HTMLImageElement")),
@@ -648,6 +651,9 @@ impl Web {
         if !flags.readonly() && (flags.reflects() || flags.reflects_setter()) {
             set = set.or(Some(reflect::SET));
         }
+        if flags.readonly() {
+            set = None;
+        }
         if flags.forwards() {
             set = Some(0);
         } else if flags.replaceable() || flags.lenient_setter() {
@@ -809,12 +815,13 @@ fn call_method(vm: &Vm, args: &Args) -> Result {
 fn call_static(vm: &Vm, args: &Args) -> Result {
     let web = Web::of(vm);
     let (address, packed) = args.host();
-    let (_, member) = unpack(packed);
+    let (interface, member) = unpack(packed);
+    let class = web.class_of_interface(interface);
     if member.kind() == MemberKind::StaticGetter {
-        return unsafe { run(address, web, args.callee, &[]) };
+        return unsafe { run(address, web, class, &[]) };
     }
     let list = web.convert_arguments(member.signature(), args.list, member.name());
-    let result = list.and_then(|list| unsafe { run(address, web, args.callee, &list) });
+    let result = list.and_then(|list| unsafe { run(address, web, class, &list) });
     if member.flags().promise() {
         return web.promised(result);
     }

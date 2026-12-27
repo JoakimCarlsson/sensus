@@ -25,6 +25,7 @@ pub mod files;
 pub mod form;
 pub mod formdata;
 pub mod frame;
+pub mod geometry;
 pub mod html;
 pub mod http;
 pub mod idl;
@@ -102,6 +103,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     custom::CLASSES,
     observer::CLASSES,
     range::CLASSES,
+    geometry::CLASSES,
     abort::CLASSES,
     worker::CLASSES,
     port::CLASSES,

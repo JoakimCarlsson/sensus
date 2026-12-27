@@ -1323,7 +1323,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
         self.leave_chain(start, optional);
         let count = self.arguments(args)?;
         self.at = match bare(callee).kind {
-            ExprKind::Member(..) | ExprKind::Index(..) => callee.at,
+            ExprKind::Index(..) => callee.at,
             _ => expr.at,
         };
         let is_eval = matches!(bare(callee).kind, ExprKind::Ident(known::EVAL)) && !optional;

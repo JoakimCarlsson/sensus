@@ -558,6 +558,7 @@ impl<'a> Parser<'a> {
     /// what belongs to the operand of `new`.
     fn accesses(&mut self, mut expr: Expr<'a>, calls: bool) -> Result<Expr<'a>> {
         let mut in_chain = false;
+        let mut named_at = expr.at;
         loop {
             let optional = self.token.kind == Kind::OptionalDot;
             let goes_on = matches!(
@@ -595,12 +596,14 @@ impl<'a> Parser<'a> {
                     _ => Kind::Dot,
                 };
             }
+            let mut at = expr.at;
             let made = match kind {
                 Kind::Dot => {
                     if !optional {
                         self.advance()?;
                     }
                     let token = self.advance()?;
+                    named_at = token.start;
                     let object = self.keep(expr);
                     if token.kind == Kind::Private {
                         self.tracker.reference(token.name, token.start);
@@ -621,6 +624,10 @@ impl<'a> Parser<'a> {
                         self.tracker.note_eval();
                     }
                     let args = self.arguments()?;
+                    at = match expr.kind {
+                        ExprKind::Member(..) | ExprKind::PrivateMember(..) => named_at,
+                        _ => at,
+                    };
                     ExprKind::Call {
                         callee: self.keep(expr),
                         args,
@@ -638,10 +645,7 @@ impl<'a> Parser<'a> {
                     ExprKind::Tagged(self.keep(expr), quasis, values)
                 }
             };
-            expr = Expr {
-                at: expr.at,
-                kind: made,
-            };
+            expr = Expr { at, kind: made };
         }
         if in_chain {
             expr = Expr {
