@@ -814,6 +814,17 @@ impl Values for Resolver<'_> {
         })
     }
 
+    fn siblings(&mut self, is_count: bool) -> usize {
+        let is_element = |node: &NodeRef| node.as_element().is_some();
+        let before = std::iter::successors(self.node.previous(), |node| node.previous());
+        let index = before.filter(is_element).count() + 1;
+        if !is_count {
+            return index;
+        }
+        let after = std::iter::successors(self.node.next(), |node| node.next());
+        index + after.filter(is_element).count()
+    }
+
     fn holds(&mut self, condition: &str) -> bool {
         let Some((name, rest)) = condition.split_once('(') else {
             return false;
@@ -918,8 +929,8 @@ impl Styles {
         environment: &dyn Environment,
     ) -> Option<Rc<Style>> {
         let around = match key {
-            Some(_) => Some(self.style(node, environment)),
-            None => shown_parent(node, environment).map(|parent| self.style(parent, environment)),
+            Some(_) => Some(self.calm(node, environment)),
+            None => shown_parent(node, environment).map(|parent| self.calm(parent, environment)),
         };
         self.is_starting.set(true);
         let style = self.compute(node, key, around.as_ref(), environment);
@@ -1626,7 +1637,7 @@ impl Styles {
             |property: Property, value: Value, resolver: &mut Resolver| -> Option<Value> {
                 let made = match &value {
                     Value::Raw(raw) => {
-                        is_own |= raw.text.contains("attr(");
+                        is_own |= raw.text.contains("attr(") || raw.text.contains("sibling-");
                         let text = substitute(&raw.text, resolver)?;
                         let mut found = Vec::new();
                         let context = parse::Context {
@@ -1639,7 +1650,7 @@ impl Styles {
                         found.pop()?.1
                     }
                     Value::Part(shorthand, raw) => {
-                        is_own |= raw.text.contains("attr(");
+                        is_own |= raw.text.contains("attr(") || raw.text.contains("sibling-");
                         let is_same = last.as_ref().is_some_and(|(known, from, _)| {
                             Rc::ptr_eq(known, raw) && from == shorthand
                         });

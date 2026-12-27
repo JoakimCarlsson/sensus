@@ -121,6 +121,48 @@ impl Easing {
     }
 }
 
+/// Works out easings: numbers are brought into their range and points get the
+/// times that were left out.
+pub fn settle(value: &Value) -> Value {
+    match value {
+        Value::List(items) => Value::list(items.iter().map(settle).collect()),
+        Value::Function(function) => match function.name {
+            Word::CUBIC_BEZIER => {
+                let mut items = function.items.clone();
+                for item in items.iter_mut().step_by(4) {
+                    if let Value::Number(number) = item {
+                        *number = number.clamp(0.0, 1.0);
+                    }
+                }
+                Value::function(function.name, items)
+            }
+            Word::STEPS => {
+                let mut items = function.items.clone();
+                let least = match items.iter().any(|item| item.is(Word::JUMP_NONE)) {
+                    true => 2.0,
+                    false => 1.0,
+                };
+                if let Value::Number(number) = &mut items[0] {
+                    *number = (*number + 0.5).floor().max(least);
+                }
+                Value::function(function.name, items)
+            }
+            Word::LINEAR => {
+                let mut items = Vec::new();
+                for (time, output) in points(&function.items) {
+                    if !items.is_empty() {
+                        items.push(Value::Mark(','));
+                    }
+                    items.extend([Value::Number(output), Value::Percent(time * 100.0)]);
+                }
+                Value::function(function.name, items)
+            }
+            _ => value.clone(),
+        },
+        _ => value.clone(),
+    }
+}
+
 /// Reads the points of `linear()` and fills in the times that were left out.
 fn points(items: &[Value]) -> Vec<(f64, f64)> {
     let mut found: Vec<(Option<f64>, f64)> = Vec::new();

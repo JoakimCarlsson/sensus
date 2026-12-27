@@ -1405,6 +1405,7 @@ impl Web {
         let document = scope.document();
         let own = self.shown_in(global);
         self.set_ready(document, Ready::Complete);
+        self.flush_motion(document);
         self.in_realm(scope.realm(), || {
             let target = event::Target::Object(global);
             let named = Some(event::Target::Node(document));

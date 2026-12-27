@@ -2,7 +2,7 @@
 
 use crate::generated::LONGHANDS;
 use crate::grammar::{Kind, Node, Range};
-use crate::parse::{Reader, join_layers, shorten_sides};
+use crate::parse::{Reader, join_layers, parse_longhand, shorten_sides};
 use crate::property::Property;
 use crate::token::Token;
 use crate::value::{Unit, Value};
@@ -197,7 +197,20 @@ fn is_done(reader: &mut Reader) -> bool {
 fn entry(reader: &mut Reader, property: Property) -> Option<Vec<Value>> {
     let before = std::mem::replace(&mut reader.property, property);
     let mut items = Vec::new();
-    let found = reader.node(single(property), &mut items);
+    let grammar = match single(property) {
+        Node::One(parts) if property == Property::TRANSITION_PROPERTY => match parts.last() {
+            Some(Node::Times(inner, ..)) => inner,
+            _ => property.grammar(),
+        },
+        other => other,
+    };
+    let found = match property {
+        Property::TRANSITION_PROPERTY if word(reader, Word::NONE) => {
+            items.push(Word::NONE.into());
+            true
+        }
+        _ => reader.node(grammar, &mut items),
+    };
     reader.property = before;
     (found && !items.is_empty()).then_some(items)
 }
@@ -765,14 +778,7 @@ fn transition(reader: &mut Reader, out: &mut Pairs) -> Option<()> {
         Property::TRANSITION_BEHAVIOR,
         Property::TRANSITION_PROPERTY,
     ];
-    let all = layers(reader, &PARTS, |_, property, found| {
-        if property == Property::TRANSITION_PROPERTY
-            && let Some(items) = &mut found[4]
-        {
-            items.truncate(1);
-        }
-        Some(())
-    })?;
+    let all = layers(reader, &PARTS, |_, _, _| Some(()))?;
     let is_none = |layer: &Vec<Option<Vec<Value>>>| {
         layer[4]
             .as_ref()
@@ -1255,7 +1261,14 @@ fn contract_own(property: Property, longhands: &[Property], values: Vec<Value>) 
                 if shown[2] {
                     shown[0] = true;
                 }
-                let texts = (0..8).filter(|at| shown[*at]).map(|at| row[at].to_string());
+                let name = row[7].to_string();
+                for at in 1..7 {
+                    shown[at] |= shown[7] && parse_longhand(longhands[at], &name).is_some();
+                }
+                let texts = (0..8).filter(|at| shown[*at]).map(|at| match at {
+                    0 if row[0].is(Word::AUTO) => "0s".to_owned(),
+                    _ => row[at].to_string(),
+                });
                 let text = texts.collect::<Vec<_>>().join(" ");
                 if text.is_empty() {
                     "none".to_owned()
@@ -1292,7 +1305,9 @@ fn contract_own(property: Property, longhands: &[Property], values: Vec<Value>) 
                     let is_named = property == Property::ANIMATION_RANGE
                         && row[0].items()[0] == *value
                         && !value.is(Word::NORMAL);
-                    if *value != longhands[at].initial() && !is_named {
+                    let is_whole =
+                        property == Property::ANIMATION_RANGE && *value == Value::Percent(100.0);
+                    if *value != longhands[at].initial() && !is_named && !is_whole {
                         text.push_str(&format!(" {value}"));
                     }
                 }

@@ -373,6 +373,8 @@ pub struct LazyBlock {
     source: RefCell<Option<(Rc<Source>, Range<usize>)>>,
     /// The declarations.
     block: RefCell<Block>,
+    /// Whether they are those of a keyframe, which takes fewer of them.
+    is_keyframe: bool,
 }
 
 /// The source of a style sheet.
@@ -402,13 +404,35 @@ impl LazyBlock {
         LazyBlock {
             source: RefCell::new(Some((source, range))),
             block: RefCell::default(),
+            is_keyframe: false,
+        }
+    }
+
+    /// Keeps the source of the declarations of a keyframe.
+    pub fn keyframe(source: Rc<Source>, range: Range<usize>) -> LazyBlock {
+        LazyBlock {
+            is_keyframe: true,
+            ..LazyBlock::new(source, range)
         }
     }
 
     /// Reads the declarations if that was not done yet.
     fn load(&self) {
         if let Some((source, range)) = self.source.take() {
-            *self.block.borrow_mut() = Block::parse(&source.text[range], source.context());
+            let mut block = Block::parse(&source.text[range], source.context());
+            if self.is_keyframe {
+                block.list.retain(|each| {
+                    let is_fine = match each.target {
+                        Target::Known(
+                            Property::ANIMATION_TIMING_FUNCTION | Property::ANIMATION_COMPOSITION,
+                        ) => true,
+                        Target::Known(property) => !property.name().starts_with("animation-"),
+                        Target::Custom(_) => true,
+                    };
+                    is_fine && !each.is_important
+                });
+            }
+            *self.block.borrow_mut() = block;
         }
     }
 
@@ -433,6 +457,7 @@ impl From<Block> for LazyBlock {
         LazyBlock {
             source: RefCell::default(),
             block: RefCell::new(block),
+            is_keyframe: false,
         }
     }
 }

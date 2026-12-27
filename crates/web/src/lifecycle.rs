@@ -39,6 +39,7 @@ impl Web {
 
     /// Follows an element that left a document.
     pub fn element_disconnected(&self, node: NodeRef, parent: NodeRef) {
+        self.leave_motion(node);
         if let Some(document) = crate::document::info(node.owner())
             && document.focused.get() == Some(node)
         {

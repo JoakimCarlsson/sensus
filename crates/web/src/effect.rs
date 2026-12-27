@@ -323,6 +323,8 @@ pub struct EffectData {
     pub keyframes: RefCell<Vec<Keyframe>>,
     /// How values are put onto those below.
     pub composite: Cell<Composite>,
+    /// How values change from keyframes that are not there.
+    pub usual: RefCell<Easing>,
     /// Whether every repetition goes on where the last one ended.
     pub accumulates: Cell<bool>,
     /// The animation it belongs to.
@@ -377,7 +379,7 @@ impl EffectData {
         let keyframes = self.keyframes.borrow();
         let below = (scene.below)(target)?;
         let mut stops: Vec<Stop> = Vec::with_capacity(keyframes.len() + 2);
-        let usual = Easing::Linear;
+        let usual = self.usual.borrow();
         for (keyframe, style) in keyframes.iter().zip(scene.styles) {
             if !keyframe.sets(target, scene.flow) {
                 continue;
@@ -457,11 +459,15 @@ pub fn raw(text: &str) -> css::Value {
     }))
 }
 
-/// Returns the value a style has.
+/// Returns the value a style has; `initial` for a property of the page that was
+/// never set.
 pub fn value_in(style: &css::style::Style, target: Target) -> Option<css::Value> {
     match target {
         Target::Known(property) => Some(style.get(property).clone()),
-        Target::Custom(name) => style.custom.get(name).map(|text| raw(&text)),
+        Target::Custom(name) => Some(match style.custom.get(name) {
+            Some(text) => raw(&text),
+            None => css::Word::INITIAL.into(),
+        }),
     }
 }
 
@@ -1068,6 +1074,7 @@ fn construct(web: &Web, proto: Obj, args: &[Value]) -> Result {
             timing: old.timing.clone(),
             keyframes: old.keyframes.clone(),
             composite: old.composite.clone(),
+            usual: old.usual.clone(),
             accumulates: old.accumulates.clone(),
             animation: Cell::new(None),
         };

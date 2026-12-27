@@ -1109,7 +1109,12 @@ impl Web {
         if !property.is_shorthand() {
             return self.used_value(node, pseudo, &style, property).to_string();
         }
-        let get = |property: Property| Some(self.used_value(node, pseudo, &style, property));
+        let get = |part: Property| {
+            if part == Property::ANIMATION_DURATION && property == Property::ANIMATION {
+                return Some(style.get(part).clone());
+            }
+            Some(self.used_value(node, pseudo, &style, part))
+        };
         css::shorthand::contract(property, &get).unwrap_or_default()
     }
 
@@ -1132,6 +1137,13 @@ impl Web {
             return value;
         }
         let value = style.get(property);
+        if property == Property::ANIMATION_DURATION {
+            let items = value.items().iter().map(|item| match item.word() {
+                Some(css::Word::AUTO) => css::Value::Size(0.0, css::Unit::S),
+                _ => item.clone(),
+            });
+            return css::Value::list(items.collect());
+        }
         let name = property.name();
         if name.ends_with("color") || name.ends_with("shadow") {
             return settle_color(value, style);
@@ -1141,7 +1153,7 @@ impl Web {
 }
 
 /// Puts the colour of the text where a value asks for it.
-fn settle_color(value: &css::Value, style: &css::style::Style) -> css::Value {
+pub fn settle_color(value: &css::Value, style: &css::style::Style) -> css::Value {
     use css::color::{Surroundings, resolve};
     match value {
         css::Value::Word(css::Word::CURRENTCOLOR) => style.get(Property::COLOR).clone(),

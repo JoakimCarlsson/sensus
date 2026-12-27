@@ -922,7 +922,7 @@ impl Rules<'_> {
             }
             let inside = scanner.block();
             if let Some(places) = places {
-                let block = Rc::new(LazyBlock::new(self.source.clone(), inside));
+                let block = Rc::new(LazyBlock::keyframe(self.source.clone(), inside));
                 rules.push(make(
                     RuleKind::Keyframe(RefCell::new(places), block),
                     Vec::new(),
@@ -988,7 +988,7 @@ pub fn keyframes_name(text: &str) -> Option<Atom> {
             });
             (!is_reserved).then(|| Atom::new(&name))
         }
-        (Some(Token::String(name)), None) => Some(Atom::new(&name)),
+        (Some(Token::String(name)), None) if !name.is_empty() => Some(Atom::new(&name)),
         _ => None,
     }
 }

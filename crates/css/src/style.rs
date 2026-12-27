@@ -651,6 +651,9 @@ pub fn compute(property: Property, value: &Value, basis: &Basis) -> Value {
             }
             Value::list(items)
         }
+        Property::ANIMATION_TIMING_FUNCTION | Property::TRANSITION_TIMING_FUNCTION => {
+            crate::easing::settle(&generic(value, basis))
+        }
         Property::OPACITY
         | Property::FILL_OPACITY
         | Property::STROKE_OPACITY

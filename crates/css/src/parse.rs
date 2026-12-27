@@ -774,7 +774,8 @@ impl Reader<'_, '_> {
                             | Word::JUMP_NONE
                             | Word::JUMP_BOTH
                     );
-                    if !is_known || way == Word::JUMP_NONE && items[0].number()? < 2.0 {
+                    let is_one = items[0].number().is_some_and(|number| number < 2.0);
+                    if !is_known || way == Word::JUMP_NONE && is_one {
                         return None;
                     }
                     if matches!(way, Word::END | Word::JUMP_END) {
@@ -788,6 +789,7 @@ impl Reader<'_, '_> {
                 self.input.skip_space();
                 let mut number = None;
                 let mut places = Vec::new();
+                let mut is_split = false;
                 loop {
                     self.input.skip_space();
                     let mark = self.input.mark();
@@ -795,11 +797,12 @@ impl Reader<'_, '_> {
                         && let Some(found) = self.numeric(Kind::Number, Range::ALL)
                     {
                         number = Some(found);
+                        is_split = !places.is_empty();
                         continue;
                     }
                     self.input.back(mark);
                     match self.numeric(Kind::Percentage, Range::ALL) {
-                        Some(found) if places.len() < 2 => places.push(found),
+                        Some(found) if places.len() < 2 && !is_split => places.push(found),
                         _ => {
                             self.input.back(mark);
                             break;
@@ -809,6 +812,9 @@ impl Reader<'_, '_> {
                 items.push(number?);
                 items.extend(places);
                 if self.comma(&mut items).is_none() {
+                    if !items.contains(&Value::Mark(',')) {
+                        return None;
+                    }
                     break;
                 }
             },
@@ -916,9 +922,16 @@ impl Reader<'_, '_> {
         let mut items = Vec::new();
         let found = self.node(property.grammar(), &mut items);
         self.property = before;
-        let is_broken = property == Property::GRID_TEMPLATE_AREAS
-            && matches!(items.first(), Some(Value::Text(_)))
-            && !crate::areas::is_valid(&items);
+        let is_broken = match property {
+            Property::GRID_TEMPLATE_AREAS => {
+                matches!(items.first(), Some(Value::Text(_))) && !crate::areas::is_valid(&items)
+            }
+            Property::ANIMATION_NAME => {
+                let is_empty = |item: &Value| matches!(item, Value::Text(text) if text.is_empty());
+                items.iter().any(is_empty)
+            }
+            _ => false,
+        };
         (found && !items.is_empty() && !is_broken).then(|| tidy(property, items))
     }
 }
@@ -1068,6 +1081,30 @@ fn tidy(property: Property, mut items: Vec<Value>) -> Value {
             }
         }
         Property::FONT_FAMILY => items = tidy_family(&items),
+        Property::ANIMATION_NAME => {
+            for item in &mut items {
+                if let Value::Text(text) = item {
+                    let is_kept = Word::find(text).is_some_and(|word| {
+                        word.is_global() || matches!(word, Word::NONE | Word::DEFAULT)
+                    });
+                    if !is_kept {
+                        *item = Value::Name(Atom::new(text));
+                    }
+                }
+            }
+        }
+        Property::ANIMATION_RANGE_START | Property::ANIMATION_RANGE_END => {
+            let usual = match property {
+                Property::ANIMATION_RANGE_START => 0.0,
+                _ => 100.0,
+            };
+            let mut is_named = false;
+            items.retain(|item| {
+                let is_usual = is_named && *item == Value::Percent(usual);
+                is_named = item.word().is_some();
+                !is_usual
+            });
+        }
         Property::DISPLAY => tidy_display(&mut items),
         Property::BORDER_TOP_LEFT_RADIUS
         | Property::BORDER_TOP_RIGHT_RADIUS
@@ -1289,6 +1326,30 @@ fn tidy_display(items: &mut Vec<Value>) {
     }
 }
 
+/// Reports whether a name is that of a function that counts siblings.
+pub fn is_sibling_function(name: &str) -> bool {
+    name.eq_ignore_ascii_case("sibling-index") || name.eq_ignore_ascii_case("sibling-count")
+}
+
+/// Reports whether a value whose only unknown parts are counts of siblings is
+/// valid with any count.
+fn is_valid_count(property: Property, text: &str, pieces: &[Piece], context: Context) -> bool {
+    let is_only = pieces.iter().all(|piece| match &piece.token {
+        Token::Function(name) => {
+            is_sibling_function(name)
+                || !["var", "env", "attr", "if"]
+                    .iter()
+                    .any(|known| name.eq_ignore_ascii_case(known))
+        }
+        _ => true,
+    });
+    if !is_only {
+        return true;
+    }
+    let made = crate::substitute::substitute(text, &mut crate::substitute::Counts);
+    made.is_some_and(|text| parse(property, &text, context, &mut Vec::new()))
+}
+
 /// Reports whether a value has parts that are only known for an element.
 /// Returns nothing if those are not valid.
 pub fn needs_element(pieces: &[Piece]) -> Option<bool> {
@@ -1298,9 +1359,11 @@ pub fn needs_element(pieces: &[Piece]) -> Option<bool> {
             continue;
         };
         let is_var = name.eq_ignore_ascii_case("var");
-        let is_other = ["env", "attr", "if"]
-            .iter()
-            .any(|known| name.eq_ignore_ascii_case(known));
+        let is_sibling = is_sibling_function(name);
+        let is_other = is_sibling
+            || ["env", "attr", "if"]
+                .iter()
+                .any(|known| name.eq_ignore_ascii_case(known));
         if !is_var && !is_other {
             continue;
         }
@@ -1310,6 +1373,8 @@ pub fn needs_element(pieces: &[Piece]) -> Option<bool> {
             .filter(|piece| piece.token != Token::Whitespace);
         let first = rest.next().map(|piece| &piece.token);
         let is_fine = match first {
+            None | Some(Token::ParenClose) => is_sibling,
+            Some(_) if is_sibling => false,
             Some(Token::Ident(name)) => !is_var || name.starts_with("--") && name.len() > 2,
             _ => !is_var && name.eq_ignore_ascii_case("if"),
         };
@@ -1359,6 +1424,7 @@ pub fn parse(
     }
     match needs_element(&pieces) {
         None => return false,
+        Some(true) if !is_valid_count(property, text, &pieces, context) => return false,
         Some(true) => {
             let raw = Rc::new(Raw {
                 text: text.trim().to_owned(),

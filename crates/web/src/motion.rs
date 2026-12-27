@@ -31,7 +31,12 @@ use std::time::Duration;
 type Place = (NodeRef, Option<PseudoKey>);
 
 /// The pseudo-elements that can have animations.
-const PSEUDOS: [PseudoKey; 3] = [PseudoKey::Before, PseudoKey::After, PseudoKey::Marker];
+const PSEUDOS: [PseudoKey; 4] = [
+    PseudoKey::Before,
+    PseudoKey::After,
+    PseudoKey::Marker,
+    PseudoKey::Backdrop,
+];
 
 thread_local! {
     static VERSION: Cell<u64> = const { Cell::new(0) };
@@ -405,7 +410,8 @@ fn transits(style: &Style, before: &Style) -> Vec<(Target, Transit)> {
 fn is_generated(key: PseudoKey, style: &Style) -> bool {
     let content = style.get(Property::CONTENT);
     let is_empty = content.is(Word::NONE) || content.is(Word::NORMAL);
-    !style.get(Property::DISPLAY).is(Word::NONE) && (key == PseudoKey::Marker || !is_empty)
+    let is_plain = matches!(key, PseudoKey::Marker | PseudoKey::Backdrop);
+    !style.get(Property::DISPLAY).is(Word::NONE) && (is_plain || !is_empty)
 }
 
 impl Web {
@@ -709,6 +715,7 @@ impl Web {
                 (name, self.text(what)),
                 ("elapsedTime", (elapsed / 1000.0).into()),
                 ("pseudoElement", self.text(key.map_or("", pseudo_text))),
+                ("animation", object.into()),
             ];
             let interface = Interface::find(interface.as_bytes()).expect("it exists");
             let made = event::new_event(self, interface, kind, event::flag::BUBBLES, &fields);
@@ -1044,7 +1051,9 @@ impl Web {
             };
             let is_hidden = own.get(Property::DISPLAY).is(Word::NONE);
             let mut changed = false;
-            if !is_hidden {
+            let has_some = motion.styled.borrow().contains_key(&(node, None));
+            let is_kept = is_hidden && (has_some || before.contains_key(&(node, None)));
+            if !is_hidden || is_kept {
                 changed |= self.sync_animations((node, None), &own, looks, motion);
             }
             changed |= self.sync_transitions((node, None), &before, &own, looks);
@@ -1062,7 +1071,15 @@ impl Web {
                 continue;
             }
             for key in PSEUDOS {
-                if key == PseudoKey::Marker && !own.get(Property::DISPLAY).is(Word::LIST_ITEM) {
+                let is_possible = match key {
+                    PseudoKey::Marker => own.get(Property::DISPLAY).is(Word::LIST_ITEM),
+                    PseudoKey::Backdrop => {
+                        let own = self.info(node);
+                        own.is_modal.get() || own.is_popover_open.get()
+                    }
+                    _ => true,
+                };
+                if !is_possible {
                     continue;
                 }
                 if styles.pseudo(node, key, &live).is_none() {
@@ -1252,6 +1269,8 @@ impl Web {
                     *what.keyframes.borrow_mut() = made;
                     has_changed = true;
                 }
+                let usual = cycled(style, Property::ANIMATION_TIMING_FUNCTION, number);
+                *what.usual.borrow_mut() = Easing::of(&usual);
             }
         }
         *known.borrow_mut() = Some(rule);
@@ -1310,8 +1329,12 @@ impl Web {
             if !looks.styles.has_starting() {
                 return None;
             }
-            let live = Live::new(self);
-            looks.styles.starting(place.0, place.1, &live)
+            let calm = Live {
+                web: self,
+                is_calm: true,
+            };
+            let style = looks.styles.starting(place.0, place.1, &calm)?;
+            (!style.get(Property::DISPLAY).is(Word::NONE)).then_some(style)
         });
         let Some(old) = old else { return false };
         let all = transits(after, &old);
@@ -1365,6 +1388,10 @@ impl Web {
                     && (transit.allows_jumps || scene.is_smooth(*target, one, &to))
             };
             let Some(current) = current else {
+                let from = match *target {
+                    Target::Known(_) => crate::cssom::settle_color(&from, &old),
+                    Target::Custom(_) => from,
+                };
                 if can_go(&from) {
                     let course = Course {
                         target: *target,
@@ -1417,6 +1444,29 @@ impl Web {
             self.targets_changed();
         }
         has_changed
+    }
+
+    /// Stops what styles started for an element that left its document and all
+    /// inside of it.
+    pub fn leave_motion(&self, node: NodeRef) {
+        let Some(info) = info(node.owner()) else {
+            return;
+        };
+        let motion = &info.motion;
+        for key in [None].into_iter().chain(PSEUDOS.map(Some)) {
+            let place = (node, key);
+            motion.before.borrow_mut().remove(&place);
+            motion.styled.borrow_mut().remove(&place);
+        }
+        let list = List::from_vec(&self.heap, motion.list.borrow().clone());
+        for object in list.iter() {
+            let own = animation(object);
+            if own.owner.get().is_some_and(|(owner, _)| owner == node) {
+                self.cancel(*object);
+                own.owner.set(None);
+                self.targets_changed();
+            }
+        }
     }
 
     /// Stops a transition for good.

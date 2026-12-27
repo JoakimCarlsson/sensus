@@ -16,9 +16,27 @@ pub trait Values {
     /// Returns the value of an attribute.
     fn attribute(&mut self, name: &str) -> Option<String>;
 
+    /// Returns how many siblings there are, or which of them this is.
+    fn siblings(&mut self, _is_count: bool) -> usize {
+        2
+    }
+
     /// Reports whether the condition of `if()` holds.
     fn holds(&mut self, _condition: &str) -> bool {
         false
+    }
+}
+
+/// Knows nothing but that there are two siblings.
+pub struct Counts;
+
+impl Values for Counts {
+    fn custom(&mut self, _name: Atom) -> Option<Rc<str>> {
+        None
+    }
+
+    fn attribute(&mut self, _name: &str) -> Option<String> {
+        None
     }
 }
 
@@ -73,9 +91,10 @@ fn environment(name: &str) -> Option<&'static str> {
 
 /// Reports whether a name is that of a function that is replaced.
 fn is_replaced(name: &str) -> bool {
-    ["var", "env", "attr", "if"]
-        .iter()
-        .any(|known| name.eq_ignore_ascii_case(known))
+    crate::parse::is_sibling_function(name)
+        || ["var", "env", "attr", "if"]
+            .iter()
+            .any(|known| name.eq_ignore_ascii_case(known))
 }
 
 /// Writes a text with values in place of functions.
@@ -144,6 +163,11 @@ fn replace(
     out: &mut String,
     depth: usize,
 ) -> Option<()> {
+    if crate::parse::is_sibling_function(name) {
+        let is_count = name.eq_ignore_ascii_case("sibling-count");
+        out.push_str(&values.siblings(is_count).to_string());
+        return Some(());
+    }
     if name.eq_ignore_ascii_case("if") {
         let mut rest = Some(inside);
         while let Some(text) = rest {
