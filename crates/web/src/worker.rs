@@ -432,6 +432,7 @@ impl Web {
                 kind,
                 frame: "none",
                 is_focused: false,
+                focused_at: 0,
                 around: Vec::new(),
             };
             web.enter_visitor(global, seen, above.filter(|_| is_local));

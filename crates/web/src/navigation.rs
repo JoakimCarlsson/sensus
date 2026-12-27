@@ -5,7 +5,7 @@ use crate::bind::{Class, both, call};
 use crate::clone::Message;
 use crate::document::{self, DocumentInfo, Ready, blank, info};
 use crate::event;
-use crate::fetching::{Mode, Outcome, Request, Response};
+use crate::fetching::{Mode, Outcome, Request, Response, Visit};
 use crate::idl::Interface;
 use crate::mime::Mime;
 use crate::origin::Origin;
@@ -700,6 +700,11 @@ impl Web {
         let asked = request.clone();
         let source = self.source_of(from);
         let given = text.clone();
+        let visit = match &how {
+            How::Reload => Visit::Reload,
+            How::Traverse(_) => Visit::History,
+            _ => Visit::New,
+        };
         let work = move |web: &Web, held: &[AnyGc], outcome: Outcome| {
             let global = web.inner_of(object_of(held[0]));
             let entry = match &how {
@@ -718,6 +723,7 @@ impl Web {
         };
         let mut request = request;
         request.place = place.id;
+        request.visit = visit;
         let ticket = self.next_ticket.get();
         place.ticket.set(ticket);
         place.visit.set(ticket);
@@ -862,6 +868,7 @@ impl Web {
                 _ => "top-level",
             },
             is_focused: window.parent.get().is_none(),
+            focused_at: 0,
             around: around.map(|own| self.origin_of(own)).collect(),
         };
         self.enter_visitor(global, seen, registration);

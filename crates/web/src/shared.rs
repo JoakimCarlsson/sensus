@@ -110,15 +110,17 @@ impl Mailbox {
         std::mem::take(&mut notes)
     }
 
-    /// Returns the answer of a service worker to a request, if it came.
-    pub fn take_answer(&self, ticket: u32) -> Option<crate::service::registry::Answer> {
+    /// Returns the next part of what a service worker answers to a request, if
+    /// it came.
+    pub fn take_answer(&self, ticket: u32) -> Option<crate::service::registry::News> {
         use crate::service::registry::News;
         let mut notes = lock(&self.notes);
-        let is_it =
-            |note: &Note| matches!(note, Note::Service(News::Answer(own, _)) if *own == ticket);
+        let is_it = |note: &Note| {
+            matches!(note, Note::Service(News::Answer(own, _) | News::Piece(own, _)) if *own == ticket)
+        };
         let place = notes.iter().position(is_it)?;
         match notes.remove(place) {
-            Some(Note::Service(News::Answer(_, answer))) => Some(answer),
+            Some(Note::Service(news)) => Some(news),
             _ => None,
         }
     }

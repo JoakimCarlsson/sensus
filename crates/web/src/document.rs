@@ -302,6 +302,21 @@ impl Web {
         }
     }
 
+    /// Reports whether the user is in a document or a frame in it.
+    pub fn has_focus(&self, document: NodeRef) -> bool {
+        let mut document = document;
+        while let Some(global) = self.global_for(document)
+            && let Some(scope) = self.scope_of(global)
+            && let Some(frame) = scope.window().frame.get()
+        {
+            document = frame.owner();
+            if info(document).and_then(|info| info.focused.get()) != Some(frame) {
+                return false;
+            }
+        }
+        self.global_for(document).is_some()
+    }
+
     /// Makes the document programs get from `createHTMLDocument`.
     fn new_html_document(&self, title: Option<&str>) -> NodeRef {
         let document = self.new_document(Mode::Html, blank(), "text/html");
@@ -959,17 +974,7 @@ pub const CLASSES: &[Class] = &[
                 Ok(Value::UNDEFINED)
             }),
             call("hasFocus", |web, this, _| {
-                let mut document = web.node(this);
-                while let Some(global) = web.global_for(document)
-                    && let Some(scope) = web.scope_of(global)
-                    && let Some(frame) = scope.window().frame.get()
-                {
-                    document = frame.owner();
-                    if info(document).and_then(|info| info.focused.get()) != Some(frame) {
-                        return Ok(Value::FALSE);
-                    }
-                }
-                Ok(web.global_for(document).is_some().into())
+                Ok(web.has_focus(web.node(this)).into())
             }),
             call("hidden", |web, this, _| {
                 Ok(own_info(web, this).is_hidden.get().into())

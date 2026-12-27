@@ -1275,7 +1275,8 @@ pub const CLASSES: &[Class] = &[
          IDBVersionChangeEvent CookieChangeEvent PageRevealEvent PageSwapEvent DeviceMotionEvent \
          DeviceOrientationEvent TextEvent NavigateEvent NavigationCurrentEntryChangeEvent \
          ContentVisibilityAutoStateChangeEvent PictureInPictureEvent MediaStreamTrackEvent \
-         WebGLContextEvent SnapEvent",
+         WebGLContextEvent SnapEvent ExtendableEvent InstallEvent FetchEvent \
+         ExtendableMessageEvent",
         &[call(NEW, construct)],
     ),
     (

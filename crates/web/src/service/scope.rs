@@ -8,13 +8,13 @@ use crate::bind::{Class, call};
 use crate::clone::{Message, given_in};
 use crate::error::new_exception;
 use crate::event::{self, flag};
-use crate::fetching::{Outcome, Redirect, Response, Tainting};
+use crate::fetching::{Outcome, Piece, Redirect, Response, Tainting};
 use crate::http::{self, Guard};
 use crate::idl::Interface;
 use crate::object::{data, head};
 use crate::port;
 use crate::shared::{Note, lock};
-use crate::streams::{self, mark_handled};
+use crate::streams::{self, mark_handled, readable};
 use crate::web::Web;
 use gc::{Marker, Trace};
 use js::object::Obj;
@@ -41,6 +41,8 @@ enum Kind {
         handled: Obj,
         /// Whether the program wants to answer.
         is_taken: bool,
+        /// The body that is handed over part by part.
+        stream: Option<Obj>,
     },
     /// Anything else.
     Other,
@@ -74,8 +76,12 @@ unsafe impl Trace for Own {
     fn trace(&self, marker: &mut Marker) {
         for one in &*self.running.borrow() {
             one.event.trace(marker);
-            if let Kind::Fetch { handled, .. } = &one.kind {
+            if let Kind::Fetch {
+                handled, stream, ..
+            } = &one.kind
+            {
                 handled.trace(marker);
+                stream.trace(marker);
             }
         }
     }
@@ -448,6 +454,7 @@ fn answer(web: &Web, asked: Asked) {
         url,
         handled,
         is_taken: false,
+        stream: None,
     };
     run(web, made, kind);
 }
@@ -464,16 +471,70 @@ fn forget(web: &Web, wanted: &Reply) {
         open(&web.shared.services).end_event(&own(web).version);
         return;
     }
-    let made = own(web).running.borrow().iter().find_map(|one| {
-        matches!(&one.kind, Kind::Fetch { reply, .. } if is_it(reply)).then_some(one.event)
-    });
-    let Some(made) = made else { return };
+    let found = own(web)
+        .running
+        .borrow()
+        .iter()
+        .find_map(|one| match &one.kind {
+            Kind::Fetch { reply, stream, .. } if is_it(reply) => Some((one.event, *stream)),
+            _ => None,
+        });
+    let Some((made, stream)) = found else { return };
+    if let Some(stream) = stream {
+        let reason = new_exception(web, "AbortError", "The user aborted a request.");
+        mark_handled(readable::cancel(web, stream, reason.into()));
+        web.checkpoint();
+        return;
+    }
     let request = web.field(event::event(&made).fields.get(), "request");
     if let Some(request) = request.as_object() {
         let reason = new_exception(web, "AbortError", "The user aborted a request.");
         abort::abort(web, http::signal_of(request), reason.into());
         web.checkpoint();
     }
+}
+
+/// Hands over a part of the body of an answer, with the event.
+fn pass_on(web: &Web, held: &streams::Held, piece: Piece) {
+    let made = streams::object(held[0]);
+    let is_last = !matches!(piece, Piece::Data(_));
+    let reply = with(web, made, |one| match &one.kind {
+        Kind::Fetch { reply, .. } => Some(reply.clone()),
+        _ => None,
+    });
+    if let Some((mailbox, ticket)) = reply.flatten() {
+        tell(&mailbox, News::Piece(ticket, piece));
+    }
+    if is_last {
+        with(web, made, |one| one.pending -= 1);
+        end_if_over(web, made);
+    }
+}
+
+/// Answers a request with the head of a `Response` and hands over its body as it
+/// comes. Returns whether the body is a stream.
+fn respond_in_parts(web: &Web, made: Obj, response: Obj) -> bool {
+    let url = with(web, made, |one| match &one.kind {
+        Kind::Fetch { url, .. } => Some(url.clone()),
+        _ => None,
+    });
+    let packed = http::pack(web, response, Value::NULL);
+    let Some(mut head) = url.flatten().and_then(|url| packed.into_response(&url)) else {
+        return false;
+    };
+    if !http::is_streamed(response) {
+        return false;
+    }
+    head.is_partial = true;
+    with(web, made, |one| one.pending += 1);
+    reply_to(web, made, Answer::Give(Box::new(head)));
+    let found = http::stream_body(web, response, streams::held([made.into()]), pass_on);
+    with(web, made, |one| {
+        if let Kind::Fetch { stream, .. } = &mut one.kind {
+            *stream = found;
+        }
+    });
+    true
 }
 
 /// Answers a request with what the program returned for it.
@@ -486,6 +547,9 @@ fn respond(web: &Web, made: Obj, value: Value) {
     if http::check_unused(web, response).is_err() {
         web.take_exception();
         return fail("the service worker answered with a Response that was read");
+    }
+    if respond_in_parts(web, made, response) {
+        return;
     }
     let body = http::read_body(web, response);
     let held = streams::held([made.into(), value]);

@@ -155,6 +155,21 @@ pub struct Request {
     /// The number service workers know the window or worker by that asks, or
     /// 0 if none is to answer.
     pub client: u32,
+    /// Whether it is for a document that is loaded again or that the history
+    /// leads to.
+    pub visit: Visit,
+}
+
+/// Why a document is asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Visit {
+    /// It is new.
+    #[default]
+    New,
+    /// It is loaded again.
+    Reload,
+    /// It was shown before.
+    History,
 }
 
 impl Request {
@@ -181,6 +196,7 @@ impl Request {
             place: 0,
             is_preflight: false,
             client: 0,
+            visit: Visit::New,
         }
     }
 
@@ -256,6 +272,8 @@ pub struct Flow {
     pub held: Vec<AnyGc>,
     /// What to do with a piece.
     work: std::rc::Rc<dyn Fn(&Web, &[AnyGc], Piece)>,
+    /// The service worker the response comes from.
+    server: Option<Arc<Version>>,
 }
 
 /// Reports whether an address has a port no page may use.
@@ -340,6 +358,8 @@ pub struct Waiting {
     is_passed: bool,
     /// The service worker that is being asked.
     server: Option<Arc<Version>>,
+    /// What that returned until now if all of it is wanted at once.
+    coming: Option<Box<Response>>,
 }
 
 /// Reports whether a header can be sent to anybody.
@@ -748,6 +768,7 @@ impl Web {
         let flow = Flow {
             held: held.clone(),
             work: std::rc::Rc::new(work),
+            server: None,
         };
         let ticket = self.start(request, held, Box::new(begin), false);
         number.set(ticket);
@@ -799,8 +820,12 @@ impl Web {
         let ticket = self.start(request, Vec::new(), work, true);
         self.advance(ticket);
         while result.borrow().is_none() {
-            if let Some(answer) = self.mailbox.take_answer(ticket) {
-                self.answered(ticket, answer);
+            if let Some(news) = self.mailbox.take_answer(ticket) {
+                match news {
+                    News::Piece(ticket, piece) => self.served_piece(ticket, piece),
+                    News::Answer(ticket, answer) => self.answered(ticket, answer),
+                    _ => {}
+                }
                 continue;
             }
             match self.client.wait(ticket) {
@@ -831,6 +856,7 @@ impl Web {
             is_blocking,
             is_passed: false,
             server: None,
+            coming: None,
         };
         self.roots.fetches.borrow_mut().insert(ticket, waiting);
         ticket
@@ -839,12 +865,14 @@ impl Web {
     /// Forgets a request.
     pub fn stop_fetch(&self, ticket: u32) {
         let asked = self.roots.fetches.borrow_mut().remove(&ticket);
-        let was_coming = self.roots.flows.borrow_mut().remove(&ticket).is_some();
-        if let Some(server) = asked.as_ref().and_then(|asked| asked.server.as_ref()) {
+        let coming = self.roots.flows.borrow_mut().remove(&ticket);
+        let server = asked.as_ref().and_then(|asked| asked.server.as_ref());
+        let server = server.or_else(|| coming.as_ref()?.server.as_ref());
+        if let Some(server) = server {
             let reply = (Arc::clone(&self.mailbox), ticket);
             tell(&server.mailbox, News::GiveUp(reply));
         }
-        if asked.is_some() || was_coming {
+        if asked.is_some() || coming.is_some() {
             self.client.stop(ticket);
         }
     }
@@ -1007,13 +1035,25 @@ impl Web {
             let Some(waiting) = fetches.get_mut(&ticket) else {
                 return;
             };
-            waiting.server = None;
+            let server = waiting.server.take();
             let outcome = match answer {
                 Answer::Pass => {
                     waiting.is_passed = true;
                     None
                 }
-                Answer::Give(response) => judge_served(waiting, *response),
+                Answer::Give(response) if response.is_partial && !waiting.request.in_pieces => {
+                    waiting.coming = Some(response);
+                    waiting.server = server;
+                    return;
+                }
+                Answer::Give(response) => {
+                    if response.is_partial
+                        && let Some(flow) = self.roots.flows.borrow_mut().get_mut(&ticket)
+                    {
+                        flow.server = server;
+                    }
+                    judge_served(waiting, *response)
+                }
                 Answer::Fail(why) => Some(Err(why)),
             };
             (outcome, waiting.request.clone())
@@ -1026,6 +1066,34 @@ impl Web {
             None => self.advance(ticket),
         }
         self.checkpoint();
+    }
+
+    /// Takes a part of what a service worker returns.
+    pub fn served_piece(&self, ticket: u32, piece: Piece) {
+        let whole = {
+            let mut fetches = self.roots.fetches.borrow_mut();
+            let coming = fetches
+                .get_mut(&ticket)
+                .and_then(|waiting| waiting.coming.as_mut());
+            match (coming, piece) {
+                (None, piece) => {
+                    drop(fetches);
+                    return self.piece(ticket, piece);
+                }
+                (Some(own), Piece::Data(bytes)) => {
+                    own.body.extend_from_slice(&bytes);
+                    return;
+                }
+                (Some(_), Piece::Failed(why)) => Answer::Fail(why),
+                (Some(_), _) => {
+                    let own = fetches.get_mut(&ticket).and_then(|own| own.coming.take());
+                    let Some(mut own) = own else { return };
+                    own.is_partial = false;
+                    Answer::Give(own)
+                }
+            }
+        };
+        self.answered(ticket, whole);
     }
 
     /// Returns what is behind the address of a `Blob`.

@@ -3,7 +3,7 @@
 use crate::abort;
 use crate::bind::{Class, NEW, call};
 use crate::coding::from_utf8;
-use crate::fetching::{self, Credentials, Mode, Piece, Redirect, Tainting, is_safe_header};
+use crate::fetching::{self, Credentials, Mode, Piece, Redirect, Tainting, Visit, is_safe_header};
 use crate::files::{Blob, blob_of};
 use crate::formdata::{Entry, entries_of};
 use crate::idl::Interface;
@@ -539,6 +539,10 @@ fn new_request(web: &Web, proto: Obj, args: &[Value]) -> Result<Obj> {
     let is_changed = init
         .as_object()
         .is_some_and(|init| web.own_keys(init).is_ok_and(|keys| !keys.is_empty()));
+    if is_changed {
+        inner.visit = Visit::New;
+    }
+    inner.client = web.scope().visitor.get();
     if is_changed && inner.mode == Mode::Navigate {
         inner.mode = Mode::SameOrigin;
     }
@@ -1079,6 +1083,85 @@ pub fn check_unused(web: &Web, object: Obj) -> Result<()> {
     response(&object).body.check(web)
 }
 
+/// Takes a part of a body, with what was kept.
+type Take = fn(&Web, &streams::Held, Piece);
+
+/// What hands over a stream part by part.
+struct Pump {
+    /// The stream.
+    stream: Obj,
+    /// What gets the parts.
+    take: Take,
+    /// What is kept for that.
+    held: streams::Held,
+}
+
+unsafe impl Trace for Pump {
+    fn trace(&self, marker: &mut Marker) {
+        self.stream.trace(marker);
+        self.held.iter().for_each(|value| value.trace(marker));
+    }
+}
+
+/// Reads the next part of a stream.
+fn pump(web: &Web, object: Obj) {
+    let own = object.data::<Pump>().expect("it is a pump");
+    let work = |web: &Web, outcome: readable::Outcome, held: &streams::Held| {
+        let object = streams::object(held[0]);
+        let own = object.data::<Pump>().expect("it is a pump");
+        let piece = match outcome {
+            readable::Outcome::Chunk(chunk) => {
+                let view = chunk.as_object();
+                let view = view.and_then(|view| Some(view.data::<ViewData>()?.element));
+                match web
+                    .copy_bytes(chunk)
+                    .filter(|_| view == Some(Element::Uint8))
+                {
+                    Some(bytes) => Piece::Data(bytes),
+                    None => Piece::Failed("a part of the body is no Uint8Array".to_owned()),
+                }
+            }
+            readable::Outcome::Close(_) => Piece::End,
+            readable::Outcome::Error(_) => Piece::Failed("the body broke off".to_owned()),
+        };
+        let goes_on = matches!(piece, Piece::Data(_));
+        (own.take)(web, &own.held, piece);
+        if goes_on {
+            web.when_settled(web.resolved(Value::UNDEFINED), *held, |vm, _, held| {
+                pump(Web::of(vm), streams::object(held[0]));
+            });
+        }
+    };
+    let request = readable::Request::Native(work, streams::held([object.into()]));
+    readable::read(web, own.stream, request);
+}
+
+/// Reports whether the body of a `Response` is a stream that is free to read.
+pub fn is_streamed(object: Obj) -> bool {
+    let body = &response(&object).body;
+    let stream = body.stream.get().filter(|_| body.bytes.borrow().is_none());
+    stream.is_some_and(|stream| readable::stream(&stream).reader.get().is_none())
+}
+
+/// Hands over the body of a `Response` part by part if it is a stream. Returns
+/// that stream.
+pub fn stream_body(web: &Web, object: Obj, held: streams::Held, take: Take) -> Option<Obj> {
+    let body = &response(&object).body;
+    let stream = body
+        .stream
+        .get()
+        .filter(|_| body.bytes.borrow().is_none())?;
+    if readable::acquire(web, None, stream, false).is_err() {
+        web.take_exception();
+        return None;
+    }
+    let made = Pump { stream, take, held };
+    let shape = web.bare_shape;
+    let object = js::object::Object::with(web, js::value::Kind::Object, shape, made);
+    pump(web, object);
+    Some(stream)
+}
+
 /// Reads the body of a `Response`. Returns the promise for its bytes as an
 /// `ArrayBuffer`, or for `null` if there is no body.
 pub fn read_body(web: &Web, object: Obj) -> Obj {
@@ -1339,8 +1422,12 @@ pub const CLASSES: &[Class] = &[
             call("keepalive", |_, this, _| {
                 Ok(request(&this).keepalive.into())
             }),
-            call("isReloadNavigation", |_, _, _| Ok(Value::FALSE)),
-            call("isHistoryNavigation", |_, _, _| Ok(Value::FALSE)),
+            call("isReloadNavigation", |_, this, _| {
+                Ok((request(&this).inner.visit == Visit::Reload).into())
+            }),
+            call("isHistoryNavigation", |_, this, _| {
+                Ok((request(&this).inner.visit == Visit::History).into())
+            }),
             call("duplex", |web, _, _| Ok(web.text("half"))),
             call("signal", |_, this, _| Ok(request(&this).signal.into())),
             call("clone", |web, this, _| {

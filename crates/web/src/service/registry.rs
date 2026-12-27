@@ -2,7 +2,7 @@
 //! them. All threads of a browser context share it.
 
 use crate::clone::Message;
-use crate::fetching::{Request, Response};
+use crate::fetching::{Piece, Request, Response};
 use crate::shared::{Mailbox, Note, lock};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
@@ -131,6 +131,8 @@ pub struct Seen {
     pub frame: &'static str,
     /// Whether the user is there.
     pub is_focused: bool,
+    /// Tells which of them the user went to last.
+    pub focused_at: u64,
     /// The origins of the windows around it.
     pub around: Vec<String>,
 }
@@ -193,6 +195,8 @@ pub enum News {
     Went(u32, Result<Option<Seen>, String>),
     /// The answer to a request.
     Answer(u32, Answer),
+    /// A part of the body of an answer.
+    Piece(u32, Piece),
     /// Prepare yourself.
     Install,
     /// Take over.
@@ -518,6 +522,30 @@ impl Registry {
         }
     }
 
+    /// Reports whether a worker was made to look for a new script.
+    pub fn is_update(&self, version: &Version) -> bool {
+        let Some((key, scope)) = self.owner(version) else {
+            return false;
+        };
+        let mut jobs = self.jobs.iter();
+        let job = jobs.find(|job| job.key == key && job.scope == scope);
+        job.is_some_and(|job| job.what == What::Update)
+    }
+
+    /// Notes which windows of an engine the user is in.
+    pub fn focus(&mut self, all: &[(u32, bool)]) {
+        for own in &mut self.visitors {
+            let Some((_, is_focused)) = all.iter().find(|(id, _)| *id == own.seen.number) else {
+                continue;
+            };
+            if *is_focused && !own.seen.is_focused {
+                self.stamp += 1;
+                own.seen.focused_at = self.stamp;
+            }
+            own.seen.is_focused = *is_focused;
+        }
+    }
+
     /// Returns the owner and scope of the registration of a worker.
     pub fn owner(&self, version: &Version) -> Option<(String, Url)> {
         let own = self.registration(version.registration)?;
@@ -792,7 +820,7 @@ impl Registry {
             visitor.key == own.key && (all || controller.is_some_and(|own| own.id == version.id))
         });
         let mut found: Vec<Seen> = visitors.map(|own| own.seen.clone()).collect();
-        found.sort_by_key(|own| !own.is_focused);
+        found.sort_by_key(|own| std::cmp::Reverse(own.focused_at));
         found
     }
 

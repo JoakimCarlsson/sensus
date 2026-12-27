@@ -268,6 +268,7 @@ impl Web {
         };
         info.focused.set(Some(to));
         document.touch();
+        self.note_focus();
         crate::control::note_value(self, to);
         if crate::caret::host_of(to) == Some(to)
             && !self

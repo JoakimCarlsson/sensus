@@ -345,6 +345,7 @@ pub fn follow(web: &Web, news: News) {
             }
         }
         News::Answer(ticket, answer) => web.answered(ticket, answer),
+        News::Piece(ticket, piece) => web.served_piece(ticket, piece),
         News::Navigate(number, url, reply) => match web.global_of_visitor(number) {
             Some(global) => web.go_for(global, url, reply),
             None => {
@@ -479,6 +480,7 @@ fn add_job(web: &Web, scope: Url, what: What) -> Obj {
     let key = web.storage_key(web.realm().global);
     let reply = (Arc::clone(&web.mailbox), ticket);
     web.shared.use_services();
+    web.note_focus();
     let job = Job::new(key.clone(), scope.clone(), what, reply);
     let is_first = open(&web.shared.services).add_job(job);
     if is_first {
@@ -594,6 +596,10 @@ fn post(web: &Web, this: Obj, args: &[Value]) -> Result {
     let given = given_in(web, args[1]);
     let message = Message::pack(web, args[0], &given)?;
     let version = &worker(&this).version;
+    if web.is_gone(worker(&this).global) {
+        let message = "The document of the ServiceWorker is gone.";
+        return Err(web.fail_dom("InvalidStateError", message));
+    }
     let scope = web.scope();
     let origin = web.origin_of(scope.global());
     let registry = open(&web.shared.services);
@@ -672,6 +678,21 @@ impl Web {
             let scope = self.scope_of(*global);
             scope.is_some_and(|scope| scope.visitor.get() == number)
         })
+    }
+
+    /// Tells service workers which windows the user is in.
+    pub fn note_focus(&self) {
+        if !self.shared.has_services() {
+            return;
+        }
+        let globals = self.roots.globals.borrow();
+        let windows = globals.iter().filter_map(|global| {
+            let scope = self.scope_of(*global)?;
+            scope.window.as_ref()?;
+            Some((scope.visitor.get(), self.has_focus(scope.document())))
+        });
+        let windows: Vec<(u32, bool)> = windows.collect();
+        open(&self.shared.services).focus(&windows);
     }
 
     /// Returns the address a global object was made with.
