@@ -1,0 +1,268 @@
+//! Reads and writes pictures: PNG, JPEG, GIF, WebP, BMP and ICO.
+
+mod bmp;
+mod gif;
+mod jpeg;
+mod jpeg_write;
+mod png;
+mod vp8;
+mod vp8_tables;
+mod vp8l;
+mod webp;
+
+pub use jpeg_write::write_jpeg;
+pub use png::write_png;
+pub use webp::write_webp;
+
+use std::sync::Arc;
+
+/// The most pixels a picture may have.
+const MOST_PIXELS: u64 = 1 << 28;
+/// The most pixels all frames of a picture may have together.
+const MOST_FRAMES_PIXELS: u64 = 1 << 29;
+
+/// A color with red, green, blue and alpha, where the others are not
+/// multiplied by alpha.
+pub type Pixel = [u8; 4];
+
+/// Pixels in rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bitmap {
+    /// Pixels in a row.
+    pub width: u32,
+    /// Rows.
+    pub height: u32,
+    /// The pixels.
+    pub pixels: Vec<Pixel>,
+}
+
+impl Bitmap {
+    /// Makes a bitmap that is all of one color.
+    ///
+    /// # Errors
+    ///
+    /// Fails when it would be too large or empty.
+    pub fn new(width: u32, height: u32, pixel: Pixel) -> Result<Bitmap, Broken> {
+        let count = u64::from(width) * u64::from(height);
+        if count == 0 || count > MOST_PIXELS {
+            return Err(Broken("the size is not possible"));
+        }
+        Ok(Bitmap {
+            width,
+            height,
+            pixels: vec![pixel; count as usize],
+        })
+    }
+
+    /// Returns a row.
+    pub fn row(&self, y: u32) -> &[Pixel] {
+        let from = y as usize * self.width as usize;
+        &self.pixels[from..from + self.width as usize]
+    }
+
+    /// Reports whether no pixel lets anything through.
+    pub fn is_opaque(&self) -> bool {
+        self.pixels.iter().all(|pixel| pixel[3] == 255)
+    }
+}
+
+/// A frame of a picture, as it is shown.
+#[derive(Clone, Debug)]
+pub struct Frame {
+    /// The whole picture at that time.
+    pub bitmap: Arc<Bitmap>,
+    /// How long it is shown, in milliseconds.
+    pub duration: u32,
+}
+
+/// A picture.
+#[derive(Clone, Debug)]
+pub struct Picture {
+    /// The frames. There is at least one.
+    pub frames: Vec<Frame>,
+    /// How often the frames are shown; 0 stands for forever.
+    pub loops: u32,
+    /// How the picture is turned, as EXIF numbers it from 1 to 8.
+    pub orientation: u8,
+}
+
+impl Picture {
+    /// Makes a picture that does not move.
+    fn still(bitmap: Bitmap) -> Picture {
+        Picture {
+            frames: vec![Frame {
+                bitmap: Arc::new(bitmap),
+                duration: 0,
+            }],
+            loops: 1,
+            orientation: 1,
+        }
+    }
+
+    /// Returns the first frame.
+    pub fn first(&self) -> &Arc<Bitmap> {
+        &self.frames[0].bitmap
+    }
+
+    /// Returns the size.
+    pub fn size(&self) -> (u32, u32) {
+        (self.first().width, self.first().height)
+    }
+
+    /// Turns all frames the way the picture says, so that none is turned
+    /// anymore.
+    pub fn turn(&mut self) {
+        let how = std::mem::replace(&mut self.orientation, 1);
+        if !(2..=8).contains(&how) {
+            return;
+        }
+        for frame in &mut self.frames {
+            frame.bitmap = Arc::new(turned(&frame.bitmap, how));
+        }
+    }
+}
+
+/// Returns a bitmap that was turned as EXIF numbers it.
+fn turned(bitmap: &Bitmap, how: u8) -> Bitmap {
+    let (width, height) = (bitmap.width, bitmap.height);
+    let (across, down) = if how >= 5 {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let mut pixels = Vec::with_capacity(bitmap.pixels.len());
+    for y in 0..down {
+        for x in 0..across {
+            let (from_x, from_y) = match how {
+                2 => (width - 1 - x, y),
+                3 => (width - 1 - x, height - 1 - y),
+                4 => (x, height - 1 - y),
+                5 => (y, x),
+                6 => (y, height - 1 - x),
+                7 => (width - 1 - y, height - 1 - x),
+                _ => (width - 1 - y, x),
+            };
+            pixels.push(bitmap.pixels[from_y as usize * width as usize + from_x as usize]);
+        }
+    }
+    Bitmap {
+        width: across,
+        height: down,
+        pixels,
+    }
+}
+
+/// Why a picture cannot be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Broken(pub &'static str);
+
+/// A format of pictures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Portable Network Graphics.
+    Png,
+    /// JPEG.
+    Jpeg,
+    /// Graphics Interchange Format.
+    Gif,
+    /// WebP.
+    Webp,
+    /// Windows bitmap.
+    Bmp,
+    /// Windows icon or cursor.
+    Ico,
+}
+
+impl Kind {
+    /// Finds out the format by the first bytes.
+    pub fn of(data: &[u8]) -> Option<Kind> {
+        match data {
+            [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => Some(Kind::Png),
+            [0xff, 0xd8, 0xff, ..] => Some(Kind::Jpeg),
+            [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some(Kind::Gif),
+            [
+                b'R',
+                b'I',
+                b'F',
+                b'F',
+                _,
+                _,
+                _,
+                _,
+                b'W',
+                b'E',
+                b'B',
+                b'P',
+                ..,
+            ] => Some(Kind::Webp),
+            [b'B', b'M', ..] => Some(Kind::Bmp),
+            [0, 0, 1 | 2, 0, ..] => Some(Kind::Ico),
+            _ => None,
+        }
+    }
+
+    /// Returns the type.
+    pub fn mime(self) -> &'static str {
+        match self {
+            Kind::Png => "image/png",
+            Kind::Jpeg => "image/jpeg",
+            Kind::Gif => "image/gif",
+            Kind::Webp => "image/webp",
+            Kind::Bmp => "image/bmp",
+            Kind::Ico => "image/x-icon",
+        }
+    }
+}
+
+/// Reads a picture.
+///
+/// # Errors
+///
+/// Fails when the format is not known or nothing of the picture can be shown.
+pub fn read(data: &[u8]) -> Result<Picture, Broken> {
+    match Kind::of(data).ok_or(Broken("the format is not known"))? {
+        Kind::Png => png::read(data),
+        Kind::Jpeg => jpeg::read(data),
+        Kind::Gif => gif::read(data),
+        Kind::Webp => webp::read(data),
+        Kind::Bmp => bmp::read(data),
+        Kind::Ico => bmp::read_icon(data),
+    }
+}
+
+/// Puts one color over another. Neither is multiplied by its alpha.
+#[inline]
+fn over(top: Pixel, below: Pixel) -> Pixel {
+    if top[3] == 255 || below[3] == 0 {
+        return top;
+    }
+    if top[3] == 0 {
+        return below;
+    }
+    let (high, low) = (u32::from(top[3]), u32::from(below[3]));
+    let rest = low * (255 - high);
+    let alpha = high * 255 + rest;
+    let mix = |at: usize| {
+        let sum = u32::from(top[at]) * high * 255 + u32::from(below[at]) * rest;
+        ((sum + alpha / 2) / alpha) as u8
+    };
+    [mix(0), mix(1), mix(2), ((alpha + 127) / 255) as u8]
+}
+
+/// Counts the pixels of all frames.
+struct Budget(u64);
+
+impl Budget {
+    /// Takes the pixels of another frame.
+    ///
+    /// # Errors
+    ///
+    /// Fails when there are too many.
+    fn take(&mut self, width: u32, height: u32) -> Result<(), Broken> {
+        self.0 += u64::from(width) * u64::from(height);
+        if self.0 > MOST_FRAMES_PIXELS {
+            return Err(Broken("there are too many frames"));
+        }
+        Ok(())
+    }
+}

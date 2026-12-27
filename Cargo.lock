@@ -95,6 +95,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "image"
+version = "0.1.0"
+dependencies = [
+ "compress",
+]
+
+[[package]]
 name = "js"
 version = "0.1.0"
 dependencies = [
@@ -120,6 +127,7 @@ name = "net"
 version = "0.1.0"
 dependencies = [
  "compress",
+ "ring",
  "rustls",
  "url",
  "webpki-roots",

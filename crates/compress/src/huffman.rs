@@ -137,7 +137,7 @@ impl Decoder {
 
 /// Chooses code lengths for symbols by how often they occur, none longer than
 /// `limit`.
-pub(crate) fn lengths(frequencies: &[u32], limit: usize) -> Vec<u8> {
+pub fn lengths(frequencies: &[u32], limit: usize) -> Vec<u8> {
     let mut lengths = vec![0u8; frequencies.len()];
     let mut order: Vec<usize> = (0..frequencies.len())
         .filter(|at| frequencies[*at] > 0)
@@ -204,7 +204,7 @@ pub(crate) fn lengths(frequencies: &[u32], limit: usize) -> Vec<u8> {
 
 /// Returns the canonical codes for lengths, with their bits reversed for
 /// writing.
-pub(crate) fn codes(lengths: &[u8]) -> Vec<u16> {
+pub fn codes(lengths: &[u8]) -> Vec<u16> {
     let mut counts = [0u32; LONGEST + 2];
     for length in lengths {
         counts[usize::from(*length)] += 1;
