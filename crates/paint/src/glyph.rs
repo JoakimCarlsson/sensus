@@ -1,6 +1,7 @@
 //! Drawing glyphs.
 
 use crate::raster::{Area, Mask, Raster, Rule};
+use crate::record::Op;
 use crate::source::{Projection, Smoothing, Source, Tile};
 use crate::stroke::{Stroke, stroke};
 use crate::surface::{Clip, Paint, Surface};
@@ -29,6 +30,9 @@ pub struct Run<'a> {
     pub bold: f32,
     /// The glyphs with where they are, down from the top.
     pub glyphs: &'a [(u16, Point)],
+    /// What each glyph stands for, for text that can be selected. Empty if
+    /// that does not matter.
+    pub text: &'a [Box<str>],
 }
 
 /// What a kept mask is for.
@@ -112,6 +116,22 @@ pub fn draw_glyphs(
     paint: &Paint,
     clip: &Clip,
 ) {
+    if let Some(record) = &mut surface.record {
+        if !clip.area.is_empty() {
+            record.ops.push(Op::Glyphs {
+                font: run.font.clone(),
+                size: run.size,
+                lean: run.lean,
+                bold: run.bold,
+                glyphs: run.glyphs.to_vec(),
+                text: run.text.to_vec(),
+                matrix: *matrix,
+                paint: paint.clone(),
+                clip: clip.clone(),
+            });
+        }
+        return;
+    }
     let face = &run.font.face;
     let has_colors = face.has_colors();
     let large = run.size * matrix.xx.hypot(matrix.yx).max(matrix.xy.hypot(matrix.yy));

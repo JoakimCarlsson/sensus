@@ -1,7 +1,7 @@
 //! A page that was laid out: where everything is in the window, and in which
 //! order it is painted.
 
-use crate::engine::{Engine, INSETS, Space, length};
+use crate::engine::{Engine, INSETS, Pages, Space, length};
 use crate::fragment::{Fragment, Shape};
 use crate::geometry::{Bounds, Len, Offset, Size};
 use crate::tree::{BoxId, Page, Tree, build, flag, is_transformed};
@@ -501,6 +501,12 @@ impl Order<'_> {
 impl View {
     /// Lays out a page.
     pub fn new(page: &dyn Page, root: Option<NodeRef>) -> View {
+        View::paged(page, root, None)
+    }
+
+    /// Lays out a page, whose content is not cut by the ends of printed pages
+    /// of a height, if there is one.
+    pub fn paged(page: &dyn Page, root: Option<NodeRef>, pages: Option<Len>) -> View {
         let tree = build(page, root);
         let device = page.device();
         let size = Size::new(Len::px(device.width), Len::px(device.height));
@@ -513,6 +519,10 @@ impl View {
             space.fixed.inline = Some(logical.inline);
             space.fixed.block = Some(logical.block);
             space.is_definite = true;
+            space.pages = pages.map(|height| Pages {
+                height,
+                at: Len::ZERO,
+            });
             let fragment = engine.layout(BoxId::VIEW, &space);
             add_spots(&mut spots, &fragment, Offset::default(), 0);
         }

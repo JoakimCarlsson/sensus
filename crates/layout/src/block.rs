@@ -156,6 +156,11 @@ impl Flow {
         !self.floats.is_empty()
     }
 
+    /// Ends the page before the next thing that asks for room.
+    pub fn force_break(&mut self) {
+        self.must_break = true;
+    }
+
     /// Moves down to the next column or page if something of a height does not
     /// fit into this one.
     pub fn make_room(&mut self, height: Len) {
@@ -203,6 +208,16 @@ pub struct Filling {
 }
 
 impl Filling {
+    /// Returns how much was placed.
+    pub fn len(&self) -> usize {
+        self.placed.len()
+    }
+
+    /// Takes away what was placed after some of it.
+    pub fn truncate(&mut self, count: usize) {
+        self.placed.truncate(count);
+    }
+
     /// Adds a fragment.
     pub fn add(&mut self, left: Len, start: Len, fragment: Rc<Fragment>, has_baseline: bool) {
         self.placed.push(Placed {
@@ -253,6 +268,16 @@ fn tallest(fragment: &Fragment, axes: Axes) -> Len {
     let children = fragment.children.iter();
     let inner = children.map(|child| tallest(&child.fragment, axes));
     inner.max().unwrap_or_default()
+}
+
+/// Returns how far down in a fragment its first line or picture starts.
+fn first_content(fragment: &Fragment) -> Len {
+    if !matches!(fragment.shape, crate::fragment::Shape::Block) {
+        return Len::ZERO;
+    }
+    let children = fragment.children.iter();
+    let found = children.map(|child| child.at.y + first_content(&child.fragment));
+    found.min().unwrap_or_default()
 }
 
 /// The content box of a block.
@@ -552,15 +577,79 @@ impl Engine<'_> {
         if own.is(flag::LINES) {
             self.fill_lines(id, room, flow, filling);
         } else {
-            for child in &own.children {
-                self.fill_child(id, *child, room, flow, filling);
-            }
+            self.fill_children(id, room, flow, filling);
         }
         if let Some(marker) = own.marker
             && !own.is(flag::FIELDSET)
         {
             self.fill_marker(id, marker, room, flow, filling);
         }
+    }
+
+    /// Lays out the blocks of a box. On pages, two of them that are not to be
+    /// parted start on the same one, if the first can be moved down.
+    fn fill_children(&self, id: BoxId, room: &Room, flow: &mut Flow, filling: &mut Filling) {
+        let mut before: Option<(Flow, usize, BoxId)> = None;
+        for child in &self.tree[id].children {
+            let here = flow
+                .pages
+                .map(|_| (flow.clone(), filling.placed.len(), *child));
+            self.fill_child(id, *child, room, flow, filling);
+            if let Some((again, from, last)) = &before
+                && self.is_parted(*last, *child, *from, here.as_ref(), flow, filling)
+            {
+                let (mut retry, last) = (again.clone(), *last);
+                let old: Vec<Placed> = filling.placed.drain(*from..).collect();
+                retry.commit();
+                retry.must_break = true;
+                retry.make_room(Len::ZERO);
+                if retry.cursor > again.next() {
+                    *flow = retry;
+                    self.fill_child(id, last, room, flow, filling);
+                    self.fill_child(id, *child, room, flow, filling);
+                } else {
+                    filling.placed.extend(old);
+                }
+            }
+            if !self.tree[*child].is(flag::OUT | flag::FLOATS) {
+                before = here;
+            }
+        }
+    }
+
+    /// Reports whether a page ends between two blocks that ask to stay
+    /// together. `from` is where the first is in what was placed.
+    fn is_parted(
+        &self,
+        first: BoxId,
+        second: BoxId,
+        from: usize,
+        here: Option<&(Flow, usize, BoxId)>,
+        flow: &Flow,
+        filling: &Filling,
+    ) -> bool {
+        let Some((pages, (_, middle, _))) = flow.pages.zip(here) else {
+            return false;
+        };
+        let avoids = |id: BoxId, property: Property| {
+            matches!(
+                self.style(id).word(property),
+                Word::AVOID | Word::AVOID_PAGE
+            )
+        };
+        if !avoids(first, Property::BREAK_AFTER) && !avoids(second, Property::BREAK_BEFORE) {
+            return false;
+        }
+        let page = |at: Len| (pages.at + at).0.div_euclid(pages.height.0.max(1));
+        let start = |placed: &Placed| match &placed.what {
+            What::Fragment(fragment, _) => Some(placed.start + first_content(fragment)),
+            What::Out(..) => None,
+        };
+        let earlier = filling.placed[from..*middle].iter().find_map(start);
+        let later = filling.placed[*middle..].iter().find_map(start);
+        earlier
+            .zip(later)
+            .is_some_and(|(earlier, later)| page(later) > page(earlier))
     }
 
     /// Puts a marker beside the first line of an item.
@@ -913,7 +1002,7 @@ impl Engine<'_> {
                 let to = to.min(right - margins.right);
                 own_space.available = (to - from).or_zero() + margins.inline();
             }
-            if matches!(own.kind, Kind::Block) {
+            if matches!(own.kind, Kind::Block | Kind::Table) {
                 own_space.pages = flow.pages_at(start);
             }
             let fragment = self.layout(child, &own_space);
@@ -942,7 +1031,11 @@ impl Engine<'_> {
                     continue;
                 }
             }
-            if is_whole && flow.pages.is_some() {
+            if is_whole
+                && let Some(pages) = flow.pages
+                && !matches!(own.kind, Kind::Table)
+                && size.block <= pages.height
+            {
                 flow.cursor = start;
                 flow.make_room(size.block);
                 start = flow.cursor;

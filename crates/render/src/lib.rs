@@ -56,7 +56,7 @@ pub fn draw(stage: &dyn Stage, root: NodeRef, size: (f64, f64), pixels: (u32, u3
         scale: 1.0,
         base: [0; 4],
     };
-    let mut painter = painter::Painter::new(&view, stage, &shot);
+    let mut painter = painter::Painter::new(&view, stage, &shot, false);
     painter.scale = f64::from(pixels.0) / size.0.max(1e-6);
     let matrix = Matrix {
         xx: (f64::from(pixels.0) / size.0.max(1e-6)) as f32,
@@ -69,5 +69,14 @@ pub fn draw(stage: &dyn Stage, root: NodeRef, size: (f64, f64), pixels: (u32, u3
 
 /// Paints a page.
 pub fn paint(view: &View, stage: &dyn Stage, shot: &Shot) -> Surface {
-    painter::Painter::new(view, stage, shot).run()
+    painter::Painter::new(view, stage, shot, false).run()
+}
+
+/// Paints a part of a page as shapes that are noted, not as pixels. The base
+/// color of the shot is not painted. `has_backgrounds` is whether backgrounds
+/// are painted where styles do not insist on them.
+pub fn record(view: &View, stage: &dyn Stage, shot: &Shot, has_backgrounds: bool) -> Surface {
+    let mut painter = painter::Painter::new(view, stage, shot, true);
+    painter.omits_backgrounds = !has_backgrounds;
+    painter.run()
 }

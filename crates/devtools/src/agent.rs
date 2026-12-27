@@ -345,6 +345,12 @@ pub struct Agent {
     pub visits: RefCell<Vec<(u32, i64, Rc<Session>)>>,
     /// What is known about requests.
     pub traffic: crate::traffic::Traffic,
+    /// What clients have not read yet.
+    pub streams: crate::print::Streams,
+    /// What is followed for clients that ask what was used.
+    pub coverage: crate::coverage::Coverage,
+    /// The trace that records.
+    pub tracing: crate::tracing::Tracing,
     /// Whether a window got something to be stored just now.
     pub is_download: Cell<bool>,
     /// Whether a client goes to an address right now.
@@ -382,6 +388,9 @@ impl Agent {
             start: RefCell::default(),
             visits: RefCell::default(),
             traffic: crate::traffic::Traffic::default(),
+            streams: crate::print::Streams::default(),
+            coverage: crate::coverage::Coverage::default(),
+            tracing: crate::tracing::Tracing::default(),
             is_download: Cell::new(false),
             is_going: Cell::new(false),
             pretence: RefCell::default(),
@@ -632,6 +641,13 @@ impl Agent {
                 let answer = crate::emulation::run(self, session, name, &command.params);
                 Some(answer)
             }
+            "IO" => Some(crate::print::run(self, name, &command.params)),
+            "Accessibility" => Some(crate::accessibility::run(
+                self,
+                session,
+                name,
+                &command.params,
+            )),
             "HeapProfiler" if name == "collectGarbage" => {
                 self.web().heap.collect();
                 Some(Ok(message::nothing()))
@@ -641,7 +657,21 @@ impl Agent {
                 self.loader().overrides.borrow_mut().is_insecure = is_insecure;
                 Some(Ok(message::nothing()))
             }
-            "Security" | "Performance" | "Audits" | "HeapProfiler" | "Profiler" | "Inspector"
+            "CSS" => Some(crate::coverage::run_css(
+                self,
+                session,
+                name,
+                &command.params,
+            )),
+            "Debugger" => Some(crate::coverage::run_debugger(
+                self,
+                session,
+                name,
+                &command.params,
+            )),
+            "Profiler" => Some(crate::coverage::run_profiler(self, name)),
+            "Tracing" => Some(crate::tracing::run(self, session, name, &command.params)),
+            "Security" | "Performance" | "Audits" | "HeapProfiler" | "Inspector"
             | "ServiceWorker" | "WebAuthn" | "Overlay"
                 if matches!(name, "enable" | "disable") =>
             {
@@ -768,6 +798,9 @@ impl Agent {
     /// Notes that a document got further.
     pub fn reach(&self, place: u32, state: &'static str) {
         let now = message::timestamp();
+        if state == "load" {
+            self.follow_sheets(place, true);
+        }
         let ticket = self.frame(place, |frame| {
             frame.states.push((state, now));
             frame.ticket

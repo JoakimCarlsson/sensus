@@ -98,8 +98,10 @@ impl Vm {
             ..Options::default()
         };
         let top = self.compile_source(&script, options, Goal::Script, None, false)?;
+        let function = self.new_function(top.template, None);
+        self.note_script(top.template);
         Ok(Program {
-            function: self.new_function(top.template, None),
+            function,
             globals: top.globals,
         })
     }
@@ -191,6 +193,7 @@ impl Vm {
         let top = self.compile_source(&script, options, Goal::Eval, scope, false)?;
         self.declare_eval(&top.globals)?;
         let function = self.new_function(top.template, env);
+        self.note_script(top.template);
         let this = self.realm().this();
         self.interpret(function, this, &[], Value::UNDEFINED)
     }
@@ -240,6 +243,7 @@ impl Vm {
         };
         let top = self.compile_source(&script, options, Goal::Script, None, true)?;
         let function = self.new_function(top.template, None);
+        self.note_script(top.template);
         self.interpret(function, Value::UNDEFINED, &[], Value::UNDEFINED)
     }
 

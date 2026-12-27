@@ -1,6 +1,7 @@
 //! The engine: its heap, what all programs in it share, and realms.
 
 mod convert;
+pub mod coverage;
 mod function;
 mod generator;
 mod hooks;
@@ -378,6 +379,8 @@ pub struct Vm {
     pub host: RefCell<Option<Rc<dyn Host>>>,
     /// What the host does for its objects.
     pub hooks: Cell<Option<&'static Hooks>>,
+    /// The scripts that somebody wants to know of.
+    watch: RefCell<Option<coverage::Watch>>,
     /// The property the host is asked to store right now.
     resolving: Cell<Option<(Obj, Key)>>,
     /// Data of the host.
@@ -444,6 +447,7 @@ impl Vm {
             host: RefCell::default(),
             hooks: Cell::new(None),
             resolving: Cell::new(None),
+            watch: RefCell::default(),
             extra: Cell::new(std::ptr::null()),
             next_load: Cell::new(1),
             next_wait: Cell::new(1),

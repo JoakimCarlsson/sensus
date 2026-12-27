@@ -80,18 +80,25 @@ pub(crate) struct Painter<'a> {
     pub book: Rc<layout::Book>,
     /// Whether the page is dark.
     pub is_dark: bool,
+    /// Whether backgrounds are left out, as on paper.
+    pub omits_backgrounds: bool,
 }
 
 impl<'a> Painter<'a> {
-    /// Gets ready to paint a part of a page.
-    pub fn new(view: &'a View, stage: &'a dyn Stage, shot: &Shot) -> Painter<'a> {
+    /// Gets ready to paint a part of a page. `is_noting` is whether what is
+    /// drawn is noted as shapes instead of colored into pixels.
+    pub fn new(view: &'a View, stage: &'a dyn Stage, shot: &Shot, is_noting: bool) -> Painter<'a> {
         let [x, y, width, height] = shot.area;
         let side = |own: f64| ((own * shot.scale).round() as i32).clamp(1, MOST * 2) as u32;
-        let mut surface = Surface::new(side(width), side(height));
+        let mut surface = if is_noting {
+            Surface::recording(side(width), side(height))
+        } else {
+            Surface::new(side(width), side(height))
+        };
         if shot.base[3] > 0 {
             surface.pixels.fill(paint::premultiply(shot.base));
         }
-        let clip = Clip::new(surface.area());
+        let clip = surface.clip();
         Painter {
             view,
             stage,
@@ -106,6 +113,7 @@ impl<'a> Painter<'a> {
             isolated: HashSet::new(),
             book: stage.book(),
             is_dark: stage.device().is_dark,
+            omits_backgrounds: false,
         }
     }
 
@@ -142,6 +150,11 @@ impl<'a> Painter<'a> {
     /// Returns what was painted.
     pub fn end(mut self) -> Surface {
         self.layers.swap_remove(0).surface
+    }
+
+    /// Reports whether what is drawn is noted as shapes.
+    pub fn is_noting(&self) -> bool {
+        self.layers[0].surface.record.is_some()
     }
 
     /// Returns the pixels of a document made of shapes that is shown with some
@@ -290,10 +303,11 @@ impl<'a> Painter<'a> {
 
     /// Adds a layer for some pixels of the one a map leads to.
     fn push_layer(&mut self, area: Area, map: Plane) {
-        let surface = Surface::new(area.width() as u32, area.height() as u32);
+        let (width, height) = (area.width() as u32, area.height() as u32);
+        let surface = self.layer().surface.sibling(width, height);
         let moved = Plane::translation(-f64::from(area.left), -f64::from(area.top));
         self.layers.push(Layer {
-            clips: vec![Clip::new(surface.area())],
+            clips: vec![surface.clip()],
             surface,
             map: moved.after(&map),
         });
@@ -601,7 +615,7 @@ impl<'a> Painter<'a> {
         let rect = self.snap(&border_box(fragment).to_rect(), matrix);
         let corners = shape::radii(self.style(spot), &rect);
         let area = Area::around(&rect.mapped(matrix)).shared(&self.clip_area());
-        if area.is_empty() || filters.is_empty() {
+        if area.is_empty() || filters.is_empty() || self.layer().surface.record.is_some() {
             return;
         }
         let layer = self.layer();

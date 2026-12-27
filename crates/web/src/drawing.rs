@@ -1229,6 +1229,7 @@ fn each_run(shaped: &Shaped, visit: &mut dyn FnMut(&Run<'_>)) {
             lean: piece.used.lean,
             bold: piece.used.bold,
             glyphs: &glyphs,
+            text: &[],
         });
     }
 }

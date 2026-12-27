@@ -23,6 +23,8 @@ struct Letters {
     /// The glyphs: along the line and down from the base line, or from the
     /// corner of the text if they stand in a line that runs down.
     glyphs: Vec<(u16, Point)>,
+    /// What each glyph stands for, if drawing is noted.
+    texts: Vec<Box<str>>,
     /// Whether they stand in a line that runs down.
     is_upright: bool,
 }
@@ -61,20 +63,32 @@ struct Lines {
     skips: bool,
 }
 
-/// Adds the glyphs of a shaped text whose bytes are wanted.
+/// Adds the glyphs of a shaped text whose bytes are wanted. `text` is what was
+/// shaped, if it is to be known what each glyph stands for.
 fn collect(
     ready: &mut Ready,
     shaped: &Shaped,
     base: Matrix,
     at: &mut f32,
+    text: Option<&str>,
     is_wanted: impl Fn(u32) -> bool,
     more: impl Fn(u32) -> f32,
 ) {
+    let starts = text.map(|_| cluster_starts(shaped));
+    let mut said = None;
     for piece in &shaped.pieces {
         let mut glyphs = Vec::with_capacity(piece.glyphs.len());
+        let mut texts = Vec::new();
         for (number, glyph) in piece.glyphs.iter().enumerate() {
             if !is_wanted(glyph.cluster) {
                 continue;
+            }
+            if let (Some(text), Some(starts)) = (text, &starts) {
+                let is_said = said.replace(glyph.cluster) == Some(glyph.cluster);
+                let next = starts.partition_point(|start| *start <= glyph.cluster);
+                let end = starts.get(next).map_or(text.len(), |end| *end as usize);
+                let own = text.get(glyph.cluster as usize..end);
+                texts.push(own.filter(|_| !is_said).unwrap_or_default().into());
             }
             let point = if piece.is_upright {
                 Point::new(base.dx + glyph.x, *at - glyph.y)
@@ -95,10 +109,20 @@ fn collect(
                 used: piece.used.clone(),
                 size: piece.size,
                 glyphs,
+                texts,
                 is_upright: piece.is_upright,
             });
         }
     }
+}
+
+/// Returns where the clusters of a shaped text start, in order.
+fn cluster_starts(shaped: &Shaped) -> Vec<u32> {
+    let glyphs = shaped.pieces.iter().flat_map(|piece| &piece.glyphs);
+    let mut starts: Vec<u32> = glyphs.map(|glyph| glyph.cluster).collect();
+    starts.sort_unstable();
+    starts.dedup();
+    starts
 }
 
 /// Returns the character of marks beside letters.
@@ -253,7 +277,16 @@ impl Painter<'_> {
             if is_space { part.stretch } else { 0.0 }
         };
         let is_wanted = |cluster: u32| cluster >= from && cluster < to;
-        collect(&mut ready, &run.shaped, line, &mut at, is_wanted, more);
+        let said = self.is_noting().then_some(text);
+        collect(
+            &mut ready,
+            &run.shaped,
+            line,
+            &mut at,
+            said,
+            is_wanted,
+            more,
+        );
         let has_dots = part.cut.is_some_and(|(_, dots)| dots);
         if part.has_hyphen || has_dots {
             let set = self.book.set(style);
@@ -268,7 +301,8 @@ impl Painter<'_> {
             if item.level % 2 == 1 {
                 at = -made.width;
             }
-            collect(&mut ready, &made, line, &mut at, |_| true, |_| 0.0);
+            let said = self.is_noting().then_some(text.as_str());
+            collect(&mut ready, &made, line, &mut at, said, |_| true, |_| 0.0);
         }
         if layout::inline::is_central(style) {
             let first = self.book.set(style).first();
@@ -360,6 +394,7 @@ impl Painter<'_> {
                 lean: own.used.lean,
                 bold: own.used.bold,
                 glyphs: &own.glyphs,
+                text: &own.texts,
             };
             let matrix = if own.is_upright { matrix } else { &line };
             paint::draw_glyphs(&mut layer.surface, &run, matrix, paint, clip);
@@ -380,6 +415,7 @@ impl Painter<'_> {
                 lean: own.used.lean,
                 bold: own.used.bold,
                 glyphs: &own.glyphs,
+                text: &[],
             };
             let matrix = if own.is_upright { matrix } else { &line };
             let scale = matrix.xx.hypot(matrix.yx);
@@ -528,6 +564,7 @@ impl Painter<'_> {
                 used: piece.used.clone(),
                 size: piece.size / 2.0,
                 glyphs,
+                texts: Vec::new(),
                 is_upright: false,
             });
         }
@@ -673,6 +710,7 @@ fn gaps(ready: &Ready, rect: &Rect, width: f32) -> Vec<(f32, f32)> {
             lean: own.used.lean,
             bold: 0.0,
             glyphs: &[],
+            text: &[],
         };
         for (glyph, point) in &own.glyphs {
             let outline = paint::glyph_outline(&run, *glyph);

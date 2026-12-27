@@ -85,6 +85,7 @@ pub fn run(
         }
         "getLayoutMetrics" => crate::capture::metrics(agent, session),
         "captureScreenshot" => crate::capture::screenshot(agent, session, params),
+        "printToPDF" => crate::print::to_pdf(agent, session, params),
         "bringToFront"
         | "setBypassCSP"
         | "setFontFamilies"

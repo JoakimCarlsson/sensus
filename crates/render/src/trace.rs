@@ -67,7 +67,7 @@ pub fn trace(stage: &dyn Stage, root: NodeRef, size: (f64, f64)) -> Vec<Traced> 
         scale: 1.0,
         base: [0; 4],
     };
-    let painter = Painter::new(&view, stage, &shot);
+    let painter = Painter::new(&view, stage, &shot, false);
     let mut tracer = Tracer {
         painter: &painter,
         found: Vec::new(),

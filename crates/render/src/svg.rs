@@ -558,10 +558,10 @@ impl Painter<'_> {
                 );
             }
             if let Some(mask) = mask
-                && let Some(own) =
+                && let Some(mut own) =
                     painter.mask_surface(mask, area, &moved, own_bounds.as_ref(), scope)
             {
-                crate::decor::multiply(&mut surface, &own, false);
+                crate::decor::multiply(&mut surface, &mut own, false);
             }
             painter.draw(surface, at, opacity, blend);
         };
@@ -736,6 +736,7 @@ impl Painter<'_> {
             });
         })?;
         if style.word(Property::MASK_TYPE) != Word::ALPHA {
+            surface.rasterize();
             for pixel in &mut surface.pixels {
                 let [red, green, blue, _] = pixel.map(u32::from);
                 *pixel = [0, 0, 0, ((red * 54 + green * 183 + blue * 19) >> 8) as u8];
@@ -1660,6 +1661,7 @@ impl Painter<'_> {
                         lean: used.lean,
                         bold: used.bold,
                         glyphs,
+                        text: &[],
                     };
                     paint::draw_glyphs(&mut layer.surface, &run, matrix, &paint, clip);
                 }
@@ -1717,6 +1719,7 @@ fn letters(written: &Written) -> Outline {
             lean: used.lean,
             bold: used.bold,
             glyphs,
+            text: &[],
         };
         for (glyph, point) in glyphs {
             let own = paint::glyph_outline(&run, *glyph);

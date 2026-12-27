@@ -1119,6 +1119,14 @@ impl Styles {
         self.clear();
     }
 
+    /// Returns the `@page` rules of a document or shadow tree.
+    pub fn page_rules(&self, root: NodeRef) -> Vec<Rc<Rule>> {
+        let scopes = self.scopes.borrow();
+        scopes
+            .get(&root)
+            .map_or_else(Vec::new, |set| set.pages.clone())
+    }
+
     /// Sets the style sheets of a document or shadow tree.
     pub fn set_sheets(&self, root: NodeRef, sheets: &[Rc<Sheet>]) {
         let is_quirky = root

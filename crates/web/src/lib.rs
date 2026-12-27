@@ -61,6 +61,7 @@ pub mod pen;
 pub mod picture;
 pub mod pixels;
 pub mod port;
+pub mod print;
 pub mod random;
 pub mod range;
 pub mod reflect;

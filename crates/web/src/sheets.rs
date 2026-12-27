@@ -434,6 +434,22 @@ impl Web {
         Some((Sheet::parse(source), response.url.to_string(), is_clean))
     }
 
+    /// Gives the `style` elements of a document that no window shows their
+    /// sheets.
+    pub fn take_styles(&self, document: NodeRef) {
+        let styles: Vec<NodeRef> = dom::Tree::descendants(document)
+            .filter(|node| is_style(*node))
+            .collect();
+        for node in styles {
+            let source = Source {
+                text: css::preprocess(&crate::form::own_text(node)).into_owned(),
+                base: self.base_url(document).to_string(),
+                is_quirky: false,
+            };
+            self.own_sheet(node, Sheet::parse(source), None, true);
+        }
+    }
+
     /// Gives an element its style sheet and loads those it brings in.
     fn own_sheet(&self, node: NodeRef, sheet: Rc<Sheet>, href: Option<String>, is_clean: bool) {
         let own = self.info(node);

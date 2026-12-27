@@ -30,7 +30,7 @@ sensus serve [OPTIONS]
                               there is a token
 
 POST or GET /v1/{markdown,html,text,links,metadata,tables,extract,evaluate,
-screenshot,render} with a job as JSON; /health, /openapi.json
+screenshot,pdf,render} with a job as JSON; /health, /openapi.json
 ";
 /// The size of the stack of a page.
 const STACK_SIZE: usize = 16 * 1024 * 1024;
@@ -46,7 +46,7 @@ const SESSION_LIFE: Duration = Duration::from_secs(15 * 60);
 const MOST_SESSIONS: usize = 64;
 
 /// The outputs of the service, by path.
-const PATHS: [(&str, Option<Output>); 11] = [
+const PATHS: [(&str, Option<Output>); 12] = [
     ("render", None),
     ("markdown", Some(Output::Markdown)),
     ("html", Some(Output::Html)),
@@ -58,6 +58,7 @@ const PATHS: [(&str, Option<Output>); 11] = [
     ("evaluate", Some(Output::Data)),
     ("eval", Some(Output::Data)),
     ("screenshot", Some(Output::Screenshot)),
+    ("pdf", Some(Output::Pdf)),
 ];
 
 /// Cookies that are kept between jobs.
@@ -295,7 +296,17 @@ impl Reply {
 fn read_query(query: &str) -> Json {
     let mut job = Json::Object(Vec::new());
     for (name, value) in url::parse_form(query.as_bytes()) {
-        let is_text = ["url", "html", "script", "seed", "selector"].contains(&name.as_str());
+        let texts = [
+            "url",
+            "html",
+            "script",
+            "seed",
+            "selector",
+            "paper",
+            "margin",
+            "page_ranges",
+        ];
+        let is_text = texts.contains(&name.as_str());
         let read = Json::parse(&value).ok().filter(|_| !is_text);
         job.set(&name, read.unwrap_or_else(|| value.into()));
     }

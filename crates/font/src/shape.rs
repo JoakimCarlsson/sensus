@@ -6,9 +6,8 @@ use crate::layout::{
 };
 use crate::read::{from, i16_at, index_at, linked, u16_at, u32_at};
 use crate::script::{self, Joiner, Shaper};
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::{Arc as Shared, Mutex, PoisonError};
 use unicode::{Category, Form, Script, category, combining_class};
 
 /// A glyph with its place, in units of the font.
@@ -58,7 +57,18 @@ pub struct Font {
     /// The places of its axes, empty if they are the usual ones.
     pub places: Vec<f32>,
     /// What was found for scripts and features so far.
-    plans: RefCell<Vec<(PlanKey, Rc<Plan>)>>,
+    plans: Mutex<Vec<(PlanKey, Shared<Plan>)>>,
+}
+
+impl Clone for Font {
+    /// Returns the same font, without what was found for scripts so far.
+    fn clone(&self) -> Font {
+        Font {
+            face: Arc::clone(&self.face),
+            places: self.places.clone(),
+            plans: Mutex::default(),
+        }
+    }
 }
 
 /// What a plan is for.
@@ -199,13 +209,13 @@ impl Font {
         Font {
             face,
             places: if is_usual { Vec::new() } else { places },
-            plans: RefCell::default(),
+            plans: Mutex::default(),
         }
     }
 
     /// Returns the plan for what is asked for.
-    fn plan(&self, request: &Request) -> Rc<Plan> {
-        let mut plans = self.plans.borrow_mut();
+    fn plan(&self, request: &Request) -> Shared<Plan> {
+        let mut plans = self.plans.lock().unwrap_or_else(PoisonError::into_inner);
         let found = plans.iter().find(|(key, _)| {
             key.script == request.script
                 && key.language == request.language
@@ -215,7 +225,7 @@ impl Font {
         if let Some((_, plan)) = found {
             return plan.clone();
         }
-        let plan = Rc::new(self.make_plan(request));
+        let plan = Shared::new(self.make_plan(request));
         let key = PlanKey {
             script: request.script,
             language: request.language.to_owned(),

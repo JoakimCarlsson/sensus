@@ -36,6 +36,7 @@ pub fn envelope(output: Option<Output>, done: Done, how: &Wrap, number: u64) -> 
             match content {
                 Content::Text(_, text) => made.set("content", text),
                 Content::Json(json) => made.set("data", json),
+                Content::File(_, bytes) => made.set("base64", to_base64(&bytes)),
                 Content::Picture(_, bytes, width, height) => {
                     made.set("width", width);
                     made.set("height", height);

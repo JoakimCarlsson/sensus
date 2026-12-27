@@ -51,11 +51,15 @@ pub fn tinted(surface: &Surface, color: [u8; 4]) -> Surface {
         width: surface.width,
         height: surface.height,
         pixels: surface.pixels.iter().map(tint).collect(),
+        record: None,
     }
 }
 
 /// Changes a surface.
 pub fn apply(surface: &mut Surface, filters: &[Filter]) {
+    if !filters.is_empty() {
+        surface.rasterize();
+    }
     for filter in filters {
         match filter {
             Filter::Blur(across, down) => blur(surface, *across, *down),

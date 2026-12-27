@@ -213,6 +213,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pdf"
+version = "0.1.0"
+dependencies = [
+ "compress",
+ "font",
+ "image",
+ "paint",
+]
+
+[[package]]
 name = "regex"
 version = "0.1.0"
 dependencies = [
@@ -362,6 +372,7 @@ dependencies = [
  "json",
  "layout",
  "paint",
+ "pdf",
  "regex",
  "render",
  "ring",

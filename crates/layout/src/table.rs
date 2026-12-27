@@ -1,6 +1,6 @@
 //! Tables: which cells are where, how wide columns and how high rows are.
 
-use crate::engine::{Builder, Engine, Frame, Range, Space, length, size_names};
+use crate::engine::{Builder, Engine, Frame, Pages, Range, Space, length, size_names};
 use crate::fragment::{Extra, Fragment, Lattice, Stroke};
 use crate::geometry::{Axes, Bounds, Edges, Len, Logical};
 use crate::tree::{BoxId, Kind, Section, flag};
@@ -802,7 +802,21 @@ impl Engine<'_> {
             .known_block(id, &own_space, &frame)
             .filter(|_| !is_open);
         let rows = self.row_heights(id, &plan, axes, &width_of, known, &frame, gap.block);
-        let content = rows.iter().map(|row| row.0).sum::<Len>();
+        let start = above + frame.start();
+        let mut tops = Vec::with_capacity(rows.len());
+        let mut at = gap.block;
+        for (height, _) in &rows {
+            tops.push(at);
+            at += *height + gap.block;
+        }
+        let (header, added, repeats) = match space.pages {
+            Some(mut pages) => {
+                pages.at += start;
+                self.paged_rows(&plan, pages, &rows, &mut tops)
+            }
+            None => (None, Len::ZERO, Vec::new()),
+        };
+        let content = rows.iter().map(|row| row.0).sum::<Len>() + added;
         let count = rows.len() as i32;
         let down = if count > 0 {
             Len(gap.block.0 * (count + 1))
@@ -818,15 +832,8 @@ impl Engine<'_> {
         for (at, fragment) in top {
             builder.add(at, fragment);
         }
-        let start = above + frame.start();
         let left = frame.left();
         let inner = inline - frame.inline();
-        let mut tops = Vec::with_capacity(rows.len());
-        let mut at = gap.block;
-        for (height, _) in &rows {
-            tops.push(at);
-            at += *height + gap.block;
-        }
         let end = tops
             .last()
             .zip(rows.last())
@@ -882,12 +889,18 @@ impl Engine<'_> {
                 high = at.block + height;
             }
             let line = section.baseline.is_some();
-            let fragment = self.finish(section, Logical::new(across, high), space);
+            let fragment = Rc::new(self.finish(section, Logical::new(across, high), space));
             let at = Logical::new(left + gap.inline, start + first);
             if line {
-                builder.add_with_baseline(at, Rc::new(fragment));
+                builder.add_with_baseline(at, fragment.clone());
             } else {
-                builder.add(at, Rc::new(fragment));
+                builder.add(at, fragment.clone());
+            }
+            if header == Some(*part) {
+                for top in &repeats {
+                    let at = Logical::new(left + gap.inline, start + *top);
+                    builder.add(at, fragment.clone());
+                }
             }
         }
         for (at, fragment) in bottom {
@@ -913,7 +926,7 @@ impl Engine<'_> {
                 *column = left + place(*column, Len::ZERO);
             }
             for row in &mut lattice.rows {
-                *row += start;
+                *row += frame.start();
             }
             lattice
         });
@@ -923,6 +936,55 @@ impl Engine<'_> {
         }
         builder.is_definite = is_definite;
         self.finish(builder, size, space)
+    }
+
+    /// Moves rows that would be cut by the end of a page to the next one, where
+    /// the header of the table is shown again. `pages` tells where the rows
+    /// start, and `tops` where each of them does. Returns the box of the
+    /// header, how much higher the rows became, and where the header is
+    /// repeated.
+    fn paged_rows(
+        &self,
+        plan: &Plan,
+        pages: Pages,
+        rows: &[(Len, Option<Len>)],
+        tops: &mut [Len],
+    ) -> (Option<BoxId>, Len, Vec<Len>) {
+        let height = pages.height.0.max(1);
+        let header = plan.parts.iter().find(|(part, _)| {
+            self.style(*part).word(Property::DISPLAY) == Word::TABLE_HEADER_GROUP
+        });
+        let range = header.map_or(0..0, |(_, range)| range.clone());
+        let head: Len = rows[range.clone()].iter().map(|row| row.0).sum();
+        let is_repeated = head > Len::ZERO && head.0 <= height / 4;
+        let mut added = Len::ZERO;
+        let mut repeats = Vec::new();
+        for row in 0..rows.len() {
+            let top = tops[row] + added;
+            let into = Len((pages.at + top).0.rem_euclid(height));
+            let breaks = |property: Property| {
+                matches!(
+                    self.style(plan.rows[row].id).word(property),
+                    Word::PAGE | Word::ALWAYS | Word::LEFT | Word::RIGHT
+                )
+            };
+            let is_forced = breaks(Property::BREAK_BEFORE);
+            let shown = if is_repeated && row >= range.end {
+                head
+            } else {
+                Len::ZERO
+            };
+            let is_cut = into + rows[row].0 > pages.height && rows[row].0 + shown <= pages.height;
+            if into > Len::ZERO && !range.contains(&row) && (is_forced || is_cut) {
+                added += pages.height - into;
+                if shown > Len::ZERO {
+                    repeats.push(top + pages.height - into);
+                    added += shown;
+                }
+            }
+            tops[row] += added;
+        }
+        (header.map(|(part, _)| *part), added, repeats)
     }
 
     /// Calls a function for the boxes of columns and groups of them, with where

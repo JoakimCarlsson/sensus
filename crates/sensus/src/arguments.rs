@@ -17,6 +17,7 @@ Commands:
   extract     the fields that --spec names as JSON
   eval        what --script returns as JSON
   screenshot  a PNG or JPEG picture
+  pdf         the page printed as a PDF file
   render      several of these at once as JSON
   serve       an HTTP service (serve --help)
   mcp         the browser tools for models over MCP (mcp --help)
@@ -53,6 +54,14 @@ Pictures:
       --transparent        keep what is behind the page transparent
       --animations HOW     finish (default) or run
       --dark               prefer dark pages
+
+PDF:
+      --paper PAPER        letter (default), legal, A4, A3 or two CSS lengths
+      --margin LENGTHS     1 to 4 CSS lengths (28pt)
+      --page-ranges LIST   pages from 1, such as 1,3-5,8-
+      --landscape          turn the paper sideways
+      --print-background   include backgrounds
+      --header-footer      title and page numbers in the margins
 
 Waiting:
       --wait-until WHEN    settled (default), load, domcontentloaded,
@@ -168,6 +177,12 @@ const FIELDS: &[(&str, &str, Takes)] = &[
     ("--no-js", "javascript", Takes::Fixed(false)),
     ("--block", "block", Takes::List),
     ("--clock-ms", "clock_ms", Takes::Number),
+    ("--paper", "paper", Takes::Text),
+    ("--margin", "margin", Takes::Text),
+    ("--page-ranges", "page_ranges", Takes::Text),
+    ("--landscape", "landscape", Takes::Fixed(true)),
+    ("--print-background", "print_background", Takes::Fixed(true)),
+    ("--header-footer", "header_footer", Takes::Fixed(true)),
     ("--seed", "seed", Takes::Text),
 ];
 

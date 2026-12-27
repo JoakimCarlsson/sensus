@@ -17,6 +17,7 @@ js = { workspace = true }
 json = { workspace = true }
 layout = { workspace = true }
 paint = { workspace = true }
+pdf = { workspace = true }
 regex = { workspace = true }
 render = { workspace = true }
 ring = { workspace = true }

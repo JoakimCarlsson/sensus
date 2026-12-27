@@ -205,6 +205,7 @@ impl Painter<'_> {
         {
             return;
         }
+        surface.rasterize();
         let is_relative =
             attribute(filter, "primitiveUnits").as_deref() == Some("objectBoundingBox");
         let size = own.map_or((1.0, 1.0), |own| (own.width, own.height));

@@ -1507,8 +1507,57 @@ impl Engine<'_> {
         best.min(text.len() as u32)
     }
 
-    /// Lays out the lines of a block.
+    /// Lays out the lines of a block. On pages, no fewer lines than the block
+    /// asks for stay alone at the end or the start of a page.
     pub fn fill_lines(&self, id: BoxId, room: &Room, flow: &mut Flow, filling: &mut Filling) {
+        let Some(pages) = flow.pages else {
+            self.fill_lines_breaking(id, room, flow, filling, None);
+            return;
+        };
+        let before = flow.clone();
+        let count = filling.len();
+        let tops = self.fill_lines_breaking(id, room, flow, filling, None);
+        let page = |top: &Len| (pages.at + *top).0.div_euclid(pages.height.0.max(1));
+        let (Some(first), Some(last)) = (tops.first().map(page), tops.last().map(page)) else {
+            return;
+        };
+        if first == last {
+            return;
+        }
+        let style = self.style(id);
+        let orphans = style.number(Property::ORPHANS).max(1.0) as usize;
+        let widows = style.number(Property::WIDOWS).max(1.0) as usize;
+        let early = tops.iter().take_while(|top| page(top) == first).count();
+        let late = tops
+            .iter()
+            .rev()
+            .take_while(|top| page(top) == last)
+            .count();
+        let force = if early < orphans {
+            0
+        } else if late < widows {
+            let at = tops.len().saturating_sub(widows);
+            let room_before = page(&tops[at]) != first || at >= orphans;
+            if room_before { at } else { 0 }
+        } else {
+            return;
+        };
+        filling.truncate(count);
+        *flow = before;
+        self.fill_lines_breaking(id, room, flow, filling, Some(force));
+    }
+
+    /// Lays out the lines of a block and returns where each starts. A page
+    /// ends before the line numbered `force`.
+    fn fill_lines_breaking(
+        &self,
+        id: BoxId,
+        room: &Room,
+        flow: &mut Flow,
+        filling: &mut Filling,
+        force: Option<usize>,
+    ) -> Vec<Len> {
+        let mut tops = Vec::new();
         let usual = self.paragraph(id);
         let first = self.first_paragraph(id, &usual);
         let axes = self.axes(id);
@@ -1604,7 +1653,11 @@ impl Engine<'_> {
                 let shift = start - flow.next();
                 flow.commit();
                 flow.cursor += shift;
+                if force == Some(tops.len()) {
+                    flow.force_break();
+                }
                 flow.make_room(height);
+                tops.push(flow.cursor);
                 filling.add(made.left, flow.cursor, made.fragment, true);
                 flow.cursor += height;
                 is_first = false;
@@ -1630,6 +1683,7 @@ impl Engine<'_> {
                 cursor = next;
             }
         }
+        tops
     }
 
     /// Returns where a box would be in a line if it was not placed.

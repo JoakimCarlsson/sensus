@@ -1,6 +1,7 @@
 //! Bitmaps that are drawn on.
 
 use crate::raster::{Area, Mask, Raster, Rule};
+use crate::record::{Op, Record, Trail, solid_paint};
 use crate::source::{Projection, Shader, Smoothing, Source, Tile};
 use crate::{Blend, Pixel, Rect, div255, premultiply, unpremultiply};
 use font::{Matrix, Outline, Point};
@@ -15,6 +16,9 @@ pub struct Surface {
     pub height: u32,
     /// The pixels.
     pub pixels: Vec<Pixel>,
+    /// What was drawn, if that is noted instead of coloring pixels, which then
+    /// are not there.
+    pub record: Option<Box<Record>>,
 }
 
 /// Where drawing has an effect.
@@ -24,17 +28,29 @@ pub struct Clip {
     pub area: Area,
     /// How much each of them can.
     pub mask: Option<Arc<Mask>>,
+    /// The outlines it is cut to, if drawing is noted.
+    pub trail: Option<Arc<Trail>>,
+    /// Whether drawing is noted, so that no mask is made.
+    pub is_recorded: bool,
 }
 
 impl Clip {
     /// Makes a clip of whole pixels.
     pub fn new(area: Area) -> Clip {
-        Clip { area, mask: None }
+        Clip {
+            area,
+            mask: None,
+            trail: None,
+            is_recorded: false,
+        }
     }
 
     /// Returns what is also inside an outline.
     #[must_use]
     pub fn within(&self, outline: &Outline, matrix: &Matrix, rule: Rule, is_smooth: bool) -> Clip {
+        if self.is_recorded {
+            return self.noted(outline, matrix, rule);
+        }
         if let Some(area) = whole(outline, matrix).filter(|_| self.mask.is_none()) {
             return Clip::new(self.area.shared(&area));
         }
@@ -63,8 +79,33 @@ impl Clip {
             }
         }
         Clip {
-            area,
             mask: Some(Arc::new(mask)),
+            ..Clip::new(area)
+        }
+    }
+
+    /// Returns what is also inside an outline, for drawing that is noted.
+    fn noted(&self, outline: &Outline, matrix: &Matrix, rule: Rule) -> Clip {
+        if let Some(area) = whole(outline, matrix) {
+            return Clip {
+                area: self.area.shared(&area),
+                ..self.clone()
+            };
+        }
+        let area = bounds(outline, matrix).map_or_else(Area::default, |(low, high)| {
+            let around = Rect::new(low.x, low.y, high.x - low.x, high.y - low.y);
+            self.area.shared(&Area::around(&around))
+        });
+        let trail = Trail {
+            outline: outline.clone(),
+            matrix: *matrix,
+            rule,
+            before: self.trail.clone(),
+        };
+        Clip {
+            area,
+            trail: Some(Arc::new(trail)),
+            ..self.clone()
         }
     }
 
@@ -72,6 +113,12 @@ impl Clip {
     #[must_use]
     pub fn masked(&self, mask: &Mask) -> Clip {
         let area = self.area.shared(&mask.area);
+        if self.is_recorded {
+            return Clip {
+                area,
+                ..self.clone()
+            };
+        }
         if area.is_empty() {
             return Clip::new(Area::default());
         }
@@ -87,8 +134,8 @@ impl Clip {
             }
         }
         Clip {
-            area,
             mask: Some(Arc::new(out)),
+            ..Clip::new(area)
         }
     }
 }
@@ -210,6 +257,7 @@ impl Surface {
             width,
             height,
             pixels: vec![[0; 4]; width as usize * height as usize],
+            record: None,
         }
     }
 
@@ -225,6 +273,7 @@ impl Surface {
             width: bitmap.width,
             height: bitmap.height,
             pixels,
+            record: None,
         }
     }
 
@@ -295,6 +344,25 @@ impl Surface {
         let clip_area = clip.area.shared(&self.area());
         if clip_area.is_empty() {
             return;
+        }
+        if let Some(record) = &mut self.record {
+            let is_seen = bounds(outline, matrix).is_some_and(|(low, high)| {
+                let around = Rect::new(low.x, low.y, high.x - low.x, high.y - low.y);
+                !clip_area.shared(&Area::around(&around)).is_empty()
+            });
+            if is_seen {
+                record.ops.push(Op::Fill {
+                    outline: outline.clone(),
+                    matrix: *matrix,
+                    rule,
+                    paint: paint.clone(),
+                    clip: clip.clone(),
+                });
+            }
+            return;
+        }
+        if let Some(solid) = solid_paint(paint) {
+            return self.fill(outline, matrix, rule, &solid, clip);
         }
         let around = match bounds(outline, matrix) {
             Some((low, high)) => Rect::new(low.x, low.y, high.x - low.x, high.y - low.y),

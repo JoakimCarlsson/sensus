@@ -561,6 +561,9 @@ impl<'a> Painter<'a> {
     /// of it.
     fn background(&mut self, spot: u32, boxes: &Boxes, matrix: &Matrix, all: Option<Rect>) {
         let style = self.style(spot);
+        if self.omits_backgrounds && style.word(Property::PRINT_COLOR_ADJUST) != Word::EXACT {
+            return;
+        }
         let layers = backgrounds(style);
         let clip = layers.last().map_or(Word::BORDER_BOX, |layer| layer.clip);
         let color = style.rgba(Property::BACKGROUND_COLOR).0;
@@ -659,14 +662,14 @@ impl<'a> Painter<'a> {
             return;
         };
         let end = self.view.spot(spot).end;
-        let Some((text, _)) = self.apart(area, |painter| {
+        let Some((mut text, _)) = self.apart(area, |painter| {
             for number in spot..end {
                 painter.text_mask(number);
             }
         }) else {
             return;
         };
-        multiply(&mut surface, &text, false);
+        multiply(&mut surface, &mut text, false);
         self.draw(surface, at, 1.0, Blend::Over);
     }
 
@@ -984,8 +987,8 @@ impl<'a> Painter<'a> {
                 }
             }
         });
-        if let Some((made, _)) = made {
-            multiply(&mut self.layer().surface, &made, has_light);
+        if let Some((mut made, _)) = made {
+            multiply(&mut self.layer().surface, &mut made, has_light);
         }
     }
 }
@@ -1003,7 +1006,9 @@ fn has_background(style: &Style) -> bool {
 
 /// Makes a surface as opaque as another one of the same size, or as light if
 /// that `is_light`.
-pub(crate) fn multiply(surface: &mut Surface, by: &Surface, is_light: bool) {
+pub(crate) fn multiply(surface: &mut Surface, by: &mut Surface, is_light: bool) {
+    surface.rasterize();
+    by.rasterize();
     for (pixel, by) in surface.pixels.iter_mut().zip(&by.pixels) {
         let share = if is_light {
             let [red, green, blue, _] = by.map(u32::from);

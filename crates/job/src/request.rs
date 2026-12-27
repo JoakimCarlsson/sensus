@@ -7,6 +7,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
+use web::print::{Printing, inches, paper};
 
 /// What jobs call the browser unless they say otherwise.
 pub const USER_AGENT: &str = concat!(
@@ -44,6 +45,55 @@ pub fn parse_address(text: &str) -> Result<Url, Failure> {
         return Url::parse(&format!("http://{text}"), None).ok_or_else(fail);
     }
     Ok(url)
+}
+
+/// Returns how a job prints unless it says otherwise: on letter paper with
+/// margins of 28 points.
+pub(crate) fn default_printing() -> Printing {
+    Printing {
+        margins: [28.0 / 72.0; 4],
+        ..Printing::default()
+    }
+}
+
+/// Returns the width and height in inches of a named paper or of two CSS
+/// lengths, such as `A4`, `210mm 297mm` or `8inx10in`.
+fn paper_size(text: &str) -> Option<(f64, f64)> {
+    if let Some(size) = paper(text.trim()) {
+        return Some(size);
+    }
+    let parts = text.split([' ', ',']).filter(|part| !part.is_empty());
+    let mut parts: Vec<&str> = parts.collect();
+    if let [only] = parts[..] {
+        let between = only.char_indices().find(|(at, one)| {
+            *one == 'x' && only[at + 1..].starts_with(|next: char| next.is_ascii_digit())
+        });
+        let (at, _) = between?;
+        parts = vec![&only[..at], &only[at + 1..]];
+    }
+    let [wide, high] = parts[..] else {
+        return None;
+    };
+    let size = (inches(wide)?, inches(high)?);
+    (size.0 > 0.0 && size.1 > 0.0).then_some(size)
+}
+
+/// Returns the top, right, bottom and left margins in inches of one to four
+/// CSS lengths, in the order CSS gives them.
+fn margins(text: &str) -> Option<[f64; 4]> {
+    let parts = text.split([' ', ',']).filter(|part| !part.is_empty());
+    let sides: Option<Vec<f64>> = parts.map(inches).collect();
+    let sides = sides?;
+    if sides.iter().any(|side| *side < 0.0) {
+        return None;
+    }
+    match sides[..] {
+        [all] => Some([all; 4]),
+        [upright, across] => Some([upright, across, upright, across]),
+        [top, across, bottom] => Some([top, across, bottom, across]),
+        [top, right, bottom, left] => Some([top, right, bottom, left]),
+        _ => None,
+    }
 }
 
 /// A value of a job with the name of its field.
@@ -260,6 +310,27 @@ impl Job {
                     field.text()?.hash(&mut hasher);
                     job.seed = Some(hasher.finish());
                 }
+                "paper" => match paper_size(&field.text()?) {
+                    Some((wide, high)) => {
+                        job.printing.paper_width = wide;
+                        job.printing.paper_height = high;
+                    }
+                    None => return field.fail("letter, legal, A4, A3 or two CSS lengths"),
+                },
+                "margin" => {
+                    let text = match value.as_f64() {
+                        Some(pixels) => pixels.to_string(),
+                        None => field.text()?,
+                    };
+                    match margins(&text) {
+                        Some(sides) => job.printing.margins = sides,
+                        None => return field.fail("one to four CSS lengths"),
+                    }
+                }
+                "landscape" => job.printing.landscape = field.flag()?,
+                "print_background" => job.printing.backgrounds = field.flag()?,
+                "header_footer" => job.printing.header_footer = field.flag()?,
+                "page_ranges" => job.printing.page_ranges = field.text()?,
                 _ => return Err(bad(format!("unknown field \"{name}\""))),
             }
         }

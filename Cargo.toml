@@ -24,6 +24,7 @@ json = { path = "crates/json" }
 net = { path = "crates/net" }
 page = { path = "crates/page" }
 paint = { path = "crates/paint" }
+pdf = { path = "crates/pdf" }
 regex = { path = "crates/regex" }
 render = { path = "crates/render" }
 ring = "0.17.14"

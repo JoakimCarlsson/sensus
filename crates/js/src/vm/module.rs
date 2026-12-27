@@ -499,6 +499,7 @@ impl Vm {
         )
         .map_err(|(message, _)| self.fail(ErrorKind::Syntax, &message))?;
         let function = self.new_function(top.template, None);
+        self.note_script(top.template);
         let body = self.interpret(function, Value::UNDEFINED, &[], Value::UNDEFINED)?;
         let Some((body, env)) = body
             .as_object()

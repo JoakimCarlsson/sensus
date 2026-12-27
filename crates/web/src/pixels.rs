@@ -404,6 +404,7 @@ impl Making {
                 width: made.width,
                 height: made.height,
                 pixels: rows.flatten().copied().collect(),
+                record: None,
             });
         }
         Some(made)
@@ -490,6 +491,7 @@ fn create_bitmap(web: &Web, _: Obj, args: &[Value]) -> Result {
             width: pixels.width,
             height: pixels.height,
             pixels: list.into_iter().map(premultiply).collect(),
+            record: None,
         };
         finish_bitmap(
             web,

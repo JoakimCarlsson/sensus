@@ -20,6 +20,7 @@ use net::{Client, Jar, Proxy};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use url::Url;
+use web::print::Printing;
 use web::shot::Shot;
 
 /// The largest side of a picture in pixels.
@@ -109,6 +110,8 @@ pub enum Output {
     Data,
     /// A picture.
     Screenshot,
+    /// A PDF file.
+    Pdf,
 }
 
 impl Output {
@@ -124,6 +127,7 @@ impl Output {
             "extract" => Output::Fields,
             "eval" | "evaluate" | "data" => Output::Data,
             "screenshot" => Output::Screenshot,
+            "pdf" => Output::Pdf,
             _ => return None,
         })
     }
@@ -140,6 +144,7 @@ impl Output {
             Output::Fields => "extract",
             Output::Data => "data",
             Output::Screenshot => "screenshot",
+            Output::Pdf => "pdf",
         }
     }
 }
@@ -153,6 +158,8 @@ pub enum Content {
     Json(Json),
     /// A picture: its type, bytes, width and height.
     Picture(&'static str, Vec<u8>, u32, u32),
+    /// A file: its type and bytes.
+    File(&'static str, Vec<u8>),
 }
 
 /// A page to load, what to do with it and what to read.
@@ -230,6 +237,8 @@ pub struct Job {
     pub date: Option<Duration>,
     /// What random numbers follow from.
     pub seed: Option<u64>,
+    /// How a PDF file of the page is printed.
+    pub printing: Printing,
 }
 
 /// What a job gave.
@@ -289,12 +298,15 @@ impl Job {
             is_last: false,
             date: None,
             seed: None,
+            printing: request::default_printing(),
         }
     }
 
     /// Reports whether pictures and fonts matter.
     fn needs_pictures(&self) -> bool {
-        self.outputs.contains(&Output::Screenshot) || self.outputs.contains(&Output::Data)
+        [Output::Screenshot, Output::Data, Output::Pdf]
+            .iter()
+            .any(|output| self.outputs.contains(output))
     }
 
     /// Runs the job.
@@ -400,7 +412,27 @@ impl Job {
                 Content::Json(visit.evaluate(script)?)
             }
             Output::Screenshot => self.shoot(visit, document, root)?,
+            Output::Pdf => self.print(visit, document)?,
         })
+    }
+
+    /// Prints a page as a PDF file.
+    fn print(&self, visit: &Visit, document: NodeRef) -> Result<Content, Failure> {
+        let web = &visit.page.web;
+        if !self.keeps_motion {
+            visit.ask(FINISH)?;
+        }
+        web.run_frame();
+        if web.view_of(document).is_some()
+            && web.count_requests() > 0
+            && self.until == Until::Settled
+        {
+            visit.settle();
+        }
+        let bytes = web
+            .print(document, &self.printing)
+            .map_err(|message| Failure::new("bad_request", message))?;
+        Ok(Content::File("application/pdf", bytes))
     }
 
     /// Takes a picture of a page or an element of it.
@@ -472,7 +504,7 @@ impl Content {
     /// Returns the type.
     pub fn kind(&self) -> &'static str {
         match self {
-            Content::Text(kind, _) | Content::Picture(kind, ..) => kind,
+            Content::Text(kind, _) | Content::Picture(kind, ..) | Content::File(kind, _) => kind,
             Content::Json(_) => "application/json",
         }
     }
@@ -482,7 +514,7 @@ impl Content {
         match self {
             Content::Text(_, text) => text.into_bytes(),
             Content::Json(json) => json.to_string().into_bytes(),
-            Content::Picture(_, bytes, ..) => bytes,
+            Content::Picture(_, bytes, ..) | Content::File(_, bytes) => bytes,
         }
     }
 
@@ -491,6 +523,10 @@ impl Content {
         match self {
             Content::Text(_, text) => text.into(),
             Content::Json(json) => json,
+            Content::File(kind, bytes) => object! {
+                "content_type": kind,
+                "base64": net::websocket::to_base64(&bytes),
+            },
             Content::Picture(kind, bytes, width, height) => object! {
                 "width": width,
                 "height": height,

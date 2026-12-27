@@ -1,18 +1,22 @@
 //! The Chrome DevTools Protocol for a page.
 
+pub mod accessibility;
 pub mod agent;
 pub mod browser;
 pub mod capture;
 pub mod certificate;
 pub mod cookies;
+pub mod coverage;
 pub mod crew;
 pub mod emulation;
 pub mod frames;
 pub mod hands;
 pub mod message;
 pub mod nodes;
+pub mod print;
 mod read;
 pub mod remote;
 pub mod runtime;
 pub mod server;
+pub mod tracing;
 pub mod traffic;
