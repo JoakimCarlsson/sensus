@@ -2,6 +2,7 @@
 
 use crate::object::{Obj, Object};
 use crate::shape::Attributes;
+use crate::string::Builder;
 use crate::value::{Kind, Result, Value};
 use crate::vm::{Args, ErrorKind, NativeFn, Proto, ProxyData, Vm};
 use gc::{Marker, Trace};
@@ -22,10 +23,26 @@ enum Work {
     Drop(Cell<f64>),
     /// `flatMap` with the function and the current inner iterator.
     FlatMap(Value, Cell<Option<Pair>>),
+    /// `chunks` and `windows`.
+    Group(Group),
     /// `Iterator.concat` with the iterables, their methods and the position.
     Concat(Vec<Pair>, Cell<usize>, Cell<Option<Pair>>),
     /// `Iterator.zip` with the iterators, how it ends and the keys of results.
     Zip(Box<Zip>),
+}
+
+/// The data of `chunks` and `windows`.
+struct Group {
+    /// Number of values in an array.
+    size: usize,
+    /// Whether arrays overlap by all values but one.
+    slides: bool,
+    /// Whether the last array may have fewer values.
+    allows_partial: bool,
+    /// The values of the last window.
+    values: RefCell<Vec<Value>>,
+    /// Whether the iterator has ended.
+    ended: Cell<bool>,
 }
 
 /// The data of `Iterator.zip` and `Iterator.zipKeyed`.
@@ -82,6 +99,7 @@ unsafe impl Trace for Helper {
         match &self.work {
             Work::Map(function) | Work::Filter(function) => function.trace(marker),
             Work::Take(_) | Work::Drop(_) => {}
+            Work::Group(group) => group.values.borrow().trace(marker),
             Work::FlatMap(function, current) => {
                 function.trace(marker);
                 current.trace(marker);
@@ -177,7 +195,7 @@ impl Vm {
             Work::Drop(left) => {
                 while left.get() > 0.0 {
                     left.set(left.get() - 1.0);
-                    if self.next_value(iterator, next)?.is_none() {
+                    if !self.skip_value(iterator, next)? {
                         return Ok(None);
                     }
                 }
@@ -213,8 +231,43 @@ impl Vm {
                 let inner = self.call(method, iterable, &[])?;
                 current.set(Some(self.direct_iterator(inner)?));
             },
+            Work::Group(group) => self.advance_group(group, helper.inner),
             Work::Zip(zip) => self.advance_zip(zip),
         }
+    }
+
+    /// Steps an iterator without reading the value. Returns whether there was
+    /// one.
+    fn skip_value(&self, iterator: Value, next: Value) -> Result<bool> {
+        let result = self.call(next, iterator, &[])?;
+        let result = self.iterator_result(result)?;
+        Ok(!Self::to_bool(self.get(result, self.state.keys.done)?))
+    }
+
+    /// Returns the next array of `chunks` or `windows`.
+    fn advance_group(&self, group: &Group, (iterator, next): Pair) -> Result<Option<Value>> {
+        if group.ended.get() {
+            return Ok(None);
+        }
+        let is_first = group.values.borrow().is_empty();
+        if group.slides && !is_first {
+            group.values.borrow_mut().remove(0);
+        } else {
+            group.values.borrow_mut().clear();
+        }
+        while group.values.borrow().len() < group.size {
+            if let Some(value) = self.next_value(iterator, next)? {
+                group.values.borrow_mut().push(value);
+                continue;
+            }
+            group.ended.set(true);
+            let has_some = is_first || !group.slides;
+            if !group.allows_partial || !has_some || group.values.borrow().is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        Ok(Some(self.new_array(&group.values.borrow()).into()))
     }
 
     /// Closes the iterators of a zip that are not finished, the last one first.
@@ -440,13 +493,10 @@ fn with_limit(vm: &Vm, args: &Args, work: fn(Cell<f64>) -> Work) -> Result {
     let iterator = this_iterator(vm, args, "helper")?;
     let limit = || -> Result<f64> {
         let number = vm.to_number(args.get(0))?;
-        let limit = if number.is_nan() {
-            -1.0
-        } else {
-            number.trunc()
-        };
-        if limit < 0.0 {
-            let message = format!("{} must be positive", vm.show(args.get(0)));
+        let limit = number.trunc();
+        let is_large = limit.is_finite() && limit > MAX_SAFE;
+        if limit.is_nan() || limit < 0.0 || is_large {
+            let message = format!("{} is not a valid limit", vm.show(args.get(0)));
             return Err(vm.fail(ErrorKind::Range, &message));
         }
         Ok(limit)
@@ -464,6 +514,107 @@ fn take(vm: &Vm, args: &Args) -> Result {
 /// `Iterator.prototype.drop`
 fn drop_(vm: &Vm, args: &Args) -> Result {
     with_limit(vm, args, Work::Drop)
+}
+
+/// The largest integer that no other integer is rounded to.
+const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
+
+/// Makes the helper of `chunks` or `windows`.
+fn grouped(vm: &Vm, args: &Args, slides: bool) -> Result {
+    let iterator = this_iterator(vm, args, "helper")?;
+    let read = || -> Result<(usize, bool)> {
+        let size = args.get(0).as_number().unwrap_or(f64::NAN);
+        if size.fract() != 0.0 {
+            return Err(vm.fail(ErrorKind::Type, "The size is not an integer"));
+        }
+        if !(1.0..=f64::from(u32::MAX)).contains(&size) {
+            return Err(vm.fail(ErrorKind::Range, "The size is out of range"));
+        }
+        let undersized = args.get(1);
+        let is = |text| undersized.as_string().is_some_and(|name| name.is(text));
+        if !slides || is("allow-partial") {
+            return Ok((size as usize, true));
+        }
+        if undersized.is_undefined() || is("only-full") {
+            return Ok((size as usize, false));
+        }
+        let message = format!("{} is not a way to end", vm.show(undersized));
+        Err(vm.fail(ErrorKind::Type, &message))
+    };
+    let (size, allows_partial) = vm.close_for(iterator, read())?;
+    let group = Group {
+        size,
+        slides,
+        allows_partial,
+        values: RefCell::default(),
+        ended: Cell::new(false),
+    };
+    let inner = vm.direct_iterator(iterator)?;
+    Ok(vm.new_helper(inner, Work::Group(group)))
+}
+
+/// `Iterator.prototype.chunks`
+fn chunks(vm: &Vm, args: &Args) -> Result {
+    grouped(vm, args, false)
+}
+
+/// `Iterator.prototype.windows`
+fn windows(vm: &Vm, args: &Args) -> Result {
+    grouped(vm, args, true)
+}
+
+/// `Iterator.prototype.includes`
+fn includes(vm: &Vm, args: &Args) -> Result {
+    let iterator = this_iterator(vm, args, "includes")?;
+    let read = || -> Result<f64> {
+        let skip = args.get(1);
+        if skip.is_undefined() {
+            return Ok(0.0);
+        }
+        let skip = skip.as_number().unwrap_or(f64::NAN);
+        if skip.is_nan() || skip.is_finite() && skip.fract() != 0.0 {
+            let message = "The number of skipped elements is not an integer";
+            return Err(vm.fail(ErrorKind::Type, message));
+        }
+        if skip < 0.0 || skip.is_finite() && skip > MAX_SAFE {
+            let message = "The number of skipped elements is out of range";
+            return Err(vm.fail(ErrorKind::Range, message));
+        }
+        Ok(skip)
+    };
+    let mut skip = vm.close_for(iterator, read())?;
+    let (iterator, next) = vm.direct_iterator(iterator)?;
+    while let Some(value) = vm.next_value(iterator, next)? {
+        if skip > 0.0 {
+            skip -= 1.0;
+        } else if Vm::same_value_zero(value, args.get(0)) {
+            vm.close_iterator(iterator, false)?;
+            return Ok(true.into());
+        }
+    }
+    Ok(false.into())
+}
+
+/// `Iterator.prototype.join`
+fn join(vm: &Vm, args: &Args) -> Result {
+    let iterator = this_iterator(vm, args, "join")?;
+    let separator = if args.get(0).is_undefined() {
+        vm.to_str(vm.text(","))?
+    } else {
+        vm.close_for(iterator, vm.to_str(args.get(0)))?
+    };
+    let (iterator, next) = vm.direct_iterator(iterator)?;
+    let mut text = Builder::with_capacity(16);
+    let mut is_first = true;
+    while let Some(value) = vm.next_value(iterator, next)? {
+        if !std::mem::take(&mut is_first) {
+            text.push_chars(separator.chars());
+        }
+        if !value.is_nullish() {
+            text.push_chars(vm.close_for(iterator, vm.to_str(value))?.chars());
+        }
+    }
+    Ok(text.build(&vm.heap).into())
 }
 
 /// Calls a function with each value until `visit` returns `true`.
@@ -577,7 +728,7 @@ fn dispose_async(vm: &Vm, args: &Args) -> Result {
         let Some(method) = vm.get_method(args.this, vm.state.keys.return_)? else {
             return Ok(None);
         };
-        vm.call(method, args.this, &[Value::UNDEFINED]).map(Some)
+        vm.call(method, args.this, &[]).map(Some)
     };
     match close() {
         Err(_) => {
@@ -631,10 +782,8 @@ unsafe impl Trace for Wrapped {
 /// `Iterator.from`
 fn from(vm: &Vm, args: &Args) -> Result {
     let inner = vm.flattenable(args.get(0), true)?;
-    let class = vm.class_of(Proto::Iterator);
-    if let Some(class) = class.as_object()
-        && vm.has_instance(class, inner.0)?
-    {
+    let class = vm.realm().iterator_class.get();
+    if vm.instance_of(inner.0, class)? {
         return Ok(inner.0);
     }
     let shape = vm.root_shape(Some(vm.proto(Proto::WrapForValidIterator)));
@@ -937,17 +1086,21 @@ pub(super) fn install(vm: &Vm) {
     vm.add_methods(
         proto,
         &[
+            ("chunks", 1, chunks),
             ("drop", 1, drop_),
             ("every", 1, every),
             ("filter", 1, filter),
             ("find", 1, find),
             ("flatMap", 1, flat_map),
             ("forEach", 1, for_each),
+            ("includes", 1, includes),
+            ("join", 1, join),
             ("map", 1, map),
             ("reduce", 1, reduce),
             ("some", 1, some),
             ("take", 1, take),
             ("toArray", 0, to_array),
+            ("windows", 1, windows),
         ],
     );
     vm.add_method(proto, keys.dispose, "[Symbol.dispose]", 0, dispose);

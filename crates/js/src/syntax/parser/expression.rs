@@ -1,6 +1,7 @@
 //! Reading expressions.
 
 use super::{ArrowHead, Parser};
+use crate::syntax::ast::bare;
 use crate::syntax::ast::{
     AssignOp, BinaryOp, Element, Expr, ExprKind, FunctionKind, ImportPhase, Item, Key, LogicalOp,
     Pattern, Property, Quasi, UnaryOp,
@@ -615,7 +616,7 @@ impl<'a> Parser<'a> {
                     ExprKind::Index(self.keep(expr), self.keep(index), optional)
                 }
                 Kind::ParenOpen => {
-                    if matches!(expr.kind, ExprKind::Ident(known::EVAL)) && !optional {
+                    if matches!(bare(&expr).kind, ExprKind::Ident(known::EVAL)) && !optional {
                         self.evals += 1;
                         self.tracker.note_eval();
                     }

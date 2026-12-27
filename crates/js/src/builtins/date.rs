@@ -222,6 +222,9 @@ impl Vm {
 
     /// Returns the time text stands for, or not a number.
     pub fn parse_date(&self, text: &str) -> f64 {
+        if text.trim_start().starts_with("-000000") {
+            return f64::NAN;
+        }
         let parsed = parse_iso(text.trim()).or_else(|| Legacy::parse(text));
         let Some((parts, offset)) = parsed else {
             return f64::NAN;

@@ -25,7 +25,7 @@ pub use source::Place;
 pub(crate) use source::global_eval;
 pub use state::{Keys, State};
 
-use crate::object::{Obj, Object};
+use crate::object::{ArrayData, Obj, Object};
 use crate::shape::Shape;
 use crate::symbol::{Atoms, Key};
 use crate::value::{Kind, Value};
@@ -428,6 +428,11 @@ impl Vm {
             nothing.set_callable(false);
             protos[Proto::Function as usize] = nothing;
             let empty = self.text("");
+            let list = ArrayData {
+                length: Cell::new(0),
+                is_writable: Cell::new(true),
+            };
+            protos[Proto::Array as usize] = Object::with(self, Kind::Array, self.bare_shape, list);
             protos[Proto::String as usize] =
                 Object::with(self, Kind::StringObject, self.bare_shape, empty);
             for (proto, value) in [(Proto::Number, Value::ZERO), (Proto::Boolean, Value::FALSE)] {

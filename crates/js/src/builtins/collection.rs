@@ -590,6 +590,11 @@ fn contains(vm: &Vm, set: Obj, value: Value) -> bool {
 
 /// Adds a value to a set.
 fn insert(vm: &Vm, set: Obj, value: Value) {
+    let value = if value.as_number() == Some(0.0) {
+        Value::ZERO
+    } else {
+        value
+    };
     let hashed = hash_key(vm, value);
     entries(&set).borrow_mut().set(hashed, value, value);
 }

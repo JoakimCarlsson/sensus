@@ -139,6 +139,8 @@ pub struct Parser<'a> {
     exports: Vec<Export>,
     /// The exported names.
     exported: HashSet<Name>,
+    /// Where a function expression starts that does not see its own name.
+    unbound_at: Option<u32>,
     /// Exported variables with their name for others and offset.
     exported_locals: Vec<(Name, Name, u32)>,
 }
@@ -170,6 +172,7 @@ pub fn parse_function<'a>(
     options: Options,
 ) -> Result<(Program<'a>, Names<'a>)> {
     let mut parser = Parser::new(source, arena, options)?;
+    parser.unbound_at = Some(0);
     parser.tracker.open(ScopeKind::Top);
     let expr = parser.primary()?;
     if parser.token.kind != Kind::End || !matches!(expr.kind, ExprKind::Function(_)) {
@@ -292,6 +295,7 @@ impl<'a> Parser<'a> {
             imports: Vec::new(),
             exports: Vec::new(),
             exported: HashSet::new(),
+            unbound_at: None,
             exported_locals: Vec::new(),
         };
         parser.tracker.is_module = options.is_module;

@@ -649,7 +649,10 @@ impl Parser {
             }
             _ => {}
         }
-        if let Some(contents) = self.class_escape()? {
+        if let Some(mut contents) = self.class_escape()? {
+            if ignore_case && self.is_unicode() && !self.flags.sets {
+                contents.set.close_over_case(true);
+            }
             return Ok((self.contents_node(contents), true));
         }
         let c = self.character_escape(false)?;
@@ -810,7 +813,9 @@ impl Parser {
             '0' if !is(self.peek(), char::is_ascii_digit) => 0,
             '0'..='7' if !unicode => {
                 let mut value = code - 48;
+                let end = self.at + 2;
                 while let Some(digit @ 48..=55) = self.peek()
+                    && self.at < end
                     && value * 8 + digit - 48 <= 255
                 {
                     value = value * 8 + digit - 48;

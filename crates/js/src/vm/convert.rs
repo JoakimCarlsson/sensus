@@ -404,6 +404,13 @@ impl Vm {
         })
     }
 
+    /// Reports whether two values are the same, where `NaN` is itself and both
+    /// zeros are one.
+    pub fn same_value_zero(a: Value, b: Value) -> bool {
+        let is_nan = |value: Value| value.as_number().is_some_and(f64::is_nan);
+        Self::strict_equals(a, b) || is_nan(a) && is_nan(b)
+    }
+
     /// Returns what `typeof` says.
     pub fn type_name(value: Value) -> &'static str {
         match value.type_of() {
@@ -423,8 +430,9 @@ impl Vm {
     }
 }
 
-/// Reads a big integer from text without white space around it.
+/// Reads a big integer from text.
 pub fn parse_big(text: &str) -> Option<Number> {
+    let text = text.trim_matches(|c: char| c == '\u{feff}' || c.is_whitespace() && c != '\u{85}');
     if text.is_empty() {
         return Some(Number::default());
     }

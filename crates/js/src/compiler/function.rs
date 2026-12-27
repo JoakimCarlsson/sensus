@@ -520,7 +520,9 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
             let env = self.env();
             self.emit(Code::NewArguments, 1, register, env, first);
         } else {
-            self.emit(Code::NewArguments, 0, register, 0, 0);
+            let is_mapped = !function.strict && function.simple_params;
+            let kind = if is_mapped { 0 } else { 2 };
+            self.emit(Code::NewArguments, kind, register, 0, 0);
         }
         self.initialize(known::ARGUMENTS, register)?;
         self.next = free;

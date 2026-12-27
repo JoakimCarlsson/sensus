@@ -303,7 +303,10 @@ fn install(vm: &Vm) -> Obj {
     let hidden = js::shape::Attributes::HIDDEN;
     vm.put(host, vm.key("agent"), agent.into(), hidden);
     vm.put(global, vm.key("$262"), host.into(), hidden);
-    vm.add_methods(global, &[("print", 1, print)]);
+    vm.add_methods(
+        global,
+        &[("print", 1, print), ("setTimeout", 2, set_timeout)],
+    );
     host
 }
 

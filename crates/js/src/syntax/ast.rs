@@ -11,6 +11,14 @@ pub struct Expr<'a> {
     pub kind: ExprKind<'a>,
 }
 
+/// Removes parentheses.
+pub fn bare<'e, 'a>(mut expr: &'e Expr<'a>) -> &'e Expr<'a> {
+    while let ExprKind::Paren(inner) = expr.kind {
+        expr = inner;
+    }
+    expr
+}
+
 /// Operators with one operand.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum UnaryOp {

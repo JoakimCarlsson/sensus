@@ -310,7 +310,9 @@ impl<'a> Parser<'a> {
             body_scope = Some(scope);
             body_hoisted = hoisted;
         }
-        let own_name = header.name.filter(|_| header.is_expression);
+        let own_name = header
+            .name
+            .filter(|_| header.is_expression && self.unbound_at != Some(header.start));
         let (closed, hoisted) = self.tracker.close_function(own_name.map(|(name, _)| name));
         self.arena.add(Function {
             name: header.name.map(|(name, _)| name),

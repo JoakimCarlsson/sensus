@@ -647,6 +647,9 @@ pub(super) struct Matched<'m> {
     pub named: Value,
 }
 
+/// The largest number of units in a string.
+const LONGEST_TEXT: usize = 1 << 29;
+
 /// Adds the text that replaces a match, with `$1` and the like filled in.
 pub(super) fn expand(
     vm: &Vm,
@@ -657,6 +660,9 @@ pub(super) fn expand(
     let text = matched.text.chars();
     let mut at = 0;
     while at < template.len() {
+        if result.len() > LONGEST_TEXT {
+            return Err(vm.fail(ErrorKind::Range, "Invalid string length"));
+        }
         let unit = template.at(at);
         let next = template.get(at + 1);
         if unit != u16::from(b'$') || next.is_none() {

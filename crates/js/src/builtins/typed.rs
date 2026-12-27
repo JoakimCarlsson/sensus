@@ -275,10 +275,10 @@ fn construct_buffer(vm: &Vm, args: &Args, is_shared: bool) -> Result {
             max = Some(vm.to_index(wish)?);
         }
     }
-    let proto = vm.proto_for(args.new_target, proto)?;
     if max.is_some_and(|max| length > max) {
         return Err(vm.fail(ErrorKind::Range, "Invalid array buffer max length"));
     }
+    let proto = vm.proto_for(args.new_target, proto)?;
     vm.new_buffer_with(proto, length, max, is_shared)
         .map(Value::from)
 }
@@ -1550,7 +1550,7 @@ fn view_byte_length(vm: &Vm, args: &Args) -> Result {
     let object = this_view(vm, args, "byteLength")?;
     match view_data(&object).len() {
         Some(length) => Ok(length.into()),
-        None => Err(vm.fail_detached("DataView.prototype.byteLength")),
+        None => Ok(Value::ZERO),
     }
 }
 
@@ -1560,7 +1560,7 @@ fn view_byte_offset(vm: &Vm, args: &Args) -> Result {
     let view = view_data(&object);
     match view.len() {
         Some(_) => Ok(view.offset.into()),
-        None => Err(vm.fail_detached("DataView.prototype.byteOffset")),
+        None => Ok(Value::ZERO),
     }
 }
 
@@ -1843,11 +1843,13 @@ fn notify(vm: &Vm, args: &Args) -> Result {
 
 /// Waits on an element until another thread wakes this one.
 fn wait_on(vm: &Vm, args: &Args, is_async: bool) -> Result {
-    let (array, at) = atomic_place(vm, args, true)?;
-    if !view(&array).buffer().is_shared {
+    let array = args.get(0).as_object();
+    let array = array.filter(|array| array.kind() == Kind::TypedArray);
+    if array.is_some_and(|array| !view(&array).buffer().is_shared) {
         let message = "Atomics.wait cannot be used with a buffer that is not shared";
         return Err(vm.fail(ErrorKind::Type, message));
     }
+    let (array, at) = atomic_place(vm, args, true)?;
     let element = view(&array).element;
     let wanted = if element.is_big() {
         vm.to_bigint(args.get(2))?.low_bits() as i64

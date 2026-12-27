@@ -786,8 +786,8 @@ impl Vm {
                     }
                     Code::NewArguments => {
                         let frame = unsafe { &*frame };
-                        let callee = (!code.template.strict).then_some(frame.function);
-                        let shared = (op.x != 0).then(|| {
+                        let callee = (op.x != 2).then_some(frame.function);
+                        let shared = (op.x == 1).then(|| {
                             let first = usize::from(op.c);
                             let count = frame.args.len().min(code.params as usize);
                             let slots = &code.constants[first..first + count];
@@ -1052,7 +1052,8 @@ impl Vm {
                         let value = if let Some(small) = small {
                             Value::int(small)
                         } else if let Some(number) = value.as_number() {
-                            Value::number(number + f64::from(by))
+                            let by = f64::from(op.signed());
+                            Value::number(if op.x == 0 { number + by } else { number - by })
                         } else if op.x == 0 {
                             tri!(self.add(value, Value::int(by)))
                         } else {

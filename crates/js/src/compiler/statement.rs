@@ -1,8 +1,8 @@
 //! Compiling statements.
 
-use super::expression::bare;
 use super::{Compiler, Exit, Label, Location, Naming, Reg, Result, Target, TargetKind};
 use crate::code::{Code, Handler, ScopeUse};
+use crate::syntax::ast::bare;
 use crate::syntax::ast::{
     AssignOp, Block, Case, Catch, Declarator, Expr, ForInit, ForKind, ForTarget, Pattern, Scope,
     Stmt, StmtKind, VariableKind,

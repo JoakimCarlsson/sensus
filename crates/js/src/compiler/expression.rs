@@ -4,6 +4,7 @@ use super::{Check, Compiler, Exit, Found, Label, NONE, Naming, Place, Reg, Resul
 use crate::bigint::BigInt;
 use crate::code::{Code, TemplateParts, method};
 use crate::symbol::Key;
+use crate::syntax::ast::bare;
 use crate::syntax::ast::{
     self, AssignOp, BinaryOp, Expr, ExprKind, Item, LogicalOp, Pattern, Property, Quasi, UnaryOp,
 };
@@ -28,14 +29,6 @@ pub(super) enum Reference {
     Private(Reg, Reg),
     /// A call, which cannot be assigned to.
     Invalid,
-}
-
-/// Removes parentheses.
-pub(super) fn bare<'e, 'a>(mut expr: &'e Expr<'a>) -> &'e Expr<'a> {
-    while let ExprKind::Paren(inner) = expr.kind {
-        expr = inner;
-    }
-    expr
 }
 
 /// Reports whether evaluating an expression may change a variable in a register
@@ -1333,7 +1326,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
             ExprKind::Member(..) | ExprKind::Index(..) => callee.at,
             _ => expr.at,
         };
-        let is_eval = matches!(callee.kind, ExprKind::Ident(known::EVAL)) && !optional;
+        let is_eval = matches!(bare(callee).kind, ExprKind::Ident(known::EVAL)) && !optional;
         if is_eval {
             let scope = self.info();
             self.eval_scopes.push(scope);

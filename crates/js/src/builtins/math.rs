@@ -24,7 +24,7 @@ unary! {
     asin = "asin", |x| x.asin();
     asinh = "asinh", |x| if x == 0.0 || !x.is_finite() { x } else { x.asinh() };
     atan = "atan", |x| x.atan();
-    atanh = "atanh", |x| if x == 0.0 { x } else { x.atanh() };
+    atanh = "atanh", |x| x.abs().atanh().copysign(x);
     cbrt = "cbrt", |x| x.cbrt();
     ceil = "ceil", |x| x.ceil();
     cos = "cos", |x| x.cos();
@@ -258,7 +258,9 @@ impl ExactSum {
             low *= 2.0;
             if (high * 2.0).is_infinite() {
                 let sticks_out = rest.last().map_or(0.0, |last| last.signum()) * high.signum();
-                let is_edge = high.abs() == HUGE && low == 0.0 && sticks_out < 0.0;
+                let half_step = HUGE / 9_007_199_254_740_992.0;
+                let is_edge =
+                    high.abs() == HUGE && low * high.signum() == -half_step && sticks_out < 0.0;
                 return if is_edge {
                     f64::MAX.copysign(high)
                 } else {

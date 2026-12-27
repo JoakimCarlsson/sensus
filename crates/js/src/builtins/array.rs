@@ -507,13 +507,12 @@ fn find_last_index(vm: &Vm, args: &Args) -> Result {
 fn flatten(
     vm: &Vm,
     target: Obj,
-    source: Obj,
+    (source, length): (Obj, f64),
     mut count: f64,
     depth: f64,
     map: Option<(Value, Value)>,
 ) -> Result<f64> {
     vm.check_stack()?;
-    let length = vm.length_of(source)?;
     let mut at = 0.0;
     while at < length {
         if let Some(mut value) = vm.existing(source, at)? {
@@ -523,6 +522,7 @@ fn flatten(
             let inner = value.as_object().filter(|_| depth > 0.0);
             match inner {
                 Some(inner) if vm.is_array(value)? => {
+                    let inner = (inner, vm.length_of(inner)?);
                     count = flatten(vm, target, inner, count, depth - 1.0, None)?;
                 }
                 _ => {
@@ -541,24 +541,24 @@ fn flatten(
 
 /// `Array.prototype.flat`
 fn flat(vm: &Vm, args: &Args) -> Result {
-    let (object, _) = vm.this_list(args)?;
+    let (object, length) = vm.this_list(args)?;
     let depth = if args.get(0).is_undefined() {
         1.0
     } else {
         vm.to_integer(args.get(0))?
     };
     let result = vm.species_array(object, 0.0)?;
-    flatten(vm, result, object, 0.0, depth, None)?;
+    flatten(vm, result, (object, length), 0.0, depth, None)?;
     Ok(result.into())
 }
 
 /// `Array.prototype.flatMap`
 fn flat_map(vm: &Vm, args: &Args) -> Result {
-    let (object, _) = vm.this_list(args)?;
+    let (object, length) = vm.this_list(args)?;
     let function = vm.to_function(args.get(0))?;
     let result = vm.species_array(object, 0.0)?;
     let map = Some((function, args.get(1)));
-    flatten(vm, result, object, 0.0, 1.0, map)?;
+    flatten(vm, result, (object, length), 0.0, 1.0, map)?;
     Ok(result.into())
 }
 
@@ -572,9 +572,7 @@ fn includes(vm: &Vm, args: &Args) -> Result {
     let wanted = args.get(0);
     while at < length {
         let value = vm.at(object, at)?;
-        let both_nan = value.as_number().is_some_and(f64::is_nan)
-            && wanted.as_number().is_some_and(f64::is_nan);
-        if both_nan || Vm::strict_equals(value, wanted) {
+        if Vm::same_value_zero(value, wanted) {
             return Ok(Value::TRUE);
         }
         at += 1.0;
@@ -1089,6 +1087,9 @@ pub(super) fn order_function(vm: &Vm, value: Value) -> Result {
 fn sort(vm: &Vm, args: &Args) -> Result {
     let function = order_function(vm, args.get(0))?;
     let (object, length) = vm.this_list(args)?;
+    if length < 2.0 && object.kind() != Kind::Array {
+        return Ok(object.into());
+    }
     let mut list = List::new(&vm.heap);
     let mut at = 0.0;
     while at < length {
@@ -1105,10 +1106,7 @@ fn sort(vm: &Vm, args: &Args) -> Result {
     }
     let mut at = list.len() as f64;
     while at < length {
-        let key = vm.index_key(at);
-        if vm.has_property(object, key)? {
-            vm.delete_or_fail(object, key)?;
-        }
+        vm.delete_or_fail(object, vm.index_key(at))?;
         at += 1.0;
     }
     Ok(object.into())
