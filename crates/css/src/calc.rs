@@ -96,7 +96,7 @@ struct Reader<'i, 't, 'a> {
     /// How deep it is.
     depth: usize,
     /// Names that stand for numbers, for the parts of a colour.
-    names: &'i [(Word, f64)],
+    names: &'i [Word],
 }
 
 /// Reports whether a function is one for calculations.
@@ -132,13 +132,8 @@ pub fn is_math(word: Word) -> bool {
 }
 
 /// Reads a function for calculations whose name was taken. Returns it with the
-/// shape of its result. `names` stand for numbers.
-pub fn read(
-    input: &mut Input,
-    name: Word,
-    mixes: bool,
-    names: &[(Word, f64)],
-) -> Option<(Calc, Shape)> {
+/// shape of its result. `names` stand for numbers that are known later.
+pub fn read(input: &mut Input, name: Word, mixes: bool, names: &[Word]) -> Option<(Calc, Shape)> {
     let mut reader = Reader {
         input,
         mixes,
@@ -389,10 +384,12 @@ impl Reader<'_, '_, '_> {
             }
             Token::Ident(name) => {
                 let word = Word::find(&name)?;
-                let named = self.names.iter().find(|(known, _)| *known == word);
-                let number = named.map(|(_, number)| *number);
-                let number = number.or_else(|| numeric_word(word))?;
-                leaf(Value::Number(number), Shape::default())
+                let value = if self.names.contains(&word) {
+                    Value::Word(word)
+                } else {
+                    Value::Number(numeric_word(word)?)
+                };
+                leaf(value, Shape::default())
             }
             _ => None,
         }
@@ -541,9 +538,10 @@ fn apply(name: Word, given: &[&Value]) -> Option<Value> {
 }
 
 impl Calc {
-    /// Returns the leaf, if it is one.
+    /// Returns the leaf, if it is one with a number.
     fn leaf(&self) -> Option<&Value> {
         match self {
+            Calc::Leaf(Value::Word(_)) => None,
             Calc::Leaf(value) => Some(value),
             _ => None,
         }
@@ -624,7 +622,9 @@ impl Calc {
             Calc::Sum(list) => simplify_sum(list),
             Calc::Product(list) => simplify_product(list),
             Calc::Negate(inner) => match inner.simplify() {
-                Calc::Leaf(value) => Calc::Leaf(with(&value, -number_of(&value))),
+                Calc::Leaf(value) if !matches!(value, Value::Word(_)) => {
+                    Calc::Leaf(with(&value, -number_of(&value)))
+                }
                 Calc::Negate(inner) => *inner,
                 Calc::Sum(list) => {
                     let list = list.into_iter().map(|part| Calc::Negate(Box::new(part)));
@@ -769,7 +769,7 @@ impl Calc {
 /// Writes a leaf, which can be infinite.
 fn write_leaf(out: &mut String, value: &Value) {
     let number = number_of(value);
-    if number.is_finite() {
+    if number.is_finite() || matches!(value, Value::Word(_)) {
         value.write(out);
         return;
     }
@@ -864,7 +864,9 @@ fn simplify_product(list: Vec<Calc>) -> Calc {
     }
     match &mut flat[..] {
         [] => return Calc::Leaf(Value::Number(factor)),
-        [Calc::Leaf(value)] => return Calc::Leaf(with(value, number_of(value) * factor)),
+        [Calc::Leaf(value)] if !matches!(value, Value::Word(_)) => {
+            return Calc::Leaf(with(value, number_of(value) * factor));
+        }
         [Calc::Sum(parts)] if parts.iter().all(|part| part.leaf().is_some()) => {
             for part in parts {
                 if let Calc::Leaf(value) = part {

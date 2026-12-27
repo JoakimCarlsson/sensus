@@ -1,7 +1,7 @@
 //! Values of properties, as they were written and as they were worked out.
 
 use crate::calc::Calc;
-use crate::color::{Color, Rgba};
+use crate::color::{Color, Named, Rgba};
 use crate::property::Property;
 use crate::word::Word;
 use dom::Atom;
@@ -144,6 +144,8 @@ pub enum Value {
     Calc(Rc<Calc>),
     /// A plain colour.
     Rgba(Rgba),
+    /// A colour with a name.
+    Named(Named),
     /// Any other colour.
     Color(Rc<Color>),
     /// A text.
@@ -431,6 +433,7 @@ impl Value {
             }
             Value::Calc(calc) => calc.write(out),
             Value::Rgba(color) => color.write(out),
+            Value::Named(color) => out.push_str(color.name()),
             Value::Color(color) => color.write(out),
             Value::Text(text) => write_text(out, text),
             Value::Url(url) => {

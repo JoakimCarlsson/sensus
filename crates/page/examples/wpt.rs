@@ -28,7 +28,7 @@ add_completion_callback(function (tests, status) {
     console.log('WPT ' + status.status + ' ' + (tests.length - bad.length) + ' ' + tests.length
         + (status.message ? ' ' + status.message : ''));
     bad.forEach(function (test) {
-        console.log('BAD ' + test.name + ' :: ' + test.message);
+        console.log(('BAD ' + test.name + ' :: ' + test.message).replace(/\\s+/g, ' '));
     });
     console.log('END');
 });";
@@ -256,7 +256,7 @@ fn main() {
     tests.sort();
     let (next, passed) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let lines = Mutex::new(vec![String::new(); tests.len()]);
-    let count = std::thread::available_parallelism().map_or(4, |count| count.get());
+    let count = std::thread::available_parallelism().map_or(4, |count| count.get() * 2 / 3);
     std::thread::scope(|scope| {
         for _ in 0..count {
             scope.spawn(|| {

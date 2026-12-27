@@ -259,6 +259,7 @@ impl Style {
             Value::Rgba(color) => (*color).into(),
             other => {
                 let around = Surroundings {
+                    basis: None,
                     current: Rgba::BLACK.into(),
                     is_dark: false,
                 };
@@ -270,6 +271,7 @@ impl Style {
     /// Returns the colour of a property.
     pub fn exact_color(&self, property: Property) -> Exact {
         let around = Surroundings {
+            basis: None,
             current: self.color(),
             is_dark: false,
         };
@@ -281,6 +283,7 @@ impl Style {
     pub fn rgba(&self, property: Property) -> Rgba {
         match self.get(property) {
             Value::Rgba(color) => *color,
+            Value::Named(color) => color.rgba(),
             _ => self.exact_color(property).to_rgba(),
         }
     }
@@ -353,7 +356,7 @@ fn length(number: f64, unit: Unit, basis: &Basis) -> f64 {
 }
 
 /// Works out a number, percentage or number with a unit.
-fn leaf(value: &Value, basis: &Basis) -> Value {
+pub(crate) fn leaf(value: &Value, basis: &Basis) -> Value {
     match value {
         Value::Size(number, unit) => {
             let measure = unit.measure();
@@ -376,6 +379,7 @@ fn calculate(calc: &Calc, basis: &Basis) -> Value {
 fn generic(value: &Value, basis: &Basis) -> Value {
     match value {
         Value::Size(..) => leaf(value, basis),
+        Value::Named(color) => Value::Rgba(color.rgba()),
         Value::Calc(calc) => calculate(calc, basis),
         Value::Color(_) if !color::is_current(value) => absolute_color(value, basis),
         Value::List(items) => {
@@ -405,7 +409,7 @@ fn generic(value: &Value, basis: &Basis) -> Value {
 fn is_settled(value: &Value) -> bool {
     match value {
         Value::Size(_, unit) => *unit == unit.measure().unit(),
-        Value::Calc(_) | Value::Color(_) => false,
+        Value::Calc(_) | Value::Color(_) | Value::Named(_) => false,
         Value::List(items) => items.iter().all(is_settled),
         Value::Function(function) => function.items.iter().all(is_settled),
         _ => true,
@@ -415,12 +419,16 @@ fn is_settled(value: &Value) -> bool {
 /// Works out a colour that does not depend on that of the text.
 fn absolute_color(value: &Value, basis: &Basis) -> Value {
     let around = Surroundings {
+        basis: Some(basis),
         current: Rgba::BLACK.into(),
         is_dark: basis.is_dark,
     };
+    let value = color::pick(value, basis.is_dark);
     let is_system = matches!(value, Value::Color(color) if matches!(**color, Color::System(_)));
     match color::resolve(value, &around) {
-        Some(exact) if is_system => Value::Rgba(exact.to_rgba()),
+        Some(exact) if is_system || !matches!(value, Value::Color(_)) => {
+            Value::Rgba(exact.to_rgba())
+        }
         Some(exact) => shown_color(value, exact),
         None => value.clone(),
     }
@@ -428,7 +436,18 @@ fn absolute_color(value: &Value, basis: &Basis) -> Value {
 
 /// Returns an exact colour as a value; a plain one if it was picked from
 /// plain ones.
-fn shown_color(from: &Value, exact: Exact) -> Value {
+pub fn shown_color(from: &Value, exact: Exact) -> Value {
+    if let Value::Color(color) = from {
+        match &**color {
+            Color::Legacy(_) => return Value::Rgba(exact.to_rgba()),
+            Color::Relative(space, None, _, is_legacy)
+                if *is_legacy || matches!(space, color::Space::Hsl | color::Space::Hwb) =>
+            {
+                return Value::Rgba(exact.to_rgba());
+            }
+            _ => {}
+        }
+    }
     if let Value::Color(color) = from
         && matches!(**color, Color::LightDark(..) | Color::Contrast(_))
         && exact.space == color::Space::Srgb

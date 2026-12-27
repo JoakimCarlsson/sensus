@@ -84,9 +84,9 @@ pub fn legacy_color(text: &str) -> Option<Rgba> {
     }
     if text.bytes().all(|byte| byte.is_ascii_alphabetic())
         && !text.eq_ignore_ascii_case("currentcolor")
-        && let Some(Value::Rgba(color)) = parse_longhand(Property::COLOR, text)
+        && let Some(Value::Named(color)) = parse_longhand(Property::COLOR, text)
     {
-        return Some(color);
+        return Some(color.rgba());
     }
     let digit = |c: char| c.to_digit(16).unwrap_or(0) as u8;
     let mut letters: Vec<char> = Vec::with_capacity(128);

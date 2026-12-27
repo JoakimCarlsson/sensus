@@ -1119,16 +1119,17 @@ impl Web {
 
 /// Puts the colour of the text where a value asks for it.
 fn settle_color(value: &css::Value, style: &css::style::Style) -> css::Value {
-    use css::color::{Color, Surroundings, resolve};
+    use css::color::{Surroundings, resolve};
     match value {
         css::Value::Word(css::Word::CURRENTCOLOR) => style.get(Property::COLOR).clone(),
         css::Value::Color(_) => {
             let around = Surroundings {
+                basis: None,
                 current: style.color(),
                 is_dark: false,
             };
             match resolve(value, &around) {
-                Some(exact) => css::Value::Color(Rc::new(Color::Exact(exact))),
+                Some(exact) => css::style::shown_color(value, exact),
                 None => value.clone(),
             }
         }

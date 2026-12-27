@@ -1680,11 +1680,12 @@ impl Styles {
                 Some(Value::Word(word)) if word.is_global() => global(Property::COLOR, word),
                 Some(value) if crate::color::is_current(&value) => {
                     let around = crate::color::Surroundings {
+                        basis: Some(&basis),
                         current: parent.color(),
                         is_dark: basis.is_dark,
                     };
                     match crate::color::resolve(&value, &around) {
-                        Some(exact) => Value::Color(Rc::new(crate::color::Color::Exact(exact))),
+                        Some(exact) => crate::style::shown_color(&value, exact),
                         None => unset(Property::COLOR),
                     }
                 }

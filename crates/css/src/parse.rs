@@ -172,7 +172,7 @@ impl<'t, 'a> Input<'t, 'a> {
     pub fn offset(&self) -> usize {
         self.pieces
             .get(self.at)
-            .map_or(self.text.len(), |piece| piece.start)
+            .map_or(self.end, |piece| piece.start)
     }
 
     /// Returns the source from an offset to the next token.
@@ -1057,6 +1057,16 @@ fn tidy_family(items: &[Value]) -> Vec<Value> {
 /// Brings a value into the shortest form.
 fn tidy(property: Property, mut items: Vec<Value>) -> Value {
     match property {
+        Property::OPACITY
+        | Property::FILL_OPACITY
+        | Property::STROKE_OPACITY
+        | Property::STOP_OPACITY
+        | Property::FLOOD_OPACITY
+        | Property::SHAPE_IMAGE_THRESHOLD => {
+            if let [Value::Percent(share)] = items[..] {
+                items[0] = Value::Number(share / 100.0);
+            }
+        }
         Property::FONT_FAMILY => items = tidy_family(&items),
         Property::DISPLAY => tidy_display(&mut items),
         Property::BORDER_TOP_LEFT_RADIUS

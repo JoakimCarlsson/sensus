@@ -3,6 +3,7 @@
 use crate::calc;
 use crate::names::{COLORS, SYSTEM};
 use crate::parse::{Input, numeric_word};
+use crate::style::Basis;
 use crate::token::Token;
 use crate::value::{Unit, Value, write_number};
 use crate::word::Word;
@@ -178,13 +179,17 @@ pub enum HueWay {
 pub enum Color {
     /// One with exact parts.
     Exact(Exact),
+    /// One with exact parts that is shown as red, green and blue.
+    Legacy(Exact),
     /// A colour of the system by its place in the list.
     System(usize),
     /// Colours mixed, each with its share.
     Mix(Space, HueWay, Vec<(Value, Option<Value>)>),
     /// One made from the parts of another. The last part is the opacity;
     /// whether it was written as `rgb()` comes last.
-    Relative(Space, Value, Box<[Part; 4]>, bool),
+    Relative(Space, Option<Value>, Box<[Part; 4]>, bool),
+    /// Another colour with another opacity.
+    Alpha(Value, Part),
     /// One for light pages and one for dark ones.
     LightDark(Value, Value),
     /// Black or white, whichever is easier to see on another one.
@@ -200,8 +205,8 @@ pub enum Part {
     Name(Word),
     /// A number, percentage or angle.
     Value(Value),
-    /// A calculation with parts of the other colour, as it was written.
-    Source(String),
+    /// It was not written.
+    Default,
 }
 
 /// Multiplies a matrix with a vector.
@@ -479,27 +484,36 @@ fn hsl_to_rgb([hue, saturation, light]: [f64; 3]) -> [f64; 3] {
     [0.0, 8.0, 4.0].map(|shift| hsl_part(hue, saturation, light, shift))
 }
 
+/// How far apart red, green and blue are at most for grey.
+const NO_SPREAD: f64 = 1.05e-5;
+
+/// Returns the hue of red, green and blue, or NaN for grey.
+fn hue_of([red, green, blue]: [f64; 3]) -> f64 {
+    let most = red.max(green).max(blue);
+    let spread = most - red.min(green).min(blue);
+    let sixth = if spread.abs() <= NO_SPREAD {
+        f64::NAN
+    } else if most == red {
+        (green - blue) / spread + if green < blue { 6.0 } else { 0.0 }
+    } else if most == green {
+        (blue - red) / spread + 2.0
+    } else {
+        (red - green) / spread + 4.0
+    };
+    60.0 * sixth
+}
+
 /// Returns hue, saturation and lightness of red, green and blue.
 fn rgb_to_hsl([red, green, blue]: [f64; 3]) -> [f64; 3] {
     let (most, least) = (red.max(green).max(blue), red.min(green).min(blue));
     let light = f64::midpoint(most, least);
     let spread = most - least;
-    let (mut hue, mut saturation) = (f64::NAN, 0.0);
-    if spread.abs() > 1e-10 {
-        saturation = if light == 0.0 || light == 1.0 {
-            0.0
-        } else {
-            (most - light) / light.min(1.0 - light)
-        };
-        hue = 60.0
-            * if most == red {
-                (green - blue) / spread + if green < blue { 6.0 } else { 0.0 }
-            } else if most == green {
-                (blue - red) / spread + 2.0
-            } else {
-                (red - green) / spread + 4.0
-            };
-    }
+    let mut hue = hue_of([red, green, blue]);
+    let mut saturation = if spread.abs() <= NO_SPREAD || light == 0.0 || light == 1.0 {
+        0.0
+    } else {
+        (most - light) / light.min(1.0 - light)
+    };
     if saturation < 0.0 {
         hue += 180.0;
         saturation = saturation.abs();
@@ -629,7 +643,7 @@ impl Exact {
             Space::Hsl => rgb_to_hsl(srgb()),
             Space::Hwb => {
                 let rgb = srgb();
-                let hue = rgb_to_hsl(rgb)[0];
+                let hue = hue_of(rgb);
                 let white = rgb[0].min(rgb[1]).min(rgb[2]);
                 let black = 1.0 - rgb[0].max(rgb[1]).max(rgb[2]);
                 let hue = if white + black >= 0.999_99 {
@@ -711,7 +725,7 @@ impl Exact {
     /// Returns the nearest colour with 8 bits for each part.
     pub fn to_rgba(self) -> Rgba {
         let [red, green, blue] = self.to(Space::Srgb).filled();
-        let byte = |part: f64| (part * 255.0).round().clamp(0.0, 255.0) as u8;
+        let byte = |part: f64| (part * 255.0 + 1e-6).round().clamp(0.0, 255.0) as u8;
         Rgba([
             byte(red),
             byte(green),
@@ -736,6 +750,10 @@ impl Exact {
                 out.push(' ');
             }
             write_part(out, *part);
+            let is_share = at > 0 && matches!(self.space, Space::Hsl | Space::Hwb);
+            if is_share && !part.is_nan() {
+                out.push('%');
+            }
         }
         if self.alpha != 1.0 {
             out.push_str(" / ");
@@ -757,6 +775,9 @@ fn write_part(out: &mut String, part: f64) {
 impl From<Rgba> for Exact {
     fn from(color: Rgba) -> Self {
         let [red, green, blue, alpha] = color.0.map(|part| f64::from(part) / 255.0);
+        let short = (alpha * 100.0).round() / 100.0;
+        let is_short = (short * 255.0 + 1e-6).round() == (alpha * 255.0).round();
+        let alpha = if is_short { short } else { alpha };
         Exact {
             space: Space::Srgb,
             parts: [red, green, blue],
@@ -792,6 +813,15 @@ fn part_kind(space: Space, at: usize) -> u8 {
     }
 }
 
+/// Returns the two parts that make a colour differ from grey.
+fn tint_of(space: Space) -> Option<[usize; 2]> {
+    match space {
+        Space::Lab | Space::Oklab | Space::Lch | Space::Oklch => Some([1, 2]),
+        Space::Hsl => Some([0, 1]),
+        _ => None,
+    }
+}
+
 /// Returns a colour in another space where missing parts stay missing.
 fn carry(color: Exact, space: Space) -> Exact {
     let mut made = color.to(space);
@@ -806,6 +836,27 @@ fn carry(color: Exact, space: Space) -> Exact {
             if part_kind(color.space, at) == part_kind(space, to) {
                 made.parts[to] = f64::NAN;
             }
+        }
+    }
+    let is_polar = matches!(color.space, Space::Lch | Space::Oklch);
+    let known = if is_polar { 2 } else { 3 };
+    if color.parts[..known].iter().all(|part| part.is_nan()) {
+        made.parts = [f64::NAN; 3];
+    }
+    let is_share_pair = matches!(
+        (color.space, space),
+        (Space::Hwb, Space::Hsl) | (Space::Hsl, Space::Hwb)
+    );
+    let (from, to) = if is_share_pair {
+        (Some([1, 2]), Some([1, 2]))
+    } else {
+        (tint_of(color.space), tint_of(space))
+    };
+    if let (Some(from), Some(to)) = (from, to)
+        && from.iter().all(|at| color.parts[*at].is_nan())
+    {
+        for at in to {
+            made.parts[at] = f64::NAN;
         }
     }
     made
@@ -855,7 +906,9 @@ pub fn mix(one: Exact, other: Exact, share: f64, space: Space, way: HueWay) -> E
 
 /// What colours are worked out with.
 #[derive(Clone, Copy, Debug)]
-pub struct Surroundings {
+pub struct Surroundings<'a> {
+    /// What lengths are worked out with, if there can be any.
+    pub basis: Option<&'a Basis<'a>>,
     /// The colour of the text.
     pub current: Exact,
     /// Whether the page is dark.
@@ -867,9 +920,21 @@ pub struct Surroundings {
 pub fn resolve(value: &Value, around: &Surroundings) -> Option<Exact> {
     match value {
         Value::Rgba(color) => Some((*color).into()),
+        Value::Named(color) => Some(color.rgba().into()),
         Value::Word(Word::CURRENTCOLOR) => Some(around.current),
         Value::Color(color) => color.resolve(around),
         _ => None,
+    }
+}
+
+/// Returns the colour that `light-dark()` stands for, or the same one.
+pub fn pick(value: &Value, is_dark: bool) -> &Value {
+    match value {
+        Value::Color(color) => match &**color {
+            Color::LightDark(light, dark) => pick(if is_dark { dark } else { light }, is_dark),
+            _ => value,
+        },
+        _ => value,
     }
 }
 
@@ -878,9 +943,10 @@ pub fn is_current(value: &Value) -> bool {
     match value {
         Value::Word(word) => *word == Word::CURRENTCOLOR,
         Value::Color(color) => match &**color {
-            Color::Exact(_) | Color::System(_) => false,
+            Color::Exact(_) | Color::Legacy(_) | Color::System(_) => false,
             Color::Mix(_, _, list) => list.iter().any(|(color, _)| is_current(color)),
-            Color::Relative(_, from, ..) | Color::Contrast(from) => is_current(from),
+            Color::Relative(_, from, ..) => from.as_ref().is_some_and(is_current),
+            Color::Contrast(from) | Color::Alpha(from, _) => is_current(from),
             Color::LightDark(light, dark) => is_current(light) || is_current(dark),
         },
         _ => false,
@@ -891,7 +957,7 @@ impl Color {
     /// Returns the colour it stands for.
     fn resolve(&self, around: &Surroundings) -> Option<Exact> {
         match self {
-            Color::Exact(color) => Some(*color),
+            Color::Exact(color) | Color::Legacy(color) => Some(*color),
             Color::System(place) => {
                 let (_, light, dark) = SYSTEM[*place];
                 Some(Rgba::opaque(if around.is_dark { dark } else { light }).into())
@@ -906,7 +972,7 @@ impl Color {
                 Some(if is_bright { Rgba::BLACK } else { Rgba::WHITE }.into())
             }
             Color::Mix(space, way, list) => {
-                let shares = shares_of(list)?;
+                let shares = shares_of(list, around)?;
                 let mut total = 0.0;
                 let mut mixed: Option<Exact> = None;
                 for ((color, _), share) in list.iter().zip(&shares.0) {
@@ -915,7 +981,7 @@ impl Color {
                     mixed = Some(match mixed {
                         None => carry(color, *space),
                         Some(before) => {
-                            let part = if total == 0.0 { 0.0 } else { share / total };
+                            let part = if total == 0.0 { 0.5 } else { share / total };
                             mix(before, color, part, *space, *way)
                         }
                     });
@@ -924,35 +990,39 @@ impl Color {
                 mixed.alpha *= shares.1;
                 Some(show_mixed(mixed))
             }
-            Color::Relative(space, from, parts, is_legacy) => {
-                let from = carry(resolve(from, around)?, *space);
-                let scale = if *is_legacy { 255.0 } else { 1.0 };
-                let names = space.parts();
-                let known = |at: usize| {
-                    let part = from.parts[at];
-                    if part.is_nan() { 0.0 } else { part * scale }
+            Color::Alpha(from, part) => {
+                let mut color = resolve(from, around)?;
+                let known = |_: Word| Some(color.filled_alpha());
+                let alpha = match part {
+                    Part::None => f64::NAN,
+                    Part::Name(_) | Part::Default => color.alpha,
+                    Part::Value(value) => around.part_number(value, 1.0, &known)?,
                 };
-                let mut names: Vec<(Word, f64)> = names
-                    .iter()
-                    .enumerate()
-                    .map(|(at, name)| (*name, known(at)))
-                    .collect();
-                names.push((Word::ALPHA, from.filled_alpha()));
+                color.alpha = alpha.clamp(0.0, 1.0);
+                Some(color)
+            }
+            Color::Relative(space, from, parts, is_legacy) => {
+                let is_own = from.is_none();
+                let from = match from {
+                    Some(from) => carry(resolve(from, around)?, *space),
+                    None => Rgba::BLACK.into(),
+                };
+                let scale = if *is_legacy { 255.0 } else { 1.0 };
+                let place = |name: Word| space.parts().iter().position(|part| *part == name);
+                let known = |name: Word| {
+                    if name == Word::ALPHA {
+                        return Some(from.filled_alpha());
+                    }
+                    Some(from.filled()[place(name)?] * scale)
+                };
                 let whole = space.whole();
                 let read = |at: usize| -> Option<f64> {
                     let whole = if at == 3 { 1.0 } else { whole[at] * scale };
                     Some(match &parts[at] {
                         Part::None => f64::NAN,
-                        Part::Name(name) if *name == Word::ALPHA => from.alpha,
-                        Part::Name(name) => {
-                            let place = space.parts().iter().position(|part| part == name)?;
-                            from.parts[place] * scale
-                        }
-                        Part::Value(value) => part_number(value, whole)?,
-                        Part::Source(text) => {
-                            let value = Input::with(text, |input| read_part(input, &names))??;
-                            part_number(&value, whole)?
-                        }
+                        Part::Name(Word::ALPHA) | Part::Default => from.alpha,
+                        Part::Name(name) => from.parts[place(*name)?] * scale,
+                        Part::Value(value) => around.part_number(value, whole, &known)?,
                     })
                 };
                 let mut made = [read(0)?, read(1)?, read(2)?].map(|part| part / scale);
@@ -962,12 +1032,10 @@ impl Color {
                     parts: made,
                     alpha: read(3)?.clamp(0.0, 1.0),
                 };
-                let is_polar = matches!(space, Space::Hsl | Space::Hwb);
-                Some(if is_polar {
-                    color.to(Space::Srgb)
-                } else {
-                    color
-                })
+                if is_own {
+                    return Some(color);
+                }
+                Some(show_mixed(color))
             }
         }
     }
@@ -976,6 +1044,7 @@ impl Color {
     pub fn write(&self, out: &mut String) {
         match self {
             Color::Exact(color) => color.write(out),
+            Color::Legacy(color) => color.to_rgba().write(out),
             Color::System(place) => out.push_str(SYSTEM[*place].0),
             Color::LightDark(light, dark) => {
                 let _ = write!(out, "light-dark({light}, {dark})");
@@ -995,24 +1064,20 @@ impl Color {
                     }
                     out.push_str(", ");
                 }
-                for (at, (color, share)) in list.iter().enumerate() {
+                for (at, ((color, _), share)) in list.iter().zip(shown_shares(list)).enumerate() {
                     if at > 0 {
                         out.push_str(", ");
                     }
                     color.write(out);
-                    let is_plain = list.len() == 2 && is_even(list);
-                    if let Some(share) = share.as_ref().filter(|_| !is_plain) {
-                        let is_rest =
-                            list.len() == 2 && at == 1 && fills_up(list[0].1.as_ref(), Some(share));
-                        if !is_rest {
-                            let _ = write!(out, " {share}");
-                        }
-                    } else if at == 0 && !is_plain && list.len() == 2 {
-                        if let Some(Value::Percent(share)) = &list[1].1 {
-                            let _ = write!(out, " {}", Value::Percent(100.0 - share));
-                        }
+                    if let Some(share) = share {
+                        let _ = write!(out, " {share}");
                     }
                 }
+                out.push(')');
+            }
+            Color::Alpha(from, part) => {
+                let _ = write!(out, "alpha(from {from} / ");
+                part.write(out);
                 out.push(')');
             }
             Color::Relative(space, from, parts, is_legacy) => {
@@ -1020,27 +1085,24 @@ impl Color {
                     space,
                     Space::Lab | Space::Lch | Space::Oklab | Space::Oklch | Space::Hsl | Space::Hwb
                 );
-                if *is_legacy {
-                    let _ = write!(out, "rgb(from {from}");
-                } else if is_plain {
-                    let _ = write!(out, "{}(from {from}", space.name());
-                } else {
-                    let _ = write!(out, "color(from {from} {}", space.name());
+                out.push_str(match is_plain {
+                    _ if *is_legacy => "rgb",
+                    true => space.name(),
+                    false => "color",
+                });
+                out.push('(');
+                if let Some(from) = from {
+                    let _ = write!(out, "from {from} ");
+                }
+                if !is_plain && !*is_legacy {
+                    let _ = write!(out, "{} ", space.name());
                 }
                 for (at, part) in parts.iter().enumerate() {
-                    if at == 3 {
-                        if *part == Part::Name(Word::ALPHA) {
-                            break;
-                        }
-                        out.push_str(" /");
+                    if *part == Part::Default {
+                        break;
                     }
-                    out.push(' ');
-                    match part {
-                        Part::None => out.push_str("none"),
-                        Part::Name(name) => out.push_str(name.name()),
-                        Part::Value(value) => value.write(out),
-                        Part::Source(text) => out.push_str(text),
-                    }
+                    out.push_str(["", " ", " ", " / "][at]);
+                    part.write(out);
                 }
                 out.push(')');
             }
@@ -1048,32 +1110,42 @@ impl Color {
     }
 }
 
-/// Reports whether both colours of a mix have the same share.
-fn is_even(list: &[(Value, Option<Value>)]) -> bool {
-    let is_half = |share: &Option<Value>| {
-        share
-            .as_ref()
-            .is_none_or(|share| *share == Value::Percent(50.0))
-    };
-    list.iter().all(|(_, share)| is_half(share))
-}
-
-/// Reports whether two shares are 100% together.
-fn fills_up(one: Option<&Value>, other: Option<&Value>) -> bool {
-    match (one, other) {
-        (Some(Value::Percent(one)), Some(Value::Percent(other))) => one + other == 100.0,
-        (None, Some(_)) => true,
-        _ => false,
+/// Returns the shares of mixed colours the way they are shown: nothing if all
+/// have the same.
+fn shown_shares(list: &[(Value, Option<Value>)]) -> Vec<Option<Value>> {
+    let mut sum = 0.0;
+    for (_, share) in list {
+        match share {
+            Some(Value::Percent(share)) => sum += share,
+            None => {}
+            Some(_) => return list.iter().map(|(_, share)| share.clone()).collect(),
+        }
     }
+    let missing = list.iter().filter(|(_, share)| share.is_none()).count();
+    let rest = (100.0 - sum).max(0.0) / missing.max(1) as f64;
+    let share = |(_, share): &(Value, Option<Value>)| match share {
+        Some(Value::Percent(share)) => *share,
+        _ => rest,
+    };
+    let shares: Vec<f64> = list.iter().map(share).collect();
+    let is_even = shares.iter().all(|share| (share - shares[0]).abs() < 1e-9);
+    if is_even && shares.iter().sum::<f64>() > 99.999 {
+        return vec![None; list.len()];
+    }
+    let shares = shares.into_iter();
+    shares.map(|share| Some(Value::Percent(share))).collect()
 }
 
 /// Returns the shares of mixed colours so that they are 1 together, and the
 /// opacity that is left.
-fn shares_of(list: &[(Value, Option<Value>)]) -> Option<(Vec<f64>, f64)> {
+fn shares_of(list: &[(Value, Option<Value>)], around: &Surroundings) -> Option<(Vec<f64>, f64)> {
     let mut known = Vec::with_capacity(list.len());
     for (_, share) in list {
         known.push(match share {
-            Some(share) => Some(share.share()?.clamp(0.0, 1.0)),
+            Some(share) => {
+                let share = around.part_number(share, 1.0, &|_| None)?;
+                Some(share.clamp(0.0, 1.0))
+            }
             None => None,
         });
     }
@@ -1087,7 +1159,7 @@ fn shares_of(list: &[(Value, Option<Value>)]) -> Option<(Vec<f64>, f64)> {
     let shares: Vec<f64> = known.iter().map(|share| share.unwrap_or(rest)).collect();
     let total: f64 = shares.iter().sum();
     if total == 0.0 {
-        return None;
+        return Some((shares, 0.0));
     }
     let shares = shares.iter().map(|share| share / total).collect();
     Some((shares, total.min(1.0)))
@@ -1095,7 +1167,8 @@ fn shares_of(list: &[(Value, Option<Value>)]) -> Option<(Vec<f64>, f64)> {
 
 /// Returns a mixed colour in the space it is shown in.
 fn show_mixed(color: Exact) -> Exact {
-    if matches!(color.space, Space::Hsl | Space::Hwb) {
+    let is_whole = !color.alpha.is_nan() && !color.parts.iter().any(|part| part.is_nan());
+    if is_whole && matches!(color.space, Space::Hsl | Space::Hwb) {
         color.to(Space::Srgb)
     } else {
         color
@@ -1104,22 +1177,44 @@ fn show_mixed(color: Exact) -> Exact {
 
 /// Keeps parts in the range they can have.
 fn limit(space: Space, parts: &mut [f64; 3]) {
+    let positive = |part: f64| if part < 0.0 { 0.0 } else { part };
     match space {
         Space::Lab => parts[0] = parts[0].clamp(0.0, 100.0),
         Space::Oklab => parts[0] = parts[0].clamp(0.0, 1.0),
         Space::Lch => {
             parts[0] = parts[0].clamp(0.0, 100.0);
-            parts[1] = parts[1].max(0.0);
+            parts[1] = positive(parts[1]);
         }
         Space::Oklch => {
             parts[0] = parts[0].clamp(0.0, 1.0);
-            parts[1] = parts[1].max(0.0);
+            parts[1] = positive(parts[1]);
         }
-        Space::Hsl => parts[1] = parts[1].max(0.0),
+        Space::Hsl => parts[1] = positive(parts[1]),
         _ => {}
     }
     if let Some(at) = space.hue() {
         parts[at] = parts[at].rem_euclid(360.0);
+    }
+}
+
+impl Surroundings<'_> {
+    /// Returns the number a part of a colour is, where 100% are `whole` and
+    /// `known` tells the numbers of names.
+    fn part_number(
+        &self,
+        value: &Value,
+        whole: f64,
+        known: &dyn Fn(Word) -> Option<f64>,
+    ) -> Option<f64> {
+        let Value::Calc(calc) = value else {
+            return part_number(value, whole);
+        };
+        let settled = calc.map(&|leaf| match (leaf, self.basis) {
+            (Value::Word(name), _) => known(*name).map_or(leaf.clone(), Value::Number),
+            (Value::Size(..), Some(basis)) => crate::style::leaf(leaf, basis),
+            _ => leaf.clone(),
+        });
+        part_number(&settled.simplify().resolve(0.0)?, whole)
     }
 }
 
@@ -1137,8 +1232,45 @@ fn part_number(value: &Value, whole: f64) -> Option<f64> {
     })
 }
 
+impl Part {
+    /// Writes the part.
+    fn write(&self, out: &mut String) {
+        match self {
+            Part::None => out.push_str("none"),
+            Part::Name(name) => out.push_str(name.name()),
+            Part::Value(value) => value.write(out),
+            Part::Default => {}
+        }
+    }
+}
+
+/// A colour with a name, by its place in the list of them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Named(u8);
+
+impl Named {
+    /// No colour at all.
+    pub const TRANSPARENT: Named = Named(u8::MAX);
+
+    /// Returns the colour.
+    pub fn rgba(self) -> Rgba {
+        match COLORS.get(usize::from(self.0)) {
+            Some((_, color)) => Rgba::opaque(*color),
+            None => Rgba::CLEAR,
+        }
+    }
+
+    /// Returns the name.
+    pub fn name(self) -> &'static str {
+        match COLORS.get(usize::from(self.0)) {
+            Some((name, _)) => name,
+            None => "transparent",
+        }
+    }
+}
+
 /// Reads a number, percentage, angle or calculation.
-fn read_part(input: &mut Input, names: &[(Word, f64)]) -> Option<Value> {
+fn read_part(input: &mut Input, names: &[Word]) -> Option<Value> {
     input.skip_space();
     let value = match input.next()?.clone() {
         Token::Number(number, _) => Value::Number(number),
@@ -1158,15 +1290,7 @@ fn read_part(input: &mut Input, names: &[(Word, f64)]) -> Option<Value> {
             if !is_fine {
                 return None;
             }
-            match calc {
-                calc::Calc::Leaf(value) => value,
-                other => Value::Calc(other.into()),
-            }
-        }
-        Token::Ident(name) => {
-            let word = Word::find(&name)?;
-            let known = names.iter().find(|(known, _)| *known == word)?;
-            Value::Number(known.1)
+            Value::Calc(calc.into())
         }
         _ => return None,
     };
@@ -1177,7 +1301,7 @@ fn read_part(input: &mut Input, names: &[(Word, f64)]) -> Option<Value> {
 fn named(text: &str) -> Option<Value> {
     let lower = text.to_ascii_lowercase();
     if let Ok(place) = COLORS.binary_search_by(|(name, _)| (*name).cmp(&lower)) {
-        return Some(Value::Rgba(Rgba::opaque(COLORS[place].1)));
+        return Some(Value::Named(Named(place as u8)));
     }
     let place = SYSTEM
         .binary_search_by(|(name, ..)| (*name).cmp(&lower))
@@ -1186,7 +1310,7 @@ fn named(text: &str) -> Option<Value> {
         return Some(Value::Color(Color::System(place).into()));
     }
     match lower.as_str() {
-        "transparent" => Some(Value::Rgba(Rgba::CLEAR)),
+        "transparent" => Some(Value::Named(Named::TRANSPARENT)),
         "currentcolor" => Some(Value::Word(Word::CURRENTCOLOR)),
         _ => None,
     }
@@ -1264,6 +1388,20 @@ fn read_function(input: &mut Input, name: Word) -> Option<Value> {
             }
             read_parts(input, space, from, false)
         }
+        Word::ALPHA => {
+            input.skip_space();
+            if !input.eat_word(Word::FROM) {
+                return None;
+            }
+            let from = read(input)?;
+            input.skip_space();
+            if !input.eat(&Token::Delim('/')) {
+                return None;
+            }
+            let part = read_named_part(input, &[Word::ALPHA])?;
+            close(input)?;
+            Some(Value::Color(Color::Alpha(from, part).into()))
+        }
         Word::COLOR_MIX => read_mix(input),
         Word::LIGHT_DARK => {
             let light = read(input)?;
@@ -1322,7 +1460,7 @@ fn read_mix(input: &mut Input) -> Option<Value> {
             let found = read_part(input, &[]);
             let is_fine = match &found {
                 Some(Value::Percent(number)) => (0.0..=100.0).contains(number),
-                Some(Value::Calc(_)) => true,
+                Some(Value::Calc(calc)) => calc.has_percent(),
                 _ => false,
             };
             if is_fine {
@@ -1340,9 +1478,6 @@ fn read_mix(input: &mut Input) -> Option<Value> {
         }
     }
     close(input)?;
-    if list.len() < 2 || shares_of(&list).is_none() {
-        return None;
-    }
     Some(Value::Color(Color::Mix(space, way, list).into()))
 }
 
@@ -1378,7 +1513,11 @@ fn read_old(input: &mut Input, space: Space) -> Option<Value> {
         Value::Calc(calc) => calc.has_percent(),
         _ => false,
     };
-    let is_angle = |value: &Value| matches!(value, Value::Size(..));
+    let is_angle = |value: &Value| match value {
+        Value::Size(..) => true,
+        Value::Calc(calc) => matches!(calc.resolve(0.0), Some(Value::Size(..))),
+        _ => false,
+    };
     let is_fine = match space {
         Space::Hsl => !is_percent(&values[0]) && values.get(1..3)?.iter().all(is_percent),
         _ => {
@@ -1395,8 +1534,33 @@ fn read_old(input: &mut Input, space: Space) -> Option<Value> {
     make_legacy(space, &values)
 }
 
-/// Makes a plain colour from its parts.
+/// Makes a plain colour from its parts, if they are known already.
 fn make_legacy(space: Space, values: &[Value]) -> Option<Value> {
+    if values.iter().any(|value| part_number(value, 1.0).is_none()) {
+        let whole = if space == Space::Srgb {
+            [255.0; 3]
+        } else {
+            space.whole()
+        };
+        let part = |at: usize| match values.get(at) {
+            None => Part::Default,
+            Some(value @ Value::Calc(_)) => Part::Value(value.clone()),
+            Some(value) => {
+                let whole = whole.get(at).copied().unwrap_or(1.0);
+                let number = part_number(value, whole).unwrap_or(0.0);
+                Part::Value(Value::Number(match (space, at) {
+                    (Space::Srgb, 0..3) => number.clamp(0.0, 255.0),
+                    (_, 1 | 2) => number.max(0.0),
+                    (_, 3) => number.clamp(0.0, 1.0),
+                    _ => number,
+                }))
+            }
+        };
+        let parts = Box::new([part(0), part(1), part(2), part(3)]);
+        return Some(Value::Color(
+            Color::Relative(space, None, parts, space == Space::Srgb).into(),
+        ));
+    }
     let alpha = match values.get(3) {
         Some(value) => part_number(value, 1.0)?.clamp(0.0, 1.0),
         None => 1.0,
@@ -1424,7 +1588,21 @@ fn make_legacy(space: Space, values: &[Value]) -> Option<Value> {
         parts,
         alpha,
     };
-    Some(Value::Rgba(color.to_rgba()))
+    Some(Value::Color(Color::Legacy(color).into()))
+}
+
+/// Reads a part that can be `none` or mention one of the parts of another
+/// colour.
+fn read_named_part(input: &mut Input, names: &[Word]) -> Option<Part> {
+    input.skip_space();
+    let mark = input.mark();
+    match input.word() {
+        Some(Word::NONE) => return Some(Part::None),
+        Some(word) if names.contains(&word) => return Some(Part::Name(word)),
+        Some(_) => return None,
+        None => input.back(mark),
+    }
+    read_part(input, names).map(Part::Value)
 }
 
 /// Reads parts with spaces between them.
@@ -1439,43 +1617,18 @@ fn read_parts(input: &mut Input, space: Space, from: Option<Value>, is_rgb: bool
             break;
         }
         input.skip_space();
-        let mark = input.mark();
-        let part = match input.word() {
-            Some(Word::NONE) => Part::None,
-            Some(word) if from.is_some() && (names.contains(&word) || word == Word::ALPHA) => {
-                Part::Name(word)
-            }
-            Some(_) => return None,
-            None => {
-                input.back(mark);
-                let values: Vec<(Word, f64)> = if from.is_some() {
-                    let known = names.iter().chain(&[Word::ALPHA]);
-                    known.map(|name| (*name, 0.5)).collect()
-                } else {
-                    Vec::new()
-                };
-                let start = input.offset();
-                let value = read_part(input, &values)?;
-                let is_angle = matches!(value, Value::Size(..));
-                let is_percent = matches!(value, Value::Percent(_));
-                if is_angle && hue != Some(at) || is_percent && hue == Some(at) {
-                    return None;
-                }
-                let source = input.source(start);
-                let mentions = |name: Word| {
-                    let words = source.split(|c: char| !c.is_ascii_alphanumeric());
-                    let mut words = words.filter(|word| !word.is_empty());
-                    words.any(|word| word.eq_ignore_ascii_case(name.name()))
-                };
-                let uses = source.contains('(')
-                    && (names.iter().any(|name| mentions(*name)) || mentions(Word::ALPHA));
-                if from.is_some() && uses {
-                    Part::Source(source.trim().to_owned())
-                } else {
-                    Part::Value(value)
-                }
-            }
+        let known: &[Word] = match from {
+            Some(_) => &[names[0], names[1], names[2], Word::ALPHA],
+            None => &[],
         };
+        let part = read_named_part(input, known)?;
+        if let Part::Value(value) = &part {
+            let is_angle = matches!(value, Value::Size(..));
+            let is_percent = matches!(value, Value::Percent(_));
+            if is_angle && hue != Some(at) || is_percent && hue == Some(at) {
+                return None;
+            }
+        }
         parts.push(part);
         if parts.len() == 4 {
             break;
@@ -1483,51 +1636,64 @@ fn read_parts(input: &mut Input, space: Space, from: Option<Value>, is_rgb: bool
     }
     close(input)?;
     if parts.len() == 3 {
-        parts.push(if from.is_some() {
-            Part::Name(Word::ALPHA)
-        } else {
-            Part::Value(Value::Number(1.0))
-        });
+        parts.push(Part::Default);
     }
     let parts: [Part; 4] = parts.try_into().ok()?;
     if let Some(from) = from {
         return Some(Value::Color(
-            Color::Relative(space, from, Box::new(parts), is_rgb).into(),
+            Color::Relative(space, Some(from), Box::new(parts), is_rgb).into(),
         ));
     }
-    let is_old = is_rgb || matches!(space, Space::Hsl | Space::Hwb);
     let has_none = parts.contains(&Part::None);
-    if is_old && !has_none {
-        let values: Vec<Value> = parts
-            .iter()
-            .filter_map(|part| match part {
-                Part::Value(value) => Some(value.clone()),
-                _ => None,
-            })
-            .collect();
-        if space == Space::Hwb {
+    if !has_none && (is_rgb || matches!(space, Space::Hsl | Space::Hwb)) {
+        let values = parts.map(|part| match part {
+            Part::Value(value) => value,
+            _ => Value::Number(1.0),
+        });
+        let is_known = |value: &Value| part_number(value, 1.0).is_some();
+        if space == Space::Hwb && values.iter().all(is_known) {
             let mut exact = [0.0; 3];
             for at in 0..3 {
                 exact[at] = part_number(&values[at], space.whole()[at])?;
             }
             limit(space, &mut exact);
             let alpha = part_number(&values[3], 1.0)?.clamp(0.0, 1.0);
-            let exact = [
-                exact[0],
-                exact[1].clamp(0.0, 100.0),
-                exact[2].clamp(0.0, 100.0),
-            ];
+            let exact = [exact[0], exact[1].max(0.0), exact[2].max(0.0)];
             let color = Exact {
                 space,
                 parts: exact,
                 alpha,
             };
-            return Some(Value::Rgba(color.to_rgba()));
+            return Some(Value::Color(Color::Legacy(color).into()));
         }
         return make_legacy(space, &values);
     }
+    let is_math = |part: &Part| matches!(part, Part::Value(Value::Calc(_)));
     let scale = if is_rgb { 255.0 } else { 1.0 };
     let whole = space.whole();
+    if !is_rgb && parts.iter().any(is_math) {
+        let mut parts = parts;
+        for (at, part) in parts.iter_mut().enumerate() {
+            let whole = whole.get(at).copied().unwrap_or(1.0);
+            let Part::Value(value) = part else { continue };
+            if matches!(value, Value::Calc(_)) {
+                continue;
+            }
+            let mut found = [f64::NAN; 3];
+            let number = part_number(value, whole)?;
+            let number = if at == 3 {
+                number.clamp(0.0, 1.0)
+            } else {
+                found[at] = number;
+                limit(space, &mut found);
+                found[at]
+            };
+            *value = Value::Number(number);
+        }
+        return Some(Value::Color(
+            Color::Relative(space, None, Box::new(parts), false).into(),
+        ));
+    }
     let mut exact = [0.0; 3];
     for at in 0..3 {
         exact[at] = match &parts[at] {
@@ -1538,6 +1704,7 @@ fn read_parts(input: &mut Input, space: Space, from: Option<Value>, is_rgb: bool
     limit(space, &mut exact);
     let alpha = match &parts[3] {
         Part::Value(value) => part_number(value, 1.0)?.clamp(0.0, 1.0),
+        Part::Default => 1.0,
         _ => f64::NAN,
     };
     let color = Exact {
@@ -1545,14 +1712,6 @@ fn read_parts(input: &mut Input, space: Space, from: Option<Value>, is_rgb: bool
         parts: exact,
         alpha,
     };
-    if is_old {
-        let mut shown = color.to(Space::Srgb);
-        shown.alpha = color.alpha;
-        if is_rgb {
-            shown = color;
-        }
-        return Some(Value::Color(Color::Exact(shown).into()));
-    }
     Some(Value::Color(Color::Exact(color).into()))
 }
 
