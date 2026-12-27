@@ -11,12 +11,10 @@ pub mod plane;
 pub mod svg;
 mod text;
 
-use css::style::Style;
 use dom::NodeRef;
 use layout::View;
 use layout::tree::Page;
 use paint::{Matrix, Surface};
-use std::rc::Rc;
 use std::sync::Arc;
 
 /// What painting asks about a page.
@@ -28,10 +26,6 @@ pub trait Stage: Page {
     /// Draws a document made of shapes with a size in pixels of the page, onto
     /// some number of pixels.
     fn drawn(&self, document: NodeRef, size: (f64, f64), pixels: (u32, u32)) -> Arc<Surface>;
-
-    /// Returns the style an element has if it is in something with another style
-    /// than its parent.
-    fn style_in(&self, node: NodeRef, around: &Rc<Style>) -> Rc<Style>;
 
     /// Returns the whole address for one that is written in an element.
     fn address(&self, near: NodeRef, address: &str) -> Option<String>;

@@ -52,15 +52,22 @@ const ALIKE: &[(&str, &[&str])] = &[
     (
         "serif",
         &[
+            "times new roman",
+            "liberation serif",
+            "tinos",
             "noto serif",
             "dejavu serif",
-            "liberation serif",
-            "times new roman",
         ],
     ),
     (
         "sans-serif",
-        &["noto sans", "dejavu sans", "liberation sans", "arial"],
+        &[
+            "arial",
+            "liberation sans",
+            "arimo",
+            "noto sans",
+            "dejavu sans",
+        ],
     ),
     (
         "system-ui",

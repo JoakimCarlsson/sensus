@@ -12,6 +12,7 @@ use css::cascade::PseudoKey;
 use css::media::Device;
 use css::sheet::{RuleKind, Sheet};
 use css::style::Style;
+use css::value::Value;
 use css::{Property, Word};
 use dom::{Atom, FastMap, Kind, Namespace, NodeRef, Tree, name};
 use gc::Gc;
@@ -79,9 +80,9 @@ fn canvas_size(node: NodeRef) -> Natural {
 pub fn drawing_size(node: NodeRef) -> Natural {
     let side = |local: Atom| {
         let text = attribute(node, local)?;
-        let text = text.trim();
-        let text = text.strip_suffix("px").unwrap_or(text);
-        text.parse::<f64>().ok().filter(|side| *side >= 0.0)
+        let number = text.trim().parse::<f64>().ok();
+        let side = number.or_else(|| crate::picture::length(&text, &Device::default()));
+        side.filter(|side| *side >= 0.0)
     };
     let (width, height) = (side(name::width), side(name::height));
     let view = attribute(node, Atom::new("viewBox")).and_then(|view| {
@@ -107,13 +108,13 @@ pub fn drawing_size(node: NodeRef) -> Natural {
 fn image_content(node: NodeRef) -> Content {
     let (size, is_open) = with_picture(node, |shown| {
         (
-            shown.size(),
+            shown.natural(),
             shown.is_pending && shown.progress != Progress::Broken,
         )
     })
     .unwrap_or_default();
-    if let Some((width, height)) = size {
-        return Content::Replaced(Natural::sized(width, height));
+    if let Some(size) = size {
+        return Content::Replaced(size);
     }
     let text = attribute(node, Atom::new("alt")).unwrap_or_default();
     if is_open || text.is_empty() {
@@ -229,6 +230,11 @@ impl Page for Scene<'_> {
         self.looks.styles.style(node, &Live { web: self.web })
     }
 
+    fn style_in(&self, node: NodeRef, around: &Rc<Style>) -> Rc<Style> {
+        let live = Live { web: self.web };
+        self.looks.styles.style_in(node, around, &live)
+    }
+
     fn pseudo(&self, node: NodeRef, key: PseudoKey) -> Option<Rc<Style>> {
         self.looks.styles.pseudo(node, key, &Live { web: self.web })
     }
@@ -331,9 +337,8 @@ impl Page for Scene<'_> {
 
     fn picture(&self, _: Option<NodeRef>, address: &str) -> Option<Picture> {
         let loaded = self.web.style_picture(self.document, address)?;
-        let (width, height) = (f64::from(loaded.width), f64::from(loaded.height));
         Some(Picture {
-            natural: Natural::sized(width, height),
+            natural: loaded.natural,
             surface: match loaded.vector {
                 Some(_) => None,
                 None => loaded.surface(),
@@ -420,6 +425,45 @@ pub fn counter_styles(sheets: &[Rc<Sheet>]) -> CounterStyles {
     CounterStyles::new(rules)
 }
 
+/// Loads the pictures the styles of boxes name.
+fn ask_for_pictures(scene: &Scene<'_>, view: &View) {
+    const NAMES: [Property; 4] = [
+        Property::BACKGROUND_IMAGE,
+        Property::BORDER_IMAGE_SOURCE,
+        Property::MASK_IMAGE,
+        Property::MASK_BORDER_SOURCE,
+    ];
+    let mut last = [std::ptr::null(); NAMES.len()];
+    for own in &view.tree.boxes {
+        for (last, property) in last.iter_mut().zip(NAMES) {
+            let value = own.style.get(property);
+            if !std::ptr::eq(*last, value) && !value.is(Word::NONE) {
+                *last = value;
+                each_address(value, &mut |address| {
+                    let _ = scene.web.style_picture(scene.document, address);
+                });
+            }
+        }
+    }
+}
+
+/// Calls a function with the addresses of pictures in a value.
+fn each_address(value: &Value, call: &mut dyn FnMut(&str)) {
+    match value {
+        Value::Url(address) => call(&address.full),
+        Value::List(items) => items.iter().for_each(|item| each_address(item, call)),
+        Value::Function(function) => {
+            for item in &function.items {
+                match item {
+                    Value::Text(address) => call(address),
+                    item => each_address(item, call),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 impl Web {
     /// Returns a document that no window shows as layout sees it.
     pub fn bare_scene(&self, document: NodeRef, book: Rc<layout::Book>) -> Scene<'_> {
@@ -467,6 +511,7 @@ impl Web {
             view: view.clone(),
         });
         self.limit_scrolls(&scene, &view);
+        ask_for_pictures(&scene, &view);
         if let Some(scope) = scene
             .info
             .global

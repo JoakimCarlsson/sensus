@@ -1777,7 +1777,7 @@ pub static PROPERTIES: [Definition; 510] = [
         name: "clip",
         is_inherited: false,
         initial: "auto",
-        syntax: "<rect()> | auto",
+        syntax: "<clip-rect()> | auto",
         longhands: &[],
     },
     Definition {
@@ -4044,7 +4044,7 @@ pub static LOGICAL: [(Property, u8, [Property; 4]); 52] = [
 ];
 
 /// The definitions of types.
-pub static TYPES: [(&str, &str); 226] = [
+pub static TYPES: [(&str, &str); 227] = [
     (
         "absolute-size",
         "[ xx-small | x-small | small | medium | large | x-large | xx-large | xxx-large ]",
@@ -4135,6 +4135,10 @@ pub static TYPES: [(&str, &str); 226] = [
     ),
     ("cf-image", "[ <image> | <color> ] && <percentage [0,100]>?"),
     ("circle()", "circle( <radial-size>? [ at <position> ]? )"),
+    (
+        "clip-rect()",
+        "rect( [ <length> | auto ]#{4} | [ <length> | auto ]{4} )",
+    ),
     (
         "color-interpolation-method",
         "in [ <rectangular-color-space> | <polar-color-space> <hue-interpolation-method>? | <custom-color-space> ]",

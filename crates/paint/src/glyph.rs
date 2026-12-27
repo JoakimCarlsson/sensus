@@ -5,7 +5,7 @@ use crate::source::{Projection, Smoothing, Source, Tile};
 use crate::stroke::{Stroke, stroke};
 use crate::surface::{Clip, Paint, Surface};
 use crate::{Rect, add_rect};
-use font::{Face, Font, Matrix, Outline, Point};
+use font::{Face, Font, Matrix, Outline, Point, Segment};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -88,6 +88,22 @@ pub fn glyph_outline(run: &Run<'_>, glyph: u16) -> Outline {
     outline
 }
 
+/// Moves the corners of an outline to the corners of pixels.
+fn square_up(outline: &mut Outline) {
+    let snap = |point: &mut Point| {
+        point.x = (point.x - 0.5).ceil();
+        point.y = (point.y - 0.5).ceil();
+    };
+    for segment in &mut outline.segments {
+        match segment {
+            Segment::Move(to) | Segment::Line(to) => snap(to),
+            Segment::Quad(one, to) => [one, to].into_iter().for_each(snap),
+            Segment::Cubic(one, two, to) => [one, two, to].into_iter().for_each(snap),
+            Segment::Close => {}
+        }
+    }
+}
+
 /// Draws glyphs.
 pub fn draw_glyphs(
     surface: &mut Surface,
@@ -102,11 +118,25 @@ pub fn draw_glyphs(
     if !large.is_finite() {
         return;
     }
+    let is_level = matrix.yx == 0.0 && matrix.xy == 0.0 || matrix.xx == 0.0 && matrix.yy == 0.0;
+    let is_blocky = is_level && run.lean == 0.0 && run.bold == 0.0 && face.is_blocky();
     for (glyph, point) in run.glyphs {
         if has_colors && draw_colors(surface, run, *glyph, *point, matrix, paint, clip) {
             continue;
         }
         let place = matrix.apply(*point);
+        if is_blocky {
+            let own = Matrix {
+                dx: place.x,
+                dy: place.y,
+                ..*matrix
+            };
+            let mut outline = glyph_outline(run, *glyph);
+            outline.transform(&own);
+            square_up(&mut outline);
+            surface.fill(&outline, &Matrix::IDENTITY, Rule::NonZero, paint, clip);
+            continue;
+        }
         if large > LARGE {
             let outline = glyph_outline(run, *glyph);
             let own = Matrix {
@@ -120,9 +150,9 @@ pub fn draw_glyphs(
         if !place.x.is_finite() || !place.y.is_finite() || place.x.abs().max(place.y.abs()) > 1e6 {
             continue;
         }
-        let is_level = matrix.yx == 0.0 && matrix.xy == 0.0;
+        let is_level = matrix.yx == 0.0 && matrix.xy == 0.0 && large < 32.0;
         let (x, y) = if is_level {
-            (place.x + 0.125, place.y.round())
+            (place.x.round(), place.y.round())
         } else {
             (place.x + 0.125, place.y + 0.125)
         };

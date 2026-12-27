@@ -240,7 +240,7 @@ impl FontSet {
         }
         let mut shaped = Shaped::default();
         for part in self.parts(text, language, direction) {
-            let piece = part.shape(text, language, direction, spacing, &features);
+            let piece = part.shape(text, language, direction, spacing, &features, self.is_exact);
             shaped.width += piece.width;
             shaped.pieces.push(piece);
         }
@@ -266,6 +266,7 @@ impl Part {
         direction: Direction,
         spacing: Spacing,
         features: &[Feature],
+        is_exact: bool,
     ) -> Piece {
         let own = &text[self.start..self.end];
         let mut all = self.used.features.clone();
@@ -277,6 +278,7 @@ impl Part {
             is_vertical: self.is_upright,
             features: &all,
         };
+        let place = |own: f32| if is_exact { own } else { own.round() };
         let size = self.used.size * if self.is_small { SMALL } else { 1.0 };
         let scale = size / self.used.font.face.units;
         let mut glyphs = if self.is_small {
@@ -285,8 +287,8 @@ impl Part {
             self.used.font.shape(own, &request)
         };
         for glyph in &mut glyphs {
-            glyph.advance *= scale;
-            glyph.x *= scale;
+            glyph.advance = place(glyph.advance * scale);
+            glyph.x = place(glyph.x * scale);
             glyph.y *= scale;
             glyph.cluster += self.start as u32;
         }

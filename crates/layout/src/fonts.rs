@@ -162,6 +162,8 @@ pub struct FontSet {
     synthesis: (bool, bool),
     /// The size of small letters as a share of the size, if one is asked for.
     adjust: Option<(Word, Option<f32>)>,
+    /// Whether letters may start between pixels.
+    pub is_exact: bool,
     /// Whether pictures are preferred, or text, or neither.
     pub emoji: Option<bool>,
     /// The fonts by their face.
@@ -312,6 +314,7 @@ impl Book {
                 style.word(Property::FONT_SYNTHESIS_STYLE) != Word::NONE,
             ),
             adjust,
+            is_exact: style.word(Property::TEXT_RENDERING) == Word::GEOMETRICPRECISION,
             emoji: match style.word(Property::FONT_VARIANT_EMOJI) {
                 Word::EMOJI => Some(true),
                 Word::TEXT => Some(false),
@@ -367,7 +370,8 @@ impl FontSet {
         let scale = first.scale();
         let width = |used: &Used, c: char| {
             let glyph = used.font.glyph(c);
-            (glyph != 0).then(|| f64::from(used.font.width(glyph) * used.scale()))
+            let width = f64::from(used.font.width(glyph) * used.scale());
+            (glyph != 0).then(|| if self.is_exact { width } else { width.round() })
         };
         let size = f64::from(self.size);
         let line = first.ascent + first.descent + first.line_gap;
@@ -521,7 +525,7 @@ impl FontSet {
             size,
             ascent: part(overrides.ascent, metrics.ascent).round(),
             descent: part(overrides.descent, metrics.descent).round(),
-            line_gap: part(overrides.line_gap, metrics.line_gap),
+            line_gap: part(overrides.line_gap, metrics.line_gap).round(),
             metrics,
             features: own.map_or_else(Vec::new, |own| own.features.clone()),
         }

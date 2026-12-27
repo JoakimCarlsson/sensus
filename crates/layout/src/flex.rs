@@ -414,6 +414,14 @@ impl Engine<'_> {
             if self.tree[id].is(flag::SIZED_INLINE) {
                 return self.contained_size(id, true) + frame.inline();
             }
+            let block = size.block + frame.block();
+            let (min, max) = self.block_limits(id, space, frame, block);
+            let limited = max.map_or(block, |max| block.min(max)).max(min);
+            if limited != block
+                && let Some(inline) = self.from_block(id, frame, limited)
+            {
+                return inline;
+            }
             size.inline + frame.inline()
         } else {
             let mut free = *space;

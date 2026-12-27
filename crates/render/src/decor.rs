@@ -173,10 +173,7 @@ fn backgrounds(style: &Style) -> Vec<Layer<'_>> {
                     nth(style, Property::BACKGROUND_POSITION_X, at).first(),
                     nth(style, Property::BACKGROUND_POSITION_Y, at).first(),
                 ),
-                repeats: (
-                    nth_word(style, Property::BACKGROUND_REPEAT_X, at),
-                    nth_word(style, Property::BACKGROUND_REPEAT_Y, at),
-                ),
+                repeats: repeats(nth(style, Property::BACKGROUND_REPEAT, at)),
                 origin: nth_word(style, Property::BACKGROUND_ORIGIN, at),
                 clip: nth_word(style, Property::BACKGROUND_CLIP, at),
                 is_fixed: nth_word(style, Property::BACKGROUND_ATTACHMENT, at) == Word::FIXED,
@@ -386,7 +383,9 @@ impl<'a> Painter<'a> {
         if has_background(self.style(root)) {
             return Some(root);
         }
-        find(flag::BODY).filter(|body| has_background(self.style(*body)))
+        let is_open = |spot: u32| self.style(spot).get(Property::CONTAIN).is(Word::NONE);
+        find(flag::BODY)
+            .filter(|body| is_open(root) && is_open(*body) && has_background(self.style(*body)))
     }
 
     /// Paints the background of the page.

@@ -2,12 +2,12 @@
 
 use crate::cff::Cff;
 use crate::data::Data;
-use crate::path::Outline;
+use crate::path::{Outline, Point, Segment};
 use crate::read::{from, i16_at, index_at, offset_at, u8_at, u16_at, u32_at};
 use crate::variation::{self, Axis, Store};
 use crate::{cff, glyf};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Declares the tables a font can have.
 macro_rules! tables {
@@ -78,6 +78,8 @@ pub struct Face {
     data: Arc<Data>,
     /// Where its tables are.
     tables: Tables,
+    /// Whether its letters are plain rectangles, once somebody asked.
+    is_blocky: OnceLock<bool>,
     /// How many units the size of the font is.
     pub units: f32,
     /// How many glyphs there are.
@@ -141,6 +143,7 @@ impl Face {
             }
         }
         let mut face = Face {
+            is_blocky: OnceLock::new(),
             data,
             tables,
             units: 1000.0,
@@ -178,6 +181,7 @@ impl Face {
     /// Returns a font without glyphs, for systems that have none.
     pub fn nothing() -> Face {
         Face {
+            is_blocky: OnceLock::new(),
             data: Arc::new(Data::Owned(Vec::new())),
             tables: Tables::default(),
             units: 1000.0,
@@ -557,6 +561,25 @@ impl Face {
         };
         let glyf = self.glyf();
         glyf.get(start..end.min(glyf.len())).unwrap_or(&[])
+    }
+
+    /// Reports whether letters are plain rectangles, as in fonts for tests. The
+    /// edges of those belong on whole pixels.
+    pub fn is_blocky(&self) -> bool {
+        *self.is_blocky.get_or_init(|| {
+            let outline = self.outline(self.glyph('X'), &[]);
+            let mut last = None;
+            let mut is_level = !outline.segments.is_empty() && outline.segments.len() <= 6;
+            for segment in &outline.segments {
+                let (Segment::Move(to) | Segment::Line(to)) = segment else {
+                    is_level &= matches!(segment, Segment::Close);
+                    continue;
+                };
+                let from: Point = last.replace(*to).unwrap_or(*to);
+                is_level &= from.x == to.x || from.y == to.y;
+            }
+            is_level
+        })
     }
 
     /// Returns the outline of a glyph.

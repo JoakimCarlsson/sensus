@@ -279,12 +279,20 @@ impl Painter<'_> {
 
     /// Returns the lines that go with a text, those of elements further out
     /// first.
-    fn lines(&self, id: BoxId) -> Vec<Lines> {
+    fn lines(&self, id: BoxId, is_first: bool) -> Vec<Lines> {
         let tree = &self.view.tree;
         let mut found = Vec::new();
         let mut at = tree[id].parent;
         while at != BoxId::VIEW {
             let own = &tree[at];
+            if let Some(style) = own.first_line.as_ref().filter(|_| is_first)
+                && !own.is_inline_box()
+            {
+                let value = style.get(Property::TEXT_DECORATION_LINE);
+                if !value.is(Word::NONE) {
+                    found.push(self.lines_of(style, value));
+                }
+            }
             let value = own.style.get(Property::TEXT_DECORATION_LINE);
             if !value.is(Word::NONE) && !own.is(flag::ANONYMOUS) {
                 found.push(self.lines_of(&own.style, value));
@@ -406,7 +414,7 @@ impl Painter<'_> {
         let width = own.width;
         let top = match which {
             0 => own.below,
-            1 => -ready.ascent,
+            1 => -ready.ascent - width,
             _ => -own.middle - width / 2.0,
         };
         let rows: &[f32] = if own.look == Word::DOUBLE {
@@ -563,7 +571,7 @@ impl Painter<'_> {
             return;
         }
         let ready = self.ready(fragment, part, style);
-        let lines = self.lines(fragment.id);
+        let lines = self.lines(fragment.id, part.paragraph.is_first);
         let grows = matrix.xx.hypot(matrix.yx);
         for shadow in shadows(value).rev() {
             let color = css::color::resolve(shadow.color, &self.around(style));
@@ -646,7 +654,7 @@ impl Painter<'_> {
             return;
         };
         let ready = self.ready(fragment, part, style);
-        let lines = self.lines(fragment.id);
+        let lines = self.lines(fragment.id, part.paragraph.is_first);
         self.whole_text(&ready, &lines, &matrix, [0, 0, 0, 255]);
     }
 }

@@ -10,7 +10,7 @@ use css::media::Device;
 use css::style::Style;
 use css::value::Value;
 use css::{Property, Word};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// Where columns or pages end, for what is laid out in them.
@@ -171,6 +171,9 @@ pub struct Engine<'a> {
     pub book: Rc<Book>,
     /// What the page is shown on.
     pub device: Device,
+    /// Whether the first line of a block is laid out, for which boxes have
+    /// styles of their own.
+    pub is_first: Cell<bool>,
     /// What is known about boxes.
     known: RefCell<Vec<Known>>,
 }
@@ -329,6 +332,7 @@ impl<'a> Engine<'a> {
             page,
             book: page.book(),
             device: page.device(),
+            is_first: Cell::new(false),
             known: RefCell::new(known),
         }
     }
@@ -336,7 +340,11 @@ impl<'a> Engine<'a> {
     /// Returns the style of a box.
     #[inline]
     pub fn style(&self, id: BoxId) -> &Rc<Style> {
-        &self.tree[id].style
+        let own = &self.tree[id];
+        match &own.first_line {
+            Some(style) if self.is_first.get() => style,
+            _ => &own.style,
+        }
     }
 
     /// Returns how the lines of a box run.
@@ -1089,7 +1097,9 @@ impl<'a> Engine<'a> {
                 return fragment.clone();
             }
         }
+        let was_first = self.is_first.replace(false);
         let fragment = Rc::new(self.make_layout(id, space));
+        self.is_first.set(was_first);
         let mut known = self.known.borrow_mut();
         let layouts = &mut known[place].layouts;
         if layouts.len() >= 4 {

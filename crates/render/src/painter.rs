@@ -443,7 +443,8 @@ impl<'a> Painter<'a> {
             }
         }
         let clip = if is(Property::CLIP_PATH, Word::NONE) {
-            None
+            let is_cut = own.is(flag::OUT) && !is(Property::CLIP, Word::AUTO);
+            is_cut.then(|| self.clip_rect(spot, style.get(Property::CLIP)))
         } else {
             self.clip_outline(spot, style.get(Property::CLIP_PATH))
         };

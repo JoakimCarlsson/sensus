@@ -4,14 +4,11 @@ use crate::canvas::element_canvas;
 use crate::info::info as element_info;
 use crate::picture::{drawn, with_picture};
 use crate::scene::Scene;
-use crate::state::Live;
 use crate::web::Web;
-use css::style::Style;
 use dom::{NodeRef, Tree, name};
 use layout::tree::Page;
 use paint::Surface;
 use render::{Shot, Stage};
-use std::rc::Rc;
 use std::sync::Arc;
 
 impl Stage for Scene<'_> {
@@ -47,11 +44,6 @@ impl Stage for Scene<'_> {
             let scene = self.web.bare_scene(document, self.book());
             render::draw(&scene, root, size, pixels)
         })
-    }
-
-    fn style_in(&self, node: NodeRef, around: &Rc<Style>) -> Rc<Style> {
-        let live = Live { web: self.web };
-        self.looks.styles.style_in(node, around, &live)
     }
 
     fn address(&self, near: NodeRef, address: &str) -> Option<String> {

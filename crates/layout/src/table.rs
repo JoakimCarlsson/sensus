@@ -797,7 +797,10 @@ impl Engine<'_> {
         if let Some(fixed) = &mut own_space.fixed.block {
             *fixed = (*fixed - above - below).or_zero();
         }
-        let known = self.known_block(id, &own_space, &frame);
+        let is_open = space.is_item && space.fixed.block.is_none();
+        let known = self
+            .known_block(id, &own_space, &frame)
+            .filter(|_| !is_open);
         let rows = self.row_heights(id, &plan, axes, &width_of, known, &frame, gap.block);
         let content = rows.iter().map(|row| row.0).sum::<Len>();
         let count = rows.len() as i32;

@@ -479,6 +479,11 @@
     "all": []
   },
   "properties": {
+    "clip": [
+      false,
+      "auto",
+      "<clip-rect()> | auto"
+    ],
     "d": [
       false,
       "none",
@@ -1233,6 +1238,7 @@
     "cursor-image": "[ <url> | <image-set()> ] <number>{2}?",
     "url-modifier": "<ident>",
     "timeline-range-name": "cover | contain | entry | exit | entry-crossing | exit-crossing | scroll",
+    "clip-rect()": "rect( [ <length> | auto ]#{4} | [ <length> | auto ]{4} )",
     "path()": "path( [ [ nonzero | evenodd ] , ]? <string> )",
     "image-set-option": "[ <image> | <string> ] [ <resolution> || type( <string> ) ]?",
     "counter-name": "<custom-ident>",

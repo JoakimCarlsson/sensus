@@ -113,6 +113,9 @@ pub trait Page {
     /// Returns the style of an element.
     fn style(&self, node: NodeRef) -> Rc<Style>;
 
+    /// Returns the style an element has in something that is not its parent.
+    fn style_in(&self, node: NodeRef, around: &Rc<Style>) -> Rc<Style>;
+
     /// Returns the style of a pseudo-element, if rules are for it.
     fn pseudo(&self, node: NodeRef, key: PseudoKey) -> Option<Rc<Style>>;
 
@@ -538,6 +541,8 @@ struct Builder<'p> {
     plain: RefCell<FastMap<usize, (Rc<Style>, Rc<Style>)>>,
     /// The element whose `overflow` is that of the window.
     passes: Option<NodeRef>,
+    /// The blocks whose first line has a style.
+    firsts: Vec<BoxId>,
 }
 
 /// Builds the boxes of a page.
@@ -577,6 +582,7 @@ pub fn build(page: &dyn Page, root: Option<NodeRef>) -> Tree {
         styles: page.counter_styles(),
         plain: RefCell::default(),
         passes,
+        firsts: Vec::new(),
     };
     builder.tree.boxes.push(LayoutBox {
         kind: Kind::Block,
@@ -598,6 +604,9 @@ pub fn build(page: &dyn Page, root: Option<NodeRef>) -> Tree {
     if let Some(root) = root {
         builder.element(BoxId::VIEW, root);
         builder.settle_block(BoxId::VIEW);
+        for id in std::mem::take(&mut builder.firsts).into_iter().rev() {
+            builder.spread_first(id);
+        }
     }
     builder.tree
 }
@@ -736,9 +745,58 @@ impl Builder<'_> {
         self.settle(id);
         if matches!(self.tree[id].kind, Kind::Block | Kind::Cell | Kind::Caption) {
             self.tree[id].first_line = self.page.pseudo(node, PseudoKey::FirstLine);
+            if self.tree[id].first_line.is_some() {
+                self.firsts.push(id);
+            }
             if let Some(letter) = self.page.pseudo(node, PseudoKey::FirstLetter) {
                 self.first_letter(id, node, &letter);
             }
+        }
+    }
+
+    /// Gives what can be in the first line of a block a style for that.
+    fn spread_first(&mut self, id: BoxId) {
+        let Some(style) = self.tree[id].first_line.clone() else {
+            return;
+        };
+        let children = self.tree[id].children.clone();
+        if self.tree[id].is(flag::LINES) {
+            for child in children {
+                self.first_in_line(child, &style);
+            }
+            return;
+        }
+        let first = children.into_iter().find(|child| {
+            let own = &self.tree[*child];
+            own.is_in_flow() && !own.is(flag::OUTSIDE)
+        });
+        let Some(first) = first else { return };
+        let own = &self.tree[first];
+        if !matches!(own.kind, Kind::Block) || own.first_line.is_some() || own.control.is_some() {
+            return;
+        }
+        let made = match own.node {
+            Some(node) if own.pseudo.is_none() && !own.is(flag::ANONYMOUS) => {
+                self.page.style_in(node, &style)
+            }
+            _ => style,
+        };
+        self.tree[first].first_line = Some(made);
+        self.spread_first(first);
+    }
+
+    /// Gives something in a line a style for when that is the first one.
+    /// `around` is that of what it is in.
+    fn first_in_line(&mut self, id: BoxId, around: &Rc<Style>) {
+        let own = &self.tree[id];
+        let made = match (&own.kind, own.node) {
+            (Kind::Text(_) | Kind::Break, _) => around.clone(),
+            (Kind::Inline, Some(node)) if own.pseudo.is_none() => self.page.style_in(node, around),
+            _ => return,
+        };
+        self.tree[id].first_line = Some(made.clone());
+        for child in self.tree[id].children.clone() {
+            self.first_in_line(child, &made);
         }
     }
 

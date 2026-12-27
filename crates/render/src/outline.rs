@@ -167,6 +167,31 @@ pub(crate) fn basic(function: &Function, around: &Rect) -> Option<(Outline, Rule
 }
 
 impl Painter<'_> {
+    /// Returns the rectangle `clip` cuts a box to.
+    pub(crate) fn clip_rect(&self, spot: u32, value: &Value) -> (Outline, Rule) {
+        let border = shape::border_box(&self.spot(spot).fragment).to_rect();
+        let mut outline = Outline::default();
+        let Value::Function(function) = value else {
+            paint::add_rect(&mut outline, &border);
+            return (outline, Rule::NonZero);
+        };
+        let mut sides = function.items.iter().filter_map(|item| match item {
+            Value::Mark(_) => None,
+            item => Some(item.resolve(0.0).map(|own| own as f32)),
+        });
+        let mut next = |usual: f32| sides.next().flatten().unwrap_or(usual);
+        let (top, right) = (next(0.0), next(border.width));
+        let (bottom, left) = (next(border.height), next(0.0));
+        let own = Rect::new(
+            border.x + left,
+            border.y + top,
+            (right - left).max(0.0),
+            (bottom - top).max(0.0),
+        );
+        paint::add_rect(&mut outline, &own);
+        (outline, Rule::NonZero)
+    }
+
     /// Returns the outline a spot is cut to by `clip-path`, in the spot.
     pub(crate) fn clip_outline(&self, spot: u32, value: &Value) -> Option<(Outline, Rule)> {
         let fragment = &self.spot(spot).fragment;

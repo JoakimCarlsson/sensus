@@ -146,6 +146,8 @@ pub struct Paragraph {
     pub has_bidi: bool,
     /// Whether each paragraph finds its direction by itself.
     pub is_plain: bool,
+    /// Whether it has the styles of a first line.
+    pub is_first: bool,
 }
 
 /// How spaces of a text are treated.
@@ -443,7 +445,7 @@ impl Collector<'_, '_> {
     fn text(&mut self, id: BoxId, source: &Source) {
         let engine = self.engine;
         let own = &engine.tree[id];
-        let style = own.style.clone();
+        let style = engine.style(id).clone();
         let node = match source {
             Source::Node(node) | Source::Part(node, ..) => Some(*node),
             Source::Own(_) => None,
@@ -724,8 +726,7 @@ pub struct Limits<'f> {
 impl Engine<'_> {
     /// Collects the text of a block and turns it into glyphs.
     pub fn prepare(&self, id: BoxId) -> Paragraph {
-        let own = &self.tree[id];
-        let style = own.style.clone();
+        let style = self.style(id).clone();
         let mut collector = Collector {
             engine: self,
             made: Paragraph::default(),
@@ -742,6 +743,7 @@ impl Engine<'_> {
         let mut languages = collector.language.clone();
         let mut made = collector.made;
         made.is_plain = bidi_mode == Word::PLAINTEXT;
+        made.is_first = self.is_first.get();
         let is_reversed = style.word(Property::DIRECTION) == Word::RTL;
         made.has_bidi =
             has_marks || is_reversed || made.is_plain || bidi::needs_reordering(&made.text);
@@ -755,21 +757,32 @@ impl Engine<'_> {
             if !matches!(item.kind, ItemKind::Text(_)) {
                 continue;
             }
-            let own = &self.tree[item.id];
-            let node = own.node;
+            let style = self.style(item.id);
+            let node = self.tree[item.id].node;
             let parent = node.and_then(|node| node.parent()).or(node);
             if languages.0 != parent || parent.is_none() {
                 languages = (parent, parent.map(css::language).unwrap_or_default().into());
             }
             let text = &made.text[item.start as usize..item.end as usize];
-            let direction = direction_of(&own.style, axes, item.level);
-            let set = self.book.set(&own.style);
-            let spacing = spacing_of(&own.style, &set);
+            let direction = direction_of(style, axes, item.level);
+            let set = self.book.set(style);
+            let spacing = spacing_of(style, &set);
             let shaped = set.shape(text, &languages.1, direction, spacing);
             let run = Run::new(shaped, &set.first());
             made.items[at].kind = ItemKind::Text(Rc::new(run));
         }
         made
+    }
+
+    /// Returns the lines of a block with the styles of its first line, if that
+    /// has some.
+    fn first_paragraph(&self, id: BoxId, usual: &Paragraph) -> Option<Rc<Paragraph>> {
+        self.tree[id].first_line.as_ref()?;
+        self.is_first.set(true);
+        let made = self.prepare(id);
+        self.is_first.set(false);
+        let is_alike = made.text.len() == usual.text.len() && made.items.len() == usual.items.len();
+        is_alike.then(|| Rc::new(made))
     }
 
     /// Finds the levels of directions and splits items where they change.
@@ -1491,7 +1504,8 @@ impl Engine<'_> {
 
     /// Lays out the lines of a block.
     pub fn fill_lines(&self, id: BoxId, room: &Room, flow: &mut Flow, filling: &mut Filling) {
-        let paragraph = self.paragraph(id);
+        let usual = self.paragraph(id);
+        let first = self.first_paragraph(id, &usual);
         let axes = self.axes(id);
         let style = self.style(id).clone();
         let (indent, hangs, each) = indent_of(&style, Some(room.width));
@@ -1499,7 +1513,10 @@ impl Engine<'_> {
         let mut is_first = true;
         let mut after_break = true;
         let mut placed: Vec<BoxId> = Vec::new();
-        while cursor.item < paragraph.items.len() {
+        while cursor.item < usual.items.len() {
+            let styled = first.as_ref().filter(|_| is_first);
+            let paragraph = styled.unwrap_or(&usual);
+            self.is_first.set(styled.is_some());
             let is_indented = (is_first || each && after_break) != hangs;
             let own_indent = if is_indented { indent } else { Len::ZERO };
             let mut start = flow.next();
@@ -1541,7 +1558,7 @@ impl Engine<'_> {
                     float: &mut float,
                 };
                 let (line, next) =
-                    self.fill_line(&paragraph, &cursor, axes, own_indent, &mut limits);
+                    self.fill_line(paragraph, &cursor, axes, own_indent, &mut limits);
                 let bounds = now.get();
                 let is_narrow = bounds != (left, right);
                 let is_over = line.width > bounds.1 - bounds.0;
@@ -1554,7 +1571,7 @@ impl Engine<'_> {
                     height = Len::ZERO;
                     continue;
                 }
-                let made = self.make_line(id, &paragraph, &line, own_indent, bounds, room);
+                let made = self.make_line(id, paragraph, &line, own_indent, bounds, room);
                 let own = made.fragment.logical(axes).block;
                 if flow.has_floats() && !line.is_empty && own > height && tries < 50 {
                     let checked = flow.room(start, start + own, left, right);
@@ -1565,6 +1582,7 @@ impl Engine<'_> {
                 }
                 break (line, next, made);
             };
+            self.is_first.set(false);
             let is_block = line
                 .items
                 .iter()

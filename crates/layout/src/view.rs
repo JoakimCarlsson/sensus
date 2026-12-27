@@ -233,6 +233,7 @@ fn is_context(tree: &Tree, id: BoxId) -> bool {
         || !is(Property::MIX_BLEND_MODE, Word::NORMAL)
         || !is(Property::ISOLATION, Word::AUTO)
         || !is(Property::CLIP_PATH, Word::NONE)
+        || !is(Property::CLIP, Word::AUTO)
         || !is(Property::MASK_IMAGE, Word::NONE)
         || own.is(flag::WILL_STACK)
 }
@@ -612,7 +613,12 @@ impl View {
 
     /// Returns the style of a spot.
     pub fn style(&self, number: u32) -> &Rc<Style> {
-        &self.tree[self.spot(number).fragment.id].style
+        let fragment = &self.spot(number).fragment;
+        let own = &self.tree[fragment.id];
+        match (&fragment.shape, &own.first_line) {
+            (Shape::Text(part), Some(style)) if part.paragraph.is_first => style,
+            _ => &own.style,
+        }
     }
 
     /// Reports whether what sticks out of a spot is not seen.

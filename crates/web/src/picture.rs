@@ -6,6 +6,7 @@ use crate::event;
 use crate::fetching::{Outcome, Tainting, is_policy};
 use crate::form::attribute;
 use crate::reflect::parse_integer;
+use crate::scene::drawing_size;
 use crate::web::Web;
 use css::media::{Device, MediaList};
 use css::style::{Basis, FontSizes};
@@ -14,6 +15,7 @@ use dom::{Atom, NodeRef, Tree, name};
 use gc::{AnyGc, Gc, Marker, Trace};
 use js::object::Obj;
 use js::value::{Result, Value};
+use layout::tree::Natural;
 use paint::Surface;
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
@@ -26,6 +28,8 @@ pub struct Loaded {
     pub width: u32,
     /// How high it is.
     pub height: u32,
+    /// The size it has by itself.
+    pub natural: Natural,
     /// Whether programs may look at its pixels.
     pub is_clean: bool,
     /// The document of one that is made of shapes.
@@ -86,6 +90,7 @@ impl Loaded {
         Some(Loaded {
             width,
             height,
+            natural: Natural::sized(width.into(), height.into()),
             is_clean,
             vector: None,
             bytes,
@@ -145,6 +150,21 @@ unsafe impl Trace for Shown {
 }
 
 impl Shown {
+    /// Returns the size it has by itself in pixels of the page.
+    pub fn natural(&self) -> Option<Natural> {
+        let own = self.loaded.as_ref()?.natural;
+        let density = if self.density > 0.0 {
+            self.density
+        } else {
+            1.0
+        };
+        Some(Natural {
+            width: own.width.map(|width| width / density),
+            height: own.height.map(|height| height / density),
+            ratio: own.ratio,
+        })
+    }
+
     /// Returns the size in pixels of the page.
     pub fn size(&self) -> Option<(f64, f64)> {
         let loaded = self.loaded.as_ref()?;
@@ -322,7 +342,7 @@ fn split_commas(text: &str) -> Vec<&str> {
 }
 
 /// Works out a length that depends on nothing but the device.
-fn length(text: &str, device: &Device) -> Option<f64> {
+pub fn length(text: &str, device: &Device) -> Option<f64> {
     let value = css::parse::parse_longhand(Property::WIDTH, text)?;
     if value.word().is_some() || value.has_percent() || value.as_function().is_some() {
         return None;
@@ -700,32 +720,18 @@ impl Web {
         if element.namespace != dom::Namespace::Svg || element.local.as_str() != "svg" {
             return None;
         }
-        let device = Device::default();
-        let side = |local: &str| {
-            let value = attribute(root, Atom::new(local))?;
-            let number = value.trim().parse::<f64>().ok();
-            number.or_else(|| length(&value, &device))
-        };
-        let view = attribute(root, Atom::new("viewBox")).and_then(|view| {
-            let parts = view.split(|c| is_space(c) || c == ',');
-            let numbers = parts.filter(|part| !part.is_empty());
-            let numbers: Vec<f64> = numbers.filter_map(|part| part.parse().ok()).collect();
-            <[f64; 4]>::try_from(numbers).ok()
-        });
-        let view = view.filter(|view| view[2] > 0.0 && view[3] > 0.0);
-        let (width, height) = match (side("width"), side("height"), view) {
+        let natural = drawing_size(root);
+        let (width, height) = match (natural.width, natural.height, natural.ratio) {
             (Some(width), Some(height), _) => (width, height),
-            (Some(width), None, Some(view)) => (width, width * view[3] / view[2]),
-            (None, Some(height), Some(view)) => (height * view[2] / view[3], height),
-            (width, height, Some(view)) => {
-                let width = width.unwrap_or(300.0);
-                (width, height.unwrap_or(width * view[3] / view[2]))
-            }
+            (Some(width), None, Some(ratio)) => (width, width / ratio),
+            (None, Some(height), Some(ratio)) => (height * ratio, height),
+            (None, None, Some(ratio)) => (300.0, 300.0 / ratio),
             (width, height, None) => (width.unwrap_or(300.0), height.unwrap_or(150.0)),
         };
         Some(Loaded {
             width: width.round() as u32,
             height: height.round() as u32,
+            natural,
             is_clean,
             vector: Some(document),
             bytes: Vec::new(),
