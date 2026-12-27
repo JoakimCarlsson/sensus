@@ -16,7 +16,6 @@ use js::value::{Kind, Result, Value};
 use js::vm::Realm;
 use std::cell::Cell;
 use std::rc::Rc;
-use url::Url;
 
 /// Is told what happens in a page. Nothing happens by default.
 #[allow(unused_variables)]
@@ -81,7 +80,7 @@ pub trait Watcher {
     /// A text was changed.
     fn text_changed(&self, web: &Web, node: NodeRef) {}
     /// A worker was started.
-    fn worker_made(&self, web: &Web, number: u32, url: &Url) {}
+    fn worker_ready(&self, web: &Web) {}
     /// A program called a function a tool gave it.
     fn called(&self, web: &Web, global: Obj, name: &str, payload: &str) {}
     /// The page asked for a picture of itself on paper.
@@ -207,10 +206,10 @@ impl Web {
     }
 
     /// Returns the number of the place a window is shown in, which stays the
-    /// same while it shows other documents.
+    /// same while it shows other documents; for workers that is 0.
     pub fn place_number(&self, global: Obj) -> u32 {
         let scope = self.scope_of(global).expect("the object is a window");
-        scope.window().place.id
+        scope.window.as_ref().map_or(0, |own| own.place.id)
     }
 
     /// Returns an interface that is there for sure.

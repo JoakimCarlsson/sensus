@@ -46,6 +46,9 @@ pub enum Note {
         place: u32,
         /// Where its messages go.
         sink: Sink,
+        /// Whether it follows the page around a worker and only holds
+        /// requests.
+        is_shadow: bool,
     },
     /// A client does not follow it anymore.
     Detach(String),
@@ -59,6 +62,8 @@ pub enum Note {
     Quit,
 }
 
+/// The number of a command nobody waits for an answer to.
+pub const SILENT: i64 = i64::MIN;
 /// How long clients of a new window have to say something.
 const PATIENCE: Duration = Duration::from_secs(2);
 
@@ -124,6 +129,8 @@ pub trait Host: Send + Sync {
     fn opened(&self, engine: u32, place: u32, opener: u32, url: &str) -> bool;
     /// A window shows something else.
     fn changed(&self, engine: u32, place: u32, title: &str, url: &str);
+    /// A page or worker starts a worker.
+    fn spawned(&self, agent: &Agent, start: web::worker::Start);
     /// A window was closed.
     fn closed(&self, engine: u32, place: u32);
     /// The page ended.
@@ -167,6 +174,8 @@ pub struct Session {
     pub intercepts_drags: Cell<bool>,
     /// Whether it takes care of controls that want files.
     pub intercepts_files: Cell<bool>,
+    /// Whether it follows the page around this worker.
+    pub is_shadow: bool,
 }
 
 impl Session {
@@ -315,11 +324,19 @@ pub struct Agent {
     pub pretence: RefCell<crate::emulation::Pretence>,
     /// Whether the page is to end.
     is_over: Cell<bool>,
+    /// The name of the frame a worker was made in; none for pages.
+    pub owner: Option<String>,
 }
 
 impl Agent {
-    /// Makes an agent for a page.
-    pub fn new(page: Page, engine: u32, link: Arc<Link>, host: Arc<dyn Host>) -> Rc<Agent> {
+    /// Makes an agent for a page, or for a worker if it has an owner.
+    pub fn new(
+        page: Page,
+        engine: u32,
+        link: Arc<Link>,
+        host: Arc<dyn Host>,
+        owner: Option<String>,
+    ) -> Rc<Agent> {
         let kept = Rc::new(Kept::default());
         let roots = Rc::clone(&kept);
         page.web.heap.add_root(move |marker| roots.trace(marker));
@@ -339,9 +356,14 @@ impl Agent {
             is_going: Cell::new(false),
             pretence: RefCell::default(),
             is_over: Cell::new(false),
+            owner,
         });
         agent.web().is_controlled.set(true);
-        if let Some(main) = agent.web().main_window() {
+        let main = match agent.owner {
+            Some(_) => Some(agent.web().realm().global),
+            None => agent.web().main_window(),
+        };
+        if let Some(main) = main {
             agent.add_frame(main);
             agent.add_context(main, None);
         }
@@ -376,6 +398,9 @@ impl Agent {
 
     /// Returns the name of the frame at a place.
     pub fn frame_id(&self, place: u32) -> String {
+        if let Some(owner) = &self.owner {
+            return owner.clone();
+        }
         frame_name(self.engine, place)
     }
 
@@ -434,6 +459,9 @@ impl Agent {
 
     /// Answers a command later than right away.
     pub fn answer(&self, session: &Session, id: i64, answer: Answer) {
+        if id == SILENT {
+            return;
+        }
         (session.sink)(message::write_answer(id, answer, &session.name));
     }
 
@@ -455,9 +483,16 @@ impl Agent {
             }
             let wait = self.settle_network();
             if !self.page.step(wait) {
+                if self.owner.is_some() {
+                    self.web().rest();
+                }
                 self.loader().deliver(self.web(), wait);
             }
             self.settle();
+        }
+        match self.owner {
+            Some(_) => self.web().end_worker(),
+            None => self.web().stop_workers(None),
         }
         self.host.ended(self.engine);
     }
@@ -469,6 +504,7 @@ impl Agent {
                 session,
                 place,
                 sink,
+                is_shadow,
             } => {
                 let session = Rc::new(Session {
                     name: session,
@@ -480,7 +516,11 @@ impl Agent {
                     scripts: RefCell::default(),
                     intercepts_drags: Cell::new(false),
                     intercepts_files: Cell::new(false),
+                    is_shadow,
                 });
+                if self.owner.is_some() && !is_shadow && self.web().is_worker_ready() {
+                    session.send("Inspector.workerScriptLoaded", message::nothing());
+                }
                 self.sessions.borrow_mut().push(session);
             }
             Note::Detach(name) => {
@@ -491,10 +531,14 @@ impl Agent {
                     self.sessions
                         .borrow_mut()
                         .retain(|known| known.name != name);
+                    if self.owner.is_some() && !session.is_shadow {
+                        self.release(session.place);
+                    }
                 }
             }
             Note::Command(command) => self.command(&command),
             Note::Release(place) => self.release(place),
+            Note::Close(_) if self.owner.is_some() => self.web().stop_worker(),
             Note::Close(place) => {
                 if let Some(window) = self.window_at(place) {
                     let outer = self.web().outer_of(window).as_object();
@@ -507,6 +551,9 @@ impl Agent {
 
     /// Lets a new window go on.
     pub fn release(&self, place: u32) {
+        if self.owner.is_some() {
+            return self.web().begin_worker();
+        }
         let Some(window) = self.window_at(place) else {
             return;
         };
@@ -622,7 +669,11 @@ impl Agent {
 
     /// Answers commands whose promises are settled.
     fn settle(&self) {
-        if self.web().main_window().is_none() {
+        let is_over = match self.owner {
+            Some(_) => self.web().is_over(),
+            None => self.web().main_window().is_none(),
+        };
+        if is_over {
             self.is_over.set(true);
         }
         let is_done = |awaited: &Awaited| {

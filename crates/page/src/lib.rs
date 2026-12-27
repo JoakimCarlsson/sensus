@@ -52,6 +52,14 @@ impl Page {
         Page { web, loader }
     }
 
+    /// Makes the engine of a worker, which waits for
+    /// [`Web::begin_worker`].
+    pub fn worker(loader: Loader, start: web::worker::Start) -> Page {
+        let loader = Rc::new(loader);
+        let web = Web::new_worker(loader.clone(), start);
+        Page { web, loader }
+    }
+
     /// Goes to an address.
     pub fn navigate(&self, url: Url) {
         let mut request = Request::get(url, "document");
@@ -102,8 +110,8 @@ impl Page {
 
 /// Runs a worker until it is over.
 fn run_worker(loader: Loader, start: web::worker::Start) {
-    let loader = Rc::new(loader);
-    let web = Web::new_worker(loader.clone(), start);
+    let Page { web, loader } = Page::worker(loader, start);
+    web.begin_worker();
     while !web.is_over() {
         if loader.deliver(&web, Duration::ZERO) || web.run_task() {
             continue;

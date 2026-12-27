@@ -218,6 +218,19 @@ impl Loader {
         }
     }
 
+    /// Returns what makes a loader in another thread that shares connections,
+    /// cookies and what tools changed with this one.
+    pub fn twin(&self) -> impl FnOnce() -> Loader + Send + use<> {
+        let settings = self.settings.clone();
+        let (client, jar) = (Arc::clone(&self.client), Arc::clone(&self.jar));
+        let overrides = self.overrides.borrow().clone();
+        move || {
+            let loader = Loader::with(settings, client, jar);
+            *loader.overrides.borrow_mut() = overrides;
+            loader
+        }
+    }
+
     /// Returns what is told what happens.
     fn tap(&self) -> Option<Rc<dyn Tap>> {
         self.tap.borrow().clone()
@@ -1001,12 +1014,11 @@ impl web::Client for Loader {
             None => Some(start),
         };
         let Some(start) = start else { return };
-        let settings = self.settings.clone();
-        let (client, jar) = (Arc::clone(&self.client), Arc::clone(&self.jar));
+        let twin = self.twin();
         let made = std::thread::Builder::new()
             .name("worker".to_owned())
             .stack_size(STACK_SIZE)
-            .spawn(move || crate::run_worker(Loader::with(settings, client, jar), start));
+            .spawn(move || crate::run_worker(twin(), start));
         if let Err(error) = made {
             self.console("error", &format!("Failed to start a worker: {error}"));
         }

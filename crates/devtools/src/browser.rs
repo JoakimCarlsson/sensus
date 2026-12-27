@@ -1,7 +1,7 @@
 //! The browser around pages: the `Browser` and `Target` domains, and who
 //! follows which page.
 
-use crate::agent::{Agent, Command, Host, Link, Note};
+use crate::agent::{Agent, Command, Host, Link, Note, SILENT};
 use crate::frames::Eyes;
 use crate::message::{
     self, Answer, Sink, fail, frame_name, invalid, is_set, nothing, text, unknown, write_answer,
@@ -34,8 +34,14 @@ struct Group {
     settings: Settings,
 }
 
-/// A window clients can follow.
+/// A window or worker clients can follow.
 struct Target {
+    /// What it is.
+    kind: &'static str,
+    /// The target whose worker it is.
+    parent: Option<String>,
+    /// The frame it was made in.
+    frame: Option<String>,
     /// Its name.
     name: String,
     /// The number of the page.
@@ -75,6 +81,8 @@ struct Session {
     discovers: bool,
     /// Which targets it follows on its own.
     auto: Option<Auto>,
+    /// Which requests it holds, those of workers of its target too.
+    holds: Option<Json>,
 }
 
 /// A connection of a client.
@@ -129,13 +137,16 @@ impl State {
             .any(|session| session.target.as_ref() == Some(&target.name));
         let mut shown = object! {
             "targetId": target.name.clone(),
-            "type": "page",
+            "type": target.kind,
             "title": target.title.clone(),
             "url": target.url.clone(),
             "attached": is_attached,
             "canAccessOpener": target.opener.is_some(),
             "browserContextId": target.group.clone(),
         };
+        if let Some(frame) = &target.frame {
+            shown.set("parentFrameId", frame.clone());
+        }
         if let Some(opener) = &target.opener {
             shown.set("openerId", opener.clone());
             shown.set("openerFrameId", opener.clone());
@@ -166,6 +177,7 @@ impl State {
             target: Some(target.to_owned()),
             discovers: false,
             auto: None,
+            holds: None,
         });
         let found = self.target(target).expect("the target is there");
         let sink = self
@@ -177,6 +189,7 @@ impl State {
                 session: name.clone(),
                 place: found.place,
                 sink: Arc::clone(&to.sink),
+                is_shadow: false,
             });
         }
         let params = object! {
@@ -195,10 +208,11 @@ impl State {
     /// Lets everybody who wants to follow a new target. Returns whether it has
     /// to wait.
     fn attach_all(&mut self, target: &str) -> bool {
+        let parent = self.target(target).and_then(|found| found.parent.clone());
         let followers: Vec<(String, u32, Auto)> = self
             .sessions
             .iter()
-            .filter(|session| session.target.is_none())
+            .filter(|session| session.target == parent)
             .filter_map(|session| Some((session.name.clone(), session.connection, session.auto?)))
             .collect();
         let mut waits = false;
@@ -207,6 +221,97 @@ impl State {
             waits |= auto.waits;
         }
         waits
+    }
+
+    /// Returns the links of the workers of a target and of their workers.
+    fn workers_of(&self, name: &str) -> Vec<(u32, Arc<Link>)> {
+        let mut found = Vec::new();
+        let is_own = |target: &&Target| target.parent.as_deref() == Some(name);
+        for worker in self.targets.iter().filter(is_own) {
+            found.push((worker.place, Arc::clone(&worker.link)));
+            found.extend(self.workers_of(&worker.name));
+        }
+        found
+    }
+
+    /// Lets a session hold requests of a worker.
+    fn share_holds(&self, session: &Session, place: u32, link: &Link) {
+        let mut connections = self.connections.iter();
+        let to = connections.find(|to| to.number == session.connection);
+        if let (Some(params), Some(to)) = (&session.holds, to) {
+            link.put(Note::Attach {
+                session: session.name.clone(),
+                place,
+                sink: Arc::clone(&to.sink),
+                is_shadow: true,
+            });
+            link.put(Note::Command(Command {
+                id: SILENT,
+                session: session.name.clone(),
+                method: "Fetch.enable".to_owned(),
+                params: params.clone(),
+            }));
+        }
+    }
+
+    /// Lets sessions that hold requests of a page hold those of a new worker.
+    fn share_all_holds(&self, target: &str) {
+        let Some(worker) = self.target(target) else {
+            return;
+        };
+        let mut parent = worker.parent.as_deref();
+        while let Some(name) = parent {
+            let followers = self
+                .sessions
+                .iter()
+                .filter(|session| session.target.as_deref() == Some(name));
+            for session in followers {
+                self.share_holds(session, worker.place, &worker.link);
+            }
+            parent = self.target(name).and_then(|above| above.parent.as_deref());
+        }
+    }
+
+    /// Passes on a command about requests that are held to the page or worker
+    /// it is for.
+    fn pass_fetch(&mut self, connection: u32, target: &str, command: Command) {
+        let Some(found) = self.target(target) else {
+            return;
+        };
+        let own = (found.engine, Arc::clone(&found.link));
+        let holds = match command.method.as_str() {
+            "Fetch.enable" => Some(command.params.clone()),
+            "Fetch.disable" => None,
+            _ => {
+                let job = command.params.get("requestId").as_str();
+                let engine = job.and_then(|job| job.rsplit('.').next()?.parse().ok());
+                let mut targets = self.targets.iter();
+                let link = targets
+                    .find(|known| Some(known.engine) == engine)
+                    .map_or(&own.1, |known| &known.link);
+                link.put(Note::Command(command));
+                return;
+            }
+        };
+        let workers = self.workers_of(target);
+        let mut sessions = self.sessions.iter_mut();
+        let session =
+            sessions.find(|known| known.connection == connection && known.name == command.session);
+        let Some(at) = session.map(|session| {
+            session.holds = holds;
+            session.name.clone()
+        }) else {
+            return;
+        };
+        let mut sessions = self.sessions.iter();
+        let session = sessions.find(|known| known.connection == connection && known.name == at);
+        for (place, link) in workers {
+            link.put(Note::Detach(at.clone()));
+            if let Some(session) = session {
+                self.share_holds(session, place, &link);
+            }
+        }
+        own.1.put(Note::Command(command));
     }
 
     /// Ends a session.
@@ -222,6 +327,9 @@ impl State {
         let mut params = object! { "sessionId": gone.name.clone() };
         if let Some(target) = &gone.target {
             params.set("targetId", target.clone());
+            for (_, link) in self.workers_of(target) {
+                link.put(Note::Detach(gone.name.clone()));
+            }
             if let Some(target) = self.target(target) {
                 target.link.put(Note::Detach(gone.name.clone()));
             }
@@ -236,6 +344,12 @@ impl State {
 
     /// Forgets a target.
     fn remove(&mut self, name: &str) {
+        let is_own = |target: &&Target| target.parent.as_deref() == Some(name);
+        let workers = self.targets.iter().filter(is_own);
+        let workers: Vec<String> = workers.map(|target| target.name.clone()).collect();
+        for worker in workers {
+            self.remove(&worker);
+        }
         let followers = self
             .sessions
             .iter()
@@ -286,6 +400,7 @@ impl Browser {
             target: None,
             discovers: false,
             auto: None,
+            holds: None,
         });
         number
     }
@@ -299,7 +414,13 @@ impl Browser {
             .extract_if(.., |session| session.connection == number)
             .collect();
         for session in gone {
-            if let Some(target) = session.target.and_then(|name| state.target(&name)) {
+            let Some(target) = session.target else {
+                continue;
+            };
+            for (_, link) in state.workers_of(&target) {
+                link.put(Note::Detach(session.name.clone()));
+            }
+            if let Some(target) = state.target(&target) {
                 target.link.put(Note::Detach(session.name));
             }
         }
@@ -331,6 +452,7 @@ impl Browser {
                 session: format!("direct-{connection}"),
                 place: target.place,
                 sink: Arc::clone(&to.sink),
+                is_shadow: false,
             });
         }
         true
@@ -389,14 +511,18 @@ impl Browser {
         if let Some(target) = &target
             && !is_ours
         {
-            let state = lock(&self.state);
-            if let Some(target) = state.target(target) {
-                target.link.put(Note::Command(Command {
-                    id,
-                    session: given,
-                    method,
-                    params,
-                }));
+            let mut state = lock(&self.state);
+            let is_fetch = domain == "Fetch";
+            let command = Command {
+                id,
+                session: given,
+                method,
+                params,
+            };
+            if is_fetch {
+                state.pass_fetch(connection, target, command);
+            } else if let Some(target) = state.target(target) {
+                target.link.put(Note::Command(command));
             }
             return;
         }
@@ -489,7 +615,7 @@ impl Browser {
                 if let Some(known) = state.sessions.iter_mut().find(is_this) {
                     known.auto = is_on.then_some(auto);
                 }
-                if is_on && own.is_none() {
+                if is_on {
                     let followed: Vec<String> = state
                         .sessions
                         .iter()
@@ -499,6 +625,7 @@ impl Browser {
                     let names: Vec<String> = state
                         .targets
                         .iter()
+                        .filter(|target| target.parent.as_deref() == own)
                         .map(|target| target.name.clone())
                         .filter(|name| !followed.contains(name))
                         .collect();
@@ -558,6 +685,7 @@ impl Browser {
                     target: None,
                     discovers: false,
                     auto: None,
+                    holds: None,
                 });
                 Ok(object! { "sessionId": made })
             }
@@ -683,16 +811,11 @@ impl Browser {
         let start = (address != "about:blank").then_some(url);
         let work = move || {
             let page = Page::with(settings, client, jar, shared);
-            let agent = Agent::new(page, engine, own, host);
+            let agent = Agent::new(page, engine, own, host, None);
             *agent.start.borrow_mut() = start;
-            let eyes = Rc::new(Eyes(Rc::downgrade(&agent)));
-            agent.web().watch(Some(eyes.clone()));
-            *agent.loader().tap.borrow_mut() = Some(eyes);
             let place = agent.kept.frames.borrow()[0].place;
             let _ = sender.send(place);
-            agent.run();
-            agent.web().watch(None);
-            *agent.loader().tap.borrow_mut() = None;
+            follow(&agent);
         };
         let thread = std::thread::Builder::new()
             .name(format!("page-{engine}"))
@@ -706,6 +829,9 @@ impl Browser {
         let name = frame_name(engine, place);
         let mut state = lock(&self.state);
         state.targets.push(Target {
+            kind: "page",
+            parent: None,
+            frame: None,
             name: name.clone(),
             engine,
             place,
@@ -740,7 +866,64 @@ fn bounds() -> Json {
     }
 }
 
+/// Runs an agent that is told what its page does.
+fn follow(agent: &Rc<Agent>) {
+    let eyes = Rc::new(Eyes(Rc::downgrade(agent)));
+    agent.web().watch(Some(eyes.clone()));
+    *agent.loader().tap.borrow_mut() = Some(eyes);
+    agent.run();
+    agent.web().watch(None);
+    *agent.loader().tap.borrow_mut() = None;
+}
+
 impl Host for Browser {
+    fn spawned(&self, agent: &Agent, start: web::worker::Start) {
+        let web = agent.web();
+        let place = web.place_number(web.realm().global);
+        let owner = agent.frame_id(place);
+        let above = frame_name(agent.engine, agent.top_of(place));
+        let link = Arc::<Link>::default();
+        let mut state = lock(&self.state);
+        state.last += 1;
+        let engine = state.last;
+        let Some(group) = state.target(&above).map(|above| above.group.clone()) else {
+            return;
+        };
+        let (is_shared, name) = (start.is_shared(), frame_name(engine, 0));
+        state.targets.push(Target {
+            kind: if is_shared { "shared_worker" } else { "worker" },
+            parent: (!is_shared).then_some(above),
+            frame: (!is_shared).then(|| owner.clone()),
+            name: name.clone(),
+            engine,
+            place: 0,
+            link: Arc::clone(&link),
+            group,
+            opener: None,
+            url: start.url().to_string(),
+            title: start.name().to_owned(),
+        });
+        state.share_all_holds(&name);
+        let made = state.target(&name).expect("just added");
+        state.announce("Target.targetCreated", made);
+        if !state.attach_all(&name) {
+            link.put(Note::Release(0));
+        }
+        drop(state);
+        let host: Arc<dyn Host> = self.this.upgrade().expect("the browser is there");
+        let twin = agent.loader().twin();
+        let work = move || {
+            let page = Page::worker(twin(), start);
+            follow(&Agent::new(page, engine, link, host, Some(owner)));
+        };
+        let thread = std::thread::Builder::new()
+            .name(format!("worker-{engine}"))
+            .stack_size(STACK_SIZE);
+        if thread.spawn(work).is_err() {
+            lock(&self.state).remove(&name);
+        }
+    }
+
     fn opened(&self, engine: u32, place: u32, opener: u32, url: &str) -> bool {
         let mut state = lock(&self.state);
         let opener = frame_name(engine, opener);
@@ -749,6 +932,9 @@ impl Host for Browser {
         };
         let name = frame_name(engine, place);
         let made = Target {
+            kind: "page",
+            parent: None,
+            frame: None,
             name: name.clone(),
             engine,
             place,

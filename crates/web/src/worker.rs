@@ -52,6 +52,23 @@ pub struct Start {
     is_isolated: bool,
 }
 
+impl Start {
+    /// Returns the address of the script.
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
+    /// Returns the name of the worker.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Reports whether several pages use it.
+    pub fn is_shared(&self) -> bool {
+        self.is_shared
+    }
+}
+
 /// What only the global object of a worker has.
 pub struct Scope {
     /// Its name.
@@ -64,6 +81,8 @@ pub struct Scope {
     port: Cell<Option<Obj>>,
     /// Ports that connect once the script ran.
     waiting: RefCell<Vec<End>>,
+    /// The request for its script, until it is sent.
+    first: RefCell<Option<Request>>,
     /// Whether the script ran.
     is_ready: Cell<bool>,
     /// Whether it wants to end.
@@ -294,7 +313,8 @@ fn is_script(response: &crate::fetching::Response) -> bool {
 }
 
 impl Web {
-    /// Makes the engine of a worker, which starts to load its script.
+    /// Makes the engine of a worker, which does nothing until
+    /// [`Web::begin_worker`].
     pub fn new_worker(client: Rc<dyn Client>, start: Start) -> Rc<Web> {
         start.mailbox.set_waker(client.waker());
         let web = Web::with(
@@ -315,6 +335,7 @@ impl Web {
             is_shared: start.is_shared,
             port: Cell::new(None),
             waiting: RefCell::default(),
+            first: RefCell::default(),
             is_ready: Cell::new(false),
             is_closing: Cell::new(false),
             parent: start.parent,
@@ -357,10 +378,28 @@ impl Web {
             request.mode = Mode::SameOrigin;
             request.credentials = Credentials::SameOrigin;
         }
-        web.fetch(request, Vec::new(), |web, _, outcome| {
-            web.run_worker(outcome);
-        });
+        *scope.worker().first.borrow_mut() = Some(request);
         web
+    }
+
+    /// Loads the script of a worker, unless that began before.
+    pub fn begin_worker(&self) {
+        let first = self.scope().worker().first.take();
+        if let Some(request) = first {
+            self.fetch(request, Vec::new(), |web, _, outcome| {
+                web.run_worker(outcome);
+            });
+        }
+    }
+
+    /// Reports whether the script of a worker ran.
+    pub fn is_worker_ready(&self) -> bool {
+        self.scope().worker().is_ready.get()
+    }
+
+    /// Ends a worker soon.
+    pub fn stop_worker(&self) {
+        self.mailbox.stop();
     }
 
     /// Runs the script of a worker.
@@ -457,6 +496,7 @@ impl Web {
         for end in own.waiting.take() {
             self.connect(end);
         }
+        self.tell(|watcher| watcher.worker_ready(self));
     }
 
     /// Tells a shared worker about a page that wants to use it.

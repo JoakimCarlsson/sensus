@@ -348,8 +348,8 @@ impl Agent {
     pub fn add_frame(&self, window: Obj) {
         let web = self.web();
         let place = web.place_number(window);
-        let scope = web.scope_of(window).expect("frames are windows");
-        let parent = scope.window().parent.get();
+        let scope = web.scope_of(window).expect("the object is a global");
+        let parent = scope.window.as_ref().and_then(|own| own.parent.get());
         let frame = Frame {
             place,
             parent: parent.map(|parent| web.place_number(parent)),
@@ -697,6 +697,16 @@ impl Watcher for Eyes {
         self.with(|agent| agent.tell_thrown(error, failure, promise));
     }
 
+    fn worker_ready(&self, _: &Web) {
+        self.with(|agent| {
+            for session in &*agent.sessions.borrow() {
+                if !session.is_shadow {
+                    session.send("Inspector.workerScriptLoaded", nothing());
+                }
+            }
+        });
+    }
+
     fn called(&self, _: &Web, global: Obj, name: &str, payload: &str) {
         self.with(|agent| agent.tell_called(global, name, payload));
     }
@@ -762,6 +772,13 @@ impl Tap for Eyes {
 
     fn socket_closed(&self, ticket: u32, why: Option<&str>) {
         self.with(|agent| agent.socket_closed(ticket, why));
+    }
+
+    fn spawns(&self, start: web::worker::Start) -> Option<web::worker::Start> {
+        self.with(|agent| {
+            agent.host.spawned(agent, start);
+            None
+        })
     }
 
     fn asks_user(&self, kind: Question, text: &str, given: &str) -> Option<String> {

@@ -417,7 +417,7 @@ impl Agent {
                     "type": kind,
                     "hasUserGesture": false,
                 };
-                if !request.is_preflight {
+                if !request.is_preflight && self.owner.is_none() {
                     params.set("frameId", self.frame_id(place));
                 }
                 if let Some(before) = &before {
@@ -510,7 +510,7 @@ impl Agent {
     fn hold(&self, request: &Request, paused: Paused, reason: Option<&str>) {
         let number = self.traffic.last.get() + 1;
         self.traffic.last.set(number);
-        let name = format!("interception-job-{number}.0");
+        let name = format!("interception-job-{number}.{}", self.engine);
         let kind = kind_of(request);
         let mut params = object! {
             "requestId": name.clone(),
