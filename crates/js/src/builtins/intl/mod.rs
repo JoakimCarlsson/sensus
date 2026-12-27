@@ -1,9 +1,13 @@
 //! `Intl`.
 
 mod case;
+mod collator;
 mod locale;
+mod names;
 mod number;
 mod plural;
+mod segment;
+mod words;
 
 use crate::object::{Obj, Object};
 use crate::shape::Attributes;
@@ -58,12 +62,35 @@ impl Vm {
             args.new_target
         };
         let proto = self.proto_for(target, proto)?;
-        let shape = self.root_shape(Some(proto));
+        Ok(self.intl_object(Some(proto), data))
+    }
+
+    /// Makes an object of `Intl` with a prototype.
+    fn intl_object<T: 'static>(&self, proto: Option<Obj>, data: T) -> Obj {
+        let shape = self.root_shape(proto);
         let stored = Stored {
             data: Box::new(data),
             bound: Cell::new(Value::UNDEFINED),
         };
-        Ok(Object::with(self, Kind::Object, shape, stored))
+        Object::with(self, Kind::Object, shape, stored)
+    }
+
+    /// Calls a function with the data of the object a method was called on.
+    fn with_intl<T: 'static, R>(
+        &self,
+        args: &Args,
+        proto: Proto,
+        name: &str,
+        call: impl FnOnce(&T) -> Result<R>,
+    ) -> Result<R> {
+        let object = args.this.as_object();
+        let stored = object
+            .as_ref()
+            .and_then(|object| object.data::<Stored<T>>());
+        match stored {
+            Some(stored) => call(&stored.data),
+            None => Err(self.fail_receiver(&format!("Intl.{proto:?}"), name)),
+        }
     }
 
     /// Returns the object a method was called on, or the one an old constructor
@@ -251,7 +278,11 @@ impl Vm {
     fn add_intl_class(&self, space: Obj, proto: Proto, construct: NativeFn) -> (Obj, Obj) {
         let name = format!("{proto:?}");
         let object = self.proto(proto);
-        let length = u32::from(matches!(proto, Proto::Locale));
+        let length = match proto {
+            Proto::Locale => 1,
+            Proto::DisplayNames => 2,
+            _ => 0,
+        };
         let class = self.new_constructor(&name, length, construct, object);
         self.put(space, self.key(&name), class.into(), Attributes::HIDDEN);
         self.add_tag(object, &format!("Intl.{name}"));
@@ -350,4 +381,8 @@ pub(super) fn install(vm: &Vm) {
     locale::install(vm, space);
     number::install(vm, space);
     plural::install(vm, space);
+    collator::install(vm, space);
+    words::install(vm, space);
+    names::install(vm, space);
+    segment::install(vm, space);
 }

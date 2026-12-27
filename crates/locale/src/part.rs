@@ -37,13 +37,30 @@ pub fn push(parts: &mut Vec<Part>, part: Part) {
     }
 }
 
-/// Adds a text of a kind whose spaces at the ends are literals.
+/// Adds a text of a kind whose spaces and marks for the direction of text at
+/// the ends are literals.
 pub fn push_word(parts: &mut Vec<Part>, kind: &'static str, text: &str) {
-    let word = text.trim();
-    let start = text.len() - text.trim_start().len();
+    let is_edge = |c: char| c.is_whitespace() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}');
+    let word = text.trim_matches(is_edge);
+    let start = text.len() - text.trim_start_matches(is_edge).len();
     push(parts, Part::new("literal", &text[..start]));
     push(parts, Part::new(kind, word));
     push(parts, Part::new("literal", &text[start + word.len()..]));
+}
+
+/// Writes a pattern with parts in place of `{0}`, `{1}` and so on.
+pub fn fill(pattern: &str, mut slot: impl FnMut(usize) -> Vec<Part>) -> Vec<Part> {
+    let mut parts = Vec::new();
+    let mut rest = pattern;
+    while let Some((before, after)) = rest.split_once('{') {
+        push(&mut parts, Part::new("literal", before));
+        let (number, after) = after.split_once('}').unwrap_or((after, ""));
+        let inner = slot(number.parse().unwrap_or(0));
+        inner.into_iter().for_each(|part| push(&mut parts, part));
+        rest = after;
+    }
+    push(&mut parts, Part::new("literal", rest));
+    parts
 }
 
 /// Joins the texts of parts.

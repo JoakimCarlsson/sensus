@@ -230,7 +230,8 @@ fn to_well_formed(vm: &Vm, args: &Args) -> Result {
 fn locale_compare(vm: &Vm, args: &Args) -> Result {
     let text = this_string(vm, args, "localeCompare")?;
     let other = vm.to_str(args.get(0))?;
-    let order = super::collate::compare(&text.to_string(), &other.to_string());
+    let (one, two) = (text.to_string(), other.to_string());
+    let order = vm.compare_in_locale((&one, &two), args.get(1), args.get(2))?;
     Ok(Value::int(order as i32))
 }
 

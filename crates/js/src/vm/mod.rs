@@ -167,6 +167,13 @@ protos! {
     Locale,
     NumberFormat,
     PluralRules,
+    Collator,
+    ListFormat,
+    RelativeTimeFormat,
+    DisplayNames,
+    Segmenter,
+    Segments,
+    SegmentIterator,
     DisposableStack,
     AsyncDisposableStack,
     Error,
@@ -213,6 +220,7 @@ impl Proto {
             | Proto::SetIterator
             | Proto::StringIterator
             | Proto::RegExpStringIterator
+            | Proto::SegmentIterator
             | Proto::IteratorHelper
             | Proto::WrapForValidIterator => Some(Proto::Iterator),
             Proto::Int8Array

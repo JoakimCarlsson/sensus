@@ -7,6 +7,7 @@ use crate::vm::{Args, ErrorKind, Proto, Vm};
 use ::locale::data::{find, shared};
 use ::locale::negotiate::available;
 use ::locale::number::{native_system, usual_system};
+use ::locale::sort::kinds;
 use ::locale::tag::{Tag, is_language, is_region, is_script, is_variant};
 
 /// Returns the tag of an `Intl.Locale`.
@@ -161,23 +162,7 @@ fn get_collations(vm: &Vm, args: &Args) -> Result {
     if let Some(own) = tag.keyword("co") {
         return Ok(vm.text_array([own]).into());
     }
-    let mut names = vec!["emoji", "eor"];
-    for line in shared("sort").lines() {
-        let mut parts = line.split('\t');
-        let is_own = parts.next() == Some(&tag.language);
-        let name = match parts.next() {
-            Some("phonebook") => "phonebk",
-            Some("traditional") => "trad",
-            Some(other) => other,
-            None => continue,
-        };
-        if is_own && !matches!(name, "standard" | "default") && !name.starts_with("private") {
-            names.push(name);
-        }
-    }
-    names.sort_unstable();
-    names.dedup();
-    Ok(vm.text_array(names).into())
+    Ok(vm.text_array(kinds(&tag)).into())
 }
 
 /// `getHourCycles`

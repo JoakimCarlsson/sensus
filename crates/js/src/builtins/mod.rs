@@ -2,7 +2,6 @@
 
 mod array;
 pub(crate) mod bytes;
-mod collate;
 mod collection;
 mod date;
 mod dispose;
@@ -145,7 +144,18 @@ const PARTS: [Part; 8] = [
     Part {
         install: intl::install,
         names: &["Intl"],
-        protos: &[Proto::Locale, Proto::NumberFormat, Proto::PluralRules],
+        protos: &[
+            Proto::Locale,
+            Proto::NumberFormat,
+            Proto::PluralRules,
+            Proto::Collator,
+            Proto::ListFormat,
+            Proto::RelativeTimeFormat,
+            Proto::DisplayNames,
+            Proto::Segmenter,
+            Proto::Segments,
+            Proto::SegmentIterator,
+        ],
     },
 ];
 /// One bit for each of [`PARTS`].

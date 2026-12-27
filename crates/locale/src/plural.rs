@@ -2,6 +2,7 @@
 
 use crate::data::find;
 use crate::decimal::Decimal;
+use crate::tag::Tag;
 
 /// A form of words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -126,9 +127,12 @@ impl Operands {
 
 impl Rules {
     /// Returns the rules of a language for amounts, or for places in an order.
-    pub fn new(language: &str, is_ordinal: bool) -> Rules {
+    pub fn new(tag: &Tag, is_ordinal: bool) -> Rules {
         let kind = if is_ordinal { "ordinal" } else { "cardinal" };
-        let text = find(kind, language).unwrap_or_default();
+        let language = tag.language.as_str();
+        let region = tag.region.as_deref().unwrap_or_default();
+        let text = find(kind, &format!("{language}-{region}"));
+        let text = text.or_else(|| find(kind, language)).unwrap_or_default();
         let known = crate::data::shared("ranges").lines();
         let mut names = known.filter_map(|line| line.split('\t').next());
         Rules {

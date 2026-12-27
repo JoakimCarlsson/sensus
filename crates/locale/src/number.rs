@@ -117,6 +117,20 @@ pub struct Digits {
     pub strips_zeros: bool,
 }
 
+impl Default for Digits {
+    fn default() -> Self {
+        Digits {
+            whole: 1,
+            fraction: Some((0, 3)),
+            significant: None,
+            priority: Priority::Auto,
+            step: 1,
+            mode: Mode::HalfExpand,
+            strips_zeros: false,
+        }
+    }
+}
+
 /// How numbers are written.
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -329,7 +343,7 @@ impl Formatter {
             names: section.map(|section| Table::load(section, &folder)),
             figures: figures(system).unwrap_or_else(|| ('0'..='9').collect()),
             system: system.to_owned(),
-            rules: Rules::new(&tag.language, false),
+            rules: Rules::new(tag, false),
             options,
         }
     }
@@ -375,6 +389,14 @@ impl Formatter {
         let get = |plural: Plural| self.get(&format!("compact/{width}/{place}/{}", plural.name()));
         let pattern = get(plural).or_else(|| get(Plural::Other))?;
         (pattern != "0").then_some(pattern)
+    }
+
+    /// Returns the pattern for exactly one of a power of ten, if it has its own.
+    fn compact_one(&self, magnitude: i32) -> Option<&str> {
+        let is_long = self.options.notation == Notation::Compact { is_long: true };
+        let is_plain = !matches!(self.options.kind, Kind::Currency(..));
+        let key = format!("compact/long/{}/1", magnitude.min(14));
+        self.get(&key).filter(|_| is_long && is_plain)
     }
 
     /// Returns the power of ten that is written apart from a number.
@@ -498,7 +520,13 @@ impl Formatter {
     }
 
     /// Writes what stands beside the digits. `word` is the kind of letters.
-    fn write_affix(&self, parts: &mut Vec<Part>, text: &str, word: &'static str, is_prefix: bool) {
+    fn write_affix(
+        &self,
+        parts: &mut Vec<Part>,
+        text: &str,
+        word: &'static str,
+        (is_prefix, has_digits): (bool, bool),
+    ) {
         let mut rest = String::new();
         let mut is_quoted = false;
         let count = text.chars().count();
@@ -517,10 +545,15 @@ impl Formatter {
                     } else {
                         symbol.chars().next()
                     };
-                    Some(("currency", symbol, is_beside && needs_space(edge)))
+                    Some((
+                        "currency",
+                        symbol,
+                        is_beside && has_digits && needs_space(edge),
+                    ))
                 }
                 ('%', _) => Some(("percentSign", self.symbol("percent"), false)),
                 ('-', _) => Some(("minusSign", self.symbol("minus"), false)),
+                ('~', _) => Some(("approximatelySign", self.symbol("approximately"), false)),
                 ('+', _) => Some(("plusSign", self.symbol("plus"), false)),
                 _ => None,
             };
@@ -532,7 +565,7 @@ impl Formatter {
             if has_space && !is_prefix {
                 push(parts, Part::new("literal", "\u{a0}"));
             }
-            push(parts, Part::new(kind, symbol));
+            push_word(parts, kind, symbol);
             if has_space && is_prefix {
                 push(parts, Part::new("literal", "\u{a0}"));
             }
@@ -546,16 +579,22 @@ impl Formatter {
         pattern: &str,
         compact: Option<&str>,
         sign: Option<&'static str>,
-        is_near: bool,
+        (is_near, has_digits): (bool, bool),
     ) -> Around {
         let (positive, negative) = match pattern.split_once(';') {
             Some((positive, negative)) => (positive, Some(negative)),
             None => (pattern, None),
         };
-        let own = negative.filter(|_| sign == Some("minus") && compact.is_none());
-        let shown = Pattern::new(compact.or(own).unwrap_or(positive));
+        let (compact, own) = match compact.map(|compact| compact.split_once(';')) {
+            Some(Some((usual, negative))) => (Some(usual), Some(negative)),
+            Some(None) => (compact, None),
+            None => (None, negative),
+        };
+        let own = own.filter(|_| sign == Some("minus"));
+        let own = own.map(|own| own.replace('-', if is_near { "~-" } else { "-" }));
+        let shown = Pattern::new(own.as_deref().or(compact).unwrap_or(positive));
         let mut around = (Vec::new(), Vec::new());
-        if is_near {
+        if is_near && own.is_none() {
             push(
                 &mut around.0,
                 Part::new("approximatelySign", self.symbol("approximately")),
@@ -563,8 +602,8 @@ impl Formatter {
         }
         if own.is_none() {
             match sign {
-                Some("minus") => push(&mut around.0, Part::new("minusSign", self.symbol("minus"))),
-                Some(_) => push(&mut around.0, Part::new("plusSign", self.symbol("plus"))),
+                Some("minus") => push_word(&mut around.0, "minusSign", self.symbol("minus")),
+                Some(_) => push_word(&mut around.0, "plusSign", self.symbol("plus")),
                 None => {}
             }
         }
@@ -573,8 +612,8 @@ impl Formatter {
         } else {
             "literal"
         };
-        self.write_affix(&mut around.0, shown.prefix, word, true);
-        self.write_affix(&mut around.1, shown.suffix, word, false);
+        self.write_affix(&mut around.0, shown.prefix, word, (true, has_digits));
+        self.write_affix(&mut around.1, shown.suffix, word, (false, has_digits));
         around
     }
 
@@ -679,13 +718,27 @@ impl Formatter {
                 if is_compact && exponent > 0 {
                     let size = rounded.number.magnitude() + exponent;
                     let form = self.rules.select(&rounded.number, rounded.fraction, 0);
-                    compact = self.compact_pattern(size, form);
+                    let is_one = rounded.number.digits == [1] && rounded.number.point == 1;
+                    let own = is_one.then(|| self.compact_one(size)).flatten();
+                    compact = own.or_else(|| self.compact_pattern(size, form));
+                    if compact.is_some_and(|pattern| !pattern.contains('0')) {
+                        layers.digits.clear();
+                    }
                 }
             }
         }
         let sign = self.sign_of(is_minus, is_zero);
-        layers.middle = self.write_middle(pattern, compact, sign, is_near);
+        let has_digits = matches!(amount, Amount::Finite(_));
+        layers.middle = self.write_middle(pattern, compact, sign, (is_near, has_digits));
         layers.outer = self.write_outer(layers.plural);
+        if let Kind::Unit(unit, width) = &self.options.kind
+            && !self
+                .unit_pattern(unit, *width, layers.plural)
+                .contains("{0}")
+        {
+            layers.middle = Around::default();
+            layers.digits.clear();
+        }
         layers
     }
 
@@ -733,10 +786,10 @@ impl Formatter {
             all.map(|part| part.text.chars().count()).sum::<usize>()
         };
         let shares_middle = shares_outer && one.middle == two.middle && length(&one.middle) > 1;
-        let is_plain = length(&one.middle) == 0 && length(&two.middle) == 0;
         let shares_exponent =
             shares_middle && one.exponent == two.exponent && !one.exponent.is_empty();
-        let repeats = !(shares_middle || is_plain) || !(shares_exponent || one.exponent.is_empty());
+        let repeats = !shares_middle && length(&one.middle) > 0
+            || !shares_exponent && !one.exponent.is_empty();
         let mut add = |list: Vec<Part>, source: &'static str| {
             for part in list {
                 push(&mut parts, Part { source, ..part });

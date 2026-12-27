@@ -47,7 +47,7 @@ fn construct(vm: &Vm, args: &Args) -> Result {
     };
     let data = PluralRules {
         formatter: Formatter::new(&tag, "latn", options),
-        rules: Rules::new(&tag.language, is_ordinal),
+        rules: Rules::new(&tag, is_ordinal),
         tag: tag.to_string(),
         is_ordinal,
         notation,

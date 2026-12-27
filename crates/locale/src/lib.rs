@@ -3,11 +3,14 @@
 
 pub mod data;
 pub mod decimal;
+pub mod names;
 pub mod negotiate;
 pub mod number;
 pub mod part;
 pub mod plural;
+pub mod sort;
 pub mod tag;
+pub mod words;
 
 pub use decimal::Decimal;
 pub use plural::Plural;

@@ -19,7 +19,7 @@
 // - `<section>/<language>+` with the same for variants of a language, after a
 //   line with a tab and the tag,
 // - tables that hold for all languages, one entry per line.
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { brotliCompressSync, constants } from "node:zlib";
 
 const [, , packages, collations, tagsFile] = process.argv;
@@ -90,32 +90,32 @@ const numbers = (tag, out) => {
     const [, kind, system] = name.match(/^(\w+?)-numberSystem-(\w+)$/) ?? [];
     if (kind === "symbols") {
       each(part, (key, value) => {
-        if (SYMBOLS[key]) out[`${system}/${SYMBOLS[key]}`] = plain(value);
+        if (SYMBOLS[key]) out[`${system}/${SYMBOLS[key]}`] = value;
       });
     } else if (kind === "decimalFormats") {
-      out[`${system}/number`] = plain(part.standard);
+      out[`${system}/number`] = part.standard;
       for (const width of ["long", "short"]) {
         each(part[width]?.decimalFormat, (key, value) => {
           const [zeros, count] = key.split("-count-");
-          out[`${system}/compact/${width}/${zeros.length - 1}/${count}`] = plain(value);
+          out[`${system}/compact/${width}/${zeros.length - 1}/${count}`] = value;
         });
       }
     } else if (kind === "percentFormats") {
-      out[`${system}/percentage`] = plain(part.standard);
+      out[`${system}/percentage`] = part.standard;
     } else if (kind === "scientificFormats") {
-      out[`${system}/scientific`] = plain(part.standard);
+      out[`${system}/scientific`] = part.standard;
     } else if (kind === "currencyFormats") {
-      out[`${system}/currency`] = plain(part.standard);
-      out[`${system}/accounting`] = plain(part.accounting);
+      out[`${system}/currency`] = part.standard;
+      out[`${system}/accounting`] = part.accounting;
       each(part.short?.standard, (key, value) => {
         const [zeros, count] = key.split("-count-");
-        out[`${system}/compact/currency/${zeros.length - 1}/${count}`] = plain(value);
+        out[`${system}/compact/currency/${zeros.length - 1}/${count}`] = value;
       });
       each(part, (key, value) => {
-        if (key.startsWith("unitPattern-count-")) out[`${system}/money/${key.slice(18)}`] = plain(value);
+        if (key.startsWith("unitPattern-count-")) out[`${system}/money/${key.slice(18)}`] = value;
       });
     } else if (kind === "miscPatterns") {
-      out[`${system}/range`] = plain(part.range);
+      out[`${system}/range`] = part.range;
     }
   }
 };
@@ -124,8 +124,8 @@ const numbers = (tag, out) => {
 const currencies = (tag, out) => {
   const all = about("numbers", tag, "currencies")?.numbers.currencies;
   for (const [code, names] of Object.entries(all ?? {})) {
-    if (names.symbol && names.symbol !== code) out[`${code}/symbol`] = plain(names.symbol);
-    if (names["symbol-alt-narrow"]) out[`${code}/narrow`] = plain(names["symbol-alt-narrow"]);
+    if (names.symbol && names.symbol !== code) out[`${code}/symbol`] = names.symbol;
+    if (names["symbol-alt-narrow"]) out[`${code}/narrow`] = names["symbol-alt-narrow"];
     if (names.displayName && names.displayName !== code) out[`${code}/name`] = names.displayName;
     each(names, (key, value) => {
       if (key.startsWith("displayName-count-")) out[`${code}/${key.slice(18)}`] = value;
@@ -139,17 +139,17 @@ const units = (tag, out) => {
   for (const width of ["long", "short", "narrow"]) {
     const part = all?.[width];
     if (!part) continue;
-    out[`${width}/per`] = plain(part.per.compoundUnitPattern);
+    out[`${width}/per`] = part.per.compoundUnitPattern;
     for (const [key, unit] of Object.entries(part)) {
       const name = key.slice(key.indexOf("-") + 1);
       const isWanted = name.split("-per-").every((own) => wanted.unit.includes(own));
       if (!isWanted) continue;
       each(unit, (key, value) => {
         if (key.startsWith("unitPattern-count-") && !key.includes("case")) {
-          out[`${width}/${name}/${key.slice(18)}`] = plain(value);
+          out[`${width}/${name}/${key.slice(18)}`] = value;
         }
       });
-      if (unit.perUnitPattern) out[`${width}/${name}/per`] = plain(unit.perUnitPattern);
+      if (unit.perUnitPattern) out[`${width}/${name}/per`] = unit.perUnitPattern;
     }
   }
 };
@@ -287,7 +287,7 @@ const names = (tag, out) => {
   const add = (prefix, list) => {
     for (const [key, value] of Object.entries(list ?? {})) {
       const [, code, variant] = key.match(/^(.+?)(?:-alt-(.+))?$/);
-      if (value === code || code === "ZZ") continue;
+      if (value === code && !variant) continue;
       if (!variant) out[`${prefix}/${code}`] = value;
       if (variant === "short") out[`${prefix}/${code}/short`] = value;
       if (variant === "stand-alone") out[`${prefix}/${code}/alone`] = value;
@@ -458,6 +458,8 @@ texts.set(
 );
 wanted.calendar = wanted.calendar.filter((name) => !["islamic", "islamic-rgsa"].includes(name));
 for (let hour = -14; hour <= 12; hour += 1) wanted.timeZone.push(`Etc/GMT${hour > 0 ? "+" : ""}${hour || ""}`);
+const money = about("numbers", "en", "currencies").numbers.currencies;
+wanted.currency = Object.keys(money).filter((code) => money[code].displayName !== code).sort();
 wanted.timeZone.push("UTC");
 wanted.timeZone = [...new Set(wanted.timeZone)].filter((name) => name !== "Etc/GMT").sort();
 for (const key of ["calendar", "collation", "currency", "numberingSystem", "timeZone", "unit"]) {
@@ -473,22 +475,23 @@ const tidy = (rules) =>
     .join(" ")
     .replace(/\s+/g, " ");
 const sorts = [];
-for (const language of ["root", ...languages, "sr_Latn", "de_AT", "fr_CA", "bs_Cyrl"]) {
-  const path = `${collations}/${language}.xml`;
-  if (!existsSync(path)) continue;
-  const text = readFileSync(path, "utf8");
-  const tag = language === "root" ? "und" : language.replace("_", "-");
-  const standard = text.match(/<defaultCollation>(\w+)</)?.[1];
-  if (standard && standard !== "standard") sorts.push(`${tag}\tdefault\t${standard}`);
-  for (const [, kind, rules] of text.matchAll(/<collation type="([\w-]+)"[^>]*>[^]*?<cr><!\[CDATA\[([^]*?)\]\]><\/cr>/g)) {
-    if (/^(private-unihan|search|big5han|gb2312|unihan|zhuyin|stroke|eor|emoji|dict|pinyin)/.test(kind)) continue;
-    sorts.push(`${tag}\t${kind}\t${tidy(rules)}`);
+for (const file of readdirSync(collations).filter((name) => name.endsWith(".xml")).sort()) {
+  const text = readFileSync(`${collations}/${file}`, "utf8");
+  const tag = file.slice(0, -4).replace("root", "und").replace("_", "-");
+  const kinds = new Map();
+  for (const [whole, kind, rules] of text.matchAll(/<collation type=["']([\w-]+)["'][^>]*>[^]*?<cr><!\[CDATA\[([^]*?)\]\]><\/cr>/g)) {
+    if (/^[^>]*draft="(provisional|unconfirmed)"/.test(whole)) continue;
+    if (/^(big5han|gb2312|dict.*)$/.test(kind) || (tag === "und" && kind === "standard")) continue;
+    const name = { phonebook: "phonebk", traditional: "trad" }[kind] ?? kind;
+    const short = tidy(rules);
+    if (!kinds.has(name) || kinds.get(name).length > short.length) kinds.set(name, short);
   }
+  const usual = text.match(/<defaultCollation>(\w+)</)?.[1];
+  if (!kinds.size && !usual) continue;
+  sorts.push([tag, usual ?? "standard", ...kinds.keys()].join("\t"));
+  if (kinds.size) texts.set(`sort/${tag}`, [...kinds].map((pair) => pair.join("\t")).join("\n"));
 }
 texts.set("sort", sorts.join("\n"));
-const pinyin = readFileSync(`${collations}/zh.xml`, "utf8").match(/<collation type='pinyin'>[^]*?<!\[CDATA\[([^]*?)\]\]>/)[1];
-const letters = [...tidy(pinyin).replace(/^.*?<\*?/, "").replace(/\ufdd0./gu, "").replace(/[<*\s&'"]|\[[^\]]*\]/g, "")];
-texts.set("sort/pinyin", letters.filter((letter) => /\p{Script=Han}/u.test(letter)).join(""));
 
 /** The weights of characters, in the order of the characters: those that are the
  * only ones and their weights, as they follow from the ones before. */

@@ -76,7 +76,11 @@ fn decimals_are_rounded() {
 #[test]
 fn plurals_follow_the_rules() {
     let select = |language, text: &str, length| {
-        Rules::new(language, false).select(&Decimal::parse(text).unwrap(), length, 0)
+        Rules::new(&Tag::parse(language).unwrap(), false).select(
+            &Decimal::parse(text).unwrap(),
+            length,
+            0,
+        )
     };
     assert_eq!(select("en", "1", 0), Plural::One);
     assert_eq!(select("en", "1", 1), Plural::Other);
@@ -84,7 +88,7 @@ fn plurals_follow_the_rules() {
     assert_eq!(select("pl", "12", 0), Plural::Many);
     assert_eq!(select("pl", "1.5", 1), Plural::Other);
     assert_eq!(select("ar", "103", 0), Plural::Few);
-    let ordinal = Rules::new("en", true);
+    let ordinal = Rules::new(&Tag::parse("en").unwrap(), true);
     assert_eq!(ordinal.select(&Decimal::from_f64(22.0), 0, 0), Plural::Two);
     assert_eq!(
         ordinal.select(&Decimal::from_f64(11.0), 0, 0),
