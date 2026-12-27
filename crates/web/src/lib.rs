@@ -3,6 +3,7 @@
 
 pub mod abort;
 pub mod activation;
+pub mod address;
 pub mod bind;
 pub mod collection;
 pub mod control;
@@ -55,6 +56,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     html::CLASSES,
     select::CLASSES,
     table::CLASSES,
+    address::CLASSES,
     shadow::CLASSES,
     custom::CLASSES,
     observer::CLASSES,
