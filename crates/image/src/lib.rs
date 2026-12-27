@@ -9,7 +9,11 @@ mod png;
 mod vp8;
 mod vp8_tables;
 mod vp8l;
+mod waves;
 mod webp;
+mod wide;
+
+pub use wide::wide;
 
 pub use jpeg_write::write_jpeg;
 pub use measure::measure;

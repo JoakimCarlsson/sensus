@@ -218,11 +218,10 @@ impl Surface {
         Surface {
             width: bitmap.width,
             height: bitmap.height,
-            pixels: bitmap
-                .pixels
-                .iter()
-                .map(|pixel| premultiply(*pixel))
-                .collect(),
+            pixels: match bitmap.is_opaque() {
+                true => bitmap.pixels.clone(),
+                false => bitmap.pixels.iter().map(|own| premultiply(*own)).collect(),
+            },
         }
     }
 
@@ -231,11 +230,10 @@ impl Surface {
         image::Bitmap {
             width: self.width,
             height: self.height,
-            pixels: self
-                .pixels
-                .iter()
-                .map(|pixel| unpremultiply(*pixel))
-                .collect(),
+            pixels: match self.pixels.iter().all(|pixel| pixel[3] == 255) {
+                true => self.pixels.clone(),
+                false => self.pixels.iter().map(|own| unpremultiply(*own)).collect(),
+            },
         }
     }
 

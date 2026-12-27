@@ -1,6 +1,7 @@
 //! JPEG, in one pass and in several.
 
-use crate::{Bitmap, Broken, Picture};
+use crate::waves::transform;
+use crate::{Bitmap, Broken, Picture, Pixel, wide};
 
 /// Where the coefficients of a block go, in the order they are written.
 pub(crate) const ORDER: [u8; 64] = [
@@ -599,11 +600,10 @@ impl Reader {
                 continue;
             }
             let (second, third) = (line(1), line(2));
-            for (x, place) in row.iter_mut().enumerate() {
-                let own = [first[x], second[x], third[x]];
-                let [red, green, blue] = if is_plain { own } else { to_rgb(own) };
-                *place = [red, green, blue, 255];
-            }
+            wide(
+                #[inline(always)]
+                || color_row(row, first, second, third, is_plain),
+            );
             if planes.len() == 4 {
                 for (place, black) in row.iter_mut().zip(line(3)) {
                     let black = u32::from(*black);
@@ -669,18 +669,30 @@ fn refine(block: &mut [i16; 64], bits: &mut Bits<'_>, codes: &Codes, pass: Pass,
     }
 }
 
-/// Turns brightness and two color differences into red, green and blue.
-#[inline]
-fn to_rgb([y, cb, cr]: [u8; 3]) -> [u8; 3] {
-    let y = i32::from(y) << 16;
+/// Writes a row of pixels from three colors, or from brightness and two color
+/// differences.
+#[inline(always)]
+fn color_row(row: &mut [Pixel], first: &[u8], second: &[u8], third: &[u8], is_plain: bool) {
+    let own = first.iter().zip(second).zip(third);
+    let places = row.iter_mut().zip(own);
+    if is_plain {
+        places.for_each(|(place, ((a, b), c))| *place = [*a, *b, *c, 255]);
+    } else {
+        places.for_each(|(place, ((a, b), c))| *place = to_rgb([*a, *b, *c]));
+    }
+}
+
+/// Turns brightness and two color differences into a pixel.
+#[inline(always)]
+fn to_rgb([y, cb, cr]: [u8; 3]) -> Pixel {
+    let y = i32::from(y);
     let (cb, cr) = (i32::from(cb) - 128, i32::from(cr) - 128);
     let half = 1 << 15;
-    let cut = |value: i32| (value >> 16).clamp(0, 255) as u8;
-    [
-        cut(y + ((91881 * cr + half) >> 16 << 16)),
-        cut(y + ((-22554 * cb - 46802 * cr + half) >> 16 << 16)),
-        cut(y + ((116130 * cb + half) >> 16 << 16)),
-    ]
+    let red = y + ((91881 * cr + half) >> 16);
+    let green = y + ((-22554 * cb - 46802 * cr + half) >> 16);
+    let blue = y + ((116130 * cb + half) >> 16);
+    let [red, green, blue] = [red, green, blue].map(|value| value.clamp(0, 255) as u32);
+    (red | green << 8 | blue << 16 | 255 << 24).to_le_bytes()
 }
 
 /// The samples of a color.
@@ -697,10 +709,7 @@ impl Plane {
         let stride = part.stride * 8;
         let mut samples = vec![0; stride * part.rows * 8];
         let blocks = std::mem::take(&mut part.blocks);
-        for (at, block) in blocks.iter().enumerate() {
-            let to = at / part.stride * 8 * stride + at % part.stride * 8;
-            transform(block, table, &mut samples[to..], stride);
-        }
+        transform(&blocks, table, &mut samples, stride);
         Plane { stride, samples }
     }
 
@@ -718,7 +727,7 @@ impl Plane {
         let is_mixed = is_whole_across && is_whole_down && width > 2;
         if is_mixed && (across, down) == (2, 1) {
             for (y, line) in out.chunks_exact_mut(to_width).enumerate() {
-                let sums = row(y).iter().map(|sample| i32::from(*sample));
+                let sums = row(y).iter().map(|sample| u16::from(*sample));
                 mix_across(&sums.collect::<Vec<_>>(), line, 1, (1, 2), 2);
             }
         } else if is_mixed && (across, down) == (2, 2) {
@@ -730,10 +739,16 @@ impl Plane {
                 } else {
                     (near + 1).min(height - 1)
                 };
-                for (sum, (near, far)) in sums.iter_mut().zip(row(near).iter().zip(row(far))) {
-                    *sum = i32::from(*near) * 3 + i32::from(*far);
-                }
-                mix_across(&sums, line, 4, (8, 7), 4);
+                wide(
+                    #[inline(always)]
+                    || {
+                        let pairs = row(near).iter().zip(row(far));
+                        for (sum, (near, far)) in sums.iter_mut().zip(pairs) {
+                            *sum = u16::from(*near) * 3 + u16::from(*far);
+                        }
+                        mix_across(&sums, line, 4, (8, 7), 4);
+                    },
+                );
             }
         } else if is_mixed && (across, down) == (1, 2) {
             for (y, line) in out.chunks_exact_mut(to_width).enumerate() {
@@ -764,94 +779,20 @@ impl Plane {
 /// `edge` is what the first and the last sum are multiplied with so that they
 /// weigh as much as the others, `bias` is added to left and right pixels before
 /// `shift` bits are cut off.
-fn mix_across(sums: &[i32], line: &mut [u8], edge: i32, bias: (i32, i32), shift: u32) {
+#[inline(always)]
+fn mix_across(sums: &[u16], line: &mut [u8], edge: u16, bias: (u16, u16), shift: u32) {
     let last = sums.len() - 1;
-    for (x, place) in line.iter_mut().enumerate() {
-        let at = (x / 2).min(last);
-        let own = sums[at];
-        let (other, bias) = if x % 2 == 0 {
-            (at.checked_sub(1), bias.0)
-        } else {
-            (Some(at + 1).filter(|at| *at <= last), bias.1)
-        };
-        *place = match other {
-            Some(other) => ((own * 3 + sums[other] + bias) >> shift) as u8,
-            None if edge == 1 => own as u8,
-            None => ((own * edge + bias) >> shift) as u8,
-        };
+    let alone = |sum: u16, bias: u16| match edge {
+        1 => sum as u8,
+        _ => ((sum * edge + bias) >> shift) as u8,
+    };
+    line[0] = alone(sums[0], bias.0);
+    let inner = line[1..].chunks_exact_mut(2).zip(sums.windows(2));
+    for (places, pair) in inner {
+        places[0] = ((pair[0] * 3 + pair[1] + bias.1) >> shift) as u8;
+        places[1] = ((pair[1] * 3 + pair[0] + bias.0) >> shift) as u8;
     }
-}
-
-/// Turns coefficients into eight rows of samples, with the arithmetic of the
-/// slow whole-number transform of libjpeg.
-fn transform(block: &[i16; 64], table: &[u16; 64], out: &mut [u8], stride: usize) {
-    let mut middle = [0i32; 64];
-    if block[1..].iter().all(|value| *value == 0) {
-        let value = i32::from(block[0]).wrapping_mul(i32::from(table[0]));
-        let sample = (((value << 2) + 16 >> 5) + 128).clamp(0, 255) as u8;
-        for y in 0..8 {
-            out[y * stride..y * stride + 8].fill(sample);
-        }
-        return;
+    if let Some(place) = line.get_mut(last * 2 + 1) {
+        *place = alone(sums[last], bias.1);
     }
-    for x in 0..8 {
-        let column: [i32; 8] = std::array::from_fn(|y| {
-            i32::from(block[y * 8 + x]).wrapping_mul(i32::from(table[y * 8 + x]))
-        });
-        if column[1..].iter().all(|value| *value == 0) {
-            for y in 0..8 {
-                middle[y * 8 + x] = column[0] << 2;
-            }
-            continue;
-        }
-        for (y, value) in waves(column, 11).into_iter().enumerate() {
-            middle[y * 8 + x] = value;
-        }
-    }
-    for y in 0..8 {
-        let row = std::array::from_fn(|x| middle[y * 8 + x]);
-        let samples = waves(row, 18);
-        for (place, value) in out[y * stride..y * stride + 8].iter_mut().zip(samples) {
-            *place = (value + 128).clamp(0, 255) as u8;
-        }
-    }
-}
-
-/// Adds up the waves of eight coefficients and cuts bits off the results.
-#[inline]
-fn waves(own: [i32; 8], shift: u32) -> [i32; 8] {
-    let mul = |a: i32, b: i32| a.wrapping_mul(b);
-    let shared = mul(own[2].wrapping_add(own[6]), 4433);
-    let two = shared.wrapping_add(mul(own[6], -15137));
-    let three = shared.wrapping_add(mul(own[2], 6270));
-    let zero = own[0].wrapping_add(own[4]) << 13;
-    let one = own[0].wrapping_sub(own[4]) << 13;
-    let even = [
-        zero.wrapping_add(three),
-        one.wrapping_add(two),
-        one.wrapping_sub(two),
-        zero.wrapping_sub(three),
-    ];
-    let (a, b, c, d) = (own[7], own[5], own[3], own[1]);
-    let (z1, z2) = (a.wrapping_add(d), b.wrapping_add(c));
-    let (z3, z4) = (a.wrapping_add(c), b.wrapping_add(d));
-    let z5 = mul(z3.wrapping_add(z4), 9633);
-    let (z1, z2) = (mul(z1, -7373), mul(z2, -20995));
-    let z3 = mul(z3, -16069).wrapping_add(z5);
-    let z4 = mul(z4, -3196).wrapping_add(z5);
-    let odd = [
-        mul(d, 12299).wrapping_add(z1).wrapping_add(z4),
-        mul(c, 25172).wrapping_add(z2).wrapping_add(z3),
-        mul(b, 16819).wrapping_add(z2).wrapping_add(z4),
-        mul(a, 2446).wrapping_add(z1).wrapping_add(z3),
-    ];
-    let half = 1 << (shift - 1);
-    std::array::from_fn(|at| {
-        let sum = if at < 4 {
-            even[at].wrapping_add(odd[at])
-        } else {
-            even[7 - at].wrapping_sub(odd[7 - at])
-        };
-        sum.wrapping_add(half) >> shift
-    })
 }

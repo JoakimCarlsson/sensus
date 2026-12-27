@@ -3,6 +3,7 @@
 use crate::surface::Surface;
 use crate::{Pixel, invert};
 use font::{Matrix, Point};
+use image::wide;
 use std::sync::Arc;
 
 /// What is beyond the ends of a gradient.
@@ -215,7 +216,10 @@ impl Shader {
             Shader::Color(color) => out.fill(*color),
             Shader::Nothing => out.fill([0; 4]),
             Shader::Gradient(gradient, map) => gradient.fill(map, x, y, out),
-            Shader::Tile(sampler) => sampler.fill(x, y, out),
+            Shader::Tile(sampler) => wide(
+                #[inline(always)]
+                || sampler.fill(x, y, out),
+            ),
         }
     }
 }
@@ -366,24 +370,33 @@ impl Sampler {
         let (step_x, step_y) = ((right - left) / width, (bottom - top) / height);
         let mut out = Surface::new(width as u32, height as u32);
         let source = &self.surface;
-        let columns = shares(left, step_x, width as usize, source.width as usize);
-        let rows = shares(top, step_y, height as usize, source.height as usize);
-        let mut lines = vec![[0.0f32; 4]; width as usize];
-        for (y, (first, weights)) in rows.iter().enumerate() {
-            lines.fill([0.0; 4]);
-            for (at, weight) in weights.iter().enumerate() {
-                let row = source.row((first + at) as u32);
-                for (sum, (from, shares)) in lines.iter_mut().zip(&columns) {
-                    for (pixel, share) in row[*from..].iter().zip(shares) {
-                        for (sum, value) in sum.iter_mut().zip(pixel) {
-                            *sum += f32::from(*value) * share * weight;
-                        }
-                    }
-                }
-            }
-            for (place, sum) in out.row_mut(y as u32).iter_mut().zip(&lines) {
-                *place = sum.map(|value| (value + 0.5) as u8);
-            }
+        let is_whole = [left, top].iter().all(|side| side.fract() == 0.0)
+            && right <= source.width as f32
+            && bottom <= source.height as f32
+            && left >= 0.0
+            && top >= 0.0
+            && step_x == (1 << across) as f32
+            && step_y == (1 << down) as f32
+            && across + down < 16;
+        if is_whole {
+            wide(
+                #[inline(always)]
+                || {
+                    halve(
+                        source,
+                        (left as usize, top as u32),
+                        (across, down),
+                        &mut out,
+                    )
+                },
+            );
+        } else {
+            let columns = shares(left, step_x, width as usize, source.width as usize);
+            let rows = shares(top, step_y, height as usize, source.height as usize);
+            wide(
+                #[inline(always)]
+                || gather(source, &columns, &rows, &mut out),
+            );
         }
         let into = Projection([
             1.0 / step_x,
@@ -402,11 +415,16 @@ impl Sampler {
     }
 
     /// Writes the colors of some pixels in a row.
+    #[inline(always)]
     fn fill(&self, x: i32, y: i32, out: &mut [Pixel]) {
         let own = &self.map.0;
         let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
         let start = [0, 3, 6].map(|row| own[row] * x + own[row + 1] * y + own[row + 2]);
         let is_flat = own[6] == 0.0 && own[7] == 0.0;
+        if is_flat && own[3] == 0.0 && self.is_smooth && self.repeats == (false, false) {
+            self.fill_level(start[0], start[1], own[0], out);
+            return;
+        }
         for (at, pixel) in out.iter_mut().enumerate() {
             let at = at as f32;
             let (mut x, mut y) = (start[0] + own[0] * at, start[1] + own[3] * at);
@@ -415,6 +433,48 @@ impl Sampler {
                 (x, y) = (x / far, y / far);
             }
             *pixel = self.color(x, y);
+        }
+    }
+
+    /// Writes the mixed colors of a row that follows a row of the picture.
+    #[inline(always)]
+    fn fill_level(&self, x: f32, y: f32, step: f32, out: &mut [Pixel]) {
+        let [left, top, right, bottom] = self.part;
+        if y < top - 0.5 || y >= bottom + 0.5 {
+            out.fill([0; 4]);
+            return;
+        }
+        let limits = |low: f32, high: f32, most: u32| {
+            let high = (high.ceil() as i32 - 1).min(most as i32 - 1);
+            ((low.floor() as i32).clamp(0, high.max(0)), high.max(0))
+        };
+        let (first, last) = limits(left, right, self.surface.width);
+        let (upper, lower) = limits(top, bottom, self.surface.height);
+        let line = (y - 0.5).floor();
+        let share_y = ((y - 0.5 - line) * 256.0) as u32;
+        let row = |y: i32| self.surface.row(y.clamp(upper, lower) as u32);
+        let (above, below) = (row(line as i32), row(line as i32 + 1));
+        for (at, pixel) in out.iter_mut().enumerate() {
+            let x = x + step * at as f32;
+            if x < left - 0.5 || x >= right + 0.5 {
+                *pixel = [0; 4];
+                continue;
+            }
+            let column = (x - 0.5).floor();
+            let share_x = ((x - 0.5 - column) * 256.0) as u32;
+            let one = (column as i32).clamp(first, last) as usize;
+            let two = (column as i32 + 1).clamp(first, last) as usize;
+            let mix = |row: &[Pixel]| -> [u32; 4] {
+                let (one, two) = (row[one], row[two]);
+                std::array::from_fn(|part| {
+                    u32::from(one[part]) * (256 - share_x) + u32::from(two[part]) * share_x
+                })
+            };
+            let (above, below) = (mix(above), mix(below));
+            *pixel = std::array::from_fn(|part| {
+                let sum = above[part] * (256 - share_y) + below[part] * share_y;
+                ((sum + (1 << 15)) >> 16) as u8
+            });
         }
     }
 
@@ -480,9 +540,63 @@ impl Sampler {
     }
 }
 
+/// Mixes squares of pixels whose sides are powers of two.
+#[inline(always)]
+fn halve(
+    source: &Surface,
+    (left, top): (usize, u32),
+    (across, down): (u32, u32),
+    out: &mut Surface,
+) {
+    let mut sums = vec![[0u32; 4]; out.width as usize];
+    let shift = across + down;
+    let half = (1 << shift) >> 1;
+    for y in 0..out.height {
+        sums.fill([half; 4]);
+        for line in 0..1 << down {
+            let row = &source.row(top + (y << down) + line)[left..];
+            for (sum, square) in sums.iter_mut().zip(row.chunks_exact(1 << across)) {
+                for pixel in square {
+                    for (sum, value) in sum.iter_mut().zip(pixel) {
+                        *sum += u32::from(*value);
+                    }
+                }
+            }
+        }
+        for (place, sum) in out.row_mut(y).iter_mut().zip(&sums) {
+            *place = sum.map(|sum| (sum >> shift) as u8);
+        }
+    }
+}
+
+/// The first pixel that a step covers and by how much it covers each.
+type Shares = (usize, Vec<f32>);
+
+/// Mixes pixels by how much they are covered.
+#[inline(always)]
+fn gather(source: &Surface, columns: &[Shares], rows: &[Shares], out: &mut Surface) {
+    let mut lines = vec![[0.0f32; 4]; columns.len()];
+    for (y, (first, weights)) in rows.iter().enumerate() {
+        lines.fill([0.0; 4]);
+        for (at, weight) in weights.iter().enumerate() {
+            let row = source.row((first + at) as u32);
+            for (sum, (from, shares)) in lines.iter_mut().zip(columns) {
+                for (pixel, share) in row[*from..].iter().zip(shares) {
+                    for (sum, value) in sum.iter_mut().zip(pixel) {
+                        *sum += f32::from(*value) * share * weight;
+                    }
+                }
+            }
+        }
+        for (place, sum) in out.row_mut(y as u32).iter_mut().zip(&lines) {
+            *place = sum.map(|value| (value + 0.5) as u8);
+        }
+    }
+}
+
 /// Returns for steps of a length which pixels each covers and by how much, all
 /// adding up to 1.
-fn shares(from: f32, step: f32, count: usize, limit: usize) -> Vec<(usize, Vec<f32>)> {
+fn shares(from: f32, step: f32, count: usize, limit: usize) -> Vec<Shares> {
     let share = |at: usize| {
         let start = from + step * at as f32;
         let end = (start + step).min(limit as f32);

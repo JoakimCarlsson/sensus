@@ -1,6 +1,6 @@
 //! PNG, also with several frames.
 
-use crate::{Bitmap, Broken, Budget, Frame, MOST_PIXELS, Picture, Pixel, over};
+use crate::{Bitmap, Broken, Budget, Frame, MOST_PIXELS, Picture, Pixel, over, wide};
 use std::sync::Arc;
 
 /// The first bytes of a file.
@@ -224,15 +224,16 @@ fn unfilter(filter: u8, row: &mut [u8], before: &[u8], unit: usize) {
 }
 
 /// Returns the neighbor that is nearest to what the three suggest.
+#[inline(always)]
 fn paeth(left: u8, above: u8, corner: u8) -> u8 {
-    let guess = i32::from(left) + i32::from(above) - i32::from(corner);
-    let far = |byte: u8| (guess - i32::from(byte)).abs();
-    if far(left) <= far(above) && far(left) <= far(corner) {
+    let (a, b, c) = (i16::from(left), i16::from(above), i16::from(corner));
+    let (to_left, to_above) = ((b - c).abs(), (a - c).abs());
+    let to_corner = (a + b - 2 * c).abs();
+    let other = if to_above <= to_corner { above } else { corner };
+    if to_left <= to_above.min(to_corner) {
         left
-    } else if far(above) <= far(corner) {
-        above
     } else {
-        corner
+        other
     }
 }
 
@@ -426,17 +427,22 @@ pub fn write_png(bitmap: &Bitmap) -> Vec<u8> {
             raw.resize(raw.len() + stride, 0);
             continue;
         }
-        let mut best = (u64::MAX, 0);
+        let mut best = u32::MAX;
         let from = raw.len();
         raw.resize(from + 1 + stride, 0);
         for filter in [0u8, 1, 2, 4] {
-            filter_row(filter, &row, &before, unit, &mut tried);
-            let cost = tried
-                .iter()
-                .map(|byte| u64::from((*byte as i8).unsigned_abs()))
-                .sum();
-            if cost < best.0 {
-                best = (cost, filter);
+            let cost = wide(
+                #[inline(always)]
+                || {
+                    filter_row(filter, &row, &before, unit, &mut tried);
+                    let sizes = tried
+                        .iter()
+                        .map(|byte| u32::from((*byte as i8).unsigned_abs()));
+                    sizes.sum::<u32>()
+                },
+            );
+            if cost < best {
+                best = cost;
                 raw[from] = filter;
                 raw[from + 1..].copy_from_slice(&tried);
             }
@@ -455,27 +461,28 @@ pub fn write_png(bitmap: &Bitmap) -> Vec<u8> {
 }
 
 /// Applies a filter to a row.
+#[inline(always)]
 fn filter_row(filter: u8, row: &[u8], before: &[u8], unit: usize, out: &mut [u8]) {
     match filter {
         1 => {
             out[..unit].copy_from_slice(&row[..unit]);
-            for at in unit..row.len() {
-                out[at] = row[at].wrapping_sub(row[at - unit]);
+            for ((place, own), left) in out[unit..].iter_mut().zip(&row[unit..]).zip(row) {
+                *place = own.wrapping_sub(*left);
             }
         }
         2 => {
-            for at in 0..row.len() {
-                out[at] = row[at].wrapping_sub(before[at]);
+            for ((place, own), above) in out.iter_mut().zip(row).zip(before) {
+                *place = own.wrapping_sub(*above);
             }
         }
         4 => {
-            for at in 0..row.len() {
-                let (left, corner) = if at >= unit {
-                    (row[at - unit], before[at - unit])
-                } else {
-                    (0, 0)
-                };
-                out[at] = row[at].wrapping_sub(paeth(left, before[at], corner));
+            for at in 0..unit {
+                out[at] = row[at].wrapping_sub(before[at]);
+            }
+            let near = row.iter().zip(&before[unit..]).zip(before);
+            let places = out[unit..].iter_mut().zip(&row[unit..]);
+            for ((place, own), ((left, above), corner)) in places.zip(near) {
+                *place = own.wrapping_sub(paeth(*left, *above, *corner));
             }
         }
         _ => out.copy_from_slice(row),
