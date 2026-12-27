@@ -73,10 +73,15 @@ fn meta(source: &str) -> Meta {
     }
 }
 
+/// A buffer another agent shares, its largest length and its number.
+type Shared = (Arc<Block>, Option<usize>, i32);
+/// Modules by path and type.
+type Modules = Rc<RefCell<HashMap<(PathBuf, String), gc::Gc<Module>>>>;
+
 /// What the agents of a test tell each other.
 struct Agents {
     /// Sends buffers to each agent.
-    buffers: Vec<Sender<(Arc<Block>, Option<usize>, i32)>>,
+    buffers: Vec<Sender<Shared>>,
     /// Takes reports.
     reports: Receiver<String>,
     /// Handed to new agents.
@@ -332,7 +337,7 @@ struct Loader {
     /// The folder with all tests.
     root: PathBuf,
     /// Modules by path and type.
-    known: Rc<RefCell<HashMap<(PathBuf, String), gc::Gc<Module>>>>,
+    known: Modules,
 }
 
 impl Loader {
