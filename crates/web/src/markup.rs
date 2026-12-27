@@ -56,6 +56,7 @@ fn parse(web: &Web, around: NodeRef, markup: &str, runs: bool) -> NodeRef {
             web.info(node).is_started.set(true);
         }
     }
+    web.load_pictures_in(fragment);
     fragment
 }
 

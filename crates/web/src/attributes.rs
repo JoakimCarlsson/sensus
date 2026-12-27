@@ -203,7 +203,7 @@ pub const CLASSES: &[Class] = &[
         &[call("autocomplete", |web, this, _| filling(web, this))],
     ),
     (
-        "HTMLInputElement HTMLImageElement",
+        "HTMLInputElement",
         &[
             call("width", |web, this, _| length(web, this, name::width)),
             call("height", |web, this, _| length(web, this, name::height)),

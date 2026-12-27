@@ -359,6 +359,9 @@ impl Web {
             new.indeterminate.set(old.indeterminate.get());
             new.is_started.set(old.is_started.get());
         }
+        if copy.is_html(dom::name::img) {
+            self.update_picture(copy);
+        }
         copy
     }
 

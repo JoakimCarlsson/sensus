@@ -26,11 +26,19 @@ impl Web {
                 event::note_body(self, node);
             }
             self.update_sheet(node);
+            let is_new = info(node).is_none_or(|info| info.picture.borrow().is_none());
+            if is_new && node.is_html(name::img) {
+                self.update_picture(node);
+            } else if let Some(parent) = node.parent()
+                && parent.is_html(Atom::new("picture"))
+            {
+                self.picture_moved(node, Some(parent));
+            }
         }
     }
 
     /// Follows an element that left a document.
-    pub fn element_disconnected(&self, node: NodeRef, _parent: NodeRef) {
+    pub fn element_disconnected(&self, node: NodeRef, parent: NodeRef) {
         if let Some(document) = crate::document::info(node.owner())
             && document.focused.get() == Some(node)
         {
@@ -40,6 +48,9 @@ impl Web {
             self.unload_frame(node);
         } else {
             self.update_sheet(node);
+            if parent.is_html(Atom::new("picture")) {
+                self.picture_moved(node, Some(parent));
+            }
         }
     }
 
@@ -86,8 +97,10 @@ impl Web {
             name::rel | name::href | name::disabled if node.is_html(name::link) => {
                 self.update_sheet(node);
             }
-            name::type_ if !node.is_html(name::input) => self.update_sheet(node),
-            name::media => {
+            name::type_ if node.is_html(name::link) || node.is_html(name::style) => {
+                self.update_sheet(node);
+            }
+            name::media if !node.is_html(name::source) => {
                 if let Some(owned) = crate::sheets::owned(node) {
                     *owned.sheet.media.borrow_mut() =
                         css::media::MediaList::parse(new.unwrap_or(""));
@@ -101,6 +114,21 @@ impl Web {
                 let top = crate::node::root(node);
                 self.slots_moved(top, node);
             }
+            name::src
+            | name::srcset
+            | name::sizes
+            | name::crossorigin
+            | name::referrerpolicy
+            | name::media
+            | name::type_
+                if node.is_html(name::img) || node.is_html(name::source) =>
+            {
+                let has_changed = old != new || local == name::src;
+                if has_changed {
+                    self.picture_moved(node, node.parent());
+                }
+            }
+            name::width | name::height if node.is_html(name::canvas) => self.canvas_resized(node),
             name::src | name::srcdoc if node.is_html(name::iframe) && is_connected(node) => {
                 self.load_frame(node);
             }

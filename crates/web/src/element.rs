@@ -308,6 +308,7 @@ impl Web {
                 self.info(node).is_started.set(true);
             }
         }
+        self.load_pictures_in(fragment);
         Ok(fragment)
     }
 

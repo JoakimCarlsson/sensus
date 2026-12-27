@@ -153,6 +153,10 @@ pub struct ElementInfo {
     pub holds_scripts: Cell<bool>,
     /// Whether a program chose the sheet among others.
     pub is_chosen: Cell<bool>,
+    /// The picture it shows.
+    pub picture: RefCell<Option<Box<crate::picture::Shown>>>,
+    /// What programs draw on.
+    pub canvas: RefCell<Option<Rc<crate::canvas::Canvas>>>,
     /// The declarations in the `style` attribute.
     pub style: RefCell<Option<Rc<LazyBlock>>>,
 }
@@ -174,6 +178,12 @@ unsafe impl Trace for ElementInfo {
         self.submission.trace(marker);
         self.files.trace(marker);
         self.sheet_object.trace(marker);
+        if let Some(picture) = &*self.picture.borrow() {
+            picture.trace(marker);
+        }
+        if let Some(canvas) = &*self.canvas.borrow() {
+            canvas.trace(marker);
+        }
     }
 }
 

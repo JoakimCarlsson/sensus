@@ -60,6 +60,8 @@ pub struct Scope {
     pub timeline: crate::timing::Timeline,
     /// The media queries it asked about.
     pub queries: RefCell<Vec<Obj>>,
+    /// Its fonts.
+    pub book: Rc<layout::Book>,
 }
 
 unsafe impl Trace for Scope {
@@ -365,6 +367,7 @@ impl Web {
                     callbacks: crate::frame::Callbacks::default(),
                     timeline: crate::timing::Timeline::default(),
                     queries: RefCell::default(),
+                    book: Rc::default(),
                 },
             };
             js::object::Object::with(self, Kind::Host, shape, platform)
@@ -404,6 +407,11 @@ impl Web {
     pub fn scope(&self) -> &Scope {
         self.scope_of(self.realm().global)
             .expect("the realm belongs to a window or worker")
+    }
+
+    /// Returns the fonts of the current global object.
+    pub fn book(&self) -> Rc<layout::Book> {
+        self.scope().book.clone()
     }
 
     /// Reports whether the current program can share memory with others.

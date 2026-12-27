@@ -11,8 +11,11 @@ dom = { workspace = true }
 encoding = { workspace = true }
 gc = { workspace = true }
 html = { workspace = true }
+image = { workspace = true }
 js = { workspace = true }
 json = { workspace = true }
+layout = { workspace = true }
+paint = { workspace = true }
 regex = { workspace = true }
 ring = { workspace = true }
 time = { workspace = true }

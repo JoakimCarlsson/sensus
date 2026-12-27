@@ -100,6 +100,8 @@ pub struct DocumentInfo {
     pub fallback: RefCell<Option<Url>>,
     /// The styles of its elements.
     pub looks: RefCell<Option<Rc<Looks>>>,
+    /// Pictures that were loaded for it.
+    pub album: crate::picture::Album,
     /// How many style sheets scripts wait for.
     pub sheets_waiting: Cell<u32>,
     /// The script that waits for them, if it needs nothing else.
@@ -113,6 +115,7 @@ unsafe impl Trace for DocumentInfo {
         self.focused.get().trace(marker);
         self.target.get().trace(marker);
         self.held_script.trace(marker);
+        self.album.trace(marker);
         if let Some(parser) = &*self.parser.borrow() {
             parser.trace(marker);
         }
@@ -183,6 +186,7 @@ impl Web {
             status: Cell::new(200),
             fallback: RefCell::default(),
             looks: RefCell::default(),
+            album: crate::picture::Album::default(),
             sheets_waiting: Cell::new(0),
             held_script: Cell::new(None),
         };

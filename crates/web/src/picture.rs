@@ -1,0 +1,776 @@
+//! Pictures of elements: which one is shown, loading it and what programs see
+//! of it.
+
+use crate::bind::{Class, call};
+use crate::event;
+use crate::fetching::{Outcome, Tainting, is_policy};
+use crate::form::attribute;
+use crate::reflect::parse_integer;
+use crate::web::Web;
+use css::media::{Device, MediaList};
+use css::style::{Basis, FontSizes};
+use css::{Property, Value as CssValue};
+use dom::{Atom, NodeRef, Tree, name};
+use gc::{AnyGc, Gc, Marker, Trace};
+use js::object::Obj;
+use js::value::{Result, Value};
+use paint::Surface;
+use std::cell::{OnceCell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
+
+/// A picture that was loaded.
+pub struct Loaded {
+    /// How wide it is in its own pixels.
+    pub width: u32,
+    /// How high it is.
+    pub height: u32,
+    /// Whether programs may look at its pixels.
+    pub is_clean: bool,
+    /// The document of one that is made of shapes.
+    pub vector: Option<NodeRef>,
+    /// Its source.
+    bytes: Vec<u8>,
+    /// Its first frame, once somebody needed it.
+    surface: OnceCell<Option<Arc<Surface>>>,
+}
+
+unsafe impl Trace for Loaded {
+    fn trace(&self, marker: &mut Marker) {
+        self.vector.trace(marker);
+    }
+}
+
+impl Loaded {
+    /// Reads a picture, but not its pixels yet. Returns nothing if it is none.
+    pub fn new(bytes: Vec<u8>, is_clean: bool) -> Option<Loaded> {
+        let (width, height) = image::measure(&bytes).ok()?;
+        Some(Loaded {
+            width,
+            height,
+            is_clean,
+            vector: None,
+            bytes,
+            surface: OnceCell::new(),
+        })
+    }
+
+    /// Returns the pixels.
+    pub fn surface(&self) -> Option<Arc<Surface>> {
+        let read = || {
+            let mut picture = image::read(&self.bytes).ok()?;
+            picture.turn();
+            Some(Arc::new(Surface::from_bitmap(picture.first())))
+        };
+        self.surface.get_or_init(read).clone()
+    }
+}
+
+/// How far the picture of an element is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Progress {
+    /// There is none.
+    #[default]
+    Missing,
+    /// It is there.
+    Complete,
+    /// It cannot be shown.
+    Broken,
+}
+
+/// The picture of an element.
+#[derive(Default)]
+pub struct Shown {
+    /// The picture.
+    pub loaded: Option<Rc<Loaded>>,
+    /// How far it is.
+    pub progress: Progress,
+    /// Its address.
+    pub url: String,
+    /// How many of its pixels are as wide as one of the page.
+    pub density: f64,
+    /// Whether another one is being chosen or loaded.
+    pub is_pending: bool,
+    /// Whether the document waits for it.
+    holds: bool,
+    /// Promises that wait for it.
+    waits: Vec<Obj>,
+}
+
+unsafe impl Trace for Shown {
+    fn trace(&self, marker: &mut Marker) {
+        if let Some(loaded) = &self.loaded {
+            loaded.trace(marker);
+        }
+        self.waits.trace(marker);
+    }
+}
+
+impl Shown {
+    /// Returns the size in pixels of the page.
+    pub fn size(&self) -> Option<(f64, f64)> {
+        let loaded = self.loaded.as_ref()?;
+        let density = if self.density > 0.0 {
+            self.density
+        } else {
+            1.0
+        };
+        Some((
+            f64::from(loaded.width) / density,
+            f64::from(loaded.height) / density,
+        ))
+    }
+}
+
+/// Pictures of a document by their address and how they were asked for.
+#[derive(Default)]
+pub struct Album(RefCell<Vec<(String, Rc<Loaded>)>>);
+
+unsafe impl Trace for Album {
+    fn trace(&self, marker: &mut Marker) {
+        for (_, loaded) in &*self.0.borrow() {
+            loaded.trace(marker);
+        }
+    }
+}
+
+impl Album {
+    /// Returns a picture.
+    fn find(&self, key: &str) -> Option<Rc<Loaded>> {
+        let list = self.0.borrow();
+        let found = list.iter().find(|(known, _)| known == key);
+        found.map(|(_, loaded)| loaded.clone())
+    }
+
+    /// Adds a picture.
+    fn add(&self, key: String, loaded: Rc<Loaded>) {
+        let mut list = self.0.borrow_mut();
+        list.retain(|(known, _)| *known != key);
+        list.push((key, loaded));
+    }
+}
+
+/// A picture that is offered.
+#[derive(Clone, PartialEq, Debug)]
+struct Offer {
+    /// Its address as it was written.
+    url: String,
+    /// How wide it is.
+    width: Option<f64>,
+    /// How many of its pixels are as wide as one of the page.
+    density: Option<f64>,
+}
+
+/// Reports whether a character is a space of HTML.
+fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\x0c' | '\r')
+}
+
+/// Reads what is said about a picture after its address. Returns nothing if it
+/// is wrong.
+fn read_descriptors(url: String, words: &[String]) -> Option<Offer> {
+    let mut offer = Offer {
+        url,
+        width: None,
+        density: None,
+    };
+    let mut height = None;
+    for word in words {
+        let last = word.chars().next_back()?;
+        let number = &word[..word.len() - last.len_utf8()];
+        let whole = || {
+            let is_plain = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
+            is_plain.then(|| number.parse::<f64>().ok()).flatten()
+        };
+        match last {
+            'w' if offer.width.is_none() && offer.density.is_none() => {
+                offer.width = Some(whole().filter(|width| *width > 0.0)?);
+            }
+            'h' if height.is_none() && offer.density.is_none() => {
+                height = Some(whole().filter(|height| *height > 0.0)?);
+            }
+            'x' if offer.width.is_none() && offer.density.is_none() && height.is_none() => {
+                let is_plain = number
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || b"+-.eE".contains(&byte));
+                let is_odd = number.starts_with('+') || number.ends_with('.');
+                let value = number.parse::<f64>().ok().filter(|_| is_plain && !is_odd)?;
+                offer.density = Some(value).filter(|value| *value >= 0.0 && value.is_finite());
+                offer.density?;
+            }
+            _ => return None,
+        }
+    }
+    (height.is_none() || offer.width.is_some()).then_some(offer)
+}
+
+/// Reads the attribute `srcset`.
+fn read_offers(text: &str) -> Vec<Offer> {
+    let mut offers = Vec::new();
+    let mut rest = text;
+    loop {
+        rest = rest.trim_start_matches(|c| is_space(c) || c == ',');
+        if rest.is_empty() {
+            return offers;
+        }
+        let end = rest.find(is_space).unwrap_or(rest.len());
+        let (url, after) = rest.split_at(end);
+        rest = after;
+        let trimmed = url.trim_end_matches(',');
+        let mut words: Vec<String> = Vec::new();
+        if trimmed.len() == url.len() {
+            let mut word = String::new();
+            let mut depth = 0;
+            let mut end = rest.len();
+            for (at, c) in rest.char_indices() {
+                match c {
+                    '(' => depth = 1,
+                    ')' => depth = 0,
+                    ',' if depth == 0 => {
+                        end = at;
+                        break;
+                    }
+                    _ if is_space(c) && depth == 0 => {
+                        if !word.is_empty() {
+                            words.push(std::mem::take(&mut word));
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                word.push(c);
+            }
+            if !word.is_empty() {
+                words.push(word);
+            }
+            rest = &rest[end..];
+        }
+        offers.extend(read_descriptors(trimmed.to_owned(), &words));
+    }
+}
+
+/// Splits text at commas that are not inside of brackets.
+fn split_commas(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut depth, mut start) = (0i32, 0);
+    for (at, c) in text.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(&text[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+/// Works out a length that depends on nothing but the device.
+fn length(text: &str, device: &Device) -> Option<f64> {
+    let value = css::parse::parse_longhand(Property::WIDTH, text)?;
+    if value.word().is_some() || value.has_percent() || value.as_function().is_some() {
+        return None;
+    }
+    let fonts = FontSizes::guess(16.0);
+    let basis = Basis {
+        font_size: 16.0,
+        font: fonts,
+        line_height: fonts.line,
+        root_size: 16.0,
+        root_font: fonts,
+        root_line: fonts.line,
+        container: (device.width, device.height),
+        device,
+        is_dark: false,
+        is_vertical: false,
+    };
+    let value: CssValue = css::style::compute(Property::WIDTH, &value, &basis);
+    value.resolve(0.0).filter(|size| *size >= 0.0)
+}
+
+/// Reads the attribute `sizes`: how wide the picture will be.
+fn read_sizes(text: &str, device: &Device) -> f64 {
+    for part in split_commas(text) {
+        let part = part.trim_matches(is_space);
+        if part.is_empty() {
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut start = 0;
+        for (at, c) in part.char_indices().rev() {
+            match c {
+                ')' => depth += 1,
+                '(' => depth -= 1,
+                _ if is_space(c) && depth == 0 => {
+                    start = at + 1;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let (condition, size) = part.split_at(start);
+        let Some(size) = length(size, device) else {
+            continue;
+        };
+        let condition = condition.trim_matches(is_space);
+        if condition.is_empty() || MediaList::parse(condition).matches(device) {
+            return size;
+        }
+    }
+    device.width
+}
+
+/// Returns whether pictures of a type can be shown.
+fn is_shown_type(kind: &str) -> bool {
+    let kind = kind.split(';').next().unwrap_or("").trim();
+    const KNOWN: [&str; 9] = [
+        "image/png",
+        "image/apng",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "image/bmp",
+        "image/x-icon",
+        "image/vnd.microsoft.icon",
+        "image/svg+xml",
+    ];
+    KNOWN.iter().any(|known| kind.eq_ignore_ascii_case(known))
+}
+
+/// Returns the best of several pictures with its density.
+fn pick(
+    mut offers: Vec<Offer>,
+    src: Option<String>,
+    size: f64,
+    ratio: f64,
+) -> Option<(String, f64)> {
+    let has_widths = offers.iter().any(|offer| offer.width.is_some());
+    let has_one = offers
+        .iter()
+        .any(|offer| offer.width.is_none() && offer.density.is_none_or(|density| density == 1.0));
+    if let Some(url) = src.filter(|src| !src.is_empty())
+        && !has_widths
+        && !has_one
+    {
+        offers.push(Offer {
+            url,
+            width: None,
+            density: None,
+        });
+    }
+    let density = |offer: &Offer| match (offer.density, offer.width) {
+        (Some(density), _) => density,
+        (None, Some(width)) if size > 0.0 => width / size,
+        (None, Some(_)) => f64::INFINITY,
+        (None, None) => 1.0,
+    };
+    let mut best: Option<(&Offer, f64)> = None;
+    for offer in &offers {
+        let own = density(offer);
+        let is_better = best.is_none_or(|(_, known)| {
+            if known >= ratio {
+                own >= ratio && own < known
+            } else {
+                own > known
+            }
+        });
+        if is_better {
+            best = Some((offer, own));
+        }
+    }
+    best.map(|(offer, density)| (offer.url.clone(), density))
+}
+
+/// Returns the `picture` around an element.
+fn picture_around(node: NodeRef) -> Option<NodeRef> {
+    node.parent()
+        .filter(|parent| parent.is_html(Atom::new("picture")))
+}
+
+impl Web {
+    /// Returns the address of the picture an element shows and its density.
+    fn choose_picture(&self, node: NodeRef) -> Option<(String, f64)> {
+        let device = self.device_for(self.global_for(node.owner()));
+        let read = |from: NodeRef, src: Option<String>| {
+            let offers = read_offers(&attribute(from, name::srcset).unwrap_or_default());
+            let sizes = attribute(from, name::sizes).unwrap_or_default();
+            pick(offers, src, read_sizes(&sizes, &device), device.ratio)
+        };
+        if let Some(parent) = picture_around(node) {
+            let before = parent.children().take_while(|child| *child != node);
+            for source in before.filter(|child| child.is_html(name::source)) {
+                if attribute(source, name::srcset).is_none() {
+                    continue;
+                }
+                let media = attribute(source, name::media).unwrap_or_default();
+                if !MediaList::parse(&media).matches(&device) {
+                    continue;
+                }
+                let kind = attribute(source, name::type_).unwrap_or_default();
+                if !kind.is_empty() && !is_shown_type(&kind) {
+                    continue;
+                }
+                if let Some(found) = read(source, None) {
+                    return Some(found);
+                }
+            }
+        }
+        read(node, attribute(node, name::src))
+    }
+
+    /// Changes what is known about the picture of an element.
+    fn with_shown<R>(&self, node: NodeRef, change: impl FnOnce(&mut Shown) -> R) -> R {
+        let own = self.info(node);
+        let mut shown = own.picture.borrow_mut();
+        change(shown.get_or_insert_default())
+    }
+
+    /// Lets the document go on that waits for the picture of an element.
+    fn release_picture(&self, node: NodeRef, document: NodeRef) {
+        if self.with_shown(node, |shown| std::mem::take(&mut shown.holds)) {
+            self.release_load(document);
+        }
+    }
+
+    /// Chooses the picture of an element anew and loads it.
+    pub fn update_picture(&self, node: NodeRef) {
+        let document = node.owner();
+        let Some(global) = self.global_for(document) else {
+            return;
+        };
+        let own = self.info(node);
+        let ticket = own.ticket.get() + 1;
+        own.ticket.set(ticket);
+        let src = attribute(node, name::src).unwrap_or_default();
+        let has_offers = attribute(node, name::srcset).is_some() || picture_around(node).is_some();
+        if !src.is_empty()
+            && !has_offers
+            && let Some(url) = self.resolve_url(document, &src)
+        {
+            let info = crate::document::info(document).expect("it has a window");
+            let found = info.album.find(&self.picture_key(node, &url.to_string()));
+            if let Some(loaded) = found {
+                self.with_shown(node, |shown| {
+                    shown.loaded = Some(loaded);
+                    shown.progress = Progress::Complete;
+                    shown.url = url.to_string();
+                    shown.density = 1.0;
+                    shown.is_pending = false;
+                });
+                self.picture_changed(node);
+                self.settle_waits(node, true);
+                self.tell_picture(node, document, "load");
+                return;
+            }
+        }
+        let is_lazy = attribute(node, name::loading)
+            .is_some_and(|loading| loading.eq_ignore_ascii_case("lazy"));
+        let is_new = self.with_shown(node, |shown| {
+            shown.is_pending = true;
+            !std::mem::replace(&mut shown.holds, !is_lazy) && !is_lazy
+        });
+        if is_new {
+            self.hold_load(document);
+        }
+        let realm = self.realm_of_window(global);
+        self.in_realm(realm, || {
+            self.queue_microtask(
+                |vm, args| {
+                    let web = Web::of(vm);
+                    let node = web.as_node(args.capture(0)).expect("it is an element");
+                    let ticket = args.capture(1).as_number().unwrap_or(0.0) as u32;
+                    if web.info(node).ticket.get() == ticket {
+                        web.load_picture(node, ticket);
+                    }
+                    Ok(Value::UNDEFINED)
+                },
+                vec![self.wrap(node), ticket.into()],
+            );
+        });
+    }
+
+    /// Returns what pictures an element asks for are kept under.
+    fn picture_key(&self, node: NodeRef, url: &str) -> String {
+        match attribute(node, name::crossorigin) {
+            None => url.to_owned(),
+            Some(mode) if mode.eq_ignore_ascii_case("use-credentials") => format!("2 {url}"),
+            Some(_) => format!("1 {url}"),
+        }
+    }
+
+    /// Notes that an element shows no picture and says so.
+    fn fail_picture(&self, node: NodeRef, progress: Progress, url: String, tells: bool) {
+        self.with_shown(node, |shown| {
+            shown.loaded = None;
+            shown.progress = progress;
+            shown.url = url;
+            shown.is_pending = false;
+        });
+        self.picture_changed(node);
+        self.settle_waits(node, false);
+        if tells {
+            self.tell_picture(node, node.owner(), "error");
+        } else {
+            self.release_picture(node, node.owner());
+        }
+    }
+
+    /// Fires an event at an element in a task and lets its document go on.
+    fn tell_picture(&self, node: NodeRef, document: NodeRef, kind: &'static str) {
+        let held: Vec<AnyGc> = vec![node.erase(), document.erase()];
+        self.queue_task(held, move |web, held| {
+            let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
+            let document: NodeRef = unsafe { Gc::from_ptr(held[1].as_ptr().cast()) };
+            event::fire_at(web, node, kind, 0);
+            web.release_picture(node, document);
+        });
+    }
+
+    /// Loads the picture of an element.
+    fn load_picture(&self, node: NodeRef, ticket: u32) {
+        let document = node.owner();
+        let Some((text, density)) = self.choose_picture(node) else {
+            let has_any = attribute(node, name::src).is_some()
+                || attribute(node, name::srcset).is_some()
+                || picture_around(node).is_some();
+            return self.fail_picture(node, Progress::Missing, String::new(), has_any);
+        };
+        let Some(url) = self.resolve_url(document, &text) else {
+            return self.fail_picture(node, Progress::Broken, text, true);
+        };
+        let shared = attribute(node, name::crossorigin);
+        let mut request = self
+            .request(document, url.clone(), "image")
+            .shared_with(shared.as_deref());
+        let policy = attribute(node, name::referrerpolicy).unwrap_or_default();
+        let policy = policy.to_ascii_lowercase();
+        if is_policy(&policy) {
+            request.policy = policy;
+        }
+        let key = self.picture_key(node, &url.to_string());
+        self.with_shown(node, |shown| {
+            if shown.progress != Progress::Complete {
+                shown.url = url.to_string();
+            }
+        });
+        let held = vec![node.erase(), document.erase()];
+        self.fetch(request, held, move |web, held, outcome| {
+            let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
+            let document: NodeRef = unsafe { Gc::from_ptr(held[1].as_ptr().cast()) };
+            let loaded = web.read_picture(outcome).map(Rc::new);
+            if let (Some(loaded), Some(info)) = (&loaded, crate::document::info(document)) {
+                info.album.add(key, loaded.clone());
+            }
+            if web.info(node).ticket.get() != ticket {
+                return;
+            }
+            let Some(loaded) = loaded else {
+                return web.fail_picture(node, Progress::Broken, url.to_string(), true);
+            };
+            web.with_shown(node, |shown| {
+                shown.loaded = Some(loaded);
+                shown.progress = Progress::Complete;
+                shown.url = url.to_string();
+                shown.density = density;
+                shown.is_pending = false;
+            });
+            web.picture_changed(node);
+            web.settle_waits(node, true);
+            event::fire_at(web, node, "load", 0);
+            web.release_picture(node, document);
+        });
+    }
+
+    /// Notes that an element has to be drawn anew.
+    fn picture_changed(&self, node: NodeRef) {
+        node.touch();
+    }
+
+    /// Reads a picture that was loaded.
+    pub fn read_picture(&self, outcome: Outcome) -> Option<Loaded> {
+        let response = outcome.ok()?;
+        let is_clean = response.tainting != Tainting::Opaque;
+        let kind = response.mime().map(|mime| mime.essence);
+        if kind.as_deref() == Some("image/svg+xml") {
+            return self.read_vector(&response.body, is_clean);
+        }
+        Loaded::new(response.body, is_clean)
+    }
+
+    /// Reads a picture made of shapes.
+    fn read_vector(&self, source: &[u8], is_clean: bool) -> Option<Loaded> {
+        let text = String::from_utf8_lossy(source);
+        let document = crate::xml::parse_quietly(self, &text)?;
+        let mut elements = document.children();
+        let root = elements.find(|node| node.as_element().is_some())?;
+        let element = root.as_element()?;
+        if element.namespace != dom::Namespace::Svg || element.local.as_str() != "svg" {
+            return None;
+        }
+        let device = Device::default();
+        let side = |local: &str| {
+            let value = attribute(root, Atom::new(local))?;
+            let number = value.trim().parse::<f64>().ok();
+            number.or_else(|| length(&value, &device))
+        };
+        let view = attribute(root, Atom::new("viewBox")).and_then(|view| {
+            let parts = view.split(|c| is_space(c) || c == ',');
+            let numbers = parts.filter(|part| !part.is_empty());
+            let numbers: Vec<f64> = numbers.filter_map(|part| part.parse().ok()).collect();
+            <[f64; 4]>::try_from(numbers).ok()
+        });
+        let view = view.filter(|view| view[2] > 0.0 && view[3] > 0.0);
+        let (width, height) = match (side("width"), side("height"), view) {
+            (Some(width), Some(height), _) => (width, height),
+            (Some(width), None, Some(view)) => (width, width * view[3] / view[2]),
+            (None, Some(height), Some(view)) => (height * view[2] / view[3], height),
+            (width, height, Some(view)) => {
+                let width = width.unwrap_or(300.0);
+                (width, height.unwrap_or(width * view[3] / view[2]))
+            }
+            (width, height, None) => (width.unwrap_or(300.0), height.unwrap_or(150.0)),
+        };
+        Some(Loaded {
+            width: width.round() as u32,
+            height: height.round() as u32,
+            is_clean,
+            vector: Some(document),
+            bytes: Vec::new(),
+            surface: OnceCell::new(),
+        })
+    }
+
+    /// Answers the promises that wait for the picture of an element.
+    fn settle_waits(&self, node: NodeRef, is_there: bool) {
+        let waits = self.with_shown(node, |shown| std::mem::take(&mut shown.waits));
+        if waits.is_empty() {
+            return;
+        }
+        let waits = gc::List::from_vec(&self.heap, waits);
+        self.in_realm(self.realm_for(node), || {
+            for promise in waits.iter() {
+                if is_there {
+                    self.resolve_promise(*promise, Value::UNDEFINED);
+                } else {
+                    let error = self.broken_picture();
+                    self.reject_promise(*promise, error);
+                }
+            }
+        });
+    }
+
+    /// Returns the error about a picture that cannot be shown.
+    fn broken_picture(&self) -> Value {
+        let _ = self.fail_dom("EncodingError", "The source image cannot be decoded.");
+        self.take_exception()
+    }
+
+    /// Follows markup that was turned into nodes: loads its pictures.
+    pub fn load_pictures_in(&self, top: NodeRef) {
+        if self.global_for(top.owner()).is_none() {
+            return;
+        }
+        let pictures = top.descendants().filter(|node| node.is_html(name::img));
+        for node in self.hold(pictures.collect()).iter() {
+            self.update_picture(*node);
+        }
+    }
+
+    /// Follows an element that came into or left a `picture`, or changed there.
+    pub fn picture_moved(&self, node: NodeRef, parent: Option<NodeRef>) {
+        if node.is_html(name::img) {
+            self.update_picture(node);
+        } else if node.is_html(name::source)
+            && let Some(parent) = parent.filter(|parent| parent.is_html(Atom::new("picture")))
+        {
+            let images = parent.children().filter(|child| child.is_html(name::img));
+            for image in self.hold(images.collect()).iter() {
+                self.update_picture(*image);
+            }
+        }
+    }
+}
+
+/// Calls a function with the picture of an element, if one was asked for.
+pub fn with_picture<R>(node: NodeRef, read: impl FnOnce(&Shown) -> R) -> Option<R> {
+    let info = crate::info::info(node)?;
+    let shown = info.picture.borrow();
+    shown.as_deref().map(read)
+}
+
+/// Returns a side of an element as programs see it.
+fn side(web: &Web, this: Obj, local: Atom, pick: fn((f64, f64)) -> f64) -> Result {
+    let node = web.node(this);
+    let own = attribute(node, local).and_then(|value| parse_integer(&value));
+    if let Some(own) = own.filter(|own| (0..=i64::from(i32::MAX)).contains(own)) {
+        return Ok((own as u32).into());
+    }
+    natural(web, this, pick)
+}
+
+/// Returns a side of the picture itself.
+fn natural(web: &Web, this: Obj, pick: fn((f64, f64)) -> f64) -> Result {
+    let size = with_picture(web.node(this), Shown::size).flatten();
+    Ok((size.map_or(0.0, pick).round() as u32).into())
+}
+
+/// Reports whether nothing about the picture of an element is open.
+fn is_complete(node: NodeRef) -> bool {
+    let src = attribute(node, name::src);
+    let has_offers = attribute(node, name::srcset).is_some();
+    if !has_offers && src.is_none_or(|src| src.is_empty()) {
+        return true;
+    }
+    with_picture(node, |shown| {
+        !shown.is_pending && shown.progress != Progress::Missing
+    })
+    .unwrap_or(false)
+}
+
+/// Returns a promise that waits for the picture.
+fn decode(web: &Web, this: Obj, _: &[Value]) -> Result {
+    let node = web.node(this);
+    let promise = web.new_promise();
+    let (is_pending, is_there) = with_picture(node, |shown| {
+        (shown.is_pending, shown.progress == Progress::Complete)
+    })
+    .unwrap_or_default();
+    if is_pending {
+        web.with_shown(node, |shown| shown.waits.push(promise));
+    } else if is_there {
+        web.resolve_promise(promise, Value::UNDEFINED);
+    } else {
+        web.reject_promise(promise, web.broken_picture());
+    }
+    Ok(promise.into())
+}
+
+/// The members.
+pub const CLASSES: &[Class] = &[(
+    "HTMLImageElement",
+    &[
+        call("width", |web, this, _| {
+            side(web, this, name::width, |size| size.0)
+        }),
+        call("height", |web, this, _| {
+            side(web, this, name::height, |size| size.1)
+        }),
+        call("naturalWidth", |web, this, _| {
+            natural(web, this, |size| size.0)
+        }),
+        call("naturalHeight", |web, this, _| {
+            natural(web, this, |size| size.1)
+        }),
+        call("complete", |web, this, _| {
+            Ok(is_complete(web.node(this)).into())
+        }),
+        call("currentSrc", |web, this, _| {
+            let url = with_picture(web.node(this), |shown| shown.url.clone());
+            Ok(web.text(&url.unwrap_or_default()))
+        }),
+        call("decode", decode),
+    ],
+)];

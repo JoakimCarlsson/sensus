@@ -6,6 +6,7 @@ pub mod activation;
 pub mod address;
 pub mod attributes;
 pub mod bind;
+pub mod canvas;
 pub mod clone;
 pub mod coding;
 pub mod collection;
@@ -15,6 +16,7 @@ pub mod cssom;
 pub mod custom;
 pub mod dialog;
 pub mod document;
+pub mod drawing;
 pub mod element;
 pub mod error;
 pub mod event;
@@ -40,6 +42,9 @@ pub mod node;
 pub mod object;
 pub mod observer;
 pub mod origin;
+pub mod pen;
+pub mod picture;
+pub mod pixels;
 pub mod port;
 pub mod random;
 pub mod range;
@@ -104,6 +109,11 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     observer::CLASSES,
     range::CLASSES,
     geometry::CLASSES,
+    picture::CLASSES,
+    pixels::CLASSES,
+    canvas::CLASSES,
+    drawing::CLASSES,
+    pen::CLASSES,
     abort::CLASSES,
     worker::CLASSES,
     port::CLASSES,

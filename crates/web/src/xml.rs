@@ -584,6 +584,17 @@ pub fn parse_document(web: &Web, document: NodeRef, source: &str) -> bool {
     false
 }
 
+/// Reads a document nobody sees. Returns nothing if its source is not well
+/// formed.
+pub fn parse_quietly(web: &Web, source: &str) -> Option<NodeRef> {
+    let url = crate::document::blank();
+    let document = web.new_document(dom::Mode::Xml, url, "image/svg+xml");
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let mut reader = Reader::new(web, document, source);
+    let result = web.heap.pause(|| reader.content(document));
+    result.is_ok().then_some(document)
+}
+
 /// Shows in a document what is wrong with its source.
 fn show_problem(web: &Web, document: NodeRef, source: &str, problem: Problem) {
     let Problem(at, message) = problem;
