@@ -194,6 +194,13 @@ impl Style {
         }
     }
 
+    /// Returns the address of the group a property is in. Styles whose groups
+    /// have the same address have the same values there.
+    pub fn address(&self, property: Property) -> usize {
+        let (group, _) = property.place();
+        Rc::as_ptr(&self.groups[group]).cast::<Value>() as usize
+    }
+
     /// Returns the values an element starts with: those of its parent for
     /// inherited properties and the initial ones for others.
     pub fn child_of(parent: &Style) -> Style {

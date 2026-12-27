@@ -345,6 +345,15 @@ impl Font {
         shaping.finish()
     }
 
+    /// Reports whether the font has a feature that replaces glyphs, for any
+    /// script.
+    pub fn has_feature(&self, tag: &[u8; 4]) -> bool {
+        let gsub = self.face.gsub();
+        let list = linked(gsub, 6).unwrap_or(&[]);
+        !gsub.is_empty()
+            && (0..index_at(list, 0)).any(|at| u32_at(list, 2 + at * 6).to_be_bytes() == *tag)
+    }
+
     /// Returns the glyph of a character, or 0 if there is none.
     pub fn glyph(&self, c: char) -> u16 {
         self.face.glyph(c)

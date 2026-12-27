@@ -117,6 +117,17 @@ name = "json"
 version = "0.1.0"
 
 [[package]]
+name = "layout"
+version = "0.1.0"
+dependencies = [
+ "css",
+ "dom",
+ "font",
+ "paint",
+ "unicode",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -277,8 +288,11 @@ dependencies = [
  "encoding",
  "gc",
  "html",
+ "image",
  "js",
  "json",
+ "layout",
+ "paint",
  "regex",
  "ring",
  "time",

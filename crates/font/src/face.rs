@@ -175,6 +175,24 @@ impl Face {
         Ok(face)
     }
 
+    /// Returns a font without glyphs, for systems that have none.
+    pub fn nothing() -> Face {
+        Face {
+            data: Arc::new(Data::Owned(Vec::new())),
+            tables: Tables::default(),
+            units: 1000.0,
+            glyphs: 0,
+            widths: 0,
+            heights: 0,
+            has_long_offsets: false,
+            map: (0, 0),
+            is_symbol: false,
+            variants: None,
+            axes: Vec::new(),
+            outlines: None,
+        }
+    }
+
     /// Finds the best map of characters.
     fn find_map(&mut self) {
         let mut best = 0;

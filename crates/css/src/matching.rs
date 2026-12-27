@@ -508,7 +508,7 @@ fn compare(comparison: Comparison, value: &str, wanted: &str, ignore: bool) -> b
 }
 
 /// Returns the language of an element, empty if unknown.
-fn language(node: NodeRef) -> String {
+pub fn language(node: NodeRef) -> String {
     for node in inclusive_ancestors(node) {
         let Some(element) = node.as_element() else {
             continue;

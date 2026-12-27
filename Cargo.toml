@@ -16,6 +16,7 @@ extract = { path = "crates/extract" }
 gc = { path = "crates/gc" }
 html = { path = "crates/html" }
 image = { path = "crates/image" }
+layout = { path = "crates/layout" }
 js = { path = "crates/js" }
 json = { path = "crates/json" }
 net = { path = "crates/net" }

@@ -26,7 +26,7 @@ pub mod transform;
 pub mod value;
 mod word;
 
-pub use matching::{Environment, Matcher, Plain, is_disabled, is_right_to_left};
+pub use matching::{Environment, Matcher, Plain, is_disabled, is_right_to_left, language};
 pub use property::{Flow, Property};
 pub use selector::{
     AttributeTest, CaseRule, Combinator, Comparison, Compound, Name, NamespaceRule, Namespaces,
