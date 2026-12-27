@@ -2,10 +2,12 @@
 
 pub mod agent;
 pub mod browser;
+pub mod capture;
 pub mod certificate;
 pub mod cookies;
 pub mod emulation;
 pub mod frames;
+pub mod hands;
 pub mod message;
 pub mod nodes;
 pub mod remote;

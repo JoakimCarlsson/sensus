@@ -146,6 +146,10 @@ pub struct Session {
     pub bindings: RefCell<Vec<(String, Option<String>)>>,
     /// Programs for new documents.
     pub scripts: RefCell<Vec<Preload>>,
+    /// Whether it takes care of elements that are dragged.
+    pub intercepts_drags: Cell<bool>,
+    /// Whether it takes care of controls that want files.
+    pub intercepts_files: Cell<bool>,
 }
 
 impl Session {
@@ -453,6 +457,8 @@ impl Agent {
                     topics: RefCell::default(),
                     bindings: RefCell::default(),
                     scripts: RefCell::default(),
+                    intercepts_drags: Cell::new(false),
+                    intercepts_files: Cell::new(false),
                 });
                 self.sessions.borrow_mut().push(session);
             }
@@ -508,6 +514,8 @@ impl Agent {
             "Page" => crate::frames::run(self, session, name, command),
             "Network" => Some(crate::traffic::run(self, session, name, &command.params)),
             "Fetch" => crate::traffic::run_fetch(self, session, name, command),
+            "DOM" => Some(crate::nodes::run(self, session, name, &command.params)),
+            "Input" => Some(crate::hands::run(self, session, name, &command.params)),
             "Emulation" => {
                 let answer = crate::emulation::run(self, session, name, &command.params);
                 Some(answer)

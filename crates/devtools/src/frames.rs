@@ -77,8 +77,13 @@ pub fn run(
             agent.close(session.place);
             Ok(nothing())
         }
+        "setInterceptFileChooserDialog" => {
+            session.intercepts_files.set(is_set(params, "enabled"));
+            Ok(nothing())
+        }
+        "getLayoutMetrics" => crate::capture::metrics(agent, session),
+        "captureScreenshot" => crate::capture::screenshot(agent, session, params),
         "bringToFront"
-        | "setInterceptFileChooserDialog"
         | "setBypassCSP"
         | "setFontFamilies"
         | "setFontSizes"
@@ -503,6 +508,51 @@ impl Watcher for Eyes {
                 frames.retain(|frame| frame.place != place);
             }
         });
+    }
+
+    fn chooses_files(&self, web: &Web, node: dom::NodeRef) -> bool {
+        self.with(|agent| {
+            let Some(window) = web.global_for(node.owner()) else {
+                return false;
+            };
+            let place = web.place_number(window);
+            let top = agent.top_of(place);
+            let is_many = node
+                .as_element()
+                .is_some_and(|own| own.has_attribute(dom::name::multiple));
+            let sessions = agent.sessions.borrow().clone();
+            let takes =
+                |session: &&Rc<Session>| session.place == top && session.intercepts_files.get();
+            let mut is_taken = false;
+            for session in sessions.iter().filter(takes) {
+                is_taken = true;
+                let params = object! {
+                    "frameId": agent.frame_id(place),
+                    "mode": if is_many { "selectMultiple" } else { "selectSingle" },
+                    "backendNodeId": agent.number_of(node),
+                };
+                session.send("Page.fileChooserOpened", params);
+            }
+            is_taken
+        })
+    }
+
+    fn drags(&self, web: &Web, node: dom::NodeRef, transfer: Obj) -> bool {
+        self.with(|agent| {
+            let Some(window) = web.global_for(node.owner()) else {
+                return false;
+            };
+            let top = agent.top_of(web.place_number(window));
+            let sessions = agent.sessions.borrow().clone();
+            let mut takers = sessions
+                .iter()
+                .filter(|session| session.place == top && session.intercepts_drags.get());
+            let Some(session) = takers.next() else {
+                return false;
+            };
+            session.send("Input.dragIntercepted", crate::hands::show_drag(transfer));
+            true
+        })
     }
 
     fn visit_began(&self, web: &Web, global: Obj, ticket: u32, request: &Request) {
