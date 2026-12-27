@@ -2,7 +2,7 @@
 //! windows.
 
 use crate::bind::{Class, NEW, both, call};
-use crate::clone::{Message, given_in};
+use crate::clone::{Message, Reach, given_in};
 use crate::event::{self, Listener as EventListener};
 use crate::idl::Interface;
 use crate::object::data;
@@ -561,7 +561,7 @@ pub const CLASSES: &[Class] = &[
         "Window WorkerGlobalScope",
         &[call("structuredClone", |web, _, args| {
             let given = given_in(web, args[1]);
-            let message = Message::pack_for(web, args[0], &given, true)?;
+            let message = Message::pack_for(web, args[0], &given, Reach::Isolated)?;
             message.unpack(web).map(|(value, _)| value)
         })],
     ),

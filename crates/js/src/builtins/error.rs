@@ -207,6 +207,21 @@ fn uri(vm: &Vm, args: &Args) -> Result {
     finish(vm, new_error(vm, args, Proto::UriError, 0)?)
 }
 
+/// `new WebAssembly.CompileError()`
+fn compile(vm: &Vm, args: &Args) -> Result {
+    finish(vm, new_error(vm, args, Proto::CompileError, 0)?)
+}
+
+/// `new WebAssembly.LinkError()`
+fn link(vm: &Vm, args: &Args) -> Result {
+    finish(vm, new_error(vm, args, Proto::LinkError, 0)?)
+}
+
+/// `new WebAssembly.RuntimeError()`
+fn runtime(vm: &Vm, args: &Args) -> Result {
+    finish(vm, new_error(vm, args, Proto::RuntimeError, 0)?)
+}
+
 /// `new AggregateError()`
 fn aggregate(vm: &Vm, args: &Args) -> Result {
     let error = new_error(vm, args, Proto::AggregateError, 1)?;
@@ -282,7 +297,7 @@ fn is_error(_: &Vm, args: &Args) -> Result {
 
 /// Adds the constructors and methods.
 pub(super) fn install(vm: &Vm) {
-    let kinds: [(&str, Proto, NativeFn, u32); 9] = [
+    let kinds: [(&str, Proto, NativeFn, u32); 12] = [
         ("Error", Proto::Error, plain, 1),
         ("EvalError", Proto::EvalError, eval, 1),
         ("RangeError", Proto::RangeError, range, 1),
@@ -292,11 +307,18 @@ pub(super) fn install(vm: &Vm) {
         ("URIError", Proto::UriError, uri, 1),
         ("AggregateError", Proto::AggregateError, aggregate, 2),
         ("SuppressedError", Proto::SuppressedError, suppressed, 3),
+        ("CompileError", Proto::CompileError, compile, 1),
+        ("LinkError", Proto::LinkError, link, 1),
+        ("RuntimeError", Proto::RuntimeError, runtime, 1),
     ];
     let mut base = None;
     for (name, proto, function, length) in kinds {
         let proto = vm.proto(proto);
-        let constructor = vm.add_constructor(name, length, function, proto);
+        let constructor = vm.new_constructor(name, length, function, proto);
+        if !matches!(name, "CompileError" | "LinkError" | "RuntimeError") {
+            let global = vm.realm().global;
+            vm.put(global, vm.key(name), constructor.into(), Attributes::HIDDEN);
+        }
         let keys = &vm.state.keys;
         vm.put(proto, keys.name, vm.text(name), Attributes::HIDDEN);
         vm.put(proto, keys.message, vm.text(""), Attributes::HIDDEN);

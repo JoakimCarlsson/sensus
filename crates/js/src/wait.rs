@@ -45,7 +45,7 @@ pub(crate) fn load(place: *mut u8, size: usize) -> i64 {
 
 /// Waits while the number at an address is the wanted one, for at most some
 /// milliseconds. Returns what programs are told.
-pub(crate) fn wait(place: *mut u8, size: usize, wanted: i64, limit: f64) -> &'static str {
+pub fn wait(place: *mut u8, size: usize, wanted: i64, limit: f64) -> &'static str {
     let signal = Arc::new(Signal::default());
     let mut waiters = lock(&WAITERS);
     if load(place, size) != wanted {
@@ -73,7 +73,7 @@ pub(crate) fn wait(place: *mut u8, size: usize, wanted: i64, limit: f64) -> &'st
 
 /// Wakes at most `count` of those that wait at an address. Returns how many
 /// were woken.
-pub(crate) fn wake(place: usize, count: f64) -> usize {
+pub fn wake(place: usize, count: f64) -> usize {
     let mut waiters = lock(&WAITERS);
     let mut woken = 0;
     waiters.retain(|waiter| {

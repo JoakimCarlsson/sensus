@@ -7,6 +7,7 @@ use crate::object::data;
 use crate::pixels::{BitmapData, PixelData};
 use crate::port::End;
 use crate::web::Web;
+use ::wasm::module::Module;
 use gc::List;
 use js::DataViewData;
 use js::bigint::{BigInt, Number};
@@ -16,7 +17,7 @@ use js::shape::Attributes;
 use js::string::JsStr;
 use js::symbol::Key;
 use js::value::{Kind, Result, Thrown, Value};
-use js::vm::{Descriptor, Proto, Vm};
+use js::vm::{Descriptor, ErrorKind, Proto, Vm};
 use paint::Surface;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -124,6 +125,10 @@ enum Record {
     Bitmap(Arc<Surface>),
     /// An exception of the platform: its name and message.
     Exception(Vec<u8>, Vec<u8>),
+    /// A module of WebAssembly with the programs that may have it.
+    Module(Arc<Module>, Cluster),
+    /// A shared memory of WebAssembly.
+    Memory(crate::wasm::Shared),
 }
 
 /// Something that was given away.
@@ -154,6 +159,28 @@ pub struct Message {
     moved: Vec<Moved>,
 }
 
+/// What tells programs apart that never share memory: what their threads share
+/// and whether they are workers of no single page.
+type Cluster = (usize, u8);
+
+/// Returns the cluster the running program belongs to.
+fn cluster(web: &Web) -> Cluster {
+    const LONE_WORKERS: u8 = 12;
+    let shared = Arc::as_ptr(&web.shared) as usize;
+    (shared, web.scope().exposure & LONE_WORKERS)
+}
+
+/// Where a packed value goes.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reach {
+    /// To a database or the history, which cannot keep code or shared memory.
+    Storage,
+    /// To programs that may not share memory.
+    Programs,
+    /// To programs that may.
+    Isolated,
+}
+
 /// Packs values.
 struct Packer<'w> {
     /// The engine.
@@ -164,8 +191,8 @@ struct Packer<'w> {
     seen: List<'w, Obj>,
     /// Where they are.
     places: dom::FastMap<Obj, Item>,
-    /// Whether memory can be shared.
-    may_share: bool,
+    /// Where the value goes.
+    reach: Reach,
 }
 
 /// Packs a blob.
@@ -318,7 +345,7 @@ impl Packer<'_> {
             return Err(web.fail_dom("DataCloneError", message));
         };
         if buffer.is_shared {
-            if !self.may_share {
+            if self.reach != Reach::Isolated {
                 return Err(self.fail(object.into()));
             }
             return Ok(Memory {
@@ -414,6 +441,16 @@ impl Packer<'_> {
         if let Some(error) = data::<ExceptionData>(&object) {
             let (name, message) = (error.name.to_wtf8(), error.message.to_wtf8());
             return Ok(Record::Exception(name, message));
+        }
+        if let Some(module) = crate::wasm::module_of(&object)
+            && self.reach != Reach::Storage
+        {
+            return Ok(Record::Module(module.clone(), cluster(self.web)));
+        }
+        if let Some(memory) = crate::wasm::shared_of(&object)
+            && self.reach == Reach::Isolated
+        {
+            return Ok(Record::Memory(memory));
         }
         crate::geometry::pack(object)
             .map(Record::Geometry)
@@ -556,6 +593,14 @@ impl Unpacker<'_, '_> {
             }
             Record::Bitmap(surface) => web.new_image_bitmap(surface.clone(), true),
             Record::Blob(packed) => unpack_blob(web, packed),
+            Record::Module(module, own) if *own == cluster(web) => {
+                crate::wasm::new_module(web, module.clone())
+            }
+            Record::Module(..) => {
+                let message = "A WebAssembly.Module cannot be sent to these programs.";
+                return Err(web.fail_dom("DataCloneError", message));
+            }
+            Record::Memory(memory) => memory.show(web),
             Record::Geometry(packed) => crate::geometry::unpack(web, packed),
             Record::Files(files) => {
                 let mut list = List::new(&web.heap);
@@ -608,6 +653,10 @@ fn give(web: &Web, object: Obj) -> Result<Moved> {
         web.fail_dom("DataCloneError", message)
     };
     if let Some(buffer) = object.data::<BufferData>() {
+        if buffer.is_reserved() {
+            let message = "ArrayBuffer at index 0 is not detachable and could not be transferred.";
+            return Err(web.fail(ErrorKind::Type, message));
+        }
         let block = buffer.block.borrow_mut().take().ok_or_else(gone)?;
         return Ok(Moved::Buffer(Memory {
             block,
@@ -655,21 +704,26 @@ impl Message {
     ///
     /// Fails if there is something in it that cannot be copied or given away.
     pub fn pack(web: &Web, value: Value, given: &[Value]) -> Result<Message> {
-        Message::pack_for(web, value, given, web.is_isolated())
+        let reach = if web.is_isolated() {
+            Reach::Isolated
+        } else {
+            Reach::Programs
+        };
+        Message::pack_for(web, value, given, reach)
     }
 
-    /// Packs a value. Shared memory in it is only allowed if `may_share` is set.
+    /// Packs a value for programs or a storage.
     ///
     /// # Errors
     ///
     /// Fails if there is something in it that cannot be copied or given away.
-    pub fn pack_for(web: &Web, value: Value, given: &[Value], may_share: bool) -> Result<Message> {
+    pub fn pack_for(web: &Web, value: Value, given: &[Value], reach: Reach) -> Result<Message> {
         let mut packer = Packer {
             web,
             records: Vec::new(),
             seen: List::new(&web.heap),
             places: dom::FastMap::default(),
-            may_share,
+            reach,
         };
         for (place, value) in given.iter().enumerate() {
             let object = value.as_object().filter(is_movable);
@@ -770,7 +824,7 @@ impl Web {
     ///
     /// Fails if it cannot be copied.
     pub fn clone_value(&self, value: Value) -> Result {
-        let packed = Message::pack_for(self, value, &[], true)?;
+        let packed = Message::pack_for(self, value, &[], Reach::Isolated)?;
         packed.unpack(self).map(|(value, _)| value)
     }
 }

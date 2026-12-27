@@ -88,6 +88,7 @@ pub mod tokens;
 pub mod touch;
 pub mod transfer;
 pub mod tree;
+pub mod wasm;
 pub mod watch;
 pub mod web;
 pub mod websocket;
@@ -140,6 +141,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     formdata::CLASSES,
     http::CLASSES,
     xhr::CLASSES,
+    wasm::CLASSES,
     websocket::CLASSES,
     eventsource::CLASSES,
     shadow::CLASSES,

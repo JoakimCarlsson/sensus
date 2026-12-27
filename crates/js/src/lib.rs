@@ -13,7 +13,7 @@ pub mod symbol;
 pub mod syntax;
 pub mod value;
 pub mod vm;
-mod wait;
+pub mod wait;
 
 pub use builtins::inspect::{Nature, Spot};
 pub use builtins::promise::{Held, Job, PromiseData, PromiseState, Reactor};

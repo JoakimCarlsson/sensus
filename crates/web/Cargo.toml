@@ -24,6 +24,7 @@ ring = { workspace = true }
 time = { workspace = true }
 unicode = { workspace = true }
 url = { workspace = true }
+wasm = { workspace = true }
 
 [lints]
 workspace = true

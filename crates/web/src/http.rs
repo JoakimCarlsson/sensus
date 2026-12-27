@@ -1173,6 +1173,41 @@ pub fn read_body(web: &Web, object: Obj) -> Obj {
     web.settled(consume(web, object, |web, _, bytes| web.new_bytes(bytes)))
 }
 
+/// Reads the body of a `Response` with a module of WebAssembly. Returns the
+/// promise for its bytes as an `ArrayBuffer`.
+///
+/// # Errors
+///
+/// Fails if it is no such response or was read before.
+pub fn read_module(web: &Web, value: Value) -> Result<Obj> {
+    let object = value.as_object();
+    let object = object.filter(|object| data::<ResponseData>(object).is_some());
+    let Some(object) = object else {
+        let message =
+            "An argument must be provided, which must be a Response or Promise<Response> object";
+        return Err(web.fail(ErrorKind::Type, message));
+    };
+    let own = response(&object);
+    let list = headers(&own.headers).list.borrow();
+    let is_module = {
+        let mut kinds = list
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+        let kind = kinds.next().filter(|_| kinds.next().is_none());
+        kind.is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case("application/wasm"))
+    };
+    drop(list);
+    if !(200..300).contains(&own.status) {
+        return Err(web.fail(ErrorKind::Type, "HTTP status code is not ok"));
+    }
+    if !is_module {
+        let message = "Incorrect response MIME type. Expected 'application/wasm'.";
+        return Err(web.fail(ErrorKind::Type, message));
+    }
+    let bytes = consume(web, object, |web, _, bytes| web.new_bytes(bytes))?;
+    Ok(web.resolved(bytes))
+}
+
 /// Returns a `Response` without its objects, with what [`read_body`] returned.
 pub fn pack(web: &Web, object: Obj, body: Value) -> Packed {
     let own = response(&object);

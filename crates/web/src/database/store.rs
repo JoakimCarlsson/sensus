@@ -7,7 +7,7 @@ use super::transaction::{
     State, What, Work, add, add_quietly, check_active, index_keys, request, show_names, transaction,
 };
 use crate::bind::{Class, both, call};
-use crate::clone::Message;
+use crate::clone::{Message, Reach};
 use crate::idl::Interface;
 use crate::object::data;
 use crate::shared::lock;
@@ -183,7 +183,7 @@ fn check_writable(web: &Web, object: Obj) -> Result<()> {
 fn copy(web: &Web, change: Obj, value: Value) -> Result<(Arc<Message>, Value)> {
     let own = transaction(&change);
     own.state.set(State::Inactive);
-    let packed = Message::pack_for(web, value, &[], false);
+    let packed = Message::pack_for(web, value, &[], Reach::Storage);
     if own.state.get() == State::Inactive {
         own.state.set(State::Active);
     }

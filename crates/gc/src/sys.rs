@@ -33,6 +33,12 @@ const MADV_DONTNEED: i32 = 4;
 ///
 /// Panics when the system refuses the reservation.
 pub(crate) fn reserve(len: usize) -> *mut u8 {
+    map(len).expect("cannot reserve heap address space")
+}
+
+/// Reserves zeroed address space like [`reserve`]. Returns nothing when the
+/// system refuses.
+pub fn map(len: usize) -> Option<*mut u8> {
     let addr = unsafe {
         mmap(
             ptr::null_mut(),
@@ -43,16 +49,15 @@ pub(crate) fn reserve(len: usize) -> *mut u8 {
             0,
         )
     };
-    assert!(addr as isize != -1, "cannot reserve heap address space");
-    addr.cast()
+    (addr as isize != -1).then_some(addr.cast())
 }
 
-/// Gives back a range obtained from [`reserve`].
+/// Gives back a range obtained from [`reserve`] or [`map`].
 ///
 /// # Safety
 ///
 /// Nothing may use the range afterwards.
-pub(crate) unsafe fn release(addr: *mut u8, len: usize) {
+pub unsafe fn release(addr: *mut u8, len: usize) {
     unsafe { munmap(addr.cast(), len) };
 }
 

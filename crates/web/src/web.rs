@@ -328,6 +328,8 @@ pub struct Web {
     pub spot: Cell<Option<crate::grants::Spot>>,
     /// Is told what happens.
     pub watcher: RefCell<Option<Rc<dyn Watcher>>>,
+    /// What instances of WebAssembly share, once there are any.
+    pub instances: crate::wasm::Place,
 }
 
 impl Deref for Web {
@@ -382,6 +384,7 @@ impl Web {
             clipboard: RefCell::default(),
             spot: Cell::default(),
             watcher: RefCell::default(),
+            instances: crate::wasm::Place::new(),
         });
         let this: *const Web = &*web;
         web.extra.set(this.cast());

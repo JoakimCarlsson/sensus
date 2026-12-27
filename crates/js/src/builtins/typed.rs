@@ -150,6 +150,9 @@ impl Vm {
     }
 }
 
+/// The memory of WebAssembly grows by this many bytes.
+const PAGE: usize = 1 << 16;
+
 /// What programs are told that try to change a buffer that never changes.
 const IMMUTABLE: &str = "Cannot change an immutable ArrayBuffer";
 
@@ -206,6 +209,16 @@ fn mutable_buffer(vm: &Vm, this: Value) -> Result<Obj> {
     Ok(buffer)
 }
 
+/// Returns the buffer a method was called on if it may be given away.
+fn movable_buffer(vm: &Vm, this: Value) -> Result<Obj> {
+    let buffer = mutable_buffer(vm, this)?;
+    if buffer_data(&buffer).is_reserved() {
+        let message = "Cannot give away the memory of WebAssembly";
+        return Err(vm.fail(ErrorKind::Type, message));
+    }
+    Ok(buffer)
+}
+
 /// Makes a buffer that never changes out of some bytes and zeros after them.
 fn immutable_buffer(vm: &Vm, bytes: &[u8], length: usize) -> Result {
     let made = vm.new_buffer(length)?;
@@ -235,7 +248,7 @@ fn transfer_immutable(vm: &Vm, args: &Args) -> Result {
     if data.is_detached() {
         return Err(vm.fail_detached("ArrayBuffer.prototype.transferToImmutable"));
     }
-    let buffer = mutable_buffer(vm, args.this)?;
+    let buffer = movable_buffer(vm, args.this)?;
     let made = immutable_buffer(vm, unsafe { buffer_data(&buffer).bytes() }, length)?;
     data.block.borrow_mut().take();
     Ok(made)
@@ -349,7 +362,9 @@ fn resize(vm: &Vm, args: &Args) -> Result {
     let Some(block) = block.as_ref() else {
         return Err(vm.fail_detached("ArrayBuffer.prototype.resize"));
     };
-    if length > max {
+    let is_memory = block.is_reserved();
+    let is_wrong = is_memory && (length < block.len() || !length.is_multiple_of(PAGE));
+    if length > max || is_wrong {
         let message = "ArrayBuffer.prototype.resize: Invalid length parameter";
         return Err(vm.fail(ErrorKind::Range, message));
     }
@@ -426,7 +441,7 @@ fn move_buffer(vm: &Vm, args: &Args, keeps_max: bool) -> Result {
     if data.is_detached() {
         return Err(vm.fail_detached("ArrayBuffer.prototype.transfer"));
     }
-    mutable_buffer(vm, args.this)?;
+    movable_buffer(vm, args.this)?;
     let max = data.max.filter(|_| keeps_max);
     if max.is_some_and(|max| length > max) {
         return Err(vm.fail(ErrorKind::Range, "Invalid array buffer length"));
@@ -483,7 +498,10 @@ fn grow(vm: &Vm, args: &Args) -> Result {
     }
     let length = vm.to_index(args.get(0))?;
     let block = data.block.borrow();
-    if !block.as_ref().is_some_and(|block| block.grow(length)) {
+    let fits = |block: &Arc<Block>| {
+        (!block.is_reserved() || length.is_multiple_of(PAGE)) && block.grow(length)
+    };
+    if !block.as_ref().is_some_and(fits) {
         let message = "SharedArrayBuffer.prototype.grow: Invalid length parameter";
         return Err(vm.fail(ErrorKind::Range, message));
     }

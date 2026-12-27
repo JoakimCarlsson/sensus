@@ -17,6 +17,7 @@ mod sys;
 pub use heap::{Heap, Stats};
 pub use list::List;
 pub use marker::{Marker, Weak};
+pub use sys::{map, release};
 
 use std::any::TypeId;
 use std::fmt;

@@ -61,7 +61,10 @@ const exposure = (item, inherited) => {
   return names.reduce((sum, name) => sum | (bits[name] ?? 0), 0);
 };
 
-/** What browsers have and no specification that is read says. */
+/**
+ * What browsers have and no specification that is read says. A member with
+ * `[Override]` replaces those of the same name.
+ */
 const EXTRAS = `
 partial interface ShadowRoot {
   Element? elementFromPoint(double x, double y);
@@ -83,6 +86,20 @@ interface SnapEvent : Event {
 partial interface mixin GlobalEventHandlers {
   attribute EventHandler onscrollsnapchange;
   attribute EventHandler onscrollsnapchanging;
+};
+partial interface Memory {
+  [Override] constructor(object descriptor);
+};
+partial interface Table {
+  [Override] constructor(object descriptor, optional any value);
+  [Override] undefined set(AddressValue index, any... value);
+};
+partial namespace WebAssembly {
+  [Override] Promise<WebAssemblyInstantiatedSource> instantiate([AllowResizable] AllowSharedBufferSource bytes, optional object importObject, optional WebAssemblyCompileOptions options = {});
+  [Override] Promise<Instance> instantiate(Module moduleObject, optional object importObject, optional any options);
+};
+enum ValueType {
+  "i32", "i64", "f32", "f64", "v128", "externref", "anyfunc", "anyref", "eqref", "i31ref", "structref", "arrayref", "exnref"
 };`;
 
 for (const spec of [...SPECS, "extras"]) {
@@ -104,6 +121,8 @@ for (const spec of [...SPECS, "extras"]) {
         known.seen = seen;
       }
       const secure = Boolean(attribute(item, "SecureContext"));
+      const replaced = item.members.filter((member) => attribute(member, "Override"));
+      known.members = known.members.filter(({ member }) => !replaced.some((other) => other.type === member.type && other.name === member.name));
       for (const member of item.members) known.members.push({ member, seen, secure });
       store.set(item.name, known);
     } else if (item.type === "enum") {
@@ -539,6 +558,7 @@ for (const name of interfaceNames) {
     (attribute(item, "SecureContext") ? 16 : 0) |
     (attribute(item, "LegacyUnenumerableNamedProperties") ? 32 : 0) |
     (constructors.length ? 64 : 0) |
+    (attribute(item, "LegacyNamespace") ? 256 : 0) |
     (attribute(item, "HTMLConstructor") || item.members.some(({ member }) => member.type === "constructor" && attribute(member, "HTMLConstructor")) ? 128 : 0);
   const factory = attribute(item, "LegacyFactoryFunction");
   records

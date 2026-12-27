@@ -62,6 +62,12 @@ pub enum ErrorKind {
     Type,
     /// `URIError`
     Uri,
+    /// `WebAssembly.CompileError`
+    Compile,
+    /// `WebAssembly.LinkError`
+    Link,
+    /// `WebAssembly.RuntimeError`
+    Runtime,
 }
 
 impl ErrorKind {
@@ -75,6 +81,9 @@ impl ErrorKind {
             ErrorKind::Syntax => "SyntaxError",
             ErrorKind::Type => "TypeError",
             ErrorKind::Uri => "URIError",
+            ErrorKind::Compile => "CompileError",
+            ErrorKind::Link => "LinkError",
+            ErrorKind::Runtime => "RuntimeError",
         }
     }
 }
@@ -166,6 +175,9 @@ protos! {
     UriError,
     AggregateError,
     SuppressedError,
+    CompileError,
+    LinkError,
+    RuntimeError,
 }
 
 impl Proto {
@@ -179,6 +191,9 @@ impl Proto {
             ErrorKind::Syntax => Proto::SyntaxError,
             ErrorKind::Type => Proto::TypeError,
             ErrorKind::Uri => Proto::UriError,
+            ErrorKind::Compile => Proto::CompileError,
+            ErrorKind::Link => Proto::LinkError,
+            ErrorKind::Runtime => Proto::RuntimeError,
         }
     }
 
@@ -217,7 +232,10 @@ impl Proto {
             | Proto::TypeError
             | Proto::UriError
             | Proto::AggregateError
-            | Proto::SuppressedError => Some(Proto::Error),
+            | Proto::SuppressedError
+            | Proto::CompileError
+            | Proto::LinkError
+            | Proto::RuntimeError => Some(Proto::Error),
             _ => Some(Proto::Object),
         }
     }

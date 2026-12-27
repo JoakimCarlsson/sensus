@@ -155,6 +155,14 @@ impl Object {
         }
     }
 
+    /// Fills in an object that never has properties. The shape must be a
+    /// dictionary that only such objects have.
+    pub fn sealed(shape: Gc<Shape>) -> Object {
+        let object = Object::new(Kind::Object, shape, 0);
+        object.set_flag(SEALED_SHAPE);
+        object
+    }
+
     /// Makes a plain object with room for some properties.
     #[inline]
     pub fn plain(vm: &Vm, shape: Gc<Shape>, inline: u8) -> Obj {

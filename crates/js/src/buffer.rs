@@ -13,6 +13,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// The largest buffer in bytes.
 pub const LARGEST: usize = 1 << 33;
 
+/// Where the memory of a [`Block`] comes from.
+enum Source {
+    /// It is its own.
+    Own,
+    /// It is that of WebAssembly, which reserved room for it to grow.
+    Reserved,
+    /// It is the first part of another block, which it keeps.
+    Part(#[allow(dead_code)] Arc<Block>),
+}
+
 /// Memory of a buffer. Several threads may share it.
 pub struct Block {
     /// The first byte.
@@ -21,6 +31,8 @@ pub struct Block {
     capacity: usize,
     /// Number of bytes programs see.
     length: AtomicUsize,
+    /// Where the memory comes from.
+    source: Source,
 }
 
 unsafe impl Send for Block {}
@@ -39,7 +51,36 @@ impl Block {
             start,
             capacity,
             length: AtomicUsize::new(length),
+            source: Source::Own,
         })
+    }
+
+    /// Reserves address space filled with zeros for the memory of WebAssembly.
+    /// Programs cannot give away or shrink such a block. Returns nothing if the
+    /// system refuses.
+    pub fn reserve(length: usize, capacity: usize) -> Option<Block> {
+        Some(Block {
+            start: gc::map(capacity.max(1))?,
+            capacity,
+            length: AtomicUsize::new(length),
+            source: Source::Reserved,
+        })
+    }
+
+    /// Returns a block with the same memory whose length stays as it is.
+    pub fn fixed(this: &Arc<Block>) -> Block {
+        let length = this.len();
+        Block {
+            start: this.start,
+            capacity: length,
+            length: AtomicUsize::new(length),
+            source: Source::Part(this.clone()),
+        }
+    }
+
+    /// Reports whether the memory belongs to WebAssembly.
+    pub fn is_reserved(&self) -> bool {
+        !matches!(self.source, Source::Own)
     }
 
     /// Returns the number of bytes.
@@ -69,6 +110,18 @@ impl Block {
         }
     }
 
+    /// Makes a block larger if it still has the length the caller saw. Returns
+    /// whether it had, or nothing if there is not enough room.
+    pub fn grow_from(&self, before: usize, after: usize) -> Option<bool> {
+        if after > self.capacity {
+            return None;
+        }
+        let swap = self
+            .length
+            .compare_exchange(before, after, Ordering::SeqCst, Ordering::SeqCst);
+        Some(swap.is_ok())
+    }
+
     /// Makes a shared block larger. Returns whether that was possible.
     pub fn grow(&self, length: usize) -> bool {
         let update = |before| (length >= before && length <= self.capacity).then_some(length);
@@ -80,8 +133,14 @@ impl Block {
 
 impl Drop for Block {
     fn drop(&mut self) {
-        let layout = unsafe { Layout::from_size_align_unchecked(self.capacity.max(1), 16) };
-        unsafe { dealloc(self.start, layout) };
+        match self.source {
+            Source::Own => unsafe {
+                let layout = Layout::from_size_align_unchecked(self.capacity.max(1), 16);
+                dealloc(self.start, layout);
+            },
+            Source::Reserved => unsafe { gc::release(self.start, self.capacity.max(1)) },
+            Source::Part(_) => {}
+        }
     }
 }
 
@@ -117,6 +176,13 @@ impl BufferData {
     #[inline]
     pub fn is_detached(&self) -> bool {
         self.block.borrow().is_none()
+    }
+
+    /// Reports whether the memory is that of WebAssembly, which programs cannot
+    /// give away.
+    pub fn is_reserved(&self) -> bool {
+        let block = self.block.borrow();
+        block.as_ref().is_some_and(|block| block.is_reserved())
     }
 
     /// Returns the address of the first byte.

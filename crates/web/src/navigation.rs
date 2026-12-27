@@ -2,7 +2,7 @@
 //! and the history.
 
 use crate::bind::{Class, both, call};
-use crate::clone::Message;
+use crate::clone::{Message, Reach};
 use crate::document::{self, DocumentInfo, Ready, blank, info};
 use crate::event;
 use crate::fetching::{Mode, Outcome, Request, Response, Visit};
@@ -1565,7 +1565,7 @@ fn may_become(old: &Url, new: &Url) -> bool {
 /// Adds an entry to the history or changes the current one.
 fn set_state(web: &Web, this: Obj, args: &[Value], how: How) -> Result {
     let global = active(web, this)?;
-    let state = Rc::new(Message::pack_for(web, args[0], &[], false)?);
+    let state = Rc::new(Message::pack_for(web, args[0], &[], Reach::Storage)?);
     let own = web.shown_in(global);
     let old = own.url.borrow().clone();
     let mut url = old.clone();

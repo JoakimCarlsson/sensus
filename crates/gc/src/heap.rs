@@ -3,6 +3,7 @@
 use crate::list::Tracer;
 use crate::{AnyGc, Gc, HEADER, Info, InfoOf, Marker, Trace, stack, sys};
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::ptr;
 
 /// Size and alignment of a block.
@@ -137,6 +138,8 @@ struct Class {
 
 /// A callback that reports roots.
 type Root = Box<dyn Fn(&mut Marker)>;
+/// A callback that tells which words may hold references.
+type Words = Box<dyn Fn() -> Range<*const usize>>;
 
 /// Counters describing a heap.
 #[derive(Clone, Copy, Debug, Default)]
@@ -173,6 +176,8 @@ pub struct Heap {
     collections: Cell<usize>,
     /// Root callbacks.
     roots: RefCell<Vec<Root>>,
+    /// Callbacks for memory that is scanned like the native stack.
+    words: RefCell<Vec<Words>>,
     /// Live [`crate::List`] buffers.
     lists: RefCell<Vec<(*const (), Tracer)>>,
     /// Whether every allocation collects, to expose missing roots.
@@ -208,6 +213,7 @@ impl Heap {
             paused: Cell::new(0),
             collections: Cell::new(0),
             roots: RefCell::default(),
+            words: RefCell::default(),
             lists: RefCell::default(),
             stress: std::env::var_os("SENSUS_GC_STRESS").is_some(),
         }
@@ -256,6 +262,12 @@ impl Heap {
     /// Registers a callback that reports roots at each collection.
     pub fn add_root(&self, root: impl Fn(&mut Marker) + 'static) {
         self.roots.borrow_mut().push(Box::new(root));
+    }
+
+    /// Registers a callback that tells at each collection which words may hold
+    /// references. Those that do keep their targets alive.
+    pub fn add_words(&self, words: impl Fn() -> Range<*const usize> + 'static) {
+        self.words.borrow_mut().push(Box::new(words));
     }
 
     /// Runs `body` without any collection in between.
@@ -430,11 +442,17 @@ impl Heap {
         for (items, tracer) in self.lists.borrow().iter() {
             unsafe { tracer(*items, &mut marker) };
         }
-        stack::scan(self.stack_top, &mut |word| {
+        let mut visit = |word| {
             if let Some(value) = self.find(word) {
                 marker.mark_address(value);
             }
-        });
+        };
+        stack::scan(self.stack_top, &mut visit);
+        for words in self.words.borrow().iter() {
+            let Range { start, end } = words();
+            let count = unsafe { end.offset_from_unsigned(start) };
+            (0..count).for_each(|at| visit(unsafe { start.add(at).read() }));
+        }
         marker.finish();
         self.queue_sweep();
         self.collections.set(self.collections.get() + 1);
@@ -635,6 +653,7 @@ impl Default for Heap {
 impl Drop for Heap {
     fn drop(&mut self) {
         self.roots.borrow_mut().clear();
+        self.words.borrow_mut().clear();
         let count = self.uses.borrow().len();
         for number in 0..count as u32 {
             let usage = self.uses.borrow()[number as usize];

@@ -6,7 +6,7 @@ use crate::idl::{COUNT, Interface, Member, MemberKind, tag};
 use crate::object::{Head, Platform, head, is_a};
 use crate::watch::main_of;
 use crate::web::{Scope, Web};
-use crate::{event, iterate, reflect};
+use crate::{event, iterate, reflect, wasm};
 use gc::{List, Marker, Trace};
 use js::object::{Accessor, Obj, Object};
 use js::shape::Attributes;
@@ -361,7 +361,14 @@ impl Web {
         let shape = self.root_shape(Some(parent));
         let proto = Object::with(self, Kind::Object, shape, ProtoData::new(interface, realm));
         place.set(Some(proto));
-        self.add_tag(proto, interface.name());
+        if interface.is_nested() {
+            self.add_tag(
+                proto,
+                &format!("{}.{}", wasm::NAMESPACE.name(), interface.name()),
+            );
+        } else {
+            self.add_tag(proto, interface.name());
+        }
         for member in interface.members() {
             if member.kind() == MemberKind::Constant && self.sees(scope, member) {
                 self.add_constant(proto, member);
@@ -392,6 +399,7 @@ impl Web {
     fn sees_interface(&self, scope: &Scope, interface: Interface) -> bool {
         interface.exposure() & scope.exposure != 0
             && (!interface.is_secure() || scope.is_secure.get())
+            && !interface.is_nested()
             && is_known(interface)
     }
 
@@ -412,6 +420,9 @@ impl Web {
             );
             place.set(Some(object));
             self.add_tag(object, interface.name());
+            if interface == wasm::NAMESPACE {
+                wasm::install(self, scope, object);
+            }
             object.set_lazy(true);
             return object;
         }
@@ -901,7 +912,7 @@ fn call_setter(vm: &Vm, args: &Args) -> Result {
     let (address, packed) = args.host();
     let (interface, member) = unpack(packed);
     let flags = member.flags();
-    if args.list.is_empty() {
+    if args.list.is_empty() && !interface.is_nested() {
         let message = format!("Failed to set '{}': 1 argument required", member.name());
         return Err(web.fail(ErrorKind::Type, &message));
     }

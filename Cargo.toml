@@ -35,6 +35,7 @@ url = { path = "crates/url" }
 dom = { path = "crates/dom" }
 encoding = { path = "crates/encoding" }
 web = { path = "crates/web" }
+wasm = { path = "crates/wasm" }
 
 [workspace.lints.rust]
 missing_docs = "warn"
@@ -49,6 +50,10 @@ strip = true
 
 [profile.dev]
 opt-level = 1
+
+# The interpreter relies on calls at the end of functions becoming jumps.
+[profile.dev.package.wasm]
+opt-level = 3
 
 [profile.profiling]
 inherits = "release"

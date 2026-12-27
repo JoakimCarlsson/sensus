@@ -1,0 +1,13 @@
+[package]
+name = "wasm"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gc.workspace = true
+js.workspace = true

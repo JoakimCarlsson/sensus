@@ -131,6 +131,12 @@ impl Interface {
         self.flag(2)
     }
 
+    /// Reports whether it belongs to the namespace `WebAssembly` instead of the
+    /// global object.
+    pub fn is_nested(self) -> bool {
+        self.flag(256)
+    }
+
     /// Reports whether it is that of a global object.
     pub fn is_global(self) -> bool {
         self.flag(4)
