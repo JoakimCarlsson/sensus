@@ -2,6 +2,7 @@
 //! follows which page.
 
 use crate::agent::{Agent, Command, Host, Link, Note, SILENT};
+use crate::crew::Crew;
 use crate::frames::Eyes;
 use crate::message::{
     self, Answer, Sink, fail, frame_name, invalid, is_set, nothing, text, unknown, write_answer,
@@ -18,8 +19,6 @@ use url::Url;
 use web::random;
 use web::shared::{Shared, lock};
 
-/// The size of the stack of a page.
-const STACK_SIZE: usize = 16 * 1024 * 1024;
 /// The version clients are told.
 pub const VERSION: &str = "151.0.7922.108";
 
@@ -192,6 +191,8 @@ pub struct Browser {
     pub id: String,
     /// The connections of all pages.
     client: Arc<Client>,
+    /// The threads of pages and workers.
+    crew: Crew,
     /// What changes.
     state: Mutex<State>,
 }
@@ -469,6 +470,7 @@ impl Browser {
             this: Weak::clone(this),
             id: random::uuid(),
             client,
+            crew: Crew::default(),
             state: Mutex::new(State {
                 groups: vec![group],
                 ..State::default()
@@ -965,10 +967,7 @@ impl Browser {
             let _ = sender.send(place);
             follow(&agent);
         };
-        let thread = std::thread::Builder::new()
-            .name(format!("page-{engine}"))
-            .stack_size(STACK_SIZE);
-        if thread.spawn(work).is_err() {
+        if self.crew.run(work).is_err() {
             return fail("There are too many pages");
         }
         let Ok(place) = receiver.recv() else {
@@ -1072,10 +1071,7 @@ impl Host for Browser {
             let page = Page::worker(twin(), start);
             follow(&Agent::new(page, engine, link, host, Some(owner)));
         };
-        let thread = std::thread::Builder::new()
-            .name(format!("worker-{engine}"))
-            .stack_size(STACK_SIZE);
-        if thread.spawn(work).is_err() {
+        if self.crew.run(work).is_err() {
             lock(&self.state).remove(&name);
         }
     }

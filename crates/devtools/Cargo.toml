@@ -9,6 +9,8 @@ publish.workspace = true
 css = { workspace = true }
 dom = { workspace = true }
 gc = { workspace = true }
+extract = { workspace = true }
+job = { workspace = true }
 html = { workspace = true }
 image = { workspace = true }
 js = { workspace = true }
@@ -17,6 +19,7 @@ layout = { workspace = true }
 net = { workspace = true }
 page = { workspace = true }
 render = { workspace = true }
+time = { workspace = true }
 url = { workspace = true }
 web = { workspace = true }
 

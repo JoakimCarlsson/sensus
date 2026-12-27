@@ -21,6 +21,8 @@ use web::websocket::{Message, Opening, SocketEvent};
 
 /// The largest response.
 const MOST_BYTES: usize = 512 * 1024 * 1024;
+/// How much room is made for a response before it comes.
+const MOST_RESERVED: usize = 8 * 1024 * 1024;
 /// The size of the stack of a worker.
 const STACK_SIZE: usize = 8 * 1024 * 1024;
 /// What is written to the console, by level.
@@ -644,7 +646,10 @@ impl Loader {
             }
             Event::Data(data) => {
                 if transfer.body.is_empty() {
+                    let length = transfer.head.as_ref().map_or(0, length_of);
                     transfer.body = data;
+                    let left = length.saturating_sub(transfer.body.len());
+                    transfer.body.reserve_exact(left);
                 } else {
                     transfer.body.extend_from_slice(&data);
                 }
@@ -715,10 +720,19 @@ impl Loader {
         lock(&self.jar).header(&request.url, false, context)
     }
 
+    /// Returns why [`Settings::answer`] refuses a web socket, if it does.
+    fn refusal(&self, url: &Url) -> Option<String> {
+        let asked = Request::get(url.clone(), "websocket");
+        self.settings.answer.as_ref()?(&asked)?.err()
+    }
+
     /// Asks for something, whatever tools think of it.
     fn start(&self, ticket: u32, request: Request) {
         let given = self.settings.answer.as_ref();
         if let Some(outcome) = given.and_then(|answer| answer(&request)) {
+            if let (Some(tap), Err(why)) = (self.tap(), &outcome) {
+                tap.failed(ticket, &request, why);
+            }
             let delivery = Delivery::Outcome(outcome);
             self.ready.borrow_mut().push_back((ticket, delivery));
             return;
@@ -810,6 +824,14 @@ impl Loader {
     }
 }
 
+/// Returns how long the body of a response will be, as far as that is known and
+/// worth making room for at once.
+fn length_of(head: &Head) -> usize {
+    let length = head.headers.get("content-length");
+    let length = length.and_then(|text| text.trim().parse::<usize>().ok());
+    length.unwrap_or(0).min(MOST_RESERVED)
+}
+
 /// Reports whether a response is of use to the page only once all of it came: it
 /// is packed, leads elsewhere or gives permission.
 fn needs_all(request: &Request, head: &Head) -> bool {
@@ -887,6 +909,11 @@ impl web::Client for Loader {
     }
 
     fn open_socket(&self, ticket: u32, opening: Opening) {
+        if let Some(why) = self.refusal(&opening.url) {
+            let delivery = Delivery::Socket(SocketEvent::Failed(why));
+            self.ready.borrow_mut().push_back((ticket, delivery));
+            return;
+        }
         let mut key = [0; 16];
         random::fill(&mut key);
         let key = to_base64(&key);
