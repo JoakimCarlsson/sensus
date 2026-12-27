@@ -466,7 +466,7 @@ pub fn shown_color(from: &Value, exact: Exact) -> Value {
 }
 
 /// Keeps a number in the range it can have.
-fn limit(property: Property, value: Value) -> Value {
+pub(crate) fn limit(property: Property, value: Value) -> Value {
     let node = property.grammar();
     let clamp = |number: f64, value: &Value| {
         let number = if number.is_nan() { 0.0 } else { number };

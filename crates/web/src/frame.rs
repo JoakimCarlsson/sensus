@@ -74,14 +74,15 @@ impl Web {
                     self.tell_scrolls(scope.document());
                     Ok(())
                 });
+                self.run_motion(scope.document());
             }
             let calls = &scope.callbacks;
             let waiting = std::mem::take(&mut *calls.waiting.borrow_mut());
-            if waiting.is_empty() {
-                continue;
-            }
             *calls.running.borrow_mut() = waiting;
-            let now = self.in_realm(scope.realm(), || self.now());
+            let now = match scope.window {
+                Some(_) => self.clock(scope.document()),
+                None => self.in_realm(scope.realm(), || self.now()),
+            };
             loop {
                 let next = {
                     let mut running = calls.running.borrow_mut();
@@ -93,6 +94,10 @@ impl Web {
                 self.enter(scope.realm(), || {
                     self.call_object(next, "", Value::UNDEFINED, &[now.into()])
                 });
+            }
+            if scope.window.is_some() {
+                self.flush_motion(scope.document());
+                self.plan_motion(scope.document());
             }
         }
     }

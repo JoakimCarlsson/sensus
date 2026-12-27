@@ -88,6 +88,11 @@ impl Web {
         }
         match local {
             name::style => {
+                if let Some(new) = new
+                    && let Some(info) = crate::document::info(node.owner())
+                {
+                    info.motion.read(new);
+                }
                 if let Some(info) = info(node)
                     && !self.is_writing_style.get()
                 {

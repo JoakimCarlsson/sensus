@@ -12,7 +12,7 @@ use css::media::{Device, MediaList};
 use css::register::{Registration, is_syntax};
 use css::sheet::{ContainerQuery, Descriptors, Rule, RuleError, RuleKind, Sheet};
 use css::{Property, SelectorList};
-use dom::{Atom, FastMap, NodeRef, name};
+use dom::{Atom, FastMap, Namespace, NodeRef, name};
 use gc::{Marker, Trace};
 use js::object::{Accessor, Obj};
 use js::shape::Attributes;
@@ -165,7 +165,11 @@ fn document_for(object: Obj) -> NodeRef {
 
 /// Says that a sheet or rule changed.
 fn changed(web: &Web, object: Obj) {
-    web.sheets_changed(document_for(object));
+    let document = document_for(object);
+    if let Some(info) = crate::document::info(document) {
+        info.motion.is_used.set(true);
+    }
+    web.sheets_changed(document);
 }
 
 /// Returns the interface of a rule.
@@ -593,6 +597,22 @@ fn edit(web: &Web, own: &StyleData, change: impl FnOnce(&mut Block) -> bool) {
     }
 }
 
+/// Changes the declarations in the `style` attribute of an element. The
+/// function reports whether it changed something.
+pub fn edit_inline(web: &Web, node: NodeRef, change: impl FnOnce(&mut Block) -> bool) {
+    edit(web, &StyleData::Inline(node), change);
+}
+
+/// Reports whether an element can have a `style` attribute that matters.
+pub fn has_style(node: NodeRef) -> bool {
+    node.as_element().is_some_and(|element| {
+        matches!(
+            element.namespace,
+            Namespace::Html | Namespace::Svg | Namespace::MathMl
+        )
+    })
+}
+
 /// Returns what values of an object are read with: what addresses are relative
 /// to.
 fn base_of(web: &Web, own: &StyleData) -> String {
@@ -645,7 +665,7 @@ fn set_value(web: &Web, this: Obj, name: &str, value: &str, is_important: bool) 
 
 /// Returns the property a name of a program stands for, as in
 /// `backgroundColor`.
-fn property_for(name: &str) -> Option<Property> {
+pub fn property_for(name: &str) -> Option<Property> {
     if name.contains('-') {
         return Property::find(name);
     }

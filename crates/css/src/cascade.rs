@@ -3,7 +3,7 @@
 use crate::block::{LazyBlock, Target};
 use crate::generated::LONGHANDS;
 use crate::hints;
-use crate::matching::{Environment, Matcher};
+use crate::matching::{Environment, Matcher, Moved};
 use crate::media::{self, Device, compare, compare_word};
 use crate::parse;
 use crate::property::Property;
@@ -124,6 +124,8 @@ struct Setting {
     containers: Vec<Rc<Rule>>,
     /// The scope they are in.
     scope: Option<Rc<Scope>>,
+    /// Whether they are only for how elements start.
+    is_starting: bool,
 }
 
 /// A selector of a rule.
@@ -291,6 +293,8 @@ pub struct RuleSet {
     is_quirky: bool,
     /// Whether a query about the viewport was asked.
     pub depends_on_device: bool,
+    /// Whether there are rules for how elements start.
+    has_starting: bool,
 }
 
 /// Returns the text of a string in quotes.
@@ -528,6 +532,10 @@ impl RuleSet {
         let mut changed = (**setting).clone();
         match &rule.kind {
             RuleKind::Container(_) => changed.containers.push(rule.clone()),
+            RuleKind::Starting => {
+                changed.is_starting = true;
+                self.has_starting = true;
+            }
             RuleKind::Layer(name) => changed.layer = self.layer(name.as_deref(), setting.layer),
             RuleKind::LayerNames(names) => {
                 for name in names {
@@ -667,6 +675,10 @@ pub struct Styles {
     /// The size of the font of the root element with that of its letters and
     /// lines.
     root: Cell<(f64, FontSizes, f64)>,
+    /// Whether the rules of `@starting-style` are used now.
+    is_starting: Cell<bool>,
+    /// Styles without what animations change.
+    calm: RefCell<FastMap<NodeRef, Rc<Style>>>,
 }
 
 thread_local! {
@@ -865,6 +877,8 @@ impl Default for Styles {
             device: Cell::new(Device::default()),
             registry: RefCell::default(),
             root: Cell::new((16.0, FontSizes::guess(16.0), 18.0)),
+            is_starting: Cell::new(false),
+            calm: RefCell::default(),
         }
     }
 }
@@ -875,6 +889,92 @@ impl Styles {
         self.cache.borrow_mut().clear();
         self.pseudos.borrow_mut().clear();
         self.shared.borrow_mut().clear();
+        self.calm.borrow_mut().clear();
+    }
+
+    /// Forgets the style of an element and its pseudo-elements. Nothing inside
+    /// of it must have one yet.
+    pub fn forget(&self, node: NodeRef) {
+        self.cache.borrow_mut().remove(&node);
+        self.pseudos
+            .borrow_mut()
+            .retain(|(known, _), _| *known != node);
+    }
+
+    /// Reports whether there are rules for how elements start.
+    pub fn has_starting(&self) -> bool {
+        self.scopes
+            .borrow()
+            .values()
+            .any(|rules| rules.has_starting)
+    }
+
+    /// Returns the style an element or pseudo-element starts with when it is
+    /// shown first.
+    pub fn starting(
+        &self,
+        node: NodeRef,
+        key: Option<PseudoKey>,
+        environment: &dyn Environment,
+    ) -> Option<Rc<Style>> {
+        let around = match key {
+            Some(_) => Some(self.style(node, environment)),
+            None => shown_parent(node, environment).map(|parent| self.style(parent, environment)),
+        };
+        self.is_starting.set(true);
+        let style = self.compute(node, key, around.as_ref(), environment);
+        self.is_starting.set(false);
+        style
+    }
+
+    /// Returns the style of an element without what animations change. The
+    /// environment must know of none.
+    pub fn calm(&self, node: NodeRef, environment: &dyn Environment) -> Rc<Style> {
+        if let Some(style) = self.calm.borrow().get(&node) {
+            return style.clone();
+        }
+        let around = shown_parent(node, environment).map(|parent| self.calm(parent, environment));
+        let style = self.compute(node, None, around.as_ref(), environment);
+        let style = style.expect("elements always have one");
+        self.calm.borrow_mut().insert(node, style.clone());
+        style
+    }
+
+    /// Returns the style of a pseudo-element without what animations change.
+    pub fn calm_pseudo(
+        &self,
+        node: NodeRef,
+        key: PseudoKey,
+        environment: &dyn Environment,
+    ) -> Option<Rc<Style>> {
+        let around = self.calm(node, environment);
+        self.compute(node, Some(key), Some(&around), environment)
+    }
+
+    /// Returns what is registered about a property of the page.
+    pub fn registration(&self, node: NodeRef, name: Atom) -> Option<Registration> {
+        if let Some(known) = self.registry.borrow().get(&name) {
+            return Some(known.clone());
+        }
+        let rules = self.rules(root_of(node))?;
+        rules.registry.get(&name).cloned()
+    }
+
+    /// Returns the keyframes with a name that an element sees.
+    pub fn keyframes(&self, node: NodeRef, name: Atom) -> Option<Rc<Rule>> {
+        let scopes = self.scopes.borrow();
+        let find = |root: NodeRef| scopes.get(&root)?.keyframes.get(&name).cloned();
+        let mut root = root_of(node);
+        loop {
+            if let Some(found) = find(root) {
+                return Some(found);
+            }
+            match root.as_shadow() {
+                Some(shadow) => root = root_of(shadow.host),
+                None => break,
+            }
+        }
+        node.shadow().and_then(find)
     }
 
     /// Forgets the rules of all trees.
@@ -985,6 +1085,9 @@ impl Styles {
         environment: &dyn Environment,
         out: &mut Vec<Match>,
     ) {
+        if entry.setting.is_starting && !self.is_starting.get() {
+            return;
+        }
         let selector = entry.selector();
         let mut nearness = u32::MAX;
         match &entry.setting.scope {
@@ -1332,8 +1435,8 @@ impl Styles {
                 });
             }
         }
-        let animated = environment.animated(node, key);
-        if animated.is_some() {
+        let is_moving = !self.is_starting.get() && environment.is_moving(node, key);
+        if is_moving || self.is_starting.get() {
             can_share = false;
         } else if key.is_some() && is_empty {
             return None;
@@ -1356,16 +1459,22 @@ impl Styles {
             return Some(style.clone());
         }
         let is_root = key.is_none() && is_root_element(node);
-        let (style, is_own) = self.pick(
-            node,
-            &matches,
-            animated.as_ref(),
-            parent,
-            is_root,
-            key,
-            environment,
-        );
-        let style = Rc::new(style);
+        let pick =
+            |moved: &Moved| self.pick(node, &matches, moved, parent, is_root, key, environment);
+        let (style, is_own) = pick(&Moved::default());
+        let mut style = Rc::new(style);
+        if is_moving {
+            let moved = environment.moved(node, key, &style, &|block| {
+                let moved = Moved {
+                    animations: Some(block.clone()),
+                    transitions: None,
+                };
+                Rc::new(pick(&moved).0)
+            });
+            if moved.animations.is_some() || moved.transitions.is_some() {
+                style = Rc::new(pick(&moved).0);
+            }
+        }
         if let Some(share) = share
             && !is_own
             && let Some(parent) = parent
@@ -1418,7 +1527,7 @@ impl Styles {
         &self,
         node: NodeRef,
         matches: &[Match],
-        animated: Option<&Rc<LazyBlock>>,
+        moved: &Moved,
         parent: Option<&Rc<Style>>,
         is_root: bool,
         key: Option<PseudoKey>,
@@ -1448,7 +1557,7 @@ impl Styles {
             let mut none = FastMap::default();
             pick_values(
                 matches,
-                None,
+                &Moved::default(),
                 Default::default(),
                 &mut first,
                 &mut none,
@@ -1468,7 +1577,7 @@ impl Styles {
         }
         pick_values(
             matches,
-            animated,
+            moved,
             style.flow(),
             &mut picked,
             &mut custom,
@@ -1653,7 +1762,9 @@ impl Styles {
             self.root
                 .set((basis.root_size, basis.root_font, basis.root_line));
         }
-        if matches.iter().any(|each| uses_containers(&each.block)) {
+        let moving = moved.animations.iter().chain(&moved.transitions);
+        let blocks = matches.iter().map(|each| &each.block).chain(moving);
+        if { blocks }.any(|block| uses_containers(block)) {
             basis.container = self.container_sizes(node, environment);
         }
         if needs_custom {
@@ -1905,7 +2016,7 @@ impl Picked {
 /// Picks values from the strongest declaration to the weakest.
 fn pick_values(
     matches: &[Match],
-    animated: Option<&Rc<LazyBlock>>,
+    moved: &Moved,
     flow: crate::Flow,
     picked: &mut Picked,
     custom: &mut FastMap<Atom, Pick>,
@@ -1960,6 +2071,17 @@ fn pick_values(
                 _ => pick.value = Some(value.clone()),
             }
         };
+    let strongest = Level {
+        origin: Origin::Page,
+        context: u16::MAX,
+        is_inline: true,
+        layer: u32::MAX,
+    };
+    if let Some(block) = &moved.transitions {
+        for each in block.get().list.iter().rev() {
+            offer(each.target, &each.value, strongest, false, usize::MAX);
+        }
+    }
     let has_important = |each: &Match| {
         each.block
             .get()
@@ -1992,21 +2114,9 @@ fn pick_values(
             }
         }
     }
-    if let Some(block) = animated {
-        let level = Level {
-            origin: Origin::Page,
-            context: u16::MAX,
-            is_inline: true,
-            layer: u32::MAX,
-        };
-        for declaration in block.get().list.iter().rev() {
-            offer(
-                declaration.target,
-                &declaration.value,
-                level,
-                false,
-                usize::MAX,
-            );
+    if let Some(block) = &moved.animations {
+        for each in block.get().list.iter().rev() {
+            offer(each.target, &each.value, strongest, false, usize::MAX);
         }
     }
     for (at, each) in matches.iter().enumerate().rev() {

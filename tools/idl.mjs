@@ -18,7 +18,7 @@ const { parse } = createRequire(import.meta.url)(resolve(suite, "resources/webid
 
 /** The specifications that are read. */
 const SPECS = `webidl dom html uievents pointerevents input-events touch-events cssom cssom-view
-css-font-loading css-fonts css-fonts-5 css-conditional css-conditional-5 css-anchor-position css-cascade css-cascade-6 css-animations css-transitions
+css-font-loading css-fonts css-fonts-5 css-conditional css-conditional-5 css-anchor-position css-cascade css-cascade-6 css-animations css-animations-2 css-transitions
 css-transitions-2 css-counter-styles css-properties-values-api css-nesting css-typed-om css-contain css-highlight-api
 css-view-transitions css-pseudo css-images-4 web-animations web-animations-2 scroll-animations geometry SVG svg-animations svg-paths
 filter-effects css-masking fetch xhr url urlpattern encoding streams compression FileAPI webcrypto

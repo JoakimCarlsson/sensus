@@ -42,6 +42,8 @@ pub struct Looks {
     version: Cell<u64>,
     /// The version of states that are not in the document.
     states: Cell<u64>,
+    /// The version of what animations change.
+    motion: Cell<u64>,
     /// Whether the rules have to be collected again.
     is_stale: Cell<bool>,
     /// The ways to write counters.
@@ -110,6 +112,13 @@ impl Web {
         crate::info::bump();
     }
 
+    /// Notes whether a sheet of a document speaks of animations.
+    fn read_motion(&self, document: NodeRef, sheet: &Sheet) {
+        if let Some(info) = info(document) {
+            info.motion.read(&sheet.source.borrow().text);
+        }
+    }
+
     /// Returns what the page is shown on.
     pub fn device_for(&self, global: Option<Obj>) -> Device {
         let mut device = self.device.get();
@@ -129,6 +138,8 @@ impl Web {
             *info.looks.borrow_mut() = Some(made.clone());
             made
         });
+        let _ = self.clock(document);
+        let motion = crate::motion::version();
         let version = crate::document::document_of(document).version.get();
         let states = crate::info::version();
         let device = self.device_for(info.global.get());
@@ -143,11 +154,16 @@ impl Web {
             looks.styles.clear_rules();
             self.collect_rules(document, &looks);
             self.take_fonts(document, &looks);
-        } else if has_new_device || looks.version.get() != version || looks.states.get() != states {
+        } else if has_new_device
+            || looks.version.get() != version
+            || looks.states.get() != states
+            || looks.motion.get() != motion
+        {
             looks.styles.clear();
         }
         looks.version.set(version);
         looks.states.set(states);
+        looks.motion.set(motion);
         looks
     }
 
@@ -163,7 +179,11 @@ impl Web {
         for top in tops {
             let owned = owners_in(top).into_iter().filter_map(owned);
             let mut sheets: Vec<Rc<Sheet>> = owned.map(|owned| owned.sheet.clone()).collect();
-            sheets.extend(self.adopted_sheets(top));
+            let adopted = self.adopted_sheets(top);
+            for sheet in &adopted {
+                self.read_motion(document, sheet);
+            }
+            sheets.extend(adopted);
             if !sheets.is_empty() {
                 styles.set_sheets(top, &sheets);
             }
@@ -175,14 +195,16 @@ impl Web {
 
     /// Returns the style of an element that is shown.
     pub fn style_of(&self, node: NodeRef) -> Rc<Style> {
+        self.flush_motion(node.owner());
         let looks = self.looks(node.owner());
-        looks.styles.style(node, &Live { web: self })
+        looks.styles.style(node, &Live::new(self))
     }
 
     /// Returns the style of a pseudo-element, if rules are for it.
     pub fn pseudo_style(&self, node: NodeRef, key: PseudoKey) -> Option<Rc<Style>> {
+        self.flush_motion(node.owner());
         let looks = self.looks(node.owner());
-        looks.styles.pseudo(node, key, &Live { web: self })
+        looks.styles.pseudo(node, key, &Live::new(self))
     }
 
     /// Returns the declarations in the `style` attribute.
@@ -369,6 +391,7 @@ impl Web {
             title,
             is_clean,
         }));
+        self.read_motion(document, &sheet);
         self.sheets_changed(document);
         self.load_imports(node, &sheet, 0);
     }
@@ -411,6 +434,7 @@ impl Web {
                     && let RuleKind::Import(import) = &rule.kind
                 {
                     *import.sheet.borrow_mut() = Some(sheet.clone());
+                    web.read_motion(node.owner(), &sheet);
                     web.sheets_changed(node.owner());
                     web.load_imports(node, &sheet, depth + 1);
                 }

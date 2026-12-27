@@ -114,6 +114,8 @@ pub struct DocumentInfo {
     pub sheets_waiting: Cell<u32>,
     /// The script that waits for them, if it needs nothing else.
     pub held_script: Cell<Option<NodeRef>>,
+    /// Its animations.
+    pub motion: crate::motion::Motion,
 }
 
 unsafe impl Trace for DocumentInfo {
@@ -126,6 +128,7 @@ unsafe impl Trace for DocumentInfo {
         self.scrolled.borrow().trace(marker);
         self.scroll_events.borrow().trace(marker);
         self.album.trace(marker);
+        self.motion.trace(marker);
         if let Some(parser) = &*self.parser.borrow() {
             parser.trace(marker);
         }
@@ -200,6 +203,7 @@ impl Web {
             sheets_waiting: Cell::new(0),
             held_script: Cell::new(None),
             view: RefCell::default(),
+            motion: crate::motion::Motion::default(),
             scroll: Cell::default(),
             scrolled: RefCell::default(),
             scroll_events: RefCell::default(),

@@ -12,6 +12,15 @@ use crate::token::preprocess;
 use dom::{Atom, Element, Kind, Mode, Namespace, NodeRef, Quirks, Tree, name};
 use std::rc::Rc;
 
+/// Declarations of animations.
+#[derive(Clone, Default)]
+pub struct Moved {
+    /// Those that go before the ones of rules without `!important`.
+    pub animations: Option<Rc<LazyBlock>>,
+    /// Those that go before all others.
+    pub transitions: Option<Rc<LazyBlock>>,
+}
+
 /// Knows what the tree alone does not say about elements.
 pub trait Environment {
     /// Reports whether an element is in a state, or nothing to have it worked
@@ -53,10 +62,21 @@ pub trait Environment {
         None
     }
 
-    /// Returns declarations that go before those of rules without
-    /// `!important`, as animations set them.
-    fn animated(&self, _node: NodeRef, _pseudo: Option<PseudoKey>) -> Option<Rc<LazyBlock>> {
-        None
+    /// Reports whether something animates an element or pseudo-element.
+    fn is_moving(&self, _node: NodeRef, _pseudo: Option<PseudoKey>) -> bool {
+        false
+    }
+
+    /// Returns what animations set now. They are given the style without them
+    /// and a function that works out the style with some declarations.
+    fn moved(
+        &self,
+        _node: NodeRef,
+        _pseudo: Option<PseudoKey>,
+        _base: &Rc<Style>,
+        _work: &dyn Fn(&Rc<LazyBlock>) -> Rc<Style>,
+    ) -> Moved {
+        Moved::default()
     }
 }
 

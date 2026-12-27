@@ -113,9 +113,11 @@ impl Web {
             (first.key().0 <= Instant::now()).then(|| first.remove().task)
         });
         let Some(task) = task else { return false };
+        self.turn.set(self.turn.get() + 1);
         let held = gc::List::from_vec(&self.heap, task.held);
         (task.work)(self, &held);
         self.checkpoint();
+        self.notice_motion();
         true
     }
 

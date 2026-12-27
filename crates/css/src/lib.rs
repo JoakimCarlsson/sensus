@@ -1,16 +1,19 @@
 //! CSS: tokens, selectors, values and styles.
 
+pub mod animate;
 pub mod areas;
 pub mod block;
 pub mod calc;
 pub mod cascade;
 pub mod color;
 pub mod condition;
+pub mod easing;
 mod generated;
 mod grammar;
 pub mod hints;
 mod matching;
 pub mod media;
+pub mod movement;
 mod names;
 pub mod parse;
 mod property;
@@ -26,7 +29,7 @@ pub mod transform;
 pub mod value;
 mod word;
 
-pub use matching::{Environment, Matcher, Plain, is_disabled, is_right_to_left, language};
+pub use matching::{Environment, Matcher, Moved, Plain, is_disabled, is_right_to_left, language};
 pub use property::{Flow, Property};
 pub use selector::{
     AttributeTest, CaseRule, Combinator, Comparison, Compound, Name, NamespaceRule, Namespaces,

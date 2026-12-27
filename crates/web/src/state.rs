@@ -3,7 +3,9 @@
 use crate::info::info;
 use crate::web::Web;
 use css::block::LazyBlock;
-use css::{Environment, State};
+use css::cascade::PseudoKey;
+use css::style::Style;
+use css::{Environment, Moved, State};
 use dom::{Atom, NodeRef, name};
 use std::rc::Rc;
 
@@ -11,6 +13,8 @@ use std::rc::Rc;
 pub struct Live<'w> {
     /// The engine.
     pub web: &'w Web,
+    /// Whether animations are left out.
+    pub is_calm: bool,
 }
 
 /// Reports whether an element is known to selectors as defined.
@@ -73,9 +77,31 @@ impl Environment for Live<'_> {
     fn inline(&self, node: NodeRef) -> Option<Rc<LazyBlock>> {
         self.web.inline_block(node)
     }
+
+    fn is_moving(&self, node: NodeRef, pseudo: Option<PseudoKey>) -> bool {
+        !self.is_calm && self.web.is_moving(node, pseudo)
+    }
+
+    fn moved(
+        &self,
+        node: NodeRef,
+        pseudo: Option<PseudoKey>,
+        base: &Rc<Style>,
+        work: &dyn Fn(&Rc<LazyBlock>) -> Rc<Style>,
+    ) -> Moved {
+        self.web.moved(node, pseudo, base, work)
+    }
 }
 
-impl Live<'_> {
+impl<'w> Live<'w> {
+    /// Answers for pages as they are shown.
+    pub fn new(web: &'w Web) -> Live<'w> {
+        Live {
+            web,
+            is_calm: false,
+        }
+    }
+
     /// Returns the focused element of a node's document.
     fn focused(&self, node: NodeRef) -> Option<NodeRef> {
         let _ = self.web;

@@ -4,6 +4,7 @@
 pub mod abort;
 pub mod activation;
 pub mod address;
+pub mod animation;
 pub mod attributes;
 pub mod bind;
 pub mod boxes;
@@ -18,6 +19,7 @@ pub mod custom;
 pub mod dialog;
 pub mod document;
 pub mod drawing;
+pub mod effect;
 pub mod element;
 pub mod error;
 pub mod event;
@@ -39,6 +41,7 @@ pub mod iterate;
 pub mod lifecycle;
 pub mod markup;
 pub mod mime;
+pub mod motion;
 pub mod navigation;
 pub mod node;
 pub mod object;
@@ -87,6 +90,8 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     navigation::CLASSES,
     storage::CLASSES,
     frame::CLASSES,
+    animation::CLASSES,
+    effect::CLASSES,
     timing::CLASSES,
     attributes::CLASSES,
     dialog::CLASSES,

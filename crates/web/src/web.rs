@@ -274,6 +274,8 @@ pub struct Web {
     pub device: Cell<css::media::Device>,
     /// Whether a `style` attribute is written from its declarations.
     pub is_writing_style: Cell<bool>,
+    /// The number of the task that runs.
+    pub turn: Cell<u64>,
 }
 
 impl Deref for Web {
@@ -319,6 +321,7 @@ impl Web {
             started: Instant::now(),
             device: Cell::default(),
             is_writing_style: Cell::new(false),
+            turn: Cell::new(1),
         });
         let this: *const Web = &*web;
         web.extra.set(this.cast());

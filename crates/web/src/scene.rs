@@ -32,6 +32,8 @@ pub struct Kept {
     version: u64,
     /// The version of states that are not in the document.
     states: u64,
+    /// The version of what animations change.
+    motion: u64,
     /// What it is shown on.
     device: Device,
     /// The boxes.
@@ -227,16 +229,16 @@ fn input_content(node: NodeRef) -> Content {
 
 impl Page for Scene<'_> {
     fn style(&self, node: NodeRef) -> Rc<Style> {
-        self.looks.styles.style(node, &Live { web: self.web })
+        self.looks.styles.style(node, &Live::new(self.web))
     }
 
     fn style_in(&self, node: NodeRef, around: &Rc<Style>) -> Rc<Style> {
-        let live = Live { web: self.web };
+        let live = Live::new(self.web);
         self.looks.styles.style_in(node, around, &live)
     }
 
     fn pseudo(&self, node: NodeRef, key: PseudoKey) -> Option<Rc<Style>> {
-        self.looks.styles.pseudo(node, key, &Live { web: self.web })
+        self.looks.styles.pseudo(node, key, &Live::new(self.web))
     }
 
     fn children(&self, node: NodeRef) -> Vec<NodeRef> {
@@ -491,12 +493,17 @@ impl Web {
 
     /// Returns the boxes of a document as it is now, if a window shows it.
     pub fn view_of(&self, document: NodeRef) -> Option<(Scene<'_>, Rc<View>)> {
+        self.flush_motion(document);
         let scene = self.scene(document)?;
+        let motion = crate::motion::version();
         let version = crate::document::document_of(document).version.get();
         let states = crate::info::version();
         let device = scene.device();
         let known = scene.info.view.borrow().as_ref().and_then(|kept| {
-            let is_same = kept.version == version && kept.states == states && kept.device == device;
+            let is_same = kept.version == version
+                && kept.states == states
+                && kept.motion == motion
+                && kept.device == device;
             is_same.then(|| kept.view.clone())
         });
         if let Some(view) = known {
@@ -507,6 +514,7 @@ impl Web {
         *scene.info.view.borrow_mut() = Some(Kept {
             version,
             states,
+            motion,
             device,
             view: view.clone(),
         });
