@@ -586,8 +586,11 @@ fn set_link_part(web: &Web, this: Obj, part: Part, value: Value) -> Result {
 }
 
 /// Shows a dialog.
-fn show_dialog(web: &Web, this: Obj, is_modal: bool) -> Result {
-    let node = web.node(this);
+///
+/// # Errors
+///
+/// Fails when the dialog is open another way or has no document.
+pub fn show_dialog(web: &Web, node: NodeRef, is_modal: bool) -> Result {
     let is_open = attribute(node, name::open).is_some();
     let info = web.info(node);
     if is_open && info.is_modal.get() == is_modal {
@@ -648,6 +651,15 @@ pub fn close_dialog(web: &Web, node: NodeRef, value: Option<String>) {
         let node: NodeRef = unsafe { gc::Gc::from_ptr(held[0].as_ptr().cast()) };
         event::fire_at(web, node, "close", 0);
     });
+}
+
+/// Closes an open dialog unless a listener to its `cancel` event objects.
+pub fn request_close(web: &Web, node: NodeRef, value: Option<String>) {
+    if attribute(node, name::open).is_some()
+        && event::fire_at(web, node, "cancel", flag::CANCELABLE)
+    {
+        close_dialog(web, node, value);
+    }
 }
 
 /// Tells an element that it is about to open or close, or did. Returns whether
@@ -868,7 +880,30 @@ fn get_own_text(web: &Web, this: Obj, _: &[Value]) -> Result {
 
 /// Replaces the content of an element by text.
 pub fn set_all_text(web: &Web, this: Obj, args: &[Value]) -> Result {
-    crate::node::set_text(web, web.node(this), &web.string(args[0]));
+    let node = web.node(this);
+    if node.is_html(name::script) {
+        return set_script_text(web, node, args[0], "text");
+    }
+    crate::node::set_text(web, node, &web.string(args[0]));
+    Ok(Value::UNDEFINED)
+}
+
+/// Replaces the text of a script element through the property with a name,
+/// which makes the text one that may run.
+///
+/// # Errors
+///
+/// Fails when a trusted value is required and there is none.
+pub fn set_script_text(web: &Web, node: NodeRef, value: Value, property: &str) -> Result {
+    let value = if value.is_nullish() {
+        web.text("")
+    } else {
+        value
+    };
+    let sink = format!("HTMLScriptElement {property}");
+    let text = web.compliant_for(node, value, crate::trusted::Trust::Script, &sink)?;
+    *web.info(node).script_text.borrow_mut() = Some(text.clone());
+    crate::node::set_text(web, node, &text);
     Ok(Value::UNDEFINED)
 }
 
@@ -1277,21 +1312,20 @@ pub const CLASSES: &[Class] = &[
                     Ok(Value::UNDEFINED)
                 },
             ),
-            call("show", |web, this, _| show_dialog(web, this, false)),
-            call("showModal", |web, this, _| show_dialog(web, this, true)),
+            call("show", |web, this, _| {
+                show_dialog(web, web.node(this), false)
+            }),
+            call("showModal", |web, this, _| {
+                show_dialog(web, web.node(this), true)
+            }),
             call("close", |web, this, args| {
                 let value = args[0].as_string().map(|text| text.to_string());
                 close_dialog(web, web.node(this), value);
                 Ok(Value::UNDEFINED)
             }),
             call("requestClose", |web, this, args| {
-                let node = web.node(this);
-                if attribute(node, name::open).is_some()
-                    && event::fire_at(web, node, "cancel", flag::CANCELABLE)
-                {
-                    let value = args[0].as_string().map(|text| text.to_string());
-                    close_dialog(web, node, value);
-                }
+                let value = args[0].as_string().map(|text| text.to_string());
+                request_close(web, web.node(this), value);
                 Ok(Value::UNDEFINED)
             }),
         ],

@@ -10,6 +10,7 @@ use crate::idl::Interface;
 use crate::iterate::PAIR;
 use crate::mime::{Mime, is_token_text, split_list};
 use crate::object::data;
+use crate::shared::lock;
 use crate::streams;
 use crate::streams::readable::{self, Source};
 use crate::web::Web;
@@ -20,7 +21,7 @@ use js::object::Obj;
 use js::value::{Result, Value};
 use js::vm::ErrorKind;
 use std::cell::{Cell, RefCell};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use url::Url;
 
 /// Which changes of headers are possible.
@@ -441,7 +442,7 @@ struct ResponseData {
     /// The body.
     body: Body,
     /// The response behind it if programs may not look inside.
-    hidden: Option<Arc<fetching::Response>>,
+    hidden: Option<Arc<Mutex<fetching::Response>>>,
 }
 
 unsafe impl Trace for ResponseData {
@@ -671,6 +672,52 @@ fn new_request(web: &Web, proto: Obj, args: &[Value]) -> Result<Obj> {
     Ok(web.new_platform_with(proto, Interface::named("Request"), made))
 }
 
+/// A request that is to be sent later.
+pub(crate) struct Later {
+    /// What is to be sent.
+    pub request: fetching::Request,
+    /// What stops it.
+    pub signal: Obj,
+    /// How many bytes it takes of the quota.
+    pub size: usize,
+}
+
+/// Reads the arguments of `fetch` as a request that is sent later.
+///
+/// # Errors
+///
+/// Fails as `new Request` does, with the reason of a signal that is aborted
+/// already, and with a `TypeError` for a body that is not there yet.
+pub(crate) fn later_request(web: &Web, args: &[Value]) -> Result<Later> {
+    let proto = web.proto_of_interface(Interface::named("Request"));
+    let object = new_request(web, proto, args)?;
+    let given = request(&object);
+    if let Some(reason) = abort::reason(given.signal) {
+        return Err(web.throw(reason));
+    }
+    let body = given.body.bytes.borrow().clone();
+    if given.body.is_some() && body.is_none() {
+        let message = "A deferred request cannot have a stream as its body.";
+        return Err(web.fail(ErrorKind::Type, message));
+    }
+    let mut asked = given.inner.clone();
+    asked.headers = headers(&given.headers).list.borrow().clone();
+    asked.body = body.map(|bytes| bytes.to_vec());
+    let referrer = match given.referrer.as_str() {
+        "about:client" => web.referrer_url(web.document()).to_string().len(),
+        shown => shown.len(),
+    };
+    let named = asked.headers.iter();
+    let named: usize = named.map(|(name, value)| name.len() + value.len()).sum();
+    let sent = asked.body.as_ref().map_or(0, Vec::len);
+    let size = asked.url.to_string().len() + referrer + named + sent;
+    Ok(Later {
+        request: asked,
+        signal: given.signal,
+        size,
+    })
+}
+
 /// Reports whether responses with a status have no body.
 fn is_bodiless(status: u16) -> bool {
     [101, 103, 204, 205, 304].contains(&status)
@@ -767,7 +814,7 @@ fn show_response(
     } else {
         visible_headers(&found, with_cookies)
     };
-    let hidden = is_hidden.then(|| Arc::new(found.clone()));
+    let hidden = is_hidden.then(|| Arc::new(Mutex::new(found.clone())));
     let mut controller = None;
     let body = if is_hidden || is_bodiless(found.status) || is_head {
         Body::default()
@@ -851,8 +898,15 @@ fn fail_fetch(web: &Web, promise: Obj, message: &str) {
 
 /// Takes a part of the response to a `fetch`. Held are its promise, realm,
 /// signal, what stops it and an array for its number and the controller of the
-/// body.
-fn take_piece(web: &Web, held: &[AnyGc], piece: Piece, with_cookies: bool, is_head: bool) {
+/// body. The slot keeps the response programs may not look inside, so that the
+/// rest of its body can be added.
+fn take_piece(
+    web: &Web,
+    held: &[AnyGc],
+    piece: Piece,
+    (with_cookies, is_head): (bool, bool),
+    slot: &RefCell<Option<Arc<Mutex<fetching::Response>>>>,
+) {
     let object = |at: usize| -> Obj { unsafe { Gc::from_ptr(held[at].as_ptr().cast()) } };
     let realm = unsafe { Gc::from_ptr(held[1].as_ptr().cast()) };
     let ticket = object(4);
@@ -867,6 +921,7 @@ fn take_piece(web: &Web, held: &[AnyGc], piece: Piece, with_cookies: bool, is_he
             if let Some(controller) = controller {
                 web.push(ticket, controller.into());
             }
+            *slot.borrow_mut() = response(&shown).hidden.clone();
             web.resolve_promise(object(0), shown.into());
         }
         (Piece::Data(bytes), Some(controller)) => {
@@ -887,7 +942,16 @@ fn take_piece(web: &Web, held: &[AnyGc], piece: Piece, with_cookies: bool, is_he
             streams::bytes::fail_from_source(web, controller, error.into());
         }
         (Piece::Failed(message), None) => fail_fetch(web, object(0), &message),
-        (Piece::Data(_) | Piece::End, None) => {}
+        (Piece::Data(bytes), None) => {
+            if let Some(hidden) = &*slot.borrow() {
+                lock(hidden).body.extend_from_slice(&bytes);
+            }
+        }
+        (Piece::End, None) => {
+            if let Some(hidden) = &*slot.borrow() {
+                lock(hidden).is_partial = false;
+            }
+        }
     });
 }
 
@@ -922,9 +986,10 @@ pub fn send(web: &Web, object: Obj) -> Result {
         ticket.erase(),
     ];
     let is_hidden = asked.mode == Mode::NoCors && asked.url.origin() != asked.origin;
-    if integrity.is_empty() && !is_hidden {
+    if integrity.is_empty() && !(is_hidden && web.shared.has_services()) {
+        let slot = RefCell::default();
         let number = web.fetch_pieces(asked, held, move |web, held, piece| {
-            take_piece(web, held, piece, with_cookies, is_head);
+            take_piece(web, held, piece, (with_cookies, is_head), &slot);
         });
         web.push(ticket, number.into());
         return Ok(promise.into());
@@ -1033,7 +1098,7 @@ pub struct Packed {
     /// The body, if there is one.
     body: Option<Arc<Vec<u8>>>,
     /// The response behind it if programs may not look inside.
-    hidden: Option<Arc<fetching::Response>>,
+    hidden: Option<Arc<Mutex<fetching::Response>>>,
 }
 
 impl Packed {
@@ -1048,7 +1113,7 @@ impl Packed {
             _ => Tainting::Basic,
         };
         if let Some(hidden) = self.hidden {
-            let mut response = Arc::unwrap_or_clone(hidden);
+            let mut response = lock(&hidden).clone();
             response.is_partial = false;
             response.tainting = tainting;
             return Some(response);
@@ -1395,6 +1460,14 @@ pub const CLASSES: &[Class] = &[
                 Ok(body_of(&this).0.is_used().into())
             }),
             call("body", |web, this, _| Ok(stream_of(web, this))),
+            call("textStream", |web, this, _| {
+                body_of(&this).0.check(web)?;
+                let stream = match stream_of(web, this).as_object() {
+                    Some(stream) => stream,
+                    None => streams::bytes::of_bytes(web, &[]),
+                };
+                streams::transform::decoded(web, stream)
+            }),
             call("text", |web, this, _| {
                 consume(web, this, |web, _, bytes| Ok(web.text(&from_utf8(bytes))))
             }),

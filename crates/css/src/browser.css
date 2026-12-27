@@ -55,6 +55,10 @@ body {
   display: block
 }
 
+:root {
+  view-transition-name: root
+}
+
 body {
   margin: 8px
 }

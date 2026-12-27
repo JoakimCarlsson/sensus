@@ -850,7 +850,7 @@ impl Vm {
                                 (count > 0).then(|| r!(op.b + 2))
                             };
                             let mut value = first.unwrap_or(Value::UNDEFINED);
-                            if let Some(text) = value.as_string() {
+                            if let Some(text) = tri!(self.code_to_eval(value)) {
                                 let extra: Op = unsafe { *pc.sub(1) };
                                 let (scope, around) = code.scopes[extra.get_wide() as usize];
                                 let env = env!(extra.a);

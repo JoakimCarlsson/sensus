@@ -134,6 +134,8 @@ pub enum Value {
     Word(Word),
     /// A name of the page.
     Name(Atom),
+    /// Several names of the page written one after another, as one.
+    Phrase(Atom),
     /// A number.
     Number(f64),
     /// A percentage.
@@ -435,6 +437,14 @@ impl Value {
             Value::Rgba(color) => color.write(out),
             Value::Named(color) => out.push_str(color.name()),
             Value::Color(color) => color.write(out),
+            Value::Phrase(words) => {
+                for (at, word) in words.as_str().split(' ').enumerate() {
+                    if at > 0 {
+                        out.push(' ');
+                    }
+                    write_name(out, word);
+                }
+            }
             Value::Text(text) => write_text(out, text),
             Value::Url(url) => {
                 out.push_str("url(");

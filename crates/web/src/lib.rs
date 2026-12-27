@@ -4,6 +4,7 @@
 pub mod abort;
 pub mod activation;
 pub mod address;
+pub mod anchor;
 pub mod animation;
 pub mod attributes;
 pub mod bind;
@@ -31,6 +32,7 @@ pub mod error;
 pub mod event;
 pub mod eventsource;
 pub mod exotic;
+pub mod fetch_later;
 pub mod fetching;
 pub mod files;
 pub mod fonts;
@@ -45,16 +47,20 @@ pub mod idl;
 pub mod info;
 pub mod input;
 pub mod integrity;
+pub mod invoker;
+pub mod isolation;
 pub mod iterate;
 pub mod keyboard;
 pub mod keys;
 pub mod lifecycle;
 pub mod markup;
+pub mod media;
 pub mod mime;
 pub mod motion;
 pub mod navigation;
 pub mod node;
 pub mod object;
+pub mod observable;
 pub mod observer;
 pub mod origin;
 pub mod pen;
@@ -62,9 +68,11 @@ pub mod picture;
 pub mod pixels;
 pub mod port;
 pub mod print;
+pub mod probe;
 pub mod random;
 pub mod range;
 pub mod reflect;
+pub mod refresh;
 pub mod scene;
 pub mod script;
 pub mod select;
@@ -79,15 +87,21 @@ pub mod sight;
 pub mod snap;
 pub mod state;
 pub mod storage;
+pub mod storage_manager;
 pub mod streams;
 pub mod table;
 pub mod task;
 pub mod text;
+pub mod texttrack;
 pub mod timing;
 pub mod tokens;
 pub mod touch;
 pub mod transfer;
+pub mod transition;
 pub mod tree;
+pub mod trusted;
+pub mod typed;
+pub mod vtt;
 pub mod wasm;
 pub mod watch;
 pub mod web;
@@ -111,7 +125,9 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     boxes::CLASSES,
     navigation::CLASSES,
     storage::CLASSES,
+    storage_manager::CLASSES,
     database::factory::CLASSES,
+    fetch_later::CLASSES,
     database::key::CLASSES,
     database::store::CLASSES,
     database::transaction::CLASSES,
@@ -131,6 +147,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     tokens::CLASSES,
     control::CLASSES,
     form::CLASSES,
+    invoker::CLASSES,
     html::CLASSES,
     select::CLASSES,
     table::CLASSES,
@@ -157,8 +174,11 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     input::CLASSES,
     touch::CLASSES,
     transfer::CLASSES,
+    transition::CLASSES,
     geometry::CLASSES,
     picture::CLASSES,
+    media::CLASSES,
+    texttrack::CLASSES,
     pixels::CLASSES,
     canvas::CLASSES,
     drawing::CLASSES,
@@ -172,4 +192,9 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     streams::writable::CLASSES,
     streams::transform::CLASSES,
     error::CLASSES,
+    typed::CLASSES,
+    typed::color::CLASSES,
+    typed::components::CLASSES,
+    typed::map::CLASSES,
+    trusted::CLASSES,
 ];

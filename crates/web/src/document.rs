@@ -37,6 +37,8 @@ pub enum Ready {
 pub struct DocumentInfo {
     /// The window that shows it.
     pub global: Cell<Option<Obj>>,
+    /// The registry of custom elements a program gave it.
+    pub registry: Cell<Option<Gc<crate::custom::Registry>>>,
     /// Its address.
     pub url: RefCell<Url>,
     /// The address others are relative to, and the version of the document it
@@ -46,8 +48,14 @@ pub struct DocumentInfo {
     pub content_type: RefCell<String>,
     /// The name of its encoding.
     pub encoding: Cell<&'static str>,
-    /// Whether it was made as an `XMLDocument`.
+    /// Whether it is read and written as XML.
     pub is_xml: Cell<bool>,
+    /// Whether a program made it as an `XMLDocument`.
+    pub is_made_xml: Cell<bool>,
+    /// Whether it asked to be replaced after a while.
+    pub is_refreshing: Cell<bool>,
+    /// When and by what, while the time does not run yet.
+    pub refresh: RefCell<Option<(u32, Url)>>,
     /// How far it is.
     pub ready: Cell<Ready>,
     /// The script that runs.
@@ -100,6 +108,9 @@ pub struct DocumentInfo {
     pub status: Cell<u16>,
     /// What addresses are relative to if its own does not help.
     pub fallback: RefCell<Option<Url>>,
+    /// The colour schemes of its `meta` elements and the version of the
+    /// document they were read for.
+    pub scheme: Cell<Option<(u64, u8)>>,
     /// The styles of its elements.
     pub looks: RefCell<Option<Rc<Looks>>>,
     /// The boxes of its elements.
@@ -114,6 +125,8 @@ pub struct DocumentInfo {
     pub scroll_events: RefCell<Vec<NodeRef>>,
     /// What scroll containers in it came to rest at.
     pub snaps: RefCell<Vec<crate::snap::Snap>>,
+    /// The view transitions in it that are not over, as `ViewTransition`s.
+    pub transitions: RefCell<Vec<Obj>>,
     /// What the user changed in elements that can be edited.
     pub changes: crate::changes::Changes,
     /// Pictures that were loaded for it.
@@ -135,6 +148,7 @@ pub struct DocumentInfo {
 unsafe impl Trace for DocumentInfo {
     fn trace(&self, marker: &mut Marker) {
         self.global.trace(marker);
+        self.registry.trace(marker);
         self.current_script.trace(marker);
         self.focused.get().trace(marker);
         self.target.get().trace(marker);
@@ -146,6 +160,7 @@ unsafe impl Trace for DocumentInfo {
             .iter()
             .for_each(|snap| snap.trace(marker));
         self.changes.trace(marker);
+        self.transitions.borrow().trace(marker);
         self.album.trace(marker);
         self.motion.trace(marker);
         self.selection.trace(marker);
@@ -169,7 +184,7 @@ pub fn info(document: NodeRef) -> Option<Gc<DocumentInfo>> {
 
 /// Returns the interface of a document.
 pub fn interface_of(document: NodeRef) -> Interface {
-    if info(document).is_some_and(|info| info.is_xml.get()) {
+    if info(document).is_some_and(|info| info.is_made_xml.get()) {
         Interface::named("XMLDocument")
     } else {
         Interface::named("Document")
@@ -187,11 +202,15 @@ impl Web {
         let document = Node::document(&self.heap, mode);
         let made = DocumentInfo {
             global: Cell::new(None),
+            registry: Cell::new(None),
             url: RefCell::new(url),
             base: RefCell::default(),
             content_type: RefCell::new(content_type.to_owned()),
             encoding: Cell::new("UTF-8"),
             is_xml: Cell::new(false),
+            is_made_xml: Cell::new(false),
+            is_refreshing: Cell::new(false),
+            refresh: RefCell::default(),
             ready: Cell::new(Ready::Complete),
             current_script: Cell::new(None),
             focused: Noted::new(None),
@@ -218,6 +237,7 @@ impl Web {
             is_hidden: Cell::new(false),
             status: Cell::new(200),
             fallback: RefCell::default(),
+            scheme: Cell::new(None),
             looks: RefCell::default(),
             album: crate::picture::Album::default(),
             sheets_waiting: Cell::new(0),
@@ -232,6 +252,7 @@ impl Web {
             scrolled: RefCell::default(),
             scroll_events: RefCell::default(),
             snaps: RefCell::default(),
+            transitions: RefCell::default(),
             changes: crate::changes::Changes::default(),
         };
         let made = self.heap.alloc(made);
@@ -243,10 +264,11 @@ impl Web {
     pub fn copy_document_info(&self, from: NodeRef, to: NodeRef) {
         let Some(old) = info(from) else { return };
         let url = old.url.borrow().clone();
-        let mode = document_of(from).mode;
+        let mode = document_of(from).mode.get();
         let made = self.new_document(mode, url, &old.content_type.borrow());
         let made_info = info(made).expect("just made");
         made_info.is_xml.set(old.is_xml.get());
+        made_info.is_made_xml.set(old.is_made_xml.get());
         made_info.encoding.set(old.encoding.get());
         document_of(to).info.set(document_of(made).info.get());
     }
@@ -319,6 +341,9 @@ impl Web {
             }
             event::fire_at(self, document, "readystatechange", 0);
             self.check_fonts(document);
+            if ready == Ready::Complete {
+                self.start_refresh(document);
+            }
         }
     }
 
@@ -379,7 +404,7 @@ fn own_info(web: &Web, this: Obj) -> Gc<DocumentInfo> {
     if let Some(info) = info(node) {
         return info;
     }
-    let (mode, kind) = match document_of(node).mode {
+    let (mode, kind) = match document_of(node).mode.get() {
         Mode::Html => (Mode::Html, "text/html"),
         Mode::Xml => (Mode::Xml, "application/xhtml+xml"),
     };
@@ -445,9 +470,16 @@ fn title_element(document: NodeRef) -> Option<NodeRef> {
         Some(root) if is_svg(root, name::svg) => {
             root.children().find(|node| is_svg(*node, name::title))
         }
-        _ => document
-            .descendants()
-            .find(|node| node.is_html(name::title)),
+        Some(root)
+            if root
+                .as_element()
+                .is_some_and(|root| matches!(root.namespace, Namespace::Html | Namespace::Svg)) =>
+        {
+            document
+                .descendants()
+                .find(|node| node.is_html(name::title))
+        }
+        _ => None,
     }
 }
 
@@ -475,7 +507,12 @@ fn set_title(web: &Web, this: Obj, args: &[Value]) -> Result {
         let Some(root) = root else {
             return Ok(Value::UNDEFINED);
         };
-        let namespace = root.as_element().map(|root| root.namespace);
+        let element = root.as_element();
+        let namespace = element.map(|root| root.namespace);
+        let is_svg_root = element.is_some_and(|root| root.local == name::svg);
+        if namespace == Some(Namespace::Svg) && !is_svg_root {
+            return Ok(Value::UNDEFINED);
+        }
         if namespace == Some(Namespace::Svg) {
             let made = Node::element(
                 &web.heap,
@@ -533,7 +570,7 @@ fn create_element(web: &Web, this: Obj, args: &[Value]) -> Result {
         let message = format!("The tag name provided ('{name}') is not a valid name.");
         return Err(web.fail_dom("InvalidCharacterError", &message));
     }
-    let is_html = document_of(document).mode == Mode::Html;
+    let is_html = document_of(document).mode.get() == Mode::Html;
     if is_html {
         name.make_ascii_lowercase();
     }
@@ -546,7 +583,11 @@ fn create_element(web: &Web, this: Obj, args: &[Value]) -> Result {
     };
     let is = is_name(web, args[1]);
     let local = Atom::new(&name);
-    Ok(web.wrap(web.create_element(document, namespace, Atom::EMPTY, local, is, true)))
+    let registry = web
+        .chosen_registry(document, args[1])?
+        .unwrap_or_else(|| web.document_registry(document));
+    let made = web.create_element_in(registry, document, namespace, Atom::EMPTY, local, is, true);
+    Ok(web.wrap(made))
 }
 
 /// Makes an element by namespace and name.
@@ -555,12 +596,25 @@ fn create_element_ns(web: &Web, this: Obj, args: &[Value]) -> Result {
     let (url, name) = (web.string(args[0]), web.string(args[1]));
     let (namespace, prefix, local) = split_name(web, &url, &name, false)?;
     let is = is_name(web, args[2]);
-    Ok(web.wrap(web.create_element(document, namespace, prefix, local, is, true)))
+    let registry = web
+        .chosen_registry(document, args[2])?
+        .unwrap_or_else(|| web.document_registry(document));
+    let made = web.create_element_in(registry, document, namespace, prefix, local, is, true);
+    Ok(web.wrap(made))
 }
 
 /// Makes an attribute.
 fn create_attribute(web: &Web, document: NodeRef, attribute: Attribute) -> Value {
     web.wrap(Node::attr(&web.heap, document, attribute))
+}
+
+/// The document of the window a `DOMParser` was made in.
+struct ParserData(NodeRef);
+
+unsafe impl Trace for ParserData {
+    fn trace(&self, marker: &mut Marker) {
+        self.0.trace(marker);
+    }
 }
 
 /// Returns the document an implementation belongs to.
@@ -584,6 +638,7 @@ fn create_document(web: &Web, _: Obj, args: &[Value]) -> Result {
     };
     let document = web.new_document(Mode::Xml, blank(), content_type);
     info(document).expect("just made").is_xml.set(true);
+    info(document).expect("just made").is_made_xml.set(true);
     let mut element = None;
     if !name.is_empty() {
         let (namespace, prefix, local) = split_name(web, &url, &name, false)?;
@@ -694,7 +749,7 @@ fn has_names(document: NodeRef) -> bool {
 
 /// Fails for documents whose source programs cannot write.
 fn check_writable(web: &Web, this: Obj, method: &str) -> Result<()> {
-    if document_of(web.node(this)).mode == Mode::Html {
+    if document_of(web.node(this)).mode.get() == Mode::Html {
         return Ok(());
     }
     let message = format!("Only HTML documents support {method}().");
@@ -720,12 +775,24 @@ fn open(web: &Web, this: Obj, args: &[Value]) -> Result {
 /// Writes into the source of a document.
 fn write(web: &Web, this: Obj, args: &[Value], end: &str) -> Result {
     let document = web.node(this);
-    check_writable(web, this, "write")?;
     let info = own_info(web, this);
     let mut text = String::new();
+    let mut is_trusted = true;
     for value in args {
-        text.push_str(&web.string(*value));
+        let vouched = crate::trusted::html_of(*value);
+        is_trusted &= vouched.is_some();
+        text.push_str(&web.string(vouched.unwrap_or(*value)));
     }
+    if !is_trusted {
+        let sink = if end.is_empty() {
+            "Document write"
+        } else {
+            "Document writeln"
+        };
+        let given = web.text(&text);
+        text = web.compliant_for(document, given, crate::trusted::Trust::Html, sink)?;
+    }
+    check_writable(web, this, "write")?;
     text.push_str(end);
     if info.no_write.get() > 0 {
         return Ok(Value::UNDEFINED);
@@ -820,7 +887,7 @@ pub const CLASSES: &[Class] = &[
             }),
             call("createCDATASection", |web, this, args| {
                 let document = web.node(this);
-                if document_of(document).mode == Mode::Html {
+                if document_of(document).mode.get() == Mode::Html {
                     let message = "This operation is not supported for HTML documents.";
                     return Err(web.fail_dom("NotSupportedError", message));
                 }
@@ -837,7 +904,12 @@ pub const CLASSES: &[Class] = &[
             }),
             call("createProcessingInstruction", |web, this, args| {
                 let (target, text) = (web.string(args[0]), web.string(args[1]));
-                if !crate::xml::is_name(&target) || text.contains("?>") {
+                let has_lone = args[0].as_string().is_some_and(|raw| {
+                    raw.chars()
+                        .code_points()
+                        .any(|c| (0xd800..0xe000).contains(&c))
+                });
+                if has_lone || !crate::xml::is_name(&target) || text.contains("?>") {
                     let message = format!("The target provided ('{target}') is not a valid name.");
                     return Err(web.fail_dom("InvalidCharacterError", &message));
                 }
@@ -851,8 +923,17 @@ pub const CLASSES: &[Class] = &[
                     let message = "The node provided cannot be imported.";
                     return Err(web.fail_dom("NotSupportedError", message));
                 }
-                let deep = args[1] == Value::TRUE;
-                Ok(web.wrap(web.clone_tree(node, web.node(this), deep)))
+                let document = web.node(this);
+                let is_dictionary = args[1].as_object().is_some();
+                let deep = if is_dictionary {
+                    !web.flag(args[1], "selfOnly")
+                } else {
+                    args[1] == Value::TRUE
+                };
+                let fallback = web
+                    .chosen_registry(document, args[1])?
+                    .unwrap_or_else(|| web.document_registry(document));
+                Ok(web.wrap(web.clone_into_registry(node, document, deep, fallback)))
             }),
             call("adoptNode", |web, this, args| {
                 let node = web.as_node(args[0]).expect("the argument was converted");
@@ -880,7 +961,7 @@ pub const CLASSES: &[Class] = &[
                     let message = "The name provided is not a valid name.";
                     return Err(web.fail_dom("InvalidCharacterError", message));
                 }
-                if document_of(document).mode == Mode::Html {
+                if document_of(document).mode.get() == Mode::Html {
                     name.make_ascii_lowercase();
                 }
                 let made = Attribute::new(Atom::new(&name), "");
@@ -1041,7 +1122,7 @@ pub const CLASSES: &[Class] = &[
                 },
             ),
             call("lastModified", |web, this, _| {
-                Ok(web.text(&own_info(web, this).modified.borrow()))
+                Ok(web.text(&web.stamp(&own_info(web, this).modified.borrow())))
             }),
             call("scrollingElement", |web, this, _| {
                 let document = web.node(this);
@@ -1105,11 +1186,18 @@ pub const CLASSES: &[Class] = &[
         &[
             call(NEW, |web, proto, _| {
                 let interface = Interface::named("DOMParser");
-                Ok(web.new_platform_with(proto, interface, ()).into())
+                let owner = web.document();
+                let held = ParserData(owner);
+                Ok(web.new_platform_with(proto, interface, held).into())
             }),
-            call("parseFromString", |web, _, args| {
-                let (text, kind) = (web.string(args[0]), web.string(args[1]));
-                let url = info(web.document()).map_or_else(blank, |info| info.url.borrow().clone());
+            call("parseFromString", |web, this, args| {
+                let sink = "DOMParser parseFromString";
+                let markup = web.compliant(args[0], crate::trusted::Trust::Html, sink)?;
+                let (text, kind) = (web.string(markup), web.string(args[1]));
+                let owner = data::<ParserData>(&this).map(|data| data.0);
+                let url = owner
+                    .and_then(info)
+                    .map_or_else(blank, |info| info.url.borrow().clone());
                 if kind == "text/html" {
                     return Ok(web.wrap(crate::markup::parse_document(web, &text, url, false)));
                 }

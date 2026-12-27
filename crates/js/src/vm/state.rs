@@ -108,7 +108,7 @@ pub struct State {
     pub jobs: RefCell<VecDeque<Job>>,
     /// Promises rejected before anybody looked at their error. The host decides
     /// what to do with those still not handled after the jobs ran.
-    pub rejections: RefCell<Vec<Obj>>,
+    pub rejections: RefCell<Vec<(Obj, Gc<Realm>)>>,
     /// Errors of jobs that nothing else reports.
     pub errors: RefCell<Vec<Value>>,
     /// The symbols made by `Symbol.for`.
@@ -138,7 +138,10 @@ unsafe impl Trace for State {
         self.realm.trace(marker);
         self.stack.trace(marker);
         self.jobs.borrow().iter().for_each(|job| job.trace(marker));
-        self.rejections.borrow().trace(marker);
+        for (promise, realm) in self.rejections.borrow().iter() {
+            promise.trace(marker);
+            realm.trace(marker);
+        }
         self.errors.borrow().trace(marker);
         for (key, symbol) in &*self.symbols.borrow() {
             key.trace(marker);

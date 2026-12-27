@@ -262,6 +262,23 @@ impl Hints<'_> {
         self.set(Property::VERTICAL_ALIGN, word);
     }
 
+    /// Takes the ratio of the sides from the `width` and `height` attributes.
+    fn ratio(&mut self) {
+        let read = |name: &str| {
+            let value = self.get(name).and_then(|text| dimension(&text))?;
+            matches!(value, Value::Size(..)).then(|| value.resolve(0.0))?
+        };
+        if let (Some(width), Some(height)) = (read("width"), read("height")) {
+            let ratio = vec![
+                Word::AUTO.into(),
+                Value::Number(width),
+                Value::Mark('/'),
+                Value::Number(height),
+            ];
+            self.set(Property::ASPECT_RATIO, Value::list(ratio));
+        }
+    }
+
     /// Sets what an image and what is like it takes up.
     fn embedded(&mut self, has_ratio: bool) {
         const SIDES: [Property; 4] = [
@@ -283,19 +300,7 @@ impl Hints<'_> {
             false,
         );
         if has_ratio {
-            let read = |name: &str| {
-                let value = self.get(name).and_then(|text| dimension(&text))?;
-                matches!(value, Value::Size(..)).then(|| value.resolve(0.0))?
-            };
-            if let (Some(width), Some(height)) = (read("width"), read("height")) {
-                let ratio = vec![
-                    Word::AUTO.into(),
-                    Value::Number(width),
-                    Value::Mark('/'),
-                    Value::Number(height),
-                ];
-                self.set(Property::ASPECT_RATIO, Value::list(ratio));
-            }
+            self.ratio();
         }
         let align = self.get("align").unwrap_or_default().to_ascii_lowercase();
         match align.as_str() {
@@ -630,7 +635,8 @@ impl Hints<'_> {
                 "bottom" => self.set(Property::CAPTION_SIDE, Word::BOTTOM),
                 _ => self.align(),
             },
-            "img" | "video" | "canvas" => self.embedded(true),
+            "img" | "video" => self.embedded(true),
+            "canvas" => self.ratio(),
             "embed" | "iframe" | "object" => self.embedded(false),
             "frameset" => self.frames(),
             "input" => {

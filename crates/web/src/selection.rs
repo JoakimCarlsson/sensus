@@ -387,13 +387,15 @@ pub const CLASSES: &[Class] = &[
             call("collapseToEnd", |web, this, _| collapse_to(web, this, true)),
             call("extend", |web, this, args| {
                 let own = selection(&this);
-                let to = point(web, args, 0)?;
-                if !is_own(own, to.0) {
+                let node = web.as_node(args[0]).expect("the argument was converted");
+                if !is_own(own, node) {
                     return Ok(Value::UNDEFINED);
                 }
+                let to = point(web, args, 0)?;
                 let Some((anchor, _)) = ends(own) else {
                     return Err(fail_empty(web));
                 };
+                own.range.set(None);
                 web.select(own.document, anchor, to);
                 Ok(Value::UNDEFINED)
             }),
@@ -435,8 +437,13 @@ pub const CLASSES: &[Class] = &[
         "Document",
         &[
             call("execCommand", |web, this, args| {
-                let value = web.string(args[2]);
                 let name = web.string(args[0]);
+                let value = if name.eq_ignore_ascii_case("insertHTML") {
+                    let trust = crate::trusted::Trust::Html;
+                    web.compliant_for(web.node(this), args[2], trust, "Document execCommand")?
+                } else {
+                    web.string(args[2])
+                };
                 Ok(crate::editing::run_command(web, web.node(this), &name, &value).into())
             }),
             call("queryCommandEnabled", |web, this, args| {

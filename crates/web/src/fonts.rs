@@ -522,7 +522,7 @@ fn rule_family(list: &[(Box<str>, Box<str>)]) -> Option<String> {
     let value = css::parse::parse_longhand(Property::FONT_FAMILY, text)?;
     match value.items() {
         [css::Value::Text(name)] => Some(name.to_string()),
-        [css::Value::Name(name)] => Some(name.as_str().to_owned()),
+        [css::Value::Name(name) | css::Value::Phrase(name)] => Some(name.as_str().to_owned()),
         _ => None,
     }
 }
@@ -858,7 +858,7 @@ fn wanted(web: &Web, fonts: &SetData, font: &str, text: &str) -> Result<Vec<Obj>
     let mut faces = Vec::new();
     for item in get(Property::FONT_FAMILY).items() {
         let name = match item {
-            css::Value::Name(name) => name.as_str().to_lowercase(),
+            css::Value::Name(name) | css::Value::Phrase(name) => name.as_str().to_lowercase(),
             css::Value::Text(name) => name.to_lowercase(),
             _ => continue,
         };

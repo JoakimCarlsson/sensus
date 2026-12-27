@@ -146,6 +146,8 @@ pub struct Classes {
     protos: Vec<Cell<Option<Obj>>>,
     /// The constructors by number.
     classes: Vec<Cell<Option<Obj>>>,
+    /// Whether what belongs to observables was defined.
+    pub has_observables: Cell<bool>,
 }
 
 impl Default for Classes {
@@ -153,6 +155,7 @@ impl Default for Classes {
         Classes {
             protos: vec![Cell::new(None); COUNT],
             classes: vec![Cell::new(None); COUNT],
+            has_observables: Cell::new(false),
         }
     }
 }
@@ -227,8 +230,21 @@ fn resolve_here(web: &Web, object: Obj, key: Key) {
         let chars = atom.chars();
         let Chars::Latin1(name) = chars else { return };
         if let Some(data) = object.data::<ProtoData>() {
+            if data.interface == Interface::named("EventTarget") && name == b"when" {
+                if let Some(scope) = web.scope_of(web.realm().global) {
+                    web.install_observables(scope);
+                }
+                return;
+            }
             web.resolve_member(object, data.interface, name, key, false);
         } else if let Some(scope) = web.scope_of(object) {
+            if crate::observable::GLOBALS
+                .iter()
+                .any(|global| global.as_bytes() == name)
+            {
+                web.install_observables(scope);
+                return;
+            }
             web.resolve_global(object, scope, name, key);
         }
         return;
@@ -270,6 +286,9 @@ fn resolve_all(vm: &Vm, object: Obj) {
         for name in iterate::NAMES.iter().chain(&[NEW]) {
             store(name);
         }
+        if data.interface == Interface::named("EventTarget") {
+            store("when");
+        }
         for name in crate::cssom::names(data.interface) {
             store(name);
         }
@@ -298,6 +317,7 @@ fn resolve_all(vm: &Vm, object: Obj) {
                 store(name);
             }
         }
+        crate::observable::GLOBALS.into_iter().for_each(store);
     }
 }
 
@@ -352,7 +372,7 @@ impl Web {
         let parent = match (interface.parent(), interface.name()) {
             (Some(parent), "Window") => {
                 let parent = self.proto_in(scope, parent);
-                self.new_window_properties(parent)
+                self.new_window_properties(parent, realm.global)
             }
             (Some(parent), _) => self.proto_in(scope, parent),
             (None, "DOMException") => realm.proto(Proto::Error),

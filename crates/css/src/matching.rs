@@ -35,6 +35,11 @@ pub trait Environment {
         false
     }
 
+    /// Reports whether an element has a view transition with one of the types.
+    fn has_transition_type(&self, _node: NodeRef, _types: &[Atom]) -> bool {
+        false
+    }
+
     /// Returns the whole address of a text in an attribute.
     fn address(&self, _node: NodeRef, text: &str) -> String {
         text.trim().to_owned()
@@ -126,7 +131,45 @@ fn is_plain_html(node: NodeRef, element: &Element) -> bool {
         && node
             .owner()
             .as_document()
-            .is_some_and(|document| document.mode == Mode::Html)
+            .is_some_and(|document| document.mode.get() == Mode::Html)
+}
+
+/// Returns the level of an HTML heading element, from 1 to 6.
+fn heading_level(node: NodeRef) -> Option<i32> {
+    let element = node.as_element()?;
+    if element.namespace != Namespace::Html {
+        return None;
+    }
+    let level = match element.local.as_str() {
+        "h1" => 1,
+        "h2" => 2,
+        "h3" => 3,
+        "h4" => 4,
+        "h5" => 5,
+        "h6" => 6,
+        _ => return None,
+    };
+    Some((level + heading_offset(node)).min(9))
+}
+
+/// Returns what `headingoffset` on an element and around it adds to the level
+/// of a heading, up to an element with `headingreset`.
+fn heading_offset(node: NodeRef) -> i32 {
+    let (offset, reset) = (Atom::new("headingoffset"), Atom::new("headingreset"));
+    let mut sum = 0_i32;
+    for node in inclusive_ancestors(node) {
+        let Some(element) = node.as_element() else {
+            continue;
+        };
+        let own = element
+            .attribute(offset)
+            .and_then(|value| value.trim().parse::<u32>().ok());
+        sum = sum.saturating_add(own.unwrap_or(0).min(8) as i32);
+        if element.attribute(reset).is_some() {
+            break;
+        }
+    }
+    sum
 }
 
 /// Reports whether the document of a node is in quirks mode.
@@ -329,7 +372,10 @@ impl<'e> Matcher<'e> {
                     .iter()
                     .any(|range| matches_language(range, &language))
             }
+            Simple::Heading(levels) => heading_level(node)
+                .is_some_and(|level| levels.is_empty() || levels.contains(&level)),
             Simple::Dir(rtl) => is_right_to_left(node) == *rtl,
+            Simple::DirOther(_) => false,
             Simple::Host(list) => {
                 self.host == Some(node)
                     && list
@@ -342,6 +388,7 @@ impl<'e> Matcher<'e> {
                         .any(|node| self.with_host(None).matches(list, node))
             }
             Simple::Custom(name) => self.environment.has_custom_state(node, *name),
+            Simple::TransitionType(types) => self.environment.has_transition_type(node, types),
         }
     }
 
@@ -491,7 +538,12 @@ fn matches_attribute(test: &AttributeTest, node: NodeRef, element: &Element) -> 
     element.attributes().iter().any(|attribute| {
         attribute.local == name
             && fits(test.namespace, attribute.namespace)
-            && compare(test.comparison, &attribute.value, &test.value, ignore)
+            && compare(
+                test.comparison,
+                &attribute.value,
+                &test.value,
+                ignore && (test.case == CaseRule::Ignore || attribute.namespace == Namespace::None),
+            )
     })
 }
 
@@ -534,19 +586,64 @@ fn compare(comparison: Comparison, value: &str, wanted: &str, ignore: bool) -> b
 }
 
 /// Returns the language of an element, empty if unknown.
+///
+/// The search goes up the tree and from a shadow root to its host. The plain
+/// `lang` attribute counts only on HTML and SVG elements.
 pub fn language(node: NodeRef) -> String {
-    for node in inclusive_ancestors(node) {
+    let mut next = Some(node);
+    while let Some(node) = next {
+        next = node
+            .parent()
+            .or_else(|| node.as_shadow().map(|shadow| shadow.host));
         let Some(element) = node.as_element() else {
             continue;
         };
+        let plain = matches!(element.namespace, Namespace::Html | Namespace::Svg);
         let value = element
             .attribute_ns(Namespace::Xml, name::lang)
-            .or_else(|| element.attribute(name::lang));
+            .or_else(|| element.attribute(name::lang).filter(|_| plain));
         if let Some(value) = value {
             return value.to_string();
         }
     }
-    String::new()
+    pragma_language(node)
+}
+
+/// Returns the default language a `meta` element with `http-equiv` of
+/// `content-language` declares in the document of a node, if it names exactly
+/// one language.
+fn pragma_language(node: NodeRef) -> String {
+    let document = node.owner();
+    let found = document.descendants().find(|node| {
+        node.is_html(name::meta)
+            && node.as_element().is_some_and(|element| {
+                element
+                    .attribute(name::http_equiv)
+                    .is_some_and(|value| value.eq_ignore_ascii_case("content-language"))
+            })
+    });
+    let content = found
+        .and_then(|node| {
+            let element = node.as_element()?;
+            element
+                .attribute(name::content)
+                .map(|value| value.to_string())
+        })
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default();
+    let from_header = || {
+        let header = document.as_document()?.language.borrow().trim().to_string();
+        Some(header)
+    };
+    let content = if found.is_some() {
+        content
+    } else {
+        from_header().unwrap_or_default()
+    };
+    if content.contains(',') {
+        return String::new();
+    }
+    content
 }
 
 /// Compares a language with a range as RFC 4647 filters do.
@@ -584,15 +681,58 @@ pub fn is_right_to_left(node: NodeRef) -> bool {
         let value = element
             .attribute(name::dir)
             .map(|value| value.to_ascii_lowercase());
+        let is_telephone = node.is_html(name::input)
+            && element
+                .attribute(Atom::new("type"))
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("tel"));
+        if is_telephone && !matches!(value.as_deref(), Some("rtl" | "ltr" | "auto")) {
+            return false;
+        }
         match value.as_deref() {
             Some("rtl") => return true,
             Some("ltr") => return false,
-            Some("auto") => return starts_right_to_left(&node.text_content()),
-            _ if element.local == name::bdi => return starts_right_to_left(&node.text_content()),
+            Some("auto") => return starts_right_to_left(&auto_text(node)),
+            _ if element.local == name::bdi => return starts_right_to_left(&auto_text(node)),
             _ => {}
         }
     }
     false
+}
+
+/// Returns the text that decides an element with `dir=auto`: that of its
+/// descendants except those below `script`, `style`, `textarea` and `bdi`
+/// elements and below elements with a direction of their own.
+fn auto_text(node: NodeRef) -> String {
+    let mut out = String::new();
+    push_auto_text(node, &mut out);
+    out
+}
+
+/// Appends the text that counts for `dir=auto` below a node.
+fn push_auto_text(node: NodeRef, out: &mut String) {
+    let mut child = node.first();
+    while let Some(at) = child {
+        child = at.next();
+        if let Some(text) = at.as_text() {
+            out.push_str(&text);
+            continue;
+        }
+        let Some(element) = at.as_element() else {
+            continue;
+        };
+        let skipped = at.is_html(name::script)
+            || at.is_html(name::style)
+            || at.is_html(name::textarea)
+            || at.is_html(name::bdi)
+            || element.attribute(name::dir).is_some_and(|value| {
+                ["rtl", "ltr", "auto"]
+                    .iter()
+                    .any(|known| value.eq_ignore_ascii_case(known))
+            });
+        if !skipped {
+            push_auto_text(at, out);
+        }
+    }
 }
 
 /// Reports whether the first letter with a direction runs from right to left.

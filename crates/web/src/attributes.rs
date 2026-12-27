@@ -21,6 +21,13 @@ fn put(web: &Web, this: Obj, local: Atom, value: Value) -> Result {
     web.set_attribute(web.node(this), local, &web.string(value));
     Ok(Value::UNDEFINED)
 }
+/// Sets an attribute that a trusted value may be needed for.
+fn put_checked(web: &Web, this: Obj, local: Atom, value: Value) -> Result {
+    let node = web.node(this);
+    let text = web.compliant_attribute(node, local.as_str(), "", value)?;
+    web.set_attribute(node, local, &text);
+    Ok(Value::UNDEFINED)
+}
 
 /// Shows an attribute that is an address, or that of the document if it is
 /// missing.
@@ -52,19 +59,10 @@ fn set_colour(web: &Web, this: Obj, local: Atom, value: Value) -> Result {
 
 /// Returns the kind of a button.
 fn button_kind(node: NodeRef) -> &'static str {
-    let value = attribute(node, name::type_).unwrap_or_default();
-    match value.to_ascii_lowercase().as_str() {
+    match crate::form::control_type(node).as_str() {
         "reset" => "reset",
         "button" => "button",
-        "submit" => "submit",
-        _ => {
-            let has = |local: &str| attribute(node, Atom::new(local)).is_some();
-            if owner_of(node).is_some() && (has("command") || has("commandfor")) {
-                "button"
-            } else {
-                "submit"
-            }
-        }
+        _ => "submit",
     }
 }
 
@@ -231,7 +229,7 @@ pub const CLASSES: &[Class] = &[
                 let value = attribute(web.node(this), name::srcdoc);
                 Ok(web.text(&value.unwrap_or_default()))
             },
-            |web, this, args| put(web, this, name::srcdoc, args[0]),
+            |web, this, args| put_checked(web, this, name::srcdoc, args[0]),
         )],
     ),
     (
@@ -247,17 +245,21 @@ pub const CLASSES: &[Class] = &[
                     let url = web.resolve_url(node.owner(), &value);
                     Ok(web.text(&url.map_or(value, |url| url.to_string())))
                 },
-                |web, this, args| put(web, this, name::src, args[0]),
+                |web, this, args| put_checked(web, this, name::src, args[0]),
             ),
             both(
                 "innerText",
                 |web, this, _| Ok(web.text(&web.node(this).text_content())),
-                crate::html::set_all_text,
+                |web, this, args| {
+                    crate::html::set_script_text(web, web.node(this), args[0], "innerText")
+                },
             ),
             both(
                 "textContent",
                 |web, this, _| Ok(web.text(&web.node(this).text_content())),
-                crate::html::set_all_text,
+                |web, this, args| {
+                    crate::html::set_script_text(web, web.node(this), args[0], "textContent")
+                },
             ),
         ],
     ),

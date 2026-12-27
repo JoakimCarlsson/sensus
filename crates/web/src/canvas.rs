@@ -333,10 +333,27 @@ fn check_clean(web: &Web, canvas: &Canvas) -> Result<()> {
     Err(web.fail_dom("SecurityError", "Tainted canvases may not be exported."))
 }
 
+/// Fails while layers are open on a canvas, whose pixels may not be used then.
+///
+/// # Errors
+///
+/// Fails with an `InvalidStateError` if a layer is open.
+pub fn check_layers(web: &Web, canvas: &Canvas) -> Result<()> {
+    let is_open = canvas
+        .context
+        .get()
+        .is_some_and(|object| data::<Context>(&object).is_some_and(Context::has_layers));
+    if !is_open {
+        return Ok(());
+    }
+    Err(web.fail_dom("InvalidStateError", "Layers are open on the canvas."))
+}
+
 /// Returns the pixels as an address.
 fn to_data_url(web: &Web, this: Obj, args: &[Value]) -> Result {
     let canvas = web.canvas_of(this).expect("the interface was checked");
     check_clean(web, &canvas)?;
+    check_layers(web, &canvas)?;
     if canvas.is_hollow() {
         return Ok(web.text("data:,"));
     }
@@ -349,6 +366,7 @@ fn to_data_url(web: &Web, this: Obj, args: &[Value]) -> Result {
 fn to_blob(web: &Web, this: Obj, args: &[Value]) -> Result {
     let canvas = web.canvas_of(this).expect("the interface was checked");
     check_clean(web, &canvas)?;
+    check_layers(web, &canvas)?;
     let surface = (!canvas.is_hollow()).then(|| canvas.snapshot());
     let kind = web.string(args[1]);
     let quality = args[2];
@@ -378,6 +396,7 @@ fn convert_to_blob(web: &Web, this: Obj, args: &[Value]) -> Result {
         return Err(web.fail_dom("InvalidStateError", message));
     }
     check_clean(web, &canvas)?;
+    check_layers(web, &canvas)?;
     if canvas.is_hollow() {
         let message = "The size of the canvas is zero.";
         return Err(web.fail_dom("IndexSizeError", message));
@@ -395,6 +414,7 @@ fn to_bitmap(web: &Web, this: Obj, _: &[Value]) -> Result {
         let message = "Cannot transfer an ImageBitmap from an OffscreenCanvas with no context.";
         return Err(web.fail_dom("InvalidStateError", message));
     }
+    check_layers(web, &canvas)?;
     let surface = canvas.snapshot();
     canvas.replace(None);
     Ok(web.new_image_bitmap(surface, canvas.is_clean.get()).into())

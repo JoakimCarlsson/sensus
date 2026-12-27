@@ -3,8 +3,10 @@
 use crate::bind::{Class, NEW, call};
 use crate::clone::{Message, given_in};
 use crate::event;
+use crate::fetching::Response;
 use crate::fetching::{Credentials, Mode, Outcome, Request};
 use crate::idl::Interface;
+use crate::isolation::Embedding;
 use crate::object::data;
 use crate::origin::Origin;
 use crate::port::{self, End};
@@ -36,6 +38,8 @@ pub struct Start {
     credentials: Credentials,
     /// The first port that is connected to it, unless it is a service worker.
     port: Option<End>,
+    /// What the content security policy it inherits says about trusted types.
+    policies: Vec<crate::trusted::Policy>,
     /// Its mailbox.
     mailbox: Arc<Mailbox>,
     /// The mailbox of the engine that made it and its number there.
@@ -52,6 +56,8 @@ pub struct Start {
     is_secure: bool,
     /// Whether its maker can share memory.
     is_isolated: bool,
+    /// What its maker's document demands of what it embeds.
+    embedding: Embedding,
     /// The number service workers know its maker by.
     client: u32,
     /// What it is as a service worker, with its registration.
@@ -164,7 +170,13 @@ fn read_options(web: &Web, options: Value) -> (String, bool, Credentials) {
 
 /// Makes a `Worker` or `SharedWorker`.
 fn construct(web: &Web, proto: Obj, args: &[Value], is_shared: bool) -> Result {
-    let text = web.string(args[0]);
+    let sink = if is_shared {
+        "SharedWorker constructor"
+    } else {
+        "Worker constructor"
+    };
+    let given = web.compliant(args[0], crate::trusted::Trust::ScriptUrl, sink)?;
+    let text = web.string(given);
     let document = web.document();
     let Some(url) = web.resolve_url(document, &text) else {
         let message = format!("The script address '{text}' is not valid.");
@@ -235,6 +247,11 @@ fn construct(web: &Web, proto: Obj, args: &[Value], is_shared: bool) -> Result {
         port::start(web, port);
     }
     let info = crate::document::info(document);
+    let policies = if ["data", "blob"].contains(&url.scheme()) {
+        web.scope().trusted.policies.borrow().clone()
+    } else {
+        Vec::new()
+    };
     web.client.spawn(Start {
         url,
         name,
@@ -242,6 +259,7 @@ fn construct(web: &Web, proto: Obj, args: &[Value], is_shared: bool) -> Result {
         is_shared,
         credentials,
         port: Some(far),
+        policies,
         mailbox,
         parent: (Arc::clone(&web.mailbox), number),
         shared: Arc::clone(&web.shared),
@@ -250,6 +268,7 @@ fn construct(web: &Web, proto: Obj, args: &[Value], is_shared: bool) -> Result {
         policy: info.map_or_else(String::new, |info| info.policy.borrow().clone()),
         is_secure: scope.is_secure.get(),
         is_isolated: scope.is_isolated.get(),
+        embedding: web.embedding_of(web.realm().global),
         client: scope.visitor.get(),
         service: None,
     });
@@ -268,6 +287,7 @@ pub fn spawn_service(web: &Web, version: Arc<Version>, shown: Shown) {
         is_shared: false,
         credentials: Credentials::SameOrigin,
         port: None,
+        policies: Vec::new(),
         mailbox: Arc::clone(&version.mailbox),
         parent: (Arc::clone(&web.mailbox), 0),
         shared: Arc::clone(&web.shared),
@@ -276,6 +296,7 @@ pub fn spawn_service(web: &Web, version: Arc<Version>, shown: Shown) {
         policy: info.map_or_else(String::new, |info| info.policy.borrow().clone()),
         is_secure: true,
         is_isolated: false,
+        embedding: Embedding::Open,
         client: 0,
         service: Some((version, shown)),
     });
@@ -399,8 +420,10 @@ impl Web {
             start.origin.clone()
         };
         *scope.origin.borrow_mut() = origin;
+        *scope.trusted.policies.borrow_mut() = start.policies;
         scope.is_secure.set(start.is_secure);
         scope.is_isolated.set(start.is_isolated);
+        scope.embedding.set(Some(start.embedding));
         let document = web.new_document(dom::Mode::Html, start.url.clone(), "text/html");
         let info = crate::document::info(document).expect("just made");
         info.global.set(Some(global));
@@ -449,6 +472,7 @@ impl Web {
             request.credentials = Credentials::SameOrigin;
         }
         request.client = start.client;
+        request.embedding = start.embedding;
         if is_service {
             service::dress(&mut request);
         }
@@ -476,6 +500,20 @@ impl Web {
         self.mailbox.stop();
     }
 
+    /// Notes what a worker's script demands of what it embeds, which one from
+    /// a blob or data address takes from its owner. Reports whether that is
+    /// enough for the owner of a dedicated worker.
+    fn takes_policy_of(&self, response: &Response) -> bool {
+        let scope = self.scope();
+        if !matches!(response.url.scheme(), "http" | "https") || !scope.is_secure.get() {
+            return true;
+        }
+        let owners = scope.embedding.replace(Some(Embedding::of(response)));
+        scope.worker().is_shared
+            || owners.unwrap_or_default() == Embedding::Open
+            || Embedding::of(response) != Embedding::Open
+    }
+
     /// Runs the script of a worker.
     fn run_worker(&self, outcome: Outcome) {
         let is_service = self.scope().worker().service.is_some();
@@ -491,6 +529,11 @@ impl Web {
             }
         };
         let scope = self.scope();
+        if !is_service && !self.takes_policy_of(&response) {
+            return self.fail_worker();
+        }
+        let declared = crate::trusted::from_headers(&response);
+        scope.trusted.policies.borrow_mut().extend(declared);
         let name = response.url.to_string();
         if let Some(info) = crate::document::info(scope.document()) {
             if let Some(policy) = response.header("referrer-policy") {
@@ -697,7 +740,9 @@ fn import_scripts(web: &Web, _: Obj, args: &[Value]) -> Result {
     let document = web.document();
     let mut urls = Vec::with_capacity(args.len());
     for text in args {
-        let text = web.string(*text);
+        let sink = "WorkerGlobalScope importScripts";
+        let given = web.compliant(*text, crate::trusted::Trust::ScriptUrl, sink)?;
+        let text = web.string(given);
         let Some(url) = web.resolve_url(document, &text) else {
             let message = format!("The URL '{text}' is invalid.");
             return Err(web.fail_dom("SyntaxError", &message));

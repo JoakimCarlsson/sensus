@@ -167,7 +167,7 @@ pub struct Element {
     /// Namespace of the tag name.
     pub namespace: Namespace,
     /// Prefix of the tag name, empty for none.
-    pub prefix: Atom,
+    pub prefix: Cell<Atom>,
     /// Tag name without its prefix.
     pub local: Atom,
     /// The `id` attribute, empty for none.
@@ -242,6 +242,11 @@ pub struct ShadowOptions {
     pub manual_slots: bool,
     /// Whether the root came from markup.
     pub declarative: bool,
+    /// Whether the root was told to have no registry of custom elements.
+    pub null_registry: bool,
+    /// Whether going to another document gives a root without a registry one,
+    /// as it does unless markup said it has none.
+    pub forgets_null_registry: bool,
 }
 
 /// The root of a shadow tree.
@@ -253,12 +258,16 @@ pub struct Shadow {
     pub host: NodeRef,
     /// How the root behaves.
     pub options: Cell<ShadowOptions>,
+    /// The registry of custom elements the host of the program gave the root,
+    /// if it is not that of its document.
+    pub registry: Cell<Option<AnyGc>>,
 }
 
 unsafe impl Trace for Shadow {
     fn trace(&self, marker: &mut Marker) {
         self.node.trace(marker);
         self.host.trace(marker);
+        self.registry.trace(marker);
     }
 }
 
@@ -288,7 +297,7 @@ pub struct Document {
     /// Links and shared state.
     node: Node,
     /// Whether the document holds HTML or XML.
-    pub mode: Mode,
+    pub mode: Cell<Mode>,
     /// The quirks its doctype asked for.
     pub quirks: Cell<Quirks>,
     /// Grows with every change to the tree, attributes or text.
@@ -297,6 +306,8 @@ pub struct Document {
     templates: Cell<Option<NodeRef>>,
     /// What the host knows about the document.
     pub info: Cell<Option<AnyGc>>,
+    /// The language the response of the document declared.
+    pub language: RefCell<String>,
 }
 
 unsafe impl Trace for Document {
@@ -327,11 +338,12 @@ impl Node {
     pub fn document(heap: &Heap, mode: Mode) -> NodeRef {
         let document = upcast(heap.alloc(Document {
             node: Node::new(Kind::Document, None),
-            mode,
+            mode: Cell::new(mode),
             quirks: Cell::new(Quirks::No),
             version: Cell::new(0),
             templates: Cell::new(None),
             info: Cell::new(None),
+            language: RefCell::default(),
         }));
         document.document.set(Some(document));
         document
@@ -348,7 +360,7 @@ impl Node {
         let element = heap.alloc(Element {
             node: Node::new(Kind::Element, Some(document)),
             namespace,
-            prefix,
+            prefix: Cell::new(prefix),
             local,
             id: Cell::new(Atom::EMPTY),
             classes: RefCell::default(),
@@ -444,6 +456,7 @@ impl Node {
             node: Node::new(Kind::Shadow, Some(host.owner())),
             host,
             options: Cell::new(options),
+            registry: Cell::new(None),
         }));
         element.inner.set(Some(shadow));
         host.touch();
@@ -617,7 +630,7 @@ fn template_document(heap: &Heap, document: NodeRef) -> NodeRef {
     if let Some(templates) = owner.templates.get() {
         return templates;
     }
-    let templates = Node::document(heap, owner.mode);
+    let templates = Node::document(heap, owner.mode.get());
     let inner = templates.as_document().expect("just made");
     inner.templates.set(Some(templates));
     owner.templates.set(Some(templates));
@@ -745,7 +758,7 @@ fn copy_one(node: NodeRef, heap: &Heap, document: NodeRef) -> NodeRef {
             heap,
             document,
             element.namespace,
-            element.prefix,
+            element.prefix.get(),
             element.local,
         );
         let target = copy.as_element().expect("just made");
@@ -768,7 +781,7 @@ fn copy_one(node: NodeRef, heap: &Heap, document: NodeRef) -> NodeRef {
         return Node::attr(heap, document, attr.attribute.borrow().clone());
     }
     if let Some(old) = node.as_document() {
-        let copy = Node::document(heap, old.mode);
+        let copy = Node::document(heap, old.mode.get());
         copy.as_document()
             .expect("just made")
             .quirks
@@ -883,7 +896,7 @@ impl Element {
 
     /// Returns the tag name with its prefix.
     pub fn qualified(&self) -> Atom {
-        qualified(self.prefix, self.local)
+        qualified(self.prefix.get(), self.local)
     }
 
     /// Updates what is remembered about `id` and `class`.

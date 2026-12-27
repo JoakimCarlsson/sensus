@@ -25,9 +25,23 @@ impl Web {
             if node.is_html(name::body) || node.is_html(name::frameset) {
                 event::note_body(self, node);
             }
+            if node.is_html(name::meta) {
+                self.meta_policy(node);
+            }
             self.update_sheet(node);
+            if crate::media::is_media(node) {
+                self.media_connected(node);
+            } else if (node.is_html(name::source) || node.is_html(name::track))
+                && let Some(parent) = node.parent()
+                && crate::media::is_media(parent)
+            {
+                self.media_children_changed(parent);
+            }
             if node.is_html(name::link) {
                 self.load_ahead(node);
+            }
+            if node.is_html(name::meta) {
+                self.note_refresh(node);
             }
             let wants_focus = |own: &dom::Element| own.has_attribute(name::autofocus);
             if node.as_element().is_some_and(wants_focus) {
@@ -90,6 +104,7 @@ impl Web {
     /// Follows an element that left a document.
     pub fn element_disconnected(&self, node: NodeRef, parent: NodeRef) {
         self.leave_motion(node);
+        crate::invoker::hide_removed(node);
         if let Some(document) = crate::document::info(node.owner())
             && document.focused.get() == Some(node)
         {
@@ -98,6 +113,9 @@ impl Web {
         if node.is_html(name::iframe) || node.is_html(name::frame) {
             self.unload_frame(node);
         } else {
+            if crate::media::is_media(node) {
+                self.media_disconnected(node);
+            }
             self.update_sheet(node);
             if parent.is_html(Atom::new("picture")) {
                 self.picture_moved(node, Some(parent));
@@ -112,11 +130,17 @@ impl Web {
         {
             info.is_dirty.set(false);
         }
+        if crate::script::is_script(parent) {
+            self.info(parent).is_tampered.set(true);
+        }
         if crate::script::is_script(parent) && is_connected(parent) && parent.first().is_some() {
             self.prepare_script(parent);
         }
         if !parent.is_html(name::link) {
             self.update_sheet(parent);
+        }
+        if crate::media::is_media(parent) {
+            self.media_children_changed(parent);
         }
     }
 
@@ -170,6 +194,22 @@ impl Web {
                 let top = crate::node::root(node);
                 self.slots_moved(top, node);
             }
+            name::src if crate::media::is_media(node) => {
+                if new.is_some() {
+                    self.load_media(node);
+                }
+            }
+            name::loading
+                if node.is_html(name::img)
+                    || node.is_html(name::iframe)
+                    || crate::media::is_media(node) =>
+            {
+                self.lazy_changed(node);
+            }
+            name::preload | name::autoplay if crate::media::is_media(node) => {
+                self.media_wishes_changed(node);
+            }
+            name::src if node.is_html(name::track) => self.track_source_changed(node),
             name::src
             | name::srcset
             | name::sizes

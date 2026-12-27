@@ -219,6 +219,16 @@ impl Vm {
         Ok(parts)
     }
 
+    /// Returns the local time of a date text as `MM/DD/YYYY hh:mm:ss`. Text
+    /// that is no date stands for the current time.
+    pub fn stamp(&self, text: &str) -> String {
+        let time = self.parse_date(text);
+        let time = if time.is_nan() { self.now() } else { time };
+        let [year, month, day, hour, minute, second, _] = split(self.to_local(time));
+        let month = month as u32 + 1;
+        format!("{month:02}/{day:02}/{year:04} {hour:02}:{minute:02}:{second:02}")
+    }
+
     /// Returns the time text stands for, or not a number.
     pub fn parse_date(&self, text: &str) -> f64 {
         if text.trim_start().starts_with("-000000") {

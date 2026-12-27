@@ -792,6 +792,18 @@ pub fn new_native(web: &Web, source: Source) -> (Obj, Obj) {
     (made, controller.expect("the source does not fail"))
 }
 
+/// Makes a stream that holds these bytes and then ends.
+pub fn of_bytes(web: &Web, bytes: &[u8]) -> Obj {
+    let source = Source::Native {
+        pull: |web, _, _| web.resolved(Value::UNDEFINED),
+        cancel: |web, _, _| web.resolved(Value::UNDEFINED),
+        held: held([]),
+    };
+    let (made, controller) = new_native(web, source);
+    give_all(web, controller, bytes);
+    made
+}
+
 /// Hands bytes that are all there are to a stream that asks for some.
 pub fn give_all(web: &Web, object: Obj, bytes: &[u8]) -> Obj {
     let give = || {

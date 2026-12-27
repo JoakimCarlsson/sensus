@@ -62,6 +62,7 @@ impl Environment for Live<'_> {
             "invalid" => Some(crate::control::is_valid(node) == Some(false)),
             "modal" => Some(info(node).is_some_and(|info| info.is_modal.get())),
             "popover-open" => Some(info(node).is_some_and(|info| info.is_popover_open.get())),
+            "active-view-transition" => Some(self.web.has_transition(node, None)),
             "target" => {
                 let document = crate::document::info(node.owner())?;
                 Some(document.target.get() == Some(node))
@@ -73,6 +74,10 @@ impl Environment for Live<'_> {
     fn address(&self, node: NodeRef, text: &str) -> String {
         let url = self.web.resolve_url(node.owner(), text.trim());
         url.map_or_else(|| text.trim().to_owned(), |url| url.to_string())
+    }
+
+    fn has_transition_type(&self, node: NodeRef, types: &[dom::Atom]) -> bool {
+        self.web.has_transition(node, Some(types))
     }
 
     fn slot(&self, node: NodeRef) -> Option<NodeRef> {

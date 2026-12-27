@@ -966,6 +966,8 @@ impl Web {
             return Err(self.fail_dom("SyntaxError", &message));
         };
         let is_old = !text.starts_with("::");
+        let (name, rest) = text.split_at(text.find('(').unwrap_or(text.len()));
+        let text = format!("{}{rest}", name.to_ascii_lowercase());
         let text = if is_old { format!(":{text}") } else { text };
         Ok(Some((key, text)))
     }

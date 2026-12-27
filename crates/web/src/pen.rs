@@ -150,7 +150,14 @@ impl Pen {
             return;
         }
         let radii = (radii.0 as f32, radii.1 as f32);
-        paint::add_ellipse(&mut outline, middle, radii, turn, start, sweep);
+        paint::add_ellipse(
+            &mut outline,
+            middle,
+            radii,
+            turn,
+            start.rem_euclid(TAU),
+            sweep,
+        );
         self.connect(&outline, matrix);
     }
 
@@ -295,10 +302,21 @@ fn round_rect(web: &Web, this: Obj, args: &[Value]) -> Result {
         width.abs() as f32,
         height.abs() as f32,
     );
-    let corners = corners.map(|(across, down)| (across as f32, down as f32));
+    let is_mirrored = (width < 0.0) != (height < 0.0);
+    let mut corners = corners.map(|(across, down)| (across as f32, down as f32));
+    if is_mirrored {
+        corners = [corners[1], corners[0], corners[3], corners[2]];
+    }
     let corners = paint::round_corners(&rect, corners);
     let mut outline = Outline::default();
     paint::add_round_rect(&mut outline, &rect, corners);
+    if is_mirrored {
+        outline.transform(&Matrix {
+            xx: -1.0,
+            dx: rect.x + rect.right(),
+            ..Matrix::IDENTITY
+        });
+    }
     with_pen(this, |pen, matrix| {
         if width == 0.0 || height == 0.0 {
             pen.rect(matrix, [x, y, width, height]);

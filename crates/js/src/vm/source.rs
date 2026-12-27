@@ -5,7 +5,7 @@ use crate::code::{Compiled, Env, ScopeInfo, Script, Surroundings};
 use crate::compiler::{Globals, Goal, Top, compile_program};
 use crate::object::Obj;
 use crate::shape::Attributes;
-use crate::string::{Builder, Chars};
+use crate::string::{Builder, Chars, JsStr};
 use crate::symbol::Key;
 use crate::syntax::arena::Arena;
 use crate::syntax::lexer::SyntaxError;
@@ -21,7 +21,7 @@ const SHOWN_FRAMES: usize = 10;
 
 /// `eval` when it is not called directly.
 pub(crate) fn global_eval(vm: &Vm, args: &Args) -> Result {
-    let Some(text) = args.get(0).as_string() else {
+    let Some(text) = vm.code_to_eval(args.get(0))? else {
         return Ok(args.get(0));
     };
     vm.eval(&text.to_wtf8(), None, None, Surroundings::default(), false)
@@ -196,6 +196,43 @@ impl Vm {
         self.note_script(top.template);
         let this = self.realm().this();
         self.interpret(function, this, &[], Value::UNDEFINED)
+    }
+
+    /// Returns the source an object vouches for, as the host knows it.
+    pub fn vouched_code(&self, value: Value) -> Option<Value> {
+        let host = self.host.borrow().clone();
+        host.and_then(|host| host.code_of(self, value))
+    }
+
+    /// Asks the host whether text may become a program.
+    ///
+    /// # Errors
+    ///
+    /// Fails when it may not.
+    pub fn check_compile(&self, text: Value, is_trusted: bool, sink: &str) -> Result<()> {
+        let host = self.host.borrow().clone();
+        match host {
+            Some(host) => host.check_compile(self, text, is_trusted, sink),
+            None => Ok(()),
+        }
+    }
+
+    /// Returns the source `eval` is to run for its argument, or nothing if the
+    /// argument is returned as it is.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the host does not allow it.
+    pub(super) fn code_to_eval(&self, value: Value) -> Result<Option<JsStr>> {
+        let (code, is_trusted) = match self.vouched_code(value) {
+            Some(code) => (code, true),
+            None => (value, false),
+        };
+        let Some(text) = code.as_string() else {
+            return Ok(None);
+        };
+        self.check_compile(code, is_trusted, "eval")?;
+        Ok(Some(text))
     }
 
     /// Checks the text given to a constructor of functions, whose parts must be

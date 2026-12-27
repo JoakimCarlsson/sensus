@@ -37,6 +37,9 @@ struct Lines {
     kind: String,
     /// The number of the next event.
     id: String,
+    /// The number as of the last blank line, which is what a source that
+    /// connects again asks to continue after.
+    ended: String,
 }
 
 /// Something a line asks for.
@@ -76,6 +79,7 @@ impl Lines {
             line = line.strip_prefix('\u{feff}').unwrap_or(line);
         }
         if line.is_empty() {
+            self.id.clone_into(&mut self.ended);
             let kind = std::mem::take(&mut self.kind);
             let mut data = std::mem::take(&mut self.data);
             data.pop()?;
@@ -222,7 +226,7 @@ fn follow(web: &Web, object: Obj, piece: Piece) {
                     return;
                 }
             }
-            let last = own.lines.borrow().id.clone();
+            let last = own.lines.borrow().ended.clone();
             *own.last.borrow_mut() = last;
         }
         Piece::End => try_later(web, object),
@@ -243,6 +247,7 @@ fn begin(web: &Web, object: Obj, response: &Response) {
     *own.origin.borrow_mut() = response.url.origin();
     let id = own.last.borrow().clone();
     *own.lines.borrow_mut() = Lines {
+        ended: id.clone(),
         id,
         ..Lines::default()
     };

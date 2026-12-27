@@ -21,6 +21,23 @@ use std::rc::Rc;
 
 /// What the program around the engine does for modules.
 pub trait Host {
+    /// Returns the source an object vouches for, which `eval` and the
+    /// constructors of functions use in place of the object.
+    fn code_of(&self, _vm: &Vm, _value: Value) -> Option<Value> {
+        None
+    }
+
+    /// Decides whether text given to `eval` or a constructor of functions may
+    /// become a program. `is_trusted` says that all of it came from objects
+    /// [`Host::code_of`] knows, and `sink` is `eval` or `Function`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when it may not.
+    fn check_compile(&self, _vm: &Vm, _text: Value, _is_trusted: bool, _sink: &str) -> Result<()> {
+        Ok(())
+    }
+
     /// Finds the module a script asks for and calls [`Vm::finish_load`] with
     /// the ticket, now or later.
     fn load(

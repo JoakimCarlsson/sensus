@@ -3,6 +3,7 @@
 use crate::block::{Block, LazyBlock, Source};
 use crate::condition::{self, Condition, Support};
 use crate::container::{ContainerQuery, read_containers};
+use crate::function::{Function, Statement};
 use crate::media::MediaList;
 use crate::parse::{Context, Input, address, split};
 use crate::selector::{Namespaces, SelectorList};
@@ -90,6 +91,8 @@ pub enum RuleKind {
     PositionTry(Atom, Rc<LazyBlock>),
     /// `@view-transition`
     ViewTransition(Descriptors),
+    /// `@function`
+    Function(Rc<Function>),
 }
 
 /// Another style sheet that a rule brings in.
@@ -133,6 +136,7 @@ pub fn is_known_rule(name: &str) -> bool {
             | "font-palette-values"
             | "position-try"
             | "view-transition"
+            | "function"
     )
 }
 
@@ -513,11 +517,16 @@ impl Rules<'_> {
 
     /// Reads descriptors.
     fn descriptors(&self, range: Range<usize>) -> Descriptors {
-        self.descriptors_where(range, |_, _| true)
+        self.descriptors_as(range, |_, value| Some(value.to_owned()))
     }
 
-    /// Reads names with their texts, leaving out those `keep` refuses.
-    fn descriptors_where(&self, range: Range<usize>, keep: fn(&str, &str) -> bool) -> Descriptors {
+    /// Reads names with their texts as `read` returns them, leaving out those it
+    /// refuses.
+    fn descriptors_as(
+        &self,
+        range: Range<usize>,
+        read: fn(&str, &str) -> Option<String>,
+    ) -> Descriptors {
         let mut scanner = Scanner {
             text: &self.source.text,
             at: range.start,
@@ -540,12 +549,96 @@ impl Rules<'_> {
             if let Some(name) = name
                 && has_colon
                 && !value.is_empty()
-                && keep(&name, value)
             {
+                let name = match name.as_str() {
+                    "font-width" => "font-stretch".to_owned(),
+                    _ => name,
+                };
+                let Some(value) = read(&name, value) else {
+                    continue;
+                };
                 list.retain(|(known, _)| **known != *name);
                 list.push((name.into(), value.into()));
             }
         }
+    }
+
+    /// Reads the body of `@function`: local values, the result and the
+    /// conditions around them. Anything else is left out.
+    fn statements(&self, range: Range<usize>, depth: usize) -> Vec<Statement> {
+        let mut scanner = Scanner {
+            text: &self.source.text,
+            at: range.start,
+            end: range.end,
+        };
+        let mut out = Vec::new();
+        if depth > MOST_DEPTH {
+            return out;
+        }
+        loop {
+            scanner.skip_space();
+            if scanner.is_done() {
+                break;
+            }
+            if matches!(scanner.byte(), b';' | b'}') {
+                scanner.at += 1;
+                continue;
+            }
+            if scanner.byte() == b'@' {
+                scanner.at += 1;
+                let name = scanner.name().unwrap_or_default().to_ascii_lowercase();
+                let start = scanner.at;
+                let stop = scanner.skim(b"{;");
+                let prelude = self.source.text[start..scanner.at].trim();
+                scanner.at = (scanner.at + 1).min(scanner.end);
+                if stop != b'{' {
+                    continue;
+                }
+                let inside = scanner.block();
+                let inner = || self.statements(inside.clone(), depth + 1);
+                match name.as_str() {
+                    "media" => out.push(Statement::Media(MediaList::parse(prelude), inner())),
+                    "supports" => {
+                        let namespaces = &self.namespaces;
+                        let read = |input: &mut Input| condition::read_supports(input, namespaces);
+                        if let Some(Some(condition)) = Input::with(prelude, read) {
+                            let holds = condition::is_supported(&condition);
+                            out.push(Statement::Supports(holds, inner()));
+                        }
+                    }
+                    "container" => {
+                        if let Some(queries) = read_containers(prelude) {
+                            out.push(Statement::Container(queries, inner()));
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            let name = scanner.name();
+            scanner.skip_space();
+            let has_colon = scanner.byte() == b':';
+            scanner.at += usize::from(has_colon);
+            let start = scanner.at;
+            scanner.skim(b";");
+            let value = self.source.text[start..scanner.at].trim();
+            scanner.at = (scanner.at + 1).min(scanner.end);
+            let Some(name) = name.filter(|_| has_colon) else {
+                continue;
+            };
+            let name = match name.eq_ignore_ascii_case("result") {
+                true => "result",
+                false if name.starts_with("--") && name.len() > 2 => &name,
+                false => continue,
+            };
+            let mut read = Block::default();
+            if read.read("--value", value, self.source.context())
+                && !read.list.iter().any(|declaration| declaration.is_important)
+            {
+                out.push(Statement::Declare(Atom::new(name), value.to_owned()));
+            }
+        }
+        out
     }
 
     /// Reads a rule that starts with `@`.
@@ -584,6 +677,8 @@ impl Rules<'_> {
         let prelude = prelude.trim();
         let Some(inside) = inside else {
             return match name {
+                "property" => property_statement(prelude)
+                    .map(|(name, list)| make(RuleKind::Property(name, list), Vec::new())),
                 "import" => self.import(prelude),
                 "namespace" => self.namespace(prelude),
                 "layer" => {
@@ -644,12 +739,20 @@ impl Rules<'_> {
                 Some(make(RuleKind::Starting, rules))
             }
             _ if is_nested => None,
+            "function" => {
+                let mut function = crate::function::read_prelude(prelude)?;
+                function.body = self.statements(inside, 0);
+                Some(make(RuleKind::Function(Rc::new(function)), Vec::new()))
+            }
             "font-face" => {
                 if !prelude.is_empty() {
                     return None;
                 }
                 Some(make(
-                    RuleKind::FontFace(self.descriptors(inside), self.source.clone()),
+                    RuleKind::FontFace(
+                        self.descriptors_as(inside, crate::descriptor::font_face),
+                        self.source.clone(),
+                    ),
                     Vec::new(),
                 ))
             }
@@ -675,7 +778,9 @@ impl Rules<'_> {
                 if is_taken {
                     return None;
                 }
-                let list = self.descriptors_where(inside, crate::counter::is_valid);
+                let list = self.descriptors_as(inside, |name, value| {
+                    crate::counter::is_valid(name, value).then(|| value.to_owned())
+                });
                 Some(make(
                     RuleKind::CounterStyle(RefCell::new(name), list),
                     Vec::new(),
@@ -696,9 +801,12 @@ impl Rules<'_> {
                 ))
             }
             "font-palette-values" => {
-                let name = only_name(prelude).filter(|name| is_dashed(*name))?;
+                let name = only_name(prelude).filter(|name| name.as_str().starts_with("--"))?;
                 Some(make(
-                    RuleKind::FontPalette(name, self.descriptors(inside)),
+                    RuleKind::FontPalette(
+                        name,
+                        self.descriptors_as(inside, crate::descriptor::palette),
+                    ),
                     Vec::new(),
                 ))
             }
@@ -1353,6 +1461,36 @@ fn write_rules(out: &mut String, rules: &[Rc<Rule>]) {
 }
 
 /// Writes descriptors.
+/// Reads the short form of `@property`: a name, a type and after a colon the
+/// initial value. The type is anything if there is none, and the property
+/// inherits.
+fn property_statement(prelude: &str) -> Option<(Atom, Descriptors)> {
+    let (head, initial) = match prelude.split_once(':') {
+        Some((head, initial)) => (head.trim(), Some(initial.trim())),
+        None => (prelude, None),
+    };
+    let (name, kind) = match head.split_once(char::is_whitespace) {
+        Some((name, kind)) => (name, kind.trim()),
+        None => (head, ""),
+    };
+    let name = only_name(name).filter(|name| is_dashed(*name))?;
+    let syntax = match kind {
+        "" => "*".to_owned(),
+        kind => crate::function::read_type(kind)?,
+    };
+    if initial.is_some_and(|text| text.contains('!')) {
+        return None;
+    }
+    let mut list: Vec<(Box<str>, Box<str>)> = vec![
+        ("syntax".into(), format!("\"{syntax}\"").into()),
+        ("inherits".into(), "true".into()),
+    ];
+    if let Some(initial) = initial {
+        list.push(("initial-value".into(), initial.into()));
+    }
+    Some((name, RefCell::new(list)))
+}
+
 fn write_descriptors(out: &mut String, list: &Descriptors) {
     out.push_str(" { ");
     for (name, value) in list.borrow().iter() {
@@ -1561,7 +1699,19 @@ impl Rule {
             RuleKind::Property(name, list) => {
                 out.push_str("@property ");
                 write_name(&mut out, name.as_str());
-                write_descriptors(&mut out, list);
+                out.push_str(" { ");
+                for (known, usual) in [
+                    ("syntax", Some("\"*\"")),
+                    ("inherits", Some("true")),
+                    ("initial-value", None),
+                ] {
+                    let list = list.borrow();
+                    let written = list.iter().find(|(name, _)| **name == *known);
+                    if let Some(value) = written.map(|(_, value)| &**value).or(usual) {
+                        let _ = write!(out, "{known}: {value}; ");
+                    }
+                }
+                out.push('}');
             }
             RuleKind::FontFeatures(name, text) => {
                 let _ = write!(out, "@font-feature-values {name} {{ {text} }}");
@@ -1579,6 +1729,11 @@ impl Rule {
             RuleKind::ViewTransition(list) => {
                 out.push_str("@view-transition");
                 write_descriptors(&mut out, list);
+            }
+            RuleKind::Function(function) => {
+                out.push_str("@function ");
+                write_name(&mut out, function.name.as_str());
+                out.push_str("() { }");
             }
         }
         out

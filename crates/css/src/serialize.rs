@@ -157,9 +157,32 @@ fn write_simple(out: &mut String, simple: &Simple) {
             out.push(')');
             Ok(())
         }
+        Simple::Heading(levels) => {
+            out.push_str(":heading");
+            for (at, level) in levels.iter().enumerate() {
+                out.push_str(if at == 0 { "(" } else { ", " });
+                let _ = write!(out, "{level}");
+            }
+            if !levels.is_empty() {
+                out.push(')');
+            }
+            Ok(())
+        }
+        Simple::TransitionType(types) => {
+            out.push_str(":active-view-transition-type(");
+            for (at, name) in types.iter().enumerate() {
+                if at > 0 {
+                    out.push_str(", ");
+                }
+                write_name(out, name.as_str());
+            }
+            out.push(')');
+            Ok(())
+        }
         Simple::Dir(is_reversed) => {
             write!(out, ":dir({})", if *is_reversed { "rtl" } else { "ltr" })
         }
+        Simple::DirOther(value) => write!(out, ":dir({value})"),
         Simple::Host(None) => out.write_str(":host"),
         Simple::Host(Some(list)) => write!(out, ":host({list})"),
         Simple::HostContext(list) => write!(out, ":host-context({list})"),

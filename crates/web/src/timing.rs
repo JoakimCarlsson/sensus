@@ -11,7 +11,7 @@ use js::vm::ErrorKind;
 use std::cell::{Cell, RefCell};
 
 /// The kinds of entries there are.
-const KINDS: [&str; 2] = ["mark", "measure"];
+const KINDS: [&str; 3] = ["mark", "measure", "paint"];
 /// The attributes of `PerformanceTiming` a mark can stand for.
 const RESERVED: &str = " navigationStart unloadEventStart unloadEventEnd redirectStart redirectEnd \
      fetchStart domainLookupStart domainLookupEnd connectStart connectEnd secureConnectionStart \
@@ -47,6 +47,8 @@ pub struct Timeline {
     observers: RefCell<Vec<Obj>>,
     /// Whether they are about to be told.
     is_telling: Cell<bool>,
+    /// Whether the first paints were recorded.
+    has_painted: Cell<bool>,
 }
 
 unsafe impl Trace for Timeline {
@@ -100,11 +102,9 @@ fn select(web: &Web, entries: &[Obj], kind: Option<&str>, name: Option<&str>) ->
         let own = entry(object);
         kind.is_none_or(|kind| kind == own.kind) && name.is_none_or(|name| name == own.name)
     };
-    let found: Vec<Value> = entries
-        .iter()
-        .filter(fits)
-        .map(|object| (*object).into())
-        .collect();
+    let mut chosen: Vec<Obj> = entries.iter().filter(fits).copied().collect();
+    chosen.sort_by(|one, other| entry(one).start.total_cmp(&entry(other).start));
+    let found: Vec<Value> = chosen.into_iter().map(Value::from).collect();
     web.new_array(&found).into()
 }
 
@@ -168,12 +168,32 @@ fn queue_news(web: &Web) {
     });
 }
 
+/// Records the first paint and the first contentful paint of the current
+/// window, once.
+pub fn note_paint(web: &Web) {
+    if web.scope().timeline.has_painted.replace(true) {
+        return;
+    }
+    let start = web.now();
+    for name in ["first-paint", "first-contentful-paint"] {
+        let made = EntryData {
+            name: name.to_owned(),
+            kind: "paint",
+            start,
+            duration: 0.0,
+            detail: Value::NULL,
+        };
+        let object = new_entry(web, None, made);
+        add(web, object);
+    }
+}
+
 /// Makes an entry.
 fn new_entry(web: &Web, proto: Option<Obj>, made: EntryData) -> Obj {
-    let name = if made.kind == "mark" {
-        "PerformanceMark"
-    } else {
-        "PerformanceMeasure"
+    let name = match made.kind {
+        "mark" => "PerformanceMark",
+        "paint" => "PerformancePaintTiming",
+        _ => "PerformanceMeasure",
     };
     let interface = Interface::named(name);
     let proto = proto.unwrap_or_else(|| web.proto_of_interface(interface));
@@ -463,6 +483,9 @@ pub const CLASSES: &[Class] = &[
             call("entryType", |web, this, _| Ok(web.text(entry(&this).kind))),
             call("startTime", |_, this, _| Ok(entry(&this).start.into())),
             call("duration", |_, this, _| Ok(entry(&this).duration.into())),
+            call("navigationId", |web, _, _| {
+                Ok(u32::from(web.scope().window.is_some()).into())
+            }),
         ],
     ),
     (
@@ -471,6 +494,7 @@ pub const CLASSES: &[Class] = &[
             new_mark(web, Some(proto), args).map(Value::from)
         })],
     ),
+    ("PerformancePaintTiming", &[call("toJSON", to_json)]),
     (
         "PerformanceMark PerformanceMeasure",
         &[call("detail", |_, this, _| Ok(entry(&this).detail))],

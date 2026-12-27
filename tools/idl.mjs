@@ -100,6 +100,32 @@ partial namespace WebAssembly {
 };
 enum ValueType {
   "i32", "i64", "f32", "f64", "v128", "externref", "anyfunc", "anyref", "eqref", "i31ref", "structref", "arrayref", "exnref"
+};
+partial interface mixin CanvasState {
+  undefined beginLayer(optional any options);
+  undefined endLayer();
+};
+dictionary WebSocketStreamOptions {
+  sequence<DOMString> protocols;
+  AbortSignal signal;
+};
+dictionary WebSocketCloseInfo {
+  [EnforceRange] unsigned short closeCode;
+  USVString reason = "";
+};
+[Exposed=(Window,Worker)]
+interface WebSocketStream {
+  constructor(USVString url, optional WebSocketStreamOptions options = {});
+  readonly attribute USVString url;
+  readonly attribute Promise<object> opened;
+  readonly attribute Promise<WebSocketCloseInfo> closed;
+  undefined close(optional WebSocketCloseInfo closeInfo = {});
+};
+[Exposed=(Window,Worker)]
+interface WebSocketError : DOMException {
+  constructor(optional DOMString message = "", optional WebSocketCloseInfo init = {});
+  readonly attribute unsigned short? closeCode;
+  readonly attribute USVString reason;
 };`;
 
 for (const spec of [...SPECS, "extras"]) {
@@ -110,6 +136,10 @@ for (const spec of [...SPECS, "extras"]) {
     console.error("missing", spec);
     continue;
   }
+  source = source.replace(
+    'optional boolean showUI = false, optional DOMString value = "")',
+    'optional boolean showUI = false, optional (TrustedHTML or DOMString) value = "")',
+  );
   for (const item of parse(source)) {
     const store = { interface: interfaces, namespace: interfaces, "interface mixin": mixins, dictionary: dictionaries }[item.type];
     if (store) {

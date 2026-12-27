@@ -16,6 +16,9 @@ use layout::view::pixels;
 use layout::{Shape, View};
 use std::cell::{Cell, RefCell};
 
+/// How far from the view elements with `loading=lazy` start to load.
+const LAZY_MARGIN: &str = "1250px";
+
 /// A rectangle: its place, width and height.
 type Rect = [f64; 4];
 
@@ -34,12 +37,15 @@ pub struct Lookers {
     stamp: Cell<u64>,
     /// Whether some are about to be told.
     is_telling: Cell<bool>,
+    /// Elements with `loading=lazy` that wait to come near the view.
+    lazy: RefCell<Vec<NodeRef>>,
 }
 
 unsafe impl Trace for Lookers {
     fn trace(&self, marker: &mut Marker) {
         self.seers.borrow().trace(marker);
         self.sizers.borrow().trace(marker);
+        self.lazy.borrow().trace(marker);
     }
 }
 
@@ -423,6 +429,113 @@ impl Web {
         }
     }
 
+    /// Makes an element with `loading=lazy` wait until it is near the view.
+    pub fn defer_lazy(&self, node: NodeRef) {
+        let mut waiting = self.roots.lookers.lazy.borrow_mut();
+        if !waiting.contains(&node) {
+            waiting.push(node);
+        }
+        drop(waiting);
+        self.want_frame();
+    }
+
+    /// Reports whether an element is in view or near enough to load.
+    pub fn is_near_view(&self, node: NodeRef) -> bool {
+        let Some(home) = self.global_for(node.owner()) else {
+            return false;
+        };
+        let margins = read_margins(LAZY_MARGIN).expect("the margin is valid");
+        let own = SeerData {
+            home,
+            callback: Value::UNDEFINED,
+            root: None,
+            margins,
+            scroll_margins: margins,
+            thresholds: Vec::new(),
+            delay: 0.0,
+            is_strict: false,
+            seen: RefCell::default(),
+            entries: RefCell::default(),
+        };
+        self.look(&own, node).seen.is_some()
+    }
+
+    /// Loads the elements that wait for the view and are near it, or no
+    /// longer ask to wait.
+    fn wake_lazy(&self) {
+        let waiting = self.roots.lookers.lazy.take();
+        if waiting.is_empty() {
+            return;
+        }
+        let waiting = List::from_vec(&self.heap, waiting);
+        for node in waiting.iter() {
+            let node = *node;
+            let is_lazy = self.is_lazy(node);
+            let Some(global) = self.global_for(node.owner()) else {
+                continue;
+            };
+            let is_ready = !is_lazy || (crate::node::is_connected(node) && self.is_near_view(node));
+            if !is_ready {
+                self.roots.lookers.lazy.borrow_mut().push(node);
+                continue;
+            }
+            self.in_realm(self.realm_of_window(global), || self.resume_lazy(node));
+        }
+    }
+
+    /// Reports whether an element asks to load when it is near the view and
+    /// its document may run programs, as only then that is honored.
+    pub fn is_lazy(&self, node: NodeRef) -> bool {
+        let is_asked = crate::form::attribute(node, dom::name::loading)
+            .is_some_and(|loading| loading.eq_ignore_ascii_case("lazy"));
+        let mut window = self.global_for(node.owner());
+        while is_asked && let Some(global) = window {
+            let Some(scope) = self.scope_of(global) else {
+                break;
+            };
+            let frame = scope.window.as_ref().and_then(|window| window.frame.get());
+            let allowed = frame.and_then(|frame| crate::form::attribute(frame, dom::name::sandbox));
+            let has_scripts = allowed.is_none_or(|allowed| {
+                allowed
+                    .split_ascii_whitespace()
+                    .any(|word| word.eq_ignore_ascii_case("allow-scripts"))
+            });
+            if !has_scripts {
+                return false;
+            }
+            window = self.parent_of(global);
+        }
+        is_asked
+    }
+
+    /// Stops an element from waiting for the view.
+    pub fn forget_lazy(&self, node: NodeRef) {
+        self.roots
+            .lookers
+            .lazy
+            .borrow_mut()
+            .retain(|own| *own != node);
+    }
+
+    /// Asks for a frame if an element waits for the view, as `loading` may
+    /// have changed.
+    pub fn lazy_changed(&self, node: NodeRef) {
+        if self.roots.lookers.lazy.borrow().contains(&node) {
+            self.want_frame();
+        }
+    }
+
+    /// Loads what an element waited with.
+    fn resume_lazy(&self, node: NodeRef) {
+        if node.is_html(dom::name::img) {
+            self.resume_picture(node);
+        } else if node.is_html(dom::name::iframe) {
+            self.resume_frame(node);
+        } else if crate::media::is_media(node) {
+            self.media_loading_changed(node);
+        }
+    }
+
     /// Returns a number that changes with the pages and all that can move what
     /// is on them.
     fn stamp(&self) -> u64 {
@@ -451,7 +564,9 @@ impl Web {
     /// Asks for a picture if observers may have something to see.
     pub fn notice_sights(&self) {
         let lookers = &self.roots.lookers;
-        let is_idle = lookers.seers.borrow().is_empty() && lookers.sizers.borrow().is_empty();
+        let is_idle = lookers.seers.borrow().is_empty()
+            && lookers.sizers.borrow().is_empty()
+            && lookers.lazy.borrow().is_empty();
         if !is_idle && !self.is_frame_due.get() && lookers.stamp.get() != self.stamp() {
             self.want_frame();
         }
@@ -470,6 +585,7 @@ impl Web {
             .borrow_mut()
             .retain(|object| globals.contains(&sizer(object).home));
         self.tell_sizes();
+        self.wake_lazy();
         let seers = lookers.seers.borrow().clone();
         for object in seers {
             let own = seer(&object);

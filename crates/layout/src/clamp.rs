@@ -19,7 +19,7 @@ pub fn lines_of(style: &Style) -> Option<u32> {
         Word::WEBKIT_BOX | Word::WEBKIT_INLINE_BOX
     );
     let is_down = style.word(Property::WEBKIT_BOX_ORIENT) == Word::VERTICAL;
-    match style.get(Property::WEBKIT_LINE_CLAMP) {
+    match style.get(Property::MAX_LINES) {
         Value::Number(count) if is_box && is_down && *count >= 1.0 => Some(*count as u32),
         _ => None,
     }

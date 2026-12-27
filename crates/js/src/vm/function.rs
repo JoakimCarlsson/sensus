@@ -309,6 +309,15 @@ impl Vm {
         Some(frame.code.template.realm)
     }
 
+    /// Returns the realm of the script or callback that started the running
+    /// code, which the specification calls the entry realm.
+    pub fn entry_realm(&self) -> Option<Gc<Realm>> {
+        let frames = self.state.stack.frames();
+        let is_script = |frame: &&super::stack::Frame| frame.code.template.read_from == 0;
+        let frame = frames.iter().rev().find(is_script).or(frames.first())?;
+        Some(frame.code.template.realm)
+    }
+
     /// Returns the function that called another one which runs, or `null`.
     pub(crate) fn caller_of(&self, function: Obj) -> Value {
         let frames = self.state.stack.frames();

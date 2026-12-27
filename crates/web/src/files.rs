@@ -393,6 +393,10 @@ pub const CLASSES: &[Class] = &[
                 };
                 Ok(streams::bytes::new_native(web, source).0.into())
             }),
+            call("textStream", |web, this, _| {
+                let stream = streams::bytes::of_bytes(web, known(&this).blob.bytes());
+                streams::transform::decoded(web, stream)
+            }),
             call("arrayBuffer", |web, this, _| {
                 web.new_bytes(known(&this).blob.bytes())
             }),

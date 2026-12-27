@@ -1069,7 +1069,11 @@ pub const CLASSES: &[Class] = &[
             }),
             call("setCustomValidity", |web, this, args| {
                 let node = web.node(this);
-                *web.info(node).complaint.borrow_mut() = web.string(args[0]);
+                let message = web
+                    .string(args[0])
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n");
+                *web.info(node).complaint.borrow_mut() = message;
                 node.touch();
                 Ok(Value::UNDEFINED)
             }),

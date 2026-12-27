@@ -358,7 +358,7 @@ pub const CLASSES: &[Class] = &[
             }),
             call("label", |web, this, _| {
                 let node = web.node(this);
-                let label = attribute(node, name::label).filter(|label| !label.is_empty());
+                let label = attribute(node, name::label);
                 Ok(web.text(&label.unwrap_or_else(|| option_text(node))))
             }),
             both(

@@ -3,7 +3,7 @@
 use super::object::apply;
 use crate::object::{Obj, Object};
 use crate::shape::Attributes;
-use crate::string::Builder;
+use crate::string::{Builder, JsStr};
 use crate::syntax::ast::FunctionKind;
 use crate::value::{Kind, Result, Value};
 use crate::vm::{Args, BoundData, Descriptor, ErrorKind, FunctionData, Proto, Vm};
@@ -86,9 +86,22 @@ fn to_string(vm: &Vm, args: &Args) -> Result {
     Ok(vm.text(&format!("function {name}() {{ [native code] }}")))
 }
 
+/// Returns the text of one part given to a constructor of functions, and notes
+/// in `is_trusted` if the host does not vouch for it.
+fn code_part(vm: &Vm, value: Value, is_trusted: &mut bool) -> Result<JsStr> {
+    match vm.vouched_code(value) {
+        Some(code) => vm.to_str(code),
+        None => {
+            *is_trusted = false;
+            vm.to_str(value)
+        }
+    }
+}
+
 /// Makes a function of the text of its parameters and body.
 fn from_text(vm: &Vm, args: &Args, prefix: &str, proto: Proto) -> Result {
     let mut params = Builder::with_capacity(64);
+    let mut is_trusted = true;
     let (body, before) = match args.list.split_last() {
         Some((body, before)) => (Some(*body), before),
         None => (None, &[][..]),
@@ -97,13 +110,12 @@ fn from_text(vm: &Vm, args: &Args, prefix: &str, proto: Proto) -> Result {
         if at > 0 {
             params.push_text(",");
         }
-        params.push_chars(vm.to_str(*param)?.chars());
+        params.push_chars(code_part(vm, *param, &mut is_trusted)?.chars());
     }
     let body = match body {
-        Some(body) => vm.to_str(body)?,
+        Some(body) => code_part(vm, body, &mut is_trusted)?,
         None => vm.to_str(vm.text(""))?,
     };
-    vm.check_code(prefix, params.chars(), body.chars())?;
     let mut text = Builder::with_capacity(params.len() + body.len() + 40);
     text.push_text(prefix);
     text.push_text(" anonymous(");
@@ -112,6 +124,8 @@ fn from_text(vm: &Vm, args: &Args, prefix: &str, proto: Proto) -> Result {
     text.push_chars(body.chars());
     text.push_text("\n}");
     let source = text.build(&vm.heap);
+    vm.check_compile(source.into(), is_trusted, "Function")?;
+    vm.check_code(prefix, params.chars(), body.chars())?;
     let new_target = if args.new_target.is_undefined() {
         args.callee.into()
     } else {

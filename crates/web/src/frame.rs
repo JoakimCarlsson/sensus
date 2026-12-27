@@ -80,6 +80,11 @@ impl Web {
             if scope.window.is_some() {
                 self.enter(scope.realm(), || {
                     self.tell_scrolls(scope.document());
+                    if crate::document::info(scope.document())
+                        .is_some_and(|info| info.ready.get() == crate::document::Ready::Complete)
+                    {
+                        crate::timing::note_paint(self);
+                    }
                     Ok(())
                 });
                 self.tell_queries(global);
@@ -100,11 +105,16 @@ impl Web {
                     }
                     running.remove(0).1
                 };
-                self.enter(scope.realm(), || {
+                let own = next.as_object().and_then(|it| self.realm_of(it).ok());
+                self.enter(own.unwrap_or_else(|| scope.realm()), || {
                     self.call_object(next, "", Value::UNDEFINED, &[now.into()])
                 });
             }
             if scope.window.is_some() {
+                self.enter(scope.realm(), || {
+                    self.run_transitions(scope.document());
+                    Ok(())
+                });
                 self.flush_motion(scope.document());
                 self.plan_motion(scope.document());
             }

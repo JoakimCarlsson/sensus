@@ -29,8 +29,8 @@ pub struct Window {
     document: Cell<Option<NodeRef>>,
     /// The event listeners are told about.
     pub event: Cell<Value>,
-    /// The custom elements.
-    pub registry: Registry,
+    /// The registry of custom elements, once it was asked for.
+    pub registry: Cell<Option<Gc<Registry>>>,
     /// The window around it.
     pub parent: Cell<Option<Obj>>,
     /// The element it is shown in.
@@ -70,7 +70,7 @@ impl Window {
         Window {
             document: Cell::new(None),
             event: Cell::new(Value::UNDEFINED),
-            registry: Registry::default(),
+            registry: Cell::new(None),
             parent: Cell::new(None),
             frame: Cell::new(None),
             opener: Cell::new(None),
@@ -104,13 +104,24 @@ pub fn enter(web: &Web, _outer: Obj, global: Obj) -> Result<Obj> {
     Ok(crate::origin::enter(web, global))
 }
 
+/// The data of the object between the prototypes of a window and of event
+/// targets: the window it holds the names of.
+struct Owner(Obj);
+
+unsafe impl Trace for Owner {
+    fn trace(&self, marker: &mut Marker) {
+        self.0.trace(marker);
+    }
+}
+
 /// The properties elements and frames give a window.
 static NAMES: Rules = Rules {
-    named: Some(|web, _, wanted| {
+    is_shadowable: true,
+    named: Some(|web, this, wanted| {
         if wanted.is_empty() {
             return None;
         }
-        let scope = web.scope();
+        let scope = web.scope_of(crate::object::data::<Owner>(&this)?.0)?;
         let document = scope.window.as_ref()?.document();
         for frame in web.frames(document) {
             if let Some(window) = web.scope_of(frame)
@@ -119,23 +130,14 @@ static NAMES: Rules = Rules {
                 return Some(web.outer_of(frame));
             }
         }
-        dom::Atom::find(wanted)?;
-        let goes_by = |node: &NodeRef| {
-            node.as_element().is_some_and(|element| {
-                element.id() == *wanted
-                    || ([name::embed, name::form, name::img, name::object].contains(&element.local)
-                        && element
-                            .attribute(name::name)
-                            .is_some_and(|name| *name == *wanted))
-            })
-        };
+        let goes_by = |node: &NodeRef| crate::collection::has_window_name(*node, wanted);
         let mut nodes = document.descendants().filter(goes_by);
         let first = nodes.next()?;
         if nodes.next().is_none() {
             return Some(web.wrap(first));
         }
         let wanted = dom::Atom::new(wanted);
-        let filter = crate::collection::Filter::Goes(crate::collection::has_name, wanted);
+        let filter = crate::collection::Filter::Goes(crate::collection::has_window_name, wanted);
         Some(crate::collection::elements(web, document, filter).into())
     }),
     ..Rules::NONE
@@ -153,10 +155,10 @@ static FRAMES: Rules = Rules {
 
 impl Web {
     /// Makes the object between the prototypes of windows and event targets.
-    pub fn new_window_properties(&self, parent: Obj) -> Obj {
+    pub fn new_window_properties(&self, parent: Obj, owner: Obj) -> Obj {
         let platform = Platform {
             head: crate::object::Head::new(Interface::named("EventTarget")),
-            data: (),
+            data: Owner(owner),
         };
         platform.head.rules.set(Some(&NAMES));
         let shape = self.root_shape(Some(parent));
@@ -196,11 +198,21 @@ impl Web {
         if let Some(head) = crate::object::head(&global) {
             head.rules.set(Some(&FRAMES));
         }
+        if url.scheme() == "about"
+            && let Some(parent) = scope.window().parent.get()
+            && let Some(above) = self.scope_of(parent)
+        {
+            let policies = above.trusted.policies.borrow().clone();
+            *scope.trusted.policies.borrow_mut() = policies;
+        }
         let is_secure = ["https", "wss", "file", "data"].contains(&url.scheme())
             || ["localhost", "127.0.0.1", "[::1]"].contains(&url.hostname().as_str())
             || url.hostname().ends_with(".localhost")
             || url.scheme() == "about" && source.is_none_or(|source| source.is_secure);
-        scope.is_secure.set(is_secure);
+        let around = self.parent_of(global);
+        let around = around.and_then(|parent| self.scope_of(parent));
+        let is_held_safely = around.is_none_or(|around| around.is_secure.get());
+        scope.is_secure.set(is_secure && is_held_safely);
         let is_apart = self.is_apart(global);
         *scope.origin.borrow_mut() = if is_apart || is_broken {
             Origin::opaque()
@@ -222,16 +234,20 @@ impl Web {
     }
 
     /// Replaces what a window shows. Returns the new global object and
-    /// document.
+    /// document. With `severs` the object that stood for the window is left
+    /// to stand for a closed one, and the window joins a group of its own,
+    /// without name or opener.
     pub fn navigate_window(
         &self,
         old: Obj,
         url: Url,
         source: Option<&Source>,
         is_broken: bool,
+        severs: bool,
     ) -> (Obj, NodeRef) {
         let before = self.scope_of(old).expect("the object is a window");
-        let outer = before.realm().outer.get();
+        let held = before.realm().outer.get();
+        let outer = held.filter(|_| !severs);
         self.destroy_window(old);
         let window = Window::new(Rc::clone(&before.window().place));
         let global = self.new_scope(WINDOW, Some(window), None);
@@ -245,9 +261,22 @@ impl Web {
         );
         to.parent.set(from.parent.get());
         to.frame.set(from.frame.get());
-        to.opener.set(from.opener.get());
-        *to.name.borrow_mut() = from.name.borrow().clone();
+        if severs {
+            self.roots
+                .tops
+                .borrow_mut()
+                .iter_mut()
+                .filter(|top| Some(**top) == held)
+                .for_each(|top| *top = outer);
+            to.place.session().part(self.next_number());
+        } else {
+            to.opener.set(from.opener.get());
+            *to.name.borrow_mut() = from.name.borrow().clone();
+        }
         self.set_up_window(global, outer, url, source, is_broken);
+        if !severs && to.place.is_first() && self.origin_of(old) == self.origin_of(global) {
+            crate::event::move_listeners(old, global);
+        }
         from.is_closed.set(true);
         if let Some(frame) = to.frame.get() {
             self.info(frame).window.set(Some(global));
@@ -288,6 +317,7 @@ impl Web {
         self.drop_sockets(global);
         self.drop_databases(global);
         self.stop_fetches(global);
+        self.send_deferred(global);
         self.drop_services(global);
         self.drop_sources(global, false);
         self.stop_workers(Some(global));
@@ -341,6 +371,27 @@ impl Web {
             .expect("the object is a window")
             .realm()
     }
+
+    /// Gives a location the members of its own that no program can change:
+    /// `toString`, which its prototype then lacks, `valueOf` and an empty
+    /// `Symbol.toPrimitive`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a member cannot be read or removed.
+    fn fix_location(&self, location: Obj) -> Result<()> {
+        let (text, value) = (self.key("toString"), self.key("valueOf"));
+        let shown = self.get(location, text)?;
+        let plain = self.get(location, value)?;
+        if let Some(proto) = location.proto() {
+            self.delete(proto, text)?;
+        }
+        self.put(location, text, shown, Attributes::ENUMERABLE);
+        self.put(location, value, plain, Attributes::NONE);
+        let primitive = self.state.keys.to_primitive;
+        self.put(location, primitive, Value::UNDEFINED, Attributes::NONE);
+        Ok(())
+    }
 }
 
 /// Returns when the document of a window got somewhere, in milliseconds since
@@ -364,8 +415,28 @@ fn set_timer(web: &Web, args: &[Value], repeats: bool) -> Result {
     let delay = args[1].as_number().unwrap_or(0.0).max(0.0);
     let given = args.get(2..).unwrap_or_default();
     let nesting = web.scope().nesting.get();
-    let number = start_timer(web, args[0], delay, repeats, given, 0, nesting + 1);
+    let is_function = args[0]
+        .as_object()
+        .is_some_and(|object| object.is_callable());
+    let handler = if is_function {
+        args[0]
+    } else {
+        let owner = match web.scope().window {
+            Some(_) => "Window",
+            None => "WorkerGlobalScope",
+        };
+        let method = if repeats { "setInterval" } else { "setTimeout" };
+        let sink = format!("{owner} {method}");
+        web.compliant(args[0], crate::trusted::Trust::Script, &sink)?
+    };
+    let number = start_timer(web, handler, delay, repeats, given, 0, nesting + 1);
     Ok(number.into())
+}
+
+/// Calls a function once after some milliseconds, as a timer of the current
+/// window.
+pub fn after(web: &Web, handler: Value, delay: f64) {
+    start_timer(web, handler, delay, false, &[], 0, 0);
 }
 
 /// Starts a timer again, or a new one if its number is 0.
@@ -395,12 +466,17 @@ fn start_timer(
         let Some(scope) = web.scope_of(global) else {
             return;
         };
+        let window = scope.window.as_ref();
+        if window.is_some_and(|window| window.is_closed.get()) {
+            return;
+        }
         scope.nesting.set(nesting);
         let given = List::from_vec(&web.heap, given.dense().to_vec());
         if repeats {
             web.running_timer.set(inner.get());
         }
-        web.enter(scope.realm(), || {
+        let own = handler.as_object().and_then(|it| web.realm_of(it).ok());
+        web.enter(own.unwrap_or_else(|| scope.realm()), || {
             if handler.is_object() {
                 return web.call(handler, web.outer_of(global), &given);
             }
@@ -463,12 +539,16 @@ fn go(web: &Web, global: Obj, url: Url) {
 
 /// Changes a part of the address.
 fn set_part(web: &Web, this: Obj, part: Part, args: &[Value]) -> Result {
-    let mut url = location(web, this);
+    let old = location(web, this);
+    let mut url = old.clone();
     let mut text = web.string(args[0]);
     if part == Part::Hash && text.is_empty() {
         text = "#".to_owned();
     }
     url.set(part, &text);
+    if part == Part::Hash && url.fragment().unwrap_or("") == old.fragment().unwrap_or("") {
+        return Ok(Value::UNDEFINED);
+    }
     go(web, owner(this), url);
     Ok(Value::UNDEFINED)
 }
@@ -476,7 +556,7 @@ fn set_part(web: &Web, this: Obj, part: Part, args: &[Value]) -> Result {
 /// Reads an address given by a program, which is relative to its own.
 fn read_url(web: &Web, value: Value) -> Result<Url> {
     let text = web.string(value);
-    let realm = web.running_realm().unwrap_or_else(|| web.realm());
+    let realm = web.entry_realm().unwrap_or_else(|| web.realm());
     let scope = web.scope_of(realm.global).unwrap_or_else(|| web.scope());
     web.resolve_url(scope.document(), &text).ok_or_else(|| {
         let message = format!("'{text}' is not a valid URL.");
@@ -520,6 +600,19 @@ fn single(web: &Web, this: Obj, name: &'static str, interface: Interface) -> Res
     })
 }
 
+/// Returns the document inside a frame or object if a program may reach it,
+/// or null.
+fn content_document(web: &Web, this: Obj) -> Result {
+    let inner = crate::info::info(web.node(this)).and_then(|info| info.window.get());
+    let Some(inner) = inner else {
+        return Ok(Value::NULL);
+    };
+    if !web.is_near(inner, web.realm().global) {
+        return Ok(Value::NULL);
+    }
+    Ok(web.wrap(window(web, inner).document()))
+}
+
 /// The members.
 pub const CLASSES: &[Class] = &[
     (
@@ -537,6 +630,7 @@ pub const CLASSES: &[Class] = &[
                         let made = crate::origin::LocationData(this);
                         let made = web.new_platform(crate::origin::LOCATION, made);
                         web.add_unforgeable(made, crate::origin::LOCATION);
+                        web.fix_location(made)?;
                         Ok(web.new_outer(made))
                     })
                 })
@@ -567,7 +661,12 @@ pub const CLASSES: &[Class] = &[
                 "opener",
                 |web, this, _| {
                     let own = window(web, this);
+                    let is_gone = |outer: Obj| {
+                        let scope = web.scope_of(web.inner_of(outer));
+                        scope.is_none_or(|scope| scope.window().is_closed.get())
+                    };
                     let opener = own.opener.get().filter(|_| !own.is_closed.get());
+                    let opener = opener.filter(|opener| !is_gone(*opener));
                     Ok(opener.map_or(Value::NULL, Into::into))
                 },
                 |web, this, args| {
@@ -589,7 +688,11 @@ pub const CLASSES: &[Class] = &[
                 },
             ),
             call("length", |web, this, _| {
-                Ok((web.frames(window(web, this).document()).len() as u32).into())
+                let own = window(web, this);
+                if own.is_closed.get() {
+                    return Ok(Value::int(0));
+                }
+                Ok((web.frames(own.document()).len() as u32).into())
             }),
             call("focus", |_, _, _| Ok(Value::UNDEFINED)),
             call("blur", |_, _, _| Ok(Value::UNDEFINED)),
@@ -601,8 +704,10 @@ pub const CLASSES: &[Class] = &[
                 single(web, this, "navigator", Interface::named("Navigator"))
             }),
             call("customElements", |web, this, _| {
-                let interface = Interface::named("CustomElementRegistry");
-                single(web, this, "customElements", interface)
+                web.in_realm(web.realm_of_window(this), || {
+                    let registry = web.window_registry(window(web, this));
+                    Ok(web.registry_object(registry).into())
+                })
             }),
             call("postMessage", crate::port::post_to_window),
             call("innerWidth", |web, this, _| {
@@ -828,7 +933,9 @@ pub const CLASSES: &[Class] = &[
             call("ancestorOrigins", |web, this, _| {
                 let global = owner(this);
                 if window(web, global).is_closed.get() {
-                    return Ok(crate::dialog::new_texts(web, Vec::new()).into());
+                    return web.kept(global, "ancestorOriginsClosed", || {
+                        Ok(crate::dialog::new_texts(web, Vec::new()))
+                    });
                 }
                 web.kept(global, "ancestorOrigins", || {
                     let up = |at: &Obj| window(web, *at).parent.get();
@@ -852,15 +959,19 @@ pub const CLASSES: &[Class] = &[
                 Ok(window.map_or(Value::NULL, |window| web.outer_of(window)))
             }),
             call("contentDocument", |web, this, _| {
-                let inner = crate::info::info(web.node(this)).and_then(|info| info.window.get());
-                let Some(inner) = inner else {
-                    return Ok(Value::NULL);
-                };
-                if !web.is_near(inner, web.realm().global) {
-                    return Ok(Value::NULL);
-                }
-                Ok(web.wrap(window(web, inner).document()))
+                content_document(web, this)
             }),
         ],
+    ),
+    (
+        "HTMLIFrameElement HTMLObjectElement HTMLEmbedElement",
+        &[call("getSVGDocument", |web, this, _| {
+            let found = content_document(web, this)?;
+            let is_svg = web
+                .as_node(found)
+                .and_then(crate::document::info)
+                .is_some_and(|info| info.content_type.borrow().starts_with("image/svg+xml"));
+            Ok(if is_svg { found } else { Value::NULL })
+        })],
     ),
 ];

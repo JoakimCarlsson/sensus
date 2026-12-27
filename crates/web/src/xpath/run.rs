@@ -100,7 +100,7 @@ impl Item {
             }
             Item::Node(node) => {
                 if let Some(element) = node.as_element() {
-                    return (element.namespace.url(), element.prefix, element.local);
+                    return (element.namespace.url(), element.prefix.get(), element.local);
                 }
                 if let Some(attr) = node.as_attr() {
                     let own = attr.attribute.borrow();

@@ -965,9 +965,29 @@ impl Driver {
             let _ = self.poller.change(&wire.socket, id, wanted);
             connection.interest = wanted;
         }
+        if ended && self.close_head(id) {
+            self.process(id);
+        }
         if ended {
             self.lose(id, Error::Reset);
         }
+    }
+
+    /// Ends the headers of a response whose server closed the connection
+    /// after a whole line of them. Returns whether there were such.
+    fn close_head(&mut self, id: u64) -> bool {
+        let Some(connection) = self.connections.get_mut(&id) else {
+            return false;
+        };
+        let Phase::One(wire, Some((reader, _))) = &mut connection.phase else {
+            return false;
+        };
+        let input = &mut wire.input;
+        let is_cut = reader.awaits_head() && input.starts_with(b"HTTP/") && input.ends_with(b"\n");
+        if is_cut {
+            input.extend_from_slice(b"\r\n");
+        }
+        is_cut
     }
 
     /// Lets requests use a connection whose preparations are done.

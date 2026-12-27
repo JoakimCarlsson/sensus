@@ -136,6 +136,8 @@ pub struct Shown {
     pub is_pending: bool,
     /// Whether the document waits for it.
     holds: bool,
+    /// The base address of the document where it began to wait for the view.
+    base: Option<url::Url>,
     /// Promises that wait for it.
     waits: Vec<Obj>,
 }
@@ -547,8 +549,7 @@ impl Web {
                 shown.url.clear();
             });
         }
-        let is_lazy = attribute(node, name::loading)
-            .is_some_and(|loading| loading.eq_ignore_ascii_case("lazy"));
+        let is_lazy = self.is_lazy(node);
         let is_new = self.with_shown(node, |shown| {
             shown.is_pending = true;
             !std::mem::replace(&mut shown.holds, !is_lazy) && !is_lazy
@@ -556,6 +557,14 @@ impl Web {
         if is_new {
             self.hold_load(document);
         }
+        if is_lazy {
+            let base = self.base_url(document);
+            self.with_shown(node, |shown| shown.base = Some(base));
+            self.defer_lazy(node);
+            return;
+        }
+        self.forget_lazy(node);
+        self.with_shown(node, |shown| shown.base = None);
         let realm = self.realm_of_window(global);
         self.in_realm(realm, || {
             self.queue_microtask(
@@ -571,6 +580,12 @@ impl Web {
                 vec![self.wrap(node), ticket.into()],
             );
         });
+    }
+
+    /// Loads the picture of an element that waited for the view.
+    pub fn resume_picture(&self, node: NodeRef) {
+        let ticket = self.info(node).ticket.get();
+        self.load_picture(node, ticket);
     }
 
     /// Returns what pictures an element asks for are kept under.
@@ -619,7 +634,15 @@ impl Web {
                 || picture_around(node).is_some();
             return self.fail_picture(node, Progress::Missing, String::new(), has_any);
         };
-        let Some(url) = self.resolve_url(document, &text) else {
+        let base = self.with_shown(node, |shown| shown.base.take());
+        let found = match base {
+            Some(base) => {
+                let encoding = self.encoding_in(document);
+                url::Url::parse_encoded(&text, Some(&base), encoding)
+            }
+            None => self.resolve_url(document, &text),
+        };
+        let Some(url) = found else {
             return self.fail_picture(node, Progress::Broken, text, true);
         };
         let shared = attribute(node, name::crossorigin);

@@ -21,6 +21,36 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use url::Url;
 
+/// Reads the text of a `color-scheme` property: 1 for light and 2 for dark in
+/// the schemes it names, or nothing if the text is not valid.
+fn read_scheme(text: &str) -> Option<u8> {
+    let mut words = text.split_ascii_whitespace().map(str::to_ascii_lowercase);
+    let mut scheme = 0;
+    let mut count = 0;
+    let mut has_only = false;
+    let mut has_normal = false;
+    for word in &mut words {
+        count += 1;
+        match word.as_str() {
+            "normal" => has_normal = true,
+            "only" if !has_only => has_only = true,
+            "light" => scheme |= 1,
+            "dark" => scheme |= 2,
+            "only" | "none" | "initial" | "inherit" | "unset" | "revert" | "revert-layer"
+            | "default" => return None,
+            other
+                if other.chars().all(|letter| {
+                    letter.is_ascii_alphanumeric() || letter == '-' || letter == '_'
+                }) => {}
+            _ => return None,
+        }
+    }
+    if count == 0 || (has_normal && count > 1) {
+        return None;
+    }
+    Some(scheme)
+}
+
 /// The style sheet of an element.
 pub struct Owned {
     /// The sheet.
@@ -169,8 +199,40 @@ impl Web {
         let mut device = self.device.get();
         if let Some(size) = global.and_then(|global| self.frame_size(global)) {
             (device.width, device.height) = size;
+            return device;
+        }
+        let [width, height, ..] =
+            global.map_or_else(Default::default, |global| self.bounds_of(global));
+        if width > 0 {
+            device.width = f64::from(width);
+        }
+        if height > 0 {
+            device.height = f64::from(height);
         }
         device
+    }
+
+    /// Returns the colour schemes the first valid `meta` element named
+    /// `color-scheme` of a document asks for: 1 for light and 2 for dark.
+    fn page_scheme(&self, document: NodeRef) -> u8 {
+        let info = info(document).expect("the document has data");
+        let version = crate::document::document_of(document).version.get();
+        if let Some((known, scheme)) = info.scheme.get()
+            && known == version
+        {
+            return scheme;
+        }
+        let scheme = document
+            .descendants()
+            .filter(|node| node.is_html(name::meta))
+            .filter(|node| {
+                attribute(*node, name::name)
+                    .is_some_and(|own| own.eq_ignore_ascii_case("color-scheme"))
+            })
+            .find_map(|node| read_scheme(&attribute(node, name::content)?))
+            .unwrap_or(0);
+        info.scheme.set(Some((version, scheme)));
+        scheme
     }
 
     /// Returns the styles of a document, with its rules as they are now.
@@ -187,7 +249,8 @@ impl Web {
         let motion = crate::motion::version();
         let version = crate::document::document_of(document).version.get();
         let states = crate::info::version();
-        let device = self.device_for(info.global.get());
+        let mut device = self.device_for(info.global.get());
+        device.scheme = self.page_scheme(document);
         let has_new_device = looks.styles.device.get() != device;
         if has_new_device {
             looks.styles.device.set(device);

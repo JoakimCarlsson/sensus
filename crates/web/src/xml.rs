@@ -712,7 +712,7 @@ pub fn parse_fragment(web: &Web, context: NodeRef, source: &str) -> Result<NodeR
         let Some(element) = node.as_element() else {
             continue;
         };
-        spaces.push((element.prefix, element.namespace));
+        spaces.push((element.prefix.get(), element.namespace));
         for attribute in &*element.attributes() {
             if attribute.namespace == Namespace::Xmlns {
                 let prefix = if attribute.prefix.is_empty() {
@@ -872,8 +872,8 @@ impl Writer {
                 element.local.to_string()
             }
         } else {
-            let mut prefix = spaces.prefix_for(url, element.prefix.as_str());
-            if element.prefix == name::xmlns {
+            let mut prefix = spaces.prefix_for(url, element.prefix.get().as_str());
+            if element.prefix.get() == name::xmlns {
                 prefix = Some("xmlns".to_owned());
             }
             if let Some(prefix) = prefix.filter(|_| !url.is_empty()) {
@@ -885,10 +885,10 @@ impl Writer {
                 format!("{prefix}:{}", element.local)
             } else if element.namespace == Namespace::Xml {
                 format!("xml:{}", element.local)
-            } else if !element.prefix.is_empty() {
-                let mut prefix = element.prefix.to_string();
+            } else if !element.prefix.get().is_empty() {
+                let mut prefix = element.prefix.get().to_string();
                 let is_taken = element.attributes().iter().any(|attribute| {
-                    attribute.prefix == name::xmlns && attribute.local == element.prefix
+                    attribute.prefix == name::xmlns && attribute.local == element.prefix.get()
                 });
                 if is_taken {
                     prefix = format!("ns{}", self.next);

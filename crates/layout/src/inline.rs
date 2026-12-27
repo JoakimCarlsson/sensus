@@ -1888,7 +1888,7 @@ impl Engine<'_> {
         let mut after_break = true;
         let mut placed: Vec<BoxId> = Vec::new();
         let is_balanced = style.word(Property::TEXT_WRAP_STYLE) == Word::BALANCE;
-        let clamp = match style.get(Property::WEBKIT_LINE_CLAMP) {
+        let clamp = match style.get(Property::MAX_LINES) {
             Value::Number(lines) => Some(*lines as usize),
             _ => None,
         };

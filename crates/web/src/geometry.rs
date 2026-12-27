@@ -227,6 +227,13 @@ static LIST: Rules = Rules {
     ..Rules::NONE
 };
 
+/// Returns the numbers of a matrix and whether it is one of the plane, if an
+/// object is a matrix.
+pub(crate) fn matrix_of(object: &Obj) -> Option<(Matrix, bool)> {
+    let own = data::<MatrixData>(object)?;
+    Some((own.matrix.get(), own.is_flat.get()))
+}
+
 /// Packs an object of this module, if it is one.
 pub fn pack(object: Obj) -> Option<Packed> {
     let name = crate::object::head(&object)?.interface.get().name();

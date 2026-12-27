@@ -506,7 +506,9 @@ pub fn run_jobs(web: &Web, key: &str, scope: &Url) {
 
 /// Registers a service worker.
 fn register(web: &Web, _: Obj, args: &[Value]) -> Result {
-    let text = web.string(args[0]);
+    let sink = "ServiceWorkerContainer register";
+    let given = web.compliant(args[0], crate::trusted::Trust::ScriptUrl, sink)?;
+    let text = web.string(given);
     let base = web.base_url(web.document());
     let url = read_url(web, &text, &base, "scriptURL")?;
     let scope = match web.string_field(args[1], "scope") {

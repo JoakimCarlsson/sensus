@@ -115,6 +115,18 @@ fn trim(mut text: &[u8]) -> &[u8] {
     text
 }
 
+/// Removes the spaces and tabs around a header value. A carriage return that
+/// ends no line stays, so that what reads the value can refuse it.
+fn unpadded(mut text: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = text {
+        text = rest;
+    }
+    while let [rest @ .., b' ' | b'\t'] = text {
+        text = rest;
+    }
+    text
+}
+
 impl Reader {
     /// Creates a reader for the response to a request with this method.
     pub(crate) fn new(method: &str) -> Self {
@@ -232,6 +244,11 @@ impl Reader {
         Ok(())
     }
 
+    /// Reports whether the headers have not ended yet.
+    pub(crate) fn awaits_head(&self) -> bool {
+        matches!(self.state, State::Head)
+    }
+
     /// Reports whether the end of the connection ends the response properly.
     ///
     /// # Errors
@@ -334,7 +351,7 @@ pub(crate) fn parse_head(input: &[u8]) -> Result<Head, Error> {
         };
         let name = trim(&text[..colon]);
         if !name.is_empty() {
-            fields.push((widen(name), widen(trim(&text[colon + 1..]))));
+            fields.push((widen(name), widen(unpadded(&text[colon + 1..]))));
         }
     }
     Ok(Head {

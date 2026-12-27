@@ -30,6 +30,7 @@ const HTTP2_HOST: &str = "https://web-platform.test:9000";
 /// Replaces the script that shows results.
 const REPORT: &str = "
 setup({ output: false });
+add_result_callback(function (test) { console.log('TRACE ' + test.status + ' ' + test.name); });
 add_completion_callback(function (tests, status) {
     var bad = tests.filter(function (test) { return test.status !== 0; });
     console.log('WPT ' + status.status + ' ' + (tests.length - bad.length) + ' ' + tests.length
@@ -62,7 +63,7 @@ fn settings(is_done: Arc<AtomicBool>) -> Settings {
         console: Arc::new(move |_, text| {
             if text == "END" {
                 is_done.store(true, Ordering::Relaxed);
-            } else {
+            } else if !text.starts_with("TRACE ") || std::env::var_os("WPT_TRACE").is_some() {
                 println!("{text}");
             }
         }),
@@ -77,12 +78,45 @@ fn settings(is_done: Arc<AtomicBool>) -> Settings {
     }
 }
 
+/// Returns how long a test may take: the suite marks those that need much
+/// longer than others.
+fn limit() -> Duration {
+    if std::env::var_os("WPT_LONG").is_some() {
+        LIMIT * 6
+    } else {
+        LIMIT
+    }
+}
+
+/// Reports whether a test below a folder says that it takes long.
+fn is_long(root: &Path, test: &str) -> bool {
+    let file = test
+        .split('?')
+        .next()
+        .unwrap_or(test)
+        .trim_start_matches('/');
+    let is_made = file.ends_with(".any.html") || file.ends_with(".window.html");
+    let file = match file.strip_suffix(".html").filter(|_| is_made) {
+        Some(start) => format!("{start}.js"),
+        None => file.to_owned(),
+    };
+    let source = std::fs::read(root.join(file)).unwrap_or_default();
+    let source = String::from_utf8_lossy(&source);
+    [
+        "name=\"timeout\" content=\"long\"",
+        "name=timeout content=long",
+        "META: timeout=long",
+    ]
+    .iter()
+    .any(|mark| source.contains(mark))
+}
+
 /// Runs one test in this process.
 fn run_one(path: &str) {
     let is_done = Arc::new(AtomicBool::new(false));
     let page = Page::new(settings(is_done.clone()));
     page.navigate(address(path));
-    page.run(LIMIT, |_| is_done.load(Ordering::Relaxed));
+    page.run(limit(), |_| is_done.load(Ordering::Relaxed));
     let _ = std::io::stdout().flush();
     std::process::exit(0);
 }
@@ -376,14 +410,19 @@ fn collect(root: &Path, folder: &Path, tests: &mut Vec<String>) {
     }
 }
 
-/// Runs a test in a process of its own. Returns its line of the result.
-fn run_apart(test: &str) -> (bool, String) {
+/// Runs a test in a process of its own, which has more time if it is long.
+/// Returns its line of the result.
+fn run_apart(test: &str, is_long: bool) -> (bool, String) {
     let program = std::env::current_exe().expect("the program has a path");
-    let child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args([if has_pictures() { "--picture" } else { "--one" }, test])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
+        .stderr(Stdio::piped());
+    if is_long {
+        command.env("WPT_LONG", "1");
+    }
+    let child = command.spawn();
     let Ok(mut child) = child else {
         return (false, format!("ERROR {test}"));
     };
@@ -404,7 +443,11 @@ fn run_apart(test: &str) -> (bool, String) {
         if let Ok(Some(status)) = child.try_wait() {
             break Some(status);
         }
-        let longest = LIMIT * if has_pictures() { 5 } else { 2 };
+        let longest = match (has_pictures(), is_long) {
+            (true, _) => LIMIT * 5,
+            (false, true) => LIMIT * 7,
+            (false, false) => LIMIT * 2,
+        };
         if start.elapsed() > longest {
             let _ = child.kill();
             let _ = child.wait();
@@ -488,7 +531,7 @@ fn main() {
                 loop {
                     let at = next.fetch_add(1, Ordering::Relaxed);
                     let Some(test) = tests.get(at) else { break };
-                    let (is_good, line) = run_apart(test);
+                    let (is_good, line) = run_apart(test, is_long(&root, test));
                     passed.fetch_add(usize::from(is_good), Ordering::Relaxed);
                     lines.lock().expect("nobody panics")[at] = line;
                 }

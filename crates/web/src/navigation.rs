@@ -7,6 +7,7 @@ use crate::document::{self, DocumentInfo, Ready, blank, info};
 use crate::event;
 use crate::fetching::{Mode, Outcome, Request, Response, Visit};
 use crate::idl::Interface;
+use crate::isolation::{Embedding, OpenerPolicy, demands_consent};
 use crate::mime::Mime;
 use crate::origin::Origin;
 use crate::service::registry::{News, Reply, Seen, tell};
@@ -36,6 +37,8 @@ pub struct Source {
     pub is_secure: bool,
     /// What addresses are relative to.
     pub base: Url,
+    /// Which ties an empty document from there keeps to other windows.
+    pub policy: OpenerPolicy,
 }
 
 /// A document in the history.
@@ -82,11 +85,14 @@ pub struct Session {
     /// The number of the step that is shown.
     at: Cell<usize>,
     /// Tells apart windows that know nothing of each other.
-    group: u32,
+    group: Cell<u32>,
     /// Whether a program opened it.
     is_opened: bool,
     /// Whether it was opened as a small window.
     is_popup: bool,
+    /// The width, height and place on the screen of a small window, zero
+    /// where it has none of its own.
+    pub bounds: [u32; 4],
     /// What pages stored for as long as it is open.
     pub areas: RefCell<crate::storage::Areas>,
 }
@@ -142,6 +148,11 @@ impl Session {
     fn len(&self) -> usize {
         self.steps.borrow().len()
     }
+
+    /// Makes its windows a group of their own.
+    pub fn part(&self, group: u32) {
+        self.group.set(group);
+    }
 }
 
 /// Sets what a place shows in a step.
@@ -156,6 +167,11 @@ impl Place {
     /// Returns the history it belongs to.
     pub fn session(&self) -> &Session {
         &self.session
+    }
+
+    /// Reports whether it still shows the empty document it began with.
+    pub fn is_first(&self) -> bool {
+        self.is_fresh.get()
     }
 }
 
@@ -191,6 +207,12 @@ pub struct Place {
     reserved: RefCell<Option<(String, Option<u32>)>>,
     /// The service worker that waits until the next document is there.
     follower: RefCell<Option<Reply>>,
+    /// The ties the document it shows keeps to other windows, and the origin
+    /// that goes with them.
+    opener_policy: RefCell<(OpenerPolicy, String)>,
+    /// Whether the next document is made by a program of the one that is
+    /// shown, whose ties it keeps.
+    keeps_policy: Cell<bool>,
 }
 
 /// What a window that waits shows first: a request and the window it is from.
@@ -220,6 +242,9 @@ pub struct Opening {
     pub is_popup: bool,
     /// Whether the user wants it and not the page.
     pub is_users: bool,
+    /// The width, height and place on the screen it asks for, zero where it
+    /// asks for none.
+    pub bounds: [u32; 4],
 }
 
 /// Returns the window or worker of a held cell.
@@ -268,21 +293,6 @@ fn policy_of(response: &Response) -> Option<String> {
     known.last().map(str::to_owned)
 }
 
-/// Reports whether a server demands that others agree to be embedded.
-fn demands_consent(response: &Response) -> bool {
-    let value = response
-        .header("cross-origin-embedder-policy")
-        .unwrap_or("");
-    let value = value.split(';').next().unwrap_or("").trim();
-    ["require-corp", "credentialless"].contains(&value)
-}
-
-/// Reports whether a server wants no ties to windows of other origins.
-fn is_reserved(response: &Response) -> bool {
-    let value = response.header("cross-origin-opener-policy").unwrap_or("");
-    value.split(';').next().unwrap_or("").trim() == "same-origin"
-}
-
 /// Returns the text of a response, in an encoding if nothing says otherwise.
 fn read_text(response: &Response, kind: &str, fallback: Encoding) -> (String, &'static str) {
     let mime = response.mime();
@@ -310,6 +320,20 @@ impl Web {
             .map_or(outer, |data| data.global.get())
     }
 
+    /// Returns the width, height and place on the screen of the window a
+    /// global object belongs to, zero where it has none of its own.
+    pub fn bounds_of(&self, global: Obj) -> [u32; 4] {
+        let window = self.scope_of(global).and_then(|scope| {
+            let window = scope.window.as_ref()?;
+            window
+                .frame
+                .get()
+                .is_none()
+                .then(|| window.place.session().bounds)
+        });
+        window.unwrap_or_default()
+    }
+
     /// Returns where a window is.
     fn place(&self, global: Obj) -> Rc<Place> {
         let scope = self.scope_of(global).expect("the object is a window");
@@ -323,6 +347,7 @@ impl Web {
             origin: scope.origin.borrow().clone(),
             is_secure: scope.is_secure.get(),
             base: self.base_url(scope.document()),
+            policy: self.policy_from(global),
         }
     }
 
@@ -347,7 +372,7 @@ impl Web {
     /// one that opens it.
     pub fn new_top(&self, opener: Option<Obj>, how: Opening) -> Obj {
         let group = match opener.filter(|_| !how.is_apart) {
-            Some(opener) => self.place(opener).session.group,
+            Some(opener) => self.place(opener).session.group.get(),
             None => self.next_number(),
         };
         let areas = opener.filter(|_| !how.is_apart).map(|opener| {
@@ -356,12 +381,17 @@ impl Web {
         });
         let session = Session {
             areas: RefCell::new(areas.unwrap_or_default()),
-            group,
+            group: Cell::new(group),
             is_opened: opener.is_some(),
             is_popup: how.is_popup,
+            bounds: if how.is_popup { how.bounds } else { [0; 4] },
             ..Session::default()
         };
         let place = self.new_place((0, 0), Rc::new(session));
+        if let Some(opener) = opener {
+            let ties = (self.policy_from(opener), self.origin_of(opener));
+            *place.opener_policy.borrow_mut() = ties;
+        }
         let source = opener
             .filter(|_| !how.is_apart)
             .map(|opener| self.source_of(opener));
@@ -413,8 +443,20 @@ impl Web {
         self.shown_in(global).number.get()
     }
 
-    /// Loads the content of a frame.
+    /// Loads the content of a frame, or lets it wait for the view if it is
+    /// lazy.
     pub fn load_frame(&self, node: NodeRef) {
+        self.forget_lazy(node);
+        self.load_frame_when(node, false);
+    }
+
+    /// Loads the content of a frame that waited for the view.
+    pub fn resume_frame(&self, node: NodeRef) {
+        self.load_frame_when(node, true);
+    }
+
+    /// Loads the content of a frame, unless it is lazy and not ready.
+    fn load_frame_when(&self, node: NodeRef, is_ready: bool) {
         let Some(parent) = self.global_for(node.owner()) else {
             return;
         };
@@ -467,14 +509,25 @@ impl Web {
         let src = read(name::src).filter(|src| !src.is_empty());
         let url = src.and_then(|src| self.resolve_url(node.owner(), &src));
         let is_blank = |url: &Url| url.scheme() == "about" && url.path() == "blank";
+        let is_lazy = !is_ready && node.is_html(name::iframe) && self.is_lazy(node);
+        let is_remote = |url: &Url| url.scheme() != "about" && url.scheme() != "javascript";
+        if is_lazy && url.as_ref().is_some_and(is_remote) {
+            self.defer_lazy(node);
+            return;
+        }
+        let step = if !is_new && !self.shown_in(global).is_over.get() {
+            How::Replace
+        } else {
+            How::Push
+        };
         match url {
             Some(url) if !is_blank(&url) => {
                 let request = self.request_for(parent, url, false);
-                self.visit(global, parent, request, None, How::Push);
+                self.visit(global, parent, request, None, step);
             }
             Some(url) if !is_new => {
                 let request = self.request_for(parent, url, false);
-                self.visit(global, parent, request, None, How::Push);
+                self.visit(global, parent, request, None, step);
             }
             other => {
                 if let Some(url) = other {
@@ -487,6 +540,19 @@ impl Web {
                 }
             }
         }
+    }
+
+    /// Reports whether a window or one around it shows a document of another
+    /// site than an address.
+    pub fn is_under_strangers(&self, window: Option<Obj>, url: &Url) -> bool {
+        let Some(own) = Origin::of(url) else {
+            return false;
+        };
+        let up = |at: &Obj| self.parent_of(*at);
+        std::iter::successors(window, up).any(|at| {
+            let scope = self.scope_of(at);
+            scope.is_some_and(|scope| !scope.origin.borrow().is_same_site(&own))
+        })
     }
 
     /// Returns the request for a document another one leads to.
@@ -548,6 +614,9 @@ impl Web {
             if is_kept { How::Replace } else { How::Push },
         );
         self.show_inside(global, &made, &old, true);
+        if let Some(scope) = self.scope_of(global) {
+            self.scroll_to_fragment(scope.document());
+        }
     }
 
     /// Notes what a place shows now.
@@ -596,14 +665,87 @@ impl Web {
         });
     }
 
+    /// Reports whether the headers of a response let it be shown in the frame
+    /// of a window. `frame-ancestors` of a `Content-Security-Policy` replaces
+    /// `X-Frame-Options`; it is only enforced if it names nothing but `'self'`
+    /// and `'none'`.
+    fn may_be_framed(&self, global: Obj, response: &Response) -> bool {
+        let origin = Origin::of(&response.url);
+        let origin = origin.as_ref().filter(|origin| !origin.is_opaque());
+        let is_nested_in_own = || {
+            let mut next = self
+                .scope_of(global)
+                .and_then(|scope| scope.window().parent.get());
+            while let Some(scope) = next.and_then(|parent| self.scope_of(parent)) {
+                let around = scope.origin.borrow();
+                if origin.is_none_or(|origin| origin.text() != around.text()) {
+                    return false;
+                }
+                next = scope.window().parent.get();
+            }
+            true
+        };
+        let mut has_ancestors = false;
+        let mut is_allowed = true;
+        for policy in response
+            .all("content-security-policy")
+            .flat_map(|text| text.split(','))
+        {
+            for directive in policy.split(';') {
+                let mut words = directive.split_ascii_whitespace();
+                let name = words.next().unwrap_or("");
+                if !name.eq_ignore_ascii_case("frame-ancestors") {
+                    continue;
+                }
+                has_ancestors = true;
+                let sources: Vec<String> = words.map(str::to_ascii_lowercase).collect();
+                let is_understood = sources
+                    .iter()
+                    .all(|source| source == "'self'" || source == "'none'");
+                if is_understood {
+                    let is_own = sources.iter().any(|source| source == "'self'");
+                    is_allowed &= is_own && is_nested_in_own();
+                }
+            }
+        }
+        if has_ancestors {
+            return is_allowed;
+        }
+        let mut values: Vec<String> = response
+            .all("x-frame-options")
+            .flat_map(|text| text.split(','))
+            .map(|value| value.trim().to_ascii_lowercase())
+            .collect();
+        values.sort();
+        values.dedup();
+        let is_known =
+            |value: &String| ["deny", "allowall", "sameorigin"].contains(&value.as_str());
+        match values.as_slice() {
+            [only] if only == "deny" => false,
+            [only] if only == "sameorigin" => is_nested_in_own(),
+            [_] => true,
+            several => !several.iter().any(is_known),
+        }
+    }
+
     /// Finds the element an address points at.
     pub fn find_target(&self, document: NodeRef, url: &Url) {
         let Some(own) = info(document) else { return };
         let target = url.fragment().and_then(|name| {
-            crate::text::by_id(document, name).or_else(|| {
-                let name = url::percent_decode(name.as_bytes());
-                crate::text::by_id(document, &String::from_utf8_lossy(&name))
-            })
+            let decoded = url::percent_decode(name.as_bytes());
+            let decoded = String::from_utf8_lossy(&decoded);
+            crate::text::by_id(document, name)
+                .or_else(|| crate::text::by_id(document, &decoded))
+                .or_else(|| {
+                    dom::Tree::descendants(document).find(|node| {
+                        node.is_html(dom::name::a)
+                            && node.as_element().is_some_and(|element| {
+                                element
+                                    .attribute(dom::name::name)
+                                    .is_some_and(|value| *value == *decoded)
+                            })
+                    })
+                })
         });
         own.target.set(target);
     }
@@ -695,6 +837,9 @@ impl Web {
         place.is_leaving.set(true);
         let may_leave = self.ask_to_leave(global);
         place.is_leaving.set(false);
+        if let Some(frame) = frame {
+            self.forget_lazy(frame);
+        }
         if scope.window().is_closed.get() || !may_leave {
             return may_leave;
         }
@@ -732,11 +877,18 @@ impl Web {
                     is_manual: Cell::new(false),
                 }),
             };
+            if entry.text.is_some() {
+                web.place(global).keeps_policy.set(true);
+            }
             web.show(global, outcome, &entry, how);
         };
         let mut request = request;
         request.place = place.id;
         request.visit = visit;
+        let parent = self.parent_of(global);
+        request.is_top = parent.is_none();
+        request.is_foreign = self.is_under_strangers(parent, &request.url);
+        request.embedding = parent.map_or_else(Embedding::default, |it| self.embedding_of(it));
         let ticket = self.next_ticket.get();
         place.ticket.set(ticket);
         place.visit.set(ticket);
@@ -761,7 +913,6 @@ impl Web {
             return;
         }
         let text = url.to_string();
-        let source = url::percent_decode(&text.as_bytes()["javascript:".len()..]);
         let held = vec![global.erase(), from.erase()];
         let place = self.place(global);
         let scope = self.scope_of(global).expect("the object is a window");
@@ -776,13 +927,22 @@ impl Web {
             let place = web.place(global);
             let frame = scope.window().frame.get();
             let name = web.shown_in(global).url.borrow().to_string();
-            let value = web.enter(scope.realm(), || web.run_script(&source, &name));
+            let asker = web.scope_of(from).expect("the object is a window").realm();
+            let source = web.in_realm(asker, || {
+                let code = url::percent_decode(&text.as_bytes()["javascript:".len()..]);
+                let code = String::from_utf8_lossy(&code).into_owned();
+                web.compliant_program(&code)
+            });
+            let value = source.and_then(|source| {
+                web.enter(scope.realm(), || web.run_script(source.as_bytes(), &name))
+            });
             let text = value.and_then(|value| value.as_string());
             let is_gone = scope.window().is_closed.get();
             if let Some(text) = text.filter(|_| !is_gone) {
                 let kind = "text/html;charset=utf-8".to_owned();
                 let headers = vec![("Content-Type".to_owned(), kind)];
                 let url = web.shown_in(global).url.borrow().clone();
+                place.keeps_policy.set(true);
                 let body = text.to_string().into_bytes();
                 let mut request = web.request_for(from, url.clone(), false);
                 request.url = url.clone();
@@ -942,6 +1102,12 @@ impl Web {
             }
             return;
         }
+        let outcome = match outcome {
+            Ok(response) if frame.is_some() && !self.may_be_framed(global, &response) => {
+                Err("net::ERR_BLOCKED_BY_RESPONSE".to_owned())
+            }
+            other => other,
+        };
         let failure = outcome.as_ref().err().cloned();
         if let Some(message) = &failure
             && frame.is_none()
@@ -975,8 +1141,12 @@ impl Web {
             });
         }
         let is_gone = failure.is_some();
+        let is_first = place.is_fresh.get();
+        let severs = frame.is_none()
+            && !place.keeps_policy.take()
+            && self.takes_ties(&place, &url, source.as_ref(), &response, is_first);
         let (global, document) =
-            self.navigate_window(global, url.clone(), source.as_ref(), is_gone);
+            self.navigate_window(global, url.clone(), source.as_ref(), is_gone, severs);
         let own = info(document).expect("just made");
         match &how {
             How::Traverse(entry) => own.number.set(entry.document),
@@ -1009,7 +1179,9 @@ impl Web {
         self.in_realm(scope.realm(), || self.load_state(global, &entry));
         self.tell(|watcher| watcher.window_shown(self, global, Some(&response)));
         self.tell_follower(global, failure.is_none());
-        let kind = response.header("content-type").unwrap_or("text/html");
+        let kind = response.mime();
+        let kind = kind.map_or_else(|| "text/html".to_owned(), |kind| kind.to_string());
+        let kind = kind.as_str();
         let around = self.parent_of(global);
         let around = around.filter(|around| self.origin_of(*around) == self.origin_of(global));
         let fallback = match around.and_then(|around| info(self.scope_of(around)?.document())) {
@@ -1019,6 +1191,9 @@ impl Web {
         let fallback = fallback.unwrap_or(Encoding::UTF_8);
         let (text, encoding) = read_text(&response, kind, fallback);
         own.encoding.set(encoding);
+        if let Some(refresh) = response.header("refresh") {
+            self.declare_refresh(document, refresh);
+        }
         self.load_source(document, &text, kind);
     }
 
@@ -1030,6 +1205,10 @@ impl Web {
         request.url = response.url.clone();
         *own.referrer.borrow_mut() = crate::fetching::referrer_for(&request).unwrap_or_default();
         *own.modified.borrow_mut() = modified_of(response);
+        if let Some(document) = scope.document().as_document() {
+            let language = response.header("content-language").unwrap_or_default();
+            *document.language.borrow_mut() = language.to_owned();
+        }
         own.status.set(response.status);
         let around = scope.window().parent.get();
         let around = around.and_then(|parent| self.scope_of(parent));
@@ -1042,10 +1221,25 @@ impl Web {
             *own.policy.borrow_mut() = policy;
         }
         let is_local = ["about", "blob", "data"].contains(&own.url.borrow().scheme());
+        let mut policies = crate::trusted::from_headers(response);
+        if is_local && let Some(around) = around {
+            policies.extend(around.trusted.policies.borrow().iter().cloned());
+        }
+        *scope.trusted.policies.borrow_mut() = policies;
+        scope
+            .embedding
+            .set((!is_local).then(|| match scope.is_secure.get() {
+                true => Embedding::of(response),
+                false => Embedding::Open,
+            }));
         let is_isolated = scope.is_secure.get()
             && match around {
                 Some(around) => around.is_isolated.get() && (is_local || demands_consent(response)),
-                None => demands_consent(response) && is_reserved(response),
+                None => {
+                    let place = self.place(global);
+                    let ties = place.opener_policy.borrow().0;
+                    ties == OpenerPolicy::SameOriginIsolated
+                }
             };
         scope.is_isolated.set(is_isolated);
         let wish = response.header("origin-agent-cluster").map(str::trim);
@@ -1108,6 +1302,7 @@ impl Web {
         for frame in self.frames(document) {
             self.leave(frame);
         }
+        self.send_deferred(global);
         own.no_write.set(own.no_write.get() - 1);
         place.is_leaving.set(false);
     }
@@ -1228,11 +1423,58 @@ impl Web {
                 return found;
             }
         }
-        let group = self.place(from).session.group;
+        let group = self.place(from).session.group.get();
         let tops = self.roots.tops.borrow().clone();
         let tops = tops.into_iter().map(|top| self.inner_of(top));
-        let mut near = tops.filter(|top| self.place(*top).session.group == group);
+        let mut near = tops.filter(|top| self.place(*top).session.group.get() == group);
         near.find_map(|top| self.windows_in(top).into_iter().find(is_named))
+    }
+
+    /// Returns the ties an empty document made by a window keeps to other
+    /// windows: those of the window around all of it if that is of its origin.
+    fn policy_from(&self, global: Obj) -> OpenerPolicy {
+        let up = |at: &Obj| self.parent_of(*at);
+        let top = std::iter::successors(Some(global), up)
+            .last()
+            .unwrap_or(global);
+        if self.origin_of(top) != self.origin_of(global) {
+            return OpenerPolicy::UnsafeNone;
+        }
+        self.place(top).opener_policy.borrow().0
+    }
+
+    /// Reports whether the windows a window opens learn nothing of it, being
+    /// inside a document that keeps to its own origin and not of that.
+    fn cuts_openers(&self, from: Obj) -> bool {
+        let up = |at: &Obj| self.parent_of(*at);
+        let top = std::iter::successors(Some(from), up).last().unwrap_or(from);
+        self.origin_of(top) != self.origin_of(from)
+            && self.place(top).opener_policy.borrow().0.cuts_strangers()
+    }
+
+    /// Notes which ties the next document of a window of its own keeps, which
+    /// came from `url` with a response. Returns whether the window leaves its
+    /// group for it. An empty document and one from a blob take the ties of
+    /// whoever asked for them, and only secure servers can name some.
+    fn takes_ties(
+        &self,
+        place: &Place,
+        url: &Url,
+        source: Option<&Source>,
+        response: &Response,
+        is_first: bool,
+    ) -> bool {
+        let is_secure = url.scheme() == "https"
+            || ["localhost", "127.0.0.1", "[::1]"].contains(&url.hostname().as_str());
+        let policy = match url.scheme() {
+            "about" | "blob" => source.map(|source| source.policy).unwrap_or_default(),
+            "http" | "https" if is_secure => OpenerPolicy::of(response),
+            _ => OpenerPolicy::UnsafeNone,
+        };
+        let own = Origin::of(url).or_else(|| source.map(|source| source.origin.clone()));
+        let origin = own.map_or_else(|| "null".to_owned(), |own| own.text().to_owned());
+        let active = place.opener_policy.replace((policy, origin.clone()));
+        OpenerPolicy::parts((active.0, &active.1), (policy, &origin), is_first)
     }
 
     /// Goes to an address in the window with a name or a new one. Returns the
@@ -1254,6 +1496,10 @@ impl Web {
         if self.shown_in(from).no_write.get() > 0 && self.place(from).is_leaving.get() {
             return None;
         }
+        let how = Opening {
+            is_apart: how.is_apart || self.cuts_openers(from),
+            ..how
+        };
         let made = self.new_top(Some(from), how);
         let scope = self.scope_of(made).expect("just made");
         if !name.eq_ignore_ascii_case("_blank") && !how.is_apart {
@@ -1353,6 +1599,7 @@ impl Web {
             is_apart: is_quiet || has("noopener") || is_new && !has("opener"),
             is_quiet,
             is_popup: false,
+            bounds: [0; 4],
             is_users: is_apart,
         };
         let mut request = self.request_for(from, url, is_quiet);
@@ -1415,6 +1662,21 @@ impl Web {
     }
 }
 
+/// Returns the number a window feature asks for: the one its text begins with,
+/// at least `least`, which a negative one gives. Text that begins with no
+/// number, or with zero, asks for nothing and gives zero.
+fn asked_number(text: &str, least: u32) -> u32 {
+    let text = text.trim_start();
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let end = digits.find(|c: char| !c.is_ascii_digit());
+    let number: u32 = digits[..end.unwrap_or(digits.len())].parse().unwrap_or(0);
+    match number {
+        0 => 0,
+        _ if text.starts_with('-') => least,
+        _ => number.max(least),
+    }
+}
+
 /// Reads what a program wants of a new window.
 fn read_features(text: &str) -> Opening {
     let mut how = Opening::default();
@@ -1473,6 +1735,16 @@ fn read_features(text: &str) -> Opening {
                 || !has("status", false)
         }
     };
+    let number = |names: [&str; 2], least: u32| {
+        let value = get(names[0]).or_else(|| get(names[1]));
+        value.map_or(0, |(_, value)| asked_number(value, least))
+    };
+    how.bounds = [
+        number(["width", "innerwidth"], 100),
+        number(["height", "innerheight"], 100),
+        number(["left", "screenx"], 0),
+        number(["top", "screeny"], 0),
+    ];
     how
 }
 
@@ -1482,10 +1754,13 @@ fn read_features(text: &str) -> Opening {
 ///
 /// Fails if the address is not valid.
 pub fn open(web: &Web, this: Obj, args: &[Value]) -> Result {
-    let text = web.string(args[0]);
-    let target = web.string(args[1]);
-    let how = read_features(&web.string(args[2]));
-    let from = web.running_realm().unwrap_or_else(|| web.realm()).global;
+    let given = |value: Value| (value != Value::UNDEFINED).then(|| web.string(value));
+    let text = given(args[0]).unwrap_or_default();
+    let target = given(args[1]).filter(|target| !target.is_empty());
+    let target = target.unwrap_or_else(|| "_blank".to_owned());
+    let mut how = read_features(&given(args[2]).unwrap_or_default());
+    let from = web.entry_realm().unwrap_or_else(|| web.realm()).global;
+    how.is_apart |= web.cuts_openers(this);
     let request = if text.is_empty() {
         None
     } else {
@@ -1512,7 +1787,10 @@ pub fn open(web: &Web, this: Obj, args: &[Value]) -> Result {
             scope.window().opener.set(web.outer_of(this).as_object());
         }
     }
-    if how.is_apart {
+    let is_special = ["_self", "_parent", "_top"]
+        .iter()
+        .any(|special| target.eq_ignore_ascii_case(special));
+    if how.is_apart && !is_special {
         return Ok(Value::NULL);
     }
     Ok(web.outer_of(global))
@@ -1575,7 +1853,10 @@ fn set_state(web: &Web, this: Obj, args: &[Value], how: How) -> Result {
     let own = web.shown_in(global);
     let old = own.url.borrow().clone();
     let mut url = old.clone();
-    if let Some(text) = args[2].as_string() {
+    if let Some(text) = args[2]
+        .as_string()
+        .filter(|text| !text.to_string().is_empty())
+    {
         let text = text.to_string();
         let scope = web.scope_of(global).expect("the object is a window");
         let read = web.resolve_url(scope.document(), &text);
@@ -1742,6 +2023,7 @@ impl Web {
         }
         let document = scope.document();
         let own = self.shown_in(global);
+        let is_leaving = self.place(global).ticket.get() != 0;
         self.set_ready(document, Ready::Complete);
         self.flush_motion(document);
         self.note_moment(document, 4);
@@ -1751,16 +2033,19 @@ impl Web {
             let made = event::new_event(self, event::EVENT, "load", 0, &[]);
             event::dispatch_to(self, target, made, named);
             self.note_moment(document, 5);
-            own.is_over.set(true);
             let interface = Interface::named("PageTransitionEvent");
             let fields = [("persisted", Value::FALSE)];
             let flags = event::flag::BUBBLES | event::flag::CANCELABLE;
             let shown = event::new_event(self, interface, "pageshow", flags, &fields);
             event::dispatch_to(self, target, shown, named);
+            own.is_over.set(true);
         });
+        self.want_frame();
         self.tell(|watcher| watcher.became(self, global, Ready::Complete));
         if let Some(frame) = scope.window().frame.get() {
-            event::fire_at(self, frame, "load", 0);
+            if !is_leaving {
+                event::fire_at(self, frame, "load", 0);
+            }
             self.let_go(&self.place(global), Some(frame));
         }
     }

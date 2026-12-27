@@ -4,6 +4,7 @@ use crate::block::{LazyBlock, Target, units};
 use crate::container::{
     ContainerQuery, ContainerTest, Needs, StyleTest, amount_of, base_name, read_size,
 };
+use crate::function::{Function, has_call};
 use crate::generated::BOUNDS;
 use crate::generated::LONGHANDS;
 use crate::hints;
@@ -308,6 +309,8 @@ pub struct RuleSet {
     pub pages: Vec<Rc<Rule>>,
     /// Palettes of fonts and places to try, by name.
     pub named: Vec<Rc<Rule>>,
+    /// Functions by name.
+    pub functions: FastMap<Atom, Rc<Function>>,
     /// The layers that named rules are in, by the kind and name.
     named_layers: FastMap<(u8, Atom), usize>,
     /// How many selectors there are.
@@ -594,14 +597,30 @@ impl RuleSet {
                 self.fonts.push(rule.clone());
                 return;
             }
+            RuleKind::Function(function) => {
+                if self.wins(3, function.name, setting.layer) {
+                    self.depends_on_device |= function.asks_about_device();
+                    self.functions.insert(function.name, function.clone());
+                }
+                return;
+            }
             RuleKind::Page(..) => {
                 self.pages.push(rule.clone());
                 return;
             }
             RuleKind::Property(name, list) => {
                 if self.wins(2, *name, setting.layer)
-                    && let Some(registration) = registration(&list.borrow())
+                    && let Some(mut registration) = registration(&list.borrow())
                 {
+                    if let Some(text) = &registration.initial {
+                        self.depends_on_device |=
+                            !crate::register::is_independent(text) || text.contains('v');
+                        registration.initial = Some(crate::register::compute_initial(
+                            &registration.syntax,
+                            text,
+                            device,
+                        ));
+                    }
                     self.registry.insert(*name, registration);
                 }
                 return;
@@ -627,15 +646,11 @@ pub fn registration(list: &[(Box<str>, Box<str>)]) -> Option<Registration> {
             .find(|(known, _)| **known == *name)
             .map(|(_, value)| &**value)
     };
-    let syntax = unquote(get("syntax")?)?;
-    let is_inherited = match get("inherits")?.to_ascii_lowercase().as_str() {
-        "true" => true,
-        "false" => false,
-        _ => return None,
-    };
-    if !crate::register::is_syntax(&syntax) {
-        return None;
-    }
+    let syntax = get("syntax")
+        .and_then(unquote)
+        .filter(|syntax| crate::register::is_syntax(syntax))
+        .unwrap_or_else(|| "*".to_owned());
+    let is_inherited = !get("inherits").is_some_and(|value| value.eq_ignore_ascii_case("false"));
     let initial = get("initial-value").map(Rc::from);
     let is_fine = match &initial {
         Some(text) => crate::register::matches(syntax.trim(), text),
@@ -756,6 +771,12 @@ struct Resolver<'a> {
     registry: &'a [&'a Registry],
     /// What lengths are worked out with.
     basis: Option<Basis<'a>>,
+    /// The functions of the page, the nearest ones first.
+    functions: &'a [&'a FastMap<Atom, Rc<Function>>],
+    /// What the page is shown on.
+    device: &'a Device,
+    /// Asks about the containers of the element.
+    containers: &'a dyn Fn(&[ContainerQuery]) -> bool,
 }
 
 impl Resolver<'_> {
@@ -794,7 +815,7 @@ impl Values for Resolver<'_> {
             Value::Raw(raw) => {
                 let pieces = parse::split(&raw.text);
                 if parse::needs_element(&pieces) == Some(true) {
-                    substitute(&raw.text, self).map(|text| Rc::from(text.trim()))
+                    substitute(&raw.text, self).map(|text| Rc::from(text.trim_start()))
                 } else {
                     Some(raw.text.as_str().into())
                 }
@@ -858,26 +879,66 @@ impl Values for Resolver<'_> {
         index + after.filter(is_element).count()
     }
 
-    fn holds(&mut self, condition: &str) -> bool {
-        let Some((name, rest)) = condition.split_once('(') else {
-            return false;
-        };
-        let inside = rest.strip_suffix(')').unwrap_or(rest).trim();
-        match name.trim().to_ascii_lowercase().as_str() {
+    fn test(&mut self, name: &str, inside: &str) -> bool {
+        match name {
             "supports" => crate::condition::supports(inside),
             "media" => self.basis.as_ref().is_some_and(|basis| {
                 let whole = media::MediaList::parse(&format!("({inside})")).matches(basis.device);
                 whole || media::MediaList::parse(inside).matches(basis.device)
             }),
-            "style" => match inside.split_once(':') {
-                Some((name, value)) => {
-                    let own = self.custom(Atom::new(name.trim()));
-                    own.is_some_and(|own| own.trim() == value.trim())
-                }
-                None => self.custom(Atom::new(inside)).is_some(),
-            },
             _ => false,
         }
+    }
+
+    fn amount(&mut self, text: &str) -> Option<(u8, f64)> {
+        amount_of(text, self.basis.as_ref()?)
+    }
+
+    fn inherited(&mut self, name: Atom) -> Option<Rc<str>> {
+        self.parent.get(name)
+    }
+
+    fn initial(&mut self, name: Atom) -> Option<Rc<str>> {
+        self.registration(name)
+            .and_then(|known| known.initial.clone())
+    }
+
+    fn meaning(&mut self, name: Atom, value: &str) -> Option<Option<Rc<str>>> {
+        let registered = self.registration(name).cloned();
+        let initial = registered.as_ref().and_then(|known| known.initial.clone());
+        Some(match Word::find(value).filter(|word| word.is_global()) {
+            Some(Word::INITIAL) => initial,
+            Some(Word::INHERIT) => self.parent.get(name).or(initial),
+            Some(_) => self.undeclared(name),
+            None => {
+                let text = substitute(value, self)?;
+                Some(match (&registered, &self.basis) {
+                    (Some(known), Some(basis)) => work_out(&known.syntax, &text, basis)?,
+                    _ => text.into(),
+                })
+            }
+        })
+    }
+
+    fn function(&mut self, name: Atom) -> Option<Rc<Function>> {
+        self.functions
+            .iter()
+            .find_map(|functions| functions.get(&name).cloned())
+    }
+
+    fn computed(&mut self, syntax: &str, text: &str) -> Option<String> {
+        match &self.basis {
+            Some(basis) => work_out(syntax, text, basis).map(|made| made.to_string()),
+            None => crate::register::matches(syntax, text).then(|| text.to_owned()),
+        }
+    }
+
+    fn fits_media(&mut self, media: &media::MediaList) -> bool {
+        media.matches(self.device)
+    }
+
+    fn fits_containers(&mut self, queries: &[ContainerQuery]) -> bool {
+        (self.containers)(queries)
     }
 }
 
@@ -902,8 +963,36 @@ impl Values for Contained<'_> {
         self.inner.siblings(is_count)
     }
 
-    fn holds(&mut self, condition: &str) -> bool {
-        self.inner.holds(condition)
+    fn test(&mut self, name: &str, inside: &str) -> bool {
+        self.inner.test(name, inside)
+    }
+
+    fn amount(&mut self, text: &str) -> Option<(u8, f64)> {
+        self.inner.amount(text)
+    }
+
+    fn inherited(&mut self, name: Atom) -> Option<Rc<str>> {
+        self.inner.inherited(name)
+    }
+
+    fn initial(&mut self, name: Atom) -> Option<Rc<str>> {
+        self.inner.initial(name)
+    }
+
+    fn meaning(&mut self, name: Atom, value: &str) -> Option<Option<Rc<str>>> {
+        self.inner.meaning(name, value)
+    }
+
+    fn function(&mut self, name: Atom) -> Option<Rc<Function>> {
+        self.inner.function(name)
+    }
+
+    fn computed(&mut self, syntax: &str, text: &str) -> Option<String> {
+        self.inner.computed(syntax, text)
+    }
+
+    fn fits_media(&mut self, media: &media::MediaList) -> bool {
+        self.inner.fits_media(media)
     }
 }
 
@@ -983,6 +1072,12 @@ pub fn shown_parent(node: NodeRef, environment: &dyn Environment) -> Option<Node
     }
 }
 
+/// Reports whether a value can differ between elements that share their
+/// parent and rules.
+fn depends_on_element(text: &str) -> bool {
+    text.contains("attr(") || text.contains("sibling-") || has_call(text)
+}
+
 /// Returns the root of the tree a node is in.
 fn root_of(node: NodeRef) -> NodeRef {
     let mut at = node;
@@ -992,7 +1087,13 @@ fn root_of(node: NodeRef) -> NodeRef {
     at
 }
 
-/// Reports whether a node is in a document that is shown.
+/// Reports whether the page names dark colours for its root, where the root
+/// asks for none itself.
+fn has_page_scheme(device: &Device) -> bool {
+    device.scheme & 2 != 0 && (device.is_dark || device.scheme & 1 == 0)
+}
+
+/// Reports whether a node is the root element.
 fn is_root_element(node: NodeRef) -> bool {
     node.parent()
         .is_some_and(|parent| parent.kind() == Kind::Document)
@@ -1257,7 +1358,7 @@ impl Styles {
             return;
         }
         let selector = entry.selector();
-        let mut nearness = u32::MAX;
+        let mut nearness = 0;
         match &entry.setting.scope {
             None => {
                 if !matcher.matches_one(selector, node) {
@@ -1265,7 +1366,7 @@ impl Styles {
                 }
             }
             Some(scope) => match nearest_scope(scope, selector, node, matcher) {
-                Some(distance) => nearness -= distance,
+                Some(distance) => nearness = u32::MAX - distance,
                 None => return,
             },
         }
@@ -1296,8 +1397,27 @@ impl Styles {
         });
     }
 
+    /// Returns the rules with functions that the element of a node can call:
+    /// those of its tree and then those of the trees around it.
+    fn function_rules(&self, node: NodeRef) -> Vec<Rc<RuleSet>> {
+        let scopes = self.scopes.borrow();
+        let mut out = Vec::new();
+        let mut root = Some(root_of(node));
+        while let Some(at) = root {
+            out.extend(
+                scopes
+                    .get(&at)
+                    .filter(|rules| !rules.functions.is_empty())
+                    .cloned(),
+            );
+            root = at.as_shadow().map(|shadow| root_of(shadow.host));
+        }
+        out
+    }
+
     /// Reports whether the nearest container of an element has what a rule
     /// asks for.
+
     fn fits_container(&self, rule: &Rule, node: NodeRef, environment: &dyn Environment) -> bool {
         let RuleKind::Container(queries) = &rule.kind else {
             return true;
@@ -1374,6 +1494,8 @@ impl Styles {
         }
         let around = shown_parent(found, environment);
         let around = around.map(|around| self.style(around, environment).custom.clone());
+        let functions = rules.as_ref().map(|rules| &rules.functions);
+        let functions: Vec<_> = functions.into_iter().collect();
         let values = RefCell::new(Contained {
             style: &style,
             inner: Resolver {
@@ -1385,6 +1507,9 @@ impl Styles {
                 parent: around.unwrap_or_default(),
                 registry: &lists,
                 basis: Some(basis),
+                functions: &functions,
+                device: &device,
+                containers: &|_| false,
             },
         });
         let size = |feature: &Feature| {
@@ -1947,6 +2072,13 @@ impl Styles {
         if let Some(rules) = &own_rules {
             lists.push(&rules.registry);
         }
+        let outer_rules = self.function_rules(node);
+        let functions: Vec<_> = outer_rules.iter().map(|rules| &rules.functions).collect();
+        let containers = |queries: &[ContainerQuery]| {
+            queries
+                .iter()
+                .any(|query| self.fits_query(query, node, environment))
+        };
         let mut resolver = Resolver {
             node,
             declared: custom
@@ -1959,7 +2091,14 @@ impl Styles {
             parent: parent.custom.clone(),
             registry: &lists,
             basis: None,
+            functions: &functions,
+            device: &device,
+            containers: &containers,
         };
+        is_own |= resolver.declared.values().any(|value| match value {
+            Value::Raw(raw) => depends_on_element(&raw.text),
+            _ => false,
+        });
         let mut last: Option<(Rc<Raw>, Property, Vec<(Property, Value)>)> = None;
         let mut declared: Vec<(Property, Value)> = Vec::with_capacity(picked.touched.len());
         let needs_custom = !resolver.declared.is_empty();
@@ -1970,7 +2109,7 @@ impl Styles {
             |property: Property, value: Value, resolver: &mut Resolver| -> Option<Value> {
                 let made = match &value {
                     Value::Raw(raw) => {
-                        is_own |= raw.text.contains("attr(") || raw.text.contains("sibling-");
+                        is_own |= depends_on_element(&raw.text);
                         let text = substitute(&raw.text, resolver)?;
                         let mut found = Vec::new();
                         let context = parse::Context {
@@ -1983,7 +2122,7 @@ impl Styles {
                         found.pop()?.1
                     }
                     Value::Part(shorthand, raw) => {
-                        is_own |= raw.text.contains("attr(") || raw.text.contains("sibling-");
+                        is_own |= depends_on_element(&raw.text);
                         let is_same = last.as_ref().is_some_and(|(known, from, _)| {
                             Rc::ptr_eq(known, raw) && from == shorthand
                         });
@@ -2070,7 +2209,8 @@ impl Styles {
         if is_root {
             basis.root_size = basis.font_size;
         }
-        basis.is_dark = style.is_dark(&device);
+        basis.is_dark = style.is_dark(&device)
+            || (is_root && !style.has_color_scheme() && has_page_scheme(&device));
         let needs_fonts = matches.iter().any(|_| true);
         if needs_fonts {
             for property in [
@@ -2281,10 +2421,7 @@ fn nearest_scope(
                 }
                 inside = node.parent();
             }
-            if !is_beyond
-                && own.matches_one(selector, node)
-                && starts_in(selector, node, root, &own)
-            {
+            if !is_beyond && own.matches_one(selector, node) && starts_in(selector, node, root) {
                 return Some(distance);
             }
         }
@@ -2296,9 +2433,14 @@ fn nearest_scope(
     None
 }
 
-/// Reports whether an element that matches is the root or below it.
-fn starts_in(_selector: &Selector, node: NodeRef, root: NodeRef, _matcher: &Matcher) -> bool {
-    node == root || root.contains(node)
+/// Reports whether an element that matches is where the selector can match in
+/// a scope: below the root, or the root itself if the selector speaks of it.
+fn starts_in(selector: &Selector, node: NodeRef, root: NodeRef) -> bool {
+    let names_root = selector
+        .parts
+        .iter()
+        .any(|(compound, _)| compound.0.iter().any(speaks_of_root));
+    root.contains(node) && (names_root || node != root) || names_root && node == root
 }
 
 /// Reports whether a scope can start at an element.
@@ -2321,6 +2463,20 @@ fn is_scope_root(scope: &Scope, start: &SelectorList, root: NodeRef, matcher: &M
             }
             false
         }
+    }
+}
+
+/// Reports whether a simple selector speaks of the root of the scope, itself
+/// or inside of `:is()`, `:where()` and `:not()`.
+fn speaks_of_root(simple: &Simple) -> bool {
+    match simple {
+        Simple::Scope | Simple::Parent(_) => true,
+        Simple::Is(list) | Simple::Where(list) | Simple::Not(list) => list.0.iter().any(|own| {
+            own.parts
+                .iter()
+                .any(|(compound, _)| compound.0.iter().any(speaks_of_root))
+        }),
+        _ => false,
     }
 }
 
@@ -2538,7 +2694,7 @@ fn clamped_display(style: &Style) -> Option<Word> {
         _ => return None,
     };
     let is_down = style.word(Property::WEBKIT_BOX_ORIENT) == Word::VERTICAL;
-    let is_clamped = !style.get(Property::WEBKIT_LINE_CLAMP).is(Word::NONE);
+    let is_clamped = style.get(Property::MAX_LINES).number().is_some();
     (is_down && is_clamped).then_some(flow)
 }
 

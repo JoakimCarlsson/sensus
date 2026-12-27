@@ -149,7 +149,7 @@ impl Web {
         is_wide: bool,
         is_deep: bool,
     ) -> Result<Obj> {
-        let count = u64::from(width) * u64::from(height) * 4;
+        let count = (u64::from(width) * u64::from(height)).saturating_mul(4);
         if count > 1 << 32 {
             let message = "Out of memory at ImageData creation";
             return Err(self.fail(ErrorKind::Range, message));
@@ -240,6 +240,7 @@ impl Web {
             if canvas.is_given.get() {
                 return fail("The image source is detached.");
             }
+            crate::canvas::check_layers(self, &canvas)?;
             return Ok(Some(Drawable {
                 surface: canvas.snapshot(),
                 size: (width.into(), height.into()),
@@ -313,6 +314,11 @@ fn new_image_data(web: &Web, proto: Obj, args: &[Value]) -> Result {
             let message = "The input data length is not a multiple of 4.";
             return Err(web.fail_dom("InvalidStateError", message));
         }
+        let (is_wide, is_deep) = settings(web, args[3], false);
+        if is_deep != (view.element == Element::Float16) {
+            let message = "The pixel format does not fit the type of the array.";
+            return Err(web.fail_dom("InvalidStateError", message));
+        }
         let width = number(1).unwrap_or(0);
         if width == 0 || !(length / 4).is_multiple_of(width as usize) {
             let message = "The input data length is not a multiple of (4 * width).";
@@ -322,11 +328,6 @@ fn new_image_data(web: &Web, proto: Obj, args: &[Value]) -> Result {
         if number(2).is_some_and(|given| given != height) {
             let message = "The input data length is not equal to (4 * width * height).";
             return Err(fail_size(web, message));
-        }
-        let (is_wide, is_deep) = settings(web, args[3], false);
-        if is_deep != (view.element == Element::Float16) {
-            let message = "The pixel format does not fit the type of the array.";
-            return Err(web.fail_dom("InvalidStateError", message));
         }
         PixelData {
             width,

@@ -1,6 +1,7 @@
 //! Getting things from elsewhere. The program around the page moves the bytes;
 //! what may be asked for and seen is decided here.
 
+use crate::isolation::{self, Embedding};
 use crate::mime::{Mime, split_list};
 use crate::origin::Origin;
 use crate::service::registry::{Answer, Asked, News, Version, open, tell};
@@ -161,6 +162,13 @@ pub struct Request {
     pub visit: Visit,
     /// Whether it goes on without the window that asks.
     pub is_lasting: bool,
+    /// Whether cookies for its own site only stay behind: it is asked for
+    /// from, or came by way of, another site.
+    pub is_foreign: bool,
+    /// Whether it is for the document of a window that is inside no other.
+    pub is_top: bool,
+    /// What the document that asks demands of what it embeds.
+    pub embedding: Embedding,
 }
 
 /// Why a document is asked for.
@@ -201,6 +209,9 @@ impl Request {
             client: 0,
             visit: Visit::New,
             is_lasting: false,
+            is_foreign: false,
+            is_top: false,
+            embedding: Embedding::Open,
         }
     }
 
@@ -232,6 +243,42 @@ pub enum Tainting {
     Opaque,
     /// Nothing but that the server named another address.
     Redirect,
+}
+
+/// How the address of something relates to who asks for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Relation {
+    /// Both have one origin.
+    #[default]
+    SameOrigin,
+    /// Both have one owner and one scheme.
+    SameSite,
+    /// Neither is so.
+    CrossSite,
+}
+
+impl Relation {
+    /// Relates an address to the origin that asks for it.
+    fn of(url: &Url, origin: &str) -> Relation {
+        if url.origin() == origin {
+            return Relation::SameOrigin;
+        }
+        let asker = Url::parse(origin, None).and_then(|url| Origin::of(&url));
+        let target = Origin::of(url);
+        match asker.zip(target) {
+            Some((asker, target)) if asker.is_same_site(&target) => Relation::SameSite,
+            _ => Relation::CrossSite,
+        }
+    }
+
+    /// Returns what `Sec-Fetch-Site` calls it.
+    fn name(self) -> &'static str {
+        match self {
+            Relation::SameOrigin => "same-origin",
+            Relation::SameSite => "same-site",
+            Relation::CrossSite => "cross-site",
+        }
+    }
 }
 
 /// What came back.
@@ -353,6 +400,10 @@ pub struct Waiting {
     request: Request,
     /// How often the server named another address.
     hops: u32,
+    /// The origin that asked first.
+    asker: String,
+    /// The most distant relation of an address left behind to that origin.
+    left: Relation,
     /// How much of the response the page may see.
     tainting: Tainting,
     /// Whether the permission of the server is being asked for.
@@ -552,13 +603,28 @@ impl Waiting {
         })
     }
 
+    /// Returns the most distant relation of any address on the way to the
+    /// origin that asked. Nothing relates to what a user asked for.
+    fn relation(&self) -> Relation {
+        if self.asker == "null" && self.request.referrer.is_none() {
+            return Relation::SameOrigin;
+        }
+        self.left.max(Relation::of(&self.request.url, &self.asker))
+    }
+
     /// Returns the request as it is sent.
     fn packed(&self) -> Request {
         let mut request = self.request.clone();
+        let relation = self.relation();
+        request.is_foreign |= relation == Relation::CrossSite;
         let is_cross = self.is_cross();
         request.sends_cookies = match request.credentials {
             Credentials::Omit => false,
-            Credentials::Include => true,
+            Credentials::Include => {
+                request.mode != Mode::NoCors
+                    || request.embedding != Embedding::Credentialless
+                    || !is_cross
+            }
             Credentials::SameOrigin => !is_cross && self.tainting == Tainting::Basic,
         };
         let is_cors = self.tainting == Tainting::Cors;
@@ -584,12 +650,12 @@ impl Waiting {
             }
         };
         let is_quiet = ["GET", "HEAD"].contains(&&*self.request.method);
-        add("Accept", accept_of(request.destination));
         if !self.is_asking {
             for (name, value) in &self.request.own_headers {
                 add(name, value);
             }
         }
+        add("Accept", accept_of(request.destination));
         if is_cors || !is_quiet {
             let is_hidden = !is_cors
                 && match self.request.policy.as_str() {
@@ -614,14 +680,13 @@ impl Waiting {
             };
             add("Sec-Fetch-Dest", destination);
             add("Sec-Fetch-Mode", self.request.mode.name());
-            let site = if self.request.referrer.is_none() && self.request.mode == Mode::Navigate {
-                "none"
-            } else if is_cross {
-                "cross-site"
-            } else {
-                "same-origin"
-            };
+            let is_typed = self.request.referrer.is_none() && self.request.mode == Mode::Navigate;
+            let site = if is_typed { "none" } else { relation.name() };
             add("Sec-Fetch-Site", site);
+            let is_crossing = matches!(relation, Relation::CrossSite);
+            if is_crossing && self.request.credentials == Credentials::Include {
+                add("Sec-Fetch-Storage-Access", "none");
+            }
         }
         request
     }
@@ -632,6 +697,7 @@ impl Waiting {
         if self.hops > MOST_REDIRECTS {
             return Err("too many redirects");
         }
+        self.left = self.relation();
         let request = &mut self.request;
         let mut url = Url::parse(location, Some(&request.url)).ok_or("a broken redirect")?;
         if url.fragment().is_none() {
@@ -695,11 +761,19 @@ impl Web {
             request.origin = self.origin_of(global);
             let scope = self.scope_of(global);
             if let Some(scope) = scope {
+                request.embedding = self.embedding_of(global);
                 request.client = scope.visitor.get();
             }
             if let Some(window) = scope.and_then(|scope| scope.window.as_ref()) {
                 request.place = window.place.id;
             }
+        }
+        if let Some(global) = self.global_for(document) {
+            let parent = self.parent_of(global);
+            request.is_top = parent.is_none();
+            let own = Url::parse(&request.origin, None);
+            let target = own.as_ref().unwrap_or(&request.url);
+            request.is_foreign = self.is_under_strangers(parent, target);
         }
         if let Some(info) = crate::document::info(document) {
             request.referrer = Some(self.referrer_url(document));
@@ -858,6 +932,8 @@ impl Web {
         let ticket = self.next_ticket.get();
         self.next_ticket.set(ticket + 1);
         let waiting = Waiting {
+            asker: request.origin.clone(),
+            left: Relation::SameOrigin,
             held,
             work,
             request,
@@ -959,7 +1035,7 @@ impl Web {
         match url.scheme() {
             "http" | "https" => {}
             "file" => return Next::Send(request.clone()),
-            "about" if url.path() == "blank" => {
+            "about" if url.path() == "blank" && request.mode == Mode::Navigate => {
                 return local("text/html;charset=utf-8".to_owned(), Vec::new());
             }
             "data" => {
@@ -1288,6 +1364,9 @@ fn judge_served(waiting: &mut Waiting, mut response: Response) -> Option<Outcome
     if is_document {
         response.url = waiting.request.url.clone();
     }
+    if !isolation::lets_in(&response, &waiting.packed()) {
+        return fail("the server does not let the response be embedded");
+    }
     Some(Ok(response))
 }
 
@@ -1299,6 +1378,8 @@ fn accept_of(destination: &str) -> &'static str {
         }
         "image" => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
         "style" => "text/css,*/*;q=0.1",
+        "json" => "application/json,*/*;q=0.5",
+        "text" => "text/plain,*/*;q=0.5",
         _ => "*/*",
     }
 }
@@ -1334,6 +1415,9 @@ fn judge(waiting: &mut Waiting, mut response: Response) -> Option<Outcome> {
                 Err(message) => fail(message),
             };
         }
+    }
+    if !isolation::lets_in(&response, &waiting.packed()) {
+        return fail("the server does not let the response be embedded");
     }
     response.tainting = waiting.tainting;
     response.url = waiting.request.url.clone();

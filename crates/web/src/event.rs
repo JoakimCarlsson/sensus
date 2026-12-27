@@ -284,6 +284,19 @@ fn construct(web: &Web, proto: Obj, args: &[Value]) -> Result {
             flags |= flag;
         }
     }
+    if ["ToggleEvent", "CommandEvent"]
+        .iter()
+        .any(|name| interface == Interface::named(name))
+    {
+        let source = web.field(fields, "source");
+        let is_element = web
+            .as_node(source)
+            .is_some_and(|node| node.as_element().is_some());
+        if !source.is_nullish() && !is_element {
+            let message = "The source is not an Element.";
+            return Err(web.fail(js::vm::ErrorKind::Type, message));
+        }
+    }
     let kind = web.to_key(args[0])?;
     note_motion(web, kind);
     Ok(make(web, proto, interface, kind, flags, fields).into())
@@ -469,6 +482,17 @@ pub fn forget_listeners(object: Obj) {
         && head.listeners().is_some()
     {
         head.extras_mut().listeners.clear();
+    }
+}
+
+/// Hands all listeners of one object to another.
+pub fn move_listeners(from: Obj, to: Obj) {
+    let (Some(from), Some(to)) = (head(&from), head(&to)) else {
+        return;
+    };
+    if from.listeners().is_some() {
+        let moved = std::mem::take(&mut from.extras_mut().listeners);
+        to.extras_mut().listeners.extend(moved);
     }
 }
 
@@ -1300,6 +1324,21 @@ pub const CLASSES: &[Class] = &[
          WebGLContextEvent SnapEvent ExtendableEvent InstallEvent FetchEvent \
          ExtendableMessageEvent",
         &[call(NEW, construct)],
+    ),
+    (
+        "ToggleEvent CommandEvent",
+        &[call("source", |web, this, _| {
+            let data = event(&this);
+            let source = web.as_node(web.field(data.fields.get(), "source"));
+            let Some(source) = source else {
+                return Ok(Value::NULL);
+            };
+            let seen_from = data
+                .current
+                .get()
+                .unwrap_or_else(|| Target::Node(web.document()));
+            Ok(retarget(web, Target::Node(source), seen_from).value(web))
+        })],
     ),
     (
         "Event",

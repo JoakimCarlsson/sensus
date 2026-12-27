@@ -440,6 +440,11 @@ fn split_signs(text: &str) -> Option<(Vec<&str>, Vec<Sign>)> {
     Some((parts, signs))
 }
 
+/// Reads what `style()` holds: a test of a value or a condition of those.
+pub fn read_style_query(text: &str) -> Option<Condition<StyleTest>> {
+    read_inside(text, &read_style)
+}
+
 /// Reads a test of the values of a container.
 fn read_style(text: &str) -> Option<StyleTest> {
     let pieces = split(text);

@@ -40,6 +40,8 @@ pub struct Device {
     /// How the screen is held, and the angle it was turned by, if that does not
     /// follow from its size.
     pub turn: Option<(&'static str, i32)>,
+    /// The colour schemes the page names for its root: 1 for light, 2 for dark.
+    pub scheme: u8,
 }
 
 impl Default for Device {
@@ -59,6 +61,7 @@ impl Default for Device {
             has_scripts: true,
             is_mobile: false,
             turn: None,
+            scheme: 0,
         }
     }
 }

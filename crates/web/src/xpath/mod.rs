@@ -104,11 +104,15 @@ fn read(web: &Web, text: &str, resolver: Value) -> Result<Expr> {
         Ok(Some(space.to_string()))
     };
     parse(text, &mut resolve).map_err(|problem| match problem {
-        Problem::Thrown => js::value::Thrown,
-        Problem::Namespace => web.fail_dom(
-            "NamespaceError",
-            &format!("The string '{text}' contains unresolvable namespaces."),
-        ),
+        Problem::Thrown | Problem::Namespace => {
+            if matches!(problem, Problem::Thrown) {
+                web.take_exception();
+            }
+            web.fail_dom(
+                "NamespaceError",
+                &format!("The string '{text}' contains unresolvable namespaces."),
+            )
+        }
         Problem::Syntax => web.fail_dom(
             "SyntaxError",
             &format!("The string '{text}' is not a valid XPath expression."),

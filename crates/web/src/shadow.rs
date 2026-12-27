@@ -247,7 +247,9 @@ impl Web {
         }
         let is = info(host).map_or(Atom::EMPTY, |info| info.is.get());
         if (is_custom || !is.is_empty())
-            && let Some(definition) = self.find_definition(host.owner(), element.local, is)
+            && let Some(definition) = self
+                .registry_of(host)
+                .and_then(|registry| self.find_definition(registry, element.local, is))
             && definition.no_shadow
         {
             return Err(refuses());
@@ -315,12 +317,19 @@ pub const CLASSES: &[Class] = &[
             }),
             both(
                 "innerHTML",
-                |web, this, _| Ok(web.text(&html::inner_html(web.node(this), true))),
+                |web, this, _| {
+                    let marks = |node: NodeRef| web.marks_registry(node);
+                    let root = web.node(this);
+                    let markup = html::inner_html_with(root, true, &|_| false, &|_| false, &marks);
+                    Ok(web.text(&markup))
+                },
                 |web, this, args| {
                     let root = web.node(this);
                     let host = root.as_shadow().expect("the interface was checked").host;
-                    let markup = web.string(args[0]);
-                    let fragment = web.parse_fragment(host, &markup)?;
+                    let sink = "ShadowRoot innerHTML";
+                    let markup =
+                        web.compliant_for(root, args[0], crate::trusted::Trust::Html, sink)?;
+                    let fragment = web.parse_fragment_in(host, root, &markup)?;
                     web.replace_all(root, Some(fragment));
                     Ok(Value::UNDEFINED)
                 },

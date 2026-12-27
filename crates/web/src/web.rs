@@ -38,6 +38,9 @@ pub struct Scope {
     pub is_secure: Cell<bool>,
     /// Whether it shares no process with others, so that it can share memory.
     pub is_isolated: Cell<bool>,
+    /// What its document demands of what it embeds, if the server of that one
+    /// could say. Otherwise the window around it decides.
+    pub embedding: Cell<Option<crate::isolation::Embedding>>,
     /// The prototypes and constructors.
     pub classes: Classes,
     /// The realm.
@@ -70,6 +73,8 @@ pub struct Scope {
     pub book: Rc<layout::Book>,
     /// What it counts with the console.
     pub counters: crate::console::Counters,
+    /// What it knows about trusted types.
+    pub trusted: crate::trusted::State,
 }
 
 unsafe impl Trace for Scope {
@@ -83,6 +88,7 @@ unsafe impl Trace for Scope {
         self.callbacks.trace(marker);
         self.timeline.trace(marker);
         self.queries.borrow().trace(marker);
+        self.trusted.trace(marker);
     }
 }
 
@@ -183,6 +189,8 @@ pub struct Roots {
     pub reactions: RefCell<Vec<Vec<NodeRef>>>,
     /// Elements whose reactions run in a microtask.
     pub late_reactions: RefCell<Vec<NodeRef>>,
+    /// The constructors that run for definitions, with their registries.
+    pub constructing: RefCell<Vec<(Value, Gc<crate::custom::Registry>)>>,
     /// Observers of mutations.
     pub observers: RefCell<Vec<Obj>>,
     /// Observers of places and sizes.
@@ -201,6 +209,8 @@ pub struct Roots {
     pub flows: RefCell<FastMap<u32, crate::fetching::Flow>>,
     /// Web sockets by number.
     pub sockets: RefCell<FastMap<u32, Obj>>,
+    /// Requests of `fetchLater` that were not sent yet.
+    pub deferred: RefCell<Vec<crate::fetch_later::Pending>>,
     /// Open databases and requests to open some, by number.
     pub databases: RefCell<FastMap<u32, Obj>>,
     /// Transactions made by the program that runs.
@@ -231,6 +241,10 @@ unsafe impl Trace for Roots {
             list.trace(marker);
         }
         self.late_reactions.borrow().trace(marker);
+        for (class, registry) in &*self.constructing.borrow() {
+            class.trace(marker);
+            registry.trace(marker);
+        }
         self.observers.borrow().trace(marker);
         self.lookers.trace(marker);
         self.slots.borrow().trace(marker);
@@ -422,6 +436,7 @@ impl Web {
                     exposure,
                     is_secure: Cell::new(true),
                     is_isolated: Cell::new(false),
+                    embedding: Cell::new(None),
                     classes: Classes::default(),
                     realm: Cell::new(None),
                     started: clock::now(),
@@ -438,6 +453,7 @@ impl Web {
                     queries: RefCell::default(),
                     book: Rc::default(),
                     counters: crate::console::Counters::default(),
+                    trusted: crate::trusted::State::default(),
                 },
             };
             js::object::Object::with(self, Kind::Host, shape, platform)
@@ -499,6 +515,14 @@ impl Web {
     /// Returns the fonts of the current global object.
     pub fn book(&self) -> Rc<layout::Book> {
         self.scope().book.clone()
+    }
+
+    /// Returns what the document of a global object demands of what it embeds.
+    pub fn embedding_of(&self, global: Obj) -> crate::isolation::Embedding {
+        let up = |at: &Obj| self.parent_of(*at);
+        let mut around = std::iter::successors(Some(global), up);
+        let said = around.find_map(|at| self.scope_of(at)?.embedding.get());
+        said.unwrap_or_default()
     }
 
     /// Reports whether the current program can share memory with others.

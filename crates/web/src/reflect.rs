@@ -465,7 +465,7 @@ pub fn set(web: &Web, this: Obj, member: Member, value: Value) -> Result {
             let number = value.as_number().unwrap_or(0.0);
             let is_bad = match reflection.kind {
                 3 => kind == 7 && number < 0.0,
-                4 => number == 0.0 && kind != 7,
+                4 => number == 0.0 && kind != 7 && kind < tag::FLOAT,
                 _ => false,
             };
             if is_bad {

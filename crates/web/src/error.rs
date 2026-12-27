@@ -131,6 +131,43 @@ pub fn new_quota_error(web: &Web, message: &str) -> Obj {
     made
 }
 
+/// Makes the error of a socket stream, with a prototype, a message and the
+/// code and reason its connection ends with.
+///
+/// # Errors
+///
+/// Fails if the message is no string.
+pub fn new_socket_error(
+    web: &Web,
+    proto: Obj,
+    message: Value,
+    code: Option<u16>,
+    reason: &str,
+) -> Result<Obj> {
+    let made = make(web, proto, web.text("WebSocketError"), message)?;
+    if let Some(head) = crate::object::head(&made) {
+        head.interface.set(Interface::named("WebSocketError"));
+        let code = code.map_or(Value::NULL, |code| u32::from(code).into());
+        head.keep("closeCode", code);
+        head.keep("reason", web.text(reason));
+    }
+    Ok(made)
+}
+
+/// Returns the code and reason an error of a socket stream was made with, or
+/// nothing for any other value.
+pub fn socket_error_parts(web: &Web, value: Value) -> Option<(Option<u16>, String)> {
+    let object = value.as_object()?;
+    let head = crate::object::head(&object)?;
+    if head.interface.get() != Interface::named("WebSocketError") {
+        return None;
+    }
+    let code = kept(object, "closeCode")
+        .as_number()
+        .map(|code| code as u16);
+    Some((code, web.string(kept(object, "reason"))))
+}
+
 /// The members.
 pub const CLASSES: &[Class] = &[
     (
@@ -204,11 +241,20 @@ pub fn describe(web: &Web, error: Value) -> (String, String, u32, u32) {
     (message, place.0, place.1, place.2)
 }
 
-/// Finds the first script, line and column in the text of a stack.
+/// Finds the script, line and column in the text of a stack: the place a
+/// script that could not be read names first, or else the first frame.
 fn place_in(stack: &str) -> Option<(String, u32, u32)> {
-    let line = stack
-        .lines()
-        .find(|line| line.trim_start().starts_with("at "))?;
+    let mut lines = stack.lines();
+    let title = lines.next()?;
+    let is_unread = lines
+        .next()
+        .is_some_and(|line| line.starts_with("SyntaxError: "));
+    let line = match is_unread {
+        true => title,
+        false => stack
+            .lines()
+            .find(|line| line.trim_start().starts_with("at "))?,
+    };
     let line = line.trim_start().trim_start_matches("at ");
     let place = match line.rfind('(') {
         Some(open) => line[open + 1..].trim_end_matches(')'),
@@ -225,7 +271,15 @@ pub fn report(web: &Web, error: Value) {
     if web.is_interrupted() {
         return;
     }
-    let (message, name, line, column) = describe(web, error);
+    let (message, mut name, line, column) = describe(web, error);
+    if name.is_empty() || name == "<anonymous>" {
+        let scope = web.scope();
+        if let Some(window) = scope.window.as_ref() {
+            name = crate::document::info(window.document())
+                .map(|info| info.url.borrow().to_string())
+                .unwrap_or_default();
+        }
+    }
     let failure = Failure {
         message: format!("Uncaught {message}"),
         name,
@@ -277,23 +331,37 @@ pub fn report_rejections(web: &Web) {
     if rejected.is_empty() {
         return;
     }
-    let held = rejected.iter().map(|promise| promise.erase()).collect();
+    let held = rejected
+        .iter()
+        .flat_map(|(promise, realm)| [promise.erase(), realm.erase()])
+        .collect();
     web.queue_task(held, |web, held| {
-        for cell in held {
-            let promise: Obj = unsafe { gc::Gc::from_ptr(cell.as_ptr().cast()) };
+        for pair in held.chunks_exact(2) {
+            let promise: Obj = unsafe { gc::Gc::from_ptr(pair[0].as_ptr().cast()) };
+            let realm: gc::Gc<js::vm::Realm> = unsafe { gc::Gc::from_ptr(pair[1].as_ptr().cast()) };
             let Some(state) = promise.data::<PromiseData>() else {
                 continue;
             };
+            let fields = [("promise", promise.into()), ("reason", state.result())];
+            let interface = Interface::named("PromiseRejectionEvent");
+            let tell = |name: &str, flags| {
+                web.in_realm(realm, || {
+                    let made = event::new_event(web, interface, name, flags, &fields);
+                    event::dispatch(web, realm.global, made)
+                })
+            };
+            if state.is_reported() {
+                if state.is_handled() {
+                    tell("rejectionhandled", 0);
+                }
+                continue;
+            }
             if state.is_handled() {
                 continue;
             }
-            state.set_handled();
+            state.set_reported();
             let error = state.result();
-            let fields = [("promise", promise.into()), ("reason", error)];
-            let interface = Interface::named("PromiseRejectionEvent");
-            let made = event::new_event(web, interface, "unhandledrejection", 2, &fields);
-            let global = web.realm().global;
-            if event::dispatch(web, global, made) {
+            if tell("unhandledrejection", 2) {
                 let (message, name, line, column) = describe(web, error);
                 let text = format!("Uncaught (in promise) {message}");
                 let failure = Failure {

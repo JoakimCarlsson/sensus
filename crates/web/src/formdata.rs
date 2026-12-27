@@ -299,7 +299,12 @@ fn find(bytes: &[u8], wanted: &[u8]) -> Option<usize> {
 
 /// Returns a parameter of a `Content-Disposition` header.
 fn disposition(value: &str, wanted: &str) -> Option<String> {
-    let start = value.find(&format!("; {wanted}=\""))? + wanted.len() + 4;
+    let key = format!("{wanted}=\"");
+    let at = value
+        .match_indices(&key)
+        .find(|(at, _)| value[..*at].ends_with([';', ' ', '\t']))?
+        .0;
+    let start = at + key.len();
     let text = &value[start..];
     let text = &text[..text.find('"')?];
     let text = text.replace("%0A", "\n").replace("%0D", "\r");

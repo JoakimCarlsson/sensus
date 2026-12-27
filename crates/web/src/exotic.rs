@@ -35,6 +35,8 @@ pub struct Rules {
     pub set_named: Option<SetNamed>,
     /// Removes a name.
     pub delete_named: Named<Result<()>>,
+    /// Whether assigning to a name shadows it instead of failing.
+    pub is_shadowable: bool,
 }
 
 impl Rules {
@@ -47,6 +49,7 @@ impl Rules {
         set_item: None,
         set_named: None,
         delete_named: None,
+        is_shadowable: false,
     };
 }
 
@@ -67,7 +70,10 @@ fn name_of(key: Key) -> Option<String> {
 /// Returns the attributes of a property by name.
 fn named_attributes(rules: &Rules, interface: Interface) -> Attributes {
     Attributes::CONFIGURABLE
-        .set(Attributes::WRITABLE, rules.set_named.is_some())
+        .set(
+            Attributes::WRITABLE,
+            rules.set_named.is_some() || rules.is_shadowable,
+        )
         .set(Attributes::ENUMERABLE, !interface.hides_names())
 }
 

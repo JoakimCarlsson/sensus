@@ -2,6 +2,7 @@
 
 use crate::bind::{Class, call};
 use crate::document;
+use crate::trusted::Trust;
 use crate::web::Web;
 use dom::{Kind, Mode, Node, NodeRef, name};
 use html::{Options, Parser, Step};
@@ -56,6 +57,7 @@ fn parse(web: &Web, around: NodeRef, markup: &str, runs: bool) -> NodeRef {
             web.info(node).is_started.set(true);
         }
     }
+    web.inherit_registry(around, fragment);
     web.load_pictures_in(fragment);
     fragment
 }
@@ -72,6 +74,21 @@ pub fn fragment_of(web: &Web, around: NodeRef, markup: &str) -> NodeRef {
 /// Fails when nothing can go there.
 fn put(web: &Web, this: Obj, args: &[Value], place: Place) -> Result {
     let node = web.node(this);
+    let method = match place {
+        Place::Inside => "setHTMLUnsafe",
+        Place::First => "prependHTMLUnsafe",
+        Place::Last => "appendHTMLUnsafe",
+        Place::Before => "beforeHTMLUnsafe",
+        Place::After => "afterHTMLUnsafe",
+        Place::Instead => "replaceWithHTMLUnsafe",
+    };
+    let owner = match node.kind() {
+        Kind::Shadow => "ShadowRoot",
+        Kind::Element => "Element",
+        _ => "CharacterData",
+    };
+    let sink = format!("{owner} {method}");
+    let markup = web.compliant_for(node, args[0], Trust::Html, &sink)?;
     let around = match place {
         Place::Inside | Place::First | Place::Last => holder(node),
         _ => match node.parent() {
@@ -85,7 +102,7 @@ fn put(web: &Web, this: Obj, args: &[Value], place: Place) -> Result {
     }
     let context = if around == holder(node) { node } else { around };
     let runs = web.flag(args[1], "runScripts");
-    let made = parse(web, context, &web.string(args[0]), runs);
+    let made = parse(web, context, &markup, runs);
     match place {
         Place::Inside => web.replace_all(around, Some(made)),
         Place::First => web.insert(around, made, around.first())?,
@@ -111,7 +128,9 @@ fn get(web: &Web, this: Obj, args: &[Value]) -> Result {
         let shadow = root.as_shadow().expect("it is a shadow root");
         (all && shadow.options.get().serializable) || named.contains(&root)
     };
-    let markup = html::inner_html_with(web.node(this), true, &shows);
+    let lacks = |host: NodeRef| web.registry_of(host).is_none();
+    let marks = |node: NodeRef| web.marks_registry(node);
+    let markup = html::inner_html_with(web.node(this), true, &shows, &lacks, &marks);
     Ok(web.text(&markup))
 }
 
@@ -172,7 +191,9 @@ pub const CLASSES: &[Class] = &[
     (
         "Document",
         &[call("static parseHTMLUnsafe", |web, _, args| {
-            let markup = web.string(args[0]);
+            let sink = "Document parseHTMLUnsafe";
+            let markup = web.compliant(args[0], Trust::Html, sink)?;
+            let markup = web.string(markup);
             let made = parse_document(web, &markup, document::blank(), true);
             Ok(web.wrap(made))
         })],

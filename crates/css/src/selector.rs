@@ -157,8 +157,12 @@ macro_rules! states {
 states! {
     /// The mouse button is pressed on it.
     Active "active"
+    /// It has a view transition that is not over.
+    ActiveViewTransition "active-view-transition"
     /// It is a link.
     AnyLink "any-link"
+    /// It is the only group of a view transition.
+    OnlyChild "only-child"
     /// The browser filled it in.
     Autofill "autofill"
     /// It is checked or selected.
@@ -260,12 +264,18 @@ pub enum Simple {
     Lang(Box<[Box<str>]>),
     /// `:dir()`, and whether it asks for right to left.
     Dir(bool),
+    /// `:dir()` with another keyword, which matches nothing.
+    DirOther(Box<str>),
     /// `:host`, `:host()`
     Host(Option<SelectorList>),
     /// `:host-context()`
     HostContext(SelectorList),
+    /// `:heading`, and `:heading()` with the levels it asks for.
+    Heading(Box<[i32]>),
     /// `:state()`
     Custom(Atom),
+    /// `:active-view-transition-type()`
+    TransitionType(Box<[Atom]>),
 }
 
 /// Tests that one element has to pass.
@@ -301,6 +311,19 @@ pub enum PseudoElement {
     Part(Box<[Atom]>),
     /// One that is valid but never rendered here.
     Other(Atom),
+}
+
+impl PseudoElement {
+    /// Returns nothing for pseudo-elements that are no part of a view
+    /// transition, and else whether it takes an argument.
+    fn transition_part(&self) -> Option<bool> {
+        match self {
+            PseudoElement::Other(name) if name.as_str().starts_with("view-transition") => {
+                Some(name.as_str().ends_with(')'))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Compounds joined by combinators.
@@ -742,11 +765,16 @@ impl<'t, 'a> Parser<'t, 'a> {
             });
             return Some(());
         }
-        if pseudo.is_some() {
+        if let Some(element) = pseudo {
             if is_function {
                 return None;
             }
-            states.push(State::from_name(&name)?);
+            let state = State::from_name(&name)?;
+            let fits = match element.transition_part() {
+                Some(has_argument) => has_argument && state == State::OnlyChild,
+                None => state != State::OnlyChild,
+            };
+            fits.then(|| states.push(state))?;
             return Some(());
         }
         let test = if is_function {
@@ -786,8 +814,46 @@ impl<'t, 'a> Parser<'t, 'a> {
                 (!names.is_empty()).then(|| PseudoElement::Part(names.into()))
             }
             "highlight" => Some(PseudoElement::Other(Atom::new(self.ident()?))),
+            "view-transition-group"
+            | "view-transition-image-pair"
+            | "view-transition-old"
+            | "view-transition-new"
+            | "view-transition-group-children" => self.transition_argument(name),
             _ => None,
         }
+    }
+
+    /// Reads which parts of a view transition a pseudo-element is for: a name
+    /// or `*`, classes after periods, or both.
+    fn transition_argument(&mut self, function: &str) -> Option<PseudoElement> {
+        let reserved = [
+            "default",
+            "unset",
+            "initial",
+            "inherit",
+            "revert",
+            "revert-layer",
+        ];
+        let is_allowed = |name: &str| !reserved.iter().any(|own| own.eq_ignore_ascii_case(name));
+        let mut text = format!("{function}(");
+        let mut is_empty = true;
+        if self.eat(&Token::Delim('*')) {
+            text.push('*');
+            is_empty = false;
+        } else if let Some(name) = self.ident() {
+            is_allowed(name).then_some(())?;
+            text.push_str(name);
+            is_empty = false;
+        }
+        while self.eat(&Token::Delim('.')) {
+            let class = self.ident()?;
+            is_allowed(class).then_some(())?;
+            text.push('.');
+            text.push_str(class);
+            is_empty = false;
+        }
+        text.push(')');
+        (!is_empty).then(|| PseudoElement::Other(Atom::new(&text)))
     }
 
     /// Reads the arguments of a pseudo-class.
@@ -817,11 +883,40 @@ impl<'t, 'a> Parser<'t, 'a> {
             "nth-of-type" => self.nth(false, true)?,
             "nth-last-of-type" => self.nth(true, true)?,
             "state" => Simple::Custom(Atom::new(self.ident()?)),
-            "dir" => match self.ident()?.to_ascii_lowercase().as_str() {
-                "ltr" => Simple::Dir(false),
-                "rtl" => Simple::Dir(true),
-                _ => return None,
-            },
+            "active-view-transition-type" => {
+                let mut types = Vec::new();
+                loop {
+                    self.skip_space();
+                    types.push(Atom::new(self.ident()?));
+                    self.skip_space();
+                    if !self.eat(&Token::Comma) {
+                        break Simple::TransitionType(types.into());
+                    }
+                }
+            }
+            "dir" => {
+                let value = self.ident()?.to_ascii_lowercase();
+                match value.as_str() {
+                    "ltr" => Simple::Dir(false),
+                    "rtl" => Simple::Dir(true),
+                    _ => Simple::DirOther(value.into()),
+                }
+            }
+            "heading" => {
+                let mut levels: Vec<i32> = Vec::new();
+                loop {
+                    self.skip_space();
+                    let Token::Number(value, true) = self.peek()? else {
+                        return None;
+                    };
+                    levels.push(*value as i32);
+                    self.at += 1;
+                    self.skip_space();
+                    if !self.eat(&Token::Comma) {
+                        break Simple::Heading(levels.into());
+                    }
+                }
+            }
             "lang" => {
                 let mut ranges: Vec<Box<str>> = Vec::new();
                 loop {
@@ -966,6 +1061,7 @@ fn pseudo_class(name: &str) -> Option<Simple> {
         "host" => Simple::Host(None),
         "first-child" => nth(0, 1, false, false),
         "last-child" => nth(0, 1, true, false),
+        "heading" => Simple::Heading(Box::default()),
         "first-of-type" => nth(0, 1, false, true),
         "last-of-type" => nth(0, 1, true, true),
         "only-child" => Simple::Only(false),

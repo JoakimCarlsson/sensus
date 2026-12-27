@@ -489,10 +489,15 @@ impl Context<'_> {
     ) -> Option<Len> {
         let items = &function.items[..];
         let comma = items.iter().position(|item| *item == Value::Mark(','));
-        let own = &items[..comma.unwrap_or(items.len())];
+        let is_rest = |item: &Value| !matches!(item, Value::Name(_) | Value::Word(_));
+        let end = comma.unwrap_or_else(|| {
+            let is_alone = function.name == Word::ANCHOR_SIZE && items.first().is_some_and(is_rest);
+            if is_alone { 0 } else { items.len() }
+        });
+        let own = &items[..end];
         let fallback = || {
-            let rest = &items[comma? + 1..];
-            self.length(rest.first()?, style, area, side, whole)
+            let rest = items[end..].iter().find(|item| **item != Value::Mark(','));
+            self.length(rest?, style, area, side, whole)
         };
         let name = own.iter().find_map(|item| match item {
             Value::Name(name) => Some(*name),
@@ -536,6 +541,7 @@ impl Context<'_> {
         let part = own.iter().find(|item| !matches!(item, Value::Name(_)))?;
         let at = match part {
             Value::Percent(percent) => along(percent / 100.0, self.axes),
+            Value::Calc(_) => along(part.resolve(100.0)? / 100.0, self.axes),
             Value::Word(word) => match *word {
                 Word::TOP if !is_x => low,
                 Word::BOTTOM if !is_x => high,

@@ -12,6 +12,8 @@ use js::value::{Result, Value};
 use std::cell::{Cell, RefCell};
 use url::Url;
 
+mod stream;
+
 /// The states of a socket, with the numbers programs see.
 mod state {
     /// The server did not answer yet.
@@ -79,11 +81,16 @@ struct SocketData {
     ticket: u32,
     /// The global object it belongs to.
     global: Obj,
+    /// What a `WebSocketStream` has besides, and a `WebSocket` lacks.
+    duplex: Option<stream::Duplex>,
 }
 
 unsafe impl Trace for SocketData {
     fn trace(&self, marker: &mut Marker) {
         self.global.trace(marker);
+        if let Some(duplex) = &self.duplex {
+            duplex.trace(marker);
+        }
     }
 }
 
@@ -100,7 +107,35 @@ fn is_protocol(text: &str) -> bool {
 
 /// Makes a `WebSocket` and connects it.
 fn new_socket(web: &Web, proto: Obj, args: &[Value]) -> Result {
-    let text = web.string(args[0]);
+    let protocols: Vec<String> = match args[1].as_object() {
+        Some(list) => list.dense().iter().map(|name| web.string(*name)).collect(),
+        None if args[1].is_undefined() => Vec::new(),
+        None => vec![web.string(args[1])],
+    };
+    let asked = read_address(web, args[0], &protocols)?;
+    let object = create(web, proto, "WebSocket", &asked, None);
+    connect(web, object, asked.sent, protocols);
+    Ok(object.into())
+}
+
+/// Where a socket is to connect to.
+struct Address {
+    /// The address programs see.
+    shown: String,
+    /// The origin of that address.
+    origin: String,
+    /// The address with a scheme of HTTP, as it is asked for.
+    sent: Url,
+}
+
+/// Reads the address of a new socket and checks its protocols.
+///
+/// # Errors
+///
+/// Fails with a `SyntaxError` for an address no socket can connect to and for
+/// a protocol that is no name or given twice.
+fn read_address(web: &Web, address: Value, protocols: &[String]) -> Result<Address> {
+    let text = web.string(address);
     let url = Url::parse(&text, Some(&web.base_url(web.document())));
     let broken = |message: &str| Err(web.fail_dom("SyntaxError", message));
     let Some(url) = url else {
@@ -118,11 +153,7 @@ fn new_socket(web: &Web, proto: Obj, args: &[Value]) -> Result {
     if url.fragment().is_some() {
         return broken("The URL contains a fragment identifier.");
     }
-    let protocols: Vec<String> = match args[1].as_object() {
-        Some(list) => list.dense().iter().map(|name| web.string(*name)).collect(),
-        None if args[1].is_undefined() => Vec::new(),
-        None => vec![web.string(args[1])],
-    };
+
     for (at, name) in protocols.iter().enumerate() {
         if !is_protocol(name) {
             return broken(&format!("The subprotocol '{name}' is invalid."));
@@ -137,39 +168,60 @@ fn new_socket(web: &Web, proto: Obj, args: &[Value]) -> Result {
     let sent = format!("http{}", &shown["ws".len()..]);
     let sent = Url::parse(&sent, None).expect("only the scheme differs");
     let own = Url::parse(&shown, None).expect("only the scheme differs");
+    Ok(Address {
+        origin: own.origin(),
+        shown,
+        sent,
+    })
+}
+
+/// Makes the object of a socket that is not connected yet and notes it.
+fn create(
+    web: &Web,
+    proto: Obj,
+    interface: &'static str,
+    address: &Address,
+    duplex: Option<stream::Duplex>,
+) -> Obj {
     let ticket = web.next_ticket.get();
     web.next_ticket.set(ticket + 1);
-    let global = web.realm().global;
     let made = SocketData {
-        url: shown,
-        origin: own.origin(),
+        url: address.shown.clone(),
+        origin: address.origin.clone(),
         state: Cell::new(state::CONNECTING),
         protocol: RefCell::default(),
         as_buffer: Cell::new(false),
         waiting: Cell::new(0),
         ticket,
-        global,
+        global: web.realm().global,
+        duplex,
     };
-    let object = web.new_platform_with(proto, Interface::named("WebSocket"), made);
+    let object = web.new_platform_with(proto, Interface::named(interface), made);
     web.roots.sockets.borrow_mut().insert(ticket, object);
-    if crate::fetching::is_blocked_port(&sent) {
+    object
+}
+
+/// Asks the server for the connection of a socket.
+fn connect(web: &Web, object: Obj, sent: Url, protocols: Vec<String>) {
+    let SocketData { ticket, global, .. } = *socket(&object);
+    let shown = socket(&object).url.clone();
+    if web.connect_violated(&shown) || crate::fetching::is_blocked_port(&sent) {
         web.queue_task(vec![global.erase()], move |web, _| {
             let why = "the port is not allowed".to_owned();
             web.socket_event(ticket, SocketEvent::Failed(why));
         });
-    } else {
-        let origin = web.origin_of(global);
-        let scope = web.scope_of(global);
-        let window = scope.and_then(|scope| scope.window.as_ref().map(|own| own.place.id));
-        let opening = Opening {
-            url: sent,
-            protocols,
-            origin,
-            place: window.unwrap_or(0),
-        };
-        web.client.open_socket(ticket, opening);
+        return;
     }
-    Ok(object.into())
+    let origin = web.origin_of(global);
+    let scope = web.scope_of(global);
+    let window = scope.and_then(|scope| scope.window.as_ref().map(|own| own.place.id));
+    let opening = Opening {
+        url: sent,
+        protocols,
+        origin,
+        place: window.unwrap_or(0),
+    };
+    web.client.open_socket(ticket, opening);
 }
 
 /// Tells programs that a socket is over.
@@ -210,6 +262,9 @@ impl Web {
     /// Tells a socket about something in its realm.
     fn tell_socket(&self, object: Obj, what: SocketEvent) {
         let own = socket(&object);
+        if own.duplex.is_some() {
+            return stream::follow(self, object, what);
+        }
         match what {
             SocketEvent::Open(protocol) => {
                 if own.state.get() != state::CONNECTING {
@@ -340,34 +395,38 @@ fn close(web: &Web, this: Obj, args: &[Value]) -> Result {
 }
 
 /// The members.
-pub const CLASSES: &[Class] = &[(
-    "WebSocket",
-    &[
-        call(NEW, new_socket),
-        call("url", |web, this, _| Ok(web.text(&socket(&this).url))),
-        call("readyState", |_, this, _| {
-            Ok(socket(&this).state.get().into())
-        }),
-        call("bufferedAmount", |_, this, _| {
-            Ok(Value::number(socket(&this).waiting.get() as f64))
-        }),
-        call("extensions", |web, _, _| Ok(web.text(""))),
-        call("protocol", |web, this, _| {
-            Ok(web.text(&socket(&this).protocol.borrow()))
-        }),
-        both(
-            "binaryType",
-            |web, this, _| {
-                let as_buffer = socket(&this).as_buffer.get();
-                Ok(web.text(if as_buffer { "arraybuffer" } else { "blob" }))
-            },
-            |web, this, args| {
-                let is_buffer = web.string(args[0]) == "arraybuffer";
-                socket(&this).as_buffer.set(is_buffer);
-                Ok(Value::UNDEFINED)
-            },
-        ),
-        call("send", send),
-        call("close", close),
-    ],
-)];
+pub const CLASSES: &[Class] = &[
+    stream::STREAM,
+    stream::ERROR,
+    (
+        "WebSocket",
+        &[
+            call(NEW, new_socket),
+            call("url", |web, this, _| Ok(web.text(&socket(&this).url))),
+            call("readyState", |_, this, _| {
+                Ok(socket(&this).state.get().into())
+            }),
+            call("bufferedAmount", |_, this, _| {
+                Ok(Value::number(socket(&this).waiting.get() as f64))
+            }),
+            call("extensions", |web, _, _| Ok(web.text(""))),
+            call("protocol", |web, this, _| {
+                Ok(web.text(&socket(&this).protocol.borrow()))
+            }),
+            both(
+                "binaryType",
+                |web, this, _| {
+                    let as_buffer = socket(&this).as_buffer.get();
+                    Ok(web.text(if as_buffer { "arraybuffer" } else { "blob" }))
+                },
+                |web, this, args| {
+                    let is_buffer = web.string(args[0]) == "arraybuffer";
+                    socket(&this).as_buffer.set(is_buffer);
+                    Ok(Value::UNDEFINED)
+                },
+            ),
+            call("send", send),
+            call("close", close),
+        ],
+    ),
+];

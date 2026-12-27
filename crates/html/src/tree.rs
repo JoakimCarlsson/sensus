@@ -1170,6 +1170,10 @@ impl Builder {
                 .attribute(Atom::new("shadowrootslotassignment"))
                 .is_some_and(|value| value.eq_ignore_ascii_case("manual")),
             declarative: true,
+            null_registry: tag
+                .attribute(Atom::new("shadowrootcustomelementregistry"))
+                .is_some(),
+            forgets_null_registry: false,
         };
         let shadow = Node::attach_shadow(heap, host, options);
         let node = self.create(heap, tag, Namespace::Html, host);

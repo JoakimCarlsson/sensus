@@ -498,7 +498,7 @@ pub fn insert_node(web: &Web, range: &RangeData, node: NodeRef) -> Result<()> {
         Some(next) => index_of(next),
         None => length_of(parent),
     };
-    place += if node.kind() == Kind::Fragment {
+    place += if matches!(node.kind(), Kind::Fragment | Kind::Shadow) {
         length_of(node)
     } else {
         1
@@ -586,7 +586,10 @@ fn contextual_fragment(web: &Web, this: Obj, args: &[Value]) -> Result {
         }
         _ => Node::html(&web.heap, start.owner(), name::body),
     };
-    let made = web.parse_fragment(context, &web.string(args[0]))?;
+    let around = element.unwrap_or(start);
+    let sink = "Range createContextualFragment";
+    let markup = web.compliant_for(start, args[0], crate::trusted::Trust::Html, sink)?;
+    let made = web.parse_fragment_in(context, around, &markup)?;
     for node in made.descendants() {
         if node.is_html(name::script) {
             web.info(node).is_started.set(false);

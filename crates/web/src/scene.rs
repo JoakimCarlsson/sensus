@@ -599,6 +599,12 @@ impl Web {
         }
         let root = crate::document::root_element(document);
         let view = Rc::new(View::new(&scene, root));
+        let before = scene
+            .info
+            .view
+            .borrow()
+            .as_ref()
+            .map(|kept| kept.view.clone());
         *scene.info.view.borrow_mut() = Some(Kept {
             version,
             states,
@@ -607,6 +613,9 @@ impl Web {
             view: view.clone(),
             traces: RefCell::default(),
         });
+        if let Some(before) = before {
+            self.anchor_scrolls(&scene, &before, &view);
+        }
         self.limit_scrolls(&scene, &view);
         self.snap_again(&scene, &view);
         ask_for_pictures(&scene, &view);

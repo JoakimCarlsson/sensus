@@ -692,8 +692,13 @@ impl Loader {
     fn context(request: &Request) -> SiteContext {
         let page = Url::parse(&request.origin, None);
         let is_safe = ["GET", "HEAD"].contains(&&*request.method);
-        let is_opening = request.mode == Mode::Navigate && is_safe;
-        SiteContext::new(page.as_ref(), &request.url, is_opening)
+        let is_opening = request.mode == Mode::Navigate && request.is_top && is_safe;
+        let context = SiteContext::new(page.as_ref(), &request.url, is_opening);
+        match context {
+            SiteContext::Same if request.is_foreign && is_opening => SiteContext::CrossNavigation,
+            SiteContext::Same if request.is_foreign => SiteContext::Cross,
+            context => context,
+        }
     }
 
     /// Stores the cookies of a response.
@@ -705,7 +710,10 @@ impl Loader {
 
     /// Stores a cookie of a response.
     fn keep_cookie(&self, request: &Request, text: &str) {
-        let context = Self::context(request);
+        let context = match Self::context(request) {
+            _ if request.mode == Mode::Navigate && request.is_top => SiteContext::CrossNavigation,
+            context => context,
+        };
         if let Some(cookie) = Cookie::parse(text, &request.url, false, context) {
             lock(&self.jar).store(cookie, false);
         }

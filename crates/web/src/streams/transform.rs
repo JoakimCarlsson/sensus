@@ -457,6 +457,26 @@ fn new_stream(web: &Web, proto: Obj, args: &[Value]) -> Result {
     Ok(made.into())
 }
 
+/// Returns a stream of the text that a stream of bytes spells in UTF-8.
+///
+/// # Errors
+///
+/// Fails if the stream of bytes is locked.
+pub fn decoded(web: &Web, bytes: Obj) -> Result {
+    let interface = Interface::named("TextDecoderStream");
+    let none = [web.text("utf-8"), Value::UNDEFINED];
+    let state = DecoderData::new(web, &none)?;
+    let proto = web.proto_of_interface(interface);
+    let decoder = new_platform_stream(web, proto, interface, state, decode, flush_decoder)?;
+    let decoder = decoder.as_object().expect("a stream is an object");
+    let pair = [
+        ("readable", end_of::<DecoderData>(decoder, true)?),
+        ("writable", end_of::<DecoderData>(decoder, false)?),
+    ];
+    let pair = web.object_with(&pair).into();
+    super::pipe::pipe_through(web, bytes, &[pair, Value::UNDEFINED])
+}
+
 /// Makes the controller of a stream the platform has itself, which belongs to
 /// an object.
 ///

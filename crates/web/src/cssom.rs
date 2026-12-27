@@ -198,6 +198,7 @@ fn interface_of(rule: &Rule) -> Interface {
         RuleKind::FontPalette(..) => "CSSFontPaletteValuesRule",
         RuleKind::PositionTry(..) => "CSSPositionTryRule",
         RuleKind::ViewTransition(_) => "CSSViewTransitionRule",
+        RuleKind::Function(_) => "CSSRule",
     })
 }
 
@@ -473,6 +474,15 @@ fn descriptors_of(rule: &Rule) -> Option<&Descriptors> {
     }
 }
 
+/// Returns how a value given to a descriptor of a rule is kept, or nothing if
+/// it is not valid. An empty value removes the descriptor.
+fn checked_descriptor(rule: &Rule, name: &str, value: &str) -> Option<String> {
+    match &rule.kind {
+        RuleKind::FontFace(..) if !value.is_empty() => css::descriptor::font_face(name, value),
+        _ => Some(value.to_owned()),
+    }
+}
+
 /// Returns the declarations behind an object.
 fn block_of(web: &Web, data: &StyleData) -> Option<Rc<LazyBlock>> {
     match data {
@@ -519,7 +529,7 @@ fn item(web: &Web, this: Obj, index: usize) -> Option<String> {
 }
 
 /// Reports whether an element has styles: it is in a document that is shown.
-fn is_styled(web: &Web, node: NodeRef) -> bool {
+pub(crate) fn is_styled(web: &Web, node: NodeRef) -> bool {
     let document = node.owner();
     crate::node::is_connected(node)
         && web
@@ -577,10 +587,23 @@ fn edit(web: &Web, own: &StyleData, change: impl FnOnce(&mut Block) -> bool) {
     match own {
         StyleData::Inline(node) => {
             let block = web.inline_block(*node).unwrap_or_default();
+            let document = crate::document::info(node.owner());
+            let motion = document.as_ref().map(|info| &info.motion);
+            let old = motion
+                .is_some_and(|motion| !motion.is_used.get())
+                .then(|| block.get().clone());
             if !change(&mut block.get_mut()) {
                 return;
             }
             let text = block.get().write();
+            if let (Some(old), Some(motion)) = (old, motion)
+                && (text.contains("animation") || text.contains("transition"))
+            {
+                let new = std::mem::replace(&mut *block.get_mut(), old);
+                motion.is_used.set(true);
+                web.flush_motion(node.owner());
+                *block.get_mut() = new;
+            }
             web.is_writing_style.set(true);
             web.set_attribute(*node, name::style, &text);
             web.is_writing_style.set(false);
@@ -602,6 +625,17 @@ fn edit(web: &Web, own: &StyleData, change: impl FnOnce(&mut Block) -> bool) {
 /// function reports whether it changed something.
 pub fn edit_inline(web: &Web, node: NodeRef, change: impl FnOnce(&mut Block) -> bool) {
     edit(web, &StyleData::Inline(node), change);
+}
+
+/// Returns the declarations of a style rule.
+pub(crate) fn rule_block(object: Obj) -> Option<Rc<LazyBlock>> {
+    rule(&object).rule.block().cloned()
+}
+
+/// Changes the declarations of a style rule. The function reports whether it
+/// changed something.
+pub(crate) fn edit_rule(web: &Web, object: Obj, change: impl FnOnce(&mut Block) -> bool) {
+    edit(web, &StyleData::Rule(object), change);
 }
 
 /// Reports whether an element can have a `style` attribute that matters.
@@ -636,10 +670,13 @@ fn set_value(web: &Web, this: Obj, name: &str, value: &str, is_important: bool) 
         && let Some(list) = descriptors_of(&rule(object).rule)
     {
         let lower = name.to_ascii_lowercase();
+        let Some(value) = checked_descriptor(&rule(object).rule, &lower, value.trim()) else {
+            return Ok(());
+        };
         let mut list = list.borrow_mut();
         list.retain(|(known, _)| **known != *lower);
-        if !value.trim().is_empty() {
-            list.push((lower.into(), value.trim().into()));
+        if !value.is_empty() {
+            list.push((lower.into(), value.into()));
         }
         drop(list);
         changed(web, *object);
@@ -844,6 +881,7 @@ fn set_descriptor(web: &Web, this: Obj, name: &str, value: Value) -> Result {
     let text = web.string(value).trim().to_owned();
     let own = rule(&this);
     if let Some(list) = descriptors_of(&own.rule)
+        && let Some(text) = checked_descriptor(&own.rule, name, &text)
         && !text.is_empty()
         && (!matches!(own.rule.kind, RuleKind::CounterStyle(..))
             || css::counter::may_set(&list.borrow(), name, &text))
@@ -1164,6 +1202,12 @@ impl Web {
             });
             return css::Value::list(items.collect());
         }
+        if property == Property::BORDER_SPACING
+            && let [across, down] = value.items()
+            && across == down
+        {
+            return across.clone();
+        }
         let name = property.name();
         if name.ends_with("color") || name.ends_with("shadow") {
             return settle_color(value, style);
@@ -1188,6 +1232,13 @@ pub fn settle_color(value: &css::Value, style: &css::style::Style) -> css::Value
                 None => value.clone(),
             }
         }
+        css::Value::Function(repeat) if repeat.name == css::Word::REPEAT => {
+            let items = repeat.items.iter();
+            css::Value::function(
+                repeat.name,
+                items.map(|item| settle_color(item, style)).collect(),
+            )
+        }
         css::Value::List(items) => css::Value::List(Rc::new(
             items.iter().map(|item| settle_color(item, style)).collect(),
         )),
@@ -1200,7 +1251,7 @@ fn computed_style(web: &Web, args: &[Value]) -> Result {
     let node = web.as_node(args[0]).expect("the interface was checked");
     let name = web.string(args[1]);
     let made = if name.starts_with(':') {
-        match PseudoKey::find(&name) {
+        match PseudoKey::find(&name).filter(|_| !name.contains('*')) {
             Some(key) => StyleData::Computed(node, Some(key)),
             None => StyleData::None,
         }
@@ -1282,7 +1333,18 @@ fn register(web: &Web, args: &[Value]) -> Result {
     let is_fine = match &initial {
         Some(text) => {
             let pieces = css::parse::split(text);
-            css::parse::needs_element(&pieces) == Some(false)
+            let is_keyword = [
+                "initial",
+                "inherit",
+                "unset",
+                "revert",
+                "revert-layer",
+                "revert-rule",
+            ]
+            .iter()
+            .any(|word| text.trim().eq_ignore_ascii_case(word));
+            !is_keyword
+                && css::parse::needs_element(&pieces) == Some(false)
                 && css::register::matches(syntax.trim(), text)
                 && css::register::is_independent(text)
         }
@@ -1292,12 +1354,15 @@ fn register(web: &Web, args: &[Value]) -> Result {
         let message = "The initial value provided is not valid for the syntax.";
         return Err(web.fail_dom("SyntaxError", message));
     }
+    let device = looks.styles.device.get();
+    let initial =
+        initial.map(|text| css::register::compute_initial(syntax.trim(), text.trim(), &device));
     looks.styles.registry.borrow_mut().insert(
         atom,
         Registration {
             syntax: syntax.trim().to_owned(),
             is_inherited,
-            initial: initial.map(|text| text.trim().into()),
+            initial,
         },
     );
     web.sheets_changed(web.document());
@@ -1952,11 +2017,12 @@ pub const CLASSES: &[Class] = &[
                     let found = list.iter().find(|(name, _)| &**name == "syntax");
                     css::cascade::unquote(&found?.1)
                 });
-                Ok(web.text(&found.unwrap_or_default()))
+                let found = found.filter(|syntax| css::register::is_syntax(syntax));
+                Ok(web.text(found.as_deref().unwrap_or("*")))
             }),
             call("inherits", |web, this, _| {
                 let value = descriptor(web, this, "inherits")?;
-                Ok(web.string(value).eq_ignore_ascii_case("true").into())
+                Ok((!web.string(value).eq_ignore_ascii_case("false")).into())
             }),
             call("initialValue", |web, this, _| {
                 let value = descriptor(web, this, "initial-value")?;
