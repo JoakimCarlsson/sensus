@@ -990,10 +990,15 @@ impl Web {
         }
     }
 
+    /// Reports whether nobody could tell if animations of style sheets ran.
+    fn skips_motion(&self) -> bool {
+        self.is_unseen.get() && !self.hears_motion.get()
+    }
+
     /// Asks for a picture if the styles of a page changed in a way that can
     /// start animations.
     pub fn notice_motion(&self) {
-        if self.is_frame_due.get() {
+        if self.is_frame_due.get() || self.skips_motion() {
             return;
         }
         for global in &*self.roots.globals.borrow() {
@@ -1018,6 +1023,9 @@ impl Web {
 
     /// Starts and stops what the styles of a document ask for now.
     pub fn flush_motion(&self, document: NodeRef) {
+        if self.skips_motion() {
+            return;
+        }
         let Some(info) = info(document) else { return };
         let motion = &info.motion;
         let now = versions(document);

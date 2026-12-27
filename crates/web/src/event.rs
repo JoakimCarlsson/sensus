@@ -285,6 +285,7 @@ fn construct(web: &Web, proto: Obj, args: &[Value]) -> Result {
         }
     }
     let kind = web.to_key(args[0])?;
+    note_motion(web, kind);
     Ok(make(web, proto, interface, kind, flags, fields).into())
 }
 
@@ -411,8 +412,29 @@ pub fn set_handler(web: &Web, this: Obj, name: &str, value: Value) -> Result {
     Ok(Value::UNDEFINED)
 }
 
+/// Notes whether somebody wants to be told about animations of style sheets.
+fn note_motion(web: &Web, kind: Key) {
+    const KINDS: [&str; 11] = [
+        "animationstart",
+        "animationend",
+        "animationiteration",
+        "animationcancel",
+        "transitionrun",
+        "transitionstart",
+        "transitionend",
+        "transitioncancel",
+        "webkitAnimationStart",
+        "webkitAnimationEnd",
+        "webkitTransitionEnd",
+    ];
+    if web.is_unseen.get() && KINDS.iter().any(|known| web.key(known) == kind) {
+        web.hears_motion.set(true);
+    }
+}
+
 /// Stores a handler. It keeps the place of the one before.
 fn put_handler(web: &Web, owner: Obj, kind: Key, callback: Value) {
+    note_motion(web, kind);
     let Some(head) = head(&owner) else { return };
     if callback.is_null() {
         let mut extras = head.extras_mut();

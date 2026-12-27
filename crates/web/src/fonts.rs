@@ -794,7 +794,9 @@ fn look(web: &Web, holder: Obj) {
         if is_open {
             return;
         }
-        let _ = web.view_of(document);
+        if !web.is_unseen.get() {
+            let _ = web.view_of(document);
+        }
     }
     if !fonts.loading.borrow().is_empty() {
         return;

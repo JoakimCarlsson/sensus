@@ -283,6 +283,11 @@ pub struct Web {
     pub is_controlled: Cell<bool>,
     /// Whether observers are to be told about mutations.
     pub notifies: Cell<bool>,
+    /// Whether nobody will see the page, so that style sheets need not move
+    /// anything and fonts do not matter.
+    pub is_unseen: Cell<bool>,
+    /// Whether programs want to be told about animations of style sheets.
+    pub hears_motion: Cell<bool>,
     /// Whether there was a shadow root.
     pub has_shadows: Cell<bool>,
     /// The number of the next listener.
@@ -355,6 +360,8 @@ impl Web {
             is_flushing: Cell::new(false),
             is_controlled: Cell::new(false),
             notifies: Cell::new(false),
+            is_unseen: Cell::new(false),
+            hears_motion: Cell::new(false),
             has_shadows: Cell::new(false),
             next_number: Cell::new(1),
             next_ticket: Cell::new(1),

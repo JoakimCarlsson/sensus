@@ -44,7 +44,8 @@ fn read(
             .iter()
             .any(|name| !json.get(name).is_null());
     let work = || {
-        let (job, how) = Job::parse(output, &json)?;
+        let (mut job, how) = Job::parse(output, &json)?;
+        job.is_last = true;
         let jar = Arc::new(Mutex::new(match &arguments.jar {
             Some(path) => kept::read(path)?,
             None => net::Jar::default(),

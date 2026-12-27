@@ -224,6 +224,8 @@ pub struct Job {
     pub insecure: bool,
     /// Whether hosts in private networks may be asked.
     pub private: bool,
+    /// Whether the program ends after it, so that nothing is cleaned up.
+    pub is_last: bool,
     /// The date the page sees, as the time since 1970.
     pub date: Option<Duration>,
     /// What random numbers follow from.
@@ -284,6 +286,7 @@ impl Job {
             proxy: None,
             insecure: false,
             private: true,
+            is_last: false,
             date: None,
             seed: None,
         }
@@ -329,7 +332,7 @@ impl Job {
         if visit.is_unsettled.get() {
             notes.push("page did not settle");
         }
-        Ok(Done {
+        let done = Done {
             url: visit.address(),
             title: visit.title(),
             status: status.map_or(0, |info| info.status.get()),
@@ -341,7 +344,11 @@ impl Job {
                 ("output", start.elapsed().saturating_sub(acted)),
                 ("total", start.elapsed()),
             ],
-        })
+        };
+        if self.is_last {
+            std::mem::forget(visit);
+        }
+        Ok(done)
     }
 
     /// Returns what of a document is read.

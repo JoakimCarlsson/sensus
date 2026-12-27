@@ -151,6 +151,7 @@ impl Visit {
         device.is_dark = job.is_dark;
         device.has_scripts = job.scripts;
         page.web.set_device(device);
+        page.web.is_unseen.set(!job.needs_pictures());
         if let Some(seed) = job.seed {
             page.web.seed_random(seed);
         }
