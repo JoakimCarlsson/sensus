@@ -34,6 +34,20 @@ impl Replacement {
     }
 }
 
+/// Returns all names that end with a semicolon, without it, and what they stand
+/// for.
+pub fn entities() -> impl Iterator<Item = (&'static str, &'static str)> {
+    TABLE.lines().filter_map(|line| {
+        let (name, value) = line.split_once(' ')?;
+        let value = match value {
+            "\\n" => "\n",
+            "\\t" => "\t",
+            value => value,
+        };
+        Some((name.strip_suffix(';')?, value))
+    })
+}
+
 /// Finds a name, with its semicolon if it has one, in the table.
 fn lookup(name: &str) -> Option<&'static str> {
     let bytes = TABLE.as_bytes();

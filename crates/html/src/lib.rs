@@ -7,6 +7,7 @@ mod serialize;
 mod token;
 mod tree;
 
+pub use entity::entities;
 pub use serialize::{escape_attribute, escape_text, inner_html, outer_html};
 pub use token::{Doctype, State, Tag, Token, Tokenizer};
 pub use tree::{Options, Parser, Step};

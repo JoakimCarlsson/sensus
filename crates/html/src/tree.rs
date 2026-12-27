@@ -91,6 +91,7 @@ unsafe impl Trace for Parser {
         self.builder.form.trace(marker);
         self.builder.context.trace(marker);
         self.builder.script.trace(marker);
+        self.builder.added.trace(marker);
         for format in self.builder.formatting.iter().flatten() {
             format.node.trace(marker);
         }
@@ -131,6 +132,8 @@ struct Builder {
     switch: Option<State>,
     /// The script completed by the last token.
     script: Option<NodeRef>,
+    /// Elements the host was not told about yet.
+    added: Vec<NodeRef>,
     /// Whether the end was reached.
     done: bool,
 }
@@ -157,6 +160,7 @@ impl Parser {
                 table_text: String::new(),
                 switch: None,
                 script: None,
+                added: Vec::new(),
                 done: false,
             },
         }
@@ -226,6 +230,11 @@ impl Parser {
     /// Returns the tokenizer, to add input or write at the insertion point.
     pub fn tokenizer(&mut self) -> &mut Tokenizer {
         &mut self.tokenizer
+    }
+
+    /// Returns the elements inserted since this was asked last.
+    pub fn take_added(&mut self) -> Vec<NodeRef> {
+        std::mem::take(&mut self.builder.added)
     }
 
     /// Adds input at the end.
@@ -651,6 +660,9 @@ impl Builder {
         let node = self.create(heap, tag, namespace, parent);
         if parent.kind() != Kind::Document || !parent.children().any(is_element) {
             parent.insert(node, before);
+            if self.options.scripting {
+                self.added.push(node);
+            }
         }
         self.stack.push(node);
         node
