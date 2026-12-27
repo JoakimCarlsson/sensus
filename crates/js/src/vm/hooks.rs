@@ -77,7 +77,9 @@ impl Vm {
         } else if object.find(key).is_none()
             && let Some(hooks) = self.hooks.get()
         {
+            object.set_lazy(false);
             (hooks.resolve)(self, object, key);
+            object.set_lazy(true);
         }
     }
 
@@ -89,9 +91,9 @@ impl Vm {
         if object.kind() == Kind::Function {
             return self.complete_function(object);
         }
+        object.set_lazy(false);
         if let Some(hooks) = self.hooks.get() {
             (hooks.resolve_all)(self, object);
         }
-        object.set_lazy(false);
     }
 }

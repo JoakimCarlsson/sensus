@@ -121,6 +121,9 @@ impl Vm {
         if let Some(object) = value.as_object() {
             return if object.is_callable() {
                 "function".to_owned()
+            } else if object.data::<super::error::ErrorData>().is_some() {
+                let text = self.to_str(value);
+                text.map_or_else(|_| "Error".to_owned(), |text| text.to_string())
             } else {
                 "#<Object>".to_owned()
             };

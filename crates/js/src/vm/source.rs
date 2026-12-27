@@ -169,7 +169,7 @@ impl Vm {
     /// # Errors
     ///
     /// Fails when they are not.
-    pub(crate) fn check_code(&self, prefix: &str, params: Chars, body: Chars) -> Result<()> {
+    pub fn check_code(&self, prefix: &str, params: Chars, body: Chars) -> Result<()> {
         let parts = [("", Some(params), None), ("", None, Some(body))];
         for (_, params, body) in parts {
             let mut text = Builder::with_capacity(64);
@@ -200,7 +200,7 @@ impl Vm {
     /// # Errors
     ///
     /// Fails when the source is something else.
-    pub(crate) fn new_function_from(&self, source: &[u8]) -> Result {
+    pub fn new_function_from(&self, source: &[u8]) -> Result {
         let script = self.new_script(source.to_vec(), "<anonymous>", 1);
         let options = Options {
             stack_limit: self.stack_limit,
