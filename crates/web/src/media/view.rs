@@ -131,11 +131,13 @@ impl Web {
     /// Returns the size a video has by itself, if it is known.
     pub fn video_natural(&self, node: NodeRef) -> Option<Natural> {
         let media = self.media(node);
+        let is_early = media.has_poster.get() || media.ready.get() < HAVE_CURRENT_DATA;
+        let poster = is_early.then(|| self.poster(node)).flatten();
         let (width, height) = media.size.get();
         if media.ready.get() >= HAVE_METADATA && width > 0 && height > 0 {
             return Some(Natural::sized(width.into(), height.into()));
         }
-        Some(self.poster(node)?.natural)
+        Some(poster?.natural)
     }
 
     /// Returns what a video shows in a page, where it covers some pixels.
@@ -147,10 +149,9 @@ impl Web {
         draw: impl Fn(NodeRef) -> Arc<Surface>,
     ) -> Option<Arc<Surface>> {
         let media = self.media(node);
-        let poster = match media.has_poster.get() {
-            true => self.poster(node),
-            false => None,
-        };
+        let is_empty = media.ready.get() < HAVE_CURRENT_DATA && media.shown.borrow().is_none();
+        let is_early = media.has_poster.get() || is_empty;
+        let poster = is_early.then(|| self.poster(node)).flatten();
         let Some(poster) = poster else {
             return self.video_surface(node);
         };

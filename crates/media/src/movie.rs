@@ -153,14 +153,12 @@ impl Movie {
     /// Before [`Movie::is_ready`] these are needed to play at all: they may lie
     /// at the end of the file.
     pub fn needs(&self) -> Option<Range<u64>> {
-        match self.runs.first() {
-            Some(run) => run.needs.clone(),
-            None if self.is_whole => None,
-            None => {
-                let end = self.file.end_from(0);
-                Some(end..end + 16)
-            }
+        if let Some(run) = self.runs.first() {
+            return run.needs.clone();
         }
+        let end = self.file.end_from(0);
+        let is_whole = self.is_whole || self.file.length.is_some_and(|length| length <= end);
+        (!is_whole).then_some(end..end + 16)
     }
 
     /// Reports whether the tracks are known.

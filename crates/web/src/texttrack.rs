@@ -495,7 +495,8 @@ impl Web {
         let own = track(&object);
         own.cues.borrow_mut().clear();
         own.active.borrow_mut().clear();
-        if own.ready.replace(NONE) == LOADING {
+        let is_replaced = attribute(element, name::src).is_some_and(|src| !src.is_empty());
+        if own.ready.replace(NONE) == LOADING && is_replaced {
             self.queue_task(vec![element.erase()], |web, held| {
                 let element: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
                 event::fire_at(web, element, "error", 0);

@@ -26,6 +26,8 @@ const LONGEST: Duration = Duration::from_secs(3600);
 const SLOW: Duration = Duration::from_millis(200);
 /// How long nothing is loaded before the network counts as idle.
 const IDLE: Duration = Duration::from_millis(500);
+/// How long a picture of a page waits for those its styles name.
+const LOOKS_WAIT: Duration = Duration::from_secs(1);
 
 /// A command of a client.
 #[derive(Clone, Debug)]
@@ -451,6 +453,8 @@ pub struct Agent {
     pub start: RefCell<Option<url::Url>>,
     /// Commands for a worker whose script did not come yet.
     late: RefCell<Vec<Command>>,
+    /// Pictures to take once what styles name is there, or some time passed.
+    shots: RefCell<Vec<(Command, Instant)>>,
     /// Commands to go to an address, by the number of the request.
     pub visits: RefCell<Vec<Visit>>,
     /// What is known about requests.
@@ -508,6 +512,7 @@ impl Agent {
             start: RefCell::default(),
             visits: RefCell::default(),
             late: RefCell::default(),
+            shots: RefCell::default(),
             traffic: crate::traffic::Traffic::default(),
             streams: crate::print::Streams::default(),
             coverage: crate::coverage::Coverage::default(),
@@ -684,6 +689,32 @@ impl Agent {
         sessions.iter().find(|known| known.name == name).cloned()
     }
 
+    /// Reports whether a page waits for pictures its styles name.
+    fn lacks_looks(&self, command: &Command) -> bool {
+        let session = self.session(&command.session);
+        let document = session.and_then(|session| self.document_of(&session).ok());
+        document.is_some_and(|document| {
+            let _ = self.web().view_of(document);
+            web::document::info(document).is_some_and(|info| info.album.is_waiting())
+        })
+    }
+
+    /// Takes the pictures of pages that waited long enough. Returns how long to
+    /// wait until the next look, at most `wait`.
+    fn settle_shots(self: &Rc<Self>, wait: Duration) -> Duration {
+        let mut wait = wait;
+        for (command, until) in self.shots.take() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() || !self.lacks_looks(&command) {
+                self.command(&command);
+            } else {
+                wait = wait.min(left);
+                self.shots.borrow_mut().push((command, until));
+            }
+        }
+        wait
+    }
+
     /// Runs the page and commands until it is to end.
     pub fn run(self: &Rc<Self>) {
         while !self.is_over.get() {
@@ -702,6 +733,7 @@ impl Agent {
             let wait = self.settle_network();
             let wait = crate::capture::cast(self, wait);
             let wait = self.settle_tools(wait);
+            let wait = self.settle_shots(wait);
             self.settle_prompts();
             if !self.page.step(wait) {
                 if self.owner.is_some() {
@@ -770,6 +802,9 @@ impl Agent {
                 );
                 if is_run && self.owner.is_some() && self.web().is_worker_loading() {
                     self.late.borrow_mut().push(command);
+                } else if command.method == "Page.captureScreenshot" && self.lacks_looks(&command) {
+                    let until = Instant::now() + LOOKS_WAIT;
+                    self.shots.borrow_mut().push((command, until));
                 } else {
                     self.command(&command);
                 }

@@ -449,12 +449,12 @@ pub fn thrown(web: &Web, number: u32, failure: Failure) {
     });
 }
 
-/// Forgets a worker that ended.
+/// Forgets a worker that ended, once what it said before was heard.
 pub fn ended(web: &Web, number: u32) {
-    let object = web.roots.workers.borrow_mut().remove(&number);
-    if let Some(object) = object {
+    tell(web, number, move |web, object| {
+        web.roots.workers.borrow_mut().remove(&number);
         port::close(web, worker(&object).port);
-    }
+    });
 }
 
 /// Reports whether a response is a script that may run in a worker.

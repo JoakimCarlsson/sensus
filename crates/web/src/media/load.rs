@@ -122,11 +122,13 @@ impl Supply {
     }
 }
 
-/// Reads the first byte and the length of a file from a `Content-Range` header.
-fn read_range(text: &str) -> Option<(u64, Option<u64>)> {
+/// Reads the first byte, the one behind the last and the length of a file from a
+/// `Content-Range` header.
+fn read_range(text: &str) -> Option<(u64, u64, Option<u64>)> {
     let (range, length) = text.trim().strip_prefix("bytes")?.trim().split_once('/')?;
-    let (start, _) = range.split_once('-')?;
-    Some((start.trim().parse().ok()?, length.trim().parse().ok()))
+    let (start, last) = range.split_once('-')?;
+    let end = last.trim().parse::<u64>().ok()?.checked_add(1)?;
+    Some((start.trim().parse().ok()?, end, length.trim().parse().ok()))
 }
 
 /// Reads a time of the form `1.5`, `02:03` or `01:02:03.5`.
@@ -654,8 +656,11 @@ impl Web {
         };
         let is_plain = response.header("content-encoding").is_none();
         let length = match range {
-            Some((start, _)) if start != asked => return false,
-            Some((_, length)) => length,
+            Some((start, end, _)) if start > asked || end <= asked => return false,
+            Some((start, _, length)) => {
+                supply.at.set(start);
+                length
+            }
             None => {
                 supply.at.set(0);
                 let length = response.header("content-length").filter(|_| is_plain);
@@ -702,9 +707,14 @@ impl Web {
             Some(Ok(())) => {}
             Some(Err(_)) => return self.refuse_file(node, BAD_FILE),
         }
-        self.media_event(node, "progress");
-        media.network.set(IDLE);
-        self.media_event(node, "suspend");
+        self.media_task(node, |web, node, media| {
+            event::fire_at(web, node, "progress", 0);
+            let is_loaded = |own: &Supply| own.flow.get() == 0;
+            if media.supply.borrow().as_ref().is_some_and(is_loaded) {
+                media.network.set(IDLE);
+                event::fire_at(web, node, "suspend", 0);
+            }
+        });
         self.follow_reel(node);
         let is_unread = media.reel().is_some_and(|reel| {
             let content = reel.open();

@@ -239,6 +239,8 @@ pub struct Album {
     loaded: RefCell<Vec<(String, Rc<Loaded>)>>,
     /// The addresses styles asked for.
     asked: RefCell<Vec<String>>,
+    /// How many of those are not there yet.
+    waiting: Cell<u32>,
 }
 
 unsafe impl Trace for Album {
@@ -250,6 +252,11 @@ unsafe impl Trace for Album {
 }
 
 impl Album {
+    /// Reports whether pictures that styles asked for are not there yet.
+    pub fn is_waiting(&self) -> bool {
+        self.waiting.get() > 0
+    }
+
     /// Returns a picture.
     fn find(&self, key: &str) -> Option<Rc<Loaded>> {
         let list = self.loaded.borrow();
@@ -751,6 +758,7 @@ impl Web {
         }
         let url = Url::parse(address, None)?;
         self.hold_load(document);
+        info.album.waiting.set(info.album.waiting.get() + 1);
         let key = address.to_owned();
         let mut request = self.request(document, url, "image");
         request.sheet = self.sheet_naming(document, address);
@@ -761,9 +769,12 @@ impl Web {
             move |web, held, outcome| {
                 let document: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
                 let loaded = web.read_picture(outcome).map(Rc::new);
-                if let (Some(loaded), Some(info)) = (loaded, crate::document::info(document)) {
-                    info.album.add(key, loaded);
-                    document.touch();
+                if let Some(info) = crate::document::info(document) {
+                    info.album.waiting.set(info.album.waiting.get() - 1);
+                    if let Some(loaded) = loaded {
+                        info.album.add(key, loaded);
+                        document.touch();
+                    }
                 }
                 web.release_load(document);
             },
