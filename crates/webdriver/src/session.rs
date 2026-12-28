@@ -232,6 +232,13 @@ impl Session {
                 let info = params.get("targetInfo");
                 let kind = info.get("type").as_str().unwrap_or("").to_owned();
                 let id = info.get("targetId").as_str().unwrap_or("").to_owned();
+                if state.targets.iter().any(|known| known.id == id) {
+                    let release = "Runtime.runIfWaitingForDebugger";
+                    self.wire.tell(&session, release, object! {});
+                    let params = object! { "sessionId": session };
+                    self.wire.tell("", "Target.detachFromTarget", params);
+                    return;
+                }
                 let user = info.get("browserContextId").as_str().unwrap_or("");
                 let user = state.user_named(user);
                 state.targets.push(Target {
