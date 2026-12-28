@@ -243,9 +243,20 @@ impl Kind {
 ///
 /// Fails when the format is not known or nothing of the picture can be shown.
 pub fn read(data: &[u8]) -> Result<Picture, Broken> {
+    read_small(data, 0)
+}
+
+/// Reads a picture that is going to be shown at least `1 << shift` times
+/// smaller than it is. It may come out that much smaller, each pixel an average, but only by
+/// powers of two and only if that saves work.
+///
+/// # Errors
+///
+/// Fails when the format is not known or nothing of the picture can be shown.
+pub fn read_small(data: &[u8], shift: u32) -> Result<Picture, Broken> {
     match Kind::of(data).ok_or(Broken("the format is not known"))? {
         Kind::Png => png::read(data),
-        Kind::Jpeg => jpeg::read(data),
+        Kind::Jpeg => jpeg::read(data, shift),
         Kind::Gif => gif::read(data),
         Kind::Webp => webp::read(data),
         Kind::Bmp => bmp::read(data),

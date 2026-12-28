@@ -13,7 +13,7 @@ use render::Stage;
 use std::sync::Arc;
 
 impl Stage for Scene<'_> {
-    fn shown(&self, node: NodeRef, size: (u32, u32)) -> Option<Arc<Surface>> {
+    fn shown(&self, node: NodeRef, size: (u32, u32), is_smooth: bool) -> Option<Arc<Surface>> {
         if node.is_html(name::canvas) {
             return Some(element_canvas(self.web, node).snapshot());
         }
@@ -30,7 +30,11 @@ impl Stage for Scene<'_> {
         }
         let loaded = with_picture(node, |shown| shown.loaded.clone())??;
         let Some(document) = loaded.vector else {
-            return loaded.surface();
+            return if is_smooth {
+                loaded.surface_for(size)
+            } else {
+                loaded.surface()
+            };
         };
         let ratio = self.device().ratio.max(0.1);
         let own = (f64::from(size.0) / ratio, f64::from(size.1) / ratio);

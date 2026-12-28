@@ -17,7 +17,7 @@ use js::object::Obj;
 use js::value::{Result, Value};
 use layout::tree::Natural;
 use paint::Surface;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use url::Url;
@@ -36,45 +36,54 @@ pub struct Loaded {
     pub vector: Option<NodeRef>,
     /// Its source.
     bytes: Vec<u8>,
-    /// Its first frame, once somebody needed it.
-    surface: OnceCell<Option<Arc<Surface>>>,
+    /// Its first frame, once somebody needed it, maybe smaller than it is.
+    surface: RefCell<Option<Arc<Surface>>>,
+    /// Whether its pixels cannot be read.
+    is_broken: Cell<bool>,
 }
 
-thread_local! {
-    /// What documents made of shapes looked like last, with the version of the
-    /// document and the size.
-    static DRAWN: RefCell<Vec<(DrawnKey, Arc<Surface>)>> = const { RefCell::new(Vec::new()) };
+/// What a document made of shapes looked like last.
+pub struct Drawing {
+    /// The version of the document.
+    version: u64,
+    /// Its size in pixels of the page, as bits.
+    size: (u64, u64),
+    /// How many pixels it was drawn onto.
+    pixels: (u32, u32),
+    /// The pixels.
+    surface: Arc<Surface>,
 }
 
-/// What a drawing was made for: the document, its version, its size and the
-/// number of pixels.
-type DrawnKey = (usize, u64, (u64, u64), (u32, u32));
-
-/// Returns a drawing that was made before, or makes it.
+/// Returns a drawing that was made before, or makes it. A document keeps as
+/// many as a page usually shows of it at once.
 pub fn drawn(
     document: NodeRef,
     size: (f64, f64),
     pixels: (u32, u32),
     make: impl FnOnce() -> Surface,
 ) -> Arc<Surface> {
+    let Some(info) = crate::document::info(document) else {
+        return Arc::new(make());
+    };
     let version = crate::document::document_of(document).version.get();
     let size = (size.0.to_bits(), size.1.to_bits());
-    let key = (document.as_ptr().addr().into(), version, size, pixels);
-    let known = DRAWN.with_borrow(|all| {
-        let found = all.iter().find(|(own, _)| *own == key);
-        found.map(|own| own.1.clone())
-    });
-    if let Some(known) = known {
-        return known;
+    let is_known = |own: &&Drawing| (own.version, own.size, own.pixels) == (version, size, pixels);
+    if let Some(known) = info.drawings.borrow().iter().find(is_known) {
+        return known.surface.clone();
     }
-    let made = Arc::new(make());
-    DRAWN.with_borrow_mut(|all| {
-        if all.len() >= 32 {
-            all.remove(0);
-        }
-        all.push((key, made.clone()));
+    let surface = Arc::new(make());
+    let mut drawings = info.drawings.borrow_mut();
+    drawings.retain(|own| own.version == version);
+    if drawings.len() >= 8 {
+        drawings.remove(0);
+    }
+    drawings.push(Drawing {
+        version,
+        size,
+        pixels,
+        surface: surface.clone(),
     });
-    made
+    surface
 }
 
 unsafe impl Trace for Loaded {
@@ -94,18 +103,37 @@ impl Loaded {
             is_clean,
             vector: None,
             bytes,
-            surface: OnceCell::new(),
+            surface: RefCell::default(),
+            is_broken: Cell::new(false),
         })
     }
 
     /// Returns the pixels.
     pub fn surface(&self) -> Option<Arc<Surface>> {
-        let read = || {
-            let mut picture = image::read(&self.bytes).ok()?;
-            picture.turn();
-            Some(Arc::new(Surface::from_bitmap(picture.into_first())))
+        self.surface_for((self.width, self.height))
+    }
+
+    /// Returns the pixels to show it with a size, maybe fewer than it has but
+    /// not fewer than that.
+    pub fn surface_for(&self, size: (u32, u32)) -> Option<Arc<Surface>> {
+        if self.is_broken.get() {
+            return None;
+        }
+        let least = (self.width / size.0.max(1)).min(self.height / size.1.max(1));
+        let shift = least.checked_ilog2().unwrap_or(0);
+        let mut known = self.surface.borrow_mut();
+        let is_enough = |known: &&Arc<Surface>| known.width >= self.width >> shift;
+        if let Some(known) = known.as_ref().filter(is_enough) {
+            return Some(known.clone());
+        }
+        let Ok(mut picture) = image::read_small(&self.bytes, shift) else {
+            self.is_broken.set(true);
+            return None;
         };
-        self.surface.get_or_init(read).clone()
+        picture.turn();
+        let made = Arc::new(Surface::from_bitmap(picture.into_first()));
+        *known = Some(made.clone());
+        Some(made)
     }
 }
 
@@ -760,7 +788,8 @@ impl Web {
             is_clean,
             vector: Some(document),
             bytes: Vec::new(),
-            surface: OnceCell::new(),
+            surface: RefCell::default(),
+            is_broken: Cell::new(false),
         })
     }
 

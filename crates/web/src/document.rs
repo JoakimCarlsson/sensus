@@ -86,6 +86,8 @@ pub struct DocumentInfo {
     pub ordered: RefCell<Vec<crate::script::Pending>>,
     /// How many things must be there before it is complete.
     pub blockers: Cell<u32>,
+    /// What it looked like, if it is made of shapes.
+    pub drawings: RefCell<Vec<crate::picture::Drawing>>,
     /// The address of the page that led here.
     pub referrer: RefCell<String>,
     /// How much others are told about the address.
@@ -226,6 +228,7 @@ impl Web {
             deferred: RefCell::default(),
             ordered: RefCell::default(),
             blockers: Cell::new(0),
+            drawings: RefCell::default(),
             referrer: RefCell::default(),
             policy: RefCell::default(),
             modified: RefCell::default(),

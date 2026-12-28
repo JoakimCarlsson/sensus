@@ -5,7 +5,7 @@ use css::{Property, Word};
 use layout::fragment::{Extra, Shape};
 use layout::shape;
 use layout::tree::{Control, Kind};
-use paint::{Cap, Join, Stroke, Tile};
+use paint::{Cap, Join, Smoothing, Stroke, Tile};
 use paint::{Matrix, Outline, Paint, Point, Projection, Rect, Rule, Segment, Source};
 
 /// The color of controls that are on.
@@ -67,7 +67,9 @@ impl Painter<'_> {
         let across = place.width * matrix.xx.hypot(matrix.yx);
         let down = place.height * matrix.xy.hypot(matrix.yy);
         let size = (across.round().max(1.0) as u32, down.round().max(1.0) as u32);
-        let Some(surface) = self.stage.shown(node, size) else {
+        let smoothing = Self::smoothing(style);
+        let is_smooth = smoothing == Smoothing::Smooth;
+        let Some(surface) = self.stage.shown(node, size, is_smooth) else {
             return;
         };
         let (width, height) = (surface.width as f32, surface.height as f32);
@@ -87,7 +89,7 @@ impl Painter<'_> {
             part: [0.0, 0.0, width, height],
             projection: Projection::from(&map),
             repeats: (false, false),
-            smoothing: Self::smoothing(style),
+            smoothing,
         }));
         let border = self.boxes(spot, &matrix);
         let sides: [f32; 4] = [

@@ -1,6 +1,6 @@
 //! JPEG, in one pass and in several.
 
-use crate::waves::transform;
+use crate::waves::transform_small;
 use crate::{Bitmap, Broken, Picture, Pixel, wide};
 
 /// Where the coefficients of a block go, in the order they are written.
@@ -208,6 +208,8 @@ struct Part {
     height: usize,
     /// The coefficients of all blocks, or of those in a row of units if there is
     /// one pass only.
+    /// For how many samples across and down one stands, as a power of two.
+    shift: u32,
     blocks: Vec<[i16; 64]>,
     /// The samples, as far as the only pass came.
     samples: Vec<u8>,
@@ -222,12 +224,13 @@ struct Part {
 impl Part {
     /// Turns the coefficients of rows of blocks into samples and forgets them.
     fn flush(&mut self, row: usize, table: &[u16; 64]) {
-        let stride = self.stride * 8;
-        let Some(out) = self.samples.get_mut(row * 8 * stride..) else {
+        let side = 8 >> self.shift;
+        let stride = self.stride * side;
+        let Some(out) = self.samples.get_mut(row * side * stride..) else {
             return;
         };
-        let count = self.blocks.len().min(out.len() / 64);
-        transform(&self.blocks[..count], table, out, stride);
+        let count = self.blocks.len().min(out.len() / (side * side));
+        transform_small(&self.blocks[..count], table, out, stride, self.shift);
         self.blocks.fill([0; 64]);
     }
 }
@@ -238,6 +241,8 @@ struct Reader {
     width: usize,
     /// Rows.
     height: usize,
+    /// For how many pixels across and down one stands, as a power of two.
+    shift: u32,
     /// Whether it comes in several passes.
     is_progressive: bool,
     /// The colors.
@@ -279,11 +284,14 @@ fn short(data: &[u8], at: usize) -> usize {
     }
 }
 
-/// Reads a file. A damaged one is shown up to where it breaks.
-pub fn read(data: &[u8]) -> Result<Picture, Broken> {
+/// Reads a file. A damaged one is shown up to where it breaks. `shift` is how
+/// often it may be made half as large, which happens as often as both sides
+/// allow without a rest.
+pub fn read(data: &[u8], shift: u32) -> Result<Picture, Broken> {
     let mut reader = Reader {
         width: 0,
         height: 0,
+        shift: shift.min(3),
         is_progressive: false,
         parts: Vec::new(),
         tables: [[1; 64]; 4],
@@ -424,6 +432,8 @@ impl Reader {
         if self.width == 0 || self.height == 0 {
             return Err(Broken("the size is not possible"));
         }
+        let sides = (self.width | self.height).trailing_zeros();
+        self.shift = self.shift.min(sides);
         let part = |at: usize| &body[6 + at * 3..9 + at * 3];
         let most = |shift: u8| {
             let sizes = (0..count).map(|at| usize::from(part(at)[1] >> shift & 15));
@@ -438,6 +448,8 @@ impl Reader {
             if !(1..=4).contains(&own.0) || !(1..=4).contains(&own.1) {
                 return Err(Broken("the header is damaged"));
             }
+            let is_halved = across == own.0 * 2 && down == own.1 * 2;
+            let shift = self.shift.saturating_sub(u32::from(is_halved));
             let stride = self.width.div_ceil(8 * across) * own.0;
             let rows = self.height.div_ceil(8 * down) * own.1;
             self.parts.push(Part {
@@ -449,13 +461,14 @@ impl Reader {
                 rows,
                 width: (self.width * own.0).div_ceil(across).div_ceil(8),
                 height: (self.height * own.1).div_ceil(down).div_ceil(8),
+                shift,
                 blocks: vec![[0; 64]; stride * if is_progressive { rows } else { own.1 }],
                 samples: vec![
                     128;
                     if is_progressive {
                         0
                     } else {
-                        stride * rows * 64
+                        stride * rows * 64 >> (2 * shift)
                     }
                 ],
                 before: 0,
@@ -622,19 +635,24 @@ impl Reader {
 
     /// Puts the colors together.
     fn finish(&mut self) -> Result<Bitmap, Broken> {
+        (self.width, self.height) = (self.width >> self.shift, self.height >> self.shift);
         let mut out = Bitmap::new(self.width as u32, self.height as u32, [0, 0, 0, 255])?;
         let across = self.parts.iter().map(|part| part.across).max().unwrap_or(1);
         let down = self.parts.iter().map(|part| part.down).max().unwrap_or(1);
         let mut planes = Vec::new();
         for part in &mut self.parts {
+            let most = (
+                across >> (self.shift - part.shift),
+                down >> (self.shift - part.shift),
+            );
             planes.push(Plane::new(
                 part,
                 &self.tables[part.table],
                 (
-                    (self.width * part.across).div_ceil(across),
-                    (self.height * part.down).div_ceil(down),
+                    (self.width * part.across).div_ceil(most.0),
+                    (self.height * part.down).div_ceil(most.1),
                 ),
-                (across, down),
+                most,
             ));
         }
         let is_plain = match self.adobe {
@@ -779,11 +797,12 @@ impl Plane {
         size: (usize, usize),
         most: (usize, usize),
     ) -> Plane {
-        let stride = part.stride * 8;
+        let side = 8 >> part.shift;
+        let stride = part.stride * side;
         let mut samples = std::mem::take(&mut part.samples);
         if samples.is_empty() {
-            samples = vec![0; stride * part.rows * 8];
-            transform(&part.blocks, table, &mut samples, stride);
+            samples = vec![0; stride * part.rows * side];
+            transform_small(&part.blocks, table, &mut samples, stride, part.shift);
             part.blocks = Vec::new();
         }
         let is_whole = most.0 % part.across == 0 && most.1 % part.down == 0;

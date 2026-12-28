@@ -22,8 +22,9 @@ use std::sync::Arc;
 /// What painting asks about a page.
 pub trait Stage: Page {
     /// Returns what an element such as a picture, drawing or frame shows.
-    /// `size` is how many pixels it takes.
-    fn shown(&self, node: NodeRef, size: (u32, u32)) -> Option<Arc<Surface>>;
+    /// `size` is how many pixels it takes. If `is_smooth` is set, it may have
+    /// fewer pixels than it could, but not fewer than that.
+    fn shown(&self, node: NodeRef, size: (u32, u32), is_smooth: bool) -> Option<Arc<Surface>>;
 
     /// Draws a document made of shapes with a size in pixels of the page, onto
     /// some number of pixels.
