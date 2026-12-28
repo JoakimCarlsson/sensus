@@ -786,9 +786,8 @@ fn find_path(web: &Web, target: Target, data: &EventData) -> Vec<Stop> {
     let Some(first) = target.node() else {
         return path;
     };
-    let mut current = target;
+    let mut tree = node::root(first);
     let mut place = target;
-    let mut from_slot = false;
     while let Target::Node(node) = place {
         let Some(next) = next_place(web, node, data, first) else {
             break;
@@ -802,12 +801,8 @@ fn find_path(web: &Web, target: Target, data: &EventData) -> Vec<Stop> {
             is_closed_slot = is_closed(Target::Node(node::root(slot)));
         }
         seen = retarget_related(web, related, next);
-        let is_inside = match (next, current) {
-            (Target::Object(_), _) | (_, Target::Object(_)) => true,
-            (Target::Node(next), Target::Node(current)) => {
-                !web.has_shadows.get() || node::contains_with_shadows(node::root(current), next)
-            }
-        };
+        let leaves_tree = node.as_shadow().is_some() && node == tree;
+        let is_inside = !leaves_tree || next.node().is_none();
         let stop = |target| Stop {
             place: next,
             target,
@@ -820,13 +815,11 @@ fn find_path(web: &Web, target: Target, data: &EventData) -> Vec<Stop> {
         } else if Some(next) == seen {
             break;
         } else {
-            current = next;
+            tree = next.node().map_or(tree, node::root);
             path.push(stop(Some(next)));
         }
-        from_slot = is_assigned;
         place = next;
     }
-    let _ = from_slot;
     path
 }
 
