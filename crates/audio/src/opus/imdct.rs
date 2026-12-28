@@ -177,7 +177,7 @@ fn small<const RADIX: usize, const W: usize>(v: [Complex<W>; 5]) -> [Complex<W>;
 }
 
 /// Real and imaginary parts in lists of their own.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Parts {
     /// The real parts.
     real: Vec<f32>,
@@ -212,6 +212,7 @@ impl Parts {
 }
 
 /// One step of the Fourier transform.
+#[derive(Clone)]
 struct Step {
     /// How many values are transformed together.
     radix: usize,
@@ -284,6 +285,7 @@ impl Step {
 }
 
 /// Transforms blocks of one size.
+#[derive(Clone)]
 pub struct Imdct {
     /// How many coefficients a block has.
     size: usize,

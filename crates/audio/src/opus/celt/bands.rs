@@ -1,10 +1,11 @@
 //! The shapes of bands, section 4.3.4 of RFC 6716.
 
 use super::allocation::{Allocation, BIT, Shape};
+use super::energy::Energies;
 use super::tables::*;
 use super::{BANDS, LONGEST, WIDEST, normalize, pulses, random};
-use crate::opus::range::Range;
-use std::f32::consts::FRAC_1_SQRT_2;
+use crate::opus::range::Code;
+use std::f32::consts::{FRAC_1_SQRT_2, FRAC_2_PI};
 
 /// The end of the last band in the longest frame.
 const END: usize = EDGES[BANDS] << 3;
@@ -30,6 +31,8 @@ pub struct Frame<'a> {
     pub spread: usize,
     /// The bits of the frame.
     pub bits: i32,
+    /// The energies of bands, which only matter to what writes.
+    pub energies: &'a Energies,
 }
 
 /// Returns how many pulses an entry of a list of costs stands for.
@@ -64,7 +67,7 @@ fn log_ratio(sin: i32, cos: i32) -> i32 {
 }
 
 /// Turns pairs of values `stride` apart into their sum and difference.
-fn haar(values: &mut [f32], stride: usize) {
+pub fn haar(values: &mut [f32], stride: usize) {
     for pair in values.chunks_exact_mut(2 * stride) {
         let (first, second) = pair.split_at_mut(stride);
         for (a, b) in first.iter_mut().zip(second) {
@@ -155,10 +158,16 @@ impl Split {
     }
 }
 
-/// Reads the shapes of one band.
-struct Band<'r, 'd, 'a> {
-    /// Where to read.
-    range: &'r mut Range<'d>,
+/// Returns the sum of the squares of values.
+fn energy(values: &[f32]) -> f32 {
+    values.iter().map(|value| value * value).sum()
+}
+
+/// Codes the shapes of one band. What writes finds them in the values, which
+/// become what is read.
+struct Band<'r, 'a, C> {
+    /// Where to read or write.
+    range: &'r mut C,
     /// What all bands have in common.
     frame: Frame<'a>,
     /// The number of the band.
@@ -169,19 +178,54 @@ struct Band<'r, 'd, 'a> {
     seed: &'r mut u32,
 }
 
-impl Band<'_, '_, '_> {
-    /// Reads the sign of a band with one coefficient.
+impl<C: Code> Band<'_, '_, C> {
+    /// Codes the sign of a band with one coefficient.
     fn single(&mut self, value: &mut [f32]) {
         let mut negative = false;
         if self.left >= BIT {
-            negative = self.range.bits(1) == 1;
+            negative = self.range.bits(1, u32::from(value[0] < 0.0)) == 1;
             self.left -= BIT;
         }
         value[0] = if negative { -1.0 } else { 1.0 };
     }
 
-    /// Reads how a part splits into two of `width` values and takes the cost
-    /// from `bits`.
+    /// Finds the angle between two halves, or between the middle and the side of
+    /// two channels, from 0 to 16384.
+    fn angle(first: &[f32], second: &[f32], stereo: bool) -> f32 {
+        let (first, second) = if stereo {
+            let pairs = || first.iter().zip(second);
+            (
+                pairs().map(|(a, b)| (a + b) * (a + b)).sum::<f32>(),
+                pairs().map(|(a, b)| (a - b) * (a - b)).sum::<f32>(),
+            )
+        } else {
+            (energy(first), energy(second))
+        };
+        second.sqrt().atan2(first.sqrt()) * (16384.0 * FRAC_2_PI)
+    }
+
+    /// Turns left and right into middle and side, or into what stands for both if
+    /// there is no side.
+    fn mix(&self, left: &mut [f32], right: &mut [f32], split: &Split) {
+        let (mut from_left, mut from_right) = (FRAC_1_SQRT_2, FRAC_1_SQRT_2);
+        if split.angle == 0 {
+            let loudness = |channel: usize| self.frame.energies[channel][self.band].exp2();
+            let (left, right) = (loudness(0), loudness(1));
+            let both = (left * left + right * right).sqrt() + 1e-15;
+            (from_left, from_right) = (left / both, right / both);
+            if split.negated {
+                from_right = -from_right;
+            }
+        }
+        for (left, right) in left.iter_mut().zip(right) {
+            let (a, b) = (*left, *right);
+            *left = from_left * a + from_right * b;
+            *right = FRAC_1_SQRT_2 * (b - a);
+        }
+    }
+
+    /// Codes how a part splits into two of `width` values, whose angle is
+    /// `wanted`, and takes the cost from `bits`.
     fn split(
         &mut self,
         width: usize,
@@ -189,6 +233,7 @@ impl Band<'_, '_, '_> {
         blocks: usize,
         size: i32,
         stereo: bool,
+        wanted: f32,
     ) -> Split {
         let cap = LOG_WIDTH[self.band] + size * BIT;
         let width = width as i32;
@@ -209,16 +254,17 @@ impl Band<'_, '_, '_> {
         let (mut angle, mut negated) = (0, false);
         if steps != 1 {
             let count = steps as u32;
+            let wanted = (wanted * steps as f32 / 16384.0).round() as u32;
             let at = if stereo && width > 2 {
-                self.step_angle(count)
+                self.step_angle(count, wanted)
             } else if blocks > 1 || stereo {
-                self.range.uniform(count + 1)
+                self.range.uniform(count + 1, wanted)
             } else {
-                self.middle_angle(count)
+                self.middle_angle(count, wanted)
             };
             angle = at as i32 * 16384 / steps;
         } else if stereo && *bits > 2 * BIT && self.left > 2 * BIT {
-            negated = self.range.flag(2);
+            negated = self.range.flag(2, wanted > 8192.0);
         }
         let cost = self.range.used_eighths() - before;
         *bits -= cost;
@@ -241,12 +287,17 @@ impl Band<'_, '_, '_> {
         }
     }
 
-    /// Reads an angle of which the lower half is three times as likely.
-    fn step_angle(&mut self, steps: u32) -> u32 {
+    /// Codes an angle of which the lower half is three times as likely.
+    fn step_angle(&mut self, steps: u32, wanted: u32) -> u32 {
         let half = steps / 2;
         let total = 3 * (half + 1) + half;
-        let (place, step) = self.range.place(total);
         let edge = 3 * (half + 1);
+        let within = if wanted <= half {
+            3 * wanted
+        } else {
+            edge + wanted - half - 1
+        };
+        let (place, step) = self.range.place(total, within);
         let (angle, low, high) = if place < edge {
             let angle = place / 3;
             (angle, 3 * angle, 3 * angle + 3)
@@ -257,11 +308,17 @@ impl Band<'_, '_, '_> {
         angle
     }
 
-    /// Reads an angle that is more likely the closer it is to the middle.
-    fn middle_angle(&mut self, steps: u32) -> u32 {
+    /// Codes an angle that is more likely the closer it is to the middle.
+    fn middle_angle(&mut self, steps: u32, wanted: u32) -> u32 {
         let half = steps / 2;
         let total = (half + 1) * (half + 1);
-        let (place, step) = self.range.place(total);
+        let within = if wanted <= half {
+            wanted * (wanted + 1) / 2
+        } else {
+            let size = steps + 1 - wanted;
+            total - size * (size + 1) / 2
+        };
+        let (place, step) = self.range.place(total, within);
         let root = |x: u32| f64::from(8 * x + 1).sqrt() as u32;
         let (angle, low, size) = if place < half * (half + 1) / 2 {
             let angle = (root(place) - 1) / 2;
@@ -275,7 +332,7 @@ impl Band<'_, '_, '_> {
         angle
     }
 
-    /// Reads a part of a band and returns which of its blocks have sound. `low`
+    /// Codes a part of a band and returns which of its blocks have sound. `low`
     /// is what fills blocks that get no pulses but are set in `fill`.
     #[expect(clippy::too_many_arguments, reason = "each level has its own")]
     fn part(
@@ -299,7 +356,11 @@ impl Band<'_, '_, '_> {
         if blocks == 1 {
             fill = fill & 1 | fill << 1;
         }
-        let split = self.split(half, &mut bits, blocks, size, false);
+        let wanted = match C::WRITES {
+            true => Self::angle(&values[..half], &values[half..], false),
+            false => 0.0,
+        };
+        let split = self.split(half, &mut bits, blocks, size, false, wanted);
         let inner = blocks.div_ceil(2);
         fill = split.limit(fill, inner);
         let mut lean = split.lean;
@@ -335,7 +396,7 @@ impl Band<'_, '_, '_> {
         }
     }
 
-    /// Reads a part that is not split again.
+    /// Codes a part that is not split again.
     #[expect(clippy::too_many_arguments, reason = "each part has its own")]
     fn leaf(
         &mut self,
@@ -398,7 +459,7 @@ impl Band<'_, '_, '_> {
         mask
     }
 
-    /// Reads a band of one channel, or of the middle or the side. `low` is sound
+    /// Codes a band of one channel, or of the middle or the side. `low` is sound
     /// of lower bands, `keep` is where to put this for higher bands.
     #[expect(clippy::too_many_arguments, reason = "each channel has its own")]
     fn channel(
@@ -426,6 +487,9 @@ impl Band<'_, '_, '_> {
             if let Some(low) = &mut low {
                 haar(low, 1 << n);
             }
+            if C::WRITES {
+                haar(values, 1 << n);
+            }
             fill = join(fill);
         }
         blocks >>= joined;
@@ -434,6 +498,9 @@ impl Band<'_, '_, '_> {
             if let Some(low) = &mut low {
                 haar(low, blocks);
             }
+            if C::WRITES {
+                haar(values, blocks);
+            }
             fill |= fill << blocks;
             blocks *= 2;
             halved += 1;
@@ -441,6 +508,9 @@ impl Band<'_, '_, '_> {
         }
         if let (Some(low), true) = (&mut low, blocks > 1) {
             gather(low, blocks << joined, long);
+        }
+        if C::WRITES && blocks > 1 {
+            gather(values, blocks << joined, long);
         }
         let size = self.frame.shape.size as i32;
         let mut mask = self.part(values, bits, blocks, low.as_deref(), size, gain, fill);
@@ -466,7 +536,7 @@ impl Band<'_, '_, '_> {
         mask & ((1 << blocks) - 1)
     }
 
-    /// Reads a band of two channels that are coded together.
+    /// Codes a band of two channels that are coded together.
     #[expect(clippy::too_many_arguments, reason = "each band has its own")]
     fn pair(
         &mut self,
@@ -486,7 +556,14 @@ impl Band<'_, '_, '_> {
             return 1;
         }
         let size = self.frame.shape.size as i32;
-        let split = self.split(width, &mut bits, blocks, size, true);
+        let wanted = match C::WRITES {
+            true => Self::angle(left, right, true),
+            false => 0.0,
+        };
+        let split = self.split(width, &mut bits, blocks, size, true, wanted);
+        if C::WRITES {
+            self.mix(left, right, &split);
+        }
         let mask = if width == 2 {
             self.two(left, right, &split, bits, blocks, low, keep, fill)
         } else {
@@ -520,7 +597,7 @@ impl Band<'_, '_, '_> {
         mask
     }
 
-    /// Reads two coefficients of two channels: the side is at a right angle to
+    /// Codes two coefficients of two channels: the side is at a right angle to
     /// the middle, so that its sign is enough.
     #[expect(clippy::too_many_arguments, reason = "takes over from pair")]
     fn two(
@@ -535,19 +612,20 @@ impl Band<'_, '_, '_> {
         fill: u32,
     ) -> u32 {
         let mut sign = 1.0;
-        if split.angle != 0 && split.angle != 16384 {
-            bits -= BIT;
-            self.left -= BIT;
-            if self.range.bits(1) == 1 {
-                sign = -1.0;
-            }
-        }
         let swapped = split.angle > 8192;
         let (main, other) = if swapped {
             (&mut *right, &mut *left)
         } else {
             (&mut *left, &mut *right)
         };
+        if split.angle != 0 && split.angle != 16384 {
+            bits -= BIT;
+            self.left -= BIT;
+            let is_negative = main[0] * other[1] < main[1] * other[0];
+            if self.range.bits(1, u32::from(is_negative)) == 1 {
+                sign = -1.0;
+            }
+        }
         let mask = self.channel(main, bits, blocks, low, Some(keep), 1.0, fill);
         other[0] = -sign * main[1];
         other[1] = sign * main[0];
@@ -580,9 +658,9 @@ fn unmix(left: &mut [f32], right: &mut [f32], middle: f32) {
     }
 }
 
-/// Reads the shapes of all bands to the start of `out` for each channel.
-pub fn read(
-    range: &mut Range,
+/// Codes the shapes of all bands at the start of `out` for each channel.
+pub fn code<C: Code>(
+    range: &mut C,
     frame: Frame,
     seed: &mut u32,
     out: &mut [[f32; LONGEST]; 2],

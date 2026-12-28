@@ -181,7 +181,7 @@ fn write(web: &Web, this: Obj, chunk: Value) -> Result {
     let Some(piece) = sound.take() else {
         return Err(web.fail(ErrorKind::Type, "Empty audio data."));
     };
-    hand(&own.queues, &piece.to_sound());
+    hand(&own.queues, &piece.to_sound(), 0.0);
     web.tell_processors(&this, |is_enabled| {
         Item::Sound(match is_enabled {
             true => piece.clone(),

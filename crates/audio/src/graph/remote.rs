@@ -170,6 +170,8 @@ struct Held {
     place: f64,
     /// How loud it is played.
     volume: f32,
+    /// How many seconds after it came the first sound is to be heard.
+    ahead: f64,
 }
 
 impl Held {
@@ -252,6 +254,19 @@ impl Queue {
         self.lock().volume = volume;
     }
 
+    /// Takes all sounds that wait, as loud as they are played, with how many
+    /// seconds after it came the first one is to be heard.
+    pub fn take(&self) -> (Vec<Sound>, f64) {
+        let mut held = self.lock();
+        let volume = held.volume;
+        let mut sounds: Vec<Sound> = held.sounds.drain(..).collect();
+        if volume != 1.0 {
+            let samples = sounds.iter_mut().flat_map(|own| &mut own.channels);
+            samples.flatten().for_each(|own| *own *= volume);
+        }
+        (sounds, held.ahead)
+    }
+
     /// Plays the next quantum at a rate.
     pub fn play(&self, bus: &mut Bus, rate: f64) {
         let mut held = self.lock();
@@ -259,6 +274,7 @@ impl Queue {
             sounds,
             place,
             volume,
+            ..
         } = &mut *held;
         let Some(count) = sounds.front().map(|first| first.channels.len()) else {
             return bus.clear(1);
@@ -316,12 +332,17 @@ impl Unit for Stream {
 /// The most seconds of sound that wait for somebody who does not take them.
 const MOST_WAITING: f64 = 0.5;
 
-/// Hands a sound to all queues that somebody still plays and that are not full.
-pub fn hand(queues: &Mutex<Vec<Queue>>, sound: &Sound) {
+/// Hands a sound to all queues that somebody still plays and that are not full. It
+/// is to be heard after some seconds.
+pub fn hand(queues: &Mutex<Vec<Queue>>, sound: &Sound, ahead: f64) {
     let mut queues = queues.lock().unwrap_or_else(PoisonError::into_inner);
     queues.retain(|queue| queue.users() > 1);
     for queue in &*queues {
-        if queue.seconds() < MOST_WAITING {
+        let waiting = queue.seconds();
+        if waiting < MOST_WAITING {
+            if waiting == 0.0 {
+                queue.lock().ahead = ahead;
+            }
             queue.push(sound.clone());
         }
     }
@@ -341,7 +362,7 @@ impl Unit for Tap {
             rate: env.rate as u32,
             channels: channels.map(|own| own.to_vec()).collect(),
         };
-        hand(&self.queues, &sound);
+        hand(&self.queues, &sound, 0.0);
         true
     }
 

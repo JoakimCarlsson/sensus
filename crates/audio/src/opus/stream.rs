@@ -3,7 +3,7 @@
 
 use super::celt::{self, Transform};
 use super::packet::{Config, Mode, Packet};
-use super::range::Range;
+use super::range::{Code, Range};
 use super::silk::{Layout, Source, Speech};
 
 /// The samples of the shortest frame, over which changes are smoothed.
@@ -259,12 +259,12 @@ fn mix(samples: &Samples, start: usize, out: &mut Samples) {
 fn extra<'a>(range: &mut Range<'a>, mode: Mode) -> (Option<(&'a [u8], bool)>, bool) {
     let hybrid = mode == Mode::Hybrid;
     let least = if hybrid { 37 } else { 17 };
-    if range.used() + least > range.total() || hybrid && !range.flag(12) {
+    if range.used() + least > range.total() || hybrid && !range.flag(12, false) {
         return (None, false);
     }
-    let at_start = range.flag(1);
+    let at_start = range.flag(1, false);
     let bytes = if hybrid {
-        range.uniform(256) as i32 + 2
+        range.uniform(256, 0) as i32 + 2
     } else {
         (range.total() - range.used()) / 8
     };

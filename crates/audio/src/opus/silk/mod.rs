@@ -2,17 +2,21 @@
 //! frames and the last steps are computed with whole numbers, as the reference
 //! decoder does it.
 
+pub mod analyse;
 mod conceal;
+pub mod downsample;
+pub mod encode;
 mod fixed;
 mod lsf;
+mod quantize;
 mod symbols;
 mod tables;
 mod upsample;
 
-use super::range::Range;
+use super::range::{Code, Range};
 use fixed::times;
 use lsf::MOST;
-use symbols::{Coding, Kind, Symbols};
+use symbols::{Codes, Coding, Kind, Symbols};
 use tables::REDUNDANT;
 use upsample::Upsampler;
 
@@ -354,15 +358,15 @@ impl Speech {
         let mut any = [false; 2];
         for (flags, any) in flags.iter_mut().zip(&mut any).take(channels) {
             for active in &mut flags.active[..frames] {
-                *active = range.flag(1);
+                *active = range.flag(1, false);
             }
-            *any = range.flag(1);
+            *any = range.flag(1, false);
         }
         for (flags, any) in flags.iter_mut().zip(any) {
             if any {
                 let set = match frames {
                     1 => 1,
-                    _ => range.symbol(REDUNDANT[frames - 2], 8) + 1,
+                    _ => range.symbol(REDUNDANT[frames - 2], 8, 0) + 1,
                 };
                 flags.copies = std::array::from_fn(|n| set >> n & 1 == 1);
             }
@@ -384,18 +388,19 @@ impl Speech {
                     continue;
                 }
                 if n == 0 && layout.channels == 2 {
-                    symbols::stereo_weights(range);
+                    symbols::stereo_weights(range, Default::default());
                     if !flags[1].copies[frame] {
-                        range.symbol(&tables::MID_ONLY, 8);
+                        range.symbol(&tables::MID_ONLY, 8, 0);
                     }
                 }
                 let subframes = (layout.time / 5).min(SUBFRAMES);
-                self.channels[n].parser.parse(
+                self.channels[n].parser.code(
                     range,
                     true,
                     flags[n].coding(frame),
                     layout.rate,
                     subframes,
+                    &mut Codes::default(),
                 );
             }
         }
@@ -492,15 +497,15 @@ impl Speech {
         let stereo = layout.channels == 2;
         let side = match source {
             Source::Frames(range) if stereo => {
-                weights = symbols::stereo_weights(range);
-                middle_only = !flags[1].active[frame] && range.symbol(&tables::MID_ONLY, 8) == 1;
+                weights = symbols::stereo_weights(&mut **range, Default::default());
+                middle_only = !flags[1].active[frame] && range.symbol(&tables::MID_ONLY, 8, 0) == 1;
                 !middle_only
             }
             Source::Copies(range) if stereo => {
                 if flags[0].copies[frame] {
-                    weights = symbols::stereo_weights(range);
+                    weights = symbols::stereo_weights(&mut **range, Default::default());
                     middle_only =
-                        !flags[1].copies[frame] && range.symbol(&tables::MID_ONLY, 8) == 1;
+                        !flags[1].copies[frame] && range.symbol(&tables::MID_ONLY, 8, 0) == 1;
                 }
                 !self.middle_only || flags[1].copies[frame]
             }
@@ -530,10 +535,17 @@ impl Speech {
                 _ => None,
             };
             if let Some((range, active, coding)) = parsed {
-                let mut symbols =
-                    channel
-                        .parser
-                        .parse(range, active, coding, layout.rate, subframes);
+                let mut codes = Codes::default();
+                let parser = &mut channel.parser;
+                parser.code(
+                    &mut **range,
+                    active,
+                    coding,
+                    layout.rate,
+                    subframes,
+                    &mut codes,
+                );
+                let mut symbols = codes.symbols(layout.rate, subframes);
                 channel.decode(&mut symbols, coding, length);
             } else {
                 channel.conceal(length);

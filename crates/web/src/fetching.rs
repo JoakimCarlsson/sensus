@@ -1459,6 +1459,7 @@ impl Web {
             || self.has_busy_workers()
             || self.has_busy_sounds()
             || self.has_busy_codecs()
+            || self.has_busy_recorders()
     }
 
     /// Reports whether anything is still to come.

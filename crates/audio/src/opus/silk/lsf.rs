@@ -2,6 +2,7 @@
 //! RFC 6716. Everything is done with whole numbers as the standard says, so that
 //! filters do not drift from those of the encoder.
 
+use super::symbols::{choice, cost};
 use super::tables::*;
 
 /// The most coefficients of a filter.
@@ -15,49 +16,198 @@ fn log(value: i64) -> u32 {
     64 - value.leading_zeros()
 }
 
+/// A vector of the first stage and what belongs to it.
+struct Book {
+    /// The frequencies in 1/256 of the band.
+    places: &'static [u8],
+    /// The size of a step of the second stage.
+    step: i32,
+    /// How much of what is above each coefficient is added to it, in 1/256.
+    weights: [i32; MOST],
+}
+
+impl Book {
+    /// Returns a vector by its number.
+    fn new(wide: bool, first: usize) -> Self {
+        let mut weights = [0; MOST];
+        if wide {
+            for (k, own) in weights[..15].iter_mut().enumerate() {
+                *own = match LSF_PREDICT_WIDE[first][k] {
+                    b'C' => LSF_WEIGHTS_C[k],
+                    _ => LSF_WEIGHTS_D[k],
+                };
+            }
+        } else {
+            for (k, own) in weights[..9].iter_mut().enumerate() {
+                *own = match LSF_PREDICT_NARROW[first][k] {
+                    b'A' => LSF_WEIGHTS_A[k],
+                    _ => LSF_WEIGHTS_B[k],
+                };
+            }
+        }
+        Book {
+            places: if wide {
+                &LSF_BOOK_WIDE[first]
+            } else {
+                &LSF_BOOK_NARROW[first]
+            },
+            step: if wide { 9830 } else { 11796 },
+            weights,
+        }
+    }
+
+    /// Returns a frequency in 1/256 of the band.
+    fn place(&self, k: usize) -> i32 {
+        self.places[k].into()
+    }
+
+    /// Returns how much finer the second stage is at a frequency.
+    fn fineness(&self, k: usize) -> i32 {
+        let here = self.place(k);
+        let below = if k == 0 { 0 } else { self.place(k - 1) };
+        let above = self.places.get(k + 1).map_or(256, |&next| i32::from(next));
+        let square = (1024 / (here - below) + 1024 / (above - here)) << 16;
+        let places = log(i64::from(square));
+        let part = (square >> (places - 8)) & 127;
+        let root = (if places & 1 == 1 { 32768 } else { 46214 }) >> ((32 - places) >> 1);
+        root + ((213 * part * root) >> 16)
+    }
+
+    /// Returns what a number of the second stage adds.
+    fn add(&self, second: i32) -> i32 {
+        (((second << 10) - second.signum() * 102) * self.step) >> 16
+    }
+}
+
 /// Finds the frequencies, in 1/32768 of the band, from the index of the first
 /// stage and those of the second one, of which there are as many as
 /// frequencies.
 pub fn decode(first: usize, second: &[i32]) -> [i32; MOST] {
     let order = second.len();
     let wide = order == MOST;
-    let (book, step, spacing): (&[u8], _, &[i32]) = if wide {
-        (&LSF_BOOK_WIDE[first], 9830, &LSF_SPACING_WIDE)
-    } else {
-        (&LSF_BOOK_NARROW[first], 11796, &LSF_SPACING_NARROW)
-    };
+    let book = Book::new(wide, first);
     let mut frequencies = [0; MOST];
     let mut after = 0;
     for k in (0..order).rev() {
-        let predicted = if k + 1 == order {
-            0
-        } else {
-            let weight = if wide {
-                match LSF_PREDICT_WIDE[first][k] {
-                    b'C' => LSF_WEIGHTS_C[k],
-                    _ => LSF_WEIGHTS_D[k],
-                }
-            } else {
-                match LSF_PREDICT_NARROW[first][k] {
-                    b'A' => LSF_WEIGHTS_A[k],
-                    _ => LSF_WEIGHTS_B[k],
-                }
-            };
-            (after * weight) >> 8
-        };
-        after = predicted + ((((second[k] << 10) - second[k].signum() * 102) * step) >> 16);
-        let here = i32::from(book[k]);
-        let below = if k == 0 { 0 } else { i32::from(book[k - 1]) };
-        let above = book.get(k + 1).map_or(256, |&next| i32::from(next));
-        let square = (1024 / (here - below) + 1024 / (above - here)) << 16;
-        let places = log(i64::from(square));
-        let part = (square >> (places - 8)) & 127;
-        let root = (if places & 1 == 1 { 32768 } else { 46214 }) >> ((32 - places) >> 1);
-        let weight = root + ((213 * part * root) >> 16);
-        frequencies[k] = ((here << 7) + (after << 14) / weight).clamp(0, 32767);
+        after = ((after * book.weights[k]) >> 8) + book.add(second[k]);
+        let place = (book.place(k) << 7) + (after << 14) / book.fineness(k);
+        frequencies[k] = place.clamp(0, 32767);
     }
+    let spacing: &[i32] = if wide {
+        &LSF_SPACING_WIDE
+    } else {
+        &LSF_SPACING_NARROW
+    };
     space_out(&mut frequencies[..order], spacing);
     frequencies
+}
+
+/// How much a bit is worth beside the error of frequencies.
+const PRICE: f32 = 0.005;
+
+/// The most that the second stage can say.
+const FARTHEST: i32 = 10;
+
+/// A way to code the frequencies from the last one down to one of them.
+#[derive(Clone, Copy, Debug, Default)]
+struct Way {
+    /// What it costs.
+    cost: f32,
+    /// What the second stage came to at the last frequency.
+    after: i32,
+    /// The last number of the second stage.
+    second: i32,
+    /// Which of the ways to the frequency above it goes on from.
+    from: usize,
+}
+
+/// Finds the indices of both stages that are closest to some frequencies without
+/// taking many bits. Tries `candidates` vectors of the first stage.
+pub fn search(wanted: &[i32], voiced: bool, candidates: usize) -> (usize, [i32; MOST]) {
+    let order = wanted.len();
+    let wide = order == MOST;
+    let mut weights = [0.0f32; MOST];
+    for (k, weight) in weights[..order].iter_mut().enumerate() {
+        let below = if k == 0 { 0 } else { wanted[k - 1] };
+        let above = wanted.get(k + 1).copied().unwrap_or(32768);
+        let near = |gap: i32| 1.0 / (gap.max(100) as f32 / 32768.0);
+        *weight = near(wanted[k] - below) + near(above - wanted[k]);
+    }
+    let error = |k: usize, away: f32| weights[k] * (away / 32768.0) * (away / 32768.0);
+    let table = &LSF_FIRST[2 * usize::from(wide) + usize::from(voiced)];
+    let mut firsts: [(f32, usize); 32] = std::array::from_fn(|first| {
+        let book = Book::new(wide, first);
+        let away = |k: usize| ((book.place(k) << 7) - wanted[k]) as f32;
+        let sum: f32 = (0..order).map(|k| error(k, away(k))).sum();
+        (0.3 * sum + PRICE * cost(table, first), first)
+    });
+    firsts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut best = (f32::MAX, 0, [0; MOST]);
+    for &(_, first) in &firsts[..candidates.min(32)] {
+        let start = PRICE * cost(table, first);
+        let book = Book::new(wide, first);
+        let (cost, second) = second_stage(wanted, &book, choice(wide, first), &error);
+        if cost + start < best.0 {
+            best = (cost + start, first, second);
+        }
+    }
+    (best.1, best.2)
+}
+
+/// Finds the numbers of the second stage for a vector of the first one and what
+/// they cost, where `error` tells what it costs to miss a frequency.
+fn second_stage(
+    wanted: &[i32],
+    book: &Book,
+    letters: &[u8],
+    error: &impl Fn(usize, f32) -> f32,
+) -> (f32, [i32; MOST]) {
+    const WAYS: usize = 3;
+    let mut steps = [[Way::default(); WAYS]; MOST + 1];
+    let mut count = 1;
+    for k in (0..wanted.len()).rev() {
+        let fineness = book.fineness(k);
+        let away = wanted[k] - (book.place(k) << 7);
+        let target = (away * fineness) >> 14;
+        let table = &LSF_SECOND[usize::from(letters[k] - b'a')];
+        let mut next = [Way {
+            cost: f32::MAX,
+            ..Way::default()
+        }; WAYS];
+        for (from, way) in steps[k + 1][..count].iter().enumerate() {
+            let known = (way.after * book.weights[k]) >> 8;
+            let low = ((target - known) * 64).div_euclid(book.step);
+            let low = low.clamp(-FARTHEST, FARTHEST - 1);
+            for second in low..=low + 1 {
+                let after = known + book.add(second);
+                let missed = (after - target) as f32 * 16384.0 / fineness as f32;
+                let mut bits = cost(table, (second.clamp(-4, 4) + 4) as usize);
+                if second.abs() >= 4 {
+                    bits += cost(&LSF_EXTENSION, (second.abs() - 4) as usize);
+                }
+                let own = Way {
+                    cost: way.cost + error(k, missed) + PRICE * bits,
+                    after,
+                    second,
+                    from,
+                };
+                let place = next.iter().position(|other| own.cost < other.cost);
+                if let Some(place) = place {
+                    next.copy_within(place..WAYS - 1, place + 1);
+                    next[place] = own;
+                }
+            }
+        }
+        count = (2 * count).min(WAYS);
+        steps[k] = next;
+    }
+    let mut second = [0; MOST];
+    let mut from = 0;
+    for (second, step) in second.iter_mut().zip(&steps[..wanted.len()]) {
+        *second = step[from].second;
+        from = step[from].from;
+    }
+    (steps[0][0].cost, second)
 }
 
 /// Moves frequencies apart until they keep their least distances.

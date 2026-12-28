@@ -11,7 +11,7 @@ use crate::scan::{Entry, Extra, Found, Header, List, Scan, brief, take_cut};
 use crate::{Broken, Codec, Content, Sample, Track};
 
 /// The numbers of elements.
-mod id {
+pub(crate) mod id {
     /// The start of a file.
     pub const EBML: u32 = 0x1a45_dfa3;
     /// The kind of the file.

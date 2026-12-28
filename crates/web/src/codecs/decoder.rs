@@ -1,4 +1,4 @@
-//! `VideoDecoder` and `AudioDecoder`.
+//! `VideoDecoder` and `AudioDecoder`, and what encoders have in common with them.
 
 use super::Note;
 use super::chunk::chunk;
@@ -27,8 +27,8 @@ enum State {
     Closed,
 }
 
-/// The data of a decoder.
-struct Decoder {
+/// The data of a decoder or encoder.
+pub struct Decoder {
     /// Whether it decodes pictures.
     is_video: bool,
     /// The function that gets what was decoded.
@@ -71,7 +71,7 @@ unsafe impl Trace for Decoder {
 }
 
 /// Returns the data of a decoder.
-fn decoder(object: &Obj) -> &Decoder {
+pub fn decoder(object: &Obj) -> &Decoder {
     data::<Decoder>(object).expect("the interface was checked")
 }
 
@@ -81,7 +81,7 @@ impl Decoder {
     /// # Errors
     ///
     /// Fails if it is closed, or not configured though it must be.
-    fn check(&self, web: &Web, what: &str, must_be_ready: bool) -> Result<()> {
+    pub fn check(&self, web: &Web, what: &str, must_be_ready: bool) -> Result<()> {
         let state = match self.state.get() {
             State::Closed => "a closed",
             State::Unconfigured if must_be_ready => "an unconfigured",
@@ -89,6 +89,25 @@ impl Decoder {
         };
         let message = format!("Cannot call '{what}' on {state} codec.");
         Err(web.fail_dom("InvalidStateError", &message))
+    }
+
+    /// Tells it what it is going to get.
+    ///
+    /// # Errors
+    ///
+    /// Fails if it is closed.
+    pub fn configure(&self, web: &Web, this: Obj, work: Work) -> Result {
+        self.check(web, "configure", false)?;
+        self.state.set(State::Configured);
+        self.needs_key.set(true);
+        self.send(web, this, work);
+        Ok(Value::UNDEFINED)
+    }
+
+    /// Gives it something that waits in its queue.
+    pub fn give(&self, web: &Web, this: Obj, work: Work) {
+        self.waiting.set(self.waiting.get() + 1);
+        self.send(web, this, work);
     }
 
     /// Gives the thread something to do, which keeps the decoder alive.
@@ -105,7 +124,7 @@ impl Decoder {
                 engine.send(self.epoch.get(), work);
             }
             None => {
-                let failure = News::Failed("OperationError", "Out of resources.");
+                let failure = News::Failed("OperationError", "Out of resources.".into());
                 queue_news(web, this, self.epoch.get(), failure);
             }
         }
@@ -206,10 +225,10 @@ fn is_av1_start(mut bytes: &[u8]) -> Option<bool> {
     }
 }
 
-/// Makes a decoder for a program.
-fn construct(web: &Web, proto: Obj, args: &[Value], is_video: bool) -> Result {
+/// Makes a decoder or encoder for a program, given the name of its interface.
+pub fn construct(web: &Web, proto: Obj, args: &[Value], name: &str) -> Result {
     let made = Decoder {
-        is_video,
+        is_video: name == "VideoDecoder",
         output: web.field(args[0], "output"),
         error: web.field(args[0], "error"),
         global: web.realm().global,
@@ -224,10 +243,7 @@ fn construct(web: &Web, proto: Obj, args: &[Value], is_video: bool) -> Result {
         owed: Cell::new(0),
         engine: RefCell::new(None),
     };
-    let interface = Interface::named(match is_video {
-        true => "VideoDecoder",
-        false => "AudioDecoder",
-    });
+    let interface = Interface::named(name);
     Ok(web.new_platform_with(proto, interface, made).into())
 }
 
@@ -244,8 +260,6 @@ fn configure(web: &Web, this: Obj, args: &[Value]) -> Result {
     let own = decoder(&this);
     let config = read(web, args[0], own.is_video)?;
     own.check(web, "configure", false)?;
-    own.state.set(State::Configured);
-    own.needs_key.set(true);
     let has_codes = config.setup.is_empty();
     own.codec.set(config.codec.map(|codec| (codec, has_codes)));
     let length = config
@@ -253,8 +267,7 @@ fn configure(web: &Web, this: Obj, args: &[Value]) -> Result {
         .get(4)
         .map_or(4, |own| usize::from(own & 3) + 1);
     own.length.set(length);
-    own.send(web, this, Work::Setup(Box::new(config)));
-    Ok(Value::UNDEFINED)
+    own.configure(web, this, Work::Setup(Box::new(config)))
 }
 
 /// Gives a decoder a chunk.
@@ -282,9 +295,8 @@ fn decode(web: &Web, this: Obj, args: &[Value]) -> Result {
         }
         own.needs_key.set(false);
     }
-    own.waiting.set(own.waiting.get() + 1);
     let work = Work::Chunk(Arc::clone(&chunk.bytes), chunk.time, chunk.duration);
-    own.send(web, this, work);
+    own.give(web, this, work);
     Ok(Value::UNDEFINED)
 }
 
@@ -351,7 +363,7 @@ pub fn follow(web: &Web, note: Note) {
 fn queue_news(web: &Web, this: Obj, epoch: u32, news: News) {
     web.queue_in(decoder(&this).global, this, move |web, this| {
         let own = decoder(&this);
-        if matches!(news, News::Picture(_) | News::Sound(_))
+        if matches!(news, News::Picture(_) | News::Sound(_) | News::Made(_))
             && let Some(engine) = &*own.engine.borrow()
         {
             engine.release();
@@ -382,6 +394,10 @@ fn take_news(web: &Web, this: Obj, own: &Decoder, news: News) {
             let made = piece.to_object(web);
             web.invoke(own.output, Value::UNDEFINED, &[made.into()]);
         }
+        News::Made(made) => {
+            let arguments = made.to_arguments(web);
+            web.invoke(own.output, Value::UNDEFINED, &arguments);
+        }
         News::Flushed(number) => {
             let place = own.flushes.borrow().iter().position(|own| own.0 == number);
             if let Some(place) = place {
@@ -393,7 +409,7 @@ fn take_news(web: &Web, this: Obj, own: &Decoder, news: News) {
             let had_some = own.waiting.get() > 0;
             own.state.set(State::Closed);
             let promises = own.forget();
-            let error: Value = crate::error::new_exception(web, name, message).into();
+            let error: Value = crate::error::new_exception(web, name, &message).into();
             for (_, promise) in promises {
                 web.reject_promise(promise, error);
             }
@@ -404,6 +420,11 @@ fn take_news(web: &Web, this: Obj, own: &Decoder, news: News) {
         }
         News::Done => {}
     }
+}
+
+/// Returns how much waits in the queue.
+pub fn waiting(_: &Web, this: Obj, _: &[Value]) -> Result {
+    Ok(decoder(&this).waiting.get().into())
 }
 
 /// Answers whether a configuration is supported.
@@ -438,7 +459,9 @@ pub const CLASSES: &[Class] = &[
     (
         "VideoDecoder",
         &[
-            call(NEW, |web, proto, args| construct(web, proto, args, true)),
+            call(NEW, |web, proto, args| {
+                construct(web, proto, args, "VideoDecoder")
+            }),
             call("isConfigSupported", |web, _, args| {
                 is_supported(web, args, true)
             }),
@@ -447,7 +470,9 @@ pub const CLASSES: &[Class] = &[
     (
         "AudioDecoder",
         &[
-            call(NEW, |web, proto, args| construct(web, proto, args, false)),
+            call(NEW, |web, proto, args| {
+                construct(web, proto, args, "AudioDecoder")
+            }),
             call("isConfigSupported", |web, _, args| {
                 is_supported(web, args, false)
             }),
@@ -456,6 +481,14 @@ pub const CLASSES: &[Class] = &[
     (
         "VideoDecoder AudioDecoder",
         &[
+            call("decodeQueueSize", waiting),
+            call("configure", configure),
+            call("decode", decode),
+        ],
+    ),
+    (
+        "VideoDecoder AudioDecoder AudioEncoder",
+        &[
             call("state", |web, this, _| {
                 Ok(web.text(match decoder(&this).state.get() {
                     State::Unconfigured => "unconfigured",
@@ -463,11 +496,6 @@ pub const CLASSES: &[Class] = &[
                     State::Closed => "closed",
                 }))
             }),
-            call("decodeQueueSize", |_, this, _| {
-                Ok(decoder(&this).waiting.get().into())
-            }),
-            call("configure", configure),
-            call("decode", decode),
             call("flush", flush),
             call("reset", reset),
             call("close", close),

@@ -1,8 +1,12 @@
-//! Decodes Opus, from RFC 6716 with the changes of RFC 8251, to 48 kHz.
+//! Decodes and encodes Opus, from RFC 6716 with the changes of RFC 8251, at
+//! 48 kHz.
 
 mod celt;
+pub mod encode;
 pub(crate) mod imdct;
+mod listen;
 mod packet;
+pub mod pieces;
 mod range;
 mod silk;
 mod stream;

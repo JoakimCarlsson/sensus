@@ -1,4 +1,4 @@
-//! Reads containers of sound and moving pictures: MP4, WebM, Ogg, WAVE, FLAC,
+//! Reads and writes containers of sound and moving pictures: MP4, WebM, Ogg, WAVE, FLAC,
 //! MP3, ADTS and MPEG transport streams, whole or piece by piece, and finds the
 //! decoders for them.
 //!
@@ -7,6 +7,7 @@
 //! - [`Kind`] tells which MIME types can be played.
 //! - [`playlist`] reads the lists of HTTP Live Streaming, and [`decrypt`] what
 //!   they name if it is encrypted.
+//! - [`write`] makes files of packets.
 
 mod cipher;
 mod codec;
@@ -25,6 +26,7 @@ mod transport;
 mod types;
 mod wave;
 mod webm;
+pub mod write;
 
 use std::ops::Range;
 use std::sync::Arc;

@@ -1,6 +1,7 @@
-//! WebCodecs as far as it decodes: chunks of files become pictures and sound,
-//! which programs can look at, draw and hand to others.
+//! WebCodecs: chunks of files become pictures and sound, which programs can look
+//! at, draw and hand to others, and sound becomes chunks.
 
+pub mod audio_encoder;
 pub mod chunk;
 pub mod color;
 mod config;

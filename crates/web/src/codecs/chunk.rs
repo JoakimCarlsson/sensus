@@ -30,6 +30,17 @@ unsafe impl Trace for Chunk {
 }
 
 impl Chunk {
+    /// Makes one of sound.
+    pub fn of_sound(time: i64, duration: u64, bytes: Vec<u8>) -> Chunk {
+        Chunk {
+            is_video: false,
+            is_key: true,
+            time,
+            duration: Some(duration),
+            bytes: bytes.into(),
+        }
+    }
+
     /// Returns its interface.
     fn interface(&self) -> Interface {
         Interface::named(match self.is_video {

@@ -22,7 +22,7 @@ const NAP: Duration = Duration::from_millis(40);
 /// The rate at which streams are played.
 const RATE: u32 = 48_000;
 /// Channels of the sound a device is given.
-const EARS: usize = 2;
+pub const EARS: usize = 2;
 /// How long the end of a sound may take to be played.
 const LAST: Duration = Duration::from_millis(300);
 /// How much silence follows the end, in microseconds, as devices may keep a last
@@ -425,12 +425,13 @@ impl Sink for Tapped {
     }
 
     fn write(&mut self, channels: &[&[f32]]) {
+        let ahead = self.clock.buffered() as f64 / f64::from(self.rate().max(1));
         self.clock.write(channels);
         let sound = Sound {
             rate: self.rate(),
             channels: channels.iter().map(|own| own.to_vec()).collect(),
         };
-        hand(&self.queues, &sound);
+        hand(&self.queues, &sound, ahead);
     }
 
     fn buffered(&mut self) -> usize {
@@ -518,7 +519,7 @@ fn fitted(samples: Vec<f32>, from: u32, to: u32) -> Vec<f32> {
 
 /// Turns sound of any number of channels into that for two ears, as loud as
 /// wanted.
-fn mixed(sound: Sound, volume: f32) -> [Vec<f32>; EARS] {
+pub fn mixed(sound: Sound, volume: f32) -> [Vec<f32>; EARS] {
     const HALF: f32 = std::f32::consts::FRAC_1_SQRT_2;
     let count = sound.channels.len();
     let length = sound.len();

@@ -16,7 +16,7 @@ use std::sync::Arc;
 /// The most channels sound may have.
 const MOST_CHANNELS: u32 = 32;
 /// The smallest and largest rate sound may have.
-const RATES: (f64, f64) = (3000.0, 768_000.0);
+pub const RATES: (f64, f64) = (3000.0, 768_000.0);
 
 /// Sound with a time.
 #[derive(Clone, Debug)]
@@ -78,6 +78,16 @@ impl Piece {
         };
         let start = place * self.format.sample.size();
         self.bytes.get(start..).unwrap_or_default()
+    }
+
+    /// Returns the samples of each channel as fractions.
+    pub fn channels(&self) -> Vec<Vec<f32>> {
+        let sample = self.format.sample;
+        let channel = |channel: usize| {
+            let samples = (0..self.count as usize).map(|at| self.sample(channel, at));
+            samples.map(|own| sample.read(own)).collect()
+        };
+        (0..self.channels as usize).map(channel).collect()
     }
 
     /// Makes the object for programs.

@@ -15,6 +15,7 @@ mod members;
 pub mod play;
 mod playlist;
 mod projector;
+pub mod recorder;
 mod reel;
 pub mod remote;
 pub mod session;
@@ -23,6 +24,7 @@ mod spans;
 pub mod speaker;
 mod stock;
 pub mod stream;
+mod tape;
 pub mod view;
 pub mod written;
 
@@ -533,6 +535,8 @@ pub struct Known {
     streams: RefCell<Vec<Obj>>,
     /// The `MediaStreamTrackProcessor`s.
     processors: RefCell<Vec<Obj>>,
+    /// The `MediaRecorder`s that record, by the number of the recording.
+    recorders: RefCell<Vec<(u32, Obj)>>,
     /// What the user holds in controls.
     pub hold: Hold,
     /// Whether controls and cues are being fitted to their videos.
@@ -542,6 +546,9 @@ pub struct Known {
 unsafe impl Trace for Known {
     fn trace(&self, marker: &mut Marker) {
         self.hold.trace(marker);
+        for (_, own) in &*self.recorders.borrow() {
+            own.trace(marker);
+        }
         marker.defer_weak(self);
     }
 }
@@ -599,6 +606,8 @@ pub enum Note {
     Closed(u32),
     /// What an element plays cannot be decoded.
     Broken(u32),
+    /// Something happened to a recording.
+    Recorded(u32, tape::News),
 }
 
 /// Follows what was told.
@@ -614,6 +623,7 @@ pub fn follow(web: &Web, note: Note) {
                 web.break_media(node);
             }
         }
+        Note::Recorded(number, news) => recorder::follow(web, number, news),
         Note::Opened(number) => {
             if let Some(object) = web.roots.players.source(number) {
                 source::opened(web, object);

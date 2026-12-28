@@ -4,7 +4,7 @@
 use super::BANDS;
 use super::energy::FINEST;
 use super::tables::*;
-use crate::opus::range::Range;
+use crate::opus::range::Code;
 
 /// One bit.
 pub const BIT: i32 = 8;
@@ -26,6 +26,36 @@ pub struct Allocation {
     pub intensity: usize,
     /// Whether channels are coded apart.
     pub dual: bool,
+}
+
+/// How whoever writes a frame wants its bits to be shared.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Wishes {
+    /// How many times each band gets more bits than usual.
+    pub boosts: [i32; BANDS],
+    /// The tilt from low bands to high ones, from 0 to 10; 5 is none.
+    pub trim: i32,
+    /// The end of the bands that had bits for their shape in the last frame.
+    pub coded: usize,
+    /// The last band that is worth coding.
+    pub loudest: usize,
+    /// The band from which both channels share one shape.
+    pub intensity: usize,
+    /// Whether channels are coded apart.
+    pub dual: bool,
+}
+
+impl Wishes {
+    /// Reports whether a band is worth the bits it would get.
+    fn keeps(&self, shape: Shape, band: usize, bits: i32) -> bool {
+        let depth = match band {
+            0..17 => 0,
+            _ if band < self.coded => 7,
+            _ => 9,
+        };
+        let least = (depth * (shape.channels * shape.width(band)) as i32 * BIT) >> 4;
+        band < shape.start + 2 || bits > least && band <= self.loudest
+    }
 }
 
 /// What a frame is like.
@@ -56,9 +86,14 @@ impl Shape {
     }
 }
 
-/// Reads which bands get more bits than usual, and returns that with the bits
-/// that are left of the frame.
-fn boosts(range: &mut Range, shape: Shape, caps: &[i32; BANDS]) -> ([i32; BANDS], i32) {
+/// Codes which bands get more bits than usual, and returns that with the bits
+/// that are left of the frame. `wanted` tells how many times each gets more.
+fn boosts(
+    range: &mut impl Code,
+    shape: Shape,
+    caps: &[i32; BANDS],
+    wanted: &[i32; BANDS],
+) -> ([i32; BANDS], i32) {
     let mut boosts = [0; BANDS];
     let mut total = range.total() * BIT;
     let mut cost = 6;
@@ -66,10 +101,12 @@ fn boosts(range: &mut Range, shape: Shape, caps: &[i32; BANDS]) -> ([i32; BANDS]
         let width = (shape.channels * shape.width(band)) as i32;
         let step = (width * BIT).min(width.max(6 * BIT));
         let mut next = cost;
+        let mut left = wanted[band];
         while range.used_eighths() + next * BIT < total && boosts[band] < caps[band] {
-            if !range.flag(next as u32) {
+            if !range.flag(next as u32, left > 0) {
                 break;
             }
+            left -= 1;
             boosts[band] += step;
             total -= step;
             next = 1;
@@ -110,13 +147,18 @@ fn settle(
 }
 
 impl Allocation {
-    /// Reads what steers the allocation and shares out the bits. `reserved` are
+    /// Codes what steers the allocation and shares out the bits. `reserved` are
     /// kept for what follows the shapes.
-    pub fn read(range: &mut Range, shape: Shape, transient: bool) -> (Self, i32) {
+    pub fn code(
+        range: &mut impl Code,
+        shape: Shape,
+        transient: bool,
+        wishes: &Wishes,
+    ) -> (Self, i32) {
         let caps = shape.caps();
-        let (boosts, left) = boosts(range, shape, &caps);
+        let (boosts, left) = boosts(range, shape, &caps, &wishes.boosts);
         let trim = if range.used_eighths() + 6 * BIT <= left {
-            range.symbol(&TRIM, 7) as i32
+            range.symbol(&TRIM, 7, wishes.trim as usize) as i32
         } else {
             5
         };
@@ -128,18 +170,19 @@ impl Allocation {
             0
         };
         total -= reserved;
-        let allocation = Self::share(range, shape, &caps, &boosts, trim, total.max(0));
+        let allocation = Self::share(range, shape, &caps, &boosts, trim, total.max(0), wishes);
         (allocation, reserved)
     }
 
     /// Shares out `total` bits.
-    fn share(
-        range: &mut Range,
+    fn share<C: Code>(
+        range: &mut C,
         shape: Shape,
         caps: &[i32; BANDS],
         boosts: &[i32; BANDS],
         trim: i32,
         mut total: i32,
+        wishes: &Wishes,
     ) -> Self {
         let Shape {
             start,
@@ -238,7 +281,8 @@ impl Allocation {
             let rest = (left - each * wide - (EDGES[band] - EDGES[start]) as i32).max(0);
             let mut gets = bits[band] + each * (EDGES[coded] - EDGES[band]) as i32 + rest;
             if gets >= least[band].max((count + 1) * BIT) {
-                if range.flag(1) {
+                let stays = C::WRITES && wishes.keeps(shape, band, gets);
+                if range.flag(1, stays) {
                     break;
                 }
                 sum += BIT;
@@ -254,7 +298,8 @@ impl Allocation {
             coded -= 1;
         }
         let intensity = if intensity_bits > 0 {
-            start + range.uniform((coded + 1 - start) as u32) as usize
+            let wanted = wishes.intensity.clamp(start, coded) - start;
+            start + range.uniform((coded + 1 - start) as u32, wanted as u32) as usize
         } else {
             0
         };
@@ -262,7 +307,7 @@ impl Allocation {
             total += dual_bit;
             dual_bit = 0;
         }
-        let dual = dual_bit > 0 && range.flag(1);
+        let dual = dual_bit > 0 && range.flag(1, wishes.dual);
         let mut left = total - sum;
         let wide = (EDGES[coded] - EDGES[start]) as i32;
         let each = left / wide;

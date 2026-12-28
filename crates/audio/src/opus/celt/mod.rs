@@ -2,16 +2,19 @@
 //! bits until they leave.
 
 mod allocation;
+mod analyse;
 mod bands;
 mod comb;
 mod conceal;
+pub mod encode;
 mod energy;
 mod pulses;
+pub mod seek;
 mod tables;
 
 use super::imdct::Imdct;
-use super::range::Range;
-use allocation::{Allocation, Shape};
+use super::range::{Code, Range};
+use allocation::{Allocation, Shape, Wishes};
 use bands::{Frame, Masks};
 use comb::Comb;
 use energy::{Energies, SILENT};
@@ -60,6 +63,49 @@ pub fn window() -> [f32; OVERLAP] {
         let sin = (FRAC_PI_2 * (n as f64 + 0.5) / OVERLAP as f64).sin();
         (FRAC_PI_2 * sin * sin).sin() as f32
     })
+}
+
+/// How the resolution of bands changes, as it is coded.
+#[derive(Clone, Copy, Debug, Default)]
+struct Resolution {
+    /// Which of two ways each band has.
+    flags: [bool; BANDS],
+    /// Which of two pairs of ways there are.
+    choice: bool,
+}
+
+/// Returns how much a way to change the resolution of a band changes it: more in
+/// time if negative.
+fn change_of(size: usize, transient: bool, choice: bool, flag: bool) -> i32 {
+    let place = 4 * usize::from(transient) + 2 * usize::from(choice) + usize::from(flag);
+    RESOLUTION[size][place].into()
+}
+
+/// Codes how the resolution of each band changes.
+fn changes(
+    range: &mut impl Code,
+    shape: Shape,
+    transient: bool,
+    wanted: &Resolution,
+) -> [i32; BANDS] {
+    let mut total = range.total();
+    let mut cost = if transient { 2 } else { 4 };
+    let choice = shape.size > 0 && range.used() + cost < total;
+    total -= i32::from(choice);
+    let (mut flag, mut any) = (false, false);
+    let mut flags = [false; BANDS];
+    let bands = shape.start..shape.end;
+    for (value, wanted) in flags[bands.clone()].iter_mut().zip(&wanted.flags[bands]) {
+        if range.used() + cost <= total {
+            flag ^= range.flag(cost as u32, flag != *wanted);
+            any |= flag;
+        }
+        *value = flag;
+        cost = if transient { 4 } else { 5 };
+    }
+    let at = |choice: bool, flag: bool| change_of(shape.size, transient, choice, flag);
+    let choice = choice && at(false, any) != at(true, any) && range.flag(1, wanted.choice);
+    flags.map(|flag| at(choice, flag))
 }
 
 /// What is kept of each output channel.
@@ -136,30 +182,6 @@ impl Transform {
         self.lost = 0;
     }
 
-    /// Reads how the resolution of each band changes.
-    fn changes(range: &mut Range, shape: Shape, transient: bool) -> [i32; BANDS] {
-        let mut total = range.total();
-        let mut cost = if transient { 2 } else { 4 };
-        let choice = shape.size > 0 && range.used() + cost < total;
-        total -= i32::from(choice);
-        let (mut flag, mut any) = (false, false);
-        let mut flags = [false; BANDS];
-        for value in &mut flags[shape.start..shape.end] {
-            if range.used() + cost <= total {
-                flag ^= range.flag(cost as u32);
-                any |= flag;
-            }
-            *value = flag;
-            cost = if transient { 4 } else { 5 };
-        }
-        let table = &RESOLUTION[shape.size];
-        let at = |choice: bool, flag: bool| {
-            table[4 * usize::from(transient) + 2 * usize::from(choice) + usize::from(flag)]
-        };
-        let choice = choice && at(false, any) != at(true, any) && range.flag(1);
-        flags.map(|flag| i32::from(at(choice, flag)))
-    }
-
     /// Decodes a frame of `samples` samples with `channels` coded channels and
     /// adds its samples to `out`.
     pub fn decode(
@@ -183,26 +205,42 @@ impl Transform {
             }
         }
         let total = range.total();
-        let silent = range.used() >= total || range.used() == 1 && range.flag(15);
+        let silent = range.used() >= total || range.used() == 1 && range.flag(15, false);
         if silent {
             range.exhaust();
         }
         let mut comb = Comb::default();
-        if bands.start == 0 && range.used() + 16 <= total && range.flag(1) {
-            comb = Comb::read(range);
+        if bands.start == 0 && range.used() + 16 <= total && range.flag(1, false) {
+            comb = Comb::code(range, 0, 0, 0);
         }
-        let transient = shape.size > 0 && range.used() + 3 <= total && range.flag(3);
-        let alone = range.used() + 3 <= total && range.flag(3);
+        let transient = shape.size > 0 && range.used() + 3 <= total && range.flag(3, false);
+        let alone = range.used() + 3 <= total && range.flag(3, false);
         let energies = &mut self.energies;
-        energy::coarse(range, energies, bands.clone(), channels, shape.size, alone);
-        let changes = Self::changes(range, shape, transient);
+        let none = &[[0.0; BANDS]; 2];
+        energy::coarse(
+            range,
+            energies,
+            bands.clone(),
+            channels,
+            shape.size,
+            alone,
+            none,
+        );
+        let changes = changes(range, shape, transient, &Resolution::default());
         let spread = if range.used() + 4 <= total {
-            range.symbol(&SPREAD, 5)
+            range.symbol(&SPREAD, 5, 0)
         } else {
             2
         };
-        let (allocation, reserved) = Allocation::read(range, shape, transient);
-        energy::fine(range, energies, bands.clone(), channels, &allocation.fine);
+        let (allocation, reserved) = Allocation::code(range, shape, transient, &Wishes::default());
+        energy::fine(
+            range,
+            energies,
+            bands.clone(),
+            channels,
+            &allocation.fine,
+            none,
+        );
         let frame = Frame {
             shape,
             allocation: &allocation,
@@ -210,11 +248,12 @@ impl Transform {
             transient,
             spread,
             bits: total * allocation::BIT - reserved,
+            energies: none,
         };
-        let masks = bands::read(range, frame, &mut self.seed, &mut self.values);
-        let fill = reserved > 0 && range.bits(1) == 1;
+        let masks = bands::code(range, frame, &mut self.seed, &mut self.values);
+        let fill = reserved > 0 && range.bits(1, 0) == 1;
         let (fine, late) = (&allocation.fine, &allocation.late);
-        energy::finish(range, energies, bands.clone(), channels, fine, late);
+        energy::finish(range, energies, bands.clone(), channels, fine, late, none);
         if fill {
             self.fill_gaps(frame, &masks);
         }

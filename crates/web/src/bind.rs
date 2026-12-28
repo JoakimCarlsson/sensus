@@ -887,6 +887,7 @@ impl Web {
 /// those of conversions are for all.
 const EXPLAINED: &[&str] = &[
     "AudioData",
+    "AudioEncoder",
     "AudioDecoder",
     "CanvasCaptureMediaStreamTrack",
     "EncodedAudioChunk",
@@ -896,6 +897,7 @@ const EXPLAINED: &[&str] = &[
     "HTMLVideoElement",
     "ImageDecoder",
     "MediaCapabilities",
+    "MediaRecorder",
     "MediaSource",
     "MediaStream",
     "MediaStreamTrack",

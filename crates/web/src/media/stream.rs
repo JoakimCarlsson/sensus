@@ -447,6 +447,7 @@ fn follow(web: &Web, this: Obj) {
         tell(web, this, kind, None);
     }
     web.stream_changed(this);
+    web.notice_tracks(this);
 }
 
 /// Adds a track to a stream as the browser itself does, which programs are told.
@@ -528,8 +529,38 @@ pub fn has_pictures(this: &Obj) -> bool {
 /// Returns the picture a stream shows now and how many there were before, or
 /// nothing if there was none yet.
 pub fn picture(web: &Web, this: &Obj) -> Option<(Arc<Surface>, u32)> {
-    let object = first_video(this)?;
-    let own = track(&object);
+    track_picture(web, &first_video(this)?)
+}
+
+/// Returns the tracks of a stream in the order in which they were added.
+pub fn tracks_of(this: &Obj) -> Vec<Obj> {
+    stream(this).tracks.borrow().clone()
+}
+
+/// Returns the first of some tracks that has pictures or sound and did not end.
+pub fn first_live(tracks: &[Obj], is_video: bool) -> Option<Obj> {
+    let is_it = |own: &&Obj| {
+        let own = track(own);
+        own.feed.is_video() == is_video && !own.is_over.get()
+    };
+    tracks.iter().find(is_it).copied()
+}
+
+/// Returns a queue with the sound of a track that has some, with its rate if that
+/// is always the same.
+pub fn listen(own: &Obj) -> Option<(Queue, Option<u32>)> {
+    let own = track(own);
+    let rate = match own.feed.source {
+        Source::Node(_, rate) => Some(rate),
+        _ => None,
+    };
+    Some((own.listen()?, rate))
+}
+
+/// Returns the picture a track shows now and how many there were before, or
+/// nothing if there was none yet.
+pub fn track_picture(web: &Web, object: &Obj) -> Option<(Arc<Surface>, u32)> {
+    let own = track(object);
     own.look(web);
     Some((own.last()?, own.count.get()))
 }

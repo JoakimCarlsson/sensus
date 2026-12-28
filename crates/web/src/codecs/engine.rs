@@ -1,6 +1,7 @@
-//! Decodes chunks beside the page, in the order in which they come.
+//! Decodes and encodes beside the page, in the order in which they come.
 
 use super::Note;
+use super::audio_encoder::{self, Made};
 use super::color::ColorSpace;
 use super::config::{Config, Side};
 use super::convert::{Format, Sample};
@@ -9,6 +10,7 @@ use super::sound::Piece;
 use crate::shared::{Mailbox, lock};
 use audio::Sound;
 use media::{Codec, Sample as Stored};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use video::Frame;
@@ -24,6 +26,10 @@ pub enum Work {
     Setup(Box<Config>),
     /// Decode a chunk that is shown at some time and for some duration.
     Chunk(Arc<[u8]>, i64, Option<u64>),
+    /// Get ready to encode sound.
+    Prepare(Box<audio_encoder::Config>),
+    /// Encode sound.
+    Sound(Piece),
     /// Hand over all that is left.
     Flush(u32),
 }
@@ -36,10 +42,12 @@ pub enum News {
     Picture(Box<Shot>),
     /// There is sound.
     Sound(Piece),
+    /// There is an encoded chunk.
+    Made(Box<Made>),
     /// It handed over all that was left.
     Flushed(u32),
     /// It cannot go on, with the name and message of an error.
-    Failed(&'static str, &'static str),
+    Failed(&'static str, Cow<'static, str>),
     /// It is done with something it was to do.
     Done,
 }
@@ -93,6 +101,7 @@ impl Engine {
             machine: None,
             pending: VecDeque::new(),
             clock: None,
+            skipped: 0,
         };
         let thread = std::thread::Builder::new().name("codec".to_owned());
         thread.spawn(move || worker.run()).ok()?;
@@ -124,10 +133,13 @@ impl Engine {
 enum Machine {
     /// Pictures.
     Video(Box<dyn video::Decode>, Look),
-    /// Compressed sound, which comes out in some format.
-    Audio(Box<dyn audio::Decode>, Format),
+    /// Compressed sound, which comes out in some format. As many samples at the
+    /// start are left out.
+    Audio(Box<dyn audio::Decode>, Format, usize),
     /// AAC whose setup is in every packet.
     Adts(Option<([u8; 2], Box<dyn audio::Decode>)>),
+    /// Sound that is to be encoded.
+    Encoder(Box<audio_encoder::Machine>),
     /// Samples as they are.
     Plain(Stored, u32, u32),
 }
@@ -148,6 +160,17 @@ fn opus_head(channels: u32) -> Vec<u8> {
     head.push(channels.clamp(1, 2) as u8);
     head.extend([0, 0, 0x80, 0xbb, 0, 0, 0, 0, 0]);
     head
+}
+
+/// Returns how many samples at 48 kHz the header of Opus wants to be left out,
+/// which it counts at the rate a program gave if decoders of Opus can have that.
+fn opus_skip(head: &[u8], rate: u32) -> usize {
+    let [low, high] = head.get(10..12).map_or([0; 2], |own| [own[0], own[1]]);
+    let skip = usize::from(u16::from_le_bytes([low, high]));
+    match rate {
+        8000 | 12000 | 16000 | 24000 => skip * (48000 / rate as usize),
+        _ => skip,
+    }
 }
 
 impl Machine {
@@ -194,7 +217,12 @@ impl Machine {
             sample: Sample::F32,
             is_planar: codec != Codec::Opus,
         };
-        Some(Machine::Audio(decoder, format))
+        let skip = if codec == Codec::Opus {
+            opus_skip(setup, rate)
+        } else {
+            0
+        };
+        Some(Machine::Audio(decoder, format, skip))
     }
 }
 
@@ -315,6 +343,8 @@ struct Worker {
     pending: VecDeque<(i64, Option<u64>)>,
     /// The time of the sound.
     clock: Option<Clock>,
+    /// How many samples were left out since decoding began.
+    skipped: usize,
 }
 
 impl Worker {
@@ -378,17 +408,17 @@ impl Worker {
             Work::Setup(config) => {
                 self.finish();
                 self.pending.clear();
-                self.clock = None;
+                (self.clock, self.skipped) = (None, 0);
                 self.machine = match config.refusal {
                     Some(message) => {
-                        self.tell(News::Failed("NotSupportedError", message));
+                        self.tell(News::Failed("NotSupportedError", message.into()));
                         return;
                     }
                     None => Machine::new(&config),
                 };
                 if self.machine.is_none() {
                     let message = super::config::UNSUPPORTED;
-                    self.tell(News::Failed("NotSupportedError", message));
+                    self.tell(News::Failed("NotSupportedError", message.into()));
                 }
             }
             Work::Chunk(bytes, time, duration) => {
@@ -398,7 +428,32 @@ impl Worker {
                 self.tell(News::Taken);
                 if !self.decode(&bytes, time, duration) {
                     self.machine = None;
-                    self.tell(News::Failed("EncodingError", "Decoding error."));
+                    self.tell(News::Failed("EncodingError", "Decoding error.".into()));
+                }
+            }
+            Work::Prepare(config) => {
+                self.finish();
+                self.machine = match audio_encoder::Machine::new(*config) {
+                    Ok(machine) => Some(Machine::Encoder(Box::new(machine))),
+                    Err(message) => {
+                        self.tell(News::Failed("NotSupportedError", message.into()));
+                        None
+                    }
+                };
+            }
+            Work::Sound(piece) => {
+                let Some(Machine::Encoder(machine)) = &mut self.machine else {
+                    return;
+                };
+                let made = machine.encode(&piece);
+                self.tell(News::Taken);
+                match made {
+                    Some(made) => self.give(made),
+                    None => {
+                        self.machine = None;
+                        let message = "Input audio buffer is incompatible with codec parameters";
+                        self.tell(News::Failed("EncodingError", message.into()));
+                    }
                 }
             }
             Work::Flush(number) => {
@@ -406,7 +461,7 @@ impl Worker {
                     return;
                 }
                 self.finish();
-                self.clock = None;
+                (self.clock, self.skipped) = (None, 0);
                 self.tell(News::Flushed(number));
             }
         }
@@ -421,12 +476,23 @@ impl Worker {
                 decoder.flush(&mut frames);
                 decoder.reset();
             }
-            Some(Machine::Audio(decoder, _) | Machine::Adts(Some((_, decoder)))) => {
+            Some(Machine::Audio(decoder, ..) | Machine::Adts(Some((_, decoder)))) => {
                 decoder.reset();
+            }
+            Some(Machine::Encoder(machine)) => {
+                let made = machine.finish();
+                self.give(made);
             }
             _ => {}
         }
         self.show(frames);
+    }
+
+    /// Hands over encoded chunks.
+    fn give(&self, made: Vec<Made>) {
+        for own in made {
+            self.hand(News::Made(Box::new(own)));
+        }
     }
 
     /// Hands over pictures.
@@ -469,7 +535,7 @@ impl Worker {
         let mut frames = Vec::new();
         let mut sound = Sound::default();
         let (is_good, format) = match &mut self.machine {
-            None => return false,
+            None | Some(Machine::Encoder(_)) => return false,
             Some(Machine::Video(decoder, _)) => {
                 self.pending.push_back((time, duration));
                 if self.pending.len() > MOST_PENDING {
@@ -504,8 +570,15 @@ impl Worker {
                 };
                 (decoder.decode(body, &mut sound).is_ok(), format)
             }
-            Some(Machine::Audio(decoder, format)) => {
-                (decoder.decode(bytes, &mut sound).is_ok(), *format)
+            Some(Machine::Audio(decoder, format, skip)) => {
+                let is_good = decoder.decode(bytes, &mut sound).is_ok();
+                let early = skip.saturating_sub(self.skipped);
+                let early = early.min(sound.len());
+                for channel in &mut sound.channels {
+                    channel.drain(..early);
+                }
+                self.skipped += early;
+                (is_good, *format)
             }
         };
         if is_good {

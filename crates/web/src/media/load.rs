@@ -402,6 +402,7 @@ impl Web {
 
     /// Lets go of what the elements of a window play.
     pub fn drop_players(&self, global: js::object::Obj) {
+        self.drop_recorders(global);
         let nodes = self.roots.players.nodes.borrow().clone();
         for (_, node) in nodes {
             if self.global_for(node.owner()) == Some(global) {

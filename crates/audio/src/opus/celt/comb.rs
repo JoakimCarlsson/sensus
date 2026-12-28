@@ -3,7 +3,7 @@
 
 use super::OVERLAP;
 use super::tables::TAPS;
-use crate::opus::range::Range;
+use crate::opus::range::Code;
 
 /// The shortest period.
 const SHORTEST: usize = 15;
@@ -26,20 +26,29 @@ pub struct Comb {
 }
 
 impl Comb {
-    /// Reads a filter.
-    pub fn read(range: &mut Range) -> Self {
-        let octave = range.uniform(6);
-        let period = (16 << octave) + range.bits(4 + octave) as usize - 1;
-        let gain = 0.09375 * (range.bits(3) + 1) as f32;
-        let shape = if range.used() + 2 <= range.total() {
-            range.symbol(&TAPS, 2)
-        } else {
-            0
-        };
+    /// Makes a filter with a gain in 3/32, less one, and one of three shapes.
+    pub fn new(period: usize, gain: u32, shape: usize) -> Self {
+        let gain = 0.09375 * (gain + 1) as f32;
         Comb {
             period,
             taps: SHAPES[shape].map(|tap| tap * gain),
         }
+    }
+
+    /// Codes a filter, given its period, gain and shape as [`Comb::new`] has
+    /// them.
+    pub fn code(range: &mut impl Code, period: usize, gain: u32, shape: usize) -> Self {
+        let own = period as u32 + 1;
+        let octave = range.uniform(6, own.ilog2().max(4) - 4);
+        let rest = own.wrapping_sub(16 << octave);
+        let period = (16 << octave) + range.bits(4 + octave, rest) - 1;
+        let gain = range.bits(3, gain);
+        let shape = if range.used() + 2 <= range.total() {
+            range.symbol(&TAPS, 2, shape)
+        } else {
+            0
+        };
+        Comb::new(period as usize, gain, shape)
     }
 
     /// Returns what the filter adds after `samples`, which end two samples after
@@ -81,6 +90,28 @@ pub fn run(samples: &mut [f32], start: usize, from: Comb, to: Comb, window: &[f3
             *sample += to.echo(past);
         }
         at += past.len() - 4;
+    }
+}
+
+/// Takes the filter's echo out of the samples from `start` and writes them to
+/// `out`. Over the first ones `from` changes to `to`.
+pub fn remove(
+    samples: &[f32],
+    start: usize,
+    from: Comb,
+    to: Comb,
+    window: &[f32; OVERLAP],
+    out: &mut [f32],
+) {
+    invert(samples, start, to, out);
+    if from == to {
+        return;
+    }
+    for (n, (out, window)) in out.iter_mut().zip(window).enumerate() {
+        let (at, part) = (start + n, window * window);
+        let old = &samples[at - from.reach() - 2..];
+        let new = &samples[at - to.reach() - 2..];
+        *out = samples[at] - (1.0 - part) * from.echo(old) - part * to.echo(new);
     }
 }
 
