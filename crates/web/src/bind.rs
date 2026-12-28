@@ -423,7 +423,10 @@ impl Web {
 
     /// Adds a constant to a prototype or constructor.
     fn add_constant(&self, target: Obj, member: Member) {
-        let value = member.constant().into();
+        let value = match member.name() {
+            "TIMEOUT_IGNORED" => Value::from(-1),
+            _ => member.constant().into(),
+        };
         self.put(
             target,
             self.key(member.name()),

@@ -270,6 +270,8 @@ pub struct Roots {
     pub databases: RefCell<FastMap<u32, Obj>>,
     /// Transactions made by the program that runs.
     pub new_transactions: RefCell<Vec<Obj>>,
+    /// The contexts that drew with WebGL since the last picture.
+    pub drawings: RefCell<Vec<Obj>>,
     /// Sources of events that are not closed.
     pub sources: RefCell<Vec<Obj>>,
     /// Modules by window, kind and address.
@@ -309,6 +311,7 @@ unsafe impl Trace for Roots {
             registry.trace(marker);
         }
         self.observers.borrow().trace(marker);
+        self.drawings.borrow().trace(marker);
         self.lookers.trace(marker);
         self.slots.borrow().trace(marker);
         self.ranges.trace(marker);

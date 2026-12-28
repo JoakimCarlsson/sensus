@@ -18,7 +18,7 @@ mod tests;
 mod tokens;
 mod tree;
 
-use run::{Input, Machine, NONE, Register};
+use run::{Input, Machine, Register, NONE};
 use std::sync::Arc;
 
 /// How many vertices or pixels take a step together. Pixels come in squares of
@@ -251,7 +251,7 @@ impl Shader {
                 version,
                 stage,
                 enabled: source.enabled,
-                has_buffers: features.buffers,
+                has_buffers: features.buffers || features.is_modern,
             };
             let tree = parser::parse(source.lexemes, allowed, source.is_invariant)?;
             Ok(Self {

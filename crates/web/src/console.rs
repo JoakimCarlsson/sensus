@@ -39,8 +39,8 @@ fn label(web: &Web, args: &[Value]) -> String {
     }
 }
 
-/// Warns about a label.
-fn warn(web: &Web, text: &str) -> Result {
+/// Writes a warning.
+pub fn warn(web: &Web, text: &str) -> Result {
     log(web, "warning", &[web.text(text)])
 }
 

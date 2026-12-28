@@ -108,6 +108,13 @@ impl Loaded {
         })
     }
 
+    /// Reads the pixels as they are in the file, without alpha in the colors.
+    pub fn bitmap(&self) -> Option<image::Bitmap> {
+        let mut picture = image::read_small(&self.bytes, 0).ok()?;
+        picture.turn();
+        Some(picture.into_first())
+    }
+
     /// Returns the pixels.
     pub fn surface(&self) -> Option<Arc<Surface>> {
         self.surface_for((self.width, self.height))
@@ -193,6 +200,21 @@ impl Shown {
             height: own.height.map(|height| height / density),
             ratio: own.ratio,
         })
+    }
+
+    /// Returns the size of what is made of shapes as textures get it, for an
+    /// element with a width and height. Nothing stands for a side that is
+    /// open.
+    pub fn vector_size(&self, given: (Option<f64>, Option<f64>)) -> Option<(f64, f64)> {
+        let own = self.natural()?;
+        let (width, height) = (given.0.or(own.width), given.1.or(own.height));
+        let ratio = own.ratio.filter(|ratio| *ratio > 0.0);
+        match (width, height, ratio) {
+            (Some(width), Some(height), _) => Some((width, height)),
+            (Some(width), None, Some(ratio)) => Some((width, width / ratio)),
+            (None, Some(height), Some(ratio)) => Some((height * ratio, height)),
+            _ => None,
+        }
     }
 
     /// Returns the size in pixels of the page.
@@ -781,6 +803,7 @@ impl Web {
             (Some(width), Some(height), _) => (width, height),
             (Some(width), None, Some(ratio)) => (width, width / ratio),
             (None, Some(height), Some(ratio)) => (height * ratio, height),
+            (None, None, Some(ratio)) if ratio < 2.0 => (150.0 * ratio, 150.0),
             (None, None, Some(ratio)) => (300.0, 300.0 / ratio),
             (width, height, None) => (width.unwrap_or(300.0), height.unwrap_or(150.0)),
         };
@@ -871,7 +894,7 @@ fn natural(web: &Web, this: Obj, pick: fn((f64, f64)) -> f64) -> Result {
 }
 
 /// Reports whether nothing about the picture of an element is open.
-fn is_complete(node: NodeRef) -> bool {
+pub fn is_complete(node: NodeRef) -> bool {
     let src = attribute(node, name::src);
     let has_offers = attribute(node, name::srcset).is_some();
     if !has_offers && src.is_none_or(|src| src.is_empty()) {

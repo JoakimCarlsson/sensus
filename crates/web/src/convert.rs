@@ -245,12 +245,20 @@ impl Web {
                 if fits { 1 } else { NEVER }
             }
             tag::BUFFER_VIEW | tag::BUFFER | tag::TYPED => {
-                let mut start = *reader;
+                let start = *reader;
                 if kind != tag::BUFFER_VIEW {
                     reader.byte();
                 }
-                let fits = object.is_some_and(|object| fits_buffer(kind, &mut start, object, true));
-                if fits { 1 } else { NEVER }
+                let fits = |any_buffer: bool| {
+                    object.is_some_and(|own| fits_buffer(kind, &mut start.clone(), own, any_buffer))
+                };
+                if fits(false) {
+                    1
+                } else if fits(true) {
+                    2
+                } else {
+                    NEVER
+                }
             }
             tag::CALLBACK => {
                 reader.byte();
@@ -553,7 +561,8 @@ impl Web {
             tag::ENUM => {
                 let number = reader.number(2) as u16;
                 let text = self.to_str(value)?;
-                if enum_values(number).any(|known| text.is(known)) {
+                let is_old = text.is("none") && enum_name(number) == "ImageOrientation";
+                if is_old || enum_values(number).any(|known| text.is(known)) {
                     return Ok(text.into());
                 }
                 let message = format!(
@@ -805,10 +814,12 @@ fn wrap(kind: u8, number: f64) -> f64 {
     };
     let size = 2f64.powi(bits);
     let rest = js::number::remainder(number.trunc(), size);
-    let rest = if rest < 0.0 { rest + size } else { rest };
     let is_signed = matches!(kind, 3 | 5 | 7 | 9);
-    if is_signed && rest >= size / 2.0 {
+    let half = size / 2.0;
+    if is_signed && rest >= half || !is_signed && rest >= size {
         rest - size
+    } else if is_signed && rest < -half || !is_signed && rest < 0.0 {
+        rest + size
     } else {
         rest + 0.0
     }

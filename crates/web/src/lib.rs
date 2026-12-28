@@ -112,6 +112,7 @@ pub mod vtt;
 pub mod wasm;
 pub mod watch;
 pub mod web;
+pub mod webgl;
 pub mod websocket;
 pub mod window;
 pub mod worker;
@@ -205,6 +206,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     pixels::CLASSES,
     canvas::CLASSES,
     drawing::CLASSES,
+    webgl::CLASSES,
     pen::CLASSES,
     abort::CLASSES,
     worker::CLASSES,

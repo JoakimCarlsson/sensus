@@ -121,6 +121,7 @@ impl Web {
             }
         }
         self.tell_sights();
+        self.present_drawings();
     }
 }
 

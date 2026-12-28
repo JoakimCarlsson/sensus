@@ -15,7 +15,7 @@ use std::sync::Arc;
 impl Stage for Scene<'_> {
     fn shown(&self, node: NodeRef, size: (u32, u32), is_smooth: bool) -> Option<Arc<Surface>> {
         if node.is_html(name::canvas) {
-            return Some(element_canvas(self.web, node).snapshot());
+            return Some(element_canvas(self.web, node).shown());
         }
         let draw = |document: NodeRef| {
             let ratio = self.device().ratio.max(0.1);
@@ -84,6 +84,18 @@ impl Stage for Scene<'_> {
 }
 
 impl Web {
+    /// Draws a picture made of shapes. `size` is the size it has by itself, or
+    /// what it is to have.
+    pub fn draw_vector(
+        &self,
+        document: NodeRef,
+        size: (f64, f64),
+        pixels: (u32, u32),
+    ) -> Arc<Surface> {
+        self.bare_scene(document, self.book())
+            .drawn(document, size, pixels)
+    }
+
     /// Paints a part of a document, if a window shows it.
     pub fn shoot(&self, document: NodeRef, shot: &Shot) -> Option<Surface> {
         let (scene, view) = self.view_of(document)?;
