@@ -1,11 +1,36 @@
 //! Reads containers of sound and moving pictures: MP4, WebM, Ogg, WAVE, FLAC,
 //! MP3 and ADTS, whole or piece by piece, and finds the decoders for them.
+//!
+//! - [`Movie`] reads a file for a media element, also while it still grows.
+//! - [`Parser`] reads the byte streams of Media Source.
+//! - [`Kind`] tells which MIME types can be played.
 
+mod codec;
+mod file;
+mod flac;
+mod movie;
+mod mp4;
+mod mpeg;
+mod ogg;
+mod parser;
+mod scan;
+mod types;
+mod wave;
+mod webm;
+
+use std::ops::Range;
 use std::sync::Arc;
+
+pub use movie::{Movie, Next, Place};
+pub use parser::{Event, Parser};
+pub use types::{Answer, Kind};
 
 /// Why a file cannot be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Broken(pub &'static str);
+
+/// Bytes that are shared: the bytes and which of them are meant.
+pub type Piece = (Arc<[u8]>, Range<usize>);
 
 /// How a track is compressed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,7 +45,7 @@ pub enum Codec {
     H264,
     /// AAC.
     Aac,
-    /// MPEG audio of any layer.
+    /// MP3.
     Mp3,
     /// Opus.
     Opus,
@@ -48,9 +73,9 @@ pub enum Sample {
     /// Fractions of 64 bits, lowest byte first.
     F64,
     /// A-law.
-    Alaw,
+    ALaw,
     /// mu-law.
-    Mulaw,
+    MuLaw,
 }
 
 /// What a track holds.
@@ -58,12 +83,15 @@ pub enum Sample {
 pub enum Content {
     /// Moving pictures.
     Video {
-        /// The width at which they are shown.
+        /// The width at which they are shown, after they are turned.
         width: u32,
-        /// The height at which they are shown.
+        /// The height at which they are shown, after they are turned.
         height: u32,
         /// By how many quarters they are turned to the right.
         turns: u8,
+        /// What the container says about their colours, which goes before what
+        /// the pictures say themselves as far as it is known.
+        meaning: video::Meaning,
     },
     /// Sound.
     Audio {
@@ -91,9 +119,14 @@ pub struct Track {
     pub language: String,
     /// Its name, or nothing.
     pub label: String,
+    /// Whether it is one of those to play when nobody chooses.
+    pub is_default: bool,
     /// How long the sound is that the decoder needs before the first that is
-    /// heard, in samples.
+    /// heard, in samples. [`Packet::cut`] already leaves it out.
     pub skip: u32,
+    /// How long before a place the decoder has to begin after a jump to it, in
+    /// microseconds.
+    pub warmup: i64,
 }
 
 /// A compressed piece of a track. Times are in microseconds.
@@ -102,13 +135,32 @@ pub struct Packet {
     /// The number of its track.
     pub track: u32,
     /// The file and where the piece lies in it.
-    pub data: (Arc<[u8]>, std::ops::Range<usize>),
-    /// When it is shown or heard.
+    pub data: Piece,
+    /// When it is shown or heard. Sound before the start has times below 0 and
+    /// is cut away.
     pub time: i64,
     /// When it has to be decoded.
     pub order: i64,
-    /// How long it lasts, or 0 if nobody knows.
+    /// How long it lasts without what is cut from its end, or 0 if nobody
+    /// knows. [`Parser`] does not take off what is cut.
     pub duration: i64,
     /// Whether it can be decoded without others.
     pub is_key: bool,
+    /// Whether it is decoded only because others need it, and never shown or
+    /// heard itself.
+    pub is_hidden: bool,
+    /// How many samples of its sound are not heard at the start and at the end.
+    pub cut: (u32, u32),
+    /// A picture of how opaque the picture is, compressed in the same way.
+    pub alpha: Option<Piece>,
+    /// What takes the place of [`Track::setup`] from here on: a new decoder is
+    /// needed.
+    pub setup: Option<Arc<[u8]>>,
+}
+
+impl Packet {
+    /// Returns the compressed bytes.
+    pub fn bytes(&self) -> &[u8] {
+        &self.data.0[self.data.1.clone()]
+    }
 }
