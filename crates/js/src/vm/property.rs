@@ -34,6 +34,14 @@ impl Property {
         let setter = unsafe { self.value.cast::<Accessor>() }.setter;
         Some(setter).filter(|setter| !setter.is_undefined())
     }
+
+    /// Reports whether it can be written and not read.
+    fn is_blind(&self) -> bool {
+        self.attributes.is_accessor()
+            && unsafe { self.value.cast::<Accessor>() }
+                .getter
+                .is_undefined()
+    }
 }
 
 /// What a property should become. What is missing stays as it is.
@@ -386,7 +394,14 @@ impl Vm {
                     let value = self.typed_element(object, typed);
                     return Ok(value.unwrap_or(Value::UNDEFINED));
                 }
-                self.own_property(object, key)?
+                let own = self.own_property(object, key)?;
+                if object.kind() == Kind::Host
+                    && own.as_ref().is_some_and(Property::is_blind)
+                    && let Some(hooks) = self.hooks.get()
+                {
+                    (hooks.read_blind)(self, object)?;
+                }
+                own
             };
             if let Some(own) = own {
                 return self.read_property(own, receiver);

@@ -193,6 +193,7 @@ pub static HOOKS: Hooks = Hooks {
     resolve,
     resolve_all,
     own,
+    read_blind,
     set,
     define,
     delete,
@@ -325,6 +326,15 @@ fn resolve_all(vm: &Vm, object: Obj) {
 /// Returns a property of an object with properties of its own.
 fn own(vm: &Vm, object: Obj, key: Key) -> Result<Option<Property>> {
     crate::exotic::own(Web::of(vm), object, key)
+}
+
+/// Fails for an object of another origin, whose properties without a getter must
+/// not be read.
+fn read_blind(vm: &Vm, object: Obj) -> Result<()> {
+    match crate::origin::behind(&object) {
+        Some(_) => Err(crate::origin::fail_access(Web::of(vm))),
+        None => Ok(()),
+    }
 }
 
 /// Assigns to a property of such an object.

@@ -16,6 +16,9 @@ pub struct Hooks {
     pub resolve_all: fn(&Vm, Obj),
     /// Returns a property of a [`Kind::Host`] object.
     pub own: fn(&Vm, Obj, Key) -> Result<Option<Property>>,
+    /// Fails if a property of a [`Kind::Host`] object that has no getter must
+    /// not be read as `undefined`.
+    pub read_blind: fn(&Vm, Obj) -> Result<()>,
     /// Assigns to a property of a [`Kind::Host`] object. Returns whether the
     /// property is one of the host's.
     pub set: fn(&Vm, Obj, Key, Value) -> Result<bool>,
