@@ -1,10 +1,12 @@
 //! Runs tests of the web platform against the server of the suite, which must
 //! run already: `wpt serve --config <file>`.
 //!
-//! Usage: `wpt <suite> [filter]...`. Results go to `build/wpt.txt`, one test
-//! to a line. With `--one <path>` a single test runs in this process and prints
-//! what it reports. With `PICTURES` in the environment pages are compared with
-//! those they should look like instead.
+//! Usage: `wpt <suite> [filter]...`. A filter is a folder, a test or a file
+//! `x.list` with a test to a line, as `tools/wpt.mjs` writes them. Results go to
+//! `build/wpt.txt`, one test to a line. With `--one <path>` a single test runs in
+//! this process and prints what it reports. With `PICTURES` in the environment
+//! pages are compared with those they should look like instead; one that names
+//! none has only to be shown.
 
 use dom::{NodeRef, Tree};
 use page::{Page, Settings};
@@ -145,6 +147,11 @@ fn has_class(node: NodeRef, wanted: &str) -> bool {
     classes.is_some_and(|own| own.split_ascii_whitespace().any(|own| own == wanted))
 }
 
+/// Reports whether a test only asks that nothing breaks, which its name says.
+fn is_crash_test(path: &str) -> bool {
+    path.contains("-crash.") || path.contains("/crashtests/")
+}
+
 /// Shows a page and takes a picture of it once it says it is ready. Returns
 /// also the pages it should look like or not, with how far it may be off.
 fn picture(url: Url) -> Option<(Surface, Vec<Reference>)> {
@@ -178,7 +185,12 @@ fn picture(url: Url) -> Option<(Surface, Vec<Reference>)> {
         Some(())
     };
     page.run(LIMIT, |_| is_there().is_some());
-    let root = web::document::root_element(is_there()?)?;
+    let shown = if is_crash_test(&url.path()) {
+        is_there().or_else(document)
+    } else {
+        is_there()
+    };
+    let root = web::document::root_element(shown?);
     let is_waiting = || {
         document()
             .and_then(web::document::root_element)
@@ -189,7 +201,9 @@ fn picture(url: Url) -> Option<(Surface, Vec<Reference>)> {
         let window = page.web.main_window()?;
         let scope = page.web.scope_of(window)?;
         page.web.enter(scope.realm(), || {
-            web::event::fire_at(&page.web, root, "TestRendered", web::event::flag::BUBBLES);
+            if let Some(root) = root {
+                web::event::fire_at(&page.web, root, "TestRendered", web::event::flag::BUBBLES);
+            }
             Ok(())
         });
         page.run(LIMIT, |_| !is_waiting());
@@ -281,6 +295,10 @@ fn run_picture(path: &str) {
         return finish("WPT 1 0 1 no picture".to_owned());
     };
     keep(&own, "own.png");
+    let is_known = !references.is_empty() || is_crash_test(path);
+    if !is_known {
+        return finish("WPT 1 0 1 no references".to_owned());
+    }
     let mut is_good = !references.iter().any(|reference| reference.is_match);
     let mut why = String::new();
     for (number, reference) in references.iter().enumerate() {
@@ -457,7 +475,7 @@ fn run_apart(test: &str, is_long: bool) -> (bool, String) {
     };
     let out = reader.join().unwrap_or_default();
     let errors = failed.join().unwrap_or_default();
-    let line = out.lines().find(|line| line.starts_with("WPT "));
+    let line = out.lines().rfind(|line| line.starts_with("WPT "));
     let Some(line) = line else {
         let what = match status {
             None => "HANG",
@@ -515,7 +533,10 @@ fn main() {
     let mut tests = Vec::new();
     for filter in &args[1..] {
         let path = root.join(filter);
-        if path.is_dir() {
+        if filter.ends_with(".list") {
+            let list = std::fs::read_to_string(filter).expect("the list is there");
+            tests.extend(list.lines().map(str::to_owned));
+        } else if path.is_dir() {
             collect(&root, &path, &mut tests);
         } else {
             tests.push(format!("/{filter}"));
