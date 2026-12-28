@@ -1,6 +1,13 @@
 //! What encoders of moving pictures share.
 
-use crate::{Broken, Frame};
+pub(crate) mod forward;
+pub(crate) mod measure;
+pub(crate) mod picture;
+pub(crate) mod rate;
+pub(crate) mod search;
+
+use crate::{Broken, Frame, av1, h264, vp8, vp9};
+use std::sync::Arc;
 
 /// A format pictures can be encoded to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +40,7 @@ pub struct Settings {
     pub width: u32,
     /// Rows.
     pub height: u32,
-    /// How many pictures a second there are, about.
+    /// How many pictures a second there are, about; 0 if their times tell.
     pub frames: f64,
     /// How the number of bits is chosen.
     pub rate: Rate,
@@ -87,10 +94,28 @@ pub trait Encode: Send {
     /// Returns what a decoder has to know before the first packet, as files
     /// keep it (`avcC`, `av1C`, `vpcC`); empty if there is nothing.
     fn setup(&self) -> Vec<u8>;
+
+    /// Changes how the number of bits is chosen and how many pictures a second
+    /// there are, from the next picture on. All else in the settings must be as
+    /// it was.
+    fn retune(&mut self, settings: &Settings);
+
+    /// Returns the last picture as a decoder shows it, if there was one.
+    fn made(&self) -> Option<Arc<Frame>>;
+}
+
+/// Returns on how many threads a picture of so many pixels is encoded.
+pub(crate) fn threads(pixels: usize) -> usize {
+    let most = std::thread::available_parallelism().map_or(1, usize::from);
+    most.min(4).min(1 + pixels / 60_000)
 }
 
 /// Makes an encoder, or nothing if there is none for these settings.
 pub fn encoder(kind: Kind, settings: &Settings) -> Option<Box<dyn Encode>> {
-    let _ = (kind, settings);
-    None
+    match kind {
+        Kind::Vp8 => Some(Box::new(vp8::Encoder::new(settings)?)),
+        Kind::H264 => Some(Box::new(h264::Encoder::new(settings)?)),
+        Kind::Vp9 => vp9::encoder(settings),
+        Kind::Av1 => Some(Box::new(av1::Encoder::new(settings)?)),
+    }
 }

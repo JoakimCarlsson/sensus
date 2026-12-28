@@ -5,11 +5,14 @@ mod bits;
 mod block;
 mod cdef;
 mod cdf;
+mod choose;
 mod coef;
 mod compose;
 mod deblock;
 mod edge;
+mod encoder;
 mod grain;
+mod head;
 mod header;
 mod inter;
 mod intra;
@@ -17,17 +20,21 @@ mod mask;
 mod modes;
 mod motion;
 mod paint;
+mod put;
 mod residual;
 mod restore;
 mod shape;
 mod store;
 mod symbol;
+mod symbol_writer;
 mod tables;
 mod task;
 mod threads;
 mod tile;
 mod transform;
 mod weigh;
+
+pub use encoder::Encoder;
 
 use crate::crew::{Crew, Later, Promise, Shelf};
 use crate::{Broken, Decode, Frame, Layout, Meaning};
@@ -357,25 +364,8 @@ impl Decoder {
         }
     }
 
-    /// Starts to decode a frame.
-    fn start(&self, sequence: &Arc<Sequence>, header: Box<Header>, tiles: &[&[u8]]) -> Arc<Stored> {
-        let (made, read) = Promise::new();
-        let (painted, picture) = Promise::new();
-        let stored = Arc::new(Stored {
-            size: header.size,
-            depth: sequence.depth,
-            layout: sequence.layout,
-            kind: header.kind,
-            is_showable: header.is_showable,
-            order: header.order,
-            orders: header.orders,
-            warps: header.warps,
-            filter_deltas: header.loop_filter.deltas,
-            features: header.segments.features,
-            grain: header.grain,
-            read,
-            picture,
-        });
+    /// Collects what a frame is decoded or encoded with, given its tiles.
+    fn task(&self, sequence: &Arc<Sequence>, header: Box<Header>, tiles: &[&[u8]]) -> Task {
         let size = &header.size;
         let mut references = [const { None }; 8];
         if !header.is_intra() {
@@ -396,7 +386,7 @@ impl Decoder {
             end += tile.len();
             start..end
         };
-        let task = Arc::new(Task {
+        Task {
             sequence: sequence.clone(),
             data: tiles.concat(),
             tiles: tiles.iter().map(&mut place).collect(),
@@ -406,7 +396,15 @@ impl Decoder {
             notes: self.notes.clone(),
             threads: self.threads(size),
             header,
-        });
+        }
+    }
+
+    /// Starts to decode a frame.
+    fn start(&self, sequence: &Arc<Sequence>, header: Box<Header>, tiles: &[&[u8]]) -> Arc<Stored> {
+        let (made, read) = Promise::new();
+        let (painted, picture) = Promise::new();
+        let stored = Arc::new(Stored::new(sequence, &header, read, picture));
+        let task = Arc::new(self.task(sequence, header, tiles));
         let (send, receive) = mpsc::channel();
         let reader = task.clone();
         self.run(0, move || match reader.read() {

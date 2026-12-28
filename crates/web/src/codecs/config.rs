@@ -35,7 +35,7 @@ pub enum Side {
     Video {
         /// The shape they are shown in, as a width and height.
         aspect: Option<(u32, u32)>,
-        /// What their numbers mean.
+        /// What their numbers mean, if all of that was told.
         color: Option<ColorSpace>,
         /// How they are turned.
         turn: Turn,
@@ -144,7 +144,10 @@ pub fn read_video(web: &Web, config: Value) -> Result<Config> {
         },
         side: Side::Video {
             aspect,
-            color: (!color.is_undefined()).then(|| ColorSpace::read(web, color)),
+            color: match color.is_undefined() {
+                true => ColorSpace::named(&name),
+                false => ColorSpace::read(web, color).whole(),
+            },
             turn: Turn::read(web, config),
         },
     })

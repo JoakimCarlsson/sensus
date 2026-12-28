@@ -18,7 +18,7 @@ pub(super) const REFERENCE: usize = 2;
 /// The blocks of a segment may have no coefficients.
 pub(super) const SKIP: usize = 3;
 /// The most pixels of a frame.
-const MOST_PIXELS: u64 = 1 << 26;
+const MOST_PIXELS: u64 = 1 << 28;
 
 /// Reads bits that are as they are.
 struct Fields<'d> {
@@ -85,7 +85,7 @@ impl Format {
 }
 
 /// Returns what samples mean by the number that VP9 has for that.
-const fn meaning(space: u32, depth: u8, is_full: bool) -> Meaning {
+pub(super) const fn meaning(space: u32, depth: u8, is_full: bool) -> Meaning {
     let (primaries, transfer, matrix) = match space {
         1 | 3 => (6, 6, 6),
         2 => (1, 1, 1),
@@ -610,7 +610,7 @@ fn read_change(bits: &mut Bits<'_>) -> usize {
 }
 
 /// Returns a chance that changed by the number that is written.
-fn changed(own: u8, change: usize) -> u8 {
+pub(super) fn changed(own: u8, change: usize) -> u8 {
     /// Goes to one side or the other of a number by turns.
     fn beside(change: i32, middle: i32) -> i32 {
         if change > 2 * middle {

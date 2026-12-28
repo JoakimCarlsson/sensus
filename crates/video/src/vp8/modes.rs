@@ -8,14 +8,14 @@ use super::tables::SMALL_MODES;
 /// Stands for a block whose small blocks have their own modes.
 pub(super) const SMALL: u8 = 10;
 /// Stands for a block that is moved as it is.
-const ZERO: u8 = 11;
+pub(super) const ZERO: u8 = 11;
 /// Stands for a block with one vector.
-const MOVED: u8 = 12;
+pub(super) const MOVED: u8 = 12;
 /// Stands for a block whose small blocks have their own vectors.
 pub(super) const SPLIT: u8 = 13;
 
 /// The way to modes of blocks in key frames.
-const KEY_TREE: [i8; 8] = [
+pub(super) const KEY_TREE: [i8; 8] = [
     -(SMALL as i8),
     2,
     4,
@@ -26,7 +26,7 @@ const KEY_TREE: [i8; 8] = [
     -(TM as i8),
 ];
 /// The way to modes of blocks in other frames.
-const MODE_TREE: [i8; 8] = [
+pub(super) const MODE_TREE: [i8; 8] = [
     0,
     2,
     4,
@@ -37,23 +37,29 @@ const MODE_TREE: [i8; 8] = [
     -(SMALL as i8),
 ];
 /// The way to modes of colour.
-const TINT_TREE: [i8; 6] = [0, 2, -(VE as i8), 4, -(HE as i8), -(TM as i8)];
+pub(super) const TINT_TREE: [i8; 6] = [0, 2, -(VE as i8), 4, -(HE as i8), -(TM as i8)];
 /// The way to modes of small blocks.
-const SMALL_TREE: [i8; 18] = [
+pub(super) const SMALL_TREE: [i8; 18] = [
     0, 2, -1, 4, -2, 6, 8, 12, -3, 10, -5, -6, -4, 14, -7, 16, -8, -9,
 ];
 /// The way to short parts of vectors.
-const SHORT_TREE: [i8; 14] = [2, 8, 4, 6, 0, -1, -2, -3, 10, 12, -4, -5, -6, -7];
+pub(super) const SHORT_TREE: [i8; 14] = [2, 8, 4, 6, 0, -1, -2, -3, 10, 12, -4, -5, -6, -7];
 /// The way to how blocks with several vectors are split.
-const SPLIT_TREE: [i8; 6] = [-3, 2, -2, 4, 0, -1];
+pub(super) const SPLIT_TREE: [i8; 6] = [-3, 2, -2, 4, 0, -1];
 /// The way to vectors of small blocks: those from the left, from above, none
 /// or a new one.
-const PART_TREE: [i8; 6] = [0, 2, -1, 4, -2, -3];
+pub(super) const PART_TREE: [i8; 6] = [0, 2, -1, 4, -2, -3];
 
+/// The chances of modes of blocks in key frames.
+pub(super) const KEY_CHANCES: [u8; 4] = [145, 156, 163, 128];
+/// The chances of modes of colour in key frames.
+pub(super) const KEY_TINTS: [u8; 3] = [142, 114, 183];
+/// The chances of how blocks with several vectors are split.
+pub(super) const SPLIT_CHANCES: [u8; 3] = [110, 111, 150];
 /// The chances of modes of small blocks in frames that are no key frames.
-const SMALL_CHANCES: [u8; 9] = [120, 90, 79, 133, 87, 85, 80, 111, 151];
+pub(super) const SMALL_CHANCES: [u8; 9] = [120, 90, 79, 133, 87, 85, 80, 111, 151];
 /// The chances of kinds of vectors by how often such are near.
-const CENSUS: [[u8; 4]; 6] = [
+pub(super) const CENSUS: [[u8; 4]; 6] = [
     [7, 1, 1, 143],
     [14, 18, 14, 107],
     [135, 64, 57, 68],
@@ -62,7 +68,7 @@ const CENSUS: [[u8; 4]; 6] = [
     [234, 188, 128, 28],
 ];
 /// The chances of vectors of small blocks by those above and to the left.
-const PART_CHANCES: [[u8; 3]; 5] = [
+pub(super) const PART_CHANCES: [[u8; 3]; 5] = [
     [147, 136, 18],
     [106, 145, 1],
     [179, 121, 1],
@@ -70,7 +76,7 @@ const PART_CHANCES: [[u8; 3]; 5] = [
     [208, 1, 1],
 ];
 /// The part that each small block belongs to, by how a block is split.
-const PARTS: [[u8; 16]; 4] = [
+pub(super) const PARTS: [[u8; 16]; 4] = [
     [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1],
     [0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1],
     [0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 3, 3, 2, 2, 3, 3],
@@ -152,7 +158,7 @@ pub(super) struct Place {
 
 impl Place {
     /// Cuts a vector so that it leads at most one block out of the picture.
-    fn cut(self, own: Vector) -> Vector {
+    pub fn cut(self, own: Vector) -> Vector {
         let cut = |own: i32, at: usize, count: usize| {
             let (at, count) = (at as i32, count as i32);
             own.clamp(-(at + 1) * 64, (count - at) * 64)
@@ -162,6 +168,92 @@ impl Place {
             x: cut(own.x, self.at.0, self.extent.0),
         }
     }
+}
+
+/// The vectors of the blocks near one.
+pub(super) struct Near {
+    /// The one that is found most, the next one and another.
+    pub vectors: [Vector; 3],
+    /// How often there is none, the first and the second, and how often blocks
+    /// are split.
+    pub counts: [usize; 4],
+    /// The one new vectors are written as a change of.
+    pub best: Vector,
+}
+
+impl Near {
+    /// Looks at the blocks above, to the left and above to the left of one that
+    /// comes from a picture. `biases` tells which vectors are turned around.
+    pub fn of(
+        place: Place,
+        biases: [bool; 4],
+        reference: u8,
+        (above, left, corner): (Info, Info, Info),
+    ) -> Near {
+        let mut near = [Vector::default(); 3];
+        let mut counts = [0usize; 4];
+        let mut last = 0;
+        for (own, weight) in [(above, 2), (left, 2), (corner, 1)] {
+            if own.reference == 0 {
+                continue;
+            }
+            if own.vector == Vector::default() {
+                counts[0] += weight;
+                continue;
+            }
+            let mut vector = own.vector;
+            let bias = |reference: u8| biases[usize::from(reference)];
+            if bias(own.reference) != bias(reference) {
+                vector = Vector {
+                    y: -vector.y,
+                    x: -vector.x,
+                };
+            }
+            if last == 0 || vector != near[last - 1] {
+                near[last] = vector;
+                last += 1;
+            }
+            counts[last] += weight;
+        }
+        if counts[3] > 0 && near[2] == near[0] {
+            counts[1] += 1;
+        }
+        let split = |own: Info| usize::from(own.mode == SPLIT);
+        counts[3] = (split(above) + split(left)) * 2 + split(corner);
+        if counts[2] > counts[1] {
+            counts.swap(1, 2);
+            near.swap(0, 1);
+        }
+        let best = if counts[1] >= counts[0] {
+            place.cut(near[0])
+        } else {
+            Vector::default()
+        };
+        Near {
+            vectors: near,
+            counts,
+            best,
+        }
+    }
+
+    /// Returns the chances of the kinds of vectors.
+    pub fn chances(&self) -> [u8; 4] {
+        std::array::from_fn(|at| CENSUS[self.counts[at]][at])
+    }
+}
+
+/// Returns which chances a vector of a small block has by those to the left and
+/// above.
+pub(super) fn part_chances(side: Vector, up: Vector) -> &'static [u8; 3] {
+    let zero = Vector::default();
+    let context = if side == up {
+        3 + usize::from(up == zero)
+    } else if up == zero {
+        2
+    } else {
+        usize::from(side == zero)
+    };
+    &PART_CHANCES[context]
 }
 
 /// Reads modes and vectors.
@@ -178,7 +270,7 @@ impl Modes<'_, '_> {
     /// Reads how a block of a key frame is predicted and leaves what the next
     /// ones must know.
     pub fn read_key(&mut self, above: &mut Side, left: &mut Side) -> (Info, Guess) {
-        let mode = self.bits.tree(&KEY_TREE, &[145, 156, 163, 128]);
+        let mode = self.bits.tree(&KEY_TREE, &KEY_CHANCES);
         let mut guess = Guess::default();
         if mode == SMALL {
             for at in 0..16 {
@@ -190,7 +282,7 @@ impl Modes<'_, '_> {
         } else {
             (above.modes, left.modes) = ([mode; 4], [mode; 4]);
         }
-        guess.tint = self.bits.tree(&TINT_TREE, &[142, 114, 183]);
+        guess.tint = self.bits.tree(&TINT_TREE, &KEY_TINTS);
         let info = Info {
             mode,
             ..Info::default()
@@ -238,60 +330,28 @@ impl Modes<'_, '_> {
         guess: &mut Guess,
         (above, left, corner): (&Side, &Side, Info),
     ) {
-        let mut near = [Vector::default(); 3];
-        let mut counts = [0usize; 4];
-        let mut last = 0;
-        for (own, weight) in [(above.info, 2), (left.info, 2), (corner, 1)] {
-            if own.reference == 0 {
-                continue;
-            }
-            if own.vector == Vector::default() {
-                counts[0] += weight;
-                continue;
-            }
-            let mut vector = own.vector;
-            let bias = |reference: u8| self.biases[usize::from(reference)];
-            if bias(own.reference) != bias(info.reference) {
-                vector = Vector {
-                    y: -vector.y,
-                    x: -vector.x,
-                };
-            }
-            if last == 0 || vector != near[last - 1] {
-                near[last] = vector;
-                last += 1;
-            }
-            counts[last] += weight;
-        }
-        if counts[3] > 0 && near[2] == near[0] {
-            counts[1] += 1;
-        }
-        let split = |own: Info| usize::from(own.mode == SPLIT);
-        counts[3] = (split(above.info) + split(left.info)) * 2 + split(corner);
-        if counts[2] > counts[1] {
-            counts.swap(1, 2);
-            near.swap(0, 1);
-        }
-        let best = if counts[1] >= counts[0] {
-            place.cut(near[0])
-        } else {
-            Vector::default()
-        };
-        let mut is_next = |at: usize| self.bits.bit(CENSUS[counts[at]][at]);
+        let near = Near::of(
+            place,
+            self.biases,
+            info.reference,
+            (above.info, left.info, corner),
+        );
+        let chances = near.chances();
+        let mut is_next = |at: usize| self.bits.bit(chances[at]);
         if !is_next(0) {
             info.mode = ZERO;
             return;
         }
         info.mode = MOVED;
         let vector = if !is_next(1) {
-            place.cut(near[0])
+            place.cut(near.vectors[0])
         } else if !is_next(2) {
-            place.cut(near[1])
+            place.cut(near.vectors[1])
         } else if !is_next(3) {
-            self.read_vector(best)
+            self.read_vector(near.best)
         } else {
             info.mode = SPLIT;
-            self.read_parts(best, guess, above, left);
+            self.read_parts(near.best, guess, above, left);
             info.vector = guess.vectors[15];
             return;
         };
@@ -301,7 +361,7 @@ impl Modes<'_, '_> {
 
     /// Reads the vectors of the parts of a block.
     fn read_parts(&mut self, best: Vector, guess: &mut Guess, above: &Side, left: &Side) {
-        let how = self.bits.tree(&SPLIT_TREE, &[110, 111, 150]);
+        let how = self.bits.tree(&SPLIT_TREE, &SPLIT_CHANCES);
         guess.is_fine = how == 3;
         let parts = &PARTS[usize::from(how)];
         let mut next = 0;
@@ -320,14 +380,7 @@ impl Modes<'_, '_> {
                 guess.vectors[at - 1]
             };
             let zero = Vector::default();
-            let context = if side == up {
-                3 + usize::from(up == zero)
-            } else if up == zero {
-                2
-            } else {
-                usize::from(side == zero)
-            };
-            let vector = match self.bits.tree(&PART_TREE, &PART_CHANCES[context]) {
+            let vector = match self.bits.tree(&PART_TREE, part_chances(side, up)) {
                 0 => side,
                 1 => up,
                 2 => zero,

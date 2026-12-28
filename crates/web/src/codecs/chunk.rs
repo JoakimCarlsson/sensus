@@ -41,6 +41,17 @@ impl Chunk {
         }
     }
 
+    /// Makes one of pictures.
+    pub fn video(is_key: bool, time: i64, duration: Option<u64>, bytes: Vec<u8>) -> Chunk {
+        Chunk {
+            is_video: true,
+            is_key,
+            time,
+            duration,
+            bytes: bytes.into(),
+        }
+    }
+
     /// Returns its interface.
     fn interface(&self) -> Interface {
         Interface::named(match self.is_video {

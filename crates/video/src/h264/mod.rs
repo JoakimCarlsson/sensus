@@ -3,21 +3,30 @@
 mod bits;
 mod buffer;
 mod cabac;
+mod cabac_writer;
+mod choose;
 mod clock;
+mod encoder;
 mod filter;
+mod forward;
 mod frame;
+mod head;
 mod header;
 mod inter;
 mod intra;
 mod macroblock;
 mod motion;
 mod picture;
+mod put;
 mod sets;
 mod slice;
 mod strips;
+mod syntax;
 mod tables;
 mod transform;
 mod wide;
+
+pub use encoder::Encoder;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};

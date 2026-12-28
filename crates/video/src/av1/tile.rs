@@ -34,7 +34,7 @@ pub(super) struct Side {
 
 impl Side {
     /// Makes a side of some blocks of 4 pixels.
-    fn new(count: usize) -> Side {
+    pub fn new(count: usize) -> Side {
         Side {
             levels: std::array::from_fn(|_| vec![0; count]),
             signs: std::array::from_fn(|_| vec![0; count]),
@@ -44,7 +44,7 @@ impl Side {
     }
 
     /// Forgets what is needed for the chances of coefficients and segments.
-    fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.levels.iter_mut().for_each(|own| own.fill(0));
         self.signs.iter_mut().for_each(|own| own.fill(0));
         self.segments_kept.fill(0);
@@ -56,9 +56,14 @@ impl Side {
 pub(super) struct Decoded([u64; 34]);
 
 impl Decoded {
+    /// Makes one without blocks.
+    pub fn new() -> Decoded {
+        Decoded([0; 34])
+    }
+
     /// Starts a superblock of `size` blocks, where `columns` and `rows` are
     /// left in the tile.
-    fn start(&mut self, size: (usize, usize), columns: usize, rows: usize) {
+    pub fn start(&mut self, size: (usize, usize), columns: usize, rows: usize) {
         self.0[0] = (1u64 << (columns.min(size.0 + 1) + 1)) - 1;
         for (row, bits) in self.0[1..=size.1 + 1].iter_mut().enumerate() {
             *bits = u64::from(row < rows && row < size.1);
@@ -164,7 +169,7 @@ fn part_shape(split: usize, power: u8) -> Shape {
 }
 
 /// Returns how likely one of some values is, out of 32768.
-fn chance_of<const L: usize>(chances: &Cdf<L>, values: &[usize]) -> u32 {
+pub(super) fn chance_of<const L: usize>(chances: &Cdf<L>, values: &[usize]) -> u32 {
     let own = |value: usize| u32::from(chances.0[value]);
     values
         .iter()
@@ -194,7 +199,7 @@ impl<'a> Tile<'a> {
             },
             above: Side::new((bounds.right - bounds.left).next_multiple_of(32)),
             left: Side::new(32),
-            decoded: std::array::from_fn(|_| Decoded([0; 34])),
+            decoded: std::array::from_fn(|_| Decoded::new()),
             quantizer: frame.header.quantizers.base,
             filter_deltas: [0; 4],
             may_change: false,

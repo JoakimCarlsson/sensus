@@ -1,5 +1,5 @@
 //! WebCodecs: chunks of files become pictures and sound, which programs can look
-//! at, draw and hand to others, and sound becomes chunks.
+//! at, draw and hand to others, and pictures and sound become chunks.
 
 pub mod audio_encoder;
 pub mod chunk;
@@ -7,28 +7,37 @@ pub mod color;
 mod config;
 mod convert;
 pub mod decoder;
+mod encoder_config;
+mod encoder_engine;
+mod encoder_picture;
 mod engine;
 pub mod frame;
 mod layout;
+pub mod line;
 pub mod picture;
 pub mod sound;
 mod store;
+pub mod video_encoder;
 
+use crate::object::data;
 use crate::web::Web;
+use audio_encoder::AudioEncoder;
+use decoder::Decoder;
 use js::buffer::{Block, BufferData};
 use js::object::Obj;
 use js::value::{Result, Thrown, Value};
 use js::vm::ErrorKind;
 use std::sync::Arc;
+use video_encoder::VideoEncoder;
 
-/// What a decoder tells its page.
+/// What a codec tells its page.
 pub struct Note {
-    /// The number of the decoder.
+    /// The number of the codec.
     pub number: u32,
     /// How often it had been reset when it was given what this is about.
     pub epoch: u32,
     /// What happened.
-    pub news: engine::News,
+    pub news: line::News,
 }
 
 /// Memory of a program that is read or written.
@@ -127,7 +136,48 @@ fn shown_duration(duration: Option<u64>) -> Value {
     duration.map_or(Value::NULL, |own| Value::number(own as f64))
 }
 
-/// Follows what a decoder told.
+/// Follows what a codec told.
 pub fn follow(web: &Web, note: Note) {
-    decoder::follow(web, note);
+    let this = web.roots.codecs.borrow().get(&note.number).copied();
+    let Some(this) = this else {
+        return;
+    };
+    let (epoch, news) = (note.epoch, note.news);
+    if data::<VideoEncoder>(&this).is_some() {
+        line::queue_news::<VideoEncoder>(web, this, epoch, news);
+    } else if data::<AudioEncoder>(&this).is_some() {
+        line::queue_news::<AudioEncoder>(web, this, epoch, news);
+    } else {
+        line::queue_news::<Decoder>(web, this, epoch, news);
+    }
+}
+
+impl Web {
+    /// Ends the codecs of a window.
+    pub fn drop_codecs(&self, global: Obj) {
+        self.roots.codecs.borrow_mut().retain(|_, this| {
+            if let Some(own) = data::<VideoEncoder>(this) {
+                end_of(own, global)
+            } else if let Some(own) = data::<AudioEncoder>(this) {
+                end_of(own, global)
+            } else {
+                end_of(line::of::<Decoder>(this), global)
+            }
+        });
+    }
+
+    /// Reports whether a codec will certainly tell something.
+    pub fn has_busy_codecs(&self) -> bool {
+        !self.roots.codecs.borrow().is_empty()
+    }
+}
+
+/// Ends a codec if it belongs to a window that is gone, and reports whether it
+/// stays.
+fn end_of(own: &impl line::Member, global: Obj) -> bool {
+    let is_gone = own.line().global == global;
+    if is_gone {
+        own.line().end();
+    }
+    !is_gone
 }

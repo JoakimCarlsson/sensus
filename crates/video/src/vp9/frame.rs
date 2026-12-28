@@ -1,7 +1,7 @@
 //! Decodes a frame from its tiles.
 
 use super::Decoder;
-use super::chances::Counts;
+use super::chances::{Chances, Counts};
 use super::edges::Limit;
 use super::finish::{Finish, Limits, canvases, make_strips};
 use super::header::{ANY_FILTER, ANY_SIZE, Header, Kept};
@@ -98,8 +98,39 @@ fn split_tiles(mut data: &[u8], count: usize) -> Result<Vec<&[u8]>, Broken> {
     Ok(out)
 }
 
+/// Returns the chances after a frame that adapts them: `old` are those it
+/// started from, `chances` what it was read with, and `was_key` tells whether
+/// the frame before was a key frame.
+pub(super) fn adapted(
+    old: &Chances,
+    mut chances: Chances,
+    counts: &Counts,
+    header: &Header,
+    size: u8,
+    was_key: bool,
+) -> Chances {
+    let change = if was_key && !header.is_intra {
+        128
+    } else {
+        112
+    };
+    let mut new = old.clone();
+    new.adapt_tokens(counts, change);
+    if header.is_intra {
+        chances.coefficients = new.coefficients;
+        return chances;
+    }
+    new.adapt_rest(
+        counts,
+        header.filter == ANY_FILTER,
+        size == ANY_SIZE,
+        header.has_fine_vectors,
+    );
+    new
+}
+
 /// Finds out how strongly blocks are smoothed.
-fn limits(header: &Header, kept: &Kept) -> Limits {
+pub(super) fn limits(header: &Header, kept: &Kept) -> Limits {
     std::array::from_fn(|segment| {
         std::array::from_fn(|reference| {
             std::array::from_fn(|mode| {
@@ -296,24 +327,8 @@ impl Decoder {
         finish.run::<P>(&mut frame.planes, threads);
         if !header.is_resilient && !header.is_parallel {
             let was_key = last.as_ref().is_some_and(|last| last.is_key);
-            let change = if was_key && !header.is_intra {
-                128
-            } else {
-                112
-            };
-            let mut new = self.saved[own].clone();
-            new.adapt_tokens(&counts, change);
-            if header.is_intra {
-                chances.coefficients = new.coefficients;
-            } else {
-                new.adapt_rest(
-                    &counts,
-                    header.filter == ANY_FILTER,
-                    size == ANY_SIZE,
-                    header.has_fine_vectors,
-                );
-                chances = new;
-            }
+            let old = &self.saved[own];
+            chances = adapted(old, chances, &counts, header, size, was_key);
         }
         if header.keeps_chances {
             self.saved[own] = chances;

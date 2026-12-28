@@ -14,9 +14,9 @@ const MOST_SIDE: usize = 32;
 pub(super) const ROOM: usize = MOST_SIDE * MOST_SIDE + 16;
 
 /// Turns rows with the sine transform.
-pub(super) const SINE_ROWS: u8 = 1;
+pub(crate) const SINE_ROWS: u8 = 1;
 /// Turns columns with the sine transform.
-pub(super) const SINE_COLUMNS: u8 = 2;
+pub(crate) const SINE_COLUMNS: u8 = 2;
 
 /// 16384 times the cosine of a 64th of half a turn.
 const COSINES: [i32; 33] = [

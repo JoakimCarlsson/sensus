@@ -7,6 +7,7 @@ use crate::web::Web;
 use gc::{Marker, Trace};
 use js::object::Obj;
 use js::value::Value;
+use media::Codec;
 use video::Meaning;
 
 /// Names of things that ISO/IEC 23091-2 gives numbers.
@@ -87,6 +88,45 @@ impl ColorSpace {
         }
     }
 
+    /// Returns what the name of a codec says of its pictures, if it says all.
+    pub fn named(name: &str) -> Option<ColorSpace> {
+        if name == "vp8" {
+            return Some(ColorSpace::VIDEO);
+        }
+        let mut parts = name.strip_prefix("vp09.")?.split('.').skip(4);
+        let mut next = |or: u8| parts.next().map_or(Some(or), |own| own.parse().ok());
+        let meaning = Meaning {
+            primaries: next(1)?,
+            transfer: next(1)?,
+            matrix: next(1)?,
+            is_full: next(0)? == 1,
+        };
+        ColorSpace::known(meaning).whole()
+    }
+
+    /// Returns it if all of it is known.
+    pub fn whole(self) -> Option<ColorSpace> {
+        let is_whole = self.primaries.is_some()
+            && self.transfer.is_some()
+            && self.matrix.is_some()
+            && self.is_full.is_some();
+        is_whole.then_some(self)
+    }
+
+    /// Returns what programs see of what a decoder says.
+    fn known(meaning: Meaning) -> ColorSpace {
+        let find = |number: u8, names: Names| {
+            let is_known = names.iter().any(|(_, known)| *known == number);
+            is_known.then_some(number)
+        };
+        ColorSpace {
+            primaries: find(meaning.primaries, PRIMARIES),
+            transfer: find(meaning.transfer, TRANSFERS),
+            matrix: find(meaning.matrix, MATRICES),
+            is_full: Some(meaning.is_full),
+        }
+    }
+
     /// Returns what a decoder says. If it knows nothing the usual is meant.
     pub fn of(meaning: Meaning) -> ColorSpace {
         let is_full = Some(meaning.is_full);
@@ -96,16 +136,22 @@ impl ColorSpace {
                 ..ColorSpace::VIDEO
             };
         }
-        let known = |number: u8, names: Names| {
-            let is_known = names.iter().any(|(_, known)| *known == number);
-            is_known.then_some(number)
+        ColorSpace::known(meaning)
+    }
+
+    /// Returns what the pictures of a codec mean: what was told if it was told
+    /// whole, except that the data of AV1 and H.264 goes before that.
+    pub fn chosen(codec: Option<Codec>, told: Option<ColorSpace>, meaning: Meaning) -> ColorSpace {
+        let is_silent = (meaning.primaries, meaning.transfer, meaning.matrix) == (2, 2, 2);
+        let own = match codec {
+            Some(Codec::Vp8) => ColorSpace {
+                is_full: Some(false),
+                ..ColorSpace::default()
+            },
+            Some(Codec::Av1 | Codec::H264) if !is_silent => return ColorSpace::of(meaning),
+            _ => ColorSpace::of(meaning),
         };
-        ColorSpace {
-            primaries: known(meaning.primaries, PRIMARIES),
-            transfer: known(meaning.transfer, TRANSFERS),
-            matrix: known(meaning.matrix, MATRICES),
-            is_full,
-        }
+        told.unwrap_or(own)
     }
 
     /// Returns what is needed to compute pixels. What is not known is the usual.

@@ -17,21 +17,21 @@ use crate::vp8::reference::{self, Reference, Square};
 /// The vector is the most likely one.
 pub(super) const NEAREST: u8 = 10;
 /// The vector is the second likely one.
-const NEAR: u8 = 11;
+pub(super) const NEAR: u8 = 11;
 /// The vector is zero.
 pub(super) const ZERO: u8 = 12;
 /// The vector is written.
-const NEW: u8 = 13;
+pub(super) const NEW: u8 = 13;
 /// The size of a block of 8 by 8 pixels. Smaller ones are smaller numbers.
-const EIGHT: usize = 3;
+pub(super) const EIGHT: usize = 3;
 /// The power of two of how wide blocks are, less two.
-const WIDTHS: [u8; 13] = [0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4];
+pub(super) const WIDTHS: [u8; 13] = [0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4];
 /// The power of two of how high blocks are, less two.
-const HEIGHTS: [u8; 13] = [0, 1, 0, 1, 2, 1, 2, 3, 2, 3, 4, 3, 4];
+pub(super) const HEIGHTS: [u8; 13] = [0, 1, 0, 1, 2, 1, 2, 3, 2, 3, 4, 3, 4];
 /// Which chances the modes of a block have.
-const GROUPS: [u8; 13] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3];
+pub(super) const GROUPS: [u8; 13] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3];
 /// How the modes of a block are turned.
-const TURNS: [u8; 14] = [
+pub(super) const TURNS: [u8; 14] = [
     0,
     SINE_COLUMNS,
     SINE_ROWS,
@@ -48,13 +48,13 @@ const TURNS: [u8; 14] = [
     0,
 ];
 /// How much a mode counts for finding out how likely those of vectors are.
-const WEIGHTS: [u8; 14] = [9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 0, 0, 3, 1];
+pub(super) const WEIGHTS: [u8; 14] = [9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 0, 0, 3, 1];
 /// Which chances the modes of vectors have by the sum of two weights.
-const SUMS: [u8; 19] = [2, 3, 4, 1, 3, 0, 0, 0, 0, 5, 5, 0, 5, 0, 0, 0, 0, 0, 6];
+pub(super) const SUMS: [u8; 19] = [2, 3, 4, 1, 3, 0, 0, 0, 0, 5, 5, 0, 5, 0, 0, 0, 0, 0, 6];
 /// How far vectors may lead out of the picture when they are looked for.
 const BORDER: i32 = 128;
 /// How far likely vectors may lead out of the picture.
-const FAR_BORDER: i32 = (160 - 4) << 3;
+pub(super) const FAR_BORDER: i32 = (160 - 4) << 3;
 
 /// A vector in eighths of a pixel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -67,12 +67,12 @@ pub(super) struct Vector {
 
 impl Vector {
     /// Reports whether it is short enough for eighth steps.
-    fn is_short(self) -> bool {
+    pub(super) fn is_short(self) -> bool {
         self.y.unsigned_abs() >> 3 < 8 && self.x.unsigned_abs() >> 3 < 8
     }
 
     /// Returns it without eighth steps, unless it may have them.
-    fn rounded(self, has_fine: bool) -> Vector {
+    pub(super) fn rounded(self, has_fine: bool) -> Vector {
         if has_fine && self.is_short() {
             return self;
         }
@@ -213,28 +213,28 @@ struct Left {
 
 /// Where a block is.
 #[derive(Clone, Copy)]
-struct Place {
+pub(super) struct Place {
     /// Its row, in 8 pixels.
-    row: usize,
+    pub(super) row: usize,
     /// Its column in the column of tiles, in 8 pixels.
-    column: usize,
+    pub(super) column: usize,
     /// Its size.
-    size: usize,
+    pub(super) size: usize,
     /// How many times 8 pixels it is wide.
-    width: usize,
+    pub(super) width: usize,
     /// How many times 8 pixels it is high.
-    height: usize,
+    pub(super) height: usize,
 }
 
 /// How the four parts of a block are predicted.
 #[derive(Clone, Copy, Default)]
-struct Guess {
+pub(super) struct Guess {
     /// The modes of brightness.
-    modes: [u8; 4],
+    pub(super) modes: [u8; 4],
     /// The mode of colour.
-    tint: u8,
+    pub(super) tint: u8,
     /// The vectors.
-    vectors: [[Vector; 2]; 4],
+    pub(super) vectors: [[Vector; 2]; 4],
 }
 
 /// Decodes a column of tiles.
@@ -244,9 +244,9 @@ pub(super) struct Tile<'t, P: Pixel> {
     /// The bits of the tile.
     bits: Bits<'t>,
     /// What is known about the blocks.
-    part: Part,
+    pub(super) part: Part,
     /// The planes.
-    planes: [Canvas<'t, P>; 3],
+    pub(super) planes: [Canvas<'t, P>; 3],
     /// What is counted.
     counts: Box<Counts>,
     /// What is above.
@@ -258,7 +258,7 @@ pub(super) struct Tile<'t, P: Pixel> {
     /// How large they are.
     seen: Box<[u8; 1024]>,
     /// Room for samples of references.
-    room: Vec<P>,
+    pub(super) room: Vec<P>,
     /// Whether something cannot be right.
     is_broken: bool,
 }
@@ -365,7 +365,7 @@ impl<'t, P: Pixel> Tile<'t, P> {
     }
 
     /// Returns what is known about the block above and the one to the left.
-    fn neighbors(&self, place: Place) -> [Option<Info>; 2] {
+    pub(super) fn neighbors(&self, place: Place) -> [Option<Info>; 2] {
         let at = place.row * self.part.columns + place.column;
         [
             (place.row > 0).then(|| self.part.infos[at - self.part.columns]),
@@ -668,7 +668,7 @@ impl<'t, P: Pixel> Tile<'t, P> {
 
     /// Returns what is known about a place near a block, if vectors may come
     /// from there.
-    fn near(&self, place: Place, [down, right]: [i8; 2]) -> Option<&Info> {
+    pub(super) fn near(&self, place: Place, [down, right]: [i8; 2]) -> Option<&Info> {
         let row = place.row.checked_add_signed(down.into())?;
         let column = place.column.checked_add_signed(right.into())?;
         (row < self.plan.extent.1 && column < self.part.columns)
@@ -677,7 +677,7 @@ impl<'t, P: Pixel> Tile<'t, P> {
 
     /// Cuts a vector so that it does not lead further out of the picture than
     /// some border.
-    fn cut(&self, place: Place, own: Vector, border: i32) -> Vector {
+    pub(super) fn cut(&self, place: Place, own: Vector, border: i32) -> Vector {
         let (columns, rows) = self.plan.extent;
         let cut = |own: i16, at: usize, size: usize, count: usize| {
             let (at, size, count) = (at as i32, size as i32, count as i32);
@@ -692,8 +692,15 @@ impl<'t, P: Pixel> Tile<'t, P> {
     }
 
     /// Finds the two most likely vectors of a block for a reference, or of a
-    /// part of a small block.
-    fn find(&self, place: Place, reference: u8, part: Option<usize>) -> [Vector; 2] {
+    /// part of a small block. `last` is what is known about the last frame, if
+    /// vectors may come from there.
+    pub(super) fn find(
+        &self,
+        place: Place,
+        reference: u8,
+        part: Option<usize>,
+        last: Option<&[Part]>,
+    ) -> [Vector; 2] {
         let mut out = [Vector::default(); 2];
         let mut count = 0;
         let mut add = |own: Vector| {
@@ -708,7 +715,7 @@ impl<'t, P: Pixel> Tile<'t, P> {
             let at = info.references.iter().position(|own| *own == reference);
             at.map(|at| info.vectors[at])
         };
-        let last = self.plan.last.and_then(|parts| {
+        let before = last.and_then(|parts| {
             let column = self.part.first + place.column;
             let part = parts
                 .iter()
@@ -736,7 +743,7 @@ impl<'t, P: Pixel> Tile<'t, P> {
                     break 'found;
                 }
             }
-            if let Some(own) = last.and_then(same)
+            if let Some(own) = before.and_then(same)
                 && add(own)
             {
                 break 'found;
@@ -765,7 +772,7 @@ impl<'t, P: Pixel> Tile<'t, P> {
                     break 'found;
                 }
             }
-            let _ = last.is_some_and(&mut add_other);
+            let _ = before.is_some_and(&mut add_other);
         };
         out.map(|own| self.cut(place, own, BORDER))
     }
@@ -779,7 +786,7 @@ impl<'t, P: Pixel> Tile<'t, P> {
         part: usize,
         known: [Vector; 4],
     ) -> [Vector; 2] {
-        let found = self.find(place, reference, Some(part));
+        let found = self.find(place, reference, Some(part), self.plan.last);
         let (first, others) = match part {
             0 => return found,
             1 | 2 => (known[0], [found[0], found[1], found[1], found[1]]),
@@ -827,7 +834,7 @@ impl<'t, P: Pixel> Tile<'t, P> {
         let mut likely = [[Vector::default(); 2]; 2];
         if is_small || info.mode != ZERO {
             for (likely, reference) in likely[..count].iter_mut().zip(info.references) {
-                *likely = self.find(place, reference, None).map(|own| {
+                *likely = self.find(place, reference, None, plan.last).map(|own| {
                     let own = own.rounded(plan.header.has_fine_vectors);
                     self.cut(place, own, FAR_BORDER)
                 });
@@ -931,7 +938,7 @@ impl<'t, P: Pixel> Tile<'t, P> {
     }
 
     /// Predicts a block from other pictures.
-    fn predict(&mut self, place: Place, info: &Info, guess: &Guess) {
+    pub(super) fn predict(&mut self, place: Place, info: &Info, guess: &Guess) {
         let halves = self.plan.kept.format.halves;
         let count = 1 + usize::from(info.references[1] > 0);
         for plane in 0..3 {
@@ -973,6 +980,30 @@ impl<'t, P: Pixel> Tile<'t, P> {
         }
     }
 
+    /// Returns a vector of a block in a plane, in 16ths of samples, cut so that
+    /// it does not lead further out of the picture than a decoder follows it.
+    pub(super) fn clamped(&self, place: Place, plane: usize, vector: Vector) -> (i32, i32) {
+        let plan = self.plan;
+        let halves = if plane == 0 {
+            (false, false)
+        } else {
+            plan.kept.format.halves
+        };
+        let cut = |own: i16, at: usize, size: usize, count: usize, is_half: bool| {
+            let (at, size, count) = (at as i32, size as i32, count as i32);
+            let half = i32::from(is_half);
+            let border = (4 + ((size * 8) >> half)) << 4;
+            let least = (-(at * 128) >> half) - border;
+            let most = (((count - size - at) * 128) >> half) + border - 16;
+            ((2 * i32::from(own)) >> half).min(most).max(least)
+        };
+        let column = self.part.first + place.column;
+        (
+            cut(vector.x, column, place.width, plan.extent.0, halves.0),
+            cut(vector.y, place.row, place.height, plan.extent.1, halves.1),
+        )
+    }
+
     /// Predicts a part of a plane of a block from one other picture.
     fn predict_square(
         &mut self,
@@ -988,24 +1019,7 @@ impl<'t, P: Pixel> Tile<'t, P> {
         } else {
             plan.kept.format.halves
         };
-        let cut = |own: i16, at: usize, size: usize, count: usize, is_half: bool| {
-            let (at, size, count) = (at as i32, size as i32, count as i32);
-            let half = i32::from(is_half);
-            let border = (4 + ((size * 8) >> half)) << 4;
-            let least = (-(at * 128) >> half) - border;
-            let most = (((count - size - at) * 128) >> half) + border - 16;
-            ((2 * i32::from(own)) >> half).min(most).max(least)
-        };
-        let vector = (
-            cut(
-                vector.x,
-                self.part.first + place.column,
-                place.width,
-                plan.extent.0,
-                halves.0,
-            ),
-            cut(vector.y, place.row, place.height, plan.extent.1, halves.1),
-        );
+        let vector = self.clamped(place, plane, vector);
         let end = (plan.extent.0 * 8) >> u32::from(halves.0);
         let below = (plan.extent.1 * 8) >> u32::from(halves.1);
         square.width = square.width.min(end - square.x);
@@ -1167,7 +1181,7 @@ impl<'t, P: Pixel> Tile<'t, P> {
     /// Returns the samples around a square of four times `step` samples.
     /// `at` and `end` count four samples each. `has_right` tells whether the
     /// block goes on to the right.
-    fn around(
+    pub(super) fn around(
         &self,
         plane: usize,
         at: (usize, usize),
@@ -1264,7 +1278,7 @@ fn read_change(
 }
 
 /// Which chances references have by those above and to the left.
-mod contexts {
+pub(super) mod contexts {
     /// The references of the blocks above and to the left, if there are any.
     type Near = [Option<[u8; 2]>; 2];
 

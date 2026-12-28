@@ -158,6 +158,23 @@ impl Shot {
         self.time
     }
 
+    /// Returns its pixels, the part of them that is shown, and what their
+    /// numbers mean.
+    pub fn content(&self) -> (&Store, Rect, ColorSpace) {
+        (&self.store, self.visible, self.color)
+    }
+
+    /// Returns when it is shown and for how long, in microseconds.
+    pub fn times(&self) -> (i64, Option<u64>) {
+        (self.time, self.duration)
+    }
+
+    /// Returns how it is turned: the degrees to the right, and whether left and
+    /// right change places after that.
+    pub fn turn(&self) -> (u32, bool) {
+        (u32::from(self.turn.quarters) * 90, self.turn.is_flipped)
+    }
+
     /// Turns it.
     pub fn turned(mut self, turn: Turn) -> Shot {
         self.turn = turn;

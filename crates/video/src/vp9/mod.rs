@@ -1,16 +1,23 @@
 //! VP9, as the VP9 Bitstream & Decoding Process Specification describes it.
 
 mod chances;
+mod choose;
 mod edges;
+mod encoder;
 mod finish;
+mod forward;
 mod frame;
 mod header;
 mod intra;
 mod pixel;
+mod put;
 mod tables;
 mod tile;
 mod tokens;
 mod transform;
+
+pub(crate) use encoder::encoder;
+pub(crate) use transform::{SINE_COLUMNS, SINE_ROWS};
 
 use crate::vp8::pool::Pool;
 use crate::{Broken, Decode, Frame, Plane};

@@ -129,7 +129,7 @@ impl Painting {
 }
 
 /// Room that is needed to compute pixels.
-struct Tools {
+pub(super) struct Tools {
     /// Coefficients, which are all 0 in between.
     coefficients: Box<[i32; coef::MOST]>,
     /// Room for transforms.
@@ -142,7 +142,7 @@ struct Tools {
 
 impl Tools {
     /// Makes room.
-    fn new() -> Tools {
+    pub fn new() -> Tools {
         Tools {
             coefficients: Box::new([0; coef::MOST]),
             rooms: Rooms::new(),
@@ -173,6 +173,26 @@ pub(super) struct Painter<'a> {
 }
 
 impl Painter<'_> {
+    /// Starts with a part of a tile and room to work in.
+    pub fn new<'a>(
+        frame: &'a Frame<'a>,
+        bounds: Bounds,
+        cells: &'a [Cell],
+        planes: Vec<Area<'a>>,
+        tools: &'a mut Tools,
+    ) -> Painter<'a> {
+        Painter {
+            frame,
+            bounds,
+            cells,
+            planes,
+            room: &mut tools.room,
+            mask: &mut tools.mask,
+            coefficients: &mut tools.coefficients,
+            rooms: &mut tools.rooms,
+        }
+    }
+
     /// Returns what is known about a block.
     pub fn cell(&self, column: usize, row: usize) -> &Cell {
         &self.cells[row * self.frame.columns + column]
@@ -270,7 +290,7 @@ impl Painter<'_> {
     }
 
     /// Adds what coefficients stand for.
-    fn add(&mut self, spot: Spot, transform: Option<Transform>, found: Found, from: &[i32]) {
+    pub fn add(&mut self, spot: Spot, transform: Option<Transform>, found: Found, from: &[i32]) {
         let high = spot.shape.height().min(32);
         let columns = self.coefficients.chunks_exact_mut(high);
         for (to, from) in columns.zip(from.chunks_exact(found.rows)) {
@@ -356,16 +376,7 @@ impl Band<'_> {
         };
         let base = |plane: usize| span(0..0, plane).start;
         let line = |row: usize, plane: usize| ((row * 4) >> frame.shifts(plane).1) - 1;
-        let mut painter = Painter {
-            frame,
-            bounds: self.bounds,
-            cells,
-            planes: self.planes,
-            room: &mut tools.room,
-            mask: &mut tools.mask,
-            coefficients: &mut tools.coefficients,
-            rooms: &mut tools.rooms,
-        };
+        let mut painter = Painter::new(frame, self.bounds, cells, self.planes, tools);
         let first = (self.rows.start - top) / size * across;
         let count = self.rows.len().div_ceil(size) * across;
         let mut taken = 0;
@@ -409,7 +420,7 @@ fn superblock(frame: &Frame) -> usize {
 
 /// Returns where parts of a plane start whose places in blocks of 4 pixels are
 /// given. The last one is the end, which is that of the plane.
-fn scaled(starts: &[usize], shift: u32, end: usize) -> Vec<usize> {
+pub(super) fn scaled(starts: &[usize], shift: u32, end: usize) -> Vec<usize> {
     let mut starts: Vec<usize> = starts.iter().map(|at| (at * 4) >> shift).collect();
     if let Some(last) = starts.last_mut() {
         *last = end;

@@ -1,6 +1,6 @@
 //! Reads pictures and writes them as raw pixels or in another format.
 //!
-//! Usage: `decode <raw|png|jpeg|webp> <picture> <out>`
+//! Usage: `decode <raw|png|jpeg|webp|webp=quality> <picture> <out>`
 
 use std::process::ExitCode;
 
@@ -8,7 +8,7 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().collect();
     let [_, format, from, to] = &arguments[..] else {
-        eprintln!("usage: decode <raw|png|jpeg|webp> <picture> <out>");
+        eprintln!("usage: decode <raw|png|jpeg|webp|webp=quality> <picture> <out>");
         return ExitCode::FAILURE;
     };
     let data = std::fs::read(from).unwrap_or_default();
@@ -26,7 +26,10 @@ fn main() -> ExitCode {
     let out = match format.as_str() {
         "png" => image::write_png(first),
         "jpeg" => image::write_jpeg(first, 92),
-        "webp" => image::write_webp(first, None),
+        own if own.starts_with("webp") => {
+            let quality = own.strip_prefix("webp=").and_then(|own| own.parse().ok());
+            image::write_webp(first, quality)
+        }
         _ => {
             let frames = picture.frames.iter();
             frames

@@ -14,7 +14,7 @@ const STRIDE: usize = 36;
 
 /// Where contexts of levels start, by whether the transform is a square, tall
 /// or wide, and by row and column.
-const STARTS: [[[u8; 5]; 5]; 3] = [
+pub(super) const STARTS: [[[u8; 5]; 5]; 3] = [
     [
         [0, 1, 6, 6, 21],
         [1, 6, 6, 21, 21],

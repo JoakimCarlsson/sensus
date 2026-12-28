@@ -97,6 +97,7 @@ pub mod state;
 pub mod storage;
 pub mod storage_manager;
 pub mod streams;
+pub mod svg_length;
 pub mod table;
 pub mod task;
 pub mod text;
@@ -182,6 +183,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     custom::CLASSES,
     observer::CLASSES,
     shapes::CLASSES,
+    svg_length::CLASSES,
     sight::CLASSES,
     xpath::CLASSES,
     range::CLASSES,
@@ -218,6 +220,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     codecs::frame::CLASSES,
     codecs::picture::CLASSES,
     codecs::sound::CLASSES,
+    codecs::video_encoder::CLASSES,
     canvas::CLASSES,
     drawing::CLASSES,
     webgl::CLASSES,

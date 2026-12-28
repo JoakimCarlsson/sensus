@@ -168,7 +168,7 @@ impl<'a> Symbols<'a> {
 
 /// Makes the value that was read more likely.
 #[inline(always)]
-fn adapt<const L: usize>(chances: &mut Cdf<L>, value: usize) {
+pub(super) fn adapt<const L: usize>(chances: &mut Cdf<L>, value: usize) {
     let count = chances.0[L - 1];
     let base = if L > 4 { 5 } else { 4 };
     let rate = base + u32::from(count > 15) + u32::from(count > 31);

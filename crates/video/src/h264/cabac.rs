@@ -23,7 +23,7 @@ pub fn first_states(table: usize, quantizer: i32) -> States {
 
 /// The part of the range of the less probable bit, by twice the state's number
 /// and quarter of the range.
-static PARTS: [[u8; 4]; 128] = {
+pub(super) static PARTS: [[u8; 4]; 128] = {
     let mut parts = [[2; 4]; 128];
     let mut at = 0;
     while at < 126 {
@@ -34,7 +34,7 @@ static PARTS: [[u8; 4]; 128] = {
 };
 
 /// The states that follow, first on a probable and then on an improbable bit.
-static NEXT: [u8; 256] = {
+pub(super) static NEXT: [u8; 256] = {
     let mut next = [0; 256];
     let mut at = 0;
     while at < 128 {
@@ -349,6 +349,14 @@ impl Block {
     #[inline(always)]
     pub fn coded(self) -> usize {
         STARTS[self as usize].coded
+    }
+
+    /// Returns the first of the contexts that tell in frames whether a level is
+    /// there, whether it is the last and how large it is.
+    #[inline(always)]
+    pub(super) fn firsts(self) -> [usize; 3] {
+        let starts = &STARTS[self as usize];
+        [starts.present, starts.last, starts.sizes]
     }
 
     /// Returns the same kind of block of another plane that is coded like

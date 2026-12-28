@@ -15,9 +15,9 @@ use super::transform::{self, Sum};
 use crate::{Broken, Layout};
 
 /// The columns of the blocks of four by four, in the order they are written.
-const COLUMNS: [u8; 16] = [0, 1, 0, 1, 2, 3, 2, 3, 0, 1, 0, 1, 2, 3, 2, 3];
+pub(super) const COLUMNS: [u8; 16] = [0, 1, 0, 1, 2, 3, 2, 3, 0, 1, 0, 1, 2, 3, 2, 3];
 /// The rows of the blocks of four by four, in the order they are written.
-const ROWS: [u8; 16] = [0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 3, 3, 2, 2, 3, 3];
+pub(super) const ROWS: [u8; 16] = [0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 3, 3, 2, 2, 3, 3];
 /// Weights that leave levels as they are.
 const RAW: [i32; 16] = [16; 16];
 /// Weights that leave the levels of large blocks as they are.
@@ -40,7 +40,7 @@ enum Written {
 
 /// Returns whether the block to the right of and above one of four by four is
 /// there already, where both are in the same macroblock.
-fn is_before(x: usize, y: usize) -> bool {
+pub(super) fn is_before(x: usize, y: usize) -> bool {
     x & 1 == 0 || x == 1 && y == 2
 }
 
@@ -1277,7 +1277,7 @@ fn sum_of(mode: u8) -> Sum {
 
 /// Transforms and scales the averages of a colour. `scale` tells what averages
 /// are multiplied with for a quantizer.
-fn color_averages<const COUNT: usize>(
+pub(super) fn color_averages<const COUNT: usize>(
     averages: &mut [i32; COUNT],
     quantizer: usize,
     scale: impl Fn(usize) -> i32,

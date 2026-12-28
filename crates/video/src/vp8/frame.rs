@@ -12,7 +12,7 @@ use super::smooth::Field;
 
 /// The weights for sixteenths of the way to the next sample, of which only
 /// every second one is used.
-const FILTERS: [Weights; 16] = every_second([
+pub(super) const FILTERS: [Weights; 16] = every_second([
     [0, 0, 0, 128, 0, 0, 0, 0],
     [0, 0, -6, 123, 12, -1, 0, 0],
     [0, 2, -11, 108, 36, -8, 1, 0],
@@ -259,7 +259,13 @@ impl Blocks<'_, '_> {
                 let residue = has_any.then_some(&residue);
                 if info.reference > 0 {
                     let reference = self.references[usize::from(info.reference) - 1].as_ref()?;
-                    self.fetch(reference, (x, y), &info, &guess, fields, &mut room);
+                    let filters = if header.is_plain {
+                        &PLAIN_FILTERS
+                    } else {
+                        &FILTERS
+                    };
+                    let how = (filters, header.is_whole);
+                    fetch_block(reference, how, (x, y), (&info, &guess), fields, &mut room);
                     if let Some(residue) = residue {
                         add_bright(residue, &mut fields[0], (x, y));
                     }
@@ -283,76 +289,71 @@ impl Blocks<'_, '_> {
         }
         Some(())
     }
+}
 
-    /// Predicts a block from another picture.
-    fn fetch(
-        &self,
-        reference: &Reference<'_, u8>,
-        (x, y): (usize, usize),
-        info: &Info,
-        guess: &Guess,
-        fields: &mut [Field<'_>; 3],
-        room: &mut [u8],
-    ) {
-        let filters = if self.header.is_plain {
-            &PLAIN_FILTERS
-        } else {
-            &FILTERS
+/// Predicts a block from another picture with some filters. `is_whole` says that
+/// colour only comes from whole samples.
+pub(super) fn fetch_block(
+    reference: &Reference<'_, u8>,
+    (filters, is_whole): (&[Weights; 16], bool),
+    (x, y): (usize, usize),
+    (info, guess): (&Info, &Guess),
+    fields: &mut [Field<'_>; 3],
+    room: &mut [u8],
+) {
+    let mut fetch = |plane: usize, (x, y): (usize, usize), size: usize, (across, down)| {
+        let field = &mut fields[plane];
+        let to = Target {
+            at: y * field.stride + x,
+            samples: field.samples,
+            stride: field.stride,
         };
-        let mut fetch = |plane: usize, (x, y): (usize, usize), size: usize, (across, down)| {
-            let field = &mut fields[plane];
-            let to = Target {
-                at: y * field.stride + x,
-                samples: field.samples,
-                stride: field.stride,
-            };
-            let square = Square {
-                x,
-                y,
-                width: size,
-                height: size,
-            };
-            let halves = (plane > 0, plane > 0);
-            let vector = (across, down);
-            reference.predict(plane, halves, square, vector, filters, false, room, to);
+        let square = Square {
+            x,
+            y,
+            width: size,
+            height: size,
         };
-        let bright = |own: Vector| (own.x * 4, own.y * 4);
-        let tint = |own: Vector| {
-            let whole = if self.header.is_whole { !7 } else { !0 };
-            ((own.x & whole) * 2, (own.y & whole) * 2)
-        };
-        let (left, top) = (x * 16, y * 16);
-        if !info.is_small() {
-            fetch(0, (left, top), 16, bright(info.vector));
-            for plane in 1..3 {
-                fetch(plane, (x * 8, y * 8), 8, tint(info.vector));
-            }
-            return;
+        let halves = (plane > 0, plane > 0);
+        let vector = (across, down);
+        reference.predict(plane, halves, square, vector, filters, false, room, to);
+    };
+    let bright = |own: Vector| (own.x * 4, own.y * 4);
+    let tint = |own: Vector| {
+        let whole = if is_whole { !7 } else { !0 };
+        ((own.x & whole) * 2, (own.y & whole) * 2)
+    };
+    let (left, top) = (x * 16, y * 16);
+    if !info.is_small() {
+        fetch(0, (left, top), 16, bright(info.vector));
+        for plane in 1..3 {
+            fetch(plane, (x * 8, y * 8), 8, tint(info.vector));
         }
-        for at in 0..4 {
-            let (right, below) = (at % 2, at / 2);
-            let first = below * 8 + right * 2;
-            let own = [0, 1, 4, 5].map(|more| guess.vectors[first + more]);
-            let place = (left + right * 8, top + below * 8);
-            if guess.is_fine {
-                for (part, own) in own.iter().enumerate() {
-                    let place = (place.0 + part % 2 * 4, place.1 + part / 2 * 4);
-                    fetch(0, place, 4, bright(*own));
-                }
-            } else {
-                fetch(0, place, 8, bright(own[0]));
+        return;
+    }
+    for at in 0..4 {
+        let (right, below) = (at % 2, at / 2);
+        let first = below * 8 + right * 2;
+        let own = [0, 1, 4, 5].map(|more| guess.vectors[first + more]);
+        let place = (left + right * 8, top + below * 8);
+        if guess.is_fine {
+            for (part, own) in own.iter().enumerate() {
+                let place = (place.0 + part % 2 * 4, place.1 + part / 2 * 4);
+                fetch(0, place, 4, bright(*own));
             }
-            let mean = |get: fn(&Vector) -> i32| {
-                let sum: i32 = own.iter().map(get).sum();
-                (sum + if sum < 0 { -2 } else { 2 }) / 4
-            };
-            let own = tint(Vector {
-                y: mean(|own| own.y),
-                x: mean(|own| own.x),
-            });
-            for plane in 1..3 {
-                fetch(plane, (x * 8 + right * 4, y * 8 + below * 4), 4, own);
-            }
+        } else {
+            fetch(0, place, 8, bright(own[0]));
+        }
+        let mean = |get: fn(&Vector) -> i32| {
+            let sum: i32 = own.iter().map(get).sum();
+            (sum + if sum < 0 { -2 } else { 2 }) / 4
+        };
+        let own = tint(Vector {
+            y: mean(|own| own.y),
+            x: mean(|own| own.x),
+        });
+        for plane in 1..3 {
+            fetch(plane, (x * 8 + right * 4, y * 8 + below * 4), 4, own);
         }
     }
 }
@@ -383,29 +384,42 @@ fn guess_bright(
         }
         return;
     }
-    let four = |samples: &[u8], at: usize| std::array::from_fn(|near| samples[at + near]);
-    let from = y * 16 * stride + x * 16;
-    let corner: [u8; 4] = if y == 0 {
-        [ABOVE; 4]
-    } else if x + 1 == across {
-        [field.samples[from - stride + 15]; 4]
-    } else {
-        four(field.samples, from - stride + 16)
-    };
     for (at, mode) in guess.modes.iter().enumerate() {
-        let (right, below) = (at % 4 * 4, at / 4 * 4);
-        let place = from + below * stride + right;
-        let beyond = if right == 12 {
-            corner
-        } else if y == 0 && below == 0 {
-            [ABOVE; 4]
-        } else {
-            four(field.samples, place - stride + 4)
-        };
-        let own = (x * 16 + right, y * 16 + below);
+        let place = small_place(stride, (x, y), at);
+        let beyond = beyond(field, (x, y), across, at);
+        let own = (place % stride, place / stride);
         predict_small(field.samples, stride, own, *mode, beyond);
         if let Some(residue) = residue {
             residue.add(field, place, at);
+        }
+    }
+}
+
+/// Returns where a small block of the brightness of a block starts.
+pub(super) fn small_place(stride: usize, (x, y): (usize, usize), at: usize) -> usize {
+    (y * 16 + at / 4 * 4) * stride + x * 16 + at % 4 * 4
+}
+
+/// Returns the four samples above to the right of a small block. `across` is how
+/// many blocks there are in a row.
+pub(super) fn beyond(
+    field: &Field<'_>,
+    (x, y): (usize, usize),
+    across: usize,
+    at: usize,
+) -> [u8; 4] {
+    let stride = field.stride;
+    let four = |at: usize| std::array::from_fn(|near| field.samples[at + near]);
+    if y == 0 && (at < 4 || at % 4 == 3) {
+        [ABOVE; 4]
+    } else if at % 4 < 3 {
+        four(small_place(stride, (x, y), at) - stride + 4)
+    } else {
+        let above = small_place(stride, (x, y), 3) - stride;
+        if x + 1 == across {
+            [field.samples[above + 3]; 4]
+        } else {
+            four(above + 4)
         }
     }
 }

@@ -1,22 +1,17 @@
-//! Decodes and encodes beside the page, in the order in which they come.
+//! Decodes beside the page, in the order in which chunks come.
 
-use super::Note;
-use super::audio_encoder::{self, Made};
 use super::color::ColorSpace;
 use super::config::{Config, Side};
 use super::convert::{Format, Sample};
 use super::frame::Shot;
+use super::line::{Job, News, Outbox};
 use super::sound::Piece;
-use crate::shared::{Mailbox, lock};
 use audio::Sound;
 use media::{Codec, Sample as Stored};
-use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::Arc;
 use video::Frame;
 
-/// How many pictures or pieces of sound may wait for the page.
-const MOST_WAITING: usize = 8;
 /// How many durations of chunks are kept whose pictures did not come yet.
 const MOST_PENDING: usize = 256;
 
@@ -26,107 +21,8 @@ pub enum Work {
     Setup(Box<Config>),
     /// Decode a chunk that is shown at some time and for some duration.
     Chunk(Arc<[u8]>, i64, Option<u64>),
-    /// Get ready to encode sound.
-    Prepare(Box<audio_encoder::Config>),
-    /// Encode sound.
-    Sound(Piece),
     /// Hand over all that is left.
     Flush(u32),
-}
-
-/// What a decoder tells.
-pub enum News {
-    /// It begins with a chunk.
-    Taken,
-    /// There is a picture.
-    Picture(Box<Shot>),
-    /// There is sound.
-    Sound(Piece),
-    /// There is an encoded chunk.
-    Made(Box<Made>),
-    /// It handed over all that was left.
-    Flushed(u32),
-    /// It cannot go on, with the name and message of an error.
-    Failed(&'static str, Cow<'static, str>),
-    /// It is done with something it was to do.
-    Done,
-}
-
-/// What the page and the thread know both.
-#[derive(Default)]
-struct State {
-    /// What is to be done, with how often the decoder had been reset by then.
-    queue: VecDeque<(u32, Work)>,
-    /// How often it was reset.
-    epoch: u32,
-    /// How many results the page did not look at yet.
-    waiting: usize,
-    /// Whether nobody needs it anymore.
-    is_over: bool,
-}
-
-/// Where the page and the thread meet.
-#[derive(Default)]
-struct Meeting {
-    /// What both know.
-    state: Mutex<State>,
-    /// Wakes the thread.
-    wake: Condvar,
-}
-
-/// A decoder that works beside the page.
-pub struct Engine(Arc<Meeting>);
-
-impl Drop for Engine {
-    fn drop(&mut self) {
-        let mut state = lock(&self.0.state);
-        state.is_over = true;
-        state.queue.clear();
-        drop(state);
-        self.0.wake.notify_all();
-    }
-}
-
-impl Engine {
-    /// Starts one that tells what happens under a number. Returns nothing if the
-    /// system refuses.
-    pub fn start(mailbox: Arc<Mailbox>, number: u32, epoch: u32) -> Option<Engine> {
-        let meeting = Arc::new(Meeting::default());
-        lock(&meeting.state).epoch = epoch;
-        let worker = Worker {
-            meeting: Arc::clone(&meeting),
-            mailbox,
-            number,
-            epoch,
-            machine: None,
-            pending: VecDeque::new(),
-            clock: None,
-            skipped: 0,
-        };
-        let thread = std::thread::Builder::new().name("codec".to_owned());
-        thread.spawn(move || worker.run()).ok()?;
-        Some(Engine(meeting))
-    }
-
-    /// Gives it something to do.
-    pub fn send(&self, epoch: u32, work: Work) {
-        lock(&self.0.state).queue.push_back((epoch, work));
-        self.0.wake.notify_all();
-    }
-
-    /// Lets it forget what it was to do.
-    pub fn reset(&self, epoch: u32) {
-        lock(&self.0.state).epoch = epoch;
-        self.0.wake.notify_all();
-    }
-
-    /// Notes that the page looked at a result.
-    pub fn release(&self) {
-        let mut state = lock(&self.0.state);
-        state.waiting = state.waiting.saturating_sub(1);
-        drop(state);
-        self.0.wake.notify_all();
-    }
 }
 
 /// What decodes.
@@ -138,8 +34,6 @@ enum Machine {
     Audio(Box<dyn audio::Decode>, Format, usize),
     /// AAC whose setup is in every packet.
     Adts(Option<([u8; 2], Box<dyn audio::Decode>)>),
-    /// Sound that is to be encoded.
-    Encoder(Box<audio_encoder::Machine>),
     /// Samples as they are.
     Plain(Stored, u32, u32),
 }
@@ -148,7 +42,9 @@ enum Machine {
 struct Look {
     /// The shape they are shown in.
     aspect: Option<(u32, u32)>,
-    /// What their numbers mean.
+    /// The codec.
+    codec: Option<Codec>,
+    /// What their numbers mean, if all of that was told.
     color: Option<ColorSpace>,
     /// How they are turned.
     turn: super::frame::Turn,
@@ -192,6 +88,7 @@ impl Machine {
                     _ => return None,
                 };
                 let look = Look {
+                    codec: config.codec,
                     aspect,
                     color,
                     turn,
@@ -327,16 +224,9 @@ impl Clock {
     }
 }
 
-/// The thread.
-struct Worker {
-    /// Where it meets the page.
-    meeting: Arc<Meeting>,
-    /// Where it leaves notes.
-    mailbox: Arc<Mailbox>,
-    /// The number of the decoder.
-    number: u32,
-    /// How often the decoder had been reset when it was told what it does now.
-    epoch: u32,
+/// What the thread of a decoder does.
+#[derive(Default)]
+pub struct Decoding {
     /// What decodes, unless it failed.
     machine: Option<Machine>,
     /// The times and durations of chunks whose pictures did not come yet.
@@ -347,129 +237,57 @@ struct Worker {
     skipped: usize,
 }
 
-impl Worker {
-    /// Works until nobody needs it anymore.
-    fn run(mut self) {
-        while let Some((epoch, work)) = self.next() {
-            let is_old = lock(&self.meeting.state).epoch != epoch;
-            if epoch != self.epoch {
-                (self.epoch, self.machine) = (epoch, None);
-            }
-            if !is_old {
-                self.follow(work);
-            }
-            self.tell(News::Done);
-        }
+impl Job for Decoding {
+    type Work = Work;
+
+    fn forget(&mut self) {
+        self.machine = None;
     }
 
-    /// Waits for something to do. Returns nothing at the end.
-    fn next(&self) -> Option<(u32, Work)> {
-        let mut state = lock(&self.meeting.state);
-        loop {
-            if state.is_over {
-                return None;
-            }
-            if let Some(next) = state.queue.pop_front() {
-                return Some(next);
-            }
-            let waited = self.meeting.wake.wait(state);
-            state = waited.unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-
-    /// Tells the page something.
-    fn tell(&self, news: News) {
-        let note = Note {
-            number: self.number,
-            epoch: self.epoch,
-            news,
-        };
-        self.mailbox.put(crate::shared::Note::Codec(Box::new(note)));
-    }
-
-    /// Hands a result to the page once there is room, unless nobody wants it.
-    fn hand(&self, news: News) {
-        let mut state = lock(&self.meeting.state);
-        while state.waiting >= MOST_WAITING && !state.is_over && state.epoch == self.epoch {
-            let waited = self.meeting.wake.wait(state);
-            state = waited.unwrap_or_else(PoisonError::into_inner);
-        }
-        if state.is_over || state.epoch != self.epoch {
-            return;
-        }
-        state.waiting += 1;
-        drop(state);
-        self.tell(news);
-    }
-
-    /// Does something.
-    fn follow(&mut self, work: Work) {
+    fn follow(&mut self, work: Work, out: &Outbox<Work>) {
         match work {
             Work::Setup(config) => {
-                self.finish();
+                self.finish(out);
                 self.pending.clear();
                 (self.clock, self.skipped) = (None, 0);
                 self.machine = match config.refusal {
                     Some(message) => {
-                        self.tell(News::Failed("NotSupportedError", message.into()));
+                        out.tell(News::Failed("NotSupportedError", message.into()));
                         return;
                     }
                     None => Machine::new(&config),
                 };
                 if self.machine.is_none() {
                     let message = super::config::UNSUPPORTED;
-                    self.tell(News::Failed("NotSupportedError", message.into()));
+                    out.tell(News::Failed("NotSupportedError", message.into()));
                 }
             }
             Work::Chunk(bytes, time, duration) => {
                 if self.machine.is_none() {
                     return;
                 }
-                self.tell(News::Taken);
-                if !self.decode(&bytes, time, duration) {
+                out.tell(News::Taken);
+                if !self.decode(&bytes, time, duration, out) {
                     self.machine = None;
-                    self.tell(News::Failed("EncodingError", "Decoding error.".into()));
-                }
-            }
-            Work::Prepare(config) => {
-                self.finish();
-                self.machine = match audio_encoder::Machine::new(*config) {
-                    Ok(machine) => Some(Machine::Encoder(Box::new(machine))),
-                    Err(message) => {
-                        self.tell(News::Failed("NotSupportedError", message.into()));
-                        None
-                    }
-                };
-            }
-            Work::Sound(piece) => {
-                let Some(Machine::Encoder(machine)) = &mut self.machine else {
-                    return;
-                };
-                let made = machine.encode(&piece);
-                self.tell(News::Taken);
-                match made {
-                    Some(made) => self.give(made),
-                    None => {
-                        self.machine = None;
-                        let message = "Input audio buffer is incompatible with codec parameters";
-                        self.tell(News::Failed("EncodingError", message.into()));
-                    }
+                    out.tell(News::Failed("EncodingError", "Decoding error.".into()));
                 }
             }
             Work::Flush(number) => {
                 if self.machine.is_none() {
                     return;
                 }
-                self.finish();
+                self.finish(out);
                 (self.clock, self.skipped) = (None, 0);
-                self.tell(News::Flushed(number));
+                out.tell(News::Flushed(number));
             }
         }
     }
+}
 
+impl Decoding {
     /// Hands over the pictures that wait for others, and forgets what was
     /// decoded.
-    fn finish(&mut self) {
+    fn finish(&mut self, out: &Outbox<Work>) {
         let mut frames = Vec::new();
         match &mut self.machine {
             Some(Machine::Video(decoder, _)) => {
@@ -479,42 +297,31 @@ impl Worker {
             Some(Machine::Audio(decoder, ..) | Machine::Adts(Some((_, decoder)))) => {
                 decoder.reset();
             }
-            Some(Machine::Encoder(machine)) => {
-                let made = machine.finish();
-                self.give(made);
-            }
             _ => {}
         }
-        self.show(frames);
-    }
-
-    /// Hands over encoded chunks.
-    fn give(&self, made: Vec<Made>) {
-        for own in made {
-            self.hand(News::Made(Box::new(own)));
-        }
+        self.show(frames, out);
     }
 
     /// Hands over pictures.
-    fn show(&mut self, frames: Vec<Arc<Frame>>) {
+    fn show(&mut self, frames: Vec<Arc<Frame>>, out: &Outbox<Work>) {
         for frame in frames {
             let own = self.pending.iter().position(|own| own.0 == frame.time);
             let duration = own.and_then(|at| self.pending.remove(at)?.1);
             let Some(Machine::Video(_, look)) = &self.machine else {
                 return;
             };
-            let color = look.color.unwrap_or(ColorSpace::of(frame.meaning));
+            let color = ColorSpace::chosen(look.codec, look.color, frame.meaning);
             let store = super::store::shared(&frame);
             let mut shot = Shot::new(store, color, frame.time, duration).turned(look.turn);
             if let Some(aspect) = look.aspect {
                 shot = shot.shaped(aspect);
             }
-            self.hand(News::Picture(Box::new(shot)));
+            out.hand(News::Picture(Box::new(shot)));
         }
     }
 
     /// Hands over sound, which follows at once what came before.
-    fn play(&mut self, mut piece: Piece, time: i64) {
+    fn play(&mut self, mut piece: Piece, time: i64, out: &Outbox<Work>) {
         if piece.count == 0 {
             return;
         }
@@ -527,15 +334,21 @@ impl Worker {
         piece.time = clock.now();
         clock.count += u64::from(piece.count);
         self.clock = Some(clock);
-        self.hand(News::Sound(piece));
+        out.hand(News::Sound(piece));
     }
 
     /// Decodes a chunk. Reports whether that worked.
-    fn decode(&mut self, bytes: &[u8], time: i64, duration: Option<u64>) -> bool {
+    fn decode(
+        &mut self,
+        bytes: &[u8],
+        time: i64,
+        duration: Option<u64>,
+        out: &Outbox<Work>,
+    ) -> bool {
         let mut frames = Vec::new();
         let mut sound = Sound::default();
         let (is_good, format) = match &mut self.machine {
-            None | Some(Machine::Encoder(_)) => return false,
+            None => return false,
             Some(Machine::Video(decoder, _)) => {
                 self.pending.push_back((time, duration));
                 if self.pending.len() > MOST_PENDING {
@@ -545,13 +358,13 @@ impl Worker {
                     && decoder.decode(bytes, time, &mut frames).is_ok()
                     && !decoder.was_damaged();
                 if is_good {
-                    self.show(frames);
+                    self.show(frames, out);
                 }
                 return is_good;
             }
             Some(Machine::Plain(sample, rate, channels)) => {
                 let piece = plain(*sample, *rate, *channels, bytes, time);
-                return piece.map(|piece| self.play(piece, time)).is_some();
+                return piece.map(|piece| self.play(piece, time, out)).is_some();
             }
             Some(Machine::Adts(known)) => {
                 let Some((setup, body)) = media::adts(bytes) else {
@@ -582,7 +395,7 @@ impl Worker {
             }
         };
         if is_good {
-            self.play(stored(&sound, format, time), time);
+            self.play(stored(&sound, format, time), time, out);
         }
         is_good
     }

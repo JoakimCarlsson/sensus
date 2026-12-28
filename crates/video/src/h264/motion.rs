@@ -8,7 +8,7 @@ use super::wide::{fetch, wide};
 use crate::{Broken, Layout};
 
 /// The order in which the blocks of four by four are written, by place.
-const WRITTEN: [u8; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15];
+pub(super) const WRITTEN: [u8; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15];
 
 /// How macroblocks of B slices are cut and which lists their two parts use: 1
 /// for the first, 2 for the second and 3 for both.
@@ -1131,7 +1131,7 @@ impl<P: Pixel> Slice<'_, P> {
 
 /// Returns the motion that is expected from three blocks.
 #[inline(always)]
-fn middle(mut beside: [Moved; 3], index: i8) -> Motion {
+pub(super) fn middle(mut beside: [Moved; 3], index: i8) -> Motion {
     if beside[1].0 == -2 && beside[2].0 == -2 && beside[0].0 != -2 {
         return beside[0].1;
     }

@@ -8,7 +8,7 @@ use super::modes::Block;
 use super::paint::{Spot, Step};
 use super::shape::Shape;
 use super::tables;
-use super::tile::{Palette, Tile};
+use super::tile::{Palette, Side, Tile};
 use super::transform::Transform;
 use crate::Broken;
 
@@ -56,6 +56,59 @@ fn choice(shape: Shape, is_inter: bool, has_few: bool) -> Option<usize> {
         (_, 2, _) => Some(1),
         _ => Some(0),
     }
+}
+
+/// Returns the contexts of whether a transform has coefficients and of the
+/// sign of the first one, given what is known above and to the left, the plane,
+/// the row and column in it, the columns and rows of the transform inside the
+/// frame, its size and that of the block.
+pub(super) fn contexts(
+    (above_side, left_side): (&Side, &Side),
+    plane: usize,
+    (row, column): (usize, usize),
+    (real_columns, real_rows): (usize, usize),
+    (shape, block): (Shape, Shape),
+) -> (usize, usize) {
+    let columns = column..column + real_columns;
+    let rows = row..row + real_rows;
+    let above = &above_side.levels[plane][columns.clone()];
+    let left = &left_side.levels[plane][rows.clone()];
+    let above_signs = &above_side.signs[plane][columns];
+    let left_signs = &left_side.signs[plane][rows];
+    let context = if plane == 0 {
+        let most = |own: &[u8]| own.iter().copied().max().unwrap_or_default();
+        let (above, left) = (most(above), most(left));
+        let (least, most) = (above.min(left), above.max(left));
+        match (least, most) {
+            _ if shape == block => 0,
+            (_, 0) => 1,
+            (0, _) => 2 + usize::from(most > 3),
+            (_, ..=3) => 4,
+            (..=3, _) => 5,
+            _ => 6,
+        }
+    } else {
+        let has = |levels: &[u8], signs: &[u8]| {
+            usize::from(levels.iter().chain(signs).any(|own| *own != 0))
+        };
+        let powers = |shape: Shape| shape.across + shape.down;
+        let is_part = powers(block) > powers(shape);
+        7 + has(above, above_signs) + has(left, left_signs) + 3 * usize::from(is_part)
+    };
+    let signs = above_signs.iter().chain(left_signs);
+    let sum: i32 = signs
+        .map(|own| match own {
+            0 => 0,
+            1 => -1,
+            _ => 1,
+        })
+        .sum();
+    let sign_context = match sum {
+        ..0 => 1,
+        0 => 0,
+        _ => 2,
+    };
+    (context, sign_context)
 }
 
 impl Tile<'_> {
@@ -470,45 +523,13 @@ impl Tile<'_> {
         let row = y & (31 >> plane.shifts.1);
         let real_columns = shape.columns().min(plane.limits[0] / 4 - x);
         let real_rows = shape.rows().min(plane.limits[1] / 4 - y);
-        let columns = column..column + real_columns;
-        let rows = row..row + real_rows;
-        let above = &self.above.levels[plane.index][columns.clone()];
-        let left = &self.left.levels[plane.index][rows.clone()];
-        let above_signs = &self.above.signs[plane.index][columns];
-        let left_signs = &self.left.signs[plane.index][rows];
-        let context = if which == 0 {
-            let most = |own: &[u8]| own.iter().copied().max().unwrap_or_default();
-            let (above, left) = (most(above), most(left));
-            let (least, most) = (above.min(left), above.max(left));
-            match (least, most) {
-                _ if shape == plane.shape => 0,
-                (_, 0) => 1,
-                (0, _) => 2 + usize::from(most > 3),
-                (_, ..=3) => 4,
-                (..=3, _) => 5,
-                _ => 6,
-            }
-        } else {
-            let has = |levels: &[u8], signs: &[u8]| {
-                usize::from(levels.iter().chain(signs).any(|own| *own != 0))
-            };
-            let powers = |shape: Shape| shape.across + shape.down;
-            let is_part = powers(plane.shape) > powers(shape);
-            7 + has(above, above_signs) + has(left, left_signs) + 3 * usize::from(is_part)
-        };
-        let signs = above_signs.iter().chain(left_signs);
-        let sum: i32 = signs
-            .map(|own| match own {
-                0 => 0,
-                1 => -1,
-                _ => 1,
-            })
-            .sum();
-        let sign_context = match sum {
-            ..0 => 1,
-            0 => 0,
-            _ => 2,
-        };
+        let (context, sign_context) = contexts(
+            (&self.above, &self.left),
+            plane.index,
+            (row, column),
+            (real_columns, real_rows),
+            (shape, plane.shape),
+        );
         let size = coef::size_context(shape);
         let (symbols, chances) = self.chances();
         let is_empty = symbols.flag(&mut chances.coefficients.is_empty[size][context]);

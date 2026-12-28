@@ -2,16 +2,24 @@
 
 pub(crate) mod bits;
 pub mod blocks;
+mod choose;
+mod encoder;
+mod forward;
 mod frame;
 mod header;
 mod modes;
 pub(crate) mod motion;
 pub(crate) mod pool;
+mod put;
 pub(crate) mod reference;
 pub(crate) mod row;
 pub(crate) mod sample;
 mod smooth;
 pub mod tables;
+mod tokens;
+pub(crate) mod writer;
+
+pub use encoder::Encoder;
 
 use crate::{Broken, Decode, Frame, Layout, Meaning};
 use bits::Bits;

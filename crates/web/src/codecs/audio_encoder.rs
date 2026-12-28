@@ -1,15 +1,16 @@
 //! `AudioEncoder`: what programs ask of it, and encoding beside the page.
 
 use super::chunk::Chunk;
-use super::decoder::{self, decoder};
-use super::engine::Work;
 use super::fail_type;
+use super::line::{self, Job, Line, Member, News, Outbox, State, of};
 use super::sound::{Piece, RATES, SoundData};
 use crate::bind::{Class, NEW, call};
+use crate::idl::Interface;
 use crate::object::data;
 use crate::web::Web;
 use audio::opus::encode::{Purpose, Settings, Signal};
 use audio::opus::pieces::{Packet, Pieces};
+use gc::{Marker, Trace};
 use js::object::Obj;
 use js::value::{Result, Value};
 
@@ -26,6 +27,107 @@ const MOST_BITS: u64 = i32::MAX as u64;
 const DURATIONS: (u64, u64) = (2500, 120_000);
 /// The rates decoders of Opus can have.
 const OPUS_RATES: [u32; 5] = [8000, 12000, 16000, 24000, 48000];
+
+/// Something an encoder is to do.
+pub enum Work {
+    /// Get ready for sound.
+    Prepare(Box<Config>),
+    /// Encode sound.
+    Sound(Piece),
+    /// Hand over all that is left.
+    Flush(u32),
+}
+
+/// The data of an `AudioEncoder`.
+pub struct AudioEncoder(Line<Work>);
+
+unsafe impl Trace for AudioEncoder {
+    fn trace(&self, marker: &mut Marker) {
+        self.0.trace(marker);
+    }
+}
+
+impl Member for AudioEncoder {
+    type Job = Encoding;
+
+    fn line(&self) -> &Line<Work> {
+        &self.0
+    }
+
+    fn job() -> Encoding {
+        Encoding::default()
+    }
+
+    fn take(&self, web: &Web, news: News) {
+        if let News::Made(made) = news {
+            web.invoke(self.0.output, Value::UNDEFINED, &made.to_arguments(web));
+        }
+    }
+}
+
+/// What the thread of an encoder does.
+#[derive(Default)]
+pub struct Encoding(Option<Machine>);
+
+impl Encoding {
+    /// Hands over what is left.
+    fn finish(&mut self, out: &Outbox<Work>) {
+        if let Some(machine) = &mut self.0 {
+            give(machine.finish(), out);
+        }
+    }
+}
+
+/// Hands over chunks.
+fn give(made: Vec<Made>, out: &Outbox<Work>) {
+    for own in made {
+        out.hand(News::Made(Box::new(own)));
+    }
+}
+
+impl Job for Encoding {
+    type Work = Work;
+
+    fn forget(&mut self) {
+        self.0 = None;
+    }
+
+    fn follow(&mut self, work: Work, out: &Outbox<Work>) {
+        match work {
+            Work::Prepare(config) => {
+                self.finish(out);
+                self.0 = match Machine::new(*config) {
+                    Ok(machine) => Some(machine),
+                    Err(message) => {
+                        out.tell(News::Failed("NotSupportedError", message.into()));
+                        None
+                    }
+                };
+            }
+            Work::Sound(piece) => {
+                let Some(machine) = &mut self.0 else {
+                    return;
+                };
+                let made = machine.encode(&piece);
+                out.tell(News::Taken);
+                match made {
+                    Some(made) => give(made, out),
+                    None => {
+                        self.0 = None;
+                        let message = "Input audio buffer is incompatible with codec parameters";
+                        out.tell(News::Failed("EncodingError", message.into()));
+                    }
+                }
+            }
+            Work::Flush(number) => {
+                if self.0.is_some() {
+                    self.finish(out);
+                    out.tell(News::Flushed(number));
+                }
+            }
+        }
+    }
+}
 
 /// How sound is to be encoded.
 #[derive(Clone, Debug)]
@@ -215,23 +317,42 @@ fn is_supported(web: &Web, _: Obj, args: &[Value]) -> Result {
     Ok(answer.into())
 }
 
+/// Makes an `AudioEncoder` for a program.
+fn construct(web: &Web, proto: Obj, args: &[Value]) -> Result {
+    let made = AudioEncoder(Line::new(web, args[0]));
+    let interface = Interface::named("AudioEncoder");
+    Ok(web.new_platform_with(proto, interface, made).into())
+}
+
 /// Tells an encoder how sound is to be encoded.
 fn configure(web: &Web, this: Obj, args: &[Value]) -> Result {
     let config = read(web, args[0])?;
-    decoder(&this).configure(web, this, Work::Prepare(Box::new(config)))
+    let line = of::<AudioEncoder>(&this).line();
+    line.check(web, "configure", false)?;
+    line.state.set(State::Configured);
+    line::send::<AudioEncoder>(web, this, Work::Prepare(Box::new(config)));
+    Ok(Value::UNDEFINED)
 }
 
 /// Gives an encoder sound.
 fn encode(web: &Web, this: Obj, args: &[Value]) -> Result {
-    let own = decoder(&this);
-    own.check(web, "encode", true)?;
+    let line = of::<AudioEncoder>(&this).line();
+    line.check(web, "encode", true)?;
     let object = args[0].as_object().expect("it was converted");
     let sound = data::<SoundData>(&object).expect("it was converted");
     let Some(piece) = sound.piece() else {
         return Err(fail_type(web, "Cannot encode closed input."));
     };
-    own.give(web, this, Work::Sound(piece));
+    line.waiting.set(line.waiting.get() + 1);
+    line::send::<AudioEncoder>(web, this, Work::Sound(piece));
     Ok(Value::UNDEFINED)
+}
+
+/// Lets an encoder hand over all it was given, and returns a promise for that.
+fn flush(web: &Web, this: Obj, _: &[Value]) -> Result {
+    let line = of::<AudioEncoder>(&this).line();
+    line.check(web, "flush", true)?;
+    Ok(line::flush::<AudioEncoder>(web, this, Work::Flush))
 }
 
 /// What a decoder has to know about encoded sound.
@@ -287,7 +408,7 @@ impl Made {
 }
 
 /// Encodes beside the page.
-pub struct Machine {
+struct Machine {
     /// How sound is encoded.
     settings: Settings,
     /// What encodes.
@@ -304,7 +425,7 @@ impl Machine {
     /// # Errors
     ///
     /// Fails with a message if the configuration is not supported.
-    pub fn new(config: Config) -> std::result::Result<Machine, String> {
+    fn new(config: Config) -> std::result::Result<Machine, String> {
         let settings = config.settings?;
         Ok(Machine {
             settings,
@@ -316,7 +437,7 @@ impl Machine {
 
     /// Encodes sound. Returns nothing if it does not have the rate and channels
     /// that were agreed on.
-    pub fn encode(&mut self, piece: &Piece) -> Option<Vec<Made>> {
+    fn encode(&mut self, piece: &Piece) -> Option<Vec<Made>> {
         let is_ours =
             piece.rate == self.settings.rate && piece.channels as usize == self.settings.channels;
         if !is_ours {
@@ -329,7 +450,7 @@ impl Machine {
     }
 
     /// Encodes what is left.
-    pub fn finish(&mut self) -> Vec<Made> {
+    fn finish(&mut self) -> Vec<Made> {
         let mut packets = Vec::new();
         self.pieces.finish(&mut packets);
         let made = self.told(packets);
@@ -351,16 +472,18 @@ impl Machine {
     }
 }
 
-/// The members that decoders do not have.
+/// The members.
 pub const CLASSES: &[Class] = &[(
     "AudioEncoder",
     &[
-        call(NEW, |web, proto, args| {
-            decoder::construct(web, proto, args, "AudioEncoder")
-        }),
+        call(NEW, construct),
         call("isConfigSupported", is_supported),
-        call("encodeQueueSize", decoder::waiting),
+        call("state", line::state::<AudioEncoder>),
+        call("encodeQueueSize", line::queue_size::<AudioEncoder>),
         call("configure", configure),
         call("encode", encode),
+        call("flush", flush),
+        call("reset", line::reset::<AudioEncoder>),
+        call("close", line::close::<AudioEncoder>),
     ],
 )];

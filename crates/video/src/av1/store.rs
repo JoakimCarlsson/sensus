@@ -1,7 +1,7 @@
 //! Frames that are kept for others to be predicted from.
 
 use super::cdf::Chances;
-use super::header::{FilterDeltas, Grain, Kind, Size};
+use super::header::{FilterDeltas, Grain, Header, Kind, Sequence, Size};
 use crate::crew::{Later, Shelf};
 use crate::{Broken, Layout};
 use std::sync::Arc;
@@ -125,6 +125,30 @@ pub(super) struct Stored {
 }
 
 impl Stored {
+    /// Collects what the headers say of a frame, whose tiles and samples follow.
+    pub fn new(
+        sequence: &Sequence,
+        header: &Header,
+        read: Arc<Later<Result<Read, Broken>>>,
+        picture: Arc<Later<Picture>>,
+    ) -> Stored {
+        Stored {
+            size: header.size,
+            depth: sequence.depth,
+            layout: sequence.layout,
+            kind: header.kind,
+            is_showable: header.is_showable,
+            order: header.order,
+            orders: header.orders,
+            warps: header.warps,
+            filter_deltas: header.loop_filter.deltas,
+            features: header.segments.features,
+            grain: header.grain,
+            read,
+            picture,
+        }
+    }
+
     /// Waits until its tiles are read and returns what they say.
     ///
     /// # Errors

@@ -116,13 +116,13 @@ impl Block {
     }
 
     /// Counts for how many of them something is the case.
-    fn count(&self, is_so: impl Fn(&Cell) -> bool) -> usize {
+    pub fn count(&self, is_so: impl Fn(&Cell) -> bool) -> usize {
         self.near().filter(|own| is_so(own)).count()
     }
 
     /// Returns which of two groups of references is used more often around
     /// the block: 0 if it is the second, 1 if both are the same and else 2.
-    fn compare(&self, one: &[usize], other: &[usize]) -> usize {
+    pub fn compare(&self, one: &[usize], other: &[usize]) -> usize {
         let count = |group: &[usize]| -> usize {
             let all = self.near().flat_map(|own| own.references);
             all.filter(|own| *own > ITSELF && group.contains(&(*own as usize)))
@@ -137,7 +137,7 @@ impl Block {
 }
 
 /// Returns the group of a size for some chances.
-fn size_group(shape: Shape) -> usize {
+pub(super) fn size_group(shape: Shape) -> usize {
     usize::from(shape.least().min(3))
 }
 
@@ -149,6 +149,30 @@ fn is_backward(reference: i8) -> bool {
 /// Reports whether a block is predicted from the frame itself.
 fn is_intra(cell: &Cell) -> bool {
     cell.references[0] <= ITSELF
+}
+
+/// Returns the context a neighbour gives for the way a block of a key frame is
+/// predicted from its edges.
+pub(super) fn mode_context(cell: Option<Cell>) -> usize {
+    const CONTEXTS: [u8; 13] = [0, 1, 2, 3, 4, 4, 4, 4, 3, 0, 1, 2, 0];
+    let mode = cell.map_or(MEAN, |own| own.mode);
+    CONTEXTS
+        .get(usize::from(mode))
+        .map_or(0, |own| usize::from(*own))
+}
+
+/// Returns the context of whether a block is predicted from other frames,
+/// given the blocks above and to the left.
+pub(super) fn inter_context(above: &Option<Cell>, left: &Option<Cell>) -> usize {
+    match (above, left) {
+        (Some(above), Some(left)) => match (is_intra(above), is_intra(left)) {
+            (true, true) => 3,
+            (false, false) => 0,
+            _ => 1,
+        },
+        (Some(one), None) | (None, Some(one)) => 2 * usize::from(is_intra(one)),
+        _ => 0,
+    }
 }
 
 /// Undoes that a number below `count` was coded by how far it is from
@@ -418,13 +442,7 @@ impl Tile<'_> {
     fn read_intra(&mut self, own: &mut Block) {
         let header = self.frame.header;
         let shape = own.shape();
-        let [above, left] = [own.above, own.left].map(|cell| {
-            const CONTEXTS: [u8; 13] = [0, 1, 2, 3, 4, 4, 4, 4, 3, 0, 1, 2, 0];
-            let mode = cell.map_or(MEAN, |own| own.mode);
-            CONTEXTS
-                .get(usize::from(mode))
-                .map_or(0, |own| usize::from(*own))
-        });
+        let [above, left] = [own.above, own.left].map(mode_context);
         let is_key = header.is_intra();
         let can_follow = if own.is_lossless {
             shape.halved(self.frame.sequence.layout.shifts()) == Shape::SMALLEST
@@ -662,15 +680,7 @@ impl Tile<'_> {
         } else if header.feature(segment, SEGMENT_GLOBAL).is_some() {
             true
         } else {
-            let context = match (&own.above, &own.left) {
-                (Some(above), Some(left)) => match (is_intra(above), is_intra(left)) {
-                    (true, true) => 3,
-                    (false, false) => 0,
-                    _ => 1,
-                },
-                (Some(one), None) | (None, Some(one)) => 2 * usize::from(is_intra(one)),
-                _ => 0,
-            };
+            let context = inter_context(&own.above, &own.left);
             let (symbols, chances) = self.chances();
             symbols.flag(&mut chances.modes.is_inter[context])
         };

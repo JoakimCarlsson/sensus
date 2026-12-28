@@ -144,7 +144,7 @@ pub const fn small_kind(place: usize) -> usize {
 
 /// Returns which of the [`WIDE_STEPS`] a place in a block of eight by eight
 /// has.
-fn wide_kind(place: usize) -> usize {
+pub const fn wide_kind(place: usize) -> usize {
     match (place / 8 % 4, place % 4) {
         (0, 0) => 0,
         (1 | 3, 1 | 3) => 1,

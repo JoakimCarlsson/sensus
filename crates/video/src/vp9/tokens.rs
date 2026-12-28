@@ -10,13 +10,13 @@ use crate::vp8::bits::Bits;
 #[derive(Clone, Copy)]
 pub(super) struct Place {
     /// The place itself.
-    at: u16,
+    pub(super) at: u16,
     /// The places before it that tell how large it is likely to be.
-    near: [u16; 2],
+    pub(super) near: [u16; 2],
     /// Which chances it has.
-    band: u8,
+    pub(super) band: u8,
     /// Beyond which row and column there is nothing up to here.
-    reach: u8,
+    pub(super) reach: u8,
 }
 
 /// Returns the places of coefficients in the order they are written.
@@ -112,7 +112,7 @@ pub(super) fn places_of(size: usize, kind: u8) -> &'static [Place] {
 }
 
 /// The chances of large tokens by that of one that is not one.
-static LARGE: [[u8; 8]; 256] = {
+pub(super) static LARGE: [[u8; 8]; 256] = {
     let mut out = [[0; 8]; 256];
     let mut chance = 1;
     while chance < 256 {
@@ -133,7 +133,7 @@ static LARGE: [[u8; 8]; 256] = {
 };
 
 /// The least value and the chances of the bits of the largest tokens.
-const TAILS: [(i32, &[u8]); 6] = [
+pub(super) const TAILS: [(i32, &[u8]); 6] = [
     (5, &[159]),
     (7, &[165, 145]),
     (11, &[173, 148, 140]),

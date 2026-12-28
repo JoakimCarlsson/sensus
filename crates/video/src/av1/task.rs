@@ -24,9 +24,9 @@ const MOST_KEPT: u16 = (1 << 12) - 1;
 #[derive(Default)]
 pub(super) struct Notes {
     /// What is known about blocks.
-    cells: Vec<Cell>,
+    pub cells: Vec<Cell>,
     /// The strengths of the directional filter.
-    strengths: Vec<i8>,
+    pub strengths: Vec<i8>,
     /// What has to be done to the pixels of tiles.
     paintings: Vec<Painting>,
     /// The filters of the units of all planes.
@@ -56,7 +56,7 @@ pub(super) struct Task {
 }
 
 /// Splits what is written into the parts of all tiles.
-fn split<'a>(
+pub(super) fn split<'a>(
     frame: &block::Frame,
     cells: &'a mut [Cell],
     strengths: &'a mut [i8],
@@ -119,7 +119,7 @@ fn kept_motion(frame: &block::Frame, cells: &[Cell]) -> Vec<Kept> {
 impl Task {
     /// Collects what holds for all blocks of the frame, except for what only one
     /// of both steps needs.
-    fn frame(&self) -> block::Frame<'_> {
+    pub fn frame(&self) -> block::Frame<'_> {
         let (sequence, header) = (&*self.sequence, &*self.header);
         let orders = header.orders;
         block::Frame {
@@ -185,12 +185,7 @@ impl Task {
             Some((_, read)) => read.chances.clone(),
             None => Arc::from(Chances::first(header.quantizers.base)),
         };
-        let count = frame.columns * frame.rows;
-        let mut notes = self.notes.take(|_| true).unwrap_or_default();
-        notes.cells.resize(count, Cell::default());
-        let blocks = frame.columns.div_ceil(16) * frame.rows.div_ceil(16);
-        notes.strengths.clear();
-        notes.strengths.resize(blocks, -1);
+        let mut notes = self.room(frame);
         let parts = split(frame, &mut notes.cells, &mut notes.strengths);
         let done = self.read_tiles(frame, parts, &chances, &mut notes.paintings)?;
         notes.units = count_units(frame);
@@ -211,18 +206,36 @@ impl Task {
             }
             None => chances,
         };
-        let segments = if header.segments.is_on && !header.segments.has_map {
+        let read = Task::known(frame, &notes, chances);
+        Ok((notes, read))
+    }
+
+    /// Makes room for what is known about the blocks of a frame.
+    pub fn room(&self, frame: &block::Frame) -> Notes {
+        let mut notes = self.notes.take(|_| true).unwrap_or_default();
+        notes
+            .cells
+            .resize(frame.columns * frame.rows, Cell::default());
+        let blocks = frame.columns.div_ceil(16) * frame.rows.div_ceil(16);
+        notes.strengths.clear();
+        notes.strengths.resize(blocks, -1);
+        notes
+    }
+
+    /// Returns what other frames may need once all blocks are known.
+    pub fn known(frame: &block::Frame, notes: &Notes, chances: Arc<Chances>) -> Read {
+        let segments = &frame.header.segments;
+        let segments = if segments.is_on && !segments.has_map {
             let old = frame.segments.clone();
-            old.unwrap_or_else(|| Arc::new(vec![0; count]))
+            old.unwrap_or_else(|| Arc::new(vec![0; notes.cells.len()]))
         } else {
             Arc::new(notes.cells.iter().map(|cell| cell.segment).collect())
         };
-        let read = Read {
+        Read {
             chances,
             motion: kept_motion(frame, &notes.cells),
             segments,
-        };
-        Ok((notes, read))
+        }
     }
 
     /// Reads the tiles of a frame. Takes the room for paintings, which are in
@@ -266,12 +279,7 @@ impl Task {
     /// Computes the pixels of the frame. Returns nothing if a frame it needs is
     /// broken.
     pub fn paint(&self, notes: Notes) -> Option<Picture> {
-        let mut frame = self.frame();
-        for (own, reference) in frame.pictures.iter_mut().zip(&self.references) {
-            if let Some(reference) = reference {
-                *own = Some(reference.stored.picture.wait()?);
-            }
-        }
+        let frame = self.painted()?;
         let layout = self.sequence.layout;
         let (width, height) = (frame.columns * 4, frame.rows * 4);
         let mut picture = Picture::new(width, height, layout, &self.pictures);
@@ -280,13 +288,31 @@ impl Task {
         }
         let (paintings, cells) = (&notes.paintings, &notes.cells);
         paint::run(&frame, paintings, cells, &mut picture, self.threads);
-        let picture = self.filter(&frame, picture, &notes);
+        Some(self.filter(&frame, picture, notes))
+    }
+
+    /// Collects what holds for all blocks of the frame, with the samples of the
+    /// references. Returns nothing if one of them is broken.
+    pub fn painted(&self) -> Option<block::Frame<'_>> {
+        let mut frame = self.frame();
+        for (own, reference) in frame.pictures.iter_mut().zip(&self.references) {
+            if let Some(reference) = reference {
+                *own = Some(reference.stored.picture.wait()?);
+            }
+        }
+        Some(frame)
+    }
+
+    /// Applies all filters to a decoded picture and returns the result. The room
+    /// for notes is used again.
+    pub fn filter(&self, frame: &block::Frame, picture: Picture, notes: Notes) -> Picture {
+        let picture = self.filtered(frame, picture, &notes);
         self.notes.put(notes);
-        Some(picture)
+        picture
     }
 
     /// Applies all filters to a decoded picture and returns the result.
-    fn filter(&self, frame: &block::Frame, mut picture: Picture, notes: &Notes) -> Picture {
+    fn filtered(&self, frame: &block::Frame, mut picture: Picture, notes: &Notes) -> Picture {
         let (header, threads) = (frame.header, self.threads);
         let size = &header.size;
         let height = frame.rows * 4;
