@@ -21,7 +21,7 @@ use std::time::Duration;
 use url::{Part, Url};
 
 /// How much has to be allocated before a new page is a reason to collect.
-const DEAD_BYTES: usize = 4 << 20;
+const DEAD_BYTES: usize = 2 << 20;
 
 /// What only windows have.
 pub struct Window {
