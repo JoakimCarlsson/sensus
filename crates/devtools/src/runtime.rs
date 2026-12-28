@@ -32,18 +32,21 @@ pub fn run(
         "enable" => {
             session.copies.set(is_set(params, "copies"));
             if session.follow(Topic::Runtime, true) {
-                let top = session.place;
+                let root = session.place;
                 for context in &*agent.kept.contexts.borrow() {
-                    if agent.top_of(context.place) == top {
+                    if agent.root_of(context.place) == root {
                         let shown = describe_context(agent, context);
                         session.send("Runtime.executionContextCreated", shown);
                     }
                 }
                 let logs = agent.kept.logs.borrow();
-                for logged in logs.iter().filter(|one| agent.top_of(one.place) == top) {
+                for logged in logs.iter().filter(|one| agent.root_of(one.place) == root) {
                     let shown = agent.show_logged(session, logged);
                     session.send("Runtime.consoleAPICalled", shown);
                 }
+            }
+            if agent.owner.is_some() && !session.is_shadow && agent.web().is_worker_ready() {
+                session.send("Inspector.workerScriptLoaded", nothing());
             }
             Ok(nothing())
         }
@@ -165,9 +168,9 @@ impl Agent {
             );
         }
         self.kept.contexts.borrow_mut().push(context);
-        let top = self.top_of(place);
+        let root = self.root_of(place);
         let sessions = self.sessions.borrow().clone();
-        for session in sessions.iter().filter(|session| session.place == top) {
+        for session in sessions.iter().filter(|session| session.place == root) {
             for (name, only) in &*session.bindings.borrow() {
                 if only.is_none() || only.as_deref() == world {
                     bind(web, realm, name);
@@ -196,11 +199,12 @@ impl Agent {
             let is_lost = |one: &mut Awaited| gone.iter().any(|(id, _)| *id == one.context);
             awaited.extract_if(.., is_lost).collect()
         };
-        for lost in lost {
+        let is_closing = self.web().is_closing(window);
+        for lost in lost.into_iter().filter(|_| !is_closing) {
             let answer = fail("Execution context was destroyed.");
             self.answer(&lost.session, lost.id, answer);
         }
-        for (id, place) in &gone {
+        for (id, place) in gone.iter().filter(|_| !is_closing) {
             self.emit(
                 *place,
                 Topic::Runtime,
@@ -259,7 +263,7 @@ fn add_binding(agent: &Agent, session: &Session, params: &Json) -> Answer {
         let fits = |context: &&Context| match only {
             Some(id) => i64::from(context.id) == id,
             None => {
-                agent.top_of(context.place) == session.place
+                agent.root_of(context.place) == session.place
                     && (world.is_none() || context.world.as_deref() == world)
             }
         };
@@ -320,6 +324,34 @@ fn context_for(agent: &Agent, session: &Session, params: &Json) -> Result<u32, F
     }
 }
 
+/// Defines the helpers of a console that are not there yet: `$`, `$$` and `$x`.
+const ADD_HELPERS: &[u8] = br#"(() => {
+    const helpers = {
+        $: (selector, at = document) => at.querySelector(selector),
+        $$: (selector, at = document) => Array.from(at.querySelectorAll(selector)),
+        $x: (path, at = document) => {
+            const found = document.evaluate(path, at, null, 0, null);
+            if (found.resultType === 1) return found.numberValue;
+            if (found.resultType === 2) return found.stringValue;
+            if (found.resultType === 3) return found.booleanValue;
+            const nodes = [];
+            for (let node; (node = found.iterateNext()); ) nodes.push(node);
+            return nodes;
+        },
+    };
+    const added = Object.keys(helpers).filter((name) => !(name in globalThis));
+    for (const name of added) {
+        Object.defineProperty(globalThis, name, { value: helpers[name], configurable: true });
+    }
+    Object.defineProperty(globalThis, "__helpers", { value: added, configurable: true });
+})()"#;
+
+/// Takes away the helpers `ADD_HELPERS` defined.
+const REMOVE_HELPERS: &[u8] = br#"(() => {
+    for (const name of globalThis.__helpers ?? []) delete globalThis[name];
+    delete globalThis.__helpers;
+})()"#;
+
 /// Runs a script.
 fn evaluate(
     agent: &Agent,
@@ -333,8 +365,12 @@ fn evaluate(
     let web = agent.web();
     let is_loose = is_set(params, "replMode") && source.contains("await");
     let wrapped = format!("(async () => ({source}\n))()");
+    let has_helpers = is_set(params, "includeCommandLineAPI") && source.contains('$');
     if is_set(params, "userGesture") {
         web.activate();
+    }
+    if has_helpers {
+        let _ = web.probe(realm, || web.run_script(ADD_HELPERS, ""));
     }
     let result = web.probe(realm, || {
         if is_loose && web.read_script(wrapped.as_bytes(), "", 1).is_ok() {
@@ -343,6 +379,9 @@ fn evaluate(
         web.take_exception();
         web.run_script(source.as_bytes(), "")
     });
+    if has_helpers {
+        let _ = web.probe(realm, || web.run_script(REMOVE_HELPERS, ""));
+    }
     finish(agent, session, command, id, result, is_loose)
 }
 
@@ -851,9 +890,28 @@ impl Agent {
             time: message::wall_time() * 1000.0,
             spots: self.web().spots(),
         };
+        let mut logged = logged;
+        if self.web().scope().window.is_none() {
+            for spot in &mut logged.spots {
+                if spot.name.starts_with("data:") {
+                    spot.name.clear();
+                }
+            }
+        };
         for session in self.listeners(place, Topic::Runtime) {
             let shown = self.show_logged(&session, &logged);
             session.send("Runtime.consoleAPICalled", shown);
+        }
+        if level == "timeStamp" {
+            let label = args.first().and_then(|label| label.as_string());
+            let label = label.map(|label| label.to_string()).unwrap_or_default();
+            for session in self.listeners(place, Topic::Performance) {
+                let params = object! {
+                    "title": label.clone(),
+                    "metrics": crate::measure::metrics(self),
+                };
+                session.send("Performance.metrics", params);
+            }
         }
         let mut logs = self.kept.logs.borrow_mut();
         logs.push_back(logged);
@@ -880,7 +938,7 @@ impl Agent {
             };
             let mut details = details(self, look, error, promise.is_some());
             details.set("executionContextId", context);
-            if details.get("url").is_null() {
+            if details.get("url").as_str().is_none_or(str::is_empty) {
                 let (line, column) = failure.place;
                 details.set("url", failure.name.clone());
                 details.set("lineNumber", line.saturating_sub(1));

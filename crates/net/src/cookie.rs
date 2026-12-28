@@ -47,6 +47,48 @@ pub enum SiteContext {
     Cross,
 }
 
+/// The pages around a partitioned cookie or around what asks for one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Partition {
+    /// The site of the outermost page: its scheme and registrable domain.
+    pub top: String,
+    /// Whether something of another site stands between that page and here.
+    pub is_cross: bool,
+}
+
+impl Partition {
+    /// Returns the partition of what is at `url`. `around` names the site of
+    /// the outermost page and says whether a page of another site is around
+    /// what asks; without it `url` is the outermost page itself.
+    pub fn new(around: Option<(&str, bool)>, url: &Url) -> Partition {
+        let Some((top, is_cross)) = around else {
+            return Partition {
+                top: site_of(url),
+                is_cross: false,
+            };
+        };
+        let is_near = Url::parse(top, None).is_some_and(|top| is_same_site(&top, url));
+        Partition {
+            top: top.to_owned(),
+            is_cross: is_cross || !is_near,
+        }
+    }
+}
+
+/// Returns the site of an address as partitions name it.
+fn site_of(url: &Url) -> String {
+    let scheme = match url.scheme() {
+        "ws" => "http",
+        "wss" => "https",
+        scheme => scheme,
+    };
+    let host = url.hostname();
+    let is_address = host.parse::<std::net::Ipv4Addr>().is_ok();
+    let owned = registrable_domain(&host).filter(|_| !is_address);
+    let domain = owned.unwrap_or(&host);
+    format!("{scheme}://{domain}")
+}
+
 /// A cookie.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cookie {
@@ -68,8 +110,8 @@ pub struct Cookie {
     pub same_site: SameSite,
     /// When it ends in seconds since the epoch; `None` for the session.
     pub expires: Option<f64>,
-    /// The site of the outermost page, for partitioned cookies.
-    pub partition: Option<String>,
+    /// The pages a partitioned cookie is for; `None` if it is for all.
+    pub partition: Option<Partition>,
     /// Whether nobody knows if the connection it came over was encrypted.
     pub is_sourceless: bool,
     /// Counts up with every new cookie.
@@ -200,11 +242,19 @@ impl Cookie {
             cookie.set_domain(&domain, url)?;
         }
         if partitioned && cookie.secure {
-            cookie.partition = Some(String::new());
+            cookie.partition = Some(Partition::new(None, url));
         }
         cookie
             .is_acceptable(url, from_script, context)
             .then_some(cookie)
+    }
+
+    /// Puts a cookie that asked to be partitioned among the pages it was set
+    /// among. Others stay as they are.
+    pub fn partition_as(&mut self, partition: &Partition) {
+        if self.partition.is_some() {
+            self.partition = Some(partition.clone());
+        }
     }
 
     /// Lets hosts below a domain have the cookie. Returns nothing if the
@@ -325,8 +375,11 @@ pub struct Jar {
 impl Jar {
     /// Stores a cookie, or removes the one it replaces when it is over.
     /// Returns whether anything changed. Scripts cannot replace cookies they
-    /// cannot see.
+    /// cannot see, and a cookie for all sites must need encryption.
     pub fn store(&mut self, mut cookie: Cookie, from_script: bool) -> bool {
+        if cookie.same_site == SameSite::None && !cookie.secure {
+            return false;
+        }
         let time = now();
         self.count += 1;
         cookie.created = self.count;
@@ -357,7 +410,14 @@ impl Jar {
     }
 
     /// Returns the cookies for a request in the order they are sent.
-    pub fn matching(&self, url: &Url, for_script: bool, context: SiteContext) -> Vec<&Cookie> {
+    /// Partitioned cookies are only among them in their own partition.
+    pub fn matching(
+        &self,
+        url: &Url,
+        for_script: bool,
+        context: SiteContext,
+        partition: &Partition,
+    ) -> Vec<&Cookie> {
         let time = now();
         let mut found: Vec<&Cookie> = self
             .cookies
@@ -366,6 +426,7 @@ impl Jar {
                 !cookie.is_expired(time)
                     && !(for_script && cookie.http_only)
                     && cookie.is_for(url)
+                    && cookie.partition.as_ref().is_none_or(|own| own == partition)
                     && match context {
                         SiteContext::Same => true,
                         SiteContext::CrossNavigation => cookie.same_site != SameSite::Strict,
@@ -378,9 +439,15 @@ impl Jar {
     }
 
     /// Returns the value of the `Cookie` header, empty for no cookies.
-    pub fn header(&self, url: &Url, for_script: bool, context: SiteContext) -> String {
+    pub fn header(
+        &self,
+        url: &Url,
+        for_script: bool,
+        context: SiteContext,
+        partition: &Partition,
+    ) -> String {
         let mut out = String::new();
-        for cookie in self.matching(url, for_script, context) {
+        for cookie in self.matching(url, for_script, context, partition) {
             if !out.is_empty() {
                 out.push_str("; ");
             }

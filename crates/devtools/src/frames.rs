@@ -3,6 +3,7 @@
 use crate::agent::{Agent, Command, Frame, Preload, Session, Topic, Visit};
 use crate::deep::Maker;
 use crate::message::{self, Answer, fail, invalid, is_set, nothing, text, timestamp, unknown};
+use dom::NodeRef;
 use js::object::Obj;
 use js::value::Value;
 use json::{Json, object};
@@ -55,6 +56,9 @@ pub fn run(
         "reload" => {
             if let Some(window) = agent.window_at(session.place) {
                 agent.is_going.set(true);
+                if is_set(params, "ignoreCache") {
+                    agent.loader().reload_anew();
+                }
                 agent.web().reload(window, is_set(params, "ignoreCache"));
                 agent.is_going.set(false);
             }
@@ -92,12 +96,29 @@ pub fn run(
         "getLayoutMetrics" => crate::capture::metrics(agent, session),
         "captureScreenshot" => crate::capture::screenshot(agent, session, params),
         "printToPDF" => crate::print::to_pdf(agent, session, params),
-        "bringToFront" => {
-            agent.host.raised(agent.engine, agent.top_of(session.place));
+        "setBypassCSP" => {
+            agent.web().bypasses_csp.set(is_set(params, "enabled"));
             Ok(nothing())
         }
-        "setBypassCSP"
-        | "setFontFamilies"
+        "startScreencast" => {
+            crate::capture::start(session, params);
+            Ok(nothing())
+        }
+        "stopScreencast" => {
+            session.cast.replace(None);
+            Ok(nothing())
+        }
+        "screencastFrameAck" => {
+            crate::capture::acknowledge(session);
+            Ok(nothing())
+        }
+        "bringToFront" => {
+            agent
+                .host
+                .activated(agent.engine, agent.top_of(session.place));
+            Ok(nothing())
+        }
+        "setFontFamilies"
         | "setFontSizes"
         | "setWebLifecycleState"
         | "setAdBlockingEnabled"
@@ -110,8 +131,16 @@ pub fn run(
     Some(answer)
 }
 
-/// Returns the places of a frame and those in it, outer ones first.
+/// Returns the places of a frame and those in it, outer ones first, without
+/// those that are shown apart.
 fn inside(agent: &Agent, place: u32) -> Vec<u32> {
+    let mut found = under(agent, place);
+    found.retain(|one| *one == place || agent.root_of(*one) == agent.root_of(place));
+    found
+}
+
+/// Returns the places of a frame and all in it, outer ones first.
+fn under(agent: &Agent, place: u32) -> Vec<u32> {
     let mut found = vec![place];
     let mut at = 0;
     while at < found.len() {
@@ -213,7 +242,9 @@ fn tree(agent: &Agent, place: u32) -> Json {
     let mut shown = object! { "frame": describe(agent, place) };
     let inner: Vec<u32> = {
         let frames = agent.kept.frames.borrow();
-        let inner = frames.iter().filter(|frame| frame.parent == Some(place));
+        let inner = frames
+            .iter()
+            .filter(|frame| frame.parent == Some(place) && !frame.is_remote);
         inner.map(|frame| frame.place).collect()
     };
     if !inner.is_empty() {
@@ -237,6 +268,7 @@ fn navigate(
     };
     if url.scheme() == "chrome" && url.hostname() == "crash" {
         agent.emit_all(place, "Inspector.targetCrashed", nothing);
+        agent.host.crashed(agent.engine, agent.top_of(place));
         return Ok(None);
     }
     let window = agent.window_at(place).expect("the place was checked");
@@ -248,6 +280,7 @@ fn navigate(
         "unsafe-url".clone_into(&mut request.policy);
     }
     let before = current_ticket(web, window);
+    web.note_address_given(window, false);
     agent.is_going.set(true);
     let may_leave = web.send(window, window, request, How::Push);
     agent.is_going.set(false);
@@ -261,6 +294,7 @@ fn navigate(
     if ticket == before {
         return Ok(Some(shown));
     }
+    web.note_address_given(window, true);
     shown.set("loaderId", agent.loader_id(ticket));
     agent.visits.borrow_mut().push(Visit {
         ticket,
@@ -270,6 +304,14 @@ fn navigate(
         since: None,
     });
     Ok(None)
+}
+
+/// Describes the size a program wants of a new window, as clients read it.
+fn features(how: Opening) -> Json {
+    let names = ["width", "height"].into_iter().zip(how.bounds);
+    let given = names.filter(|(_, size)| *size > 0);
+    let given = given.map(|(name, size)| Json::from(format!("{name}={size}")));
+    Json::Array(given.collect())
 }
 
 /// Returns the number of the last request for a document of a window.
@@ -284,12 +326,17 @@ fn history(agent: &Agent, session: &Session) -> Answer {
         return fail("Not attached to an active page");
     };
     let (at, entries) = agent.web().history(window);
+    let title = agent
+        .web()
+        .scope_of(window)
+        .map(|scope| web::document::title_of(scope.document()))
+        .unwrap_or_default();
     let shown = entries.iter().enumerate().map(|(index, (_, url))| {
         object! {
             "id": index,
             "url": url.clone(),
             "userTypedURL": url.clone(),
-            "title": "",
+            "title": if index == at { title.clone() } else { String::new() },
             "transitionType": "typed",
         }
     });
@@ -354,6 +401,8 @@ fn set_content(agent: &Agent, session: &Session, params: &Json) -> Answer {
     let html = text(params, "html")?;
     let web = agent.web();
     let realm = web.realm_of_window(window);
+    agent.frame(place, |frame| frame.states.clear());
+    agent.reach(place, "init");
     let written = web.probe(realm, || {
         let source = "(html) => { document.open(); document.write(html); document.close(); }";
         let function = web.run_script(source.as_bytes(), "")?;
@@ -386,9 +435,17 @@ impl Agent {
         let place = web.place_number(window);
         let scope = web.scope_of(window).expect("the object is a global");
         let parent = scope.window.as_ref().and_then(|own| own.parent.get());
+        let parent = parent.map(|parent| web.place_number(parent));
+        let around = parent
+            .and_then(|parent| self.frame(parent, |frame| (frame.site.clone(), frame.is_apart)));
+        let (site, is_apart) = around.unwrap_or_else(|| {
+            let origin = scope.origin.borrow();
+            let site = (!origin.is_opaque()).then(|| origin.site());
+            (site.unwrap_or_default(), false)
+        });
         let frame = Frame {
             place,
-            parent: parent.map(|parent| web.place_number(parent)),
+            parent,
             window,
             ticket: 0,
             states: Vec::new(),
@@ -396,18 +453,92 @@ impl Agent {
             quiet_since: Instant::now(),
             mime: "text/html".to_owned(),
             is_blank: true,
+            site,
+            is_apart,
+            is_remote: false,
         };
         self.kept.frames.borrow_mut().push(frame);
     }
 
+    /// Notes what site a new document belongs to. A frame that now belongs to
+    /// another one than the frame around it is shown apart from it, and clients
+    /// are told before its document is.
+    fn settle_site(self: &Rc<Self>, window: Obj, response: &Response) {
+        let web = self.web();
+        let place = web.place_number(window);
+        let known = self.frame(place, |frame| {
+            (frame.parent, frame.site.clone(), frame.is_remote)
+        });
+        let Some((parent, mut site, was_remote)) = known else {
+            return;
+        };
+        if response.status == 0 {
+            return;
+        }
+        let scope = web.scope_of(window).expect("frames are windows");
+        if ["http", "https"].contains(&response.url.scheme()) {
+            if let Some(origin) = web::origin::Origin::of(&response.url) {
+                site = origin.site();
+            }
+        } else if parent.is_none() && response.url.scheme() != "about" {
+            site = scope.origin.borrow().site();
+        }
+        let around = parent
+            .and_then(|parent| self.frame(parent, |frame| (frame.site.clone(), frame.is_apart)));
+        let is_apart = web.is_apart(window) || around.as_ref().is_some_and(|around| around.1);
+        let is_remote = around
+            .is_some_and(|around| !around.0.is_empty() && around != (site.clone(), is_apart))
+            && self.host.splits_frames();
+        self.frame(place, |frame| {
+            frame.site = site;
+            frame.is_apart = is_apart;
+            frame.is_remote = is_remote;
+        });
+        let Some(parent) = parent.filter(|_| is_remote != was_remote) else {
+            return;
+        };
+        let params = || {
+            object! {
+                "frameId": self.frame_id(place),
+                "parentFrameId": self.frame_id(parent),
+            }
+        };
+        if !is_remote {
+            self.emit(place, Topic::Page, "Page.frameAttached", params);
+            self.host.joined(self.engine, place);
+            return;
+        }
+        self.frame(place, |frame| {
+            frame.window = window;
+            frame.is_blank = true;
+            frame.states.clear();
+        });
+        let around = self.root_of(parent);
+        let url = response.url.to_string();
+        let waits = self.host.isolated(self.engine, place, parent, around, &url);
+        self.emit(parent, Topic::Page, "Page.frameDetached", || {
+            object! { "frameId": self.frame_id(place), "reason": "swap" }
+        });
+        if waits {
+            self.hold_apart(place);
+        }
+    }
+
     /// Tells clients that a window stays empty. They may be told later that it
-    /// is loaded.
-    pub fn show_blank(&self, window: Obj, is_loaded: bool) {
+    /// is loaded. Without an address it is reported as having shown nothing.
+    pub fn show_blank(&self, window: Obj, is_loaded: bool, has_address: bool) {
         let place = self.web().place_number(window);
         self.frame(place, |frame| {
-            frame.is_blank = false;
-            frame.quiet_since = Instant::now();
+            frame.is_blank = !has_address;
         });
+        let told = |method: &str| {
+            if is_loaded {
+                self.emit(place, Topic::Page, method, || {
+                    object! { "frameId": self.frame_id(place) }
+                });
+            }
+        };
+        told("Page.frameStartedLoading");
         self.emit(place, Topic::Page, "Page.frameNavigated", || {
             object! { "frame": describe(self, place), "type": "Navigation" }
         });
@@ -418,6 +549,7 @@ impl Agent {
         for state in states.into_iter().take(if is_loaded { 4 } else { 3 }) {
             self.reach(place, state);
         }
+        told("Page.frameStoppedLoading");
     }
 
     /// Runs a program of a client in a document that is new.
@@ -466,9 +598,9 @@ impl Agent {
 
     /// Runs all programs of clients in a document that is new.
     fn preload_all(&self, window: Obj, place: u32) {
-        let top = self.top_of(place);
+        let root = self.root_of(place);
         let sessions = self.sessions.borrow().clone();
-        for session in sessions.iter().filter(|session| session.place == top) {
+        for session in sessions.iter().filter(|session| session.place == root) {
             let scripts = session.scripts.borrow().clone();
             for script in scripts {
                 self.preload(session, window, &script);
@@ -532,6 +664,22 @@ impl Eyes {
 }
 
 impl Watcher for Eyes {
+    fn tree_changed(&self, _: &Web, target: NodeRef, change: &web::observer::Change) {
+        self.with(|agent| {
+            for session in agent.sessions.borrow().iter() {
+                crate::nodes::tree_changed(agent, session, target, change);
+            }
+        });
+    }
+
+    fn attribute_changed(&self, _: &Web, node: NodeRef, name: &str, value: Option<&str>) {
+        self.with(|agent| {
+            for session in agent.sessions.borrow().iter() {
+                crate::nodes::attribute_changed(agent, session, node, name, value);
+            }
+        });
+    }
+
     fn window_shown(&self, web: &Web, global: Obj, response: Option<&Response>) {
         self.with(|agent| {
             let place = web.place_number(global);
@@ -549,6 +697,9 @@ impl Watcher for Eyes {
                     });
                 }
             }
+            if let Some(response) = response {
+                agent.settle_site(global, response);
+            }
             agent.frame(place, |frame| {
                 frame.window = global;
                 frame.ticket = ticket;
@@ -560,6 +711,9 @@ impl Watcher for Eyes {
                     mime.clone_into(&mut frame.mime);
                 }
             });
+            if response.is_some() && agent.top_of(place) == place {
+                agent.forget_bodies(&agent.loader_id(ticket));
+            }
             if response.is_some() {
                 agent.reach(place, "init");
                 agent.emit(place, Topic::Page, "Page.frameNavigated", || {
@@ -569,17 +723,19 @@ impl Watcher for Eyes {
                 agent.visited(place, ticket, None);
             }
             agent.add_context(global, None);
-            agent.preload_all(global, place);
-            if agent.top_of(place) == place {
+            if response.is_some() || agent.top_of(place) == place {
+                agent.preload_all(global, place);
+            }
+            if agent.root_of(place) == place {
                 agent.tell_target(place);
             }
         });
     }
 
-    fn stays_blank(&self, web: &Web, global: Obj) {
+    fn stays_blank(&self, web: &Web, global: Obj, has_address: bool) {
         self.with(|agent| {
             let place = web.place_number(global);
-            agent.show_blank(global, agent.top_of(place) != place);
+            agent.show_blank(global, agent.top_of(place) != place, has_address);
         });
     }
 
@@ -596,11 +752,18 @@ impl Watcher for Eyes {
         });
     }
 
+    fn download_failed(&self, web: &Web, global: Obj, url: &str, name: &str) {
+        self.with(|agent| {
+            let place = web.place_number(global);
+            agent.host.download_failed(agent.engine, place, url, name);
+        });
+    }
+
     fn window_gone(&self, web: &Web, global: Obj) {
         self.with(|agent| {
             agent.drop_contexts(global);
             let place = web.place_number(global);
-            if agent.top_of(place) == place {
+            if agent.root_of(place) == place && !web.is_closing(global) {
                 agent.emit(
                     place,
                     Topic::Runtime,
@@ -614,14 +777,26 @@ impl Watcher for Eyes {
     fn frame_gone(&self, web: &Web, global: Obj) {
         self.with(|agent| {
             let place = web.place_number(global);
-            let gone = inside(agent, place);
-            for place in &gone {
-                agent.emit(*place, Topic::Page, "Page.frameDetached", || {
-                    object! { "frameId": agent.frame_id(*place), "reason": "remove" }
-                });
+            let mut gone = under(agent, place);
+            gone.reverse();
+            for place in gone {
+                let known = agent.frame(place, |frame| (frame.parent, frame.is_remote));
+                let around = known.and_then(|(parent, is_remote)| parent.filter(|_| is_remote));
+                if around.is_some() {
+                    agent.host.joined(agent.engine, place);
+                }
+                if !web.is_closing(global) {
+                    let at = around.unwrap_or(place);
+                    agent.emit(at, Topic::Page, "Page.frameDetached", || {
+                        object! { "frameId": agent.frame_id(place), "reason": "remove" }
+                    });
+                }
+                agent
+                    .kept
+                    .frames
+                    .borrow_mut()
+                    .retain(|frame| frame.place != place);
             }
-            let mut frames = agent.kept.frames.borrow_mut();
-            frames.retain(|frame| !gone.contains(&frame.place));
         });
     }
 
@@ -631,7 +806,7 @@ impl Watcher for Eyes {
                 return false;
             };
             let place = web.place_number(window);
-            let top = agent.top_of(place);
+            let top = agent.root_of(place);
             let is_many = node
                 .as_element()
                 .is_some_and(|own| own.has_attribute(dom::name::multiple));
@@ -732,6 +907,12 @@ impl Watcher for Eyes {
             agent.emit(place, Topic::Page, "Page.frameStartedLoading", || {
                 object! { "frameId": agent.frame_id(place) }
             });
+            if !matches!(
+                request.url.scheme(),
+                "http" | "https" | "file" | "about" | "data" | "blob" | "javascript"
+            ) {
+                agent.turned_down(place, ticket, &url);
+            }
         });
     }
 
@@ -766,7 +947,7 @@ impl Watcher for Eyes {
                     "navigationType": if by_history { "historyApi" } else { "fragment" },
                 }
             });
-            if agent.top_of(place) == place {
+            if agent.root_of(place) == place {
                 agent.tell_target(place);
             }
         });
@@ -786,6 +967,9 @@ impl Watcher for Eyes {
                     object! { "timestamp": timestamp() }
                 });
             }
+            if ready == Ready::Interactive && agent.root_of(place) == place {
+                agent.emit(place, Topic::Dom, "DOM.documentUpdated", nothing);
+            }
             agent.reach(place, state);
             if ready == Ready::Interactive {
                 agent.extend(global, place);
@@ -794,11 +978,14 @@ impl Watcher for Eyes {
                 let scope = web.scope_of(global).expect("the object is a window");
                 let _ = web.view_of(scope.document());
                 agent.frame(place, |frame| frame.quiet_since = Instant::now());
+                if is_top {
+                    crate::capture::draw_once(agent, global);
+                }
                 agent.emit(place, Topic::Page, "Page.frameStoppedLoading", || {
                     object! { "frameId": agent.frame_id(place) }
                 });
             }
-            if is_top {
+            if agent.root_of(place) == place {
                 agent.tell_target(place);
             }
         });
@@ -812,7 +999,7 @@ impl Watcher for Eyes {
                 object! {
                     "url": url,
                     "windowName": "",
-                    "windowFeatures": Json::Array(Vec::new()),
+                    "windowFeatures": features(how),
                     "userGesture": !how.is_popup,
                 }
             });
@@ -828,7 +1015,7 @@ impl Watcher for Eyes {
     fn closed(&self, web: &Web, outer: Obj) {
         self.with(|agent| {
             let place = web.place_number(web.inner_of(outer));
-            for place in inside(agent, place) {
+            for place in under(agent, place) {
                 let mut frames = agent.kept.frames.borrow_mut();
                 frames.retain(|frame| frame.place != place);
             }
@@ -838,6 +1025,30 @@ impl Watcher for Eyes {
 
     fn logged(&self, _: &Web, level: &str, args: &[Value]) {
         self.with(|agent| agent.tell_logged(level, args));
+    }
+    fn reported(&self, web: &Web, global: Obj, source: &str, text: &str) {
+        self.with(|agent| {
+            let place = web.place_number(global);
+            agent.emit(place, Topic::Log, "Log.entryAdded", || {
+                object! {
+                    "entry": object! {
+                        "source": source,
+                        "level": "error",
+                        "text": text,
+                        "timestamp": crate::message::wall_time() * 1000.0,
+                    },
+                }
+            });
+        });
+    }
+
+    fn violated(&self, web: &Web, global: Obj, violation: &web::watch::Violation) {
+        self.with(|agent| {
+            let place = web.place_number(global);
+            agent.emit(place, Topic::Audits, "Audits.issueAdded", || {
+                crate::measure::show_violation(violation)
+            });
+        });
     }
 
     fn threw(&self, _: &Web, error: Value, failure: &Failure, promise: Option<Obj>) {
@@ -935,7 +1146,8 @@ impl Tap for Eyes {
 
     fn socket_opened(&self, ticket: u32, opening: &web::websocket::Opening, headers: &Headers) {
         self.with(|agent| {
-            let url = opening.url.to_string();
+            let text = opening.url.to_string();
+            let url = format!("ws{}", text.trim_start_matches("http"));
             agent.socket_opened(ticket, opening.place, &url, headers);
         });
     }
@@ -971,7 +1183,8 @@ impl Agent {
         let place = self.web().place_number(global);
         let top = self.top_of(place);
         self.greet(top);
-        let listeners = self.listeners(top, Topic::Page);
+        let root = self.root_of(place);
+        let listeners = self.listeners(root, Topic::Page);
         if listeners.is_empty() {
             return (kind == Question::Leave).then(String::new);
         }
@@ -993,7 +1206,7 @@ impl Agent {
             };
             session.send("Page.javascriptDialogOpening", params);
         }
-        let command = self.wait_for_command(top, "Page.handleJavaScriptDialog")?;
+        let command = self.wait_for_command(root, "Page.handleJavaScriptDialog")?;
         let is_accepted = is_set(&command.params, "accept");
         let answer = command.params.get("promptText").as_str().unwrap_or("");
         if let Some(session) = self.session(&command.session) {

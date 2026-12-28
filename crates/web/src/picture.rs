@@ -682,6 +682,7 @@ impl Web {
         if is_policy(&policy) {
             request.policy = policy;
         }
+        self.guard(&mut request, document, Some(node));
         let key = self.picture_key(node, &url.to_string());
         self.with_shown(node, |shown| {
             if shown.progress != Progress::Complete {
@@ -731,6 +732,7 @@ impl Web {
         let key = address.to_owned();
         let mut request = self.request(document, url, "image");
         request.sheet = self.sheet_naming(document, address);
+        self.guard(&mut request, document, None);
         self.fetch(
             request,
             vec![document.erase()],

@@ -141,7 +141,7 @@ impl Web {
     }
 
     /// Tells observers about children that came or went.
-    fn record_children(
+    pub(crate) fn record_children(
         &self,
         parent: NodeRef,
         added: &[NodeRef],

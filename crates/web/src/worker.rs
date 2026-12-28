@@ -246,6 +246,16 @@ fn construct(web: &Web, proto: Obj, args: &[Value], is_shared: bool) -> Result {
         port::redirect(port, object);
         port::start(web, port);
     }
+    let wanted = crate::csp::Use::Load {
+        destination: if is_shared { "sharedworker" } else { "worker" },
+        url: &url,
+        nonce: "",
+        is_parsed: false,
+    };
+    if !web.allows(document, None, wanted) {
+        failed(web, number);
+        return Ok(object.into());
+    }
     let info = crate::document::info(document);
     let policies = if ["data", "blob"].contains(&url.scheme()) {
         web.scope().trusted.policies.borrow().clone()

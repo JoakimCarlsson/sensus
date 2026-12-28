@@ -1,8 +1,8 @@
 //! Tests with servers on this machine.
 
 use crate::{
-    Client, Config, Cookie, Error, Event, Head, Jar, Proxy, Request, SiteContext, Version,
-    format_date, parse_date,
+    Client, Config, Cookie, Error, Event, Head, Jar, Partition, Proxy, Request, SiteContext,
+    Version, format_date, parse_date,
 };
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -322,7 +322,10 @@ fn cookies_follow_their_attributes() {
             jar.store(cookie, false);
         }
     }
-    let header = |address: &str, script: bool, context| jar.header(&url(address), script, context);
+    let header = |address: &str, script: bool, context| {
+        let address = url(address);
+        jar.header(&address, script, context, &Partition::new(None, &address))
+    };
     assert_eq!(
         header("https://a.example.com/dir/page", false, SiteContext::Same),
         "deep=3; plain=1; wide=2; secret=4; strict=5"

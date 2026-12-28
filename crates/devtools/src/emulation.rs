@@ -10,6 +10,9 @@ use web::hints::Hints;
 pub struct Pretence {
     /// The size of the window, if a client chose one.
     pub size: Option<(f64, f64)>,
+    /// Whether that size emulates a device, which outlasts changes of the
+    /// window around it.
+    pub is_emulated: bool,
     /// The color behind pages, if a client chose one.
     pub base: Option<[u8; 4]>,
     /// The media features a client chose.
@@ -82,7 +85,9 @@ pub fn run(agent: &Agent, session: &Session, name: &str, params: &Json) -> Answe
                 (name, held.get("angle").as_i64().unwrap_or(0) as i32)
             });
             web.set_device(device);
-            agent.pretence.borrow_mut().size = width.zip(height);
+            let mut pretence = agent.pretence.borrow_mut();
+            pretence.size = width.zip(height);
+            pretence.is_emulated = pretence.size.is_some();
             Ok(nothing())
         }
         "clearDeviceMetricsOverride" => {
@@ -96,7 +101,9 @@ pub fn run(agent: &Agent, session: &Session, name: &str, params: &Json) -> Answe
             device.is_mobile = false;
             device.turn = None;
             web.set_device(device);
-            agent.pretence.borrow_mut().size = None;
+            let mut pretence = agent.pretence.borrow_mut();
+            pretence.size = None;
+            pretence.is_emulated = false;
             Ok(nothing())
         }
         "setEmulatedMedia" => {
@@ -115,6 +122,13 @@ pub fn run(agent: &Agent, session: &Session, name: &str, params: &Json) -> Answe
                 device.is_still = read("prefers-reduced-motion") == Some("reduce");
                 device.has_contrast = read("prefers-contrast") == Some("more");
                 device.has_forced_colors = read("forced-colors") == Some("active");
+                let transparency = read("prefers-reduced-transparency");
+                device.has_less_transparency = transparency == Some("reduce");
+                device.gamut = match read("color-gamut") {
+                    Some("p3") => 1,
+                    Some("rec2020") => 2,
+                    _ => 0,
+                };
             }
             web.set_device(device);
             Ok(nothing())
@@ -153,9 +167,9 @@ pub fn run(agent: &Agent, session: &Session, name: &str, params: &Json) -> Answe
         "setTimezoneOverride" => {
             let zone = text(params, "timezoneId")?.to_owned();
             let locale = agent.loader().overrides.borrow().locale.clone();
-            match agent.relocate(zone, locale) {
+            match agent.relocate(zone.clone(), locale) {
                 true => Ok(nothing()),
-                false => crate::message::fail("Invalid timezone ID"),
+                false => crate::message::fail(format!("Invalid timezone ID: {zone}")),
             }
         }
         "setLocaleOverride" => {
@@ -178,11 +192,11 @@ pub fn run(agent: &Agent, session: &Session, name: &str, params: &Json) -> Answe
             web.move_to(spot);
             Ok(nothing())
         }
+        "canEmulate" => Ok(object! { "result": true }),
         "setFocusEmulationEnabled" => {
-            web.is_watched.set(is_set(params, "enabled"));
+            web.force_focus(is_set(params, "enabled"));
             Ok(nothing())
         }
-        "canEmulate" => Ok(object! { "result": true }),
         "setCPUThrottlingRate"
         | "setHardwareConcurrencyOverride"
         | "setIdleOverride"

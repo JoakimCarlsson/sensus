@@ -155,10 +155,11 @@ pub trait Client {
     /// Waits for what a request returns, which [`Client::fetch`] was told
     /// about. Returns nothing if it was woken up before.
     fn wait(&self, ticket: u32) -> Option<crate::fetching::Outcome>;
-    /// Returns the cookies programs of an address see.
-    fn cookies(&self, url: &Url) -> String;
+    /// Returns the cookies programs of an address see among the pages `site`
+    /// names.
+    fn cookies(&self, url: &Url, site: Option<&crate::fetching::Site>) -> String;
     /// Changes a cookie the way a program of an address says.
-    fn set_cookie(&self, url: &Url, text: &str);
+    fn set_cookie(&self, url: &Url, text: &str, site: Option<&crate::fetching::Site>);
     /// Asks the user something. Returns the answer, or nothing for no.
     fn ask(&self, kind: crate::dialog::Question, text: &str, given: &str) -> Option<String>;
     /// Returns what the browser calls itself.
@@ -167,7 +168,6 @@ pub trait Client {
     fn platform(&self) -> String;
     /// Returns what else pages are told about the browser.
     fn hints(&self) -> crate::hints::Hints;
-
     /// Returns the languages the user reads as servers are told.
     fn language(&self) -> String;
     /// Returns a function that ends the wait for something new.
@@ -348,10 +348,16 @@ pub struct Web {
     pub speed: Cell<crate::hints::Speed>,
     /// When the engine was made.
     pub started: Instant,
+    /// Whether requests go past service workers.
+    pub bypasses_workers: Cell<bool>,
     /// What pages are shown on.
     pub device: Cell<css::media::Device>,
     /// Whether a `style` attribute is written from its declarations.
     pub is_writing_style: Cell<bool>,
+    /// Whether a tool told the page to ignore its content security policies.
+    pub bypasses_csp: Cell<bool>,
+    /// How many programs of tools run, which may evaluate texts.
+    pub inspecting: Cell<u32>,
     /// The number of the task that runs.
     pub turn: Cell<u64>,
     /// What was copied, as texts by type.
@@ -415,7 +421,10 @@ impl Web {
             speed: Cell::default(),
             started: clock::now(),
             device: Cell::default(),
+            bypasses_workers: Cell::new(false),
             is_writing_style: Cell::new(false),
+            bypasses_csp: Cell::new(false),
+            inspecting: Cell::new(0),
             turn: Cell::new(1),
             clipboard: RefCell::default(),
             spot: Cell::default(),
@@ -627,6 +636,7 @@ impl Web {
             return;
         }
         self.depth.set(1);
+        let realm = self.state.realm.get();
         loop {
             self.run_jobs();
             let errors = self.state.errors.take();
@@ -637,6 +647,7 @@ impl Web {
                 crate::error::report(self, error);
             }
         }
+        self.state.realm.set(realm);
         self.depth.set(0);
         self.is_flushing.set(false);
         self.state.kept.borrow_mut().clear();

@@ -123,7 +123,9 @@ impl Origin {
             return self.text.to_string();
         };
         let host = url.hostname();
-        let host = url::registrable_domain(&host).unwrap_or(&host);
+        let is_address = host.parse::<std::net::Ipv4Addr>().is_ok();
+        let owned = url::registrable_domain(&host).filter(|_| !is_address);
+        let host = owned.unwrap_or(&host);
         format!("{}://{host}", url.scheme())
     }
 

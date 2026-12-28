@@ -42,6 +42,7 @@ impl Web {
             }
             if node.is_html(name::meta) {
                 self.note_refresh(node);
+                self.follow_policy(node);
             }
             let wants_focus = |own: &dom::Element| own.has_attribute(name::autofocus);
             if node.as_element().is_some_and(wants_focus) {
@@ -93,7 +94,8 @@ impl Web {
             true => shared.or(Some(String::new())),
             false => shared,
         };
-        let request = request.shared_with(shared.as_deref());
+        let mut request = request.shared_with(shared.as_deref());
+        self.guard(&mut request, node.owner(), Some(node));
         self.fetch(request, vec![node.erase()], |web, held, outcome| {
             let node: NodeRef = unsafe { gc::Gc::from_ptr(held[0].as_ptr().cast()) };
             let is_there = outcome.is_ok_and(|response| response.is_ok());
@@ -172,7 +174,18 @@ impl Web {
                     && !self.is_writing_style.get()
                 {
                     info.style.take();
+                    if let Some(new) = new {
+                        let wanted = crate::csp::Use::Inline {
+                            kind: crate::csp::Inline::StyleAttribute,
+                            nonce: "",
+                            text: new,
+                        };
+                        self.allows(node.owner(), Some(node), wanted);
+                    }
                 }
+            }
+            name::selected if node.is_html(name::option) && old.is_none() && new.is_some() => {
+                crate::select::follow_selected(self, node);
             }
             name::rel | name::href | name::disabled if node.is_html(name::link) => {
                 self.update_sheet(node);
@@ -225,7 +238,10 @@ impl Web {
                 }
             }
             name::width | name::height if node.is_html(name::canvas) => self.canvas_resized(node),
-            name::src | name::srcdoc if node.is_html(name::iframe) && is_connected(node) => {
+            name::src | name::srcdoc
+                if (node.is_html(name::iframe) || node.is_html(name::frame))
+                    && is_connected(node) =>
+            {
                 self.load_frame(node);
             }
             name::src if node.is_html(name::script) && old.is_none() && is_connected(node) => {

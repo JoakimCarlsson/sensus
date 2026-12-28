@@ -4,8 +4,8 @@ use crate::cache::{Cache, Entry, Found};
 use crate::tap::{Login, Tap};
 use net::websocket::{Frame, Reader, check_answer, opening_headers, to_base64};
 use net::{
-    ACCEPT_ENCODING, Client, Config, Cookie, Event, Handle, Head, Headers, Jar, Proxy, SiteContext,
-    decode_body,
+    ACCEPT_ENCODING, Client, Config, Cookie, Event, Handle, Head, Headers, Jar, Partition, Proxy,
+    SiteContext, decode_body,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use url::Url;
 use web::Web;
-use web::fetching::{Mode, Outcome, Piece, Request, Response, is_trustworthy};
+use web::fetching::{Mode, Outcome, Piece, Request, Response, Site, Visit, is_trustworthy};
 use web::hints::Hints;
 use web::random;
 use web::shared::lock;
@@ -70,6 +70,9 @@ pub struct Overrides {
     pub language: Option<String>,
     /// Whether there is no network.
     pub is_offline: bool,
+    /// Patterns of addresses with whether there is no network for them; the
+    /// first one that fits an address decides, an empty one fits all.
+    pub rules: Vec<(String, bool)>,
     /// Responses that are kept, if some are.
     pub cache: Option<Arc<Mutex<Cache>>>,
     /// Whether none are kept or used again for now.
@@ -217,6 +220,11 @@ pub struct Loader {
     sockets: RefCell<HashMap<u32, Socket>>,
     /// The number of the next turn.
     turns: Cell<u32>,
+    /// Whether the next request for a document passes by the cache.
+    asks_anew: Cell<bool>,
+    /// The documents that came with something to ask by whether they changed,
+    /// with their headers and bodies as they came, by their addresses.
+    documents: RefCell<HashMap<String, (Head, Vec<u8>)>>,
     /// Requests that wait for a tool.
     held: RefCell<HashMap<u32, Request>>,
     /// Is told what happens.
@@ -245,7 +253,9 @@ impl Loader {
             ready: RefCell::default(),
             sockets: RefCell::default(),
             turns: Cell::new(0),
+            asks_anew: Cell::new(false),
             held: RefCell::default(),
+            documents: RefCell::default(),
             tap: RefCell::default(),
             overrides: RefCell::default(),
         }
@@ -482,7 +492,10 @@ impl Loader {
                 for text in head.headers.all("set-cookie") {
                     let page = Url::parse(&socket.opening.origin, None);
                     let context = SiteContext::new(page.as_ref(), &socket.opening.url, false);
-                    if let Some(cookie) = Cookie::parse(text, &socket.opening.url, false, context) {
+                    if let Some(mut cookie) =
+                        Cookie::parse(text, &socket.opening.url, false, context)
+                    {
+                        cookie.partition_as(&socket_partition(&socket.opening));
                         lock(&self.jar).store(cookie, false);
                     }
                 }
@@ -535,7 +548,13 @@ impl Loader {
     fn dress(&self, method: &str, url: Url, mut headers: Headers) -> net::Request {
         let overrides = self.overrides.borrow();
         for (name, value) in self.settings.headers.iter().chain(&overrides.headers) {
-            headers.set(name, value.as_str());
+            match headers.get(name) {
+                Some(own) if name.eq_ignore_ascii_case("referer") && !own.ends_with(value) => {
+                    let both = format!("{own}, {value}");
+                    headers.set(name, both.as_str());
+                }
+                _ => headers.set(name, value.as_str()),
+            }
         }
         let agent = overrides.user_agent.as_ref();
         let agent = agent.unwrap_or(&self.settings.user_agent);
@@ -594,6 +613,38 @@ impl Loader {
             }
             return None;
         }
+        let is_document = transfer.request.destination == "document";
+        let is_asked = transfer.stale.is_some();
+        let event = match event {
+            Event::Head(head) if head.status == 304 && is_document && !is_asked => {
+                let documents = self.documents.borrow();
+                let kept = documents.get(&transfer.request.url.to_string());
+                match kept.filter(|_| transfer.request.visit == Visit::Reload) {
+                    Some((head, body)) => {
+                        transfer.body.clone_from(body);
+                        Event::Head(Box::new(head.clone()))
+                    }
+                    None => Event::Head(head),
+                }
+            }
+            Event::Head(head)
+                if head.status == 304 && is_document && transfer.request.visit == Visit::Reload =>
+            {
+                match transfer.stale.take() {
+                    Some(mut entry) => {
+                        entry.renew(&head);
+                        transfer.body = entry.body.to_vec();
+                        let kept = entry.head.clone();
+                        if let Some(cache) = self.cache() {
+                            lock(&cache).put(entry);
+                        }
+                        Event::Head(Box::new(kept))
+                    }
+                    None => Event::Head(head),
+                }
+            }
+            other => other,
+        };
         if let Some(tap) = &tap {
             match &event {
                 Event::Head(head) if transfer.head.is_none() => {
@@ -635,6 +686,13 @@ impl Loader {
             }
         }
         let transfer = transfers.get_mut(&ticket)?;
+        let is_tunnelled = transfer.request.url.scheme() == "https";
+        let event = match event {
+            Event::Head(head) if head.status == 407 && is_tunnelled => {
+                Event::Failed(net::Error::Proxy("status 407".to_owned()))
+            }
+            other => other,
+        };
         if let Event::Data(data) = &event
             && transfer.handle.is_some()
         {
@@ -723,6 +781,14 @@ impl Loader {
             Event::End(_) => {
                 let mut transfer = transfers.remove(&ticket)?;
                 let mut head = transfer.head.take()?;
+                let is_validated = ["last-modified", "etag"]
+                    .iter()
+                    .any(|name| head.headers.get(name).is_some());
+                if is_document && head.status == 200 && is_validated {
+                    let mut documents = self.documents.borrow_mut();
+                    let kept = (head.clone(), transfer.body.clone());
+                    documents.insert(transfer.request.url.to_string(), kept);
+                }
                 match transfer.stale.take().filter(|_| head.status == 304) {
                     Some(mut entry) => {
                         entry.renew(&head);
@@ -765,22 +831,29 @@ impl Loader {
         if !request.sends_cookies {
             return Vec::new();
         }
+        let (context, partition) = Self::context(request);
         let jar = lock(&self.jar);
-        let found = jar.matching(&request.url, false, Self::context(request));
+        let found = jar.matching(&request.url, false, context, &partition);
         found.into_iter().cloned().collect()
     }
 
-    /// Returns how a request relates to the page that makes it.
-    fn context(request: &Request) -> SiteContext {
+    /// Returns how a request relates to the pages around what makes it.
+    fn context(request: &Request) -> (SiteContext, Partition) {
+        let around = request.site.as_ref().filter(|_| !request.is_top);
+        let partition = partition_of(around, &request.url);
+        if around.is_some() && partition.is_cross {
+            return (SiteContext::Cross, partition);
+        }
         let page = Url::parse(&request.origin, None);
         let is_safe = ["GET", "HEAD"].contains(&&*request.method);
         let is_opening = request.mode == Mode::Navigate && request.is_top && is_safe;
         let context = SiteContext::new(page.as_ref(), &request.url, is_opening);
-        match context {
+        let context = match context {
             SiteContext::Same if request.is_foreign && is_opening => SiteContext::CrossNavigation,
             SiteContext::Same if request.is_foreign => SiteContext::Cross,
             context => context,
-        }
+        };
+        (context, partition)
     }
 
     /// Stores the cookies of a response.
@@ -792,11 +865,13 @@ impl Loader {
 
     /// Stores a cookie of a response.
     fn keep_cookie(&self, request: &Request, text: &str) {
-        let context = match Self::context(request) {
-            _ if request.mode == Mode::Navigate && request.is_top => SiteContext::CrossNavigation,
-            context => context,
+        let (context, partition) = Self::context(request);
+        let context = match request.mode == Mode::Navigate && request.is_top {
+            true => SiteContext::CrossNavigation,
+            false => context,
         };
-        if let Some(cookie) = Cookie::parse(text, &request.url, false, context) {
+        if let Some(mut cookie) = Cookie::parse(text, &request.url, false, context) {
+            cookie.partition_as(&partition);
             lock(&self.jar).store(cookie, false);
         }
     }
@@ -806,20 +881,41 @@ impl Loader {
         if !request.sends_cookies {
             return String::new();
         }
-        let context = Loader::context(request);
-        lock(&self.jar).header(&request.url, false, context)
-    }
-
-    /// Returns why [`Settings::answer`] refuses a web socket, if it does.
-    fn refusal(&self, url: &Url) -> Option<String> {
-        let asked = Request::get(url.clone(), "websocket");
-        self.settings.answer.as_ref()?(&asked)?.err()
+        let (context, partition) = Loader::context(request);
+        lock(&self.jar).header(&request.url, false, context, &partition)
     }
 
     /// Returns where responses are kept, if some are.
     fn cache(&self) -> Option<Arc<Mutex<Cache>>> {
         let overrides = self.overrides.borrow();
         overrides.cache.clone().filter(|_| !overrides.skips_cache)
+    }
+
+    /// Returns why a tool keeps an address from being asked for, if it does.
+    fn kept_off(&self, url: &Url) -> Option<&'static str> {
+        let overrides = self.overrides.borrow();
+        let address = url.to_string();
+        let mut rules = overrides.rules.iter();
+        let rule = rules.find(|(pattern, _)| pattern.is_empty() || fits(pattern, &address));
+        if rule.map_or(overrides.is_offline, |(_, is_offline)| *is_offline) {
+            return Some("net::ERR_INTERNET_DISCONNECTED");
+        }
+        let mut blocked = overrides.blocked.iter();
+        blocked
+            .any(|pattern| fits(pattern, &address))
+            .then_some("net::ERR_BLOCKED_BY_CLIENT")
+    }
+
+    /// Lets the next request for a document pass by the responses that are
+    /// kept.
+    pub fn reload_anew(&self) {
+        self.asks_anew.set(true);
+    }
+
+    /// Returns why [`Settings::answer`] refuses a web socket, if it does.
+    fn refusal(&self, url: &Url) -> Option<String> {
+        let asked = Request::get(url.clone(), "websocket");
+        self.settings.answer.as_ref()?(&asked)?.err()
     }
 
     /// Asks for something, whatever tools think of it.
@@ -850,20 +946,8 @@ impl Loader {
             self.ready.borrow_mut().push_back((ticket, delivery));
             return;
         }
-        let (is_offline, is_blocked) = {
-            let overrides = self.overrides.borrow();
-            let address = request.url.to_string();
-            let mut blocked = overrides.blocked.iter();
-            (
-                overrides.is_offline,
-                blocked.any(|pattern| fits(pattern, &address)),
-            )
-        };
-        if is_offline {
-            return refuse("net::ERR_INTERNET_DISCONNECTED");
-        }
-        if is_blocked {
-            return refuse("net::ERR_BLOCKED_BY_CLIENT");
+        if let Some(why) = request.refusal.or_else(|| self.kept_off(&request.url)) {
+            return refuse(why);
         }
         let mut headers = Headers::default();
         for (name, value) in &request.headers {
@@ -881,9 +965,10 @@ impl Loader {
             sent.body = body.as_slice().into();
         }
         let cache = self.cache();
+        let is_anew = request.destination == "document" && self.asks_anew.take();
         let found = match &cache {
-            Some(cache) => lock(cache).find(&request, &sent.headers),
-            None => Found::Nothing,
+            Some(cache) if !is_anew => lock(cache).find(&request, &sent.headers),
+            _ => Found::Nothing,
         };
         let is_strict =
             request.url.scheme() == "http" && lock(&self.jar).is_strict(&request.url.hostname());
@@ -1027,6 +1112,27 @@ fn list_folder(path: &str) -> std::io::Result<String> {
     Ok(page + "</ul>")
 }
 
+/// Returns the partition of what is at an address among the pages `site` names.
+fn partition_of(site: Option<&Site>, url: &Url) -> Partition {
+    Partition::new(site.map(|site| (site.top.as_str(), site.is_cross)), url)
+}
+
+/// Returns the partition of a web socket, which counts its own page as the
+/// outermost one.
+fn socket_partition(opening: &Opening) -> Partition {
+    let page = Url::parse(&opening.origin, None);
+    let around = page.is_some().then_some((opening.origin.as_str(), false));
+    Partition::new(around, &opening.url)
+}
+
+/// Returns how a script relates to the pages around it.
+fn script_context(partition: &Partition) -> SiteContext {
+    match partition.is_cross {
+        true => SiteContext::Cross,
+        false => SiteContext::Same,
+    }
+}
+
 /// Reports whether a response is of use to the page only once all of it came: it
 /// is packed, leads elsewhere or gives permission.
 fn needs_all(transfer: &Transfer, head: &Head) -> bool {
@@ -1105,7 +1211,8 @@ impl web::Client for Loader {
     }
 
     fn open_socket(&self, ticket: u32, opening: Opening) {
-        if let Some(why) = self.refusal(&opening.url) {
+        let kept_off = self.kept_off(&opening.url).map(str::to_owned);
+        if let Some(why) = kept_off.or_else(|| self.refusal(&opening.url)) {
             let delivery = Delivery::Socket(SocketEvent::Failed(why));
             self.ready.borrow_mut().push_back((ticket, delivery));
             return;
@@ -1116,7 +1223,8 @@ impl web::Client for Loader {
         let mut headers = opening_headers(&key, &opening.origin, &opening.protocols);
         let page = Url::parse(&opening.origin, None);
         let context = SiteContext::new(page.as_ref(), &opening.url, false);
-        let cookies = lock(&self.jar).header(&opening.url, false, context);
+        let partition = socket_partition(&opening);
+        let cookies = lock(&self.jar).header(&opening.url, false, context, &partition);
         if !cookies.is_empty() {
             headers.push("Cookie", cookies);
         }
@@ -1211,12 +1319,17 @@ impl web::Client for Loader {
         }
     }
 
-    fn cookies(&self, url: &Url) -> String {
-        lock(&self.jar).header(url, true, SiteContext::Same)
+    fn cookies(&self, url: &Url, site: Option<&Site>) -> String {
+        let partition = partition_of(site, url);
+        let context = script_context(&partition);
+        lock(&self.jar).header(url, true, context, &partition)
     }
 
-    fn set_cookie(&self, url: &Url, text: &str) {
-        if let Some(cookie) = Cookie::parse(text, url, true, SiteContext::Same) {
+    fn set_cookie(&self, url: &Url, text: &str, site: Option<&Site>) {
+        let partition = partition_of(site, url);
+        let context = script_context(&partition);
+        if let Some(mut cookie) = Cookie::parse(text, url, true, context) {
+            cookie.partition_as(&partition);
             lock(&self.jar).store(cookie, true);
         }
     }

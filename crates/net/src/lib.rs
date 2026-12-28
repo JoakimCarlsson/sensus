@@ -15,9 +15,10 @@ mod sys;
 mod tls;
 pub mod websocket;
 
+pub use client::HTTP1_ONLY;
 pub use client::{Client, Config, Handle};
 pub use coding::{ACCEPT_ENCODING, decode_body};
-pub use cookie::{Cookie, Jar, SameSite, SiteContext};
+pub use cookie::{Cookie, Jar, Partition, SameSite, SiteContext};
 pub use date::{format_date, parse_date};
 pub use headers::Headers;
 pub use proxy::{Proxy, ProxyKind};
@@ -187,6 +188,9 @@ impl Error {
                 "net::ERR_CERT_COMMON_NAME_INVALID"
             }
             Error::Certificate(_) => "net::ERR_CERT_AUTHORITY_INVALID",
+            Error::Proxy(text) if text.starts_with("SOCKS5 error") => {
+                "net::ERR_SOCKS_CONNECTION_FAILED"
+            }
             Error::Proxy(_) => "net::ERR_TUNNEL_CONNECTION_FAILED",
             Error::Protocol(_) => "net::ERR_INVALID_HTTP_RESPONSE",
             Error::Empty => "net::ERR_EMPTY_RESPONSE",

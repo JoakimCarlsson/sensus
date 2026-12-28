@@ -33,6 +33,10 @@ pub struct Device {
     pub has_forced_colors: bool,
     /// How many fingers it can tell apart, 0 without a touch screen.
     pub touches: u32,
+    /// Whether less is to show through.
+    pub has_less_transparency: bool,
+    /// The widest range of colours it shows: sRGB, P3 or Rec. 2020.
+    pub gamut: u8,
     /// Whether scripts run.
     pub has_scripts: bool,
     /// Whether pages may choose the width they are laid out in.
@@ -66,6 +70,8 @@ impl Default for Device {
             has_contrast: false,
             has_forced_colors: false,
             touches: 0,
+            has_less_transparency: false,
+            gamut: 0,
             has_scripts: true,
             is_mobile: false,
             turn: None,
@@ -736,7 +742,11 @@ fn evaluate(feature: &Feature, device: &Device) -> Option<bool> {
                 "overflow-block" if device.is_print => "paged",
                 "overflow-inline" if device.is_print => "none",
                 "overflow-block" | "overflow-inline" => "scroll",
-                "color-gamut" => "srgb",
+                "color-gamut" => {
+                    let held = &words_of(name)[..=usize::from(device.gamut.min(2))];
+                    let mut held = held.iter().rev();
+                    return Some(held.any(|word| compare_word(feature, word)));
+                }
                 "dynamic-range" | "video-dynamic-range" => "standard",
                 "inverted-colors" => "none",
                 "pointer" | "any-pointer" if device.touches > 0 => "coarse",
@@ -747,6 +757,7 @@ fn evaluate(feature: &Feature, device: &Device) -> Option<bool> {
                 "scripting" if !device.has_scripts => "none",
                 "scripting" => "enabled",
                 "prefers-reduced-motion" if device.is_still => "reduce",
+                "prefers-reduced-transparency" if device.has_less_transparency => "reduce",
                 "prefers-contrast" if device.has_contrast => "more",
                 "prefers-color-scheme" if device.is_dark => "dark",
                 "prefers-color-scheme" => "light",

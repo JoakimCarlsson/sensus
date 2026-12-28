@@ -70,6 +70,25 @@ impl ResultData {
     }
 }
 
+/// Returns the nodes an expression finds about a node, for tools that search
+/// a document; none if it is not an expression or finds no nodes.
+pub fn search(text: &str, node: NodeRef) -> Option<Vec<NodeRef>> {
+    let expr = parse(text, &mut |_| Ok(None)).ok()?;
+    let context = Context {
+        item: Item::of(node),
+        position: 1,
+        size: 1,
+    };
+    let Ok(Found::Items(items)) = run(&expr, &context) else {
+        return None;
+    };
+    let nodes = items.into_iter().filter_map(|item| match item {
+        Item::Node(node) => Some(node),
+        Item::Attribute(..) => None,
+    });
+    Some(nodes.collect())
+}
+
 /// Returns a number that changes with a document.
 fn version(document: NodeRef) -> u64 {
     document.as_document().map_or(0, |own| own.version.get())

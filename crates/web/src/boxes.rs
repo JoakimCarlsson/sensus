@@ -204,6 +204,9 @@ impl Web {
                 .flat_map(|child| self.quads_of(child))
                 .collect();
         }
+        if found.is_empty() && node.is_html(dom::name::br) && node.parent().is_some() {
+            found.push([(0.0, 0.0); 4]);
+        }
         let outer = found.into_iter();
         outer
             .map(|quad| self.to_outer(node.owner(), quad))

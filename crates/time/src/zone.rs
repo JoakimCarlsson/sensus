@@ -344,6 +344,22 @@ impl Zone {
         Some(zone)
     }
 
+    /// Makes a zone for a name such as `GMT+10:00`, which says how far it is
+    /// from universal time.
+    pub fn of_offset(name: &str) -> Option<Arc<Zone>> {
+        let rest = name.strip_prefix("GMT")?;
+        let (sign, clock) = match rest.split_at_checked(1)? {
+            ("+", clock) => (1, clock),
+            ("-", clock) => (-1, clock),
+            _ => return None,
+        };
+        let (hours, minutes) = clock.split_once(':').unwrap_or((clock, "0"));
+        let (hours, minutes) = (hours.parse::<u8>().ok()?, minutes.parse::<u8>().ok()?);
+        let offset = sign * (i32::from(hours) * 3600 + i32::from(minutes) * 60);
+        let is_possible = hours < 24 && minutes < 60;
+        is_possible.then(|| Arc::new(Zone::fixed(name, offset)))
+    }
+
     /// Returns the name of all zones with the name they are known by today.
     pub fn all() -> impl Iterator<Item = (&'static str, &'static str)> {
         database().0.lines().filter_map(|line| {

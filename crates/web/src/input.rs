@@ -133,6 +133,8 @@ pub struct Hand {
     clicked: Cell<Option<NodeRef>>,
     /// The option that was chosen last, from where Shift chooses others.
     chosen: Cell<Option<NodeRef>>,
+    /// How many presses in a row the last one made.
+    clicks: Cell<u32>,
     /// The buttons that are pressed, as bits.
     pub buttons: Cell<u16>,
     /// Where the mouse was in the outermost window.
@@ -143,7 +145,7 @@ pub struct Hand {
     captured: Cell<Option<NodeRef>>,
     /// Whether the page wants no events of the mouse until the button is
     /// released.
-    is_quiet: Cell<bool>,
+    pub(crate) is_quiet: Cell<bool>,
     /// Where text began to be selected.
     anchor: Cell<Option<Point>>,
     /// Where it began in a control.
@@ -195,6 +197,29 @@ unsafe impl Trace for Hand {
             drag.source.trace(marker);
             drag.transfer.trace(marker);
         }
+    }
+}
+
+impl Web {
+    /// Lets go of the nodes input remembers that are in no window anymore, so
+    /// that a removed frame is not kept by what was done in it.
+    pub fn forget_hand(&self) {
+        let hand = &self.roots.hand;
+        let is_gone = |node: NodeRef| !self.is_in_window(node.owner());
+        hand.over.borrow_mut().retain(|spot| !is_gone(spot.node));
+        for cell in [
+            &hand.pressed,
+            &hand.clicked,
+            &hand.captured,
+            &hand.draggable,
+            &hand.drag_over,
+        ] {
+            cell.set(cell.get().filter(|node| !is_gone(*node)));
+        }
+        hand.anchor
+            .set(hand.anchor.get().filter(|(node, _)| !is_gone(*node)));
+        hand.field
+            .set(hand.field.get().filter(|(node, _)| !is_gone(*node)));
     }
 }
 
@@ -411,6 +436,7 @@ impl Web {
                 ("pressure", if is_click { 0.0 } else { pressure }.into()),
                 ("pointerType", self.text(name)),
                 ("isPrimary", is_pointer.into()),
+                ("altitudeAngle", std::f64::consts::FRAC_PI_2.into()),
             ]);
         }
         fields
@@ -583,6 +609,7 @@ impl Web {
                 }
                 self.dismiss(target);
                 hand.clicked.set(Some(target));
+                hand.clicks.set(moment.detail);
                 hand.start.set((mouse.x, mouse.y));
                 if mouse.button == 0 {
                     hand.pressed.set(Some(target));
@@ -634,6 +661,10 @@ impl Web {
     fn finish_click(&self, target: NodeRef, moment: &Moment) {
         let Some(pressed) = self.roots.hand.clicked.take() else {
             return;
+        };
+        let moment = &Moment {
+            detail: self.roots.hand.clicks.get(),
+            ..*moment
         };
         if moment.detail == 0 || !crate::node::is_connected(pressed) {
             return;
@@ -1083,10 +1114,20 @@ impl Web {
     /// Goes on with a drag as the mouse moves or its button is released.
     fn drag_on(&self, global: Obj, mouse: &Mouse) {
         let at = (mouse.x, mouse.y);
-        if mouse.act == Act::Release && mouse.button == 0 {
-            self.drop(global, at, mouse.held);
-        } else {
-            self.drag_over(global, at, mouse.held);
+        match mouse.act {
+            Act::Release if mouse.button == 0 => {
+                if self.roots.hand.drag_over.get().is_none() {
+                    self.drag_over(global, at, mouse.held);
+                }
+                self.drop(global, at, mouse.held);
+            }
+            _ => {
+                let before = self.roots.hand.drag_over.get();
+                self.drag_over(global, at, mouse.held);
+                if self.roots.hand.drag_over.get() != before {
+                    self.drag_over(global, at, mouse.held);
+                }
+            }
         }
     }
 
@@ -1215,7 +1256,11 @@ impl Web {
 
     /// Scrolls an element into view for a tool that is about to use it.
     pub fn reveal(&self, node: NodeRef) {
-        self.show_element(node, Position::Center, Position::Center);
+        self.show_element(
+            self.first_boxed(node).unwrap_or(node),
+            Position::Center,
+            Position::Center,
+        );
         let mut document = node.owner();
         while let Some(global) = self.global_for(document)
             && let Some(frame) = self
@@ -1225,6 +1270,21 @@ impl Web {
             self.show_element(frame, Position::Nearest, Position::Nearest);
             document = frame.owner();
         }
+    }
+
+    /// Returns a node itself if it has a box, or else the first element inside
+    /// it that has one, as is needed for elements that display their contents.
+    fn first_boxed(&self, node: NodeRef) -> Option<NodeRef> {
+        let (_, view) = self.view_of(node.owner())?;
+        if view.box_of(node).is_some() {
+            return Some(node);
+        }
+        drop(view);
+        let children = crate::scene::shown_children(self, node);
+        children
+            .into_iter()
+            .filter(|child| child.as_element().is_some())
+            .find_map(|child| self.first_boxed(child))
     }
 }
 

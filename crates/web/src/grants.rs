@@ -12,6 +12,12 @@ use js::value::{Result, Value};
 use js::vm::ErrorKind;
 use std::cell::{Cell, RefCell};
 
+/// The name under which a document keeps the element shown on the whole screen.
+const FULLSCREEN: &str = "fullscreen";
+
+/// The name under which a document keeps that it asked for its storage.
+const STORAGE_ACCESS: &str = "storageAccess";
+
 /// What is known to be asked for, with whether pages may do it unasked.
 const NAMES: &[(&str, bool)] = &[
     ("accelerometer", true),
@@ -290,6 +296,18 @@ impl Web {
         lock(&self.shared.grants).state(&origin, name).to_owned()
     }
 
+    /// Returns what `Notification.permission` says of the current page.
+    fn notification_permission(&self) -> &'static str {
+        match self
+            .grant_state(self.realm().global, "notifications")
+            .as_str()
+        {
+            "granted" => "granted",
+            "denied" => "denied",
+            _ => "default",
+        }
+    }
+
     /// Returns something the navigator of a global object keeps, if a program
     /// used it.
     fn from_navigator(&self, global: Obj, name: &str) -> Option<Obj> {
@@ -372,8 +390,117 @@ fn check_clipboard(web: &Web, name: &str) -> Result<()> {
     Err(web.fail_dom("NotAllowedError", &message))
 }
 
+/// `requestStorageAccess()`: allows a frame of another site to use its
+/// cookies if that was granted, and rejects otherwise.
+fn request_storage_access(web: &Web, this: Obj, _: &[Value]) -> Result {
+    let global = web.realm().global;
+    if web.site_around(global).is_cross && web.grant_state(global, "storage-access") != "granted" {
+        let message = "requestStorageAccess not allowed";
+        let error = crate::error::new_exception(web, "NotAllowedError", message);
+        return Ok(web.rejected(error.into()).into());
+    }
+    if let Some(own) = head(&this) {
+        own.keep(STORAGE_ACCESS, Value::TRUE);
+    }
+    Ok(web.resolved(Value::UNDEFINED).into())
+}
+
 /// The members.
 pub const CLASSES: &[Class] = &[
+    (
+        "Notification",
+        &[
+            call("permission", |web, _, _| {
+                Ok(web.text(web.notification_permission()))
+            }),
+            call("requestPermission", |web, _, _| {
+                Ok(web.text(web.notification_permission()))
+            }),
+        ],
+    ),
+    (
+        "Element",
+        &[call("requestFullscreen", |web, this, _| {
+            let node = web.node(this);
+            if let Some(own) = web.wrap(node.owner()).as_object().as_ref().and_then(head) {
+                own.keep(FULLSCREEN, this.into());
+            }
+            event::fire_at(web, node, "fullscreenchange", event::flag::BUBBLES);
+            Ok(web.resolved(Value::UNDEFINED).into())
+        })],
+    ),
+    (
+        "Document",
+        &[
+            call("exitFullscreen", |web, this, _| {
+                if let Some(own) = head(&this)
+                    && let Some(node) = own.kept(FULLSCREEN).and_then(|shown| web.as_node(shown))
+                {
+                    own.keep(FULLSCREEN, Value::NULL);
+                    event::fire_at(web, node, "fullscreenchange", event::flag::BUBBLES);
+                }
+                Ok(web.resolved(Value::UNDEFINED).into())
+            }),
+            call("fullscreenEnabled", |_, _, _| Ok(Value::TRUE)),
+        ],
+    ),
+    (
+        "Document",
+        &[
+            call("hasStorageAccess", |web, this, _| {
+                let was_given = head(&this).and_then(|own| own.kept(STORAGE_ACCESS));
+                let is_own = !web.site_around(web.realm().global).is_cross;
+                Ok(web.resolved((is_own || was_given.is_some()).into()).into())
+            }),
+            call("requestStorageAccess", request_storage_access),
+        ],
+    ),
+    (
+        "PublicKeyCredential",
+        &[
+            call("static getClientCapabilities", |web, _, _| {
+                let found = web.object_with(&[("conditionalGet", Value::FALSE)]);
+                Ok(web.resolved(found.into()).into())
+            }),
+            call("static isConditionalMediationAvailable", |web, _, _| {
+                Ok(web.resolved(Value::FALSE).into())
+            }),
+            call(
+                "static isUserVerifyingPlatformAuthenticatorAvailable",
+                |web, _, _| Ok(web.resolved(Value::FALSE).into()),
+            ),
+        ],
+    ),
+    (
+        "Document ShadowRoot",
+        &[call("fullscreenElement", |_, this, _| {
+            let shown = head(&this).and_then(|own| own.kept(FULLSCREEN));
+            Ok(shown.unwrap_or(Value::NULL))
+        })],
+    ),
+    (
+        "Window",
+        &[call("showDirectoryPicker", |web, _, _| {
+            let message = "The user aborted a request.";
+            let error = crate::error::new_exception(web, "AbortError", message);
+            Ok(web.rejected(error.into()).into())
+        })],
+    ),
+    (
+        "Navigator",
+        &[call("wakeLock", |web, this, _| {
+            web.kept(this, "wakeLock", || {
+                Ok(web.new_platform(Interface::named("WakeLock"), ()))
+            })
+        })],
+    ),
+    (
+        "WakeLock",
+        &[call("request", |web, _, _| {
+            let lock = web.new_platform(Interface::named("WakeLockSentinel"), ());
+            Ok(web.resolved(lock.into()).into())
+        })],
+    ),
     (
         "Navigator WorkerNavigator",
         &[
@@ -393,6 +520,23 @@ pub const CLASSES: &[Class] = &[
                 let interface = Interface::named("Clipboard");
                 web.kept(this, "clipboard", || Ok(web.new_platform(interface, ())))
             }),
+        ],
+    ),
+    (
+        "Window",
+        &[call("queryLocalFonts", |web, _, _| {
+            let font = web.new_platform(Interface::named("FontData"), ());
+            let fonts = web.new_array(&[font.into()]);
+            Ok(web.resolved(fonts.into()).into())
+        })],
+    ),
+    (
+        "FontData",
+        &[
+            call("family", |web, _, _| Ok(web.text("Arial"))),
+            call("fullName", |web, _, _| Ok(web.text("Arial"))),
+            call("postscriptName", |web, _, _| Ok(web.text("ArialMT"))),
+            call("style", |web, _, _| Ok(web.text("Regular"))),
         ],
     ),
     ("Permissions", &[call("query", query)]),

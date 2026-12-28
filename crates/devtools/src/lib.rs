@@ -13,6 +13,7 @@ pub mod emulation;
 pub mod extensions;
 pub mod frames;
 pub mod hands;
+pub mod measure;
 pub mod message;
 pub mod nodes;
 pub mod passkeys;

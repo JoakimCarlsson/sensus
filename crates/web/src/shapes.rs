@@ -264,6 +264,22 @@ fn has_point(
 /// The members.
 pub const CLASSES: &[Class] = &[
     (
+        "SVGElement",
+        &[call("ownerSVGElement", |web, this, _| {
+            let mut around = web.node(this).parent();
+            while let Some(node) = around {
+                let is_svg = node.as_element().is_some_and(|element| {
+                    element.namespace == Namespace::Svg && element.local == dom::name::svg
+                });
+                if is_svg {
+                    break;
+                }
+                around = node.parent();
+            }
+            Ok(web.wrap_or_null(around))
+        })],
+    ),
+    (
         "SVGGraphicsElement",
         &[
             call("getBBox", |web, this, _| {

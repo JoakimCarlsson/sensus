@@ -92,6 +92,8 @@ pub struct DocumentInfo {
     pub referrer: RefCell<String>,
     /// How much others are told about the address.
     pub policy: RefCell<String>,
+    /// The content security policies it is under.
+    pub csp: RefCell<Vec<Rc<crate::csp::Policy>>>,
     /// When it changed last, as text.
     pub modified: RefCell<String>,
     /// How many scripts must not write.
@@ -233,6 +235,7 @@ impl Web {
             drawings: RefCell::default(),
             referrer: RefCell::default(),
             policy: RefCell::default(),
+            csp: RefCell::default(),
             modified: RefCell::default(),
             no_write: Cell::new(0),
             is_editable: Cell::new(false),
@@ -365,6 +368,10 @@ impl Web {
 
     /// Reports whether the user is in a document or a frame in it.
     pub fn has_focus(&self, document: NodeRef) -> bool {
+        let window = self.global_for(document);
+        if window.is_some_and(|window| self.is_unseen(window)) {
+            return false;
+        }
         let mut document = document;
         while let Some(global) = self.global_for(document)
             && let Some(scope) = self.scope_of(global)
@@ -1133,11 +1140,16 @@ pub const CLASSES: &[Class] = &[
                 "cookie",
                 |web, this, _| {
                     let url = own_info(web, this).url.borrow().clone();
-                    Ok(web.text(&web.client.cookies(&url)))
+                    let site = web.global_for(web.node(this));
+                    let site = site.map(|global| web.site_around(global));
+                    Ok(web.text(&web.client.cookies(&url, site.as_ref())))
                 },
                 |web, this, args| {
                     let url = own_info(web, this).url.borrow().clone();
-                    web.client.set_cookie(&url, &web.string(args[0]));
+                    let text = web.string(args[0]);
+                    let site = web.global_for(web.node(this));
+                    let site = site.map(|global| web.site_around(global));
+                    web.client.set_cookie(&url, &text, site.as_ref());
                     Ok(Value::UNDEFINED)
                 },
             ),

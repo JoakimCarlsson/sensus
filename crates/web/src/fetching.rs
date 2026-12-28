@@ -113,6 +113,15 @@ impl Redirect {
     }
 }
 
+/// The pages around a window, as far as cookies care.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Site {
+    /// The scheme and registrable domain of the outermost page.
+    pub top: String,
+    /// Whether a page of another site is among them.
+    pub is_cross: bool,
+}
+
 /// What a page asks for.
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -159,6 +168,8 @@ pub struct Request {
     /// The number service workers know the window or worker by that asks, or
     /// 0 if none is to answer.
     pub client: u32,
+    /// Why it must not be sent, if the page may not ask for it.
+    pub refusal: Option<&'static str>,
     /// Whether it is for a document that is loaded again or that the history
     /// leads to.
     pub visit: Visit,
@@ -171,6 +182,8 @@ pub struct Request {
     pub is_top: bool,
     /// What the document that asks demands of what it embeds.
     pub embedding: Embedding,
+    /// The site of the pages around the request, if it is made in a page.
+    pub site: Option<Site>,
 }
 
 /// Why a document is asked for.
@@ -209,12 +222,14 @@ impl Request {
             place: 0,
             asker: None,
             sheet: None,
+            refusal: None,
             client: 0,
             visit: Visit::New,
             is_lasting: false,
             is_foreign: false,
             is_top: false,
             embedding: Embedding::Open,
+            site: None,
         }
     }
 
@@ -468,6 +483,21 @@ pub fn is_trustworthy(url: &Url) -> bool {
         || host == "[::1]"
 }
 
+/// Returns the client hints of a browser that was not told to pretend
+/// otherwise, for one that calls itself `agent`.
+pub fn default_hints(agent: &str) -> Vec<(&'static str, String)> {
+    let version = agent.split_once("Chrome/").map_or("", |(_, rest)| rest);
+    let major = version.split('.').next().unwrap_or_default();
+    vec![
+        (
+            "Sec-CH-UA",
+            format!("\"Chromium\";v=\"{major}\", \"Not.A/Brand\";v=\"99\""),
+        ),
+        ("Sec-CH-UA-Mobile", "?0".to_owned()),
+        ("Sec-CH-UA-Platform", "\"Linux\"".to_owned()),
+    ]
+}
+
 /// Returns what the server is told about the page that asks.
 pub fn referrer_for(request: &Request) -> Option<String> {
     let from = request.referrer.as_ref()?;
@@ -700,7 +730,7 @@ impl Waiting {
     fn follow(&mut self, response: &Response, location: &str) -> Result<(), &'static str> {
         self.hops += 1;
         if self.hops > MOST_REDIRECTS {
-            return Err("too many redirects");
+            return Err("net::ERR_TOO_MANY_REDIRECTS");
         }
         self.left = self.relation();
         let request = &mut self.request;
@@ -765,6 +795,7 @@ impl Web {
         if let Some(global) = self.global_for(document) {
             request.origin = self.origin_of(global);
             let scope = self.scope_of(global);
+            request.site = Some(self.site_around(global));
             if let Some(scope) = scope {
                 request.embedding = self.embedding_of(global);
                 request.client = scope.visitor.get();
@@ -1110,7 +1141,7 @@ impl Web {
                 };
             }
             "blob" => return self.read_blob_url(request, local),
-            _ => return fail("nobody knows the scheme of the address"),
+            _ => return fail("net::ERR_ABORTED"),
         }
         if let Some((version, asked)) = self.serve(ticket, waiting) {
             waiting.server = Some(Arc::clone(&version));
@@ -1143,7 +1174,11 @@ impl Web {
     /// Returns the service worker that is to answer a request, with what it is
     /// asked, if there is one.
     fn serve(&self, ticket: u32, waiting: &Waiting) -> Option<(Arc<Version>, Box<Asked>)> {
-        if !self.shared.has_services() || waiting.is_passed || waiting.is_asking {
+        if !self.shared.has_services()
+            || self.bypasses_workers.get()
+            || waiting.is_passed
+            || waiting.is_asking
+        {
             return None;
         }
         let request = &waiting.request;
@@ -1344,9 +1379,45 @@ impl Web {
                 Err(message) => Some(Err(message)),
             }
         };
+        self.report_refusal(ticket, result.as_ref());
         match result {
             Some(outcome) => self.finish(ticket, outcome),
             None => self.advance(ticket),
+        }
+    }
+
+    /// Tells the console of the window that asked if a server did not let
+    /// its page read a response.
+    fn report_refusal(&self, ticket: u32, result: Option<&Outcome>) {
+        let Some(Err(why)) = result else {
+            return;
+        };
+        let reason = match why.as_str() {
+            "the server does not share the response" => {
+                "No 'Access-Control-Allow-Origin' header is present on the requested resource."
+            }
+            "the server gave no permission" => {
+                "Response to preflight request doesn't pass access control check."
+            }
+            _ => return,
+        };
+        let asked = {
+            let fetches = self.roots.fetches.borrow();
+            fetches.get(&ticket).map(|waiting| {
+                let request = &waiting.request;
+                let text = format!(
+                    "Access to fetch at '{}' from origin '{}' has been blocked by CORS policy: {reason}",
+                    request.url, request.origin
+                );
+                (request.place, text)
+            })
+        };
+        let Some((place, text)) = asked else {
+            return;
+        };
+        let window = self.window_at(place);
+        if let Some(scope) = window.and_then(|window| self.scope_of(window)) {
+            self.report_to_console(scope.document(), "javascript", &text);
         }
     }
 

@@ -68,8 +68,6 @@ pub struct Policy {
     requires: bool,
     /// The values of `trusted-types`, if it has that directive.
     names: Option<Vec<String>>,
-    /// Whether `connect-src` is `'none'`.
-    connect_none: bool,
     /// Where reports are sent, as written in `report-uri`.
     reports: Vec<String>,
 }
@@ -84,7 +82,6 @@ fn parse(value: &str, is_enforced: bool) -> Vec<Policy> {
             requires: false,
             names: None,
             reports: Vec::new(),
-            connect_none: false,
         };
         let mut seen: Vec<String> = Vec::new();
         for directive in text.split(';') {
@@ -100,13 +97,12 @@ fn parse(value: &str, is_enforced: bool) -> Vec<Policy> {
                     policy.requires = words.any(|word| word == "'script'");
                 }
                 "trusted-types" => policy.names = Some(words.map(str::to_owned).collect()),
-                "connect-src" => policy.connect_none = words.eq(["'none'"]),
                 "report-uri" => policy.reports = words.map(str::to_owned).collect(),
                 _ => {}
             }
             seen.push(name);
         }
-        (policy.requires || policy.names.is_some() || policy.connect_none).then_some(policy)
+        (policy.requires || policy.names.is_some()).then_some(policy)
     };
     value.split(',').filter_map(read).collect()
 }
@@ -529,18 +525,6 @@ impl Web {
                 "trusted-types-sink",
                 &sample,
             );
-            is_blocked |= policy.is_enforced;
-        }
-        is_blocked
-    }
-
-    /// Tells about a connection to an address that `connect-src` forbids.
-    /// Returns whether it is to be refused.
-    pub(crate) fn connect_violated(&self, address: &str) -> bool {
-        let policies = self.scope().trusted.policies.borrow().clone();
-        let mut is_blocked = false;
-        for policy in policies.iter().filter(|policy| policy.connect_none) {
-            self.violated(policy, "connect-src", address, "");
             is_blocked |= policy.is_enforced;
         }
         is_blocked

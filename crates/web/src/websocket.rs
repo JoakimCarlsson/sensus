@@ -204,8 +204,15 @@ fn create(
 /// Asks the server for the connection of a socket.
 fn connect(web: &Web, object: Obj, sent: Url, protocols: Vec<String>) {
     let SocketData { ticket, global, .. } = *socket(&object);
-    let shown = socket(&object).url.clone();
-    if web.connect_violated(&shown) || crate::fetching::is_blocked_port(&sent) {
+    let own = Url::parse(&socket(&object).url, None).expect("it was made from one");
+    let wanted = crate::csp::Use::Load {
+        destination: "",
+        url: &own,
+        nonce: "",
+        is_parsed: false,
+    };
+    let is_allowed = web.allows(web.document(), None, wanted);
+    if !is_allowed || crate::fetching::is_blocked_port(&sent) {
         web.queue_task(vec![global.erase()], move |web, _| {
             let why = "the port is not allowed".to_owned();
             web.socket_event(ticket, SocketEvent::Failed(why));

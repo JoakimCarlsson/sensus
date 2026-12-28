@@ -395,7 +395,7 @@ fn find_node(agent: &Agent, place: u32, name: &str) -> Result<NodeRef, Lost> {
     }
     let nodes = agent.kept.nodes.borrow();
     let found = number.checked_sub(1).and_then(|at| nodes.get(at));
-    found.copied().ok_or(Lost::Unknown)
+    found.ok_or(Lost::Unknown)?.ok_or(Lost::Stale)
 }
 
 /// Makes the values descriptions stand for.

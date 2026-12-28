@@ -1049,6 +1049,9 @@ impl Builder {
         }
         let node = self.create(heap, tag, Namespace::Html, self.document);
         self.document.append(node);
+        if self.options.scripting {
+            self.added.push(node);
+        }
         self.stack.push(node);
         self.phase = Phase::BeforeHead;
         again

@@ -890,9 +890,10 @@ fn fetch(web: &Web, _: Obj, args: &[Value]) -> Result {
     send(web, object)
 }
 
-/// Lets the promise of a `fetch` fail.
-fn fail_fetch(web: &Web, promise: Obj, message: &str) {
-    let error = web.new_error(ErrorKind::Type, &format!("Failed to fetch: {message}"));
+/// Lets the promise of a `fetch` fail. Programs are not told why, as in
+/// other browsers, so what went wrong is passed by.
+fn fail_fetch(web: &Web, promise: Obj, _: &str) {
+    let error = web.new_error(ErrorKind::Type, "Failed to fetch");
     web.reject_promise(promise, error.into());
 }
 
@@ -986,6 +987,8 @@ pub fn send(web: &Web, object: Obj) -> Result {
         ticket.erase(),
     ];
     let is_hidden = asked.mode == Mode::NoCors && asked.url.origin() != asked.origin;
+    let mut asked = asked;
+    web.guard(&mut asked, web.document(), None);
     if integrity.is_empty() && !(is_hidden && web.shared.has_services()) {
         let slot = RefCell::default();
         let number = web.fetch_pieces(asked, held, move |web, held, piece| {

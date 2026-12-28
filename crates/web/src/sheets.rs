@@ -51,6 +51,31 @@ fn read_scheme(text: &str) -> Option<u8> {
     Some(scheme)
 }
 
+/// The width pages that do not say how wide they are get on mobile devices.
+const WIDE_VIEWPORT: f64 = 980.0;
+
+/// Returns how wide the layout of a document is on a mobile device with a
+/// screen of `screen` pixels, going by its `viewport` meta element.
+fn mobile_width(document: NodeRef, screen: f64) -> f64 {
+    let meta = crate::document::head_of(document).and_then(|head| {
+        head.children().find(|node| {
+            let is_viewport = |value: String| value.eq_ignore_ascii_case("viewport");
+            node.is_html(name::meta) && attribute(*node, name::name).is_some_and(is_viewport)
+        })
+    });
+    let Some(meta) = meta else {
+        return WIDE_VIEWPORT.max(screen);
+    };
+    let content = attribute(meta, name::content).unwrap_or_default();
+    let mut settings = content.split([',', ';']);
+    let width = settings.find_map(|setting| {
+        let (key, value) = setting.split_once('=')?;
+        let is_width = key.trim().eq_ignore_ascii_case("width");
+        is_width.then(|| value.trim().parse::<f64>().ok()).flatten()
+    });
+    width.map_or(screen, |width| width.clamp(1.0, 10_000.0))
+}
+
 /// The style sheet of an element.
 pub struct Owned {
     /// The sheet.
@@ -209,6 +234,13 @@ impl Web {
         if height > 0 {
             device.height = f64::from(height);
         }
+        if device.is_mobile
+            && let Some(scope) = global.and_then(|global| self.scope_of(global))
+        {
+            let width = mobile_width(scope.document(), device.width);
+            device.height = device.height * width / device.width;
+            device.width = width;
+        }
         device
     }
 
@@ -352,7 +384,16 @@ impl Web {
             base: &base,
             is_quirky: is_quirky(node.owner()),
         };
-        let block: Rc<LazyBlock> = Rc::new(Block::parse(&css::preprocess(&text), context).into());
+        let wanted = crate::csp::Use::Inline {
+            kind: crate::csp::Inline::StyleAttribute,
+            nonce: "",
+            text: &text,
+        };
+        let text: &str = match self.permits_quietly(node.owner(), wanted) {
+            true => &text,
+            false => "",
+        };
+        let block: Rc<LazyBlock> = Rc::new(Block::parse(&css::preprocess(text), context).into());
         *own.style.borrow_mut() = Some(block.clone());
         Some(block)
     }
@@ -375,7 +416,8 @@ impl Web {
             return;
         }
         let document = node.owner();
-        let had_sheet = crate::info::info(node).is_some_and(|own| own.sheet.borrow().is_some());
+        let had_sheet = crate::info::info(node)
+            .is_some_and(|own| own.sheet.borrow().is_some() || own.sheet_wait.get() > 0);
         if !is_connected(node) && !had_sheet {
             return;
         }
@@ -399,8 +441,18 @@ impl Web {
         if !kind.is_empty() && !kind.eq_ignore_ascii_case("text/css") {
             return;
         }
+        let text = crate::form::own_text(node);
+        let nonce = attribute(node, name::nonce).unwrap_or_default();
+        let wanted = crate::csp::Use::Inline {
+            kind: crate::csp::Inline::Style,
+            nonce: &nonce,
+            text: &text,
+        };
+        if !self.allows(document, Some(node), wanted) {
+            return;
+        }
         let source = Source {
-            text: css::preprocess(&crate::form::own_text(node)).into_owned(),
+            text: css::preprocess(&text).into_owned(),
             base: self.base_url(document).to_string(),
             is_quirky: is_quirky(document),
         };
@@ -449,6 +501,7 @@ impl Web {
         }
         let integrity = attribute(node, name::integrity).unwrap_or_default();
         let fallback = attribute(node, name::charset).and_then(|label| Encoding::for_label(&label));
+        self.guard(&mut request, document, Some(node));
         self.fetch_shared(request, vec![node.erase()], move |web, held, outcome| {
             let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
             if web.info(node).ticket.get() != ticket {
@@ -584,6 +637,7 @@ impl Web {
             if let Some(base) = Url::parse(&sheet.source.borrow().base, None) {
                 request.referrer = Some(base);
             }
+            self.guard(&mut request, document, Some(node));
             self.fetch_shared(request, vec![node.erase()], move |web, held, outcome| {
                 let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
                 if web.info(node).ticket.get() != ticket {

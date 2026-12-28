@@ -116,6 +116,7 @@ fn from_text(vm: &Vm, args: &Args, prefix: &str, proto: Proto) -> Result {
         Some(body) => code_part(vm, body, &mut is_trusted)?,
         None => vm.to_str(vm.text(""))?,
     };
+    vm.check_evaluation()?;
     let mut text = Builder::with_capacity(params.len() + body.len() + 40);
     text.push_text(prefix);
     text.push_text(" anonymous(");

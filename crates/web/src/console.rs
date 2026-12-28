@@ -135,6 +135,11 @@ pub const CLASSES: &[Class] = &[(
                 false => warn(web, &format!("Timer '{label}' already exists")),
             }
         }),
+        call("timeStamp", |web, _, args| {
+            let label = label(web, args);
+            web.tell(|watcher| watcher.logged(web, "timeStamp", &[web.text(&label)]));
+            Ok(Value::UNDEFINED)
+        }),
         call("timeLog", |web, _, args| show_timer(web, args, false)),
         call("timeEnd", |web, _, args| show_timer(web, args, true)),
     ],

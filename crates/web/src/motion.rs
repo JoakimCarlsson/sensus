@@ -879,7 +879,9 @@ impl Web {
         let mut events = info.motion.events.take();
         events.sort_by(|one, other| {
             let times = match (one.time, other.time) {
-                (Some(one), Some(other)) => one.total_cmp(&other),
+                (Some(one), Some(other)) => {
+                    (one * 1000.0).round().total_cmp(&(other * 1000.0).round())
+                }
                 (one, other) => one.is_some().cmp(&other.is_some()),
             };
             times.then_with(|| compare(one.animation, other.animation))

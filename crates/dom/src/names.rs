@@ -78,6 +78,7 @@ names! {
     noresize "noresize" noshade "noshade" novalidate "novalidate" nowrap "nowrap"
     open "open" optimum "optimum" part "part" ping "ping" placeholder "placeholder"
     playsinline "playsinline" popover "popover" popovertarget "popovertarget"
+    popovertargetaction "popovertargetaction"
     poster "poster" preload "preload" readonly "readonly" referrerpolicy "referrerpolicy"
     rel "rel" required "required" rev "rev" reversed "reversed" role "role" rows "rows"
     rowspan "rowspan" rules "rules" sandbox "sandbox" scheme "scheme" scope "scope"

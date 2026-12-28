@@ -24,6 +24,7 @@ pub(crate) fn global_eval(vm: &Vm, args: &Args) -> Result {
     let Some(text) = vm.code_to_eval(args.get(0))? else {
         return Ok(args.get(0));
     };
+    vm.check_evaluation()?;
     vm.eval(&text.to_wtf8(), None, None, Surroundings::default(), false)
 }
 
@@ -39,6 +40,7 @@ impl Vm {
     /// Returns a source as a script with a number of its own.
     pub(super) fn new_script(&self, source: Vec<u8>, name: &str, first_line: u32) -> Rc<Script> {
         Rc::new(Script {
+            mark: self.mark.borrow().clone(),
             alias: Script::alias_in(&source),
             source,
             name: name.to_owned(),
@@ -64,6 +66,15 @@ impl Vm {
             self.add_stack(object, &title);
         }
         thrown
+    }
+
+    /// Calls a function; the scripts that are read meanwhile carry a mark for
+    /// the host.
+    pub fn marked<R>(&self, mark: &str, body: impl FnOnce() -> R) -> R {
+        let before = self.mark.replace(mark.to_owned());
+        let done = body();
+        self.mark.replace(before);
+        done
     }
 
     /// Runs a script in the current realm and returns the value of its last

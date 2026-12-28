@@ -121,6 +121,7 @@ impl Session {
             let names = names.filter_map(|name| name.as_str().map(str::to_owned));
             session.state().users.extend(names);
         }
+        session.browser.keep_whole();
         let _ = session.wire.call("", "Target.setAutoAttach", auto_attach());
         session
     }

@@ -453,6 +453,8 @@ pub struct Script {
     pub first_line: u32,
     /// Offsets at which lines start, found when needed.
     pub lines: OnceCell<Vec<u32>>,
+    /// What the host wants to know when it asks for modules.
+    pub mark: String,
     /// A number different from that of all other scripts.
     pub id: u32,
 }

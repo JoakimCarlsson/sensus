@@ -27,6 +27,8 @@ pub struct Hooks {
     pub keys: fn(&Vm, Obj, &mut List<'_, Key>) -> Result<()>,
     /// Returns what the current realm may see of the global object of another.
     pub enter: fn(&Vm, Obj, Obj) -> Result<Obj>,
+    /// Fails if the current realm may not run a text as a program.
+    pub compile: fn(&Vm) -> Result<()>,
 }
 
 /// The data of an object that stands for a global object, which may change.
@@ -78,6 +80,18 @@ impl Vm {
         homes
             .iter()
             .find_map(|(proto, realm)| (*proto == object).then_some(*realm))
+    }
+
+    /// Asks the host whether the current realm may run a text as a program.
+    ///
+    /// # Errors
+    ///
+    /// Fails when it may not.
+    pub(crate) fn check_evaluation(&self) -> Result<()> {
+        match self.hooks.get() {
+            Some(hooks) => (hooks.compile)(self),
+            None => Ok(()),
+        }
     }
 
     /// Stores a property a lazy object has, if it does.

@@ -61,6 +61,9 @@ pub struct Fingers {
     down: RefCell<Vec<(Finger, NodeRef, (f64, f64))>>,
     /// Whether they may be a tap: one finger that did not move.
     is_tap: Cell<bool>,
+    /// Whether the page stopped the press of the finger, so that a tap has no
+    /// events of a mouse button.
+    is_muted: Cell<bool>,
 }
 
 unsafe impl Trace for Fingers {
@@ -138,8 +141,16 @@ impl Web {
         })
     }
 
-    /// Tells an element about a finger as a pointer.
-    fn tell_finger(&self, node: NodeRef, kind: &str, finger: &Finger, at: (f64, f64), keys: u8) {
+    /// Tells an element about a finger as a pointer. Returns whether the page
+    /// did not stop the event.
+    fn tell_finger(
+        &self,
+        node: NodeRef,
+        kind: &str,
+        finger: &Finger,
+        at: (f64, f64),
+        keys: u8,
+    ) -> bool {
         let is_down = matches!(kind, "pointerdown" | "pointermove");
         let moment = Moment {
             at,
@@ -152,8 +163,9 @@ impl Web {
             is_touch: true,
         };
         self.roots.hand.nib.set(finger.nib);
-        self.tell_mouse(node, kind, &moment, None);
+        let is_free = self.tell_mouse(node, kind, &moment, None);
         self.roots.hand.nib.set(Nib::default());
+        is_free
     }
 
     /// Puts fingers on the screen, one for each that is not there yet.
@@ -171,9 +183,11 @@ impl Web {
             };
             let at = (spot.x, spot.y);
             own.down.borrow_mut().push((*finger, spot.node, at));
+            let mut is_free = true;
             for kind in ["pointerover", "pointerenter", "pointerdown"] {
-                self.tell_finger(spot.node, kind, finger, at, keys);
+                is_free = self.tell_finger(spot.node, kind, finger, at, keys);
             }
+            own.is_muted.set(!is_free);
             if !self.tell_touch(spot.node, "touchstart", &[finger.id], keys) {
                 own.is_tap.set(false);
             }
@@ -212,14 +226,14 @@ impl Web {
         }
     }
 
-    /// Takes all fingers off the screen that are not given.
-    pub fn touch_end(&self, global: Obj, left: &[u32], keys: u8, is_cancel: bool) {
+    /// Takes the given fingers off the screen, or all if none are given.
+    pub fn touch_end(&self, global: Obj, lifted: &[u32], keys: u8, is_cancel: bool) {
         let own = &self.roots.fingers;
         let gone: Vec<_> = {
             let down = own.down.borrow();
             let gone = down
                 .iter()
-                .filter(|(finger, ..)| !left.contains(&finger.id));
+                .filter(|(finger, ..)| lifted.is_empty() || lifted.contains(&finger.id));
             gone.copied().collect()
         };
         for (finger, node, at) in gone {
@@ -254,6 +268,9 @@ impl Web {
                 held: keys,
             };
             self.roots.hand.is_tapping.set(true);
+            if act == Act::Press && self.roots.fingers.is_muted.get() {
+                self.roots.hand.is_quiet.set(true);
+            }
             self.use_mouse(global, &mouse);
             self.roots.hand.is_tapping.set(false);
         }

@@ -79,12 +79,18 @@ pub enum Note {
     Close(u32),
     /// What pages may do changed.
     Granted,
-    /// The window on the desktop has another size, place or state.
-    Moved(Shape),
     /// Whether any certificate is accepted.
     Trust(bool),
     /// The time zone and language of the page that began a worker.
     Settle(String, String),
+    /// The window of the page got another size or place, and its content
+    /// another size if a client chose that.
+    Resize {
+        /// Where the window is and how it is shown.
+        shape: Shape,
+        /// The size of the content.
+        content: Option<(f64, f64)>,
+    },
     /// A page came to the front of its window or is not there anymore.
     Shown {
         /// The place of the page.
@@ -165,18 +171,34 @@ pub trait Host: Send + Sync {
     fn opened(&self, engine: u32, place: u32, opener: Option<u32>, url: &str) -> bool;
     /// A window shows something else.
     fn changed(&self, engine: u32, place: u32, title: &str, url: &str);
-    /// A client wants a window in front of others.
-    fn raised(&self, engine: u32, place: u32);
+    /// A response a window is to store began to come.
+    fn download_begins(&self, engine: u32, place: u32, url: &str, name: &str);
+    /// What a window was to store could not be loaded.
+    fn download_failed(&self, engine: u32, place: u32, url: &str, name: &str);
     /// A window got something to be stored under a name.
     fn downloaded(&self, engine: u32, place: u32, url: &str, name: &str, body: &[u8]);
     /// A page or worker starts a worker.
     fn spawned(&self, agent: &Agent, start: web::worker::Start);
+    /// A frame is shown apart from the one around it from now on, as sites
+    /// that are isolated are. `parent` is the place of the frame around it and
+    /// `around` that of the frame clients follow which that is in. Returns
+    /// whether it has to wait until clients are ready.
+    fn isolated(&self, engine: u32, place: u32, parent: u32, around: u32, url: &str) -> bool;
+    /// Reports whether frames of other sites than what is around them are
+    /// targets of their own.
+    fn splits_frames(&self) -> bool;
+    /// A frame that was shown apart is not anymore, or is gone.
+    fn joined(&self, engine: u32, place: u32);
     /// A window was closed.
     fn closed(&self, engine: u32, place: u32);
     /// Returns what extensions add to a document of a page.
     fn programs(&self, engine: u32, address: &url::Url, is_top: bool) -> Vec<Program>;
+    /// A window crashed. It stays, but is not offered to new clients.
+    fn crashed(&self, engine: u32, place: u32);
     /// The page ended.
     fn ended(&self, engine: u32);
+    /// A client brought a window to the front.
+    fn activated(&self, engine: u32, place: u32);
 }
 
 /// A command that asked for a document and waits for it.
@@ -210,6 +232,10 @@ pub enum Topic {
     Dom,
     /// Questions about accounts of other sites.
     Accounts,
+    /// Measurements.
+    Performance,
+    /// What the browser finds wrong.
+    Audits,
 }
 
 /// A client that follows a window.
@@ -238,8 +264,14 @@ pub struct Session {
     pub follows_files: Cell<bool>,
     /// Whether what programs log comes with copies for WebDriver.
     pub copies: Cell<bool>,
+    /// The stream of pictures it asked for.
+    pub cast: RefCell<Option<crate::capture::Cast>>,
     /// Whether it follows the page around this worker.
     pub is_shadow: bool,
+    /// The numbers of the nodes whose children it was sent.
+    pub listed: RefCell<HashSet<u32>>,
+    /// What its searches of the DOM found.
+    pub searches: RefCell<Vec<Vec<u32>>>,
 }
 
 impl Session {
@@ -308,6 +340,12 @@ pub struct Frame {
     pub mime: String,
     /// Whether it shows nothing yet, not even an empty page.
     pub is_blank: bool,
+    /// The site its document belongs to.
+    pub site: String,
+    /// Whether it is kept apart from that site by a sandbox.
+    pub is_apart: bool,
+    /// Whether clients follow it apart from the frame around it.
+    pub is_remote: bool,
 }
 
 /// An answer that comes once a promise is settled.
@@ -358,7 +396,7 @@ pub struct Kept {
     /// What programs wrote, for clients that come later.
     pub logs: RefCell<VecDeque<Logged>>,
     /// Nodes by number.
-    pub nodes: RefCell<Vec<NodeRef>>,
+    pub nodes: RefCell<Vec<Option<NodeRef>>>,
     /// The numbers of nodes by address.
     pub numbers: RefCell<HashMap<usize, u32>>,
 }
@@ -563,6 +601,22 @@ impl Agent {
         at
     }
 
+    /// Returns the place of the nearest frame around a place, or the place
+    /// itself, that clients follow on its own.
+    pub fn root_of(&self, place: u32) -> u32 {
+        let frames = self.kept.frames.borrow();
+        let mut at = place;
+        while let Some(parent) = frames
+            .iter()
+            .find(|frame| frame.place == at)
+            .filter(|frame| !frame.is_remote)
+            .and_then(|frame| frame.parent)
+        {
+            at = parent;
+        }
+        at
+    }
+
     /// Looks at a frame.
     pub fn frame<R>(&self, place: u32, look: impl FnOnce(&mut Frame) -> R) -> Option<R> {
         let mut frames = self.kept.frames.borrow_mut();
@@ -577,15 +631,15 @@ impl Agent {
         self.frame(place, |frame| frame.window)
     }
 
-    /// Returns the sessions that follow the window around a place and want to
-    /// be told about something.
+    /// Returns the sessions that follow the frame tree a place is in and want
+    /// to be told about something.
     pub fn listeners(&self, place: u32, topic: Topic) -> Vec<Rc<Session>> {
         let sessions = self.sessions.borrow();
         if sessions.is_empty() {
             return Vec::new();
         }
-        let top = self.top_of(place);
-        let fits = |session: &&Rc<Session>| session.place == top && session.wants(topic);
+        let root = self.root_of(place);
+        let fits = |session: &&Rc<Session>| session.place == root && session.wants(topic);
         sessions.iter().filter(fits).cloned().collect()
     }
 
@@ -637,6 +691,7 @@ impl Agent {
                 }
             }
             let wait = self.settle_network();
+            let wait = crate::capture::cast(self, wait);
             if !self.page.step(wait) {
                 if self.owner.is_some() {
                     self.web().rest();
@@ -674,7 +729,10 @@ impl Agent {
                     cancels_files: Cell::new(false),
                     follows_files: Cell::new(false),
                     copies: Cell::new(false),
+                    cast: RefCell::default(),
                     is_shadow,
+                    listed: RefCell::default(),
+                    searches: RefCell::default(),
                 });
                 if self.owner.is_some() && !is_shadow && self.web().is_worker_ready() {
                     session.send("Inspector.workerScriptLoaded", message::nothing());
@@ -714,18 +772,18 @@ impl Agent {
                 }
             }
             Note::Granted => self.web().grants_changed(),
-            Note::Moved(shape) => {
+            Note::Resize { shape, content } => {
                 let mut device = self.web().device.get();
-                if self.pretence.borrow().size.is_none() {
-                    (device.width, device.height) = (shape.width, shape.height);
-                    (device.screen_width, device.screen_height) = (
-                        device.screen_width.max(shape.width),
-                        device.screen_height.max(shape.height),
-                    );
-                }
                 (device.left, device.top) = (shape.left, shape.top);
                 device.outer = Some((shape.width, shape.height));
                 device.is_hidden = shape.state == "minimized";
+                let is_emulated = self.pretence.borrow().is_emulated;
+                if let Some((width, height)) = content.filter(|_| !is_emulated) {
+                    (device.width, device.height) = (width, height);
+                    device.screen_width = device.screen_width.max(shape.width);
+                    device.screen_height = device.screen_height.max(shape.height);
+                    self.pretence.borrow_mut().size = content;
+                }
                 self.web().set_device(device);
             }
             Note::Shown {
@@ -759,8 +817,11 @@ impl Agent {
             self.web().release_window(window);
         } else if let Some(url) = self.start.borrow_mut().take() {
             self.page.navigate(url);
-        } else if self.frame(place, |frame| frame.is_blank) == Some(true) {
-            self.show_blank(window, true);
+        } else if self.top_of(place) == place
+            && self.frame(place, |f| f.is_blank) == Some(true)
+            && !self.web().is_heading(window)
+        {
+            self.show_blank(window, true, true);
         }
     }
 
@@ -796,8 +857,18 @@ impl Agent {
                 name,
                 &command.params,
             )),
+            "Autofill" if name == "trigger" => Some(crate::nodes::autofill(self, &command.params)),
+            "Autofill" | "DeviceAccess" if matches!(name, "enable" | "disable") => {
+                Some(Ok(message::nothing()))
+            }
             "HeapProfiler" if name == "collectGarbage" => {
+                self.forget_gone_nodes();
                 self.web().heap.collect();
+                Some(Ok(message::nothing()))
+            }
+            "Performance" => Some(crate::measure::run(self, session, name)),
+            "Audits" if matches!(name, "enable" | "disable") => {
+                session.follow(Topic::Audits, name == "enable");
                 Some(Ok(message::nothing()))
             }
             "Security" if name == "setIgnoreCertificateErrors" => {
@@ -819,8 +890,7 @@ impl Agent {
             )),
             "Profiler" => Some(crate::coverage::run_profiler(self, name)),
             "Tracing" => Some(crate::tracing::run(self, session, name, &command.params)),
-            "Security" | "Performance" | "Audits" | "HeapProfiler" | "Inspector"
-            | "ServiceWorker" | "Overlay"
+            "Security" | "HeapProfiler" | "Inspector" | "ServiceWorker" | "Overlay"
                 if matches!(name, "enable" | "disable") =>
             {
                 Some(Ok(message::nothing()))
@@ -874,6 +944,30 @@ impl Agent {
                 _ => false,
             });
             let Some(note) = note else { return };
+            self.take(note);
+        }
+    }
+
+    /// Takes care of clients of a frame that is now shown apart, until they
+    /// let it go on.
+    pub fn hold_apart(self: &Rc<Self>, place: u32) {
+        let is_about = |note: &Note| match note {
+            Note::Attach { place: other, .. } => *other == place,
+            Note::Detach(_) => true,
+            Note::Command(command) => self
+                .session(&command.session)
+                .is_some_and(|session| session.place == place),
+            _ => false,
+        };
+        while let Some(note) = self.link.wait_briefly(PATIENCE, is_about) {
+            if let Note::Command(command) = &note
+                && command.method == "Runtime.runIfWaitingForDebugger"
+            {
+                if let Some(session) = self.session(&command.session) {
+                    self.answer(&session, command.id, Ok(message::nothing()));
+                }
+                return;
+            }
             self.take(note);
         }
     }

@@ -255,7 +255,7 @@ fn object_length(web: &Web, object: Obj) -> usize {
 }
 
 /// Describes an error with its stack, whose first line is what the error says
-/// now.
+/// now: its name, or that of its class if it has no own one, and its message.
 fn describe_error(web: &Web, object: Obj, class: &str) -> String {
     let read = |name: &str| {
         let value = web.peek(object, web.key(name));
@@ -263,19 +263,22 @@ fn describe_error(web: &Web, object: Obj, class: &str) -> String {
     };
     let stack = web.stack_of(object).or_else(|| read("stack"));
     let message = read("message").unwrap_or_default();
-    let Some(stack) = stack.filter(|stack| !stack.is_empty()) else {
-        let name = read("name").unwrap_or_else(|| class.to_owned());
-        return match message.is_empty() {
-            true => name,
-            false => format!("{name}: {message}"),
-        };
+    let is_plain = |name: &String| name == "Error" && class != "Object";
+    let name = read("name").filter(|name| !is_plain(name));
+    let name = name.unwrap_or_else(|| class.to_owned());
+    let header = match message.is_empty() {
+        true => name,
+        false => format!("{name}: {message}"),
     };
-    if message.is_empty() || stack.contains(&message) {
+    let Some(stack) = stack.filter(|stack| !stack.is_empty()) else {
+        return header;
+    };
+    if stack.starts_with(&header) {
         return stack;
     }
     match stack.find("\n    at ") {
-        Some(at) => format!("{class}: {message}{}", &stack[at..]),
-        None => format!("{class}: {message}"),
+        Some(at) => format!("{header}{}", &stack[at..]),
+        None => header,
     }
 }
 
@@ -283,10 +286,26 @@ fn describe_error(web: &Web, object: Obj, class: &str) -> String {
 ///
 /// # Errors
 ///
-/// Fails when it is too deep or cannot be copied.
-pub fn copy(web: &Web, value: Value, depth: usize) -> Result<Json, Failure> {
-    if depth > MOST_DEPTH {
-        return fail("CBOR: stack limit exceeded");
+/// Fails when it is too deep, refers to itself or cannot be copied.
+pub fn copy(web: &Web, value: Value) -> Result<Json, Failure> {
+    copy_inside(web, value, &mut Vec::new())
+}
+
+/// Copies a value found inside the given objects, the outermost one first.
+///
+/// # Errors
+///
+/// Fails as [`copy`] does.
+fn copy_inside(web: &Web, value: Value, around: &mut Vec<Obj>) -> Result<Json, Failure> {
+    if around.len() > MOST_DEPTH {
+        let endless = around
+            .iter()
+            .enumerate()
+            .any(|(at, one)| around[..at].contains(one));
+        return fail(match endless {
+            true => "Object reference chain is too long",
+            false => "CBOR: stack limit exceeded",
+        });
     }
     if value.is_nullish() {
         return Ok(Json::Null);
@@ -306,15 +325,18 @@ pub fn copy(web: &Web, value: Value, depth: usize) -> Result<Json, Failure> {
     if Vm::nature(object) == Nature::Array {
         let count = object_length(web, object);
         let mut items = Vec::with_capacity(count.min(1 << 16));
+        around.push(object);
         for index in 0..count {
             let item = web.get(object, web.index_key(index as f64));
             let item = item.map_err(|_| failed(web))?;
-            items.push(copy(web, item, depth + 1)?);
+            items.push(copy_inside(web, item, around)?);
         }
+        around.pop();
         return Ok(Json::Array(items));
     }
     let mut members = Vec::new();
     let keys = web.own_keys(object).map_err(|_| failed(web))?;
+    around.push(object);
     for key in keys.iter().filter(|key| key.as_symbol().is_none()) {
         let own = web.own_property(object, *key).map_err(|_| failed(web))?;
         if !own.is_some_and(|own| own.attributes.is_enumerable()) {
@@ -324,8 +346,9 @@ pub fn copy(web: &Web, value: Value, depth: usize) -> Result<Json, Failure> {
         if item.is_undefined() {
             continue;
         }
-        members.push((key.display(), copy(web, item, depth + 1)?));
+        members.push((key.display(), copy_inside(web, item, around)?));
     }
+    around.pop();
     Ok(Json::Object(members))
 }
 
@@ -393,7 +416,7 @@ pub fn show(web: &Web, handles: &Handles, value: Value, look: Look) -> Answer {
     let is_function = object.is_callable() && object.kind() != Kind::Masked;
     let mut shown = object! { "type": if is_function { "function" } else { "object" } };
     if look.by_value {
-        shown.set("value", copy(web, value, 0)?);
+        shown.set("value", copy(web, value)?);
         return Ok(shown);
     }
     if let Some(subtype) = subtype(web, object).filter(|_| !is_function) {

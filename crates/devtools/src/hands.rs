@@ -89,6 +89,12 @@ fn mouse(agent: &Agent, session: &Session, params: &Json) -> Answer {
         kind => return invalid(format!("Unexpected event type '{kind}'")),
     };
     let clicks = params.get("clickCount").as_i64().unwrap_or(0);
+    let is_free = params.get("buttons").as_i64().unwrap_or(0) == 0;
+    let device = agent.web().device.get();
+    let is_outside = x < 0.0 || y < 0.0 || x >= device.width || y >= device.height;
+    if matches!(act, Act::Move) && is_free && is_outside {
+        return Ok(nothing());
+    }
     let done = Mouse {
         act,
         x,
@@ -231,8 +237,8 @@ fn touch(agent: &Agent, session: &Session, params: &Json) -> Answer {
         "touchStart" => web.touch_start(window, &fingers, held),
         "touchMove" => web.touch_move(window, &fingers, held),
         kind @ ("touchEnd" | "touchCancel") => {
-            let left: Vec<u32> = fingers.iter().map(|finger| finger.id).collect();
-            web.touch_end(window, &left, held, kind == "touchCancel");
+            let lifted: Vec<u32> = fingers.iter().map(|finger| finger.id).collect();
+            web.touch_end(window, &lifted, held, kind == "touchCancel");
         }
         kind => return invalid(format!("Unexpected event type '{kind}'")),
     }

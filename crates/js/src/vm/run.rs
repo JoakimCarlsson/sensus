@@ -855,6 +855,7 @@ impl Vm {
                                 let (scope, around) = code.scopes[extra.get_wide() as usize];
                                 let env = env!(extra.a);
                                 let strict = op.x & 1 != 0;
+                                tri!(self.check_evaluation());
                                 let source = text.to_wtf8();
                                 value = tri!(self.eval(&source, scope, env, around, strict));
                             }

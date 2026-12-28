@@ -175,6 +175,7 @@ fn connect(web: &Web, object: Obj) {
         return;
     };
     let mut request = web.request(scope.document(), own.url.clone(), "");
+    web.guard(&mut request, scope.document(), None);
     request.api = "EventSource";
     request.origin = web.origin_of(own.global);
     request.mode = Mode::Cors;
@@ -230,7 +231,9 @@ fn follow(web: &Web, object: Obj, piece: Piece) {
             *own.last.borrow_mut() = last;
         }
         Piece::End => try_later(web, object),
-        Piece::Failed(why) if why.starts_with("net::") => try_later(web, object),
+        Piece::Failed(why) if why.starts_with("net::") && why != "net::ERR_ABORTED" => {
+            try_later(web, object);
+        }
         Piece::Failed(_) => fail(web, object),
     }
 }

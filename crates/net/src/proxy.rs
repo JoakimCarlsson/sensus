@@ -90,8 +90,13 @@ impl Proxy {
         first
     }
 
-    /// Returns the one that takes requests to a host, if one does.
-    pub(crate) fn choose(self: &Arc<Self>, scheme: &str, host: &str) -> Option<Arc<Proxy>> {
+    /// Returns the one that takes requests to a port of a host, if one does.
+    pub(crate) fn choose(
+        self: &Arc<Self>,
+        scheme: &str,
+        host: &str,
+        port: u16,
+    ) -> Option<Arc<Proxy>> {
         let scheme = match scheme {
             "ws" => "http",
             "wss" => "https",
@@ -99,27 +104,20 @@ impl Proxy {
         };
         let mut all = std::iter::successors(Some(self), |proxy| proxy.next.as_ref());
         all.find(|proxy| proxy.only.as_deref().is_none_or(|only| only == scheme))
-            .filter(|_| !self.bypasses(host))
+            .filter(|_| !self.bypasses(host, port))
             .cloned()
     }
 
-    /// Reports whether a host is reached directly.
-    pub fn bypasses(&self, host: &str) -> bool {
-        self.bypass.iter().any(|rule| match rule.trim() {
-            "" => false,
-            "*" => true,
-            "<local>" => !host.contains('.') && !host.contains(':'),
-            rule => {
-                let rule = rule.trim_start_matches('*');
-                match rule.strip_prefix('.') {
-                    Some(domain) => {
-                        host.eq_ignore_ascii_case(domain)
-                            || (host.len() > rule.len()
-                                && host[host.len() - rule.len()..].eq_ignore_ascii_case(rule))
-                    }
-                    None => host.eq_ignore_ascii_case(rule),
-                }
-            }
+    /// Reports whether a port of a host is reached directly.
+    pub fn bypasses(&self, host: &str, port: u16) -> bool {
+        self.bypass.iter().any(|rule| {
+            let rule = rule.trim();
+            let named = rule.rsplit_once(':').and_then(|(name, number)| {
+                let is_whole = !name.contains(':') || name.ends_with(']');
+                Some((name, number.parse::<u16>().ok().filter(|_| is_whole)?))
+            });
+            let (rule, wanted) = named.map_or((rule, port), |(name, number)| (name, number));
+            wanted == port && fits_host(rule.trim_matches(['[', ']']), host)
         })
     }
 
@@ -130,6 +128,26 @@ impl Proxy {
             "Basic {}",
             base64(format!("{name}:{password}").as_bytes())
         ))
+    }
+}
+
+/// Reports whether a host is one a rule of a bypass list names.
+fn fits_host(rule: &str, host: &str) -> bool {
+    match rule {
+        "" => false,
+        "*" => true,
+        "<local>" => !host.contains('.') && !host.contains(':'),
+        rule => {
+            let rule = rule.trim_start_matches('*');
+            match rule.strip_prefix('.') {
+                Some(domain) => {
+                    host.eq_ignore_ascii_case(domain)
+                        || (host.len() > rule.len()
+                            && host[host.len() - rule.len()..].eq_ignore_ascii_case(rule))
+                }
+                None => host.eq_ignore_ascii_case(rule),
+            }
+        }
     }
 }
 

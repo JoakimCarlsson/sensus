@@ -460,6 +460,8 @@ pub struct Vm {
     /// The first second, the end and the milliseconds from universal time of the
     /// span of local time that was used last.
     pub(crate) zone_span: Cell<(i64, i64, f64)>,
+    /// What scripts that are read now carry for the host.
+    pub(crate) mark: RefCell<String>,
     /// The name of the local time last written, with the seconds it holds for.
     pub(crate) zone_name: RefCell<(i64, i64, String)>,
     /// The state of the random numbers.
@@ -525,6 +527,7 @@ impl Vm {
             zone: RefCell::new(time::Zone::local()),
             language: RefCell::new("en-US".to_owned()),
             zone_span: Cell::new((0, 0, 0.0)),
+            mark: RefCell::default(),
             zone_name: RefCell::default(),
             random: Cell::new(seed()),
             stack_limit: address.saturating_sub(STACK_SIZE),

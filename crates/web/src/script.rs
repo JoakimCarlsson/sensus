@@ -1,5 +1,6 @@
 //! Loading documents and running their scripts.
 
+use crate::csp::{Inline, Use};
 use crate::document::{Ready, info};
 use crate::event;
 use crate::fetching::{Mode, Request};
@@ -210,7 +211,7 @@ impl Web {
     pub fn start_parser(&self, document: NodeRef) {
         let info = info(document).expect("the document has data");
         let options = html::Options {
-            scripting: true,
+            scripting: self.device.get().has_scripts,
             shadow_roots: true,
             srcdoc: info.url.borrow().to_string() == "about:srcdoc",
         };
@@ -535,6 +536,9 @@ impl Web {
         let Some(global) = self.global_for(document) else {
             return;
         };
+        if !self.device.get().has_scripts {
+            return;
+        }
         let element = node.as_element().expect("scripts are elements");
         let was_parsed = own.is_parsed.get();
         let text = crate::form::own_text(node);
@@ -567,6 +571,20 @@ impl Web {
         own.is_started.set(true);
         if kind == Kind::Classic && element.has_attribute(name::nomodule) {
             return;
+        }
+        if !self.may_script(document) {
+            return;
+        }
+        if src.is_none() {
+            let nonce = crate::form::attribute(node, name::nonce).unwrap_or_default();
+            let wanted = Use::Inline {
+                kind: Inline::Script,
+                nonce: &nonce,
+                text: &text,
+            };
+            if !self.allows(document, Some(node), wanted) {
+                return;
+            }
         }
         let (is_async, is_deferred) = (
             element.has_attribute(name::async_) || (!was_parsed && !own.is_ordered.get()),
@@ -604,7 +622,10 @@ impl Web {
                 self.queue_pending(node, turn);
                 let realm = self.realm_of_window(global);
                 let name = base.to_string();
-                let parsed = self.in_realm(realm, || self.parse_module(text.as_bytes(), &name, 1));
+                let mark = crate::form::attribute(node, name::nonce).unwrap_or_default();
+                let parsed = self.in_realm(realm, || {
+                    self.marked(&mark, || self.parse_module(text.as_bytes(), &name, 1))
+                });
                 self.module_parsed(node, parsed);
                 return;
             }
@@ -659,6 +680,7 @@ impl Web {
         {
             request.policy = policy;
         }
+        self.guard(&mut request, node.owner(), Some(node));
         request
     }
 
@@ -799,7 +821,10 @@ impl Web {
         let shown = Some(node).filter(|node| crate::node::root(*node).as_shadow().is_none());
         let before = info.current_script.replace(shown);
         let realm = self.realm_of_window(global);
-        self.enter(realm, || self.run_script_at(text.as_bytes(), url, line));
+        let mark = crate::form::attribute(node, name::nonce).unwrap_or_default();
+        self.enter(realm, || {
+            self.marked(&mark, || self.run_script_at(text.as_bytes(), url, line))
+        });
         info.current_script.set(before);
     }
 
@@ -957,7 +982,10 @@ impl Web {
                 let text = encoding::decode(&response.body, Encoding::UTF_8);
                 let realm = web.realm_of_window(global);
                 let name = response.url.to_string();
-                let parsed = web.in_realm(realm, || web.parse_module(text.as_bytes(), &name, 1));
+                let mark = crate::form::attribute(node, name::nonce).unwrap_or_default();
+                let parsed = web.in_realm(realm, || {
+                    web.marked(&mark, || web.parse_module(text.as_bytes(), &name, 1))
+                });
                 if let Ok(module) = parsed {
                     web.roots.modules.borrow_mut().insert(key, module);
                 }
@@ -1155,6 +1183,7 @@ impl Host for Modules {
         if !["", "json", "css", "text"].contains(&kind.as_str()) {
             return fail(&format!("\"{kind}\" is not a valid module type."));
         }
+        let mark = referrer.mark.clone();
         let referrer = if Url::parse(&referrer.name, None).is_some() {
             referrer.name.clone()
         } else {
@@ -1185,7 +1214,8 @@ impl Host for Modules {
             "text" => "text",
             _ => "script",
         };
-        let request = web.request(document, url, destination);
+        let mut request = web.request(document, url, destination);
+        web.guard_as(&mut request, document, None, &mark);
         web.fetch_shared(
             request.shared_with(Some("")),
             vec![global.erase()],
@@ -1227,7 +1257,9 @@ impl Host for Modules {
                             .new_sheet(&text)
                             .map(|value| web.new_value_module(value)),
                         "text" => Ok(web.new_value_module(web.text(&text))),
-                        _ => web.parse_module(text.as_bytes(), &response.url.to_string(), 1),
+                        _ => web.marked(&mark, || {
+                            web.parse_module(text.as_bytes(), &response.url.to_string(), 1)
+                        }),
                     };
                     match parsed {
                         Ok(module) => {
@@ -1313,6 +1345,14 @@ pub fn compile_handler(
     let Some(global) = web.global_for(node.owner()) else {
         return Value::NULL;
     };
+    let wanted = Use::Inline {
+        kind: Inline::Handler,
+        nonce: "",
+        text: source,
+    };
+    if !web.may_script(node.owner()) || !web.allows(node.owner(), Some(node), wanted) {
+        return Value::NULL;
+    }
     let params = if name == "onerror" && for_window {
         "event, source, lineno, colno, error"
     } else {

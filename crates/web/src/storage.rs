@@ -2,6 +2,7 @@
 
 use crate::bind::{Class, call};
 use crate::exotic::Rules;
+use crate::fetching::Site;
 use crate::idl::Interface;
 use crate::object::data;
 use crate::shared::lock;
@@ -10,8 +11,12 @@ use gc::{Gc, Marker, Trace};
 use js::object::Obj;
 use js::value::{Result, Value};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Whether what an origin stores is kept apart by the site of the page around
+/// it, as it is unless the browser is told otherwise.
+pub static PARTITIONS: AtomicBool = AtomicBool::new(true);
 /// How many characters an origin can store.
 const MOST: usize = 5 * 1024 * 1024;
 
@@ -228,6 +233,9 @@ impl Web {
     /// Returns what tells apart the things an origin stores in a window, which
     /// depends on the site of the page around it.
     pub fn storage_key_of(&self, own: &crate::origin::Origin, global: Option<Obj>) -> String {
+        if !PARTITIONS.load(Ordering::Relaxed) {
+            return own.key().to_string();
+        }
         let parent = |global: &Obj| self.scope_of(*global)?.window.as_ref()?.parent.get();
         let top = std::iter::successors(global, parent).last();
         let top = top.and_then(|top| Some(self.scope_of(top)?.origin.borrow().clone()));
@@ -236,10 +244,55 @@ impl Web {
             _ => own.key().to_string(),
         }
     }
+
+    /// Returns the site of the outermost page around a window and whether a
+    /// page of another site is among them.
+    pub fn site_around(&self, global: Obj) -> Site {
+        let parent = |global: &Obj| self.scope_of(*global)?.window.as_ref()?.parent.get();
+        let chain: Vec<_> = std::iter::successors(Some(global), parent)
+            .filter_map(|global| Some(self.scope_of(global)?.origin.borrow().clone()))
+            .collect();
+        let top = chain.last();
+        Site {
+            top: top.map_or_else(String::new, |top| top.site()),
+            is_cross: top.is_some_and(|top| chain.iter().any(|own| !own.is_same_site(top))),
+        }
+    }
+}
+
+/// An object of the platform that needs nothing of its own.
+struct Plain;
+
+unsafe impl Trace for Plain {
+    fn trace(&self, _: &mut Marker) {}
 }
 
 /// The members.
 pub const CLASSES: &[Class] = &[
+    (
+        "Navigator WorkerNavigator",
+        &[call("storage", |web, this, _| {
+            web.kept(this, "storage", || {
+                Ok(web.new_platform(Interface::named("StorageManager"), Plain))
+            })
+        })],
+    ),
+    (
+        "StorageManager",
+        &[call("getDirectory", |web, this, _| {
+            web.kept(this, "root", || {
+                let interface = Interface::named("FileSystemDirectoryHandle");
+                Ok(web.new_platform(interface, Plain))
+            })
+        })],
+    ),
+    (
+        "FileSystemHandle",
+        &[
+            call("kind", |web, _, _| Ok(web.text("directory"))),
+            call("name", |web, _, _| Ok(web.text(""))),
+        ],
+    ),
     (
         "Window",
         &[

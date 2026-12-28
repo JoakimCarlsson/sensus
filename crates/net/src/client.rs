@@ -7,7 +7,7 @@ use crate::sys::{Interest, Poller, Readiness, Waker, start_connect};
 use crate::{Error, Event, KeyHash, Proxy, ProxyKind, Request, Timing, TlsInfo};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,6 +27,9 @@ const WAKER: u64 = u64::MAX;
 
 /// Receives what happens to a request, on the network thread.
 type Sink = Box<dyn FnMut(Event) + Send>;
+
+/// Whether servers are not offered HTTP/2.
+pub static HTTP1_ONLY: AtomicBool = AtomicBool::new(false);
 
 /// Settings for all requests of a client.
 #[derive(Clone, Default, Debug)]
@@ -145,11 +148,15 @@ impl Client {
 
     /// Sends a request. `sink` is called on the network thread and must not
     /// block.
-    pub fn start(&self, request: Request, sink: impl FnMut(Event) + Send + 'static) -> Handle {
+    pub fn start(&self, mut request: Request, sink: impl FnMut(Event) + Send + 'static) -> Handle {
         let id = self.shared.next.fetch_add(1, Ordering::Relaxed);
+        let key = Key::new(&request);
+        if key.login.is_some() {
+            request.headers.remove("proxy-authorization");
+        }
         self.shared.send(Command::Start(Box::new(Job {
             id,
-            key: Key::new(&request),
+            key,
             request,
             sink: Box::new(sink),
             queued: Instant::now(),
@@ -189,6 +196,8 @@ struct Key {
     upgrade: bool,
     /// The partition of the request.
     partition: u64,
+    /// What a tunnel is asked for with, after a proxy wanted to know.
+    login: Option<String>,
 }
 
 impl Key {
@@ -197,21 +206,27 @@ impl Key {
         let host = request.url.hostname();
         let secure = matches!(request.url.scheme(), "https" | "wss");
         let bare = host.trim_matches(['[', ']']);
+        let port = request
+            .url
+            .effective_port()
+            .unwrap_or(if secure { 443 } else { 80 });
         let proxy = request.proxy.as_ref();
-        let proxy = proxy.and_then(|proxy| proxy.choose(request.url.scheme(), bare));
+        let proxy = proxy.and_then(|proxy| proxy.choose(request.url.scheme(), bare, port));
         let mut key = Key {
             secure,
             host,
-            port: request
-                .url
-                .effective_port()
-                .unwrap_or(if secure { 443 } else { 80 }),
+            port,
             proxy,
             insecure: request.insecure,
             private: request.private,
             upgrade: request.upgrade,
             partition: request.partition,
+            login: None,
         };
+        if key.proxy.is_some() && !key.is_forwarded() {
+            let login = request.headers.get("proxy-authorization");
+            key.login = login.map(str::to_owned);
+        }
         if key.is_forwarded() {
             key.host = String::new();
             key.port = 0;
@@ -256,13 +271,13 @@ impl Key {
                 steps.push(Step::SocksConnect(self.host.clone(), self.port));
             } else if !self.is_forwarded() {
                 let target = format!("{}:{}", self.host, self.port);
-                steps.push(Step::Tunnel(target, proxy.clone()));
+                steps.push(Step::Tunnel(target, proxy.clone(), self.login.clone()));
             }
         }
         if self.secure {
             steps.push(Step::Secure {
                 host: self.host.clone(),
-                http2: !self.upgrade,
+                http2: !self.upgrade && !HTTP1_ONLY.load(Ordering::Relaxed),
                 insecure: self.insecure,
                 keys: Arc::clone(keys),
             });
@@ -292,6 +307,12 @@ struct Job {
 }
 
 impl Job {
+    /// Hands on an answer that has no body, in place of the one of the server.
+    fn answer(mut self, head: Box<crate::Head>) {
+        (self.sink)(Event::Head(head));
+        (self.sink)(Event::End(0));
+    }
+
     /// Reports a failure.
     fn fail(mut self, error: Error) {
         (self.sink)(Event::Failed(error));
@@ -1225,6 +1246,10 @@ impl Driver {
         let Some(connection) = self.remove(id) else {
             return;
         };
+        let challenge = match connection.phase {
+            Phase::Preparing(wire) => wire.challenge,
+            _ => None,
+        };
         let Some(group) = self.groups.get_mut(&connection.key) else {
             return;
         };
@@ -1235,7 +1260,10 @@ impl Driver {
         });
         if !others {
             for job in std::mem::take(&mut group.waiting) {
-                job.fail(error.clone());
+                match &challenge {
+                    Some(head) => job.answer(head.clone()),
+                    None => job.fail(error.clone()),
+                }
             }
         }
         self.serve(&connection.key);

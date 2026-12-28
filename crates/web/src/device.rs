@@ -3,6 +3,7 @@
 use crate::event::fire;
 use crate::web::Web;
 use css::media::Device;
+use gc::List;
 use js::object::Obj;
 use js::value::Value;
 
@@ -104,18 +105,30 @@ impl Web {
         });
     }
 
+    /// Has pages behave as if they were in front whatever else is.
+    pub fn force_focus(&self, is_forced: bool) {
+        self.change_sight(|| self.is_watched.set(is_forced));
+    }
+
+    /// Changes what decides which windows are seen and tells programs in those
+    /// for which that changed.
+    fn change_sight(&self, change: impl FnOnce()) {
+        let windows = List::from_vec(&self.heap, self.all_windows());
+        let before: Vec<bool> = windows.iter().map(|it| self.is_unseen(*it)).collect();
+        change();
+        for (global, was_unseen) in windows.iter().zip(before) {
+            if self.is_unseen(*global) != was_unseen {
+                self.tell_visibility(*global);
+            }
+        }
+    }
+
     /// Notes whether a window without another one around it is in front of
     /// others, and whether it is the one that is used.
     pub fn set_front(&self, top: Obj, is_shown: bool, is_used: bool) {
         let place = self.place(top);
         place.is_left.set(!is_used);
-        if place.is_behind.replace(!is_shown) == is_shown {
-            for global in self.all_windows() {
-                if self.top_of(global) == top {
-                    self.tell_visibility(global);
-                }
-            }
-        }
+        self.change_sight(|| place.is_behind.set(!is_shown));
     }
 
     /// Returns the outermost window around one.
@@ -126,8 +139,9 @@ impl Web {
 
     /// Reports whether people cannot see the document of a window.
     pub(crate) fn is_unseen(&self, global: Obj) -> bool {
+        let is_watched = self.is_watched.get();
         let is_behind = || self.place(self.top_of(global)).is_behind.get();
-        !self.is_watched.get() && (self.device.get().is_hidden || is_behind())
+        !is_watched && (self.device.get().is_hidden || is_behind())
     }
 
     /// Notes that the network is gone or back, and tells programs.

@@ -297,6 +297,19 @@ impl<'a> Scanner<'a> {
         Some(name)
     }
 
+    /// Takes the `@` a rule starts with and the name after it, which may be
+    /// followed at once by a parenthesis. Without a name only the `@` is taken.
+    fn at_keyword(&mut self) -> Option<String> {
+        let mut tokenizer = Tokenizer::new(self.rest());
+        let Some(Token::AtKeyword(name)) = tokenizer.next() else {
+            self.at += 1;
+            return None;
+        };
+        let name = name.into_owned();
+        self.at += tokenizer.position();
+        Some(name)
+    }
+
     /// Skips a block after its opening bracket and returns where its inside
     /// is.
     fn block(&mut self) -> Range<usize> {
@@ -643,8 +656,7 @@ impl Rules<'_> {
 
     /// Reads a rule that starts with `@`.
     fn at_rule(&mut self, scanner: &mut Scanner, is_nested: bool) -> Option<Rc<Rule>> {
-        scanner.at += 1;
-        let name = scanner.name();
+        let name = scanner.at_keyword();
         let start = scanner.at;
         let stop = scanner.skim(b"{;");
         let prelude = self.source.text[start..scanner.at].to_owned();

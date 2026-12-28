@@ -195,6 +195,8 @@ impl Web {
     ) {
         let scope = self.scope_of(global).expect("the object is a window");
         scope.realm().outer.set(Some(outer));
+        let name = self.key("globalThis");
+        self.put(global, name, outer.into(), Attributes::HIDDEN);
         if let Some(head) = crate::object::head(&global) {
             head.rules.set(Some(&FRAMES));
         }
@@ -352,11 +354,17 @@ impl Web {
         }
         window.is_closed.set(true);
         self.tell(|watcher| watcher.window_gone(self, global));
+        let mut gone = window.worlds.borrow().clone();
+        gone.push(global);
         self.roots
             .globals
             .borrow_mut()
-            .retain(|known| *known != global);
-        self.roots.tasks.drop_for(global);
+            .retain(|known| !gone.contains(known));
+        for global in &gone {
+            self.roots.tasks.drop_for(*global);
+        }
+        self.drop_observers(&gone);
+        self.forget_hand();
         self.drop_ports(global);
         self.drop_sockets(global);
         self.drop_databases(global);
@@ -536,14 +544,17 @@ fn start_timer(
         if repeats {
             web.running_timer.set(inner.get());
         }
-        let own = handler.as_object().and_then(|it| web.realm_of(it).ok());
-        web.enter(own.unwrap_or_else(|| scope.realm()), || {
-            if handler.is_object() {
-                return web.call(handler, web.outer_of(global), &given);
-            }
-            let source = web.string(handler);
-            web.run_script(source.as_bytes(), "")
-        });
+        if web.device.get().has_scripts {
+            let own = handler.as_object().and_then(|it| web.realm_of(it).ok());
+            web.enter(own.unwrap_or_else(|| scope.realm()), || {
+                if handler.is_object() {
+                    return web.call(handler, web.outer_of(global), &given);
+                }
+                let source = web.string(handler);
+                web.check_evaluation()?;
+                web.run_script(source.as_bytes(), "")
+            });
+        }
         scope.nesting.set(0);
         if repeats && web.running_timer.replace(0) == inner.get() {
             web.in_realm(scope.realm(), || {

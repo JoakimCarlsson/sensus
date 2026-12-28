@@ -578,6 +578,9 @@ fn compile_handler(web: &Web, owner: Obj, listener: &Listener) -> Value {
     let Some(node) = web.as_node(owner.into()) else {
         return Value::NULL;
     };
+    if !web.device.get().has_scripts {
+        return Value::NULL;
+    }
     let name = format!("on{}", listener.kind.display());
     let source = node.as_element().and_then(|element| {
         let value = element.attribute(Atom::new(&name))?;
@@ -1539,6 +1542,16 @@ pub const CLASSES: &[Class] = &[
         "HashChangeEvent",
         &[call("initHashChangeEvent", |web, this, args| {
             init(web, this, args, &["oldURL", "newURL"])
+        })],
+    ),
+    (
+        "NavigateEvent",
+        &[call("intercept", |web, this, args| {
+            if let Some(head) = head(&this) {
+                let handler = web.field(args[0], "handler");
+                head.keep("intercept", handler);
+            }
+            Ok(Value::UNDEFINED)
         })],
     ),
 ];

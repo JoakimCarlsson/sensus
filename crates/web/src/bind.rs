@@ -106,7 +106,7 @@ fn classes_of(interface: Interface) -> &'static [&'static Class] {
 
 /// Reports whether anything describes an interface.
 pub fn is_known(interface: Interface) -> bool {
-    if interface.is_element_class() {
+    if interface.is_element_class() || interface == Interface::named("SVGSVGElement") {
         return true;
     }
     !classes_of(interface).is_empty()
@@ -198,6 +198,7 @@ pub static HOOKS: Hooks = Hooks {
     delete,
     keys,
     enter,
+    compile: |vm| Web::of(vm).check_evaluation(),
 };
 
 /// Returns the realm of a global object.
@@ -413,6 +414,7 @@ impl Web {
     fn sees(&self, scope: &Scope, member: Member) -> bool {
         member.exposure() & scope.exposure != 0
             && (!member.flags().secure() || scope.is_secure.get())
+            && (member.name() != "modelContext" || crate::model_context::is_enabled())
     }
 
     /// Reports whether a realm sees an interface.
@@ -420,6 +422,7 @@ impl Web {
         interface.exposure() & scope.exposure != 0
             && (!interface.is_secure() || scope.is_secure.get())
             && !interface.is_nested()
+            && (interface != Interface::named("ModelContext") || crate::model_context::is_enabled())
             && is_known(interface)
     }
 

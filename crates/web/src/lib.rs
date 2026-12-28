@@ -18,6 +18,8 @@ pub mod collection;
 pub mod console;
 pub mod control;
 pub mod convert;
+pub mod cookie_store;
+pub mod csp;
 pub mod cssom;
 pub mod custom;
 pub mod database;
@@ -58,6 +60,7 @@ pub mod lifecycle;
 pub mod markup;
 pub mod media;
 pub mod mime;
+pub mod model_context;
 pub mod motion;
 pub mod navigation;
 pub mod node;
@@ -129,6 +132,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     navigation::CLASSES,
     storage::CLASSES,
     storage_manager::CLASSES,
+    cookie_store::CLASSES,
     database::factory::CLASSES,
     fetch_later::CLASSES,
     database::key::CLASSES,
@@ -146,6 +150,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     grants::CLASSES,
     identity::CLASSES,
     passkeys::CLASSES,
+    model_context::CLASSES,
     origin::CLASSES,
     text::CLASSES,
     collection::CLASSES,

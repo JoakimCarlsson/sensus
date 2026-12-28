@@ -171,7 +171,7 @@ fn click_as(web: &Web, node: NodeRef, is_trusted: bool) {
         let flags = flag::BUBBLES | flag::CANCELABLE | flag::COMPOSED;
         let interface = crate::idl::Interface::named("PointerEvent");
         let window = web.realm().this();
-        let fields = [("view", window), ("detail", js::value::Value::int(1))];
+        let fields = [("view", window)];
         let made = event::new_event(web, interface, "click", flags, &fields);
         event::event(&made).put(flag::TRUSTED, is_trusted);
         event::dispatch_to(web, event::Target::Node(node), made, None);

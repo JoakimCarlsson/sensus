@@ -84,10 +84,23 @@ impl Flags {
                 "--lang" | "--accept-lang" => flags.language = Some(value.to_owned()),
                 "--proxy-server" => flags.proxy = Some(value.to_owned()),
                 "--proxy-bypass-list" => value.clone_into(&mut flags.bypass),
-                "--ignore-certificate-errors" => flags.is_insecure = true,
                 "--host-resolver-rules" => flags.hosts = read_rules(value),
+                "--ignore-certificate-errors" => flags.is_insecure = true,
                 "--ignore-certificate-errors-spki-list" => flags.keys = read_keys(value),
                 "--user-data-dir" => flags.folder = Some(value.into()),
+                "--disable-http2" => {
+                    net::HTTP1_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                "--disable-features"
+                    if value
+                        .split(',')
+                        .any(|name| name == "ThirdPartyStoragePartitioning") =>
+                {
+                    web::storage::PARTITIONS.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                "--enable-features" if value.split(',').any(|name| name == "WebMCP") => {
+                    web::model_context::ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 "--app" => flags.page = Some(value.to_owned()),
                 "--window-size" => {
                     let sides = value.split_once(',');
@@ -171,6 +184,7 @@ pub fn run(words: &[String]) -> ExitCode {
     }
     let Some(port) = flags.port else {
         server::pipe(&browser);
+        browser.end();
         return ExitCode::SUCCESS;
     };
     let address = flags.address.unwrap_or(Ipv4Addr::LOCALHOST.into());

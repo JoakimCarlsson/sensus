@@ -277,8 +277,7 @@ impl Web {
                 .selected(document)
                 .is_some_and(|(_, focus)| crate::node::contains_with_shadows(to, focus.0))
         {
-            let mut inside = std::iter::successors(to.first(), |node| node.first());
-            let start = inside.find(|node| node.as_text().is_some()).unwrap_or(to);
+            let start = first_position(to);
             self.select(document, (start, 0), (start, 0));
         }
         tell_focus(self, to, "focus", from);
@@ -302,6 +301,24 @@ impl Web {
             self.move_focus(frame.owner(), Some(*frame));
         }
         self.move_focus(node.owner(), Some(target));
+    }
+}
+
+/// Returns where the caret goes in an element that gets the focus: at the
+/// start of the first text in it, going into the elements that begin it.
+fn first_position(host: NodeRef) -> NodeRef {
+    let mut at = host;
+    loop {
+        let is_space = |node: &NodeRef| {
+            node.as_text()
+                .is_some_and(|text| text.to_string().trim().is_empty())
+        };
+        let child = at.children().find(|child| !is_space(child));
+        match child {
+            Some(child) if child.as_text().is_some() => return child,
+            Some(child) if child.first().is_some() => at = child,
+            _ => return at,
+        }
     }
 }
 
