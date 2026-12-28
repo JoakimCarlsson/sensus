@@ -422,8 +422,8 @@ impl Web {
 
     /// Reports whether a realm sees a member.
     fn sees(&self, scope: &Scope, member: Member) -> bool {
-        member.exposure() & scope.exposure != 0
-            && (!member.flags().secure() || scope.is_secure.get())
+        scope.is_exposed(member.exposure())
+            && (scope.is_secure.get() || !member.is_secure())
             && (member.name() != "modelContext" || crate::model_context::is_enabled())
             && (member.name() != "bluetooth"
                 || crate::devices::BLUETOOTH.load(std::sync::atomic::Ordering::Relaxed))
@@ -431,7 +431,8 @@ impl Web {
 
     /// Reports whether a realm sees an interface.
     fn sees_interface(&self, scope: &Scope, interface: Interface) -> bool {
-        interface.exposure() & scope.exposure != 0
+        scope.is_exposed(interface.exposure())
+            && (scope.window.is_some() || scope.allows(interface))
             && (!interface.is_secure() || scope.is_secure.get())
             && !interface.is_nested()
             && (interface != Interface::named("ModelContext") || crate::model_context::is_enabled())

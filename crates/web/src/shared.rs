@@ -36,6 +36,8 @@ pub enum Note {
     Database(u32, crate::database::base::Nudge),
     /// Something happened to a service worker.
     Service(crate::service::registry::News),
+    /// Something happened to sound.
+    Sound(crate::audio::Note),
 }
 
 /// Where other threads leave notes for an engine.
@@ -200,6 +202,8 @@ pub struct Shared {
     pub caches: Mutex<crate::service::cache::Caches>,
     /// The service workers.
     pub services: Mutex<crate::service::registry::Registry>,
+    /// How sound is played.
+    pub sound: crate::audio::Settings,
     /// Whether there were any.
     has_services: AtomicBool,
 }
@@ -238,6 +242,7 @@ impl Web {
                     crate::database::factory::notify(self, number, nudge);
                 }
                 Note::Service(news) => crate::service::container::follow(self, news),
+                Note::Sound(note) => crate::audio::follow(self, note),
             }
         }
     }

@@ -1432,7 +1432,8 @@ impl web::Client for Loader {
     }
 
     fn spawn(&self, start: web::worker::Start) {
-        let start = match self.tap() {
+        let tap = self.tap().filter(|_| !start.is_worklet());
+        let start = match tap {
             Some(tap) => tap.spawns(start),
             None => Some(start),
         };

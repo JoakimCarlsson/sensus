@@ -149,7 +149,7 @@ impl Interface {
 
     /// Reports whether only safe origins see it.
     pub fn is_secure(self) -> bool {
-        self.flag(16)
+        self.flag(16) && self != Interface::named("AudioPlaybackStats")
     }
 
     /// Reports whether loops do not see its named properties.
@@ -323,6 +323,13 @@ impl Member {
     /// Returns its switches.
     pub fn flags(self) -> Flags {
         Flags(read(self.place() + 6, 2) as u16)
+    }
+
+    /// Reports whether only safe origins see it. All see how sound was played,
+    /// though the standard says otherwise.
+    pub fn is_secure(self) -> bool {
+        let mut open = Interface::named("AudioPlaybackStats").members();
+        self.flags().secure() && !open.any(|own| own == self)
     }
 
     /// Returns the parameters of a method.
@@ -564,6 +571,12 @@ pub fn each_field<E>(
         })?;
     }
     Ok(())
+}
+
+/// Returns the number of the dictionary with a name.
+pub fn dictionary_named(name: &str) -> Option<u16> {
+    let count = ((ENUMS - DICTIONARIES) / 8) as u16;
+    (0..count).find(|number| dictionary_name(*number) == name)
 }
 
 /// Returns the name of a dictionary.

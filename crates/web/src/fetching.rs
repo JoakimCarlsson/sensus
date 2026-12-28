@@ -1455,7 +1455,7 @@ impl Web {
 
     /// Reports whether something may come without a task for it.
     pub fn is_waiting(&self) -> bool {
-        self.is_fetching() || self.has_busy_workers()
+        self.is_fetching() || self.has_busy_workers() || self.has_busy_sounds()
     }
 
     /// Reports whether anything is still to come.

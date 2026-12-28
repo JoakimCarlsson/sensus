@@ -120,6 +120,7 @@ fn is_long(root: &Path, test: &str) -> bool {
 fn run_one(path: &str) {
     let is_done = Arc::new(AtomicBool::new(false));
     let page = Page::new(settings(is_done.clone()));
+    page.web.shared.sound.set_free(true);
     page.navigate(address(path));
     page.run(limit(), |_| is_done.load(Ordering::Relaxed));
     let _ = std::io::stdout().flush();

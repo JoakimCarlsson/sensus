@@ -3,10 +3,12 @@
 pub mod aac;
 pub mod flac;
 pub mod fourier;
+pub mod graph;
 pub mod mp3;
 pub mod opus;
 pub mod pcm;
 pub mod resample;
+pub mod sink;
 pub mod vorbis;
 
 /// Why data cannot be decoded.

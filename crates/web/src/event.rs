@@ -1322,7 +1322,7 @@ pub const CLASSES: &[Class] = &[
          DeviceOrientationEvent TextEvent NavigateEvent NavigationCurrentEntryChangeEvent \
          ContentVisibilityAutoStateChangeEvent PictureInPictureEvent MediaStreamTrackEvent \
          WebGLContextEvent SnapEvent ExtendableEvent InstallEvent FetchEvent \
-         ExtendableMessageEvent",
+         ExtendableMessageEvent AudioProcessingEvent OfflineAudioCompletionEvent",
         &[call(NEW, construct)],
     ),
     (

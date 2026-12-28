@@ -1,5 +1,6 @@
 //! Workers: programs without a document that run in threads of their own.
 
+use crate::audio::worklet;
 use crate::bind::{Class, NEW, call};
 use crate::clone::{Message, given_in};
 use crate::event;
@@ -64,6 +65,8 @@ pub struct Start {
     service: Option<(Arc<Version>, Shown)>,
     /// A program that runs before the script.
     prelude: String,
+    /// What it starts with as a worklet for sound.
+    audio: Option<worklet::Seed>,
 }
 
 impl Start {
@@ -92,7 +95,43 @@ impl Start {
             policies: Vec::new(),
             embedding: Embedding::Open,
             prelude,
+            audio: None,
         }
+    }
+
+    /// Makes what a worklet for sound of the current program starts with. It has
+    /// no script of its own.
+    pub fn audio(web: &Web, mailbox: Arc<Mailbox>, seed: worklet::Seed) -> Start {
+        let scope = web.scope();
+        let info = crate::document::info(scope.document());
+        let referrer = web.referrer_url(scope.document());
+        Start {
+            url: referrer.clone(),
+            name: String::new(),
+            is_module: true,
+            is_shared: false,
+            credentials: Credentials::SameOrigin,
+            port: None,
+            policies: Vec::new(),
+            mailbox,
+            parent: (Arc::clone(&web.mailbox), 0),
+            shared: Arc::clone(&web.shared),
+            origin: scope.origin.borrow().clone(),
+            referrer,
+            policy: info.map_or_else(String::new, |info| info.policy.borrow().clone()),
+            is_secure: scope.is_secure.get(),
+            is_isolated: scope.is_isolated.get(),
+            embedding: web.embedding_of(scope.global()),
+            client: scope.visitor.get(),
+            service: None,
+            prelude: String::new(),
+            audio: Some(seed),
+        }
+    }
+
+    /// Reports whether it is a worklet for sound, which tools do not see.
+    pub fn is_worklet(&self) -> bool {
+        self.audio.is_some()
     }
 
     /// Returns the address of the script.
@@ -138,6 +177,8 @@ pub struct Scope {
     parent: (Arc<Mailbox>, u32),
     /// What only service workers have.
     pub service: Option<service::Own>,
+    /// What only worklets for sound have.
+    pub audio: Option<worklet::Own>,
 }
 
 unsafe impl Trace for Scope {
@@ -145,6 +186,9 @@ unsafe impl Trace for Scope {
         self.port.trace(marker);
         if let Some(service) = &self.service {
             service.trace(marker);
+        }
+        if let Some(audio) = &self.audio {
+            audio.trace(marker);
         }
     }
 }
@@ -311,6 +355,7 @@ fn construct(web: &Web, proto: Obj, args: &[Value], is_shared: bool) -> Result {
         embedding: web.embedding_of(web.realm().global),
         client: scope.visitor.get(),
         service: None,
+        audio: None,
         prelude: String::new(),
     });
     Ok(object.into())
@@ -340,6 +385,7 @@ pub fn spawn_service(web: &Web, version: Arc<Version>, shown: Shown) {
         embedding: Embedding::Open,
         client: 0,
         service: Some((version, shown)),
+        audio: None,
         prelude: String::new(),
     });
 }
@@ -412,7 +458,7 @@ pub fn ended(web: &Web, number: u32) {
 }
 
 /// Reports whether a response is a script that may run in a worker.
-fn is_script(response: &crate::fetching::Response) -> bool {
+pub(crate) fn is_script(response: &crate::fetching::Response) -> bool {
     let is_remote = ["http", "https"].contains(&response.url.scheme());
     let is_script = response.mime().is_some_and(|mime| mime.is_script());
     response.is_ok() && (is_script || !is_remote)
@@ -433,6 +479,8 @@ impl Web {
         web.can_block.set(!start.is_shared && !is_service);
         let interface = Interface::named(if is_service {
             "ServiceWorkerGlobalScope"
+        } else if start.audio.is_some() {
+            "AudioWorkletGlobalScope"
         } else if start.is_shared {
             "SharedWorkerGlobalScope"
         } else {
@@ -442,6 +490,10 @@ impl Web {
             web.roots.services.note(&shown);
             service::Own::new(version)
         });
+        let is_worklet = start.audio.is_some();
+        let audio = start
+            .audio
+            .map(|seed| worklet::Own::new(seed, &web.mailbox));
         let own = Scope {
             name: start.name,
             is_module: start.is_module,
@@ -453,6 +505,7 @@ impl Web {
             is_closing: Cell::new(false),
             parent: start.parent,
             service,
+            audio,
         };
         let global = web.new_scope(interface, None, Some(own));
         let scope = web.scope_of(global).expect("just made");
@@ -484,6 +537,10 @@ impl Web {
                 port::redirect(port, global);
                 own.port.set(Some(port));
             }
+        }
+        if is_worklet {
+            scope.visitor.set(start.client);
+            return web;
         }
         let (destination, kind) = match (is_service, start.is_shared) {
             (true, _) => ("serviceworker", ""),

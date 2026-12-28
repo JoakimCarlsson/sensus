@@ -7,6 +7,7 @@ pub mod address;
 pub mod anchor;
 pub mod animation;
 pub mod attributes;
+pub mod audio;
 pub mod bind;
 pub mod boxes;
 pub mod canvas;
@@ -191,6 +192,13 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     geometry::CLASSES,
     picture::CLASSES,
     media::CLASSES,
+    audio::context::CLASSES,
+    audio::node::CLASSES,
+    audio::nodes::CLASSES,
+    audio::param::CLASSES,
+    audio::buffer::CLASSES,
+    audio::stream::CLASSES,
+    audio::worklet::CLASSES,
     texttrack::CLASSES,
     pixels::CLASSES,
     canvas::CLASSES,

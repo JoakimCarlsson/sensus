@@ -376,6 +376,7 @@ impl Web {
         self.send_deferred(global);
         self.drop_services(global);
         self.drop_sources(global, false);
+        self.drop_sounds(global);
         self.stop_workers(Some(global));
     }
 

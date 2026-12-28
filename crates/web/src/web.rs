@@ -93,6 +93,55 @@ unsafe impl Trace for Scope {
 }
 
 impl Scope {
+    /// Returns the milliseconds since it was made, as programs are told.
+    pub fn now(&self) -> f64 {
+        let passed = clock::since(self.started);
+        (passed.as_nanos() / 5_000) as f64 / 200.0
+    }
+
+    /// Reports whether something is there for globals as bits say. No bits stand
+    /// for worklets.
+    pub fn is_exposed(&self, bits: u8) -> bool {
+        bits & self.exposure != 0 || bits == 0 && self.is_worklet()
+    }
+
+    /// Reports whether it is that of a worklet.
+    fn is_worklet(&self) -> bool {
+        let worker = self.worker.as_ref();
+        worker.is_some_and(|worker| worker.audio.is_some())
+    }
+
+    /// Reports whether an interface that workers have is there, of which
+    /// worklets have few.
+    pub fn allows(&self, interface: Interface) -> bool {
+        const FEW: [&str; 23] = [
+            "console",
+            "ByteLengthQueuingStrategy",
+            "CountQueuingStrategy",
+            "Event",
+            "EventTarget",
+            "MessageEvent",
+            "MessagePort",
+            "QuotaExceededError",
+            "ReadableByteStreamController",
+            "ReadableStream",
+            "ReadableStreamBYOBReader",
+            "ReadableStreamBYOBRequest",
+            "ReadableStreamDefaultController",
+            "ReadableStreamDefaultReader",
+            "TransformStream",
+            "TransformStreamDefaultController",
+            "WebAssembly",
+            "WritableStream",
+            "WritableStreamDefaultController",
+            "WritableStreamDefaultWriter",
+            "WorkletGlobalScope",
+            "AudioWorkletGlobalScope",
+            "AudioWorkletProcessor",
+        ];
+        !self.is_worklet() || FEW.contains(&interface.name())
+    }
+
     /// Returns the realm.
     pub fn realm(&self) -> Gc<Realm> {
         self.realm.get().expect("a scope belongs to a realm")
@@ -229,6 +278,8 @@ pub struct Roots {
     pub ports: RefCell<FastMap<u32, Obj>>,
     /// Workers by number.
     pub workers: RefCell<FastMap<u32, Obj>>,
+    /// Contexts of sound that something may happen to, by number.
+    pub sounds: RefCell<FastMap<u32, Obj>>,
     /// What is to be done later.
     pub tasks: Tasks,
     /// What the user does with the mouse.
@@ -284,6 +335,9 @@ unsafe impl Trace for Roots {
         self.others.borrow().trace(marker);
         for worker in self.workers.borrow().values() {
             worker.trace(marker);
+        }
+        for sound in self.sounds.borrow().values() {
+            sound.trace(marker);
         }
         for port in self.ports.borrow().values() {
             port.trace(marker);
@@ -663,8 +717,7 @@ impl Web {
 
     /// Returns milliseconds since the current global was made.
     pub fn now(&self) -> f64 {
-        let passed = clock::since(self.scope().started);
-        (passed.as_nanos() / 5_000) as f64 / 200.0
+        self.scope().now()
     }
 
     /// Returns a string of the page as text.

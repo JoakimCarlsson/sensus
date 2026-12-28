@@ -4,6 +4,7 @@
 
 use crate::bind::{Class, both, call};
 use crate::event;
+use crate::fetching::Tainting;
 use crate::form::attribute;
 use crate::idl::Interface;
 use crate::node::is_connected;
@@ -19,6 +20,7 @@ use js::object::Obj;
 use js::value::{Result, Value};
 use js::vm::{Args, Vm};
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use time::clock;
 use url::Url;
@@ -100,6 +102,8 @@ pub struct Media {
     found: Cell<Option<Probe>>,
     /// The position in seconds where the clock was started or stopped.
     position: Cell<f64>,
+    /// The file, if a node for sound can play it.
+    file: RefCell<Arc<[u8]>>,
     /// When the clock was started, while it runs.
     since: Cell<Option<Instant>>,
     /// Where the part that is being played began.
@@ -181,6 +185,7 @@ impl Media {
             is_waiting: Cell::new(false),
             found: Cell::new(None),
             position: Cell::new(0.0),
+            file: RefCell::default(),
             since: Cell::new(None),
             from: Cell::new(0.0),
             clock: Cell::new(0),
@@ -201,6 +206,23 @@ impl Media {
             own_tracks: RefCell::default(),
             is_change_waiting: Cell::new(false),
         }
+    }
+
+    /// Returns how loud it is played, from 0 to 1.
+    pub fn loudness(&self) -> f32 {
+        if self.muted.get() {
+            0.0
+        } else {
+            self.volume.get() as f32
+        }
+    }
+
+    /// Returns the file that is being played, the position in seconds and the
+    /// rate.
+    pub fn playing(&self) -> Option<(Arc<[u8]>, f64, f64)> {
+        self.since.get()?;
+        let file = Arc::clone(&self.file.borrow());
+        Some((file, self.now(), self.rate.get()))
     }
 
     /// Returns the current playback position in seconds.
@@ -734,7 +756,16 @@ impl Web {
             }
             media.fetch.set(0);
             let response = outcome.ok().filter(|response| response.is_ok());
-            let found = response.and_then(|response| probe(&response.body));
+            let found = response.and_then(|response| {
+                let found = probe(&response.body);
+                let is_open = response.tainting != Tainting::Opaque;
+                let is_known = is_open && response.body.starts_with(b"RIFF");
+                *media.file.borrow_mut() = match is_known {
+                    true => response.body.as_slice().into(),
+                    false => Arc::default(),
+                };
+                found
+            });
             let Some(found) = found else {
                 match held.get(1) {
                     Some(source) => {
@@ -894,6 +925,7 @@ impl Web {
             media.since.set(Some(clock::now()));
             self.schedule_tick(node);
         }
+        crate::audio::stream::follow(node, &media);
     }
 
     /// Looks at the clock again when something happens next.
@@ -1357,6 +1389,7 @@ pub const CLASSES: &[Class] = &[
                         return Err(crate::exotic::fail_index(web));
                     }
                     if state(web, this).volume.replace(volume) != volume {
+                        crate::audio::stream::tune(web.node(this), &state(web, this));
                         web.media_event(web.node(this), "volumechange");
                     }
                     Ok(Value::UNDEFINED)
@@ -1368,6 +1401,7 @@ pub const CLASSES: &[Class] = &[
                 |web, this, args| {
                     let is_muted = args[0] == Value::TRUE;
                     if state(web, this).muted.replace(is_muted) != is_muted {
+                        crate::audio::stream::tune(web.node(this), &state(web, this));
                         web.media_event(web.node(this), "volumechange");
                     }
                     Ok(Value::UNDEFINED)
