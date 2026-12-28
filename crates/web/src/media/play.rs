@@ -453,7 +453,7 @@ impl Web {
         let output = match queue {
             Some(queue) => {
                 queue.clear();
-                queue.set_volume(media.loudness());
+                queue.set_volume(media.audible());
                 Output::Node(queue)
             }
             None => Output::Device(Box::new(make)),
@@ -477,7 +477,7 @@ impl Web {
     pub(super) fn tune_media(&self, node: NodeRef) {
         let media = self.media(node);
         if let Some(queue) = stream::queue_of(node) {
-            queue.set_volume(media.loudness());
+            queue.set_volume(media.audible());
         }
         if media.since.get().is_none() {
             return;

@@ -602,6 +602,7 @@ impl Web {
                 if !self.begin_supply(&media, asked, &response) {
                     self.lose_supply(node);
                 }
+                self.tune_media(node);
             }
             Piece::Data(bytes) => {
                 let is_good = {

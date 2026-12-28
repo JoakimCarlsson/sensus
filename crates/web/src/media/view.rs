@@ -114,13 +114,10 @@ impl Web {
             return None;
         }
         let (width, height) = media.size.get();
-        let supply = media.supply.borrow();
-        let is_clean = supply.as_ref().is_none_or(|own| own.is_clean.get());
-        drop(supply);
         Some(Drawable {
             surface: self.video_surface(node)?,
             size: (width.into(), height.into()),
-            is_clean,
+            is_clean: media.is_clean(),
         })
     }
 

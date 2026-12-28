@@ -293,6 +293,22 @@ impl Media {
         }
     }
 
+    /// Reports whether programs may see and hear what is played.
+    pub fn is_clean(&self) -> bool {
+        let supply = self.supply.borrow();
+        supply.as_ref().is_none_or(|own| own.is_clean.get())
+    }
+
+    /// Returns how loud programs hear it, who hear nothing of other sites that
+    /// did not allow it.
+    fn audible(&self) -> f32 {
+        if self.is_clean() {
+            self.loudness()
+        } else {
+            0.0
+        }
+    }
+
     /// Returns what is played.
     fn reel(&self) -> Option<Arc<Reel>> {
         self.reel.borrow().clone()
