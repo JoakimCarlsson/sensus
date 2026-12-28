@@ -7,8 +7,10 @@
  * The site is the folder `public` of https://github.com/lightpanda-io/demo.
  * It is served from this process, with the pictures it takes from elsewhere
  * replaced by one of its own, so nothing depends on the network. Rounds
- * take turns between the programs; medians are printed. Memory is the largest
- * sum of the proportional shares (PSS) of all processes of a program.
+ * take turns between the programs; medians are printed. Memory of servers is
+ * the largest sum of the proportional shares (PSS) of all processes, that of
+ * others what the system says they had at most, which `gauge` has to be built
+ * for: cargo build --release -p sensus --example gauge
  */
 
 import { spawn } from "node:child_process";
@@ -86,18 +88,16 @@ const work = (pid) => {
   return sum * 10;
 };
 
-/** Runs a program until it ends. Returns its wall and processor time. */
+/** Runs a program until it ends. Returns what the example `gauge` says it took. */
 const once = (program, list) =>
   new Promise((done, fail) => {
-    const script = 'import os,sys,time\ns=time.perf_counter()\np=os.spawnvp(os.P_NOWAIT,sys.argv[1],sys.argv[1:])\n' +
-      "_,c,u=os.wait4(p,0)\nprint(chr(10),time.perf_counter()-s,u.ru_utime+u.ru_stime,u.ru_maxrss/1024,c)";
-    const child = spawn("python3", ["-c", script, program, ...list], { stdio: ["ignore", "pipe", "inherit"] });
+    const child = spawn("build/release/examples/gauge", [program, ...list], { stdio: ["ignore", "pipe", "inherit"] });
     let text = "";
     child.stdout.on("data", (part) => (text += part));
     child.on("close", () => {
       const [wall, cpu, most, code] = text.trim().split(/\s+/).slice(-4).map(Number);
       if (code !== 0) return fail(new Error(`${program} ${list.join(" ")} ended with ${code}`));
-      done({ wall: wall * 1000, cpu: cpu * 1000, memory: most });
+      done({ wall, cpu, memory: most });
     });
   });
 
