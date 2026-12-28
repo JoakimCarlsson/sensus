@@ -207,7 +207,7 @@ pub fn follow(node: NodeRef, media: &Media) {
     let Some((file, from, speed)) = media.playing() else {
         return;
     };
-    let Some(sound) = decode_file(&file) else {
+    let Some(sound) = decode_file(file.to_vec(), None) else {
         return;
     };
     let skipped = ((from * f64::from(sound.rate)) as usize).min(sound.len());

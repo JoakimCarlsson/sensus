@@ -1,7 +1,7 @@
 //! `BaseAudioContext`, `AudioContext` and `OfflineAudioContext`: a graph of
 //! nodes and the clock it follows.
 
-use super::buffer::{RATES, decode_file, new_buffer, resample, silent, take_bytes};
+use super::buffer::{RATES, decode_file, new_buffer, silent, take_bytes};
 use super::node::{Limits, fixed, node, set_count};
 use super::nodes::script_sizes;
 use super::worklet::{self, Link};
@@ -13,6 +13,7 @@ use crate::object::data;
 use crate::shared::Note as Any;
 use crate::web::Web;
 use crate::worker::Failure;
+use audio::Sound;
 use audio::graph::engine::{Engine, Tally};
 use audio::graph::oscillator::{Form, Wave};
 use audio::graph::remote::Script;
@@ -25,6 +26,7 @@ use js::value::{Result, Value};
 use js::vm::ErrorKind;
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
+use std::sync::mpsc::{Sender, channel};
 
 /// The rate sound is played with if a program does not care.
 const USUAL_RATE: f32 = 48_000.0;
@@ -62,6 +64,16 @@ struct Busy {
     is_awaited: bool,
 }
 
+/// Who waits for a file that is being decoded.
+struct Wish {
+    /// The promise.
+    promise: Obj,
+    /// What is called with the sound.
+    done: Option<Obj>,
+    /// What is called when it cannot be decoded.
+    failed: Option<Obj>,
+}
+
 /// The data of a context.
 pub struct Context {
     /// What computes its graph.
@@ -86,6 +98,10 @@ pub struct Context {
     waits: RefCell<Vec<Obj>>,
     /// The promises for modules, by number.
     modules: RefCell<FastMap<u32, Obj>>,
+    /// Who waits for files, by number.
+    wishes: RefCell<FastMap<u32, Wish>>,
+    /// The way to the thread that decodes files, once there is one.
+    decoder: RefCell<Option<Sender<(u32, Vec<u8>)>>>,
     /// The promises for other sinks.
     moves: RefCell<Vec<Obj>>,
     /// The promises for when the clock stood still.
@@ -118,6 +134,11 @@ unsafe impl Trace for Context {
         for promise in self.modules.borrow().values() {
             promise.trace(marker);
         }
+        for wish in self.wishes.borrow().values() {
+            wish.promise.trace(marker);
+            wish.done.trace(marker);
+            wish.failed.trace(marker);
+        }
         self.moves.borrow().trace(marker);
         self.halts.borrow().trace(marker);
     }
@@ -143,7 +164,7 @@ impl Context {
 
     /// Reports whether something will happen without the program.
     fn is_awaited(&self) -> bool {
-        if !self.modules.borrow().is_empty() {
+        if !self.modules.borrow().is_empty() || !self.wishes.borrow().is_empty() {
             return true;
         }
         self.is_wanted.get()
@@ -223,7 +244,8 @@ fn settle(web: &Web, own: &Context) {
         && own.waits.borrow().is_empty()
         && own.moves.borrow().is_empty()
         && own.halts.borrow().is_empty()
-        && own.modules.borrow().is_empty();
+        && own.modules.borrow().is_empty()
+        && own.wishes.borrow().is_empty();
     if is_idle {
         web.roots.sounds.borrow_mut().remove(&own.number);
     }
@@ -459,6 +481,8 @@ fn build(
         busy: RefCell::default(),
         waits: RefCell::default(),
         modules: RefCell::default(),
+        wishes: RefCell::default(),
+        decoder: RefCell::default(),
         moves: RefCell::default(),
         halts: RefCell::default(),
         latency: latency as f64 / rate,
@@ -786,61 +810,91 @@ fn resume_offline(web: &Web, this: Obj, _: &[Value]) -> Result {
     Ok(promise.into())
 }
 
-/// Turns a file into an `AudioBuffer` in a task.
+/// Turns a file into an `AudioBuffer` in another thread.
 fn decode(web: &Web, this: Obj, args: &[Value]) -> Result {
     let own = context(&this);
-    let promise = web.new_promise();
-    let callback = |value: Value| value.as_object().map(|own| own.erase());
-    let (done, failed) = (callback(args[1]), callback(args[2]));
-    let is_gone = web.is_gone(own.global);
-    let bytes = if is_gone { None } else { take_bytes(args[0]) };
-    let error = match (&bytes, is_gone) {
-        (_, true) => Some((
-            "InvalidStateError",
-            "Cannot decode audio data: The document is no longer active.",
-        )),
-        (None, _) => Some(("DataCloneError", "Cannot decode detached ArrayBuffer")),
-        _ => None,
-    };
-    if is_gone {
-        let (name, message) = error.unwrap_or_default();
-        return Err(web.fail_dom(name, message));
+    if web.is_gone(own.global) {
+        let message = "Cannot decode audio data: The document is no longer active.";
+        return Err(web.fail_dom("InvalidStateError", message));
     }
-    let mut held = vec![own.global.erase(), promise.erase()];
-    held.extend(done);
-    held.extend(failed);
-    let rate = own.engine.rate() as f32;
-    let has_done = done.is_some();
-    let has_failed = failed.is_some();
-    web.queue_task(held, move |web, held| {
-        let object = |at: usize| -> Obj { unsafe { Gc::from_ptr(held[at].as_ptr().cast()) } };
-        let realm = web.realm_of_window(object(0));
-        web.in_realm(realm, || {
-            let sound = bytes.and_then(|bytes| decode_file(&bytes));
-            let made = sound.and_then(|sound| {
-                let sound = resample(sound, rate);
-                let length = sound.len();
-                let made = new_buffer(web, &sound.channels, length, rate).ok();
-                made.filter(|_| length > 0)
-            });
-            let (promise, undefined) = (object(1), Value::UNDEFINED);
-            if let Some(buffer) = made {
-                if has_done {
-                    web.invoke(object(2).into(), undefined, &[buffer.into()]);
-                }
-                return web.resolve_promise(promise, buffer.into());
+    let promise = web.new_promise();
+    let wish = Wish {
+        promise,
+        done: args[1].as_object(),
+        failed: args[2].as_object(),
+    };
+    let ticket = web.next_number();
+    own.wishes.borrow_mut().insert(ticket, wish);
+    web.roots.sounds.borrow_mut().insert(own.number, this);
+    match take_bytes(args[0]) {
+        Some(bytes) => {
+            let mut decoder = own.decoder.borrow_mut();
+            let decoder = decoder.get_or_insert_with(|| start_decoder(web, own));
+            if decoder.send((ticket, bytes)).is_err() {
+                decoded(web, own.number, ticket, None);
             }
-            web.take_exception();
-            let (name, message) = error.unwrap_or(("EncodingError", "Unable to decode audio data"));
-            let error = crate::error::new_exception(web, name, message);
-            web.reject_promise(promise, error.into());
-            if has_failed {
-                let at = 2 + usize::from(has_done);
-                web.invoke(object(at).into(), undefined, &[error.into()]);
-            }
-        });
-    });
+        }
+        None => later(web, this, move |web, _, own| {
+            let error = ("DataCloneError", "Cannot decode detached ArrayBuffer");
+            answer(web, own, ticket, Err(error));
+        }),
+    }
     Ok(promise.into())
+}
+
+/// Starts the thread that decodes the files of a context, one after another.
+fn start_decoder(web: &Web, own: &Context) -> Sender<(u32, Vec<u8>)> {
+    let (sender, files) = channel::<(u32, Vec<u8>)>();
+    let mailbox = Arc::clone(&web.mailbox);
+    let number = own.number;
+    let rate = own.engine.rate().round() as u32;
+    std::thread::spawn(move || {
+        for (ticket, bytes) in files {
+            let sound = decode_file(bytes, Some(rate));
+            mailbox.put(Any::Sound(Note::Decoded(number, ticket, sound)));
+        }
+    });
+    sender
+}
+
+/// Hands over a file that was decoded.
+pub fn decoded(web: &Web, number: u32, ticket: u32, sound: Option<Sound>) {
+    let this = web.roots.sounds.borrow().get(&number).copied();
+    let Some(this) = this else { return };
+    later(web, this, move |web, _, own| {
+        let rate = own.engine.rate() as f32;
+        let sound = sound.filter(|sound| !sound.is_empty());
+        let made = sound
+            .and_then(|sound| new_buffer(web, &sound.channels, sound.len(), rate).ok())
+            .ok_or(("EncodingError", "Unable to decode audio data"));
+        if made.is_err() {
+            web.take_exception();
+        }
+        answer(web, own, ticket, made);
+    });
+}
+
+/// Tells who waits for a file what came of it.
+fn answer(web: &Web, own: &Context, ticket: u32, made: std::result::Result<Obj, (&str, &str)>) {
+    let wish = own.wishes.borrow_mut().remove(&ticket);
+    settle(web, own);
+    let Some(wish) = wish else { return };
+    let undefined = Value::UNDEFINED;
+    match made {
+        Ok(buffer) => {
+            if let Some(done) = wish.done {
+                web.invoke(done.into(), undefined, &[buffer.into()]);
+            }
+            web.resolve_promise(wish.promise, buffer.into());
+        }
+        Err((name, message)) => {
+            let error = crate::error::new_exception(web, name, message);
+            web.reject_promise(wish.promise, error.into());
+            if let Some(failed) = wish.failed {
+                web.invoke(failed.into(), undefined, &[error.into()]);
+            }
+        }
+    }
 }
 
 /// Returns the context time that is heard now and the time of the page.

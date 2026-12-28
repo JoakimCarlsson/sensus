@@ -228,108 +228,16 @@ fn copy(web: &Web, this: Obj, args: &[Value], is_in: bool) -> Result {
     Ok(Value::UNDEFINED)
 }
 
-/// Reads little numbers of a WAVE file.
-fn little(bytes: &[u8], place: usize, count: usize) -> Option<u32> {
-    let own = bytes.get(place..place + count)?;
-    let add = |sum: u32, byte: &u8| sum << 8 | u32::from(*byte);
-    Some(own.iter().rev().fold(0, add))
-}
-
-/// Reads a sample of a WAVE file.
-fn sample(bytes: &[u8], is_float: bool) -> f32 {
-    match (bytes, is_float) {
-        (&[one], _) => (f32::from(one) - 128.0) / 128.0,
-        (&[a, b], _) => f32::from(i16::from_le_bytes([a, b])) / 32_768.0,
-        (&[a, b, c], _) => (i32::from_le_bytes([0, a, b, c]) >> 8) as f32 / 8_388_608.0,
-        (&[a, b, c, d], true) => f32::from_le_bytes([a, b, c, d]),
-        (&[a, b, c, d], false) => i32::from_le_bytes([a, b, c, d]) as f32 / 2_147_483_648.0,
-        _ => 0.0,
-    }
-}
-
-/// Decodes a whole file. Returns nothing if it is no sound.
-pub fn decode_file(bytes: &[u8]) -> Option<Sound> {
-    const PLAIN: u32 = 1;
-    const FLOAT: u32 = 3;
-    const EXTENDED: u32 = 0xFFFE;
-    if bytes.get(..4)? != b"RIFF" || bytes.get(8..12)? != b"WAVE" {
-        return None;
-    }
-    let mut place = 12;
-    let mut format = None;
-    loop {
-        let name = bytes.get(place..place + 4)?;
-        let size = little(bytes, place + 4, 4)? as usize;
-        let start = place + 8;
-        if name == b"fmt " {
-            let mut kind = little(bytes, start, 2)?;
-            if kind == EXTENDED {
-                kind = little(bytes, start + 24, 2)?;
-            }
-            let count = little(bytes, start + 2, 2)? as usize;
-            let rate = little(bytes, start + 4, 4)?;
-            let width = little(bytes, start + 14, 2)? as usize / 8;
-            let is_known = (kind == PLAIN || kind == FLOAT && width == 4)
-                && (1..=4).contains(&width)
-                && (1..=MOST_CHANNELS).contains(&count)
-                && rate > 0;
-            format = is_known.then_some((kind == FLOAT, count, rate, width));
-        } else if name == b"data" {
-            let (is_float, count, rate, width) = format?;
-            let end = start.saturating_add(size).min(bytes.len());
-            let data = &bytes[start..end];
-            let frames = data.chunks_exact(count * width);
-            let mut channels = vec![Vec::with_capacity(frames.len()); count];
-            for frame in frames {
-                for (own, bytes) in channels.iter_mut().zip(frame.chunks_exact(width)) {
-                    own.push(sample(bytes, is_float));
-                }
-            }
-            return Some(Sound { rate, channels });
-        }
-        place = start.checked_add(size + size % 2)?;
-    }
-}
-
-/// Changes the rate of sound. Each new sample is made of those around its
-/// place, without what the new rate cannot hold.
-pub fn resample(sound: Sound, rate: f32) -> Sound {
-    const REACH: f64 = 16.0;
-    let old = f64::from(sound.rate);
-    let step = old / f64::from(rate);
-    if (step - 1.0).abs() < 1e-9 {
-        return sound;
-    }
-    let narrow = (1.0 / step).min(1.0);
-    let reach = REACH / narrow;
-    let length = (sound.len() as f64 / step).ceil() as usize;
-    let weight = |far: f64| {
-        let turn = std::f64::consts::PI * far * narrow;
-        let round = if turn.abs() < 1e-9 {
-            1.0
-        } else {
-            turn.sin() / turn
-        };
-        let edge = std::f64::consts::PI * far / reach;
-        round * narrow * (0.42 + 0.5 * edge.cos() + 0.08 * (2.0 * edge).cos())
+/// Decodes a whole file and gives it another rate. Returns nothing if it holds
+/// no sound.
+pub fn decode_file(bytes: Vec<u8>, rate: Option<u32>) -> Option<Sound> {
+    let sound = media::sound(bytes).ok()?;
+    let Some(rate) = rate.filter(|rate| *rate != sound.rate) else {
+        return Some(sound);
     };
-    let change = |own: &Vec<f32>| {
-        let one = |at: usize| {
-            let place = at as f64 * step;
-            let first = (place - reach).ceil().max(0.0) as usize;
-            let last = ((place + reach).floor() as usize).min(own.len().saturating_sub(1));
-            let near = own.get(first..=last).unwrap_or_default();
-            let parts = near.iter().zip(first..);
-            parts
-                .map(|(own, at)| f64::from(*own) * weight(at as f64 - place))
-                .sum::<f64>() as f32
-        };
-        (0..length).map(one).collect()
-    };
-    Sound {
-        rate: rate as u32,
-        channels: sound.channels.iter().map(change).collect(),
-    }
+    let length = audio::resample::length(sound.len(), sound.rate, rate);
+    let is_fit = length.saturating_mul(sound.channels.len()) <= media::MOST_SAMPLES;
+    is_fit.then(|| audio::resample::resample(&sound, rate))
 }
 
 /// Takes the bytes of a buffer, which has none then. Returns nothing if it had

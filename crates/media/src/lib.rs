@@ -12,6 +12,7 @@ mod movie;
 mod mp4;
 mod mpeg;
 mod ogg;
+mod open;
 mod parser;
 mod scan;
 mod types;
@@ -22,6 +23,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 pub use movie::{Movie, Next, Place};
+pub use open::{MOST_SAMPLES, open_audio, open_video, sound};
 pub use parser::{Event, Parser};
 pub use types::{Answer, Kind};
 

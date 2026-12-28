@@ -64,14 +64,17 @@ fn format(sample: Sample) -> Format {
     }
 }
 
+/// The most samples a sound may have in all its channels.
+pub const MOST_SAMPLES: usize = 1 << 28;
+
 /// Decodes the first track of sound of a whole file at its own rate. What the
 /// file says is not to be heard at the start and the end is left out, and so are
 /// packets that are broken.
 ///
 /// # Errors
 ///
-/// Fails when the file holds no sound that can be played, or none of it can be
-/// decoded.
+/// Fails when the file holds no sound that can be played, none of it can be
+/// decoded, or it has more than [`MOST_SAMPLES`].
 pub fn sound(bytes: impl Into<Arc<[u8]>>) -> Result<Sound, Broken> {
     let movie = Movie::open(bytes)?;
     let is_sound = |track: &&Track| matches!(track.content, Content::Audio { .. });
@@ -93,6 +96,9 @@ pub fn sound(bytes: impl Into<Arc<[u8]>>) -> Result<Sound, Broken> {
         if let Err(error) = decoder.decode(packet.bytes(), &mut out) {
             failure = Some(Broken(error.0));
             continue;
+        }
+        if out.len() * out.channels.len() > MOST_SAMPLES {
+            return Err(Broken("The sound is too long"));
         }
         trim(&packet, &track, before, &mut out);
     }

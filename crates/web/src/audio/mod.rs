@@ -10,6 +10,7 @@ pub mod worklet;
 
 use crate::shared::lock;
 use crate::web::Web;
+use audio::Sound;
 use audio::graph::News;
 use audio::sink::{MakeSink, Silent, Sink};
 use js::value::Value;
@@ -66,6 +67,8 @@ pub enum Note {
     Make(Box<worklet::Plan>),
     /// A worklet is to look whether there is something to compute.
     Compute,
+    /// A file for a context was decoded: the sound, if it holds any.
+    Decoded(u32, u32, Option<Sound>),
 }
 
 /// Follows what another thread told.
@@ -77,6 +80,7 @@ pub fn follow(web: &Web, note: Note) {
         Note::Load(order) => worklet::load(web, order),
         Note::Make(plan) => worklet::make(web, *plan),
         Note::Compute => worklet::compute(web),
+        Note::Decoded(number, ticket, sound) => context::decoded(web, number, ticket, sound),
     }
 }
 
