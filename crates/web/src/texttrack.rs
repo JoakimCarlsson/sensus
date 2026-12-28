@@ -11,18 +11,20 @@ use crate::media::is_media;
 use crate::object::data;
 use crate::vtt;
 use crate::web::Web;
+use css::sheet::Sheet;
 use dom::{NodeRef, name};
 use gc::{AnyGc, Gc, Marker, Trace};
 use js::object::Obj;
 use js::value::{Result, Value};
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 /// The track is not used.
 const DISABLED: u8 = 0;
 /// Its cues are followed but not drawn.
 const HIDDEN: u8 = 1;
 /// Its cues are followed and drawn.
-const SHOWING: u8 = 2;
+pub const SHOWING: u8 = 2;
 /// The file of a `track` element was not asked for.
 const NONE: u16 = 0;
 /// It is on its way.
@@ -60,6 +62,8 @@ pub struct Track {
     source: RefCell<Option<String>>,
     /// The number of the last request.
     ticket: Cell<u32>,
+    /// The style sheets in its file.
+    pub sheets: RefCell<Vec<Rc<Sheet>>>,
 }
 
 unsafe impl Trace for Track {
@@ -83,7 +87,7 @@ impl Track {
 /// The data of a `VTTCue`.
 pub struct CueData {
     /// The track it is in.
-    track: Cell<Option<Obj>>,
+    pub track: Cell<Option<Obj>>,
     /// What it says.
     pub own: RefCell<vtt::Cue>,
 }
@@ -190,6 +194,21 @@ fn kind_of(track: &Track) -> String {
     }
 }
 
+/// Reports whether the cues of a track are drawn over videos.
+pub fn is_caption(track: &Track) -> bool {
+    matches!(kind_of(track).as_str(), "subtitles" | "captions")
+}
+
+/// Returns what a track is called in menus.
+pub fn label_of(track: &Track) -> String {
+    let read = |local| track.element.and_then(|element| attribute(element, local));
+    let label = read(name::label).unwrap_or_else(|| track.label.clone());
+    let language = read(name::srclang).unwrap_or_else(|| track.language.clone());
+    let mut names = [label, language].into_iter();
+    let known = names.find(|own| !own.is_empty());
+    known.unwrap_or_else(|| "Unknown".to_owned())
+}
+
 /// Puts a cue into the cues of a track, which are ordered by their times.
 fn place_cue(track: &Track, object: Obj) {
     let (start, end) = {
@@ -236,6 +255,7 @@ impl Web {
             ready: Cell::new(NONE),
             source: RefCell::new(None),
             ticket: Cell::new(0),
+            sheets: RefCell::default(),
         };
         self.new_platform(Interface::named("TextTrack"), made)
     }
@@ -335,7 +355,14 @@ impl Web {
         }
         if let Some(media) = media {
             self.time_marches(media, false);
+            self.sheets_changed(media.owner());
+            self.media_looks_changed(media);
         }
+    }
+
+    /// Changes the mode of a track for the user.
+    pub fn set_track_mode(&self, object: Obj, mode: u8) {
+        self.set_mode(object, mode);
     }
 
     /// Says once that modes of tracks of a media element changed.
@@ -474,9 +501,19 @@ impl Web {
             event::fire_at(self, element, "error", 0);
             return;
         };
+        let sheets = cues.styles.into_iter().map(|text| {
+            Sheet::parse(css::block::Source {
+                text: vtt::without_addresses(&text),
+                ..Default::default()
+            })
+        });
+        *own.sheets.borrow_mut() = sheets.collect();
+        if !own.sheets.borrow().is_empty() {
+            self.sheets_changed(element.owner());
+        }
         self.in_realm(self.realm_for(element), || {
             let proto = self.proto_of_interface(Interface::named("VTTCue"));
-            for read in cues {
+            for read in cues.cues {
                 let made = self.new_cue(proto, read);
                 cue(&made).track.set(Some(object));
                 place_cue(own, made);
@@ -494,6 +531,7 @@ impl Web {
         let object = self.track_of(element);
         let own = track(&object);
         own.cues.borrow_mut().clear();
+        own.sheets.borrow_mut().clear();
         own.active.borrow_mut().clear();
         let is_replaced = attribute(element, name::src).is_some_and(|src| !src.is_empty());
         if own.ready.replace(NONE) == LOADING && is_replaced {

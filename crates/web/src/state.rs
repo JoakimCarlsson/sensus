@@ -34,6 +34,20 @@ fn is_defined(node: NodeRef) -> bool {
 
 impl Environment for Live<'_> {
     fn state(&self, node: NodeRef, state: State) -> Option<bool> {
+        if self.web.is_browsers_part(node) {
+            match state.name() {
+                "focus" => return Some(self.web.is_focused_part(node)),
+                "focus-visible" => {
+                    let by_keys = !self.web.roots.hand.by_mouse.get();
+                    return Some(by_keys && self.web.is_focused_part(node));
+                }
+                "active" => return Some(self.web.is_pressed_part(node)),
+                "past" | "future" => {
+                    return Some(crate::media::is_when(node, state.name()));
+                }
+                _ => {}
+            }
+        }
         match state.name() {
             "defined" => Some(is_defined(node)),
             "checked" => {
@@ -60,6 +74,10 @@ impl Environment for Live<'_> {
             }
             "valid" => Some(crate::control::is_valid(node) == Some(true)),
             "invalid" => Some(crate::control::is_valid(node) == Some(false)),
+            "fullscreen" => {
+                let info = crate::document::info(node.owner())?;
+                Some(info.fullscreen.get() == Some(node))
+            }
             "modal" => Some(info(node).is_some_and(|info| info.is_modal.get())),
             "popover-open" => Some(info(node).is_some_and(|info| info.is_popover_open.get())),
             "active-view-transition" => Some(self.web.has_transition(node, None)),

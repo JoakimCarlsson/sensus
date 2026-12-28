@@ -26,6 +26,12 @@ pub struct Inset {
     window: Cell<Option<Obj>>,
 }
 
+impl Inset {
+    /// Reports whether a video is shown there.
+    pub(super) fn is_showing(&self, node: NodeRef) -> bool {
+        self.node.get() == Some(node)
+    }
+}
 unsafe impl Trace for Inset {
     fn trace(&self, marker: &mut Marker) {
         self.node.trace(marker);
@@ -137,6 +143,17 @@ fn tell(web: &Web, node: NodeRef, window: Obj, kind: &'static str) {
 
 impl Web {
     /// Closes the small window, if there is one. Returns whether there was.
+    /// Shows a video in the small window for the user, or closes that.
+    pub(super) fn toggle_inset(&self, node: NodeRef) {
+        if self.roots.inset.is_showing(node) {
+            self.close_inset();
+        } else if self.in_realm(self.realm_for(node), || {
+            request(self, self.wrapper(node), &[]).is_err()
+        }) {
+            self.take_exception();
+        }
+    }
+
     fn close_inset(&self) -> bool {
         let inset = &self.roots.inset;
         let (Some(node), Some(window)) = (inset.node.take(), inset.window.take()) else {

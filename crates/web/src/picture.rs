@@ -199,6 +199,7 @@ impl Shown {
             width: own.width.map(|width| width / density),
             height: own.height.map(|height| height / density),
             ratio: own.ratio,
+            instead: None,
         })
     }
 

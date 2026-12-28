@@ -1186,6 +1186,7 @@ impl Builder {
                 .attribute(Atom::new("shadowrootcustomelementregistry"))
                 .is_some(),
             forgets_null_registry: false,
+            is_browsers: false,
         };
         let shadow = Node::attach_shadow(heap, host, options);
         let node = self.create(heap, tag, Namespace::Html, host);

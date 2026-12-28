@@ -913,6 +913,10 @@ img:is([sizes="auto" i], [sizes^="auto," i]) {
   contain-intrinsic-size: 300px 150px
 }
 
+:not(:root):fullscreen::backdrop {
+  background: #000
+}
+
 :fullscreen {
   position: fixed !important;
   inset: 0 !important;

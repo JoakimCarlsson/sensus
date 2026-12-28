@@ -71,6 +71,7 @@ impl Web {
         waits: Vec<Obj>,
         failure: Option<(&'static str, &'static str)>,
     ) {
+        self.media_looks_changed(node);
         let ticket = self.media(node).ticket.get();
         let mut held: Vec<AnyGc> = vec![node.erase()];
         held.extend(waits.iter().map(|promise| promise.erase()));

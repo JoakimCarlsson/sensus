@@ -107,6 +107,9 @@ pub struct Matcher<'e> {
     anchor: Option<NodeRef>,
     /// The host of the shadow tree the selectors come from.
     host: Option<NodeRef>,
+    /// Whether elements are taken for one that is alone and has no name,
+    /// namespace or attributes, as in the style sheets of cues.
+    is_nameless: bool,
 }
 
 /// Returns a node and its ancestors, the nearest first.
@@ -187,6 +190,17 @@ impl<'e> Matcher<'e> {
             scope: None,
             anchor: None,
             host: None,
+            is_nameless: false,
+        }
+    }
+
+    /// Takes elements for one that is alone and has no name, namespace or
+    /// attributes.
+    #[must_use]
+    pub fn nameless(self) -> Self {
+        Matcher {
+            is_nameless: true,
+            ..self
         }
     }
 
@@ -230,6 +244,9 @@ impl<'e> Matcher<'e> {
         }
         if rest.is_empty() {
             return true;
+        }
+        if self.is_nameless {
+            return false;
         }
         let mut at = node;
         loop {
@@ -280,6 +297,12 @@ impl<'e> Matcher<'e> {
                 _ => false,
             });
         };
+        if self.is_nameless {
+            return compound
+                .0
+                .iter()
+                .all(|simple| self.fits_nameless(simple, node));
+        }
         if self.host == Some(node) {
             let is_host =
                 |simple: &Simple| matches!(simple, Simple::Host(_) | Simple::HostContext(_));
@@ -291,6 +314,17 @@ impl<'e> Matcher<'e> {
             .0
             .iter()
             .all(|simple| self.matches_simple(simple, node, element))
+    }
+
+    /// Reports whether an element without a name passes one test.
+    fn fits_nameless(&self, simple: &Simple, node: NodeRef) -> bool {
+        match simple {
+            Simple::Any(namespace) => fits(*namespace, Namespace::None),
+            Simple::Is(list) | Simple::Where(list) => self.matches(list, node),
+            Simple::Not(list) => !self.matches(list, node),
+            Simple::Root | Simple::Empty | Simple::Scope | Simple::Only(_) => true,
+            _ => false,
+        }
     }
 
     /// Reports whether an element passes one test.

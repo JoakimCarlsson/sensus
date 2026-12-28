@@ -165,7 +165,13 @@ pub fn tab_index(node: NodeRef) -> i32 {
         node.as_element()
             .is_some_and(|link| link.has_attribute(name::href))
     };
-    if is_natural || is_link || crate::activation::is_first_summary(node) || is_host(node) {
+    let is_media = crate::media::is_media(node);
+    if is_natural
+        || is_link
+        || is_media
+        || crate::activation::is_first_summary(node)
+        || is_host(node)
+    {
         0
     } else {
         -1
@@ -196,6 +202,11 @@ pub fn is_focusable(node: NodeRef) -> bool {
     let has_index = attribute(node, name::tabindex)
         .and_then(|text| crate::reflect::parse_integer(&text))
         .is_some();
+    if crate::media::is_media(node) && !has_index {
+        let info = crate::document::info(node.owner());
+        let is_full = info.is_some_and(|info| info.fullscreen.get() == Some(node));
+        return is_full || attribute(node, name::controls).is_some();
+    }
     has_index || tab_index(node) >= 0
 }
 
@@ -257,6 +268,7 @@ impl Web {
                 self.move_focus(scope.document(), None);
             }
             crate::control::commit(self, from);
+            self.reset_controls_focus(from, false);
             info.focused.set(None);
             document.touch();
             tell_focus(self, from, "blur", to);
@@ -268,6 +280,7 @@ impl Web {
         let Some(to) = to.filter(|to| is_connected(*to)) else {
             return;
         };
+        self.reset_controls_focus(to, false);
         info.focused.set(Some(to));
         document.touch();
         self.note_focus();

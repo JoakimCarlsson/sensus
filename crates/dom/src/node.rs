@@ -247,6 +247,8 @@ pub struct ShadowOptions {
     /// Whether going to another document gives a root without a registry one,
     /// as it does unless markup said it has none.
     pub forgets_null_registry: bool,
+    /// Whether it is the browser's own, of which programs learn nothing.
+    pub is_browsers: bool,
 }
 
 /// The root of a shadow tree.
@@ -553,10 +555,31 @@ impl Node {
         (self.kind == Kind::Shadow).then(|| unsafe { &*(self as *const Node).cast::<Shadow>() })
     }
 
-    /// Returns the shadow root of an element, if it has one.
+    /// Returns the shadow root of an element, if it has one programs may know
+    /// of.
     pub fn shadow(&self) -> Option<NodeRef> {
+        self.any_shadow().filter(|root| {
+            root.as_shadow()
+                .is_some_and(|shadow| !shadow.options.get().is_browsers)
+        })
+    }
+
+    /// Returns the shadow root of an element, also one that is the browser's
+    /// own.
+    pub fn any_shadow(&self) -> Option<NodeRef> {
         let inner = self.as_element()?.inner.get()?;
         (inner.kind == Kind::Shadow).then_some(inner)
+    }
+
+    /// Returns the element whose browser-made shadow tree the node is in, if it
+    /// is in one.
+    pub fn browsers_host(&self) -> Option<NodeRef> {
+        let mut top = self.parent()?;
+        while let Some(parent) = top.parent() {
+            top = parent;
+        }
+        let shadow = top.as_shadow()?;
+        shadow.options.get().is_browsers.then_some(shadow.host)
     }
 
     /// Returns the node as a document.

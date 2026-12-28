@@ -1,19 +1,17 @@
 //! What pages are allowed to do, and where they are told the device is.
 
 use crate::bind::{Class, call};
-use crate::event;
+use crate::event::{self, Target};
 use crate::idl::Interface;
 use crate::object::{data, head};
 use crate::shared::lock;
 use crate::web::Web;
+use dom::NodeRef;
 use gc::{Gc, Marker, Trace};
 use js::object::Obj;
 use js::value::{Result, Value};
 use js::vm::ErrorKind;
 use std::cell::{Cell, RefCell};
-
-/// The name under which a document keeps the element shown on the whole screen.
-const FULLSCREEN: &str = "fullscreen";
 
 /// The name under which a document keeps that it asked for its storage.
 const STORAGE_ACCESS: &str = "storageAccess";
@@ -405,6 +403,55 @@ fn request_storage_access(web: &Web, this: Obj, _: &[Value]) -> Result {
     Ok(web.resolved(Value::UNDEFINED).into())
 }
 
+impl Web {
+    /// Returns the element of a document that fills the screen.
+    pub fn fullscreen_in(&self, document: NodeRef) -> Option<NodeRef> {
+        let shown = crate::document::info(document)?.fullscreen.get();
+        shown.filter(|node| crate::node::is_connected(*node))
+    }
+
+    /// Lets an element fill the screen, with the frames around it.
+    pub fn enter_fullscreen(&self, node: NodeRef) {
+        let frames = std::iter::successors(self.frame_around(node.owner()), |frame| {
+            self.frame_around(frame.owner())
+        });
+        let all: Vec<NodeRef> = std::iter::once(node).chain(frames).collect();
+        let all = self.hold(all);
+        for shown in all.iter().rev() {
+            self.show_full(shown.owner(), Some(*shown));
+        }
+    }
+
+    /// Lets nothing fill the screen anymore in a document and in those around
+    /// it. Returns whether something did.
+    pub fn leave_fullscreen(&self, document: NodeRef) -> bool {
+        if self.fullscreen_in(document).is_none() {
+            return false;
+        }
+        let documents = std::iter::successors(Some(document), |document| {
+            self.frame_around(*document).map(|frame| frame.owner())
+        });
+        let all = self.hold(documents.collect());
+        for document in all.iter() {
+            self.show_full(*document, None);
+        }
+        true
+    }
+
+    /// Changes which element of a document fills the screen and tells the page.
+    fn show_full(&self, document: NodeRef, node: Option<NodeRef>) {
+        let Some(info) = crate::document::info(document) else {
+            return;
+        };
+        let before = info.fullscreen.get();
+        info.fullscreen.set(node);
+        document.touch();
+        if let Some(changed) = node.or(before) {
+            event::fire_at(self, changed, "fullscreenchange", event::flag::BUBBLES);
+        }
+    }
+}
+
 /// The members.
 pub const CLASSES: &[Class] = &[
     (
@@ -421,11 +468,7 @@ pub const CLASSES: &[Class] = &[
     (
         "Element",
         &[call("requestFullscreen", |web, this, _| {
-            let node = web.node(this);
-            if let Some(own) = web.wrap(node.owner()).as_object().as_ref().and_then(head) {
-                own.keep(FULLSCREEN, this.into());
-            }
-            event::fire_at(web, node, "fullscreenchange", event::flag::BUBBLES);
+            web.enter_fullscreen(web.node(this));
             Ok(web.resolved(Value::UNDEFINED).into())
         })],
     ),
@@ -433,12 +476,7 @@ pub const CLASSES: &[Class] = &[
         "Document",
         &[
             call("exitFullscreen", |web, this, _| {
-                if let Some(own) = head(&this)
-                    && let Some(node) = own.kept(FULLSCREEN).and_then(|shown| web.as_node(shown))
-                {
-                    own.keep(FULLSCREEN, Value::NULL);
-                    event::fire_at(web, node, "fullscreenchange", event::flag::BUBBLES);
-                }
+                web.leave_fullscreen(web.node(this).owner());
                 Ok(web.resolved(Value::UNDEFINED).into())
             }),
             call("fullscreenEnabled", |_, _, _| Ok(Value::TRUE)),
@@ -473,9 +511,14 @@ pub const CLASSES: &[Class] = &[
     ),
     (
         "Document ShadowRoot",
-        &[call("fullscreenElement", |_, this, _| {
-            let shown = head(&this).and_then(|own| own.kept(FULLSCREEN));
-            Ok(shown.unwrap_or(Value::NULL))
+        &[call("fullscreenElement", |web, this, _| {
+            let root = web.node(this);
+            let node = web.fullscreen_in(root.owner());
+            let shown = node.and_then(|node| {
+                event::retarget(web, Target::Node(node), Target::Node(root)).node()
+            });
+            let shown = shown.filter(|shown| crate::node::root(*shown) == root);
+            Ok(web.wrap_or_null(shown))
         })],
     ),
     (

@@ -1038,6 +1038,7 @@ fn elements_at(web: &Web, this: Obj, args: &[Value], most: usize) -> Vec<NodeRef
     }
     let mut found: Vec<NodeRef> = Vec::new();
     for node in crate::shapes::nodes_at(&scene, &view, x, y) {
+        let node = node.browsers_host().unwrap_or(node);
         let seen = event::retarget(web, Target::Node(node), Target::Node(top));
         let Some(seen) = seen.node() else { continue };
         if !found.contains(&seen) {

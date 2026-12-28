@@ -551,6 +551,7 @@ fn attach_shadow(web: &Web, this: Obj, args: &[Value]) -> Result {
         declarative: false,
         null_registry: false,
         forgets_null_registry: false,
+        is_browsers: false,
     };
     let had_one = host.shadow().is_some();
     let root = web.attach_shadow(host, options)?;

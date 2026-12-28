@@ -190,14 +190,15 @@ impl Agent {
             }
         }
         if let Some(shadow) = node.as_shadow() {
-            let kind = if shadow.options.get().open {
-                "open"
-            } else {
-                "closed"
+            let options = shadow.options.get();
+            let kind = match (options.is_browsers, options.open) {
+                (true, _) => "user-agent",
+                (_, true) => "open",
+                _ => "closed",
             };
             shown.set("shadowRootType", kind);
         }
-        if let Some(root) = node.shadow() {
+        if let Some(root) = node.any_shadow() {
             let root = self.show_node(root, depth - i64::from(depth > 0), pierces);
             shown.set("shadowRoots", Json::Array(vec![root]));
         }
@@ -780,6 +781,7 @@ pub fn run(agent: &Agent, session: &Session, name: &str, params: &Json) -> Answe
         }
         "getDocument" => {
             let document = agent.document_of(session)?;
+            web.settle_media();
             let depth = depth(2);
             session.listed.borrow_mut().clear();
             mark(agent, session, document, depth);
@@ -788,6 +790,7 @@ pub fn run(agent: &Agent, session: &Session, name: &str, params: &Json) -> Answe
         }
         "describeNode" => {
             let node = agent.node_in(params)?;
+            web.settle_media();
             let mut shown = agent.show_node(node, depth(0), is_set(params, "pierce"));
             shown.set("nodeId", 0);
             Ok(object! { "node": shown })

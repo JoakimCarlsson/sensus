@@ -274,7 +274,7 @@ impl Web {
             return;
         }
         for inner in with_shadows(node) {
-            if let Some(shadow) = inner.shadow() {
+            if let Some(shadow) = inner.any_shadow() {
                 shadow.adopt(&self.heap, document);
             }
         }

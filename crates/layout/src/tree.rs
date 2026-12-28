@@ -31,6 +31,9 @@ pub struct Natural {
     pub height: Option<f64>,
     /// Its width for a height of 1.
     pub ratio: Option<f64>,
+    /// The width and height of what is shown in its place, as the poster of a
+    /// video is.
+    pub instead: Option<(f64, f64)>,
 }
 
 impl Natural {
@@ -40,6 +43,7 @@ impl Natural {
             width: Some(width),
             height: Some(height),
             ratio: (width > 0.0 && height > 0.0).then(|| width / height),
+            instead: None,
         }
     }
 
@@ -49,6 +53,7 @@ impl Natural {
             width: self.width.map(|width| width * by),
             height: self.height.map(|height| height * by),
             ratio: self.ratio,
+            instead: self.instead.map(|own| (own.0 * by, own.1 * by)),
         }
     }
 }
@@ -164,6 +169,9 @@ pub trait Page {
 
     /// Reports whether the page is shown as old browsers did.
     fn is_quirky(&self) -> bool;
+
+    /// Reports whether an element is shown in front of the whole page.
+    fn is_on_top(&self, node: NodeRef) -> bool;
 }
 
 /// Where the text of a box comes from.
@@ -300,6 +308,8 @@ pub mod flag {
     pub const WILL_STACK: u32 = 1 << 24;
     /// It is letters with their note between letters.
     pub const RUBY_COLUMN: u32 = 1 << 25;
+    /// It is shown in front of the whole page.
+    pub const TOP: u32 = 1 << 26;
 }
 
 /// A box.
@@ -435,6 +445,9 @@ impl std::ops::IndexMut<BoxId> for Tree {
 impl Tree {
     /// Returns the box that places another one that is out of the flow.
     pub fn holder(&self, id: BoxId) -> BoxId {
+        if self[id].is(flag::TOP) {
+            return BoxId::VIEW;
+        }
         let is_fixed = self[id].style.word(Property::POSITION) == Word::FIXED;
         let wanted = if is_fixed {
             flag::HOLDS_FIXED
@@ -773,7 +786,14 @@ impl Builder<'_> {
             }
             return;
         }
+        let is_on_top = self.page.is_on_top(node);
+        if is_on_top {
+            self.backdrop(parent, node);
+        }
         let id = self.make(parent, &style, display, &content);
+        if is_on_top && self.tree[id].is(flag::OUT) {
+            self.tree[id].flags |= flag::TOP;
+        }
         self.tree[id].node = Some(node);
         self.tree.by_node.insert(node, id);
         self.set_flags(id, Some(node));
@@ -793,6 +813,11 @@ impl Builder<'_> {
             }
             Content::Control(control) => self.control(id, node, &style, control),
             Content::Text(text) => self.add_text(id, text),
+            Content::Replaced(_) if node.any_shadow().is_some() => {
+                for child in self.page.children(node) {
+                    self.node(id, child);
+                }
+            }
             _ => {}
         }
         self.counters.leave();
@@ -806,6 +831,24 @@ impl Builder<'_> {
                 self.first_letter(id, node, &letter);
             }
         }
+    }
+
+    /// Adds what is between the page and an element that is in front of it.
+    fn backdrop(&mut self, parent: BoxId, node: NodeRef) {
+        let Some(style) = self.page.pseudo(node, PseudoKey::Backdrop) else {
+            return;
+        };
+        let display = read_display(style.get(Property::DISPLAY));
+        let is_placed = matches!(style.word(Property::POSITION), Word::ABSOLUTE | Word::FIXED);
+        if display.outer != Outer::Block || !is_placed {
+            return;
+        }
+        let id = self.make(parent, &style, display, &Content::Children);
+        self.tree[id].node = Some(node);
+        self.tree[id].pseudo = Some(PseudoKey::Backdrop);
+        self.tree.by_pseudo.insert((node, PseudoKey::Backdrop), id);
+        self.set_flags(id, None);
+        self.tree[id].flags |= flag::TOP;
     }
 
     /// Gives what can be in the first line of a block a style for that.

@@ -57,6 +57,11 @@ impl PseudoKey {
             PseudoElement::FileSelectorButton => PseudoKey::FileSelectorButton,
             PseudoElement::DetailsContent => PseudoKey::DetailsContent,
             PseudoElement::Other(name) => PseudoKey::Other(*name),
+            PseudoElement::Cue(_) => {
+                let mut name = String::new();
+                pseudo.write(&mut name);
+                PseudoKey::Other(Atom::new(name.trim_start_matches(':')))
+            }
             PseudoElement::Slotted(_) | PseudoElement::Part(_) => return None,
         })
     }
@@ -70,6 +75,9 @@ impl PseudoKey {
         PseudoKey::of(selector.pseudo.as_ref()?)
     }
 }
+
+/// What the attribute `pseudo` of the elements in a cue says.
+pub const CUE_PART: &str = "cue-part";
 
 /// Where a declaration comes from, the weakest first.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -295,6 +303,8 @@ pub struct RuleSet {
     slotted: Vec<Entry>,
     /// Rules for parts of shadow trees.
     parts: Vec<Entry>,
+    /// Rules for parts of cues.
+    cues: Vec<Entry>,
     /// The layers; the first one stands for no layer.
     layers: Vec<Layer>,
     /// Keyframes by name.
@@ -427,6 +437,9 @@ impl RuleSet {
                 None if is_host && has_host(&selector.parts[0].0) => self.hosts.push(entry),
                 None => self.elements.add(entry, self.is_quirky),
                 Some(pseudo) => {
+                    if matches!(pseudo, PseudoElement::Cue(_)) {
+                        self.cues.push(entry.clone());
+                    }
                     let Some(key) = PseudoKey::of(pseudo) else {
                         continue;
                     };
@@ -727,19 +740,46 @@ pub struct Styles {
     calm: RefCell<FastMap<NodeRef, Rc<Style>>>,
     /// What elements and all around them have.
     marks: RefCell<FastMap<NodeRef, Marks>>,
+    /// Declarations for cues without those that mean nothing there.
+    cues: RefCell<Vec<Rc<LazyBlock>>>,
 }
 
 thread_local! {
-    static BROWSER: (Rc<RuleSet>, Rc<RuleSet>) = {
-        let read = |text: &str| {
-            let sheet = Sheet::parse(crate::block::Source {
-                text: text.to_owned(),
-                ..Default::default()
-            });
-            Rc::new(RuleSet::new(&[sheet], &Device::default(), false))
-        };
-        (read(include_str!("browser.css")), read(include_str!("quirks.css")))
-    };
+    static BROWSER: (Rc<RuleSet>, Rc<RuleSet>) = (
+        read_own(include_str!("browser.css")),
+        read_own(include_str!("quirks.css")),
+    );
+    static CONTROLS: Rc<RuleSet> = read_own(include_str!("controls.css"));
+}
+
+/// Reads a style sheet of the browser.
+fn read_own(text: &str) -> Rc<RuleSet> {
+    let sheet = Sheet::parse(crate::block::Source {
+        text: text.to_owned(),
+        ..Default::default()
+    });
+    Rc::new(RuleSet::new(&[sheet], &Device::default(), false))
+}
+
+/// Reports whether a property means something for cues.
+fn fits_cues(property: Property) -> bool {
+    const NAMES: [&str; 5] = [
+        "background-",
+        "font-",
+        "outline-",
+        "text-decoration-",
+        "white-space-",
+    ];
+    matches!(
+        property,
+        Property::COLOR
+            | Property::LINE_HEIGHT
+            | Property::OPACITY
+            | Property::TEXT_COMBINE_UPRIGHT
+            | Property::TEXT_SHADOW
+            | Property::TEXT_WRAP_MODE
+            | Property::VISIBILITY
+    ) || NAMES.iter().any(|own| property.name().starts_with(own))
 }
 
 /// What was picked for a property.
@@ -1118,6 +1158,7 @@ impl Default for Styles {
             calm: RefCell::default(),
             marks: RefCell::default(),
             is_inside: Cell::new(false),
+            cues: RefCell::default(),
         }
     }
 }
@@ -1131,6 +1172,7 @@ impl Styles {
         self.hints.borrow_mut().clear();
         self.calm.borrow_mut().clear();
         self.marks.borrow_mut().clear();
+        self.cues.borrow_mut().clear();
     }
 
     /// Forgets the style of an element and its pseudo-elements. Nothing inside
@@ -1337,18 +1379,20 @@ impl Styles {
         let (own, all) = (Marks::of(node), self.marks(node));
         buckets.each(node, |entry| {
             if own.have(entry.wanted.0) && all.have(entry.wanted.1) {
-                self.check(rules, entry, node, matcher, base, environment, out);
+                self.check(rules, entry, node, None, matcher, base, environment, out);
             }
         });
     }
 
-    /// Adds the declarations of a selector if it matches.
+    /// Adds the declarations of a selector if it matches. `part` is the element
+    /// in a shadow tree of the browser that its pseudo-element stands for.
     #[allow(clippy::too_many_arguments)]
     fn check(
         &self,
         rules: &RuleSet,
         entry: &Entry,
         node: NodeRef,
+        part: Option<NodeRef>,
         matcher: &Matcher,
         base: Level,
         environment: &dyn Environment,
@@ -1372,7 +1416,11 @@ impl Styles {
         }
         if !selector.pseudo_states.is_empty()
             && !selector.pseudo_states.iter().all(|state| {
-                *state != State::Hover && environment.state(node, *state).unwrap_or(false)
+                let is_known = part.is_some() || *state != State::Hover;
+                is_known
+                    && environment
+                        .state(part.unwrap_or(node), *state)
+                        .unwrap_or(false)
             })
         {
             return;
@@ -1611,7 +1659,23 @@ impl Styles {
             at = root_of(shadow.host);
         }
         let context = |depth: u16| 1000_u16.saturating_sub(depth);
-        if let Some(rules) = scopes.get(&root) {
+        let browsers = root
+            .as_shadow()
+            .filter(|shadow| shadow.options.get().is_browsers);
+        if let Some(shadow) = browsers {
+            let matcher = matcher.with_host(Some(shadow.host));
+            let rules = CONTROLS.with(Rc::clone);
+            let found = unsafe { &*buckets(&rules) };
+            let own = Level {
+                context: browser.context + 1,
+                ..browser
+            };
+            self.collect(&rules, found, node, &matcher, own, environment, &mut out);
+            if key.is_none() {
+                let outer = level(Origin::Page, context(depth - 1));
+                self.collect_named(node, shadow.host, outer, &scopes, environment, &mut out);
+            }
+        } else if let Some(rules) = scopes.get(&root) {
             let host = root.as_shadow().map(|shadow| shadow.host);
             let matcher = matcher.with_host(host);
             let found = unsafe { &*buckets(rules) };
@@ -1625,13 +1689,31 @@ impl Styles {
             let base = level(Origin::Page, context(depth + 1));
             if key.is_none() {
                 for entry in &rules.hosts {
-                    self.check(rules, entry, node, &matcher, base, environment, &mut out);
+                    self.check(
+                        rules,
+                        entry,
+                        node,
+                        None,
+                        &matcher,
+                        base,
+                        environment,
+                        &mut out,
+                    );
                 }
             } else {
                 let found = unsafe { &*buckets(rules) };
                 found.each(node, |entry| {
                     if has_host(&entry.selector().parts[0].0) {
-                        self.check(rules, entry, node, &matcher, base, environment, &mut out);
+                        self.check(
+                            rules,
+                            entry,
+                            node,
+                            None,
+                            &matcher,
+                            base,
+                            environment,
+                            &mut out,
+                        );
                     }
                 });
             }
@@ -1673,6 +1755,86 @@ impl Styles {
         }
         self.is_inside.set(was_inside);
         out
+    }
+
+    /// Collects the rules pages have for an element in a shadow tree of the
+    /// browser, which they know as a pseudo-element of the host or as a part of
+    /// a cue.
+    fn collect_named(
+        &self,
+        node: NodeRef,
+        host: NodeRef,
+        base: Level,
+        scopes: &FastMap<NodeRef, Rc<RuleSet>>,
+        environment: &dyn Environment,
+        out: &mut Vec<Match>,
+    ) {
+        let Some(element) = node.as_element() else {
+            return;
+        };
+        let Some(name) = element
+            .attribute(Atom::new("pseudo"))
+            .map(|name| name.to_string())
+        else {
+            return;
+        };
+        let key = PseudoKey::Other(Atom::new(&name));
+        let outer = root_of(host);
+        let above = outer.as_shadow().map(|shadow| shadow.host);
+        let matcher = Matcher::new(environment).with_host(above);
+        let first = out.len();
+        let inner = Level {
+            context: base.context + 1,
+            ..base
+        };
+        let around = std::iter::successors(Some(node), |node| node.parent());
+        let own = around.into_iter().find_map(|node| scopes.get(&node));
+        let sources = [
+            (own, inner, matcher.nameless()),
+            (scopes.get(&outer), base, matcher),
+        ];
+        for (rules, base, matcher) in sources {
+            let Some(rules) = rules else {
+                continue;
+            };
+            let mut check = |entry: &Entry| {
+                self.check(
+                    rules,
+                    entry,
+                    host,
+                    Some(node),
+                    &matcher,
+                    base,
+                    environment,
+                    out,
+                );
+            };
+            if let Some(found) = rules.pseudos.get(&key) {
+                found.each(host, &mut check);
+            }
+            if name != CUE_PART {
+                continue;
+            }
+            for entry in &rules.cues {
+                let Some(PseudoElement::Cue(all)) = &entry.selector().pseudo else {
+                    continue;
+                };
+                let inside = Matcher::new(environment);
+                if all.iter().any(|one| inside.matches_compound(one, node)) {
+                    check(entry);
+                }
+            }
+        }
+        if name != CUE_PART && name != "cue" {
+            return;
+        }
+        for each in &mut out[first..] {
+            let mut own = each.block.get().clone();
+            own.list
+                .retain(|own| matches!(own.target, Target::Known(property) if fits_cues(property)));
+            each.block = Rc::new(own.into());
+            self.cues.borrow_mut().push(each.block.clone());
+        }
     }
 
     /// Collects the rules for the parts of shadow trees that an element is.

@@ -31,6 +31,8 @@ use std::sync::Arc;
 const USUAL_SIZE: (f64, f64) = (300.0, 150.0);
 /// The size of the controls of sounds.
 const SOUND_SIZE: (f64, f64) = (300.0, 54.0);
+/// How often controls and cues are fitted to the size of their videos.
+const MOST_FITS: usize = 4;
 
 /// The boxes of a document and what they were made for.
 pub struct Kept {
@@ -111,6 +113,7 @@ pub fn drawing_size(node: NodeRef) -> Natural {
         width,
         height,
         ratio,
+        instead: None,
     }
 }
 
@@ -259,7 +262,11 @@ impl Page for Scene<'_> {
     }
 
     fn children(&self, node: NodeRef) -> Vec<NodeRef> {
-        shown_children(self.web, node)
+        drawn_children(self.web, node)
+    }
+
+    fn is_on_top(&self, node: NodeRef) -> bool {
+        self.info.fullscreen.get() == Some(node) || self.web.open_menu() == Some(node)
     }
 
     fn content(&self, node: NodeRef) -> Content {
@@ -280,6 +287,7 @@ impl Page for Scene<'_> {
             width: Some(USUAL_SIZE.0),
             height: Some(USUAL_SIZE.1),
             ratio: None,
+            instead: None,
         };
         let content = match element.local.as_str() {
             "br" => Content::Break,
@@ -297,6 +305,10 @@ impl Page for Scene<'_> {
                 Content::Replaced(framed)
             }
             "noscript" => Content::Nothing,
+            "input" if node.first().is_some() => match control_type(node).as_str() {
+                "button" => Content::Control(Rc::new(Control::Button)),
+                _ => Content::Children,
+            },
             "input" => input_content(node),
             "button" => Content::Control(Rc::new(Control::Button)),
             "select" => Content::Control(Rc::new(select_content(node))),
@@ -434,6 +446,14 @@ impl Page for Scene<'_> {
     }
 }
 
+/// Returns the nodes drawn in an element, also those of the browser.
+pub fn drawn_children(web: &Web, node: NodeRef) -> Vec<NodeRef> {
+    match node.any_shadow() {
+        Some(own) => own.children().collect(),
+        None => shown_children(web, node),
+    }
+}
+
 /// Returns the nodes shown in an element: those of its shadow tree or slot, and
 /// only the summary of details that are closed.
 pub fn shown_children(web: &Web, node: NodeRef) -> Vec<NodeRef> {
@@ -557,7 +577,22 @@ impl Web {
         self.fit_containers(document);
         self.flush_motion(document);
         self.fit_containers(document);
-        self.lay_out(document)
+        if !self.begin_fitting(document) {
+            return self.lay_out(document);
+        }
+        self.fit_media(document, None);
+        let mut found = self.lay_out(document);
+        for _ in 0..MOST_FITS {
+            let changed = found
+                .as_ref()
+                .is_some_and(|(_, view)| self.fit_media(document, Some(view)));
+            if !changed {
+                break;
+            }
+            found = self.lay_out(document);
+        }
+        self.end_fitting();
+        found
     }
 
     /// Lays a document out until the styles that depend on the size of

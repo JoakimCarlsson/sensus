@@ -1184,7 +1184,17 @@ impl<'a> Engine<'a> {
         let axes = self.axes(id);
         let frame = self.frame(id, space.base);
         let size = self.replaced_size(id, space, &frame);
-        let builder = Builder::new(id, axes, frame);
+        let mut builder = Builder::new(id, axes, frame);
+        let content = size.inline - frame.inline();
+        let content = Logical::new(content.or_zero(), (size.block - frame.block()).or_zero());
+        for child in &self.tree[id].children {
+            let around = Logical::new(Some(content.inline), Some(content.block));
+            let mut space = self.space_in(*child, axes, around);
+            space.is_definite = true;
+            let fragment = self.layout(*child, &space);
+            let at = Logical::new(frame.left(), frame.start());
+            builder.add(at, fragment);
+        }
         let mut fragment = self.finish(builder, size, space);
         let picture = self.picture_place(id, &fragment);
         if picture != fragment.content_box() {
@@ -1198,6 +1208,10 @@ impl<'a> Engine<'a> {
         let content = fragment.content_box();
         let style = self.style(id);
         let natural = self.tree[id].natural().unwrap_or_default();
+        let natural = match natural.instead {
+            Some((width, height)) => Natural::sized(width, height),
+            None => natural,
+        };
         let fit = style.word(Property::OBJECT_FIT);
         let ratio = natural.ratio;
         let (width, height) = (content.size.width.to_f64(), content.size.height.to_f64());

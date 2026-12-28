@@ -332,6 +332,9 @@ impl Web {
             }
             all.extend(sheets);
         }
+        for (tree, sheets) in self.caption_sheets(document) {
+            styles.set_sheets(tree, &sheets);
+        }
         let counters = crate::scene::counter_styles(&all);
         *looks.counters.borrow_mut() = Rc::new(counters);
     }
@@ -389,7 +392,8 @@ impl Web {
             nonce: "",
             text: &text,
         };
-        let text: &str = match self.permits_quietly(node.owner(), wanted) {
+        let is_ours = node.browsers_host().is_some();
+        let text: &str = match is_ours || self.permits_quietly(node.owner(), wanted) {
             true => &text,
             false => "",
         };

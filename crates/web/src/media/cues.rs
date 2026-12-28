@@ -55,6 +55,14 @@ impl Web {
                         until = until.min(time - at);
                     }
                 }
+                if own.mode.get() == crate::texttrack::SHOWING {
+                    for object in &*own.active.borrow() {
+                        let times = crate::vtt::times_in(&cue(object).own.borrow().text);
+                        for time in times.into_iter().filter(|time| *time > at) {
+                            until = until.min(time - at);
+                        }
+                    }
+                }
             }
         }
         until

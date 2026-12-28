@@ -76,6 +76,8 @@ pub struct Spot {
     pub x: f64,
     /// From the top.
     pub y: f64,
+    /// The part of the browser's own that is there in the element.
+    pub inner: Option<NodeRef>,
 }
 
 /// Something that is dragged.
@@ -177,6 +179,7 @@ unsafe impl Trace for Hand {
     fn trace(&self, marker: &mut Marker) {
         for spot in &*self.over.borrow() {
             spot.node.trace(marker);
+            spot.inner.trace(marker);
         }
         if let Some((node, ..)) = self.sized.get() {
             node.trace(marker);
@@ -321,7 +324,9 @@ impl Web {
             });
             let node = first.or_else(|| crate::document::root_element(document));
             let Some(node) = node else { return found };
-            found.push(Spot { node, x, y });
+            let inner = node.browsers_host().map(|_| node);
+            let node = node.browsers_host().unwrap_or(node);
+            found.push(Spot { node, x, y, inner });
             let Some(inner) = info(node).and_then(|info| info.window.get()) else {
                 return found;
             };
@@ -482,6 +487,12 @@ impl Web {
         let before = hand.over.replace(spots.to_vec());
         let is_same =
             before.len() == spots.len() && before.iter().zip(spots).all(|(a, b)| a.node == b.node);
+        let is_inside = |list: &[Spot]| -> Vec<Option<NodeRef>> {
+            list.iter().map(|spot| spot.inner).collect()
+        };
+        if is_inside(&before) != is_inside(spots) {
+            crate::info::bump();
+        }
         if is_same {
             return;
         }
@@ -539,7 +550,10 @@ impl Web {
         if is_out && matches!(mouse.act, Act::Move) && before == 0 && hand.drag.get().is_none() {
             return self.hover(&[], &self.idle_moment());
         }
-        let spots = self.spots_at(global, mouse.x, mouse.y);
+        let mut spots = self.spots_at(global, mouse.x, mouse.y);
+        if mouse.act == Act::Move && self.wake_controls(&spots) {
+            spots = self.spots_at(global, mouse.x, mouse.y);
+        }
         let Some(mut spot) = spots.last().copied() else {
             return;
         };
@@ -585,18 +599,28 @@ impl Web {
             detail: 0,
             ..moment
         };
-        match hand.captured.get() {
+        let slid = self.slid_media();
+        match hand.captured.get().or(slid) {
             Some(_) => {}
             None => self.hover(&spots, &still),
         }
-        let target = hand.captured.get().unwrap_or(spot.node);
+        let target = slid.or(hand.captured.get()).unwrap_or(spot.node);
+        let is_slide = slid.is_some() && mouse.act == Act::Move;
+        if !is_slide && self.use_controls(&spot, mouse.act, mouse.button) {
+            if slid.is_some() {
+                self.hover(&spots, &still);
+            }
+            return;
+        }
         match mouse.act {
             Act::Move => {
                 self.tell_mouse(target, "pointermove", &moment, None);
                 if !hand.is_quiet.get() {
                     self.tell_mouse(target, "mousemove", &moment, None);
                 }
-                if moment.buttons & 1 != 0 {
+                if is_slide {
+                    self.use_controls(&spot, mouse.act, mouse.button);
+                } else if moment.buttons & 1 != 0 {
                     self.pull(global, spot, mouse);
                 }
             }
@@ -687,7 +711,10 @@ impl Web {
             }
             return;
         }
-        self.tell_mouse(target, "click", moment, None);
+        let is_free = self.tell_mouse(target, "click", moment, None);
+        if is_free && crate::media::is_media(target) {
+            self.click_media(target);
+        }
         if moment.detail % 2 == 0 && crate::node::is_connected(target) {
             self.tell_mouse(target, "dblclick", moment, None);
         }
@@ -1294,6 +1321,10 @@ impl Web {
 /// Reports whether the mouse is over an element.
 pub fn is_hovered(web: &Web, node: NodeRef) -> bool {
     let over = web.roots.hand.over.borrow();
+    if node.browsers_host().is_some() {
+        let mut inner = over.iter().filter_map(|spot| spot.inner);
+        return inner.any(|inner| contains_with_shadows(node, inner));
+    }
     let mut own = over.iter().filter(|spot| spot.node.owner() == node.owner());
     own.any(|spot| contains_with_shadows(node, spot.node))
 }

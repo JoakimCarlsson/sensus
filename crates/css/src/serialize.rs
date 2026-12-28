@@ -213,6 +213,11 @@ impl PseudoElement {
                 let _ = write!(out, "::slotted({compound})");
                 return;
             }
+            PseudoElement::Cue(all) => {
+                let all: Vec<String> = all.iter().map(Compound::to_string).collect();
+                let _ = write!(out, "::cue({})", all.join(", "));
+                return;
+            }
             PseudoElement::Part(names) => {
                 out.push_str("::part(");
                 for (at, name) in names.iter().enumerate() {

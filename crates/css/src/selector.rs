@@ -183,6 +183,8 @@ states! {
     FocusWithin "focus-within"
     /// It fills the screen.
     Fullscreen "fullscreen"
+    /// It is a part of a cue whose time has not come yet.
+    Future "future"
     /// The mouse is over it.
     Hover "hover"
     /// Its value is within its limits.
@@ -205,6 +207,8 @@ states! {
     PlaceholderShown "placeholder-shown"
     /// It is a popover that is shown.
     PopoverOpen "popover-open"
+    /// It is a part of a cue whose time is over.
+    Past "past"
     /// It cannot be edited.
     ReadOnly "read-only"
     /// It can be edited.
@@ -309,6 +313,8 @@ pub enum PseudoElement {
     Slotted(Compound),
     /// `::part()`
     Part(Box<[Atom]>),
+    /// `::cue()`
+    Cue(Box<[Compound]>),
     /// One that is valid but never rendered here.
     Other(Atom),
 }
@@ -577,6 +583,13 @@ impl<'t, 'a> Parser<'t, 'a> {
                 let inner = compound.0.iter().map(specificity_of);
                 inner.fold(Specificity::NAME, Specificity::add)
             }
+            Some(PseudoElement::Cue(all)) => {
+                let inner = all.iter().map(|one| {
+                    let inner = one.0.iter().map(specificity_of);
+                    inner.fold(Specificity::NAME, Specificity::add)
+                });
+                inner.max().unwrap_or(Specificity::NAME)
+            }
             Some(_) => Specificity::NAME,
         };
         specificity += Specificity(Specificity::CLASS.0 * states.len() as u32);
@@ -798,13 +811,29 @@ impl<'t, 'a> Parser<'t, 'a> {
     fn pseudo_element_function(&mut self, name: &str) -> Option<PseudoElement> {
         self.skip_space();
         match name {
-            "slotted" | "cue" => {
+            "slotted" => {
                 let (mut pseudo, mut states) = (None, Vec::new());
                 let compound = Compound(self.compound(&mut pseudo, &mut states)?.into());
-                pseudo.is_none().then(|| match name {
-                    "cue" => PseudoElement::Other(Atom::new(&format!("cue({compound})"))),
-                    _ => PseudoElement::Slotted(compound),
-                })
+                match pseudo {
+                    None => Some(PseudoElement::Slotted(compound)),
+                    Some(_) => None,
+                }
+            }
+            "cue" => {
+                let mut all = Vec::new();
+                loop {
+                    let (mut pseudo, mut states) = (None, Vec::new());
+                    let compound = Compound(self.compound(&mut pseudo, &mut states)?.into());
+                    if pseudo.is_some() {
+                        return None;
+                    }
+                    all.push(compound);
+                    self.skip_space();
+                    if !self.eat(&Token::Comma) {
+                        return Some(PseudoElement::Cue(all.into()));
+                    }
+                    self.skip_space();
+                }
             }
             "part" => {
                 let mut names = Vec::new();

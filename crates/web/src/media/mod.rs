@@ -4,7 +4,9 @@
 //! promises are those programs see in Chrome.
 
 pub mod capabilities;
+mod captions;
 mod constraints;
+pub mod controls;
 mod cues;
 pub mod inset;
 mod load;
@@ -22,6 +24,9 @@ pub mod view;
 
 use crate::idl::Interface;
 use crate::web::Web;
+use captions::Captions;
+pub use captions::is_when;
+use controls::{Controls, Hold};
 use dom::{NodeRef, name};
 use gc::{Gc, Marker, Trace, Weak};
 use js::object::Obj;
@@ -36,6 +41,7 @@ use source::Link;
 use spans::Spans;
 use speaker::{Relay, Speaker};
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 use stream::Queues;
@@ -201,6 +207,10 @@ pub struct Media {
     pub own_tracks: RefCell<Vec<Obj>>,
     /// Whether a `change` event of the tracks waits.
     pub is_change_waiting: Cell<bool>,
+    /// The controls, if it shows them.
+    controls: RefCell<Option<Rc<Controls>>>,
+    /// The cues that are drawn, if there are any.
+    captions: RefCell<Option<Rc<Captions>>>,
 }
 
 unsafe impl Trace for Media {
@@ -223,6 +233,12 @@ unsafe impl Trace for Media {
         self.list.trace(marker);
         self.element_tracks.borrow().trace(marker);
         self.own_tracks.borrow().trace(marker);
+        if let Some(own) = &*self.controls.borrow() {
+            own.trace(marker);
+        }
+        if let Some(own) = &*self.captions.borrow() {
+            own.trace(marker);
+        }
     }
 }
 
@@ -304,6 +320,8 @@ impl Media {
             element_tracks: RefCell::default(),
             own_tracks: RefCell::default(),
             is_change_waiting: Cell::new(false),
+            controls: RefCell::default(),
+            captions: RefCell::default(),
         }
     }
 
@@ -489,10 +507,15 @@ pub struct Known {
     sources: RefCell<Vec<(u32, Obj, Arc<Link>)>>,
     /// The streams.
     streams: RefCell<Vec<Obj>>,
+    /// What the user holds in controls.
+    pub hold: Hold,
+    /// Whether controls and cues are being fitted to their videos.
+    is_fitting: Cell<bool>,
 }
 
 unsafe impl Trace for Known {
     fn trace(&self, marker: &mut Marker) {
+        self.hold.trace(marker);
         marker.defer_weak(self);
     }
 }
@@ -599,5 +622,66 @@ impl Web {
             self.roots.players.nodes.borrow_mut().push(own);
         }
         media.number.get()
+    }
+
+    /// Reports whether a node is in a shadow tree of the browser.
+    pub fn is_browsers_part(&self, node: NodeRef) -> bool {
+        !self.players().nodes.borrow().is_empty() && node.browsers_host().is_some()
+    }
+
+    /// Returns what is known about all media elements.
+    fn players(&self) -> &Known {
+        &self.roots.players
+    }
+
+    /// Returns the media elements in a document.
+    pub fn players_in(&self, document: NodeRef) -> Vec<NodeRef> {
+        let nodes = self.players().nodes.borrow();
+        let own = nodes.iter().map(|own| own.1);
+        own.filter(|node| node.owner() == document && crate::node::is_connected(*node))
+            .collect()
+    }
+
+    /// Reports whether controls and cues of a document may have to be looked
+    /// at, and that this is done now.
+    pub fn begin_fitting(&self, document: NodeRef) -> bool {
+        let known = self.players();
+        if known.is_fitting.get() || known.nodes.borrow().is_empty() {
+            return false;
+        }
+        let is_wanted = !self.players_in(document).is_empty();
+        known.is_fitting.set(is_wanted);
+        is_wanted
+    }
+
+    /// Lays out the documents with media elements, so that these have their
+    /// controls and cues.
+    pub fn settle_media(&self) {
+        let nodes = self.players().nodes.borrow();
+        let mut documents: Vec<NodeRef> = nodes.iter().map(|own| own.1.owner()).collect();
+        drop(nodes);
+        documents.dedup();
+        for document in &*self.hold(documents) {
+            let _ = self.view_of(*document);
+        }
+    }
+
+    /// Ends what [`Web::begin_fitting`] began.
+    pub fn end_fitting(&self) {
+        self.players().is_fitting.set(false);
+    }
+
+    /// Makes the controls and cues of a document follow the state of their
+    /// media elements, and the sizes these have in a view, if there is one.
+    /// Returns whether anything changed.
+    pub fn fit_media(&self, document: NodeRef, view: Option<&layout::View>) -> bool {
+        let mut changed = false;
+        for node in self.players_in(document) {
+            changed |= match view {
+                Some(view) => self.fit_controls(node, view) | self.fit_captions(node, view),
+                None => self.refresh_controls(node) | self.refresh_captions(node),
+            };
+        }
+        changed
     }
 }

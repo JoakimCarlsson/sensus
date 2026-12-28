@@ -158,10 +158,12 @@ impl Web {
         let is_early = media.has_poster.get() || media.ready.get() < HAVE_CURRENT_DATA;
         let poster = is_early.then(|| self.poster(node)).flatten();
         let (width, height) = media.size.get();
-        if media.ready.get() >= HAVE_METADATA && width > 0 && height > 0 {
-            return Some(Natural::sized(width.into(), height.into()));
+        if media.ready.get() < HAVE_METADATA || width == 0 || height == 0 {
+            return Some(poster?.natural);
         }
-        Some(poster?.natural)
+        let natural = Natural::sized(width.into(), height.into());
+        let instead = poster.and_then(|own| own.natural.width.zip(own.natural.height));
+        Some(Natural { instead, ..natural })
     }
 
     /// Returns what a video shows in a page, where it covers some pixels.
@@ -179,19 +181,10 @@ impl Web {
         let Some(poster) = poster else {
             return self.video_surface(node);
         };
-        let (width, height) = media.size.get();
-        let own = match poster.vector {
-            Some(document) => draw(document),
-            None => poster.surface_for(size)?,
-        };
-        let is_alike = {
-            let (ours, theirs) = (width * own.height, height * own.width);
-            ours.abs_diff(theirs) <= own.width.max(own.height).max(width)
-        };
-        if width == 0 || height == 0 || is_alike {
-            return Some(own);
+        match poster.vector {
+            Some(document) => Some(draw(document)),
+            None => poster.surface_for(size),
         }
-        Some(Arc::new(framed(&own, size)))
     }
 
     /// Asks for a frame if a program waits for the next picture of a video.
@@ -291,25 +284,4 @@ impl Web {
             Ok(())
         });
     }
-}
-
-/// Puts a picture in the middle of a surface of some size, as large as fits.
-fn framed(picture: &Arc<Surface>, size: (u32, u32)) -> Surface {
-    let scale = (f64::from(size.0) / f64::from(picture.width.max(1)))
-        .min(f64::from(size.1) / f64::from(picture.height.max(1)));
-    let side = |own: u32| ((f64::from(own) * scale).round() as u32).max(1);
-    let own = crate::pixels::resized(
-        picture,
-        side(picture.width).min(size.0.max(1)),
-        side(picture.height).min(size.1.max(1)),
-        true,
-    );
-    let mut made = Surface::new(size.0.max(1), size.1.max(1));
-    let left = ((made.width - own.width) / 2) as usize;
-    let top = (made.height - own.height) / 2;
-    let rows = own.pixels.chunks_exact(own.width as usize);
-    for (down, row) in (0..).zip(rows) {
-        made.row_mut(top + down)[left..left + row.len()].copy_from_slice(row);
-    }
-    made
 }

@@ -1598,7 +1598,7 @@ impl Web {
     }
 
     /// Stores what a link leads to. The name is what the page suggests.
-    fn save_link(&self, from: Obj, request: Request, name: String) {
+    pub fn save_link(&self, from: Obj, request: Request, name: String) {
         let asked = request.clone();
         self.fetch(request, vec![from.erase()], move |web, held, outcome| {
             let from = object_of(held[0]);

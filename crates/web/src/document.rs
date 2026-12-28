@@ -62,6 +62,8 @@ pub struct DocumentInfo {
     pub current_script: Cell<Option<NodeRef>>,
     /// The element with the focus.
     pub focused: Noted<Option<NodeRef>>,
+    /// The element that fills the screen.
+    pub fullscreen: Noted<Option<NodeRef>>,
     /// The element the address points at.
     pub target: Noted<Option<NodeRef>>,
     /// What reads its source.
@@ -160,6 +162,7 @@ unsafe impl Trace for DocumentInfo {
         self.registry.trace(marker);
         self.current_script.trace(marker);
         self.focused.get().trace(marker);
+        self.fullscreen.get().trace(marker);
         self.target.get().trace(marker);
         self.held_script.trace(marker);
         self.scrolled.borrow().trace(marker);
@@ -223,6 +226,7 @@ impl Web {
             ready: Cell::new(Ready::Complete),
             current_script: Cell::new(None),
             focused: Noted::new(None),
+            fullscreen: Noted::new(None),
             target: Noted::new(None),
             parser: RefCell::default(),
             xml: RefCell::default(),

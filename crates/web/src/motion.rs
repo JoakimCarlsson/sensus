@@ -9,7 +9,7 @@ use crate::effect::{
 };
 use crate::event;
 use crate::idl::Interface;
-use crate::scene::shown_children;
+use crate::scene::drawn_children;
 use crate::sheets::Looks;
 use crate::state::Live;
 use crate::web::Web;
@@ -1113,7 +1113,7 @@ impl Web {
                 }
                 after.insert(place, own);
             }
-            let inner = shown_children(self, node).into_iter().rev();
+            let inner = drawn_children(self, node).into_iter().rev();
             open.extend(inner.filter(|node| node.kind() == Kind::Element));
         }
         let list = List::from_vec(&self.heap, motion.list.borrow().clone());

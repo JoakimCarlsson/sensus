@@ -338,7 +338,9 @@ impl Order<'_> {
             let own = &self.view.tree[id];
             let is_whole = is_context(&self.view.tree, id);
             let is_placed = own.style.word(Property::POSITION) != Word::STATIC;
-            let index = if is_placed || own.is(flag::ITEM) {
+            let index = if own.is(flag::TOP) {
+                i64::MAX
+            } else if is_placed || own.is(flag::ITEM) {
                 own.style.number(Property::Z_INDEX) as i64
             } else {
                 0

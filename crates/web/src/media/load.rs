@@ -218,6 +218,7 @@ impl Web {
 
     /// Fires an event at a media element in a task.
     pub(super) fn media_event(&self, node: NodeRef, kind: &'static str) {
+        self.media_looks_changed(node);
         self.media_task(node, move |web, node, _| {
             event::fire_at(web, node, kind, 0);
         });
@@ -244,6 +245,7 @@ impl Web {
         if self.global_for(node.owner()).is_none() {
             return;
         }
+        self.media_number(node);
         self.sync_tracks(node);
         let media = self.media(node);
         let has_source = node.children().any(|child| child.is_html(name::source));
