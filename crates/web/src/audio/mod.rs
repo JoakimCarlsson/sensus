@@ -41,6 +41,11 @@ impl Settings {
         }
     }
 
+    /// Reports whether somebody can hear anything.
+    pub fn has_sink(&self) -> bool {
+        lock(&self.make).is_some()
+    }
+
     /// Sets whether sound may start though the user never did anything.
     pub fn set_free(&self, is_free: bool) {
         self.is_free.store(is_free, Ordering::Relaxed);

@@ -1,16 +1,14 @@
 //! Nodes for sound of media elements and of `MediaStream`s, and those streams
 //! as far as nodes need them.
 
-use super::buffer::decode_file;
 use super::node::{Limits, node, set_options};
 use super::nodes::{add, keep};
 use crate::bind::{Class, NEW, both, call};
 use crate::idl::Interface;
-use crate::media::Media;
+use crate::media::speaker::{Output, Relay};
 use crate::object::{data, head};
 use crate::shared::lock;
 use crate::web::Web;
-use audio::Sound;
 use audio::graph::remote::{Queue, Stream, Tap};
 use audio::graph::{Meaning, Mode, Node};
 use dom::NodeRef;
@@ -169,8 +167,7 @@ pub fn create(web: &Web, proto: Option<Obj>, kind: Interface, of: Obj, options: 
     keep(object, "mediaElement", given);
     keep(object, "queue", web.new_platform(kind, Held(queue)).into());
     keep(element, "audioSource", object.into());
-    let node = web.node(element);
-    follow(node, &web.media(node));
+    web.restart_clock(web.node(element));
     Ok(object.into())
 }
 
@@ -192,33 +189,18 @@ pub fn queue_of(node: NodeRef) -> Option<Queue> {
     Some(data::<Held>(&held)?.0.clone())
 }
 
-/// Lets the node of an element play as loud as the element does.
-pub fn tune(node: NodeRef, media: &Media) {
-    if let Some(queue) = queue_of(node) {
-        queue.set_volume(media.loudness());
-    }
+/// Reports whether an object is a `MediaStream` with a track that did not end.
+/// Returns nothing if it is something else.
+pub fn is_live(object: &Obj) -> Option<bool> {
+    let tracks = data::<StreamParts>(object)?.tracks.borrow();
+    Some(tracks.iter().any(|own| !track(own).is_over.get()))
 }
 
-/// Lets the node of an element play what the element plays from now on.
-pub fn follow(node: NodeRef, media: &Media) {
-    let Some(queue) = queue_of(node) else { return };
-    queue.clear();
-    queue.set_volume(media.loudness());
-    let Some((file, from, speed)) = media.playing() else {
-        return;
-    };
-    let Some(sound) = decode_file(file.to_vec(), None) else {
-        return;
-    };
-    let skipped = ((from * f64::from(sound.rate)) as usize).min(sound.len());
-    let rest = sound
-        .channels
-        .into_iter()
-        .map(|mut own| own.split_off(skipped));
-    queue.push(Sound {
-        rate: (f64::from(sound.rate) * speed) as u32,
-        channels: rest.collect(),
-    });
+/// Plays the tracks of a `MediaStream` from now on, as loud as given.
+pub fn relay(object: &Obj, output: Output, volume: f32) -> Option<Relay> {
+    let tracks = data::<StreamParts>(object)?.tracks.borrow();
+    let queues = tracks.iter().map(|own| track(own).listen()).collect();
+    Relay::new(queues, output, volume)
 }
 
 /// Returns tracks as an array. There are none with pictures.

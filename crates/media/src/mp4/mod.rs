@@ -443,8 +443,8 @@ impl Scan for Mp4 {
 
     /// Reports whether the packets of a fragment were announced and are not all
     /// there.
-    fn is_inside(&self) -> bool {
-        self.is_open
+    fn is_inside(&self, end: u64) -> bool {
+        self.is_open || self.at > end
     }
 }
 

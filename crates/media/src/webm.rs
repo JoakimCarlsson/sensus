@@ -1040,8 +1040,8 @@ impl Scan for Webm {
     }
 
     /// Reports whether a cluster is being read.
-    fn is_inside(&self) -> bool {
-        self.cluster.is_some()
+    fn is_inside(&self, end: u64) -> bool {
+        self.cluster.is_some() || self.at > end
     }
 
     /// Returns the clusters that can be found without reading all before them.

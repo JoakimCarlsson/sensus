@@ -250,6 +250,9 @@ impl Web {
         let Some(node) = self.as_node(value) else {
             return Ok(None);
         };
+        if node.is_html(dom::name::video) {
+            return Ok(self.drawable_video(node));
+        }
         let shown = with_picture(node, |shown| {
             let loaded = shown.loaded.clone();
             (shown.progress, loaded, shown.size())

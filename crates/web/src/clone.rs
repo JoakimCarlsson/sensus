@@ -145,6 +145,8 @@ enum Moved {
     Transform(End, End),
     /// The pixels of an `ImageBitmap` and whether programs may look at them.
     Bitmap(Arc<Surface>, bool),
+    /// A `MediaSourceHandle`.
+    Handle(Arc<crate::media::source::Link>),
     /// An `OffscreenCanvas`: its size and what it draws on.
     Canvas(u32, u32, Option<Link>),
 }
@@ -159,13 +161,15 @@ pub struct Message {
     moved: Vec<Moved>,
 }
 
+/// The exposure of workers that belong to no single page.
+const LONE_WORKERS: u8 = 12;
+
 /// What tells programs apart that never share memory: what their threads share
 /// and whether they are workers of no single page.
 type Cluster = (usize, u8);
 
 /// Returns the cluster the running program belongs to.
 fn cluster(web: &Web) -> Cluster {
-    const LONE_WORKERS: u8 = 12;
     let shared = Arc::as_ptr(&web.shared) as usize;
     (shared, web.scope().exposure & LONE_WORKERS)
 }
@@ -643,6 +647,7 @@ fn is_movable(object: &Obj) -> bool {
         || crate::port::is_port(object)
         || data::<BitmapData>(object).is_some()
         || data::<Offscreen>(object).is_some()
+        || crate::media::source::is_handle(object)
         || crate::streams::cross::is_stream(object)
 }
 
@@ -686,6 +691,10 @@ fn give(web: &Web, object: Obj) -> Result<Moved> {
         canvas.reset(0, 0);
         canvas.is_given.set(true);
         return Ok(Moved::Canvas(width, height, link));
+    }
+    if crate::media::source::is_handle(&object) {
+        let link = crate::media::source::give(&object).ok_or_else(gone)?;
+        return Ok(Moved::Handle(link));
     }
     let mut ends = crate::streams::cross::give(web, object)?.into_iter();
     let mut end = || ends.next().expect("streams have an end or two");
@@ -788,6 +797,11 @@ impl Message {
                 Moved::Bitmap(surface, is_clean) => {
                     web.new_image_bitmap(surface.clone(), *is_clean)
                 }
+                Moved::Handle(_) if web.scope().exposure & LONE_WORKERS != 0 => {
+                    let message = "A MediaSourceHandle cannot be used here.";
+                    return Err(web.fail_dom("DataCloneError", message));
+                }
+                Moved::Handle(link) => crate::media::source::take(web, Arc::clone(link)),
                 Moved::Canvas(width, height, link) => {
                     let canvas = Canvas::linked(*width, *height, link.clone());
                     web.new_offscreen(Rc::new(canvas))

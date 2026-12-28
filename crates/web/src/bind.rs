@@ -238,6 +238,13 @@ fn resolve_here(web: &Web, object: Obj, key: Key) {
                 }
                 return;
             }
+            if data.interface == Interface::named("HTMLVideoElement")
+                && let Some((_, length, run)) = crate::media::view::extra(name)
+            {
+                let made = web.new_native(key, length, run, Vec::new());
+                web.put(object, key, made.into(), Attributes::ALL);
+                return;
+            }
             web.resolve_member(object, data.interface, name, key, false);
         } else if let Some(scope) = web.scope_of(object) {
             if crate::observable::GLOBALS
@@ -293,6 +300,11 @@ fn resolve_all(vm: &Vm, object: Obj) {
         }
         for name in crate::cssom::names(data.interface) {
             store(name);
+        }
+        if data.interface == Interface::named("HTMLVideoElement") {
+            crate::media::view::EXTRAS
+                .iter()
+                .for_each(|own| store(own.0));
         }
         let keys = &vm.state.keys;
         for key in [keys.iterator, keys.async_iterator, keys.unscopables] {

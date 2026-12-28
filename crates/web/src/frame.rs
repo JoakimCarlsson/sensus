@@ -89,6 +89,7 @@ impl Web {
                 });
                 self.tell_queries(global);
                 self.run_motion(scope.document());
+                self.tell_videos(scope.document());
             }
             let calls = &scope.callbacks;
             let waiting = std::mem::take(&mut *calls.waiting.borrow_mut());

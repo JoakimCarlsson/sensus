@@ -38,6 +38,8 @@ pub enum Note {
     Service(crate::service::registry::News),
     /// Something happened to sound.
     Sound(crate::audio::Note),
+    /// Something happened to what a media element plays.
+    Media(crate::media::Note),
 }
 
 /// Where other threads leave notes for an engine.
@@ -188,6 +190,8 @@ pub struct SharedWorker {
 pub struct Shared {
     /// Blobs by the address they were given.
     pub blobs: Mutex<dom::FastMap<String, Blob>>,
+    /// What programs append for elements, by the address it was given.
+    pub sources: Mutex<dom::FastMap<String, Arc<crate::media::source::Link>>>,
     /// The open channels in the order in which they were made.
     pub channels: Mutex<Vec<Listener>>,
     /// The shared workers.
@@ -243,6 +247,7 @@ impl Web {
                 }
                 Note::Service(news) => crate::service::container::follow(self, news),
                 Note::Sound(note) => crate::audio::follow(self, note),
+                Note::Media(note) => crate::media::follow(self, note),
             }
         }
     }

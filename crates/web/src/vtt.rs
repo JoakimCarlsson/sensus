@@ -217,52 +217,12 @@ fn read_setting(cue: &mut Cue, setting: &str) {
     }
 }
 
-/// Replaces references to characters.
-fn decode(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find('&') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let found = rest
-            .find(';')
-            .filter(|end| *end <= 10)
-            .and_then(|end| Some((named(&rest[1..end])?, end)));
-        match found {
-            Some((character, end)) => {
-                out.push(character);
-                rest = &rest[end + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Returns the character a reference stands for.
-fn named(name: &str) -> Option<char> {
-    Some(match name {
-        "amp" => '&',
-        "lt" => '<',
-        "gt" => '>',
-        "quot" => '"',
-        "apos" => '\'',
-        "nbsp" => '\u{a0}',
-        "lrm" => '\u{200e}',
-        "rlm" => '\u{200f}',
-        _ => {
-            let number = name.strip_prefix('#')?;
-            let code = match number.strip_prefix(['x', 'X']) {
-                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-                None => number.parse().ok()?,
-            };
-            char::from_u32(code)?
-        }
-    })
+/// Writes a time as `01:02:03.000`.
+fn write_time(time: f64) -> String {
+    let all = (time * 1000.0).round() as u64;
+    let (hours, minutes) = (all / 3_600_000, all / 60_000 % 60);
+    let (seconds, thousandths) = (all / 1000 % 60, all % 1000);
+    format!("{hours:02}:{minutes:02}:{seconds:02}.{thousandths:03}")
 }
 
 impl Web {
@@ -270,12 +230,15 @@ impl Web {
     pub fn cue_fragment(&self, document: NodeRef, text: &str) -> NodeRef {
         let fragment = Node::fragment(&self.heap, document);
         let mut open: Vec<(&str, NodeRef)> = Vec::new();
+        if text.is_empty() {
+            fragment.append(Node::text(&self.heap, document, ""));
+        }
         let mut rest = text;
         while !rest.is_empty() {
             let parent = open.last().map_or(fragment, |own| own.1);
             let Some(tag) = rest.strip_prefix('<') else {
                 let end = rest.find('<').unwrap_or(rest.len());
-                let data = decode(&rest[..end]);
+                let data = html::decode_text(&rest[..end]);
                 parent.append(Node::text(&self.heap, document, data));
                 rest = &rest[end..];
                 continue;
@@ -284,7 +247,6 @@ impl Web {
             let inner = &tag[..end];
             rest = tag.get(end + 1..).unwrap_or("");
             if let Some(closed) = inner.strip_prefix('/') {
-                let closed = closed.trim();
                 if closed == "ruby" && open.last().is_some_and(|own| own.0 == "rt") {
                     open.pop();
                 }
@@ -295,9 +257,10 @@ impl Web {
             }
             if inner.starts_with(|c: char| c.is_ascii_digit()) {
                 let mut time = inner;
-                if timestamp(&mut time).is_some() && time.is_empty() {
+                if let Some(found) = timestamp(&mut time).filter(|_| time.is_empty()) {
                     let target = Atom::new("timestamp");
-                    parent.append(Node::instruction(&self.heap, document, target, inner));
+                    let text = write_time(found);
+                    parent.append(Node::instruction(&self.heap, document, target, text));
                 }
                 continue;
             }
@@ -324,7 +287,7 @@ impl Web {
                 false,
             );
             let words: Vec<&str> = annotation.split_ascii_whitespace().collect();
-            let annotation = decode(&words.join(" "));
+            let annotation = html::decode_text(&words.join(" "));
             if kind == "v" {
                 self.set_attribute(made, name::title, &annotation);
             }

@@ -370,6 +370,11 @@ impl Scan for Frames {
         self.at
     }
 
+    /// Reports whether a frame is there in part. Tags do not count.
+    fn is_inside(&self, end: u64) -> bool {
+        self.at < end
+    }
+
     /// Starts again with a new frame at the time 0.
     fn reset(&mut self, at: u64) {
         self.at = at;

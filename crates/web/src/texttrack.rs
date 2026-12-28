@@ -495,7 +495,12 @@ impl Web {
         let own = track(&object);
         own.cues.borrow_mut().clear();
         own.active.borrow_mut().clear();
-        own.ready.set(NONE);
+        if own.ready.replace(NONE) == LOADING {
+            self.queue_task(vec![element.erase()], |web, held| {
+                let element: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
+                event::fire_at(web, element, "error", 0);
+            });
+        }
         own.ticket.set(own.ticket.get() + 1);
         self.schedule_track(element);
     }
@@ -587,7 +592,7 @@ fn move_cue(web: &Web, this: Obj, change: impl FnOnce(&mut vtt::Cue)) -> Result 
 fn construct_cue(web: &Web, proto: Obj, args: &[Value]) -> Result {
     let start = args[0].as_number().unwrap_or(0.0);
     let end = args[1].as_number().unwrap_or(0.0);
-    if end.is_nan() {
+    if end.is_nan() || end == f64::NEG_INFINITY {
         return Err(web.fail_argument("Failed to construct 'VTTCue': endTime is NaN."));
     }
     let own = vtt::Cue::new(start, end, web.string(args[2]));
@@ -730,7 +735,7 @@ pub const CLASSES: &[Class] = &[
                 |_, this, _| Ok(Value::number(cue(&this).own.borrow().end)),
                 |web, this, args| {
                     let time = args[0].as_number().unwrap_or(0.0);
-                    if time.is_nan() {
+                    if time.is_nan() || time == f64::NEG_INFINITY {
                         return Err(web.fail_argument("The end time is not a number."));
                     }
                     move_cue(web, this, |own| own.end = time)

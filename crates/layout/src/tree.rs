@@ -8,7 +8,7 @@ use css::style::Style;
 use css::value::Value;
 use css::{Property, Word};
 use dom::{Atom, FastMap, Kind as NodeKind, Namespace, NodeRef, name};
-use paint::Surface;
+use paint::{Rect, Surface};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -365,12 +365,41 @@ impl LayoutBox {
         matches!(self.kind, Kind::Replaced(_) | Kind::Shapes(_))
     }
 
-    /// Returns the size it has by itself, for pictures.
+    /// Returns the size it has by itself, for pictures: that of the part shown.
     pub fn natural(&self) -> Option<Natural> {
-        match &self.kind {
-            Kind::Replaced(natural) | Kind::Shapes(natural) => Some(*natural),
-            _ => None,
-        }
+        let (Kind::Replaced(natural) | Kind::Shapes(natural)) = &self.kind else {
+            return None;
+        };
+        let (Some(part), Some(width), Some(height)) =
+            (self.view_part(), natural.width, natural.height)
+        else {
+            return Some(*natural);
+        };
+        Some(Natural::sized(
+            width * f64::from(part.width),
+            height * f64::from(part.height),
+        ))
+    }
+
+    /// Returns the part of a picture `object-view-box` asks for, in shares of
+    /// the whole picture.
+    pub fn view_part(&self) -> Option<Rect> {
+        let shape = self.style.get(Property::OBJECT_VIEW_BOX).as_function()?;
+        let Kind::Replaced(natural) = &self.kind else {
+            return None;
+        };
+        natural.ratio?;
+        let (width, height) = (natural.width?, natural.height?);
+        let part = crate::shape::rectangle(shape, (width, height))?;
+        let (width, height) = (width as f32, height as f32);
+        (part.width.min(part.height) > 0.001).then(|| {
+            Rect::new(
+                part.x / width,
+                part.y / height,
+                part.width / width,
+                part.height / height,
+            )
+        })
     }
 }
 

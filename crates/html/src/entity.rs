@@ -157,6 +157,17 @@ fn from_code(code: u32) -> char {
 
 /// Replaces the references in a complete attribute value, and NUL characters.
 pub(crate) fn decode_attribute(value: &str) -> Box<str> {
+    decode(value, true)
+}
+
+/// Replaces the references in a complete text, and NUL characters.
+pub fn decode_text(text: &str) -> Box<str> {
+    decode(text, false)
+}
+
+/// Replaces the references in a complete text or attribute value, and NUL
+/// characters.
+fn decode(value: &str, is_attribute: bool) -> Box<str> {
     let special = |byte: &u8| matches!(byte, b'&' | 0);
     let Some(mut next) = value.as_bytes().iter().position(special) else {
         return value.into();
@@ -169,7 +180,7 @@ pub(crate) fn decode_attribute(value: &str) -> Box<str> {
         rest = &rest[next + 1..];
         if null {
             out.push(char::REPLACEMENT_CHARACTER);
-        } else if let Reference::Found(replacement, length) = read(rest, true, true) {
+        } else if let Reference::Found(replacement, length) = read(rest, is_attribute, true) {
             replacement.push_to(&mut out);
             rest = &rest[length..];
         } else {

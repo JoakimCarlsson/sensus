@@ -251,6 +251,14 @@ impl Web {
         }
     }
 
+    /// Tells a media element that a `source` element was moved into or out of
+    /// it.
+    fn source_moved(&self, parent: NodeRef, node: NodeRef) {
+        if node.is_html(name::source) && crate::media::is_media(parent) {
+            self.media_children_changed(parent);
+        }
+    }
+
     /// Moves a node without taking it out of its tree.
     pub fn move_now(&self, parent: NodeRef, node: NodeRef, child: Option<NodeRef>) {
         let Some(old) = node.parent() else { return };
@@ -258,6 +266,7 @@ impl Web {
         self.cut_ranges(node, old);
         self.child_moved(old, node);
         node.detach();
+        self.source_moved(old, node);
         self.record(
             old,
             crate::observer::Change::Children {
@@ -276,6 +285,7 @@ impl Web {
         };
         parent.insert(node, child);
         self.child_moved(parent, node);
+        self.source_moved(parent, node);
         self.record(
             parent,
             crate::observer::Change::Children {

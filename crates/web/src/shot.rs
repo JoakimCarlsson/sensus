@@ -17,6 +17,14 @@ impl Stage for Scene<'_> {
         if node.is_html(name::canvas) {
             return Some(element_canvas(self.web, node).snapshot());
         }
+        let draw = |document: NodeRef| {
+            let ratio = self.device().ratio.max(0.1);
+            let own = (f64::from(size.0) / ratio, f64::from(size.1) / ratio);
+            self.drawn(document, own, size)
+        };
+        if node.is_html(name::video) {
+            return self.web.shown_video(node, size, draw);
+        }
         let window = element_info(node).and_then(|info| info.window.get());
         if let Some(window) = window {
             let document = self.web.scope_of(window)?.document();
@@ -36,9 +44,7 @@ impl Stage for Scene<'_> {
                 loaded.surface()
             };
         };
-        let ratio = self.device().ratio.max(0.1);
-        let own = (f64::from(size.0) / ratio, f64::from(size.1) / ratio);
-        Some(self.drawn(document, own, size))
+        Some(draw(document))
     }
 
     fn drawn(&self, document: NodeRef, size: (f64, f64), pixels: (u32, u32)) -> Arc<Surface> {

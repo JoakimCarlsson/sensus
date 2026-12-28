@@ -159,6 +159,29 @@ impl Kind {
         }
     }
 
+    /// Reports whether a source buffer can be changed to it, for which codecs
+    /// need not be named.
+    pub fn is_change(&self) -> bool {
+        let is_known = matches!(self.container, Some(Container::Webm | Container::Mp4));
+        self.is_source() || (is_known && self.codecs.is_empty())
+    }
+
+    /// Reports whether Media Source makes up the times of what it holds, as it
+    /// has none.
+    pub fn is_timeless(&self) -> bool {
+        matches!(self.container, Some(Container::Mpeg | Container::Adts))
+    }
+
+    /// Reports whether it is a type of MP4 files.
+    pub fn is_mp4(&self) -> bool {
+        self.container == Some(Container::Mp4)
+    }
+
+    /// Reports whether it is a type of sound only.
+    pub fn is_sound(&self) -> bool {
+        self.is_sound
+    }
+
     /// Reports whether a container may hold a codec under the name it has.
     fn holds(&self, container: Container, named: &Named) -> bool {
         use Codec::*;

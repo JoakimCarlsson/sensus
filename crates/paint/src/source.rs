@@ -425,6 +425,14 @@ impl Sampler {
             self.fill_level(start[0], start[1], own[0], out);
             return;
         }
+        if is_flat
+            && own[0] == 1.0
+            && own[3] == 0.0
+            && let Some(row) = self.exact_row(start[0], start[1], out.len())
+        {
+            out.copy_from_slice(row);
+            return;
+        }
         for (at, pixel) in out.iter_mut().enumerate() {
             let at = at as f32;
             let (mut x, mut y) = (start[0] + own[0] * at, start[1] + own[3] * at);
@@ -434,6 +442,19 @@ impl Sampler {
             }
             *pixel = self.color(x, y);
         }
+    }
+
+    /// Returns pixels of the picture from a point on, if none are mixed or
+    /// repeated and all are inside the part that is used.
+    #[inline(always)]
+    fn exact_row(&self, x: f32, y: f32, length: usize) -> Option<&[Pixel]> {
+        let [left, top, right, bottom] = self.part;
+        let is_inside = x >= left && x + length as f32 <= right + 1.0 && y >= top && y < bottom;
+        if self.is_smooth || !is_inside || left < 0.0 || y >= self.surface.height as f32 {
+            return None;
+        }
+        let from = x as usize;
+        self.surface.row(y as u32).get(from..from + length)
     }
 
     /// Writes the mixed colors of a row that follows a row of the picture.

@@ -278,6 +278,10 @@ pub struct Roots {
     pub ports: RefCell<FastMap<u32, Obj>>,
     /// Workers by number.
     pub workers: RefCell<FastMap<u32, Obj>>,
+    /// Media elements and sources by number.
+    pub players: crate::media::Known,
+    /// The video in the small window.
+    pub inset: crate::media::inset::Inset,
     /// Contexts of sound that something may happen to, by number.
     pub sounds: RefCell<FastMap<u32, Obj>>,
     /// What is to be done later.
@@ -336,6 +340,8 @@ unsafe impl Trace for Roots {
         for worker in self.workers.borrow().values() {
             worker.trace(marker);
         }
+        self.players.trace(marker);
+        self.inset.trace(marker);
         for sound in self.sounds.borrow().values() {
             sound.trace(marker);
         }

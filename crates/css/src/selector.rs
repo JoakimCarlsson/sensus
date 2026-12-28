@@ -798,12 +798,13 @@ impl<'t, 'a> Parser<'t, 'a> {
     fn pseudo_element_function(&mut self, name: &str) -> Option<PseudoElement> {
         self.skip_space();
         match name {
-            "slotted" => {
+            "slotted" | "cue" => {
                 let (mut pseudo, mut states) = (None, Vec::new());
-                let compound = self.compound(&mut pseudo, &mut states)?;
-                pseudo
-                    .is_none()
-                    .then(|| PseudoElement::Slotted(Compound(compound.into())))
+                let compound = Compound(self.compound(&mut pseudo, &mut states)?.into());
+                pseudo.is_none().then(|| match name {
+                    "cue" => PseudoElement::Other(Atom::new(&format!("cue({compound})"))),
+                    _ => PseudoElement::Slotted(compound),
+                })
             }
             "part" => {
                 let mut names = Vec::new();

@@ -121,7 +121,7 @@ impl Parser {
     /// is when some attributes of a source buffer cannot be changed.
     pub fn is_inside(&self) -> bool {
         let is_waiting = self.found.lists.iter().any(|list| !list.entries.is_empty());
-        self.scan.is_inside() || is_waiting || self.scan.at() > self.end
+        is_waiting || self.scan.is_inside(self.end)
     }
 
     /// Returns the first packet of a track that was not given out.

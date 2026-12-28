@@ -182,9 +182,10 @@ pub trait Scan: Send {
     /// Forgets what is half read, so that something new can start at a place.
     fn reset(&mut self, at: u64);
 
-    /// Reports whether some packets of a segment were read and more follow.
-    fn is_inside(&self) -> bool {
-        false
+    /// Reports whether a segment was begun that goes on behind the end of what is
+    /// there.
+    fn is_inside(&self, end: u64) -> bool {
+        self.at() > end
     }
 
     /// Reports whether a file that does not say how long it is lasts as long as

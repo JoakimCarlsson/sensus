@@ -1,7 +1,7 @@
 //! Writes JPEG files.
 
-use crate::Bitmap;
 use crate::jpeg::ORDER;
+use crate::{Bitmap, wide};
 
 /// What brightness is divided by at quality 50.
 const BRIGHT: [u8; 64] = [
@@ -27,6 +27,9 @@ const TINT: [(usize, u8); 14] = [
     (25, 66),
     (19, 99),
 ];
+
+/// The largest number below a half, which rounds others when it is added.
+const HALF: f32 = 0.499_999_97;
 
 /// How often each symbol occurs in the parts of a picture.
 type Counts = [u32; 257];
@@ -204,6 +207,7 @@ fn send(block: &[i16; 64], before: &mut i32, sink: &mut impl Sink) {
 }
 
 /// Returns how strong eight waves are in eight samples.
+#[inline(always)]
 fn waves(own: [f32; 8]) -> [f32; 8] {
     let sum = |at: usize| own[at] + own[7 - at];
     let gap = |at: usize| own[at] - own[7 - at];
@@ -232,20 +236,33 @@ fn waves(own: [f32; 8]) -> [f32; 8] {
 }
 
 /// Turns samples into divided coefficients, in the order they are written.
+#[inline(always)]
 fn transform(samples: &[f32; 64], divisors: &[f32; 64]) -> [i16; 64] {
     let mut middle = [0.0; 64];
-    for y in 0..8 {
-        let row = waves(std::array::from_fn(|x| samples[y * 8 + x]));
-        middle[y * 8..y * 8 + 8].copy_from_slice(&row);
+    for (row, out) in samples.as_chunks().0.iter().zip(middle.as_chunks_mut().0) {
+        *out = waves(*row);
     }
     let mut own = [0.0; 64];
     for x in 0..8 {
-        let column = waves(std::array::from_fn(|y| middle[y * 8 + x]));
-        for (y, value) in column.into_iter().enumerate() {
-            own[y * 8 + x] = value;
+        let mut column = [0.0; 8];
+        for y in 0..8 {
+            column[y] = middle[y * 8 + x];
+        }
+        column = waves(column);
+        for y in 0..8 {
+            own[y * 8 + x] = column[y];
         }
     }
-    ORDER.map(|at| (own[usize::from(at)] / divisors[usize::from(at)]).round() as i16)
+    let mut whole = [0i32; 64];
+    for ((out, value), divisor) in whole.iter_mut().zip(own).zip(divisors) {
+        let value = value / divisor;
+        *out = (value + HALF.copysign(value)) as i32;
+    }
+    let mut out = [0; 64];
+    for (out, at) in out.iter_mut().zip(ORDER) {
+        *out = whole[usize::from(at)] as i16;
+    }
+    out
 }
 
 /// Samples of a color with their size.
@@ -259,21 +276,34 @@ struct Plane {
 }
 
 impl Plane {
+    /// Computes samples from the pixels of a bitmap.
+    #[inline(always)]
+    fn new(bitmap: &Bitmap, mix: [f32; 3], shift: f32) -> Plane {
+        let mut samples = vec![0.0; bitmap.pixels.len()];
+        for (out, &[red, green, blue, alpha]) in samples.iter_mut().zip(&bitmap.pixels) {
+            let sum = mix[0] * f32::from(red) + mix[1] * f32::from(green);
+            *out = (sum + mix[2] * f32::from(blue)) * f32::from(alpha) / 255.0 - shift;
+        }
+        Plane {
+            width: bitmap.width as usize,
+            height: bitmap.height as usize,
+            samples,
+        }
+    }
+
     /// Returns a plane of half the size.
+    #[inline(always)]
     fn half(&self) -> Plane {
         let (width, height) = (self.width.div_ceil(2), self.height.div_ceil(2));
         let mut samples = Vec::with_capacity(width * height);
         for y in 0..height {
-            for x in 0..width {
-                let right = (x * 2 + 1).min(self.width - 1);
-                let below = (y * 2 + 1).min(self.height - 1) * self.width;
-                let above = y * 2 * self.width;
-                let sum = self.samples[above + x * 2]
-                    + self.samples[above + right]
-                    + self.samples[below + x * 2]
-                    + self.samples[below + right];
-                samples.push(sum / 4.0);
-            }
+            let row = |y: usize| &self.samples[y * self.width..][..self.width];
+            let (above, below) = (row(y * 2), row((y * 2 + 1).min(self.height - 1)));
+            let ends = |pair: &[f32]| (pair[0], pair[pair.len() - 1]);
+            samples.extend(above.chunks(2).zip(below.chunks(2)).map(|(above, below)| {
+                let (above, below) = (ends(above), ends(below));
+                (above.0 + above.1 + below.0 + below.1) / 4.0
+            }));
         }
         Plane {
             width,
@@ -283,12 +313,21 @@ impl Plane {
     }
 
     /// Returns a block. What is outside repeats the edge.
+    #[inline(always)]
     fn block(&self, x: usize, y: usize, divisors: &[f32; 64]) -> [i16; 64] {
-        let samples = std::array::from_fn(|at| {
-            let x = (x * 8 + at % 8).min(self.width - 1);
-            let y = (y * 8 + at / 8).min(self.height - 1);
-            self.samples[y * self.width + x]
-        });
+        let mut samples = [0.0; 64];
+        for (at, out) in samples.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let row = (y * 8 + at).min(self.height - 1) * self.width;
+            let row = &self.samples[row..row + self.width];
+            match row.get(x * 8..x * 8 + 8) {
+                Some(row) => out.copy_from_slice(row),
+                None => {
+                    for (at, out) in out.iter_mut().enumerate() {
+                        *out = row[(x * 8 + at).min(self.width - 1)];
+                    }
+                }
+            }
+        }
         transform(&samples, divisors)
     }
 }
@@ -298,6 +337,32 @@ fn write_part(out: &mut Vec<u8>, mark: u8, body: &[u8]) {
     out.extend_from_slice(&[0xff, mark]);
     out.extend_from_slice(&(body.len() as u16 + 2).to_be_bytes());
     out.extend_from_slice(body);
+}
+
+/// Turns a bitmap into blocks of divided coefficients with the numbers of their
+/// planes. Each block of color stands for `unit` ones of brightness across and
+/// down.
+#[inline(always)]
+fn blocks_of(bitmap: &Bitmap, unit: usize, divisors: &[[f32; 64]; 2]) -> Vec<(usize, [i16; 64])> {
+    let bright = Plane::new(bitmap, [0.299, 0.587, 0.114], 128.0);
+    let mut blue = Plane::new(bitmap, [-0.168_735_9, -0.331_264_1, 0.5], 0.0);
+    let mut red = Plane::new(bitmap, [0.5, -0.418_687_6, -0.081_312_4], 0.0);
+    if unit == 2 {
+        (blue, red) = (blue.half(), red.half());
+    }
+    let across = bright.width.div_ceil(8 * unit);
+    let down = bright.height.div_ceil(8 * unit);
+    let mut blocks = Vec::with_capacity(across * down * (unit * unit + 2));
+    for at in 0..across * down {
+        let (x, y) = (at % across, at / across);
+        for part in 0..unit * unit {
+            let (x, y) = (x * unit + part % unit, y * unit + part / unit);
+            blocks.push((0, bright.block(x, y, &divisors[0])));
+        }
+        blocks.push((1, blue.block(x, y, &divisors[1])));
+        blocks.push((2, red.block(x, y, &divisors[1])));
+    }
+    blocks
 }
 
 /// Writes a bitmap as a JPEG file with a quality from 0 to 100. What is
@@ -328,40 +393,11 @@ pub fn write_jpeg(bitmap: &Bitmap, quality: u8) -> Vec<u8> {
     });
 
     let (width, height) = (bitmap.width as usize, bitmap.height as usize);
-    let plane = |mix: [f32; 3], shift: f32| Plane {
-        width,
-        height,
-        samples: bitmap
-            .pixels
-            .iter()
-            .map(|&[red, green, blue, alpha]| {
-                let sum = mix[0] * f32::from(red) + mix[1] * f32::from(green);
-                (sum + mix[2] * f32::from(blue)) * f32::from(alpha) / 255.0 - shift
-            })
-            .collect(),
-    };
-    let is_halved = quality < 90;
-    let mut planes = [
-        plane([0.299, 0.587, 0.114], 128.0),
-        plane([-0.168_735_9, -0.331_264_1, 0.5], 0.0),
-        plane([0.5, -0.418_687_6, -0.081_312_4], 0.0),
-    ];
-    let unit = if is_halved { 2 } else { 1 };
-    if is_halved {
-        planes[1] = planes[1].half();
-        planes[2] = planes[2].half();
-    }
-    let (across, down) = (width.div_ceil(8 * unit), height.div_ceil(8 * unit));
-    let mut blocks: Vec<(usize, [i16; 64])> = Vec::with_capacity(across * down * 6);
-    for at in 0..across * down {
-        let (x, y) = (at % across, at / across);
-        for part in 0..unit * unit {
-            let (x, y) = (x * unit + part % unit, y * unit + part / unit);
-            blocks.push((0, planes[0].block(x, y, &divisors[0])));
-        }
-        blocks.push((1, planes[1].block(x, y, &divisors[1])));
-        blocks.push((2, planes[2].block(x, y, &divisors[1])));
-    }
+    let unit = if quality < 90 { 2 } else { 1 };
+    let blocks = wide(
+        #[inline(always)]
+        || blocks_of(bitmap, unit, &divisors),
+    );
     let mut counts = [[[0; 257]; 2]; 2];
     let mut before = [0; 3];
     for (part, block) in &blocks {

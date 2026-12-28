@@ -222,6 +222,18 @@ impl File {
     pub fn start(&self) -> Option<u64> {
         self.parts.front().map(|part| part.start)
     }
+
+    /// Returns the ranges of bytes that are there, without those that touch.
+    pub fn parts(&self) -> Vec<Range<u64>> {
+        let mut found: Vec<Range<u64>> = Vec::new();
+        for part in &self.parts {
+            match found.last_mut() {
+                Some(last) if last.end == part.start => last.end = part.end(),
+                _ => found.push(part.start..part.end()),
+            }
+        }
+        found
+    }
 }
 
 /// Reads numbers one after the other.

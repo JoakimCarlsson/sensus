@@ -11,7 +11,7 @@ use crate::ogg::Ogg;
 use crate::scan::{Entry, Found, Header, Scan};
 use crate::wave::{self, Wave};
 use crate::webm::Webm;
-use crate::{Broken, Packet, Track};
+use crate::{Broken, Packet, Track, size};
 
 /// A part of the file that is read from its front to its back.
 struct Run {
@@ -76,6 +76,19 @@ pub enum Next {
     Needs(Range<u64>),
     /// Nothing.
     End,
+}
+
+/// How far the packets of a track are there.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reach {
+    /// When the last packet that is there ends, in microseconds.
+    pub until: i64,
+    /// The bytes that are missing after it.
+    pub needs: Option<Range<u64>>,
+    /// Whether the track ends there.
+    pub is_end: bool,
+    /// From when on pictures have another width and height.
+    pub sizes: Vec<(i64, (u32, u32))>,
 }
 
 /// A file with sound or moving pictures. Its bytes are added in any order and
@@ -176,6 +189,23 @@ impl Movie {
             .map_or(f64::INFINITY, |length| length.max(0) as f64 / 1e6)
     }
 
+    /// Takes the time of the last packet for the duration, as Chrome does, if the
+    /// file does not say it, once all of them were read. Returns whether that changed something.
+    pub fn settle(&mut self) -> bool {
+        if self.duration().is_finite() || self.runs.iter().any(|run| run.needs.is_some()) {
+            return false;
+        }
+        let lists = self.runs.iter().flat_map(|run| &run.found.lists);
+        let entries = lists.flat_map(|list| &list.entries);
+        let end = entries.map(|entry| entry.time).max();
+        let run = self.runs.first_mut();
+        let header = run.and_then(|run| run.found.header.as_mut());
+        header.is_some_and(|header| {
+            header.duration = end;
+            end.is_some()
+        })
+    }
+
     /// Returns the place of the first packet of a track.
     pub fn first(&self) -> Place {
         Place {
@@ -259,6 +289,108 @@ impl Movie {
                 Some(range) => Next::Needs(range.clone()),
                 None => Next::End,
             };
+        }
+    }
+
+    /// Moves a place over the packets of a track that are there, but not over
+    /// those that start after `most`, and notes in `reach` how far they go.
+    pub fn pass(&self, track: u32, place: &mut Place, most: i64, reach: &mut Reach) {
+        (reach.needs, reach.is_end) = (None, false);
+        let Some(list) = self.list(track) else {
+            reach.needs = self.needs();
+            reach.is_end = reach.needs.is_none();
+            return;
+        };
+        let codec = self.tracks()[list].codec;
+        loop {
+            let after = self.runs.partition_point(|run| run.start <= place.run);
+            let Some(run) = after.checked_sub(1).map(|index| &self.runs[index]) else {
+                reach.is_end = true;
+                return;
+            };
+            let own = &run.found.lists[list];
+            while let Some(entry) = own.entries.get(place.index) {
+                if entry.order.max(reach.until) > most {
+                    return;
+                }
+                match self.file.check(entry.at..entry.at + u64::from(entry.size)) {
+                    Ok(()) => {}
+                    Err(Stop::Needs(range)) => {
+                        reach.needs = Some(range);
+                        return;
+                    }
+                    Err(_) => {
+                        reach.is_end = true;
+                        return;
+                    }
+                }
+                if entry.is_key {
+                    let head = u64::from(entry.size).min(size::HEAD as u64);
+                    let head = self.file.read(entry.at, head).ok();
+                    let setup = own.setup(place.index);
+                    let setup = setup.filter(|setup| setup.0 == place.index);
+                    let found = match setup {
+                        Some((_, setup)) => size::of_setup(codec, setup),
+                        None => head.and_then(|head| size::of_key(codec, &head)),
+                    };
+                    let last = reach.sizes.last().map(|last| last.1);
+                    if let Some(found) = found.filter(|found| Some(*found) != last) {
+                        reach.sizes.push((entry.time, found));
+                    }
+                }
+                if !entry.is_hidden {
+                    reach.until = reach.until.max(entry.end());
+                }
+                place.index += 1;
+            }
+            let next = self.runs.get(after).map(|run| run.start);
+            if next.is_some_and(|next| run.scan.at() >= next) {
+                place.run = next.unwrap_or(0);
+                place.index = 0;
+                continue;
+            }
+            reach.needs = run.needs.clone();
+            reach.is_end = run.needs.is_none();
+            return;
+        }
+    }
+
+    /// Counts the pictures or packets of a track that are shown from one time to
+    /// before another, as far as they are known.
+    pub fn count(&self, track: u32, times: Range<i64>) -> usize {
+        let Some(list) = self.list(track) else {
+            return 0;
+        };
+        let lists = self.runs.iter().map(|run| &run.found.lists[list]);
+        lists
+            .flat_map(|list| &list.entries)
+            .filter(|entry| !entry.is_hidden && times.contains(&entry.time))
+            .count()
+    }
+
+    /// Returns up to which byte all bytes from a place on are there.
+    pub fn end_from(&self, at: u64) -> u64 {
+        self.file.end_from(at)
+    }
+
+    /// Returns the parts of the file that are there.
+    pub fn parts(&self) -> Vec<Range<u64>> {
+        self.file.parts()
+    }
+
+    /// Forgets the bytes before the packets at places of tracks, as far as they
+    /// were read. They have to be added again before they are played again.
+    pub fn forget_before(&mut self, places: &[(u32, Place)]) {
+        let first = |(track, place): &(u32, Place)| {
+            let list = self.list(*track)?;
+            let after = self.runs.partition_point(|run| run.start <= place.run);
+            let run = &self.runs[after.checked_sub(1)?];
+            let entry = run.found.lists[list].entries.get(place.index)?;
+            Some(entry.at.min(run.scan.oldest()))
+        };
+        let first: Option<Vec<u64>> = places.iter().map(first).collect();
+        if let Some(first) = first.and_then(|all| all.into_iter().min()) {
+            self.file.drop_before(first);
         }
     }
 

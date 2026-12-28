@@ -665,7 +665,8 @@ impl Web {
         Ok(list.into())
     }
 
-    /// Converts a value to the type of several that fits best.
+    /// Converts a value to the type of several that fits best. The tables have
+    /// older types for `srcObject`, which checks its values itself.
     fn convert_union(&self, reader: &mut Reader, value: Value, name: &str) -> Result {
         let count = reader.byte();
         let mut best = (u8::MAX, *reader);
@@ -675,6 +676,9 @@ impl Web {
             if rank < best.0 {
                 best = (rank, start);
             }
+        }
+        if best.0 == u8::MAX && name == "srcObject" {
+            return Ok(value);
         }
         if best.0 == u8::MAX {
             return Err(self.fail_type(name, "one of several types"));

@@ -793,9 +793,9 @@ impl<'a> Engine<'a> {
             return range;
         }
         match &own.kind {
-            Kind::Replaced(natural) | Kind::Shapes(natural) => {
-                let axes = self.axes(id);
-                Range::just(axes.size(self.natural_size(natural)).inline)
+            Kind::Replaced(_) | Kind::Shapes(_) => {
+                let natural = own.natural().unwrap_or_default();
+                Range::just(self.axes(id).size(self.natural_size(&natural)).inline)
             }
             Kind::Flex => self.flex_range(id),
             Kind::Grid => self.grid_range(id),
@@ -1208,10 +1208,14 @@ impl<'a> Engine<'a> {
                 (height * ratio, height)
             }
         };
-        let own = (
-            natural.width.unwrap_or(width),
-            natural.height.unwrap_or(height),
-        );
+        let own = match (natural.width, natural.height, ratio) {
+            (Some(width), None, Some(ratio)) => (width, width / ratio),
+            (None, Some(height), Some(ratio)) => (height * ratio, height),
+            (None, None, Some(ratio)) => scaled(ratio, false),
+            (own_width, own_height, _) => {
+                (own_width.unwrap_or(width), own_height.unwrap_or(height))
+            }
+        };
         let size = match (fit, ratio) {
             (Word::CONTAIN, Some(ratio)) => scaled(ratio, false),
             (Word::COVER, Some(ratio)) => scaled(ratio, true),
@@ -1222,9 +1226,6 @@ impl<'a> Engine<'a> {
             }
             _ => (width, height),
         };
-        if size == (width, height) {
-            return content;
-        }
         let position = style.get(Property::OBJECT_POSITION).items();
         let place = |at: usize, room: f64| {
             let value = position.get(at).and_then(|value| value.resolve(room));

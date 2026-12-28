@@ -18,8 +18,8 @@ pub fn open_video(track: &Track) -> Result<Box<dyn video::Decode>, Broken> {
     let setup = &track.setup[..];
     Ok(match track.codec {
         Codec::Av1 => Box::new(video::av1::Decoder::new(setup).map_err(broken)?),
-        Codec::Vp9 => Box::new(video::vp9::Decoder::new(setup).map_err(broken)?),
         Codec::Vp8 => Box::new(video::vp8::Decoder::new(setup).map_err(broken)?),
+        Codec::Vp9 => Box::new(video::vp9::Decoder::new(setup).map_err(broken)?),
         Codec::H264 => Box::new(video::h264::Decoder::new(setup).map_err(broken)?),
         _ => return Err(Broken("The track has no pictures")),
     })
@@ -110,7 +110,7 @@ pub fn sound(bytes: impl Into<Arc<[u8]>>) -> Result<Sound, Broken> {
 
 /// Leaves out what a packet says of the sound it gave, which starts at the sample
 /// `before`. Packets count in the rate of the track, which decoders may double.
-fn trim(packet: &Packet, track: &Track, before: usize, out: &mut Sound) {
+pub fn trim(packet: &Packet, track: &Track, before: usize, out: &mut Sound) {
     let own = u64::from(out.rate);
     let theirs = match track.content {
         Content::Audio { rate, .. } => u64::from(rate.max(1)),

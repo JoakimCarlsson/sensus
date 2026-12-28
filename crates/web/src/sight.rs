@@ -351,7 +351,7 @@ impl Web {
     }
 
     /// Returns the frame a document is in.
-    fn frame_around(&self, document: NodeRef) -> Option<NodeRef> {
+    pub fn frame_around(&self, document: NodeRef) -> Option<NodeRef> {
         let scope = self.scope_of(self.global_for(document)?)?;
         scope.window.as_ref()?.shown_frame()
     }
@@ -441,10 +441,20 @@ impl Web {
 
     /// Reports whether an element is in view or near enough to load.
     pub fn is_near_view(&self, node: NodeRef) -> bool {
+        self.is_around_view(node, LAZY_MARGIN)
+    }
+
+    /// Reports whether an element is in view.
+    pub fn is_in_view(&self, node: NodeRef) -> bool {
+        self.is_around_view(node, "0px")
+    }
+
+    /// Reports whether an element is at most a margin away from the view.
+    fn is_around_view(&self, node: NodeRef, margin: &str) -> bool {
         let Some(home) = self.global_for(node.owner()) else {
             return false;
         };
-        let margins = read_margins(LAZY_MARGIN).expect("the margin is valid");
+        let margins = read_margins(margin).expect("the margin is valid");
         let own = SeerData {
             home,
             callback: Value::UNDEFINED,

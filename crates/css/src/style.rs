@@ -925,7 +925,9 @@ pub fn compute(property: Property, value: &Value, basis: &Basis) -> Value {
                 value => each(value),
             }
         }
-        Property::CLIP_PATH | Property::SHAPE_OUTSIDE => compute_shape(value, basis),
+        Property::CLIP_PATH | Property::SHAPE_OUTSIDE | Property::OBJECT_VIEW_BOX => {
+            compute_shape(value, basis)
+        }
         Property::CONTAIN => {
             let items = value.items();
             let has = |word: Word| items.iter().any(|item| item.is(word));

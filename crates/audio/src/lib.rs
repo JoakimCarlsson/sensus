@@ -9,6 +9,7 @@ pub mod opus;
 pub mod pcm;
 pub mod resample;
 pub mod sink;
+pub mod stretch;
 pub mod vorbis;
 
 /// Why data cannot be decoded.

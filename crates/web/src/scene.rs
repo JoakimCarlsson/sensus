@@ -286,7 +286,11 @@ impl Page for Scene<'_> {
             "wbr" => Content::WordBreak,
             "img" => image_content(node),
             "canvas" => Content::Replaced(canvas_size(node)),
-            "video" => Content::Replaced(Natural::sized(USUAL_SIZE.0, USUAL_SIZE.1)),
+            "video" => Content::Replaced(
+                self.web
+                    .video_natural(node)
+                    .unwrap_or(Natural::sized(USUAL_SIZE.0, USUAL_SIZE.1)),
+            ),
             "audio" => Content::Replaced(Natural::sized(SOUND_SIZE.0, SOUND_SIZE.1)),
             "iframe" | "embed" | "frame" => Content::Replaced(framed),
             "object" if element_info(node).is_some_and(|info| info.window.get().is_some()) => {

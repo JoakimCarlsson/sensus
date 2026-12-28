@@ -621,6 +621,11 @@ impl<'p> Painter<'p> {
         self.load(y, x, length);
         let row = &mut self.surface.row_mut(y as u32)[x as usize..x as usize + length];
         let share = div255(u32::from(cover) * self.alpha);
+        let is_whole = clips.is_none() && share == 255 && self.blend == Blend::Over;
+        if is_whole && image::are_opaque(&self.colors) {
+            row.copy_from_slice(&self.colors);
+            return;
+        }
         for (at, (pixel, color)) in row.iter_mut().zip(&self.colors).enumerate() {
             let share = match clips {
                 Some(clips) => div255(share * u32::from(clips[at])),

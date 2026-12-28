@@ -15,6 +15,7 @@ mod ogg;
 mod open;
 mod parser;
 mod scan;
+mod size;
 mod types;
 mod wave;
 mod webm;
@@ -22,8 +23,8 @@ mod webm;
 use std::ops::Range;
 use std::sync::Arc;
 
-pub use movie::{Movie, Next, Place};
-pub use open::{MOST_SAMPLES, open_audio, open_video, sound};
+pub use movie::{Movie, Next, Place, Reach};
+pub use open::{MOST_SAMPLES, open_audio, open_video, sound, trim};
 pub use parser::{Event, Parser};
 pub use types::{Answer, Kind};
 
@@ -131,6 +132,14 @@ pub struct Track {
     pub warmup: i64,
 }
 
+impl Track {
+    /// Returns the width and height of its pictures as they are compressed, if
+    /// its setup says it.
+    pub fn coded_size(&self) -> Option<(u32, u32)> {
+        size::of_setup(self.codec, &self.setup)
+    }
+}
+
 /// A compressed piece of a track. Times are in microseconds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Packet {
@@ -164,5 +173,14 @@ impl Packet {
     /// Returns the compressed bytes.
     pub fn bytes(&self) -> &[u8] {
         &self.data.0[self.data.1.clone()]
+    }
+
+    /// Returns the width and height of the picture as it is compressed, if it
+    /// is one of a track that says so here.
+    pub fn picture_size(&self, track: &Track) -> Option<(u32, u32)> {
+        match &self.setup {
+            Some(setup) => size::of_setup(track.codec, setup),
+            None => size::of_key(track.codec, self.bytes()),
+        }
     }
 }

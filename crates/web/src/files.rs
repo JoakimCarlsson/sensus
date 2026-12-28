@@ -510,15 +510,18 @@ pub const CLASSES: &[Class] = &[
         &[
             call("createObjectURL", |web, _, args| {
                 let object = args[0].as_object().expect("the argument was converted");
-                let blob = known(&object).blob.clone();
                 let origin = web.origin_of(web.realm().global);
                 let url = format!("blob:{origin}/{}", crate::random::uuid());
-                lock(&web.shared.blobs).insert(url.clone(), blob);
+                if !crate::media::source::publish(web, &object, &url) {
+                    let blob = known(&object).blob.clone();
+                    lock(&web.shared.blobs).insert(url.clone(), blob);
+                }
                 Ok(web.text(&url))
             }),
             call("revokeObjectURL", |web, _, args| {
                 let url = web.string(args[0]);
                 lock(&web.shared.blobs).remove(&url);
+                crate::media::source::revoke(web, &url);
                 Ok(Value::UNDEFINED)
             }),
         ],

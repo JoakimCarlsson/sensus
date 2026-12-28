@@ -76,7 +76,6 @@ pub mod picture;
 pub mod pixels;
 pub mod port;
 pub mod print;
-pub mod probe;
 pub mod random;
 pub mod range;
 pub mod reflect;
@@ -192,6 +191,9 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     geometry::CLASSES,
     picture::CLASSES,
     media::CLASSES,
+    media::source::CLASSES,
+    media::inset::CLASSES,
+    media::capabilities::CLASSES,
     audio::context::CLASSES,
     audio::node::CLASSES,
     audio::nodes::CLASSES,
