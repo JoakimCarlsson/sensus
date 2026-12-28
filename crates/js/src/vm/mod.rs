@@ -284,7 +284,7 @@ pub struct Realm {
     /// The symbol under which old constructors of `Intl` keep their objects.
     pub(crate) fallback: Cell<Value>,
     /// One bit for each part of the library that was not made yet.
-    pub(crate) waiting: Cell<u8>,
+    pub(crate) waiting: Cell<u32>,
     /// The functions of the library that are written in the language.
     pub(crate) hosted: Cell<Option<Obj>>,
     /// The first constructors of the prototypes.
@@ -380,6 +380,34 @@ impl Weak for RootShapes {
     }
 }
 
+/// The realms of prototypes that stand for a string, number or boolean, whose
+/// properties may still have to be made.
+struct Homes(RefCell<Vec<(Obj, Gc<Realm>)>>);
+
+unsafe impl Trace for Homes {
+    fn trace(&self, marker: &mut Marker) {
+        marker.defer_weak(self);
+    }
+}
+
+impl Weak for Homes {
+    fn propagate(&self, marker: &mut Marker) -> bool {
+        let mut found = false;
+        for (proto, realm) in &*self.0.borrow() {
+            if marker.is_marked(*proto) && !marker.is_marked(*realm) {
+                realm.trace(marker);
+                found = true;
+            }
+        }
+        found
+    }
+
+    fn clear(&self, marker: &Marker) {
+        let mut homes = self.0.borrow_mut();
+        homes.retain(|(proto, _)| marker.is_marked(*proto));
+    }
+}
+
 /// Returns a different start for the random numbers of each engine.
 fn seed() -> [u64; 2] {
     use std::hash::{BuildHasher, RandomState};
@@ -397,6 +425,8 @@ pub struct Vm {
     pub bare_shape: Gc<Shape>,
     /// The other shapes without properties.
     root_shapes: Gc<RootShapes>,
+    /// The realms of prototypes that cannot name theirs.
+    homes: Gc<Homes>,
     /// Common keys and values the engine holds on to.
     pub state: Gc<State>,
     /// Changes whenever a prototype does, which makes caches invalid.
@@ -441,6 +471,7 @@ impl Vm {
         let atoms = Atoms::new(&heap);
         let bare_shape = Shape::new(&heap, None);
         let root_shapes = heap.alloc(RootShapes(RefCell::default()));
+        let homes = heap.alloc(Homes(RefCell::default()));
         let state = heap.alloc(State {
             keys: Keys::new(&heap, atoms),
             exception: Cell::new(Value::UNDEFINED),
@@ -464,6 +495,7 @@ impl Vm {
             marker.mark(atoms);
             marker.mark(bare_shape);
             marker.mark(root_shapes);
+            marker.mark(homes);
         });
         let here = 0u8;
         let address = std::ptr::from_ref(&here) as usize;
@@ -472,6 +504,7 @@ impl Vm {
             atoms,
             bare_shape,
             root_shapes,
+            homes,
             state,
             epoch: Cell::new(0),
             next_script: Cell::new(1),
@@ -575,6 +608,11 @@ impl Vm {
                     waiting.realm.set(Some(realm));
                 }
             }
+            let mut homes = self.homes.0.borrow_mut();
+            for proto in [Proto::String, Proto::Number, Proto::Boolean] {
+                homes.push((realm.proto(proto), realm));
+            }
+            drop(homes);
             crate::builtins::install(self);
             let made = Proto::ALL.iter().copied();
             let made = made.filter(|proto| !realm.proto(*proto).is_lazy());

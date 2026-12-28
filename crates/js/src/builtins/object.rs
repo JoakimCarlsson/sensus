@@ -807,6 +807,10 @@ pub(super) fn install(vm: &Vm) {
         ],
     );
     vm.add_accessor(proto, "__proto__", read_proto, write_proto);
+}
+
+/// Makes `Reflect`.
+pub(super) fn install_reflect(vm: &Vm) {
     let reflect = vm.add_namespace("Reflect");
     vm.add_methods(
         reflect,
