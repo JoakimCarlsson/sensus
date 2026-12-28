@@ -285,10 +285,10 @@ impl Painter<'_> {
         let shifts = frame.shifts(part.plane);
         let rounding = Rounding::new(frame.sequence.depth, is_pair);
         let last = |length: usize, shift: u32| ((length + (1 << shift) - 1) >> shift) as i32 - 1;
-        let reference = frame.references[cell.references[list].max(0) as usize].as_ref();
+        let at = cell.references[list].max(0) as usize;
+        let reference = frame.references[at].as_ref().zip(frame.pictures[at]);
         let (source, scale) = match reference {
-            Some(reference) => {
-                let picture = &reference.stored.picture;
+            Some((reference, picture)) => {
                 let size = &reference.stored.size;
                 let pixels =
                     Pixels::Frame(&picture.planes[part.plane], picture.strides[part.plane]);

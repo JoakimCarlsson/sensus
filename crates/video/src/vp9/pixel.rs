@@ -61,10 +61,10 @@ impl Pixel for u16 {
     }
 
     fn smooth(to: Target<'_, u16>, edges: &Edges, depth: u8) {
-        if has_wide() {
-            unsafe { smooth_wide::<u16, Plain>(to, edges, depth) };
-        } else {
-            edges::smooth::<u16, Plain>(to, edges, depth);
+        match (has_wide(), depth) {
+            (true, ..=10) => unsafe { smooth_wide::<u16, Wide>(to, edges, depth) },
+            (true, _) => unsafe { smooth_wide::<u16, Plain>(to, edges, depth) },
+            (false, _) => edges::smooth::<u16, Plain>(to, edges, depth),
         }
     }
 }

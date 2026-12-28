@@ -58,13 +58,27 @@ pub struct Keeping {
     pub long: Option<u32>,
 }
 
+/// A picture that is to be shown.
+pub struct Shown {
+    /// The picture.
+    pub picture: Arc<Picture>,
+    /// The sequence it is of.
+    pub sequence: Arc<Sequence>,
+}
+
+impl Shown {
+    /// Waits for the picture and returns it as it is shown.
+    pub fn frame(&self) -> Option<Arc<Frame>> {
+        let whole = self.picture.whole.wait()?;
+        Some(self.sequence.cut(&whole.samples))
+    }
+}
+
 /// The pictures that are kept, in the order in which they were decoded.
 #[derive(Default)]
 pub struct Buffer {
     /// The pictures.
     pub kept: Vec<Kept>,
-    /// Pictures that are not needed any more.
-    pub spare: Vec<Arc<Picture>>,
 }
 
 /// Returns the number of a frame relative to that of the picture, given how
@@ -415,7 +429,7 @@ impl Buffer {
     }
 
     /// Shows pictures until so few are left as a sequence needs.
-    pub fn show_ready(&mut self, sequence: &Sequence, out: &mut Vec<Arc<Frame>>) {
+    pub fn show_ready(&mut self, sequence: &Sequence, out: &mut Vec<Shown>) {
         loop {
             self.drop_unused();
             let waiting = self.kept.iter().filter(|kept| kept.is_waiting).count();
@@ -428,20 +442,23 @@ impl Buffer {
     }
 
     /// Shows all pictures that wait.
-    pub fn show_all(&mut self, out: &mut Vec<Arc<Frame>>) {
+    pub fn show_all(&mut self, out: &mut Vec<Shown>) {
         while self.show_next(out) {}
         self.drop_unused();
     }
 
     /// Shows the picture that comes first, and returns whether there is one.
-    fn show_next(&mut self, out: &mut Vec<Arc<Frame>>) -> bool {
+    fn show_next(&mut self, out: &mut Vec<Shown>) -> bool {
         let waiting = self.kept.iter_mut().filter(|kept| kept.is_waiting);
         let Some(first) = waiting.min_by_key(|kept| kept.shown_at()) else {
             return false;
         };
         first.is_waiting = false;
         if let Some(picture) = &first.picture {
-            out.push(first.sequence.cut(&picture.samples));
+            out.push(Shown {
+                picture: picture.clone(),
+                sequence: first.sequence.clone(),
+            });
         }
         true
     }
@@ -449,7 +466,6 @@ impl Buffer {
     /// Lets go of pictures that are neither referred to nor to be shown.
     fn drop_unused(&mut self) {
         let is_unused = |kept: &mut Kept| !kept.is_waiting && kept.short | kept.long == 0;
-        let unused = self.kept.extract_if(.., is_unused);
-        self.spare.extend(unused.filter_map(|kept| kept.picture));
+        self.kept.retain_mut(|kept| !is_unused(kept));
     }
 }

@@ -855,13 +855,29 @@ impl<P: Pixel> Slice<'_, P> {
         let Some(source) = self.lists[1].first() else {
             return nothing(Rows::Same);
         };
+        if let Some(strips) = source.strips {
+            let quarter = y / 2 * 2 + x / 2;
+            let still = strips.still(self.x, self.y);
+            let Some(still) = still.filter(|own| own.indexes[quarter] >= 0) else {
+                return nothing(Rows::Same);
+            };
+            return Colocated {
+                index: still.indexes[quarter],
+                motion: still.motion[y * 4 + x],
+                name: still.names[quarter],
+                rows: Rows::Same,
+            };
+        }
         let picture = source.picture;
         let plane = if self.sequence.is_separate {
             self.header.plane
         } else {
             0
         };
-        let Some(map) = picture.maps.get(plane) else {
+        let Some((whole, map)) = source
+            .whole
+            .and_then(|own| Some((own, own.maps.get(plane)?)))
+        else {
             return nothing(Rows::Same);
         };
         let pair = self.y / 2 * 2;
@@ -912,7 +928,7 @@ impl<P: Pixel> Slice<'_, P> {
         let index = indexes[list][quarter];
         let note = usize::from(block.slice)
             .checked_sub(1)
-            .and_then(|at| picture.notes.get(at));
+            .and_then(|at| whole.notes.get(at));
         let Some(note) = note.filter(|_| index >= 0) else {
             return nothing(rows);
         };
@@ -1013,7 +1029,7 @@ impl<P: Pixel> Slice<'_, P> {
                 let [right, down] = motion[list].map(|by| (by >> part) as isize);
                 let first = (at + rows * step + AHEAD) as isize;
                 let place = first + down * step as isize + right;
-                fetch(from.samples, place as usize, step);
+                from.fetch(place as usize, step);
             }
         }
     }
@@ -1065,7 +1081,7 @@ impl<P: Pixel> Slice<'_, P> {
                     is_from_bottom = field_bits(index, is_bottom) == 2;
                     from = from.field(is_from_bottom);
                 }
-                if from.samples.is_empty() {
+                if from.is_empty() {
                     return;
                 }
                 let by = motion[list].map(i32::from);

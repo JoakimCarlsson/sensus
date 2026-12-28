@@ -17,6 +17,12 @@ const INTEREST: Duration = Duration::from_millis(1500);
 const MOST_BEHIND: i64 = 500_000;
 /// How many packets may fail one after the other before playback does.
 const MOST_BROKEN: u32 = 8;
+/// How many packets are given to a decoder before the first of them is done.
+const AHEAD: usize = 5;
+/// How many times of pictures that must not be shown are remembered.
+const MOST_HIDDEN: usize = 64;
+/// By how many microseconds a position may differ from where playing leads to.
+const MOST_DRIFT: i64 = 200_000;
 
 /// The time as something that plays has it.
 #[derive(Clone, Copy, Debug)]
@@ -189,6 +195,12 @@ struct State {
     news: u32,
     /// Whether decoding failed for good.
     is_broken: bool,
+    /// The time from which on pictures that come too late are counted.
+    counted: i64,
+    /// How many pictures came after the time of the next one.
+    late: u32,
+    /// Whether the position changed otherwise than by playing.
+    has_moved: bool,
 }
 
 impl State {
@@ -217,15 +229,32 @@ impl State {
         }
     }
 
+    /// Adds decoded pictures and counts those whose time is over.
+    fn add(&mut self, frames: Vec<(i64, Arc<Picture>)>) {
+        let first = self.frames.len().saturating_sub(1);
+        self.frames.extend(frames);
+        if self.pace.since.is_none() {
+            return;
+        }
+        let now = self.pace.now();
+        let times = self.frames.iter().skip(first).map(|own| own.0);
+        let next = times.clone().skip(1);
+        let late = times
+            .zip(next)
+            .filter(|(own, next)| *own >= self.counted && *next <= now);
+        self.late += late.count() as u32;
+        self.counted = self.counted.max(now);
+    }
+
     /// Reports whether enough pictures are there.
     fn is_full(&self, now: i64) -> bool {
         let Some((_, last)) = self.frames.back() else {
             return false;
         };
         let most = match last.frame.width as usize * last.frame.height as usize {
-            size if size > 4 << 20 => 2,
-            size if size > 2 << 20 => 3,
-            _ => 4,
+            size if size > 9 << 20 => 2,
+            size if size > 2 << 20 => 5,
+            _ => 6,
         };
         let ahead = self.frames.iter().filter(|own| own.0 > now).count();
         ahead >= most
@@ -274,6 +303,9 @@ impl Projector {
             is_over: false,
             news: 0,
             is_broken: false,
+            counted: 0,
+            late: 0,
+            has_moved: false,
         };
         Projector(Arc::new(Booth {
             state: Mutex::new(state),
@@ -293,6 +325,12 @@ impl Projector {
         self.0.wake.notify_all();
     }
 
+    /// Returns how many pictures could not be shown because they were decoded too
+    /// late, or not at all for that reason.
+    pub fn late(&self) -> u32 {
+        lock(&self.0.state).late
+    }
+
     /// Returns the picture that is shown at the time a pace says, for which it
     /// waits at most some time. If it is not there by then, the last one before
     /// it is returned, if there is any.
@@ -301,6 +339,7 @@ impl Projector {
         if state.is_broken {
             return state.frames.back().map(|own| Arc::clone(&own.1));
         }
+        state.has_moved |= (pace.time - state.pace.now()).abs() > MOST_DRIFT;
         state.pace = pace;
         state.looked = Instant::now();
         if pace.time < state.floor {
@@ -334,6 +373,12 @@ impl Projector {
     }
 }
 
+/// A packet a decoder was given.
+struct Sent {
+    /// Whether it can be decoded without others.
+    is_key: bool,
+}
+
 /// The thread.
 struct Reader {
     /// Where it meets the page.
@@ -344,8 +389,14 @@ struct Reader {
     track: Option<Arc<Track>>,
     /// Decodes pictures.
     decoder: Option<Box<dyn Decode>>,
+    /// The packets it was given that are not done.
+    sent: VecDeque<Sent>,
+    /// The times of pictures that must not be shown.
+    hidden: Vec<i64>,
     /// Decodes how opaque they are.
     alpha: Option<Box<dyn Decode>>,
+    /// How opaque pictures are that are not decoded yet.
+    alphas: VecDeque<Arc<Frame>>,
     /// The edition of the reel that was read.
     edition: u64,
     /// The time of the last packet.
@@ -366,7 +417,10 @@ impl Reader {
             spot: None,
             track: None,
             decoder: None,
+            sent: VecDeque::new(),
+            hidden: Vec::new(),
             alpha: None,
+            alphas: VecDeque::new(),
             edition: 0,
             last: i64::MIN,
             broken: 0,
@@ -424,6 +478,7 @@ impl Reader {
         let Some(spot) = content.seek(Side::Pictures, now) else {
             return;
         };
+        let mut late = 0;
         if self.spot.is_some() {
             let first = content.next(Side::Pictures, &mut spot.clone());
             let is_later = matches!(first, Step::Packet(first, _) if first.time > self.last);
@@ -431,17 +486,32 @@ impl Reader {
                 self.last = self.last.max(now - MOST_BEHIND / 2);
                 return;
             }
+            if !self.is_stuck {
+                late = content.count(self.last..now);
+            }
         }
         drop(content);
         self.spot = Some(spot);
         self.needs_key = true;
-        for decoder in [&mut self.decoder, &mut self.alpha].into_iter().flatten() {
-            decoder.reset();
-        }
+        self.forget();
         let mut state = lock(&self.booth.state);
         state.frames.clear();
         state.floor = now;
+        if !std::mem::take(&mut state.has_moved) {
+            state.late += late as u32;
+        }
+        state.counted = now;
         state.is_drained = false;
+    }
+
+    /// Lets the decoders forget what they were given.
+    fn forget(&mut self) {
+        for decoder in [&mut self.decoder, &mut self.alpha].into_iter().flatten() {
+            decoder.reset();
+        }
+        self.sent.clear();
+        self.hidden.clear();
+        self.alphas.clear();
     }
 
     /// Reads and decodes the next packet.
@@ -463,15 +533,13 @@ impl Reader {
         let is_awaited = lock(&self.booth.state).awaited.is_some();
         let is_flushed = is_end || (is_missing && is_awaited);
         if is_flushed {
-            if let Some(decoder) = &mut self.decoder {
-                let mut frames = Vec::new();
-                decoder.flush(&mut frames);
-                self.show(frames, None, &mut out);
-            }
+            self.flush(&mut out);
             self.spot = None;
+        } else if is_missing {
+            self.catch_up(&mut out);
         }
         let mut state = lock(&self.booth.state);
-        state.frames.extend(out);
+        state.add(out);
         state.is_drained = is_flushed && state.news == news;
         self.booth.done.notify_all();
         if is_missing && !is_flushed && state.news == news {
@@ -480,21 +548,41 @@ impl Reader {
         }
     }
 
+    /// Waits for all packets the decoder was given.
+    fn catch_up(&mut self, out: &mut Vec<(i64, Arc<Picture>)>) {
+        while let Some(decoder) = self.decoder.as_mut().filter(|own| own.behind() > 0) {
+            let mut frames = Vec::new();
+            let is_good = decoder.settle(&mut frames).is_ok();
+            self.show(frames, out);
+            self.note(is_good);
+        }
+    }
+
+    /// Takes all pictures out of the decoder.
+    fn flush(&mut self, out: &mut Vec<(i64, Arc<Picture>)>) {
+        self.catch_up(out);
+        if let Some(decoder) = &mut self.decoder {
+            let mut frames = Vec::new();
+            decoder.flush(&mut frames);
+            self.show(frames, out);
+        }
+    }
+
     /// Makes pictures of decoded ones.
-    fn show(
-        &self,
-        frames: Vec<Arc<Frame>>,
-        mut alpha: Option<Arc<Frame>>,
-        out: &mut Vec<(i64, Arc<Picture>)>,
-    ) {
+    fn show(&mut self, frames: Vec<Arc<Frame>>, out: &mut Vec<(i64, Arc<Picture>)>) {
         let content = self.track.as_ref().map(|track| track.content);
         let turns = match content {
             Some(Content::Video { turns, .. }) => turns,
             _ => 0,
         };
         for frame in frames {
-            let alpha = alpha.take_if(|alpha| alpha.time == frame.time);
             let time = frame.time;
+            if let Some(at) = self.hidden.iter().position(|own| *own == time) {
+                self.hidden.swap_remove(at);
+                continue;
+            }
+            let near = self.alphas.iter().position(|own| own.time == time);
+            let alpha = near.and_then(|at| self.alphas.drain(..=at).next_back());
             let track = self.track.as_ref();
             let meaning = track.and_then(|track| corrected(&frame, track));
             let own = Picture {
@@ -507,6 +595,33 @@ impl Reader {
         }
     }
 
+    /// Notes that packets are done, of which only the last may be broken.
+    /// Nothing is decoded after a broken key frame until there is another.
+    fn note(&mut self, is_good: bool) {
+        let behind = self.decoder.as_ref().map_or(0, |own| own.behind());
+        let done = self.sent.len().saturating_sub(behind);
+        let last = self.sent.drain(..done).next_back();
+        if is_good {
+            self.broken = if done > 0 { 0 } else { self.broken };
+            return;
+        }
+        self.broken = if done > 1 { 1 } else { self.broken + 1 };
+        let is_lost = last.is_some_and(|own| own.is_key) && !self.sent.iter().any(|own| own.is_key);
+        if is_lost {
+            self.needs_key = true;
+            self.forget();
+        }
+        if self.broken > MOST_BROKEN {
+            self.fail();
+        }
+    }
+
+    /// Tells that decoding failed for good.
+    fn fail(&self) {
+        lock(&self.booth.state).is_broken = true;
+        (self.booth.fail)();
+    }
+
     /// Decodes a packet.
     fn decode(&mut self, packet: &Packet, track: Arc<Track>, out: &mut Vec<(i64, Arc<Picture>)>) {
         self.last = self.last.max(packet.time);
@@ -514,41 +629,45 @@ impl Reader {
             Arc::ptr_eq(own, &track) || (own.codec == track.codec && own.setup == track.setup)
         };
         if !self.track.as_ref().is_some_and(is_same) {
-            if let Some(decoder) = &mut self.decoder {
-                let mut frames = Vec::new();
-                decoder.flush(&mut frames);
-                self.show(frames, None, out);
-            }
+            self.flush(out);
             self.decoder = media::open_video(&track).ok();
+            if let Some(decoder) = &mut self.decoder {
+                decoder.work_ahead(AHEAD);
+            }
             (self.alpha, self.needs_key) = (None, true);
         }
         self.track = Some(Arc::clone(&track));
         if self.needs_key && !packet.is_key {
             return;
         }
-        let mut frames = Vec::new();
+        self.needs_key = false;
         let time = packet.time;
-        let decoder = self.decoder.as_mut();
-        let result = decoder.map(|own| own.decode(packet.bytes(), time, &mut frames));
-        let is_good = matches!(result, Some(Ok(())));
-        self.needs_key = !is_good && packet.is_key;
-        let mut alpha = Vec::new();
         if let Some((bytes, range)) = &packet.alpha {
             if self.alpha.is_none() {
                 self.alpha = media::open_video(&track).ok();
             }
             if let Some(decoder) = &mut self.alpha {
+                let mut alpha = Vec::new();
                 let _ = decoder.decode(&bytes[range.clone()], time, &mut alpha);
+                self.alphas.extend(alpha);
             }
         }
         if packet.is_hidden {
-            frames.retain(|frame| frame.time != time);
+            if self.hidden.len() == MOST_HIDDEN {
+                self.hidden.remove(0);
+            }
+            self.hidden.push(time);
         }
-        self.show(frames, alpha.pop(), out);
-        self.broken = if is_good { 0 } else { self.broken + 1 };
-        if self.broken > MOST_BROKEN || (self.decoder.is_none() && packet.is_key) {
-            lock(&self.booth.state).is_broken = true;
-            (self.booth.fail)();
-        }
+        let Some(decoder) = &mut self.decoder else {
+            self.needs_key = true;
+            return self.fail();
+        };
+        self.sent.push_back(Sent {
+            is_key: packet.is_key,
+        });
+        let mut frames = Vec::new();
+        let is_good = decoder.decode(packet.bytes(), time, &mut frames).is_ok();
+        self.show(frames, out);
+        self.note(is_good);
     }
 }

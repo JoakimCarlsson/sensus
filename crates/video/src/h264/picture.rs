@@ -1,8 +1,10 @@
 //! Decoded pictures and what is known about their macroblocks.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::header::{Kind, Part};
+use super::strips::Strips;
+use crate::crew::{Later, Promise, Shelf};
 use crate::{Frame, Samples};
 
 /// A number of samples that are stored in 8 or 16 bits.
@@ -275,10 +277,8 @@ pub fn field_bits(index: usize, is_bottom: bool) -> u32 {
     if (index & 1 == 1) == is_bottom { 1 } else { 2 }
 }
 
-/// A picture that is decoded.
-pub struct Picture {
-    /// The number of the frame it is, which no other one has.
-    pub id: u32,
+/// What there is of a picture when it is finished.
+pub struct Whole {
     /// All its samples.
     pub samples: Arc<Frame>,
     /// What is known about its macroblocks, for each colour that is a picture
@@ -286,10 +286,107 @@ pub struct Picture {
     pub maps: Vec<Map>,
     /// Its slices.
     pub notes: Vec<SliceNote>,
+    /// Where the memory of the maps goes in the end.
+    pub rooms: Option<Arc<Rooms>>,
+}
+
+impl Drop for Whole {
+    /// Puts the memory back.
+    fn drop(&mut self) {
+        if let Some(rooms) = &self.rooms {
+            rooms.maps.put(std::mem::take(&mut self.maps));
+        }
+    }
+}
+
+/// Memory that is used again.
+pub struct Rooms {
+    /// Frames, also such that are still needed elsewhere.
+    frames: Mutex<Vec<Arc<Frame>>>,
+    /// What is known about macroblocks.
+    pub maps: Shelf<Vec<Map>>,
+}
+
+/// How many frames nobody needs are kept.
+const MOST_FREE: usize = 3;
+
+impl Rooms {
+    /// Makes one without any memory.
+    pub fn new() -> Rooms {
+        Rooms {
+            frames: Mutex::default(),
+            maps: Shelf::new(MOST_FREE),
+        }
+    }
+
+    /// Takes a frame nobody needs.
+    pub fn take_frame(&self) -> Option<Frame> {
+        let mut frames = self.frames.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut left = MOST_FREE;
+        frames.retain(|frame| {
+            let is_free = Arc::strong_count(frame) == 1;
+            let is_kept = !is_free || left > 0;
+            left -= usize::from(is_free && is_kept);
+            is_kept
+        });
+        let free = frames
+            .iter()
+            .position(|frame| Arc::strong_count(frame) == 1);
+        Arc::into_inner(frames.swap_remove(free?))
+    }
+
+    /// Remembers the memory of a frame.
+    pub fn put_frame(&self, frame: &Arc<Frame>) {
+        let mut frames = self.frames.lock().unwrap_or_else(PoisonError::into_inner);
+        frames.push(frame.clone());
+    }
+
+    /// Forgets all frames.
+    pub fn clear(&self) {
+        let mut frames = self.frames.lock().unwrap_or_else(PoisonError::into_inner);
+        frames.clear();
+    }
+}
+
+/// A picture that is decoded, or will be.
+pub struct Picture {
+    /// The number of the frame it is, which no other one has.
+    pub id: u32,
+    /// What there is of it in the end.
+    pub whole: Arc<Later<Whole>>,
+    /// Its finished rows while it is decoded, if others may refer to them.
+    pub strips: Mutex<Option<Arc<Strips>>>,
     /// Whether it was coded as fields.
     pub has_fields: bool,
     /// Whether pairs of macroblocks chose between frame and field.
     pub is_adaptive: bool,
+}
+
+impl Picture {
+    /// Makes a picture that is finished.
+    pub fn finished(id: u32, whole: Whole) -> Picture {
+        let (promise, later) = Promise::new();
+        promise.keep(whole);
+        Picture {
+            id,
+            whole: later,
+            strips: Mutex::default(),
+            has_fields: false,
+            is_adaptive: false,
+        }
+    }
+
+    /// Returns its finished rows if it is still decoded.
+    pub fn strips(&self) -> Option<Arc<Strips>> {
+        let strips = self.strips.lock().unwrap_or_else(PoisonError::into_inner);
+        strips.clone()
+    }
+
+    /// Lets go of its rows, which is right once it is finished.
+    pub fn drop_strips(&self) {
+        let mut strips = self.strips.lock().unwrap_or_else(PoisonError::into_inner);
+        strips.take();
+    }
 }
 
 /// A picture that a slice may refer to.

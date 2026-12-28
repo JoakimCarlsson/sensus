@@ -4,7 +4,7 @@ use super::header::Grain;
 use super::store::{Picture, Stored};
 use super::tables;
 use super::threads;
-use crate::{Broken, Frame, Layout, Meaning, Plane, Samples};
+use crate::{Frame, Layout, Meaning, Plane, Samples};
 
 /// The width of the noise that blocks of grain are cut from.
 const NOISE_WIDTH: usize = 82;
@@ -269,109 +269,111 @@ impl Rows<'_> {
     }
 }
 
-/// Cuts a plane out of a picture as it is shown.
-fn cut(picture: &Picture, plane: usize, width: usize, height: usize, depth: u32) -> Plane {
-    let rows = (0..height).map(|y| &picture.row(plane, y)[..width]);
-    let samples = if depth == 8 {
-        let mut bytes = Vec::with_capacity(width * height);
-        crate::wide(
-            #[inline(always)]
-            || {
-                for row in rows {
-                    bytes.extend(row.iter().map(|sample| *sample as u8));
-                }
-            },
-        );
-        Samples::Bytes(bytes)
-    } else {
-        let mut words = Vec::with_capacity(width * height);
-        for row in rows {
-            words.extend_from_slice(row);
+impl<'a> Rows<'a> {
+    /// Makes the grain of a frame.
+    fn new(stored: &Stored, grain: &'a Grain, matrix: u8) -> Rows<'a> {
+        let depth = stored.depth;
+        let scale = depth - 8;
+        let limits = if grain.is_clipped {
+            let colour = if matrix == 0 { 235 } else { 240 };
+            (235 << scale, colour << scale, 16 << scale)
+        } else {
+            let most = (1 << depth) - 1;
+            (most, most, 0)
+        };
+        Rows {
+            maker: Maker::new(grain, depth, stored.layout),
+            width: stored.size.full_width as usize,
+            limits,
         }
-        Samples::Words(words)
-    };
-    Plane {
-        samples,
-        stride: width,
     }
 }
 
-/// Puts grain on a copy of a picture.
-fn grainy(stored: &Stored, grain: &Grain, matrix: u8) -> Picture {
-    let depth = stored.depth;
-    let (width, height) = (stored.size.full_width as usize, stored.size.height as usize);
-    let (right, down) = stored.layout.shifts();
-    let maker = Maker::new(grain, depth, stored.layout);
-    let scale = depth - 8;
-    let limits = if grain.is_clipped {
-        let colour = if matrix == 0 { 235 } else { 240 };
-        (235 << scale, colour << scale, 16 << scale)
-    } else {
-        let most = (1 << depth) - 1;
-        (most, most, 0)
-    };
-    let rows = Rows {
-        maker,
-        width,
-        limits,
-    };
-    let mut out = Picture::clone(&stored.picture);
-    let mut jobs = Vec::new();
-    for (plane, (samples, stride)) in out.planes.iter_mut().zip(out.strides).enumerate() {
-        if (plane > 0 && stored.layout == Layout::Gray) || !rows.maker.has(plane) {
-            continue;
+/// How many rows a thread makes at once.
+const ROWS: usize = 32;
+
+/// Cuts a plane out of a picture as it is shown, with its grain.
+fn cut<T: Copy + Default + Send>(
+    picture: &Picture,
+    plane: usize,
+    rows: Option<&Rows>,
+    down: u32,
+    [width, height, threads]: [usize; 3],
+    narrow: impl Fn(u16) -> T + Sync,
+) -> Vec<T> {
+    let mut out = vec![T::default(); width * height];
+    let rows = rows.filter(|rows| rows.maker.has(plane));
+    let jobs = out.chunks_mut(ROWS * width).enumerate().collect();
+    let write = |from: &[u16], out: &mut [T]| {
+        for (out, sample) in out.iter_mut().zip(from) {
+            *out = narrow(*sample);
         }
-        let (right, down) = if plane == 0 { (0, 0) } else { (right, down) };
-        let height = height.div_ceil(1 << down);
-        let parts = samples[..height * stride].chunks_mut(32 * stride);
-        for (at, part) in parts.enumerate() {
-            jobs.push((plane, at * 32, part, stride, width.div_ceil(1 << right)));
-        }
-    }
+    };
     threads::each(
         jobs,
-        threads::count(width * height),
-        || [vec![0; width], vec![0; width]],
-        |[noise, spare], (plane, first, part, stride, own_width)| {
-            for (at, row) in part.chunks_exact_mut(stride).enumerate() {
-                let y = first + at;
-                let row = &mut row[..own_width];
+        threads,
+        || (vec![0; width], [vec![0; width], vec![0; width]]),
+        |(row, [noise, spare]), (first, part)| {
+            for (at, out) in part.chunks_exact_mut(width).enumerate() {
+                let y = first * ROWS + at;
+                let own = &picture.row(plane, y)[..width];
+                let Some(rows) = rows else {
+                    crate::wide(
+                        #[inline(always)]
+                        || write(own, out),
+                    );
+                    continue;
+                };
+                row.copy_from_slice(own);
                 if plane == 0 {
                     rows.light(y, row, noise, spare);
-                    continue;
+                } else {
+                    let light = &picture.row(0, y << down)[..rows.width];
+                    rows.colour(plane, y, light, row, [noise, spare]);
                 }
-                let light = &stored.picture.row(0, y << down)[..width];
-                let buffers = [&mut noise[..own_width], &mut spare[..own_width]];
-                rows.colour(plane, y, light, row, buffers);
+                crate::wide(
+                    #[inline(always)]
+                    || write(row, out),
+                );
             }
         },
     );
     out
 }
 
-/// Returns a frame as it is shown at some time, with its grain.
-///
-/// # Errors
-///
-/// Fails when the frame has no samples.
-pub(super) fn shown(stored: &Stored, meaning: Meaning, time: i64) -> Result<Frame, Broken> {
-    let made = stored
-        .grain
-        .as_ref()
-        .map(|grain| grainy(stored, grain, meaning.matrix));
-    let picture = made.as_ref().unwrap_or(&stored.picture);
+/// Returns a frame, whose samples are given, as it is shown at some time, with
+/// its grain.
+pub(super) fn shown(
+    stored: &Stored,
+    picture: &Picture,
+    meaning: Meaning,
+    time: i64,
+    threads: usize,
+) -> Frame {
     let (width, height) = (stored.size.full_width as usize, stored.size.height as usize);
-    if picture.planes[0].len() < width * height {
-        return Err(Broken("a frame has no samples"));
-    }
-    let (right, down) = stored.layout.shifts();
+    let grain = stored.grain.as_ref();
+    let rows = grain.map(|grain| Rows::new(stored, grain, meaning.matrix));
     let count = if stored.layout == Layout::Gray { 1 } else { 3 };
     let planes = (0..count).map(|plane| {
-        let (right, down) = if plane == 0 { (0, 0) } else { (right, down) };
-        let (width, height) = (width.div_ceil(1 << right), height.div_ceil(1 << down));
-        cut(picture, plane, width, height, stored.depth)
+        let (right, down) = if plane == 0 {
+            (0, 0)
+        } else {
+            stored.layout.shifts()
+        };
+        let width = width.div_ceil(1 << right);
+        let size = [width, height.div_ceil(1 << down), threads];
+        let rows = rows.as_ref();
+        let samples = if stored.depth == 8 {
+            Samples::Bytes(cut(picture, plane, rows, down, size, |own| own as u8))
+        } else {
+            Samples::Words(cut(picture, plane, rows, down, size, |own| own))
+        };
+        Plane {
+            samples,
+            stride: width,
+        }
     });
-    Ok(Frame {
+    Frame {
         width: stored.size.full_width,
         height: stored.size.height,
         depth: stored.depth as u8,
@@ -379,5 +381,5 @@ pub(super) fn shown(stored: &Stored, meaning: Meaning, time: i64) -> Result<Fram
         meaning,
         planes: planes.collect(),
         time,
-    })
+    }
 }

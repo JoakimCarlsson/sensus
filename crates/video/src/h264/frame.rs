@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use super::filter::Filter;
 use super::header::{Header, Kind, Part};
-use super::picture::{Map, Picture, Pixel, Reference, SliceNote};
+use super::picture::{Map, Picture, Pixel, Reference, Rooms, SliceNote, Whole};
 use super::sets::Sequence;
-use super::slice::{Canvas, Data, Slice};
+use super::slice::{Canvas, Data, Progress, Slice};
+use super::strips::Writer;
 use crate::{Broken, Frame, Layout, Plane, Samples};
 
 /// The samples of a frame that is decoded.
@@ -17,10 +18,18 @@ enum Paint {
     Words(Canvas<u16>),
 }
 
+impl Paint {
+    /// No samples.
+    const NONE: Paint = Paint::Bytes(Canvas {
+        planes: [const { Vec::new() }; 3],
+        strides: [0; 3],
+    });
+}
+
 /// A frame that is decoded.
 pub struct Open {
     /// The number of the frame.
-    id: u32,
+    pub id: u32,
     /// The sequence it is of.
     pub sequence: Arc<Sequence>,
     /// The header of the first slice of the frame, or of its last field.
@@ -38,7 +47,24 @@ pub struct Open {
     maps: Vec<Map>,
     /// Its slices.
     notes: Vec<SliceNote>,
+    /// Memory that is used again.
+    rooms: Arc<Rooms>,
+    /// Whether it is a whole frame without pairs of macroblocks or colours that
+    /// are pictures of their own. Its rows are smoothed while it is decoded, and
+    /// it can be decoded while those it refers to still are.
+    is_simple: bool,
+    /// Whether slices are kept until all are there.
+    is_keeping: bool,
+    /// The slices that are.
+    kept: Vec<KeptSlice>,
+    /// Which rows are finished.
+    progress: Progress,
+    /// How the slices that were kept are.
+    pub outcome: Outcome,
 }
+
+/// How many slices of a picture are kept at most.
+const MOST_KEPT: usize = 512;
 
 /// Makes a canvas, out of an old frame if there is one.
 fn canvas<P: Pixel>(sequence: &Sequence, spare: Option<Frame>) -> Canvas<P> {
@@ -131,8 +157,8 @@ impl Sequence {
 }
 
 impl Picture {
-    /// Makes a picture for one that is lost.
-    pub fn gray(sequence: &Sequence) -> Picture {
+    /// Makes the samples for a picture that is lost.
+    pub fn gray_frame(sequence: &Sequence) -> Arc<Frame> {
         /// Makes its samples.
         fn paint<P: Pixel>(sequence: &Sequence) -> Frame {
             let mut canvas = canvas::<P>(sequence, None);
@@ -142,23 +168,26 @@ impl Picture {
             }
             frame(canvas, sequence, 0)
         }
-        let samples = match sequence.has_bytes() {
+        Arc::new(match sequence.has_bytes() {
             true => paint::<u8>(sequence),
             false => paint::<u16>(sequence),
-        };
-        Picture {
-            id: 0,
-            samples: Arc::new(samples),
+        })
+    }
+
+    /// Makes a picture for one that is lost.
+    pub fn gray(sequence: &Sequence) -> Picture {
+        let whole = Whole {
+            samples: Picture::gray_frame(sequence),
             maps: Vec::new(),
             notes: Vec::new(),
-            has_fields: false,
-            is_adaptive: false,
-        }
+            rooms: None,
+        };
+        Picture::finished(0, whole)
     }
 }
 
 impl Open {
-    /// Starts a frame with the header of its first slice. `spare` is memory to
+    /// Starts a frame with the header of its first slice. `rooms` has memory to
     /// use.
     pub fn new(
         id: u32,
@@ -166,19 +195,10 @@ impl Open {
         sequence: Arc<Sequence>,
         order: [i32; 2],
         time: i64,
-        (frame, mut maps): (Option<Frame>, Vec<Map>),
+        rooms: Arc<Rooms>,
     ) -> Open {
-        let count = (sequence.width * sequence.height) as usize;
-        let wanted = if sequence.is_separate { 3 } else { 1 };
-        maps.retain(|map| map.blocks.len() == count);
-        maps.resize_with(wanted, || Map::new(count));
-        for map in &mut maps {
-            map.blocks.fill(Default::default());
-        }
-        let paint = match sequence.has_bytes() {
-            true => Paint::Bytes(canvas(&sequence, frame)),
-            false => Paint::Words(canvas(&sequence, frame)),
-        };
+        let is_simple =
+            header.part == Part::Frame && !sequence.is_adaptive && !sequence.is_separate;
         Open {
             id,
             sequence,
@@ -186,9 +206,15 @@ impl Open {
             is_second: false,
             order,
             time,
-            paint,
-            maps,
+            paint: Paint::NONE,
+            maps: Vec::new(),
             notes: Vec::new(),
+            rooms,
+            is_simple,
+            is_keeping: is_simple,
+            kept: Vec::new(),
+            progress: Progress::default(),
+            outcome: Outcome::default(),
         }
     }
 
@@ -210,19 +236,75 @@ impl Open {
         self.is_second = true;
     }
 
+    /// Reports whether slices are kept until all are there.
+    pub fn keeps_slices(&self) -> bool {
+        self.is_keeping
+    }
+
+    /// Keeps a slice that refers to the pictures of two lists. If there are too
+    /// many, they are decoded at once.
+    pub fn keep(&mut self, slice: KeptSlice) {
+        self.kept.push(slice);
+        if self.kept.len() == MOST_KEPT {
+            self.decode_kept(None);
+        }
+    }
+
+    /// Decodes the slices that were kept, and keeps no more.
+    fn decode_kept(&mut self, writer: Option<Writer>) {
+        self.progress.writer = writer;
+        self.is_keeping = false;
+        for (data, lists, is_counted) in std::mem::take(&mut self.kept) {
+            let result = self.decode(&data, &lists);
+            if is_counted {
+                self.outcome.add(result);
+            }
+        }
+    }
+
+    /// Makes room for what is decoded.
+    fn prepare(&mut self) {
+        if !self.maps.is_empty() {
+            return;
+        }
+        let sequence = &*self.sequence;
+        let count = (sequence.width * sequence.height) as usize;
+        let wanted = if sequence.is_separate { 3 } else { 1 };
+        let fits = |maps: &Vec<Map>| maps.iter().all(|map| map.blocks.len() == count);
+        let mut maps = self.rooms.maps.take(fits).unwrap_or_default();
+        maps.resize_with(wanted, || Map::new(count));
+        for map in &mut maps {
+            map.blocks.fill(Default::default());
+        }
+        self.maps = maps;
+        let frame = self.rooms.take_frame();
+        self.paint = match sequence.has_bytes() {
+            true => Paint::Bytes(canvas(sequence, frame)),
+            false => Paint::Words(canvas(sequence, frame)),
+        };
+        if !self.is_simple {
+            match &mut self.paint {
+                Paint::Bytes(canvas) => canvas.planes.iter_mut().for_each(|own| own.fill(0)),
+                Paint::Words(canvas) => canvas.planes.iter_mut().for_each(|own| own.fill(0)),
+            }
+        }
+    }
+
     /// Decodes a slice that refers to the pictures of two lists.
     ///
     /// # Errors
     ///
     /// Fails when it is broken.
     pub fn decode(&mut self, data: &Data, lists: &[Vec<Reference>; 2]) -> Result<(), Broken> {
+        self.prepare();
         let header = &data.header;
         let is_adaptive = self.sequence.is_adaptive && !header.part.is_field();
-        if header.redundancy > 0 {
-            let first = header.first as usize * (1 + usize::from(is_adaptive));
-            if self.is_decoded(header, first, is_adaptive) {
-                return Ok(());
-            }
+        let first = header.first as usize * (1 + usize::from(is_adaptive));
+        if header.redundancy > 0 && self.is_decoded(header, first, is_adaptive) {
+            return Ok(());
+        }
+        if first < self.progress.smoothed * self.sequence.width as usize {
+            return Err(Broken("a part of a picture is there twice"));
         }
         if self.notes.len() >= usize::from(u16::MAX) {
             return Err(Broken("a picture has too many slices"));
@@ -239,15 +321,20 @@ impl Open {
             filter: header.filter,
             filter_offsets: header.filter_offsets,
         });
-        let number = self.notes.len() as u16;
         let map = &mut self.maps[header.plane];
+        let (sequence, notes, order) = (&*self.sequence, &self.notes[..], self.order);
+        let own = |own: &Reference| own.picture.strips().filter(|_| self.is_simple);
+        let strips: Vec<_> = lists.iter().flatten().map(own).collect();
+        let progress = self.is_simple.then_some(&mut self.progress);
         match &mut self.paint {
-            Paint::Bytes(canvas) => {
-                Slice::new(data, lists, &self.sequence, self.order, number, canvas, map).decode()
-            }
-            Paint::Words(canvas) => {
-                Slice::new(data, lists, &self.sequence, self.order, number, canvas, map).decode()
-            }
+            Paint::Bytes(canvas) => Slice::new(
+                data, lists, &strips, sequence, order, notes, canvas, map, progress,
+            )
+            .decode(),
+            Paint::Words(canvas) => Slice::new(
+                data, lists, &strips, sequence, order, notes, canvas, map, progress,
+            )
+            .decode(),
         }
     }
 
@@ -268,38 +355,58 @@ impl Open {
 
     /// Finishes a frame or field: conceals what is lost with samples of the
     /// `last` frame, and smooths edges.
-    pub fn finish(&mut self, last: Option<&Frame>) {
+    pub fn finish(&mut self, last: Option<&Picture>) {
+        self.prepare();
         let part = self.header.part;
         let is_adaptive = self.sequence.is_adaptive && !part.is_field();
+        let is_lost = |map: &Map| map.blocks.iter().any(|block| block.slice == 0);
+        let whole = last.filter(|_| self.maps.iter().any(is_lost));
+        let last = whole.and_then(|last| last.whole.wait());
+        let last = last.map(|whole| &*whole.samples);
+        /// Smooths the edges of a plane that were not smoothed on the way, and
+        /// hands out the last rows.
+        fn smooth<P: Pixel>(mut filter: Filter<P>, progress: Option<&mut Progress>) {
+            let Some(progress) = progress else {
+                return filter.run();
+            };
+            let height = filter.sequence.height as usize;
+            filter.smooth_rows(progress.smoothed..height);
+            if let Some(writer) = &mut progress.writer {
+                writer.publish(filter.canvas, filter.map, filter.notes, height);
+            }
+        }
         for (plane, map) in self.maps.iter().enumerate() {
             match &mut self.paint {
                 Paint::Bytes(canvas) => conceal(canvas, map, &self.sequence, part, plane, last),
                 Paint::Words(canvas) => conceal(canvas, map, &self.sequence, part, plane, last),
             }
-            /// Smooths the edges of a plane.
-            fn smooth<P: Pixel>(mut filter: Filter<P>) {
-                filter.run();
-            }
             let (sequence, notes) = (&*self.sequence, &self.notes[..]);
+            let progress = self.is_simple.then_some(&mut self.progress);
             match &mut self.paint {
-                Paint::Bytes(canvas) => smooth(Filter {
-                    sequence,
-                    canvas,
-                    map,
-                    notes,
-                    part,
-                    is_adaptive,
-                    plane,
-                }),
-                Paint::Words(canvas) => smooth(Filter {
-                    sequence,
-                    canvas,
-                    map,
-                    notes,
-                    part,
-                    is_adaptive,
-                    plane,
-                }),
+                Paint::Bytes(canvas) => smooth(
+                    Filter {
+                        sequence,
+                        canvas,
+                        map,
+                        notes,
+                        part,
+                        is_adaptive,
+                        plane,
+                    },
+                    progress,
+                ),
+                Paint::Words(canvas) => smooth(
+                    Filter {
+                        sequence,
+                        canvas,
+                        map,
+                        notes,
+                        part,
+                        is_adaptive,
+                        plane,
+                    },
+                    progress,
+                ),
             }
         }
     }
@@ -314,24 +421,17 @@ impl Open {
             Kind::B => self.maps.clone(),
             _ => Vec::new(),
         };
-        self.picture(samples, maps, self.notes.clone())
-    }
-
-    /// Makes a picture of the frame.
-    fn picture(&self, samples: Frame, maps: Vec<Map>, notes: Vec<SliceNote>) -> Picture {
-        Picture {
-            id: self.id,
+        self.picture(Whole {
             samples: Arc::new(samples),
             maps,
-            notes,
-            has_fields: self.header.part.is_field(),
-            is_adaptive: self.sequence.is_adaptive && !self.header.part.is_field(),
-        }
+            notes: self.notes.clone(),
+            rooms: None,
+        })
     }
 
     /// Finishes the frame. A field that is missing gets the samples of the other
     /// one.
-    pub fn close(mut self) -> Picture {
+    pub fn close(&mut self) -> Whole {
         /// Copies rows of one field to the other.
         fn double<P: Pixel>(canvas: &mut Canvas<P>, part: Part) {
             for (plane, stride) in canvas.planes.iter_mut().zip(canvas.strides) {
@@ -350,11 +450,7 @@ impl Open {
         let is_alone = part.is_field() && !self.is_second;
         let maps = std::mem::take(&mut self.maps);
         let notes = std::mem::take(&mut self.notes);
-        let empty = Paint::Bytes(Canvas {
-            planes: Default::default(),
-            strides: [0; 3],
-        });
-        let samples = match std::mem::replace(&mut self.paint, empty) {
+        let samples = match std::mem::replace(&mut self.paint, Paint::NONE) {
             Paint::Bytes(mut canvas) => {
                 if is_alone {
                     double(&mut canvas, part);
@@ -368,9 +464,57 @@ impl Open {
                 frame(canvas, &self.sequence, self.time)
             }
         };
-        self.picture(samples, maps, notes)
+        let samples = Arc::new(samples);
+        self.rooms.put_frame(&samples);
+        Whole {
+            samples,
+            maps,
+            notes,
+            rooms: Some(self.rooms.clone()),
+        }
+    }
+
+    /// Makes a picture of the finished frame.
+    pub fn picture(&self, whole: Whole) -> Picture {
+        Picture {
+            has_fields: self.header.part.is_field(),
+            is_adaptive: self.sequence.is_adaptive && !self.header.part.is_field(),
+            ..Picture::finished(self.id, whole)
+        }
+    }
+
+    /// Does all that is to be done for a frame whose slices were kept, and
+    /// returns what comes out and how the slices were. `writer` hands out rows
+    /// that are finished.
+    pub fn complete(mut self, writer: Option<Writer>, last: Option<&Picture>) -> (Whole, Outcome) {
+        self.decode_kept(writer);
+        self.finish(last);
+        (self.close(), self.outcome)
     }
 }
+
+/// How the slices of a picture were.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Outcome {
+    /// Whether one was not broken.
+    pub is_good: bool,
+    /// What was wrong with the first broken one.
+    pub error: Option<Broken>,
+}
+
+impl Outcome {
+    /// Adds a slice.
+    pub fn add(&mut self, result: Result<(), Broken>) {
+        match result {
+            Ok(()) => self.is_good = true,
+            Err(broken) => self.error = self.error.or(Some(broken)),
+        }
+    }
+}
+
+/// A slice, the pictures of both lists it refers to, and whether it counts for
+/// how its picture is.
+pub type KeptSlice = (Data, [Vec<Reference>; 2], bool);
 
 /// Fills macroblocks that were not decoded with samples of the last frame, or
 /// with gray.

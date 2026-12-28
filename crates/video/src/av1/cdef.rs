@@ -2,22 +2,23 @@
 
 use super::block::{Cell, Frame};
 use super::store::Picture;
-use super::threads;
+use super::{edge, threads};
+use crate::vp8::sample::has_wide;
 
 /// The width and height of the blocks that share strengths, with two more
 /// pixels on each side.
-const STRIDE: usize = 64 + 4;
+pub(super) const STRIDE: usize = 64 + 4;
 
 /// What stands for pixels that are not there. It differs from all others by
 /// so much that it does not count.
-const MISSING: i16 = 30000;
+pub(super) const MISSING: i16 = 30000;
 
 /// Pixels of a block with those around it.
-type Around = [i16; STRIDE * STRIDE];
+pub(super) type Around = [i16; STRIDE * STRIDE];
 
 /// How far the first and the second pixel in each of eight directions are
 /// away, as places in [`Around`].
-const DIRECTIONS: [[isize; 2]; 8] = {
+pub(super) const DIRECTIONS: [[isize; 2]; 8] = {
     const S: isize = STRIDE as isize;
     [
         [-S + 1, -2 * S + 2],
@@ -31,10 +32,9 @@ const DIRECTIONS: [[isize; 2]; 8] = {
     ]
 };
 
-/// Finds the direction of the edges in eight by eight pixels, given from a
-/// place on, and how clear it is.
-#[inline(always)]
-fn find_direction(own: &Around, start: usize, shift: u32) -> (usize, i32) {
+/// Returns the costs of all directions in eight by eight pixels, given from a
+/// place on.
+pub(super) fn costs(own: &Around, start: usize, shift: u32) -> [i32; 8] {
     let mut sums = [[0i32; 16]; 8];
     for y in 0..8 {
         let row: &[i16; 8] = own[start + y * STRIDE..]
@@ -70,6 +70,17 @@ fn find_direction(own: &Around, start: usize, shift: u32) -> (usize, i32) {
             costs[at] += (squares[at][near] + squares[at][10 - near]) * PARTS[2 * near + 2];
         }
     }
+    costs
+}
+
+/// Finds the direction of the edges in eight by eight pixels, given from a
+/// place on, and how clear it is.
+fn find_direction(own: &Around, start: usize, shift: u32) -> (usize, i32) {
+    let costs = if has_wide() {
+        unsafe { edge::costs(own, start, shift) }
+    } else {
+        costs(own, start, shift)
+    };
     let mut best = 0;
     for at in 1..8 {
         if costs[at] > costs[best] {
@@ -79,17 +90,43 @@ fn find_direction(own: &Around, start: usize, shift: u32) -> (usize, i32) {
     (best, (costs[best] - costs[(best + 4) & 7]) >> 10)
 }
 
+/// A direction, and how strongly pixels change along it: the largest change, by
+/// how many bits differences are divided and the weights of both pixels.
+pub(super) type Way = (usize, (i16, i16, [i16; 2]));
+
 /// How strongly a block is smoothed.
 #[derive(Clone, Copy, Debug)]
-struct Strength {
+pub(super) struct Strength {
     /// The strength along edges.
-    along: i32,
+    pub along: i32,
     /// The strength beside them.
-    beside: i32,
+    pub beside: i32,
     /// By how many bits large differences are divided.
-    damping: i32,
+    pub damping: i32,
     /// The direction of edges.
-    direction: usize,
+    pub direction: usize,
+}
+
+impl Strength {
+    /// Returns how pixels change along all directions that count.
+    pub fn ways(&self, depth: u32) -> [Way; 3] {
+        let weights = if self.along >> (depth - 8) & 1 == 0 {
+            [4, 2]
+        } else {
+            [3, 3]
+        };
+        let shift_of = |power: i32| {
+            let bits = power.checked_ilog2().unwrap_or_default() as i32;
+            (self.damping - bits).max(0) as i16
+        };
+        let along = (self.along as i16, shift_of(self.along), weights);
+        let beside = (self.beside as i16, shift_of(self.beside), [2, 1]);
+        [
+            (self.direction, along),
+            ((self.direction + 6) & 7, beside),
+            ((self.direction + 2) & 7, beside),
+        ]
+    }
 }
 
 /// Returns how much a pixel changes by a difference.
@@ -102,33 +139,14 @@ fn limited(difference: i16, strength: i16, shift: i16) -> i16 {
 
 /// Smooths a block whose rows have `W` pixels, `G` rows at once. The product of
 /// both is 16.
-#[inline(always)]
-fn smooth<const W: usize, const G: usize>(
+pub(super) fn smooth<const W: usize, const G: usize>(
     own: &Around,
     start: usize,
-    strength: &Strength,
-    depth: u32,
+    ways: &[Way; 3],
     rows: usize,
     out: &mut [u16],
     stride: usize,
 ) {
-    let weights = if strength.along >> (depth - 8) & 1 == 0 {
-        [4, 2]
-    } else {
-        [3, 3]
-    };
-    let shift_of = |power: i32| {
-        let bits = power.checked_ilog2().unwrap_or_default() as i32;
-        (strength.damping - bits).max(0) as i16
-    };
-    let direction = strength.direction;
-    let along = (strength.along as i16, shift_of(strength.along), weights);
-    let beside = (strength.beside as i16, shift_of(strength.beside), [2, 1]);
-    let ways = [
-        (direction, along),
-        ((direction + 6) & 7, beside),
-        ((direction + 2) & 7, beside),
-    ];
     let load = |start: isize| -> [i16; 16] {
         let mut all = [0; 16];
         for line in 0..G {
@@ -143,7 +161,7 @@ fn smooth<const W: usize, const G: usize>(
         let mut sum = [0i16; 16];
         let mut least = row;
         let mut most = row;
-        for (direction, (limit, shift, weights)) in ways {
+        for (direction, (limit, shift, weights)) in *ways {
             if limit == 0 {
                 continue;
             }
@@ -249,10 +267,7 @@ fn smooth_row(
                         if near.iter().all(|at| cells[*at].is(Cell::SKIP)) {
                             continue;
                         }
-                        *found = Some(crate::wide(
-                            #[inline(always)]
-                            || find_direction(around, start, scale),
-                        ));
+                        *found = Some(find_direction(around, start, scale));
                     }
                     let Some((direction, clarity)) = *found else {
                         continue;
@@ -284,18 +299,17 @@ fn smooth_row(
                     }
                     let to = ((y * 8) >> down) * *stride + place[0] + ((x * 8) >> across);
                     let out = &mut out[to..];
-                    let around = &*around;
-                    crate::wide(
-                        #[inline(always)]
-                        || {
-                            let (rows, stride) = (8 >> down, *stride);
-                            if across == 0 {
-                                smooth::<8, 2>(around, start, &strength, depth, rows, out, stride);
-                            } else {
-                                smooth::<4, 4>(around, start, &strength, depth, rows, out, stride);
-                            }
+                    let (ways, rows) = (strength.ways(depth), 8 >> down);
+                    match (has_wide(), across == 0) {
+                        (true, true) => unsafe {
+                            edge::smooth::<8>(around, start, &ways, rows, out, *stride);
                         },
-                    );
+                        (true, false) => unsafe {
+                            edge::smooth::<4>(around, start, &ways, rows, out, *stride);
+                        },
+                        (false, true) => smooth::<8, 2>(around, start, &ways, rows, out, *stride),
+                        (false, false) => smooth::<4, 4>(around, start, &ways, rows, out, *stride),
+                    }
                 }
             }
         }

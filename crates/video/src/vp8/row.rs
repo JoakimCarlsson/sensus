@@ -234,7 +234,7 @@ fn halves_of(row: usize, count: usize, at: [usize; 2], stride: usize) -> [usize;
     }
 }
 
-impl Row<u8> for Wide {
+impl<P: Stored> Row<P> for Wide {
     #[inline(always)]
     fn halves(first: i32, last: i32) -> Wide {
         unsafe {
@@ -304,21 +304,77 @@ impl Row<u8> for Wide {
     }
 
     #[inline(always)]
-    fn read(samples: &[u8], at: [usize; 2]) -> Wide {
+    fn read(samples: &[P], at: [usize; 2]) -> Wide {
+        P::read_wide(samples, at)
+    }
+
+    #[inline(always)]
+    fn write(self, samples: &mut [P], at: [usize; 2]) {
+        P::write_wide(self, samples, at);
+    }
+
+    #[inline(always)]
+    fn read_columns<const COUNT: usize>(
+        samples: &[P],
+        at: [usize; 2],
+        stride: usize,
+    ) -> [Wide; COUNT] {
+        P::read_wide_columns(samples, at, stride)
+    }
+
+    #[inline(always)]
+    fn write_columns<const COUNT: usize>(
+        own: [Wide; COUNT],
+        samples: &mut [P],
+        at: [usize; 2],
+        stride: usize,
+    ) {
+        P::write_wide_columns(own, samples, at, stride);
+    }
+}
+
+/// Samples that can be read into a [`Wide`] row, as [`Row`] describes it. Those of
+/// 16 bits must not use more than ten of them.
+pub(crate) trait Stored: Copy {
+    /// Reads two times eight samples.
+    fn read_wide(samples: &[Self], at: [usize; 2]) -> Wide;
+
+    /// Writes two times eight samples.
+    fn write_wide(own: Wide, samples: &mut [Self], at: [usize; 2]);
+
+    /// Reads two squares of eight rows as columns.
+    fn read_wide_columns<const COUNT: usize>(
+        samples: &[Self],
+        at: [usize; 2],
+        stride: usize,
+    ) -> [Wide; COUNT];
+
+    /// Writes two squares of eight rows from columns.
+    fn write_wide_columns<const COUNT: usize>(
+        own: [Wide; COUNT],
+        samples: &mut [Self],
+        at: [usize; 2],
+        stride: usize,
+    );
+}
+
+impl Stored for u8 {
+    #[inline(always)]
+    fn read_wide(samples: &[u8], at: [usize; 2]) -> Wide {
         let (first, last) = (eight(samples, at[0]), eight(samples, at[1]));
         Wide(unsafe { _mm256_cvtepu8_epi16(_mm_set_epi64x(last, first)) })
     }
 
     #[inline(always)]
-    fn write(self, samples: &mut [u8], at: [usize; 2]) {
-        let own = self.bytes();
+    fn write_wide(own: Wide, samples: &mut [u8], at: [usize; 2]) {
+        let own = own.bytes();
         let (first, last) = unsafe { (_mm_cvtsi128_si64(own), _mm_extract_epi64::<1>(own)) };
         samples[at[1]..at[1] + 8].copy_from_slice(&last.to_le_bytes());
         samples[at[0]..at[0] + 8].copy_from_slice(&first.to_le_bytes());
     }
 
     #[inline(always)]
-    fn read_columns<const COUNT: usize>(
+    fn read_wide_columns<const COUNT: usize>(
         samples: &[u8],
         at: [usize; 2],
         stride: usize,
@@ -336,7 +392,7 @@ impl Row<u8> for Wide {
     }
 
     #[inline(always)]
-    fn write_columns<const COUNT: usize>(
+    fn write_wide_columns<const COUNT: usize>(
         own: [Wide; COUNT],
         samples: &mut [u8],
         at: [usize; 2],
@@ -352,6 +408,76 @@ impl Row<u8> for Wide {
             let halves = unsafe { [_mm_cvtsi128_si64(own), _mm_extract_epi64::<1>(own)] };
             samples[first..first + 8].copy_from_slice(&halves[0].to_le_bytes());
             samples[last..last + 8].copy_from_slice(&halves[1].to_le_bytes());
+        }
+    }
+}
+
+/// Exchanges rows and columns in each half of eight registers.
+#[inline(always)]
+fn exchange(mut own: [__m256i; 8]) -> [__m256i; 8] {
+    for _ in 0..3 {
+        let old = own;
+        for at in 0..4 {
+            let (a, b) = (old[at], old[at + 4]);
+            unsafe {
+                own[at * 2] = _mm256_unpacklo_epi16(a, b);
+                own[at * 2 + 1] = _mm256_unpackhi_epi16(a, b);
+            }
+        }
+    }
+    own
+}
+
+impl Stored for u16 {
+    #[inline(always)]
+    fn read_wide(samples: &[u16], at: [usize; 2]) -> Wide {
+        let [first, last] = at.map(|at| &samples[at..at + 8]);
+        unsafe {
+            Wide(_mm256_set_m128i(
+                _mm_loadu_si128(last.as_ptr().cast()),
+                _mm_loadu_si128(first.as_ptr().cast()),
+            ))
+        }
+    }
+
+    #[inline(always)]
+    fn write_wide(own: Wide, samples: &mut [u16], at: [usize; 2]) {
+        let last = &mut samples[at[1]..at[1] + 8];
+        unsafe {
+            let own = _mm256_extracti128_si256::<1>(own.0);
+            _mm_storeu_si128(last.as_mut_ptr().cast(), own);
+        }
+        let first = &mut samples[at[0]..at[0] + 8];
+        unsafe { _mm_storeu_si128(first.as_mut_ptr().cast(), _mm256_castsi256_si128(own.0)) };
+    }
+
+    #[inline(always)]
+    fn read_wide_columns<const COUNT: usize>(
+        samples: &[u16],
+        at: [usize; 2],
+        stride: usize,
+    ) -> [Wide; COUNT] {
+        let mut out = [Row::<u16>::all(0); COUNT];
+        for (part, out) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let place = |row: usize| at.map(|at| at + part * 8 + row * stride);
+            let rows = std::array::from_fn(|row| u16::read_wide(samples, place(row)).0);
+            *out = exchange(rows).map(Wide);
+        }
+        out
+    }
+
+    #[inline(always)]
+    fn write_wide_columns<const COUNT: usize>(
+        own: [Wide; COUNT],
+        samples: &mut [u16],
+        at: [usize; 2],
+        stride: usize,
+    ) {
+        for (part, own) in own.as_chunks::<8>().0.iter().enumerate() {
+            for (row, own) in exchange(own.map(|own| own.0)).into_iter().enumerate() {
+                let place = at.map(|at| at + part * 8 + row * stride);
+                u16::write_wide(Wide(own), samples, place);
+            }
         }
     }
 }

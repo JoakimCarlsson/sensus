@@ -1,5 +1,7 @@
 //! The smoothing of edges between blocks.
 
+use std::ops::Range;
+
 use super::header::Part;
 use super::picture::{Macroblock, Map, Motion, Pixel, SliceNote, field_name};
 use super::sets::Sequence;
@@ -130,6 +132,16 @@ impl<'a, P: Pixel> Filter<'a, P> {
         }
         for y in rows {
             for x in 0..width {
+                self.smooth_block(x, y);
+            }
+        }
+    }
+
+    /// Smooths the edges of the macroblocks of some rows, of which those to the
+    /// left and above belong to them. The rows must be those of a frame.
+    pub fn smooth_rows(&mut self, rows: Range<usize>) {
+        for y in rows {
+            for x in 0..self.sequence.width as usize {
                 self.smooth_block(x, y);
             }
         }

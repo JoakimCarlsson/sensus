@@ -2,7 +2,8 @@
 
 use super::header::Weight;
 use super::picture::Pixel;
-use super::wide::{has_wide, wide};
+use super::strips::Strips;
+use super::wide::{fetch, has_wide, wide};
 
 /// A plane of a picture, or every other row of it.
 #[derive(Clone, Copy)]
@@ -15,6 +16,9 @@ pub struct View<'a, P> {
     pub width: usize,
     /// How many rows there are.
     pub height: usize,
+    /// The strips of a picture that is still decoded, which are read instead of
+    /// the samples, and the number of the plane.
+    pub strips: Option<(&'a Strips, usize)>,
 }
 
 impl<'a, P: Pixel> View<'a, P> {
@@ -29,6 +33,7 @@ impl<'a, P: Pixel> View<'a, P> {
             stride: self.stride * 2,
             width: self.width,
             height: self.height / 2,
+            ..self
         }
     }
 
@@ -50,17 +55,39 @@ impl<'a, P: Pixel> View<'a, P> {
             && y >= 0
             && x as usize + size.0.max(READ) <= self.width
             && y as usize + size.1 <= self.height;
-        if is_inside {
-            return (
-                &self.samples[y as usize * self.stride + x as usize..],
-                self.stride,
-            );
+        if is_inside && let Some((samples, first)) = self.samples_from(y as usize) {
+            let place = (y as usize - first) * self.stride + x as usize;
+            return (&samples[place..], self.stride);
         }
         self.repeat_edges(x, y, size, room);
         (&room[..], ROOM)
     }
 
-    /// Copies samples from a place on that is not all within the plane.
+    /// Returns the samples from a row on, or from one before it, and which row
+    /// they start with.
+    #[inline(always)]
+    fn samples_from(&self, y: usize) -> Option<(&'a [P], usize)> {
+        match self.strips {
+            None => Some((self.samples, 0)),
+            Some((strips, plane)) => strips.samples(plane, y),
+        }
+    }
+
+    /// Asks for some samples of four rows to be brought near, if they are
+    /// there.
+    #[inline(always)]
+    pub fn fetch(&self, at: usize, step: usize) {
+        let Some((strips, plane)) = self.strips else {
+            return fetch(self.samples, at, step);
+        };
+        let found = strips.samples_now(plane, at / self.stride.max(1));
+        if let Some((samples, first)) = found {
+            fetch::<P>(samples, at - first * self.stride, step);
+        }
+    }
+
+    /// Copies samples from a place on that is not all within the plane. They are
+    /// 0 if the picture is broken.
     #[inline(never)]
     fn repeat_edges(&self, x: i32, y: i32, size: (usize, usize), room: &mut Room<P>) {
         let last = self.width as i32 - 1;
@@ -71,9 +98,14 @@ impl<'a, P: Pixel> View<'a, P> {
             .take(size.1)
             .enumerate()
         {
-            let row = (y + down as i32).clamp(0, self.height as i32 - 1) as usize * self.stride;
-            let row = &self.samples[row..row + self.width];
+            let row = (y + down as i32).clamp(0, self.height as i32 - 1) as usize;
             let out = &mut out[..size.0];
+            let Some((samples, first)) = self.samples_from(row) else {
+                out.fill(P::default());
+                continue;
+            };
+            let row = (row - first) * self.stride;
+            let row = &samples[row..row + self.width];
             let before = (-x).clamp(0, size.0 as i32) as usize;
             let inside = (last + 1 - x).clamp(before as i32, size.0 as i32) as usize;
             out[..before].fill(row[0]);
@@ -83,6 +115,12 @@ impl<'a, P: Pixel> View<'a, P> {
             }
             out[inside..].fill(row[last as usize]);
         }
+    }
+
+    /// Returns whether there are no samples.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty() && self.strips.is_none()
     }
 }
 

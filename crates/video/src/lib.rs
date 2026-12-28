@@ -2,6 +2,7 @@
 
 pub mod av1;
 mod color;
+mod crew;
 pub mod encode;
 pub mod h264;
 mod light;
@@ -119,6 +120,30 @@ pub trait Decode: Send {
     /// that a part of a picture or all of it is made up.
     fn was_damaged(&self) -> bool {
         false
+    }
+
+    /// Lets the decoder begin with up to so many packets before the first of them
+    /// is done; without this it is none. Pictures then come out up to that many
+    /// packets later, and so do errors: a call of [`Decode::decode`] fails when
+    /// the last packet that is no longer behind is broken.
+    fn work_ahead(&mut self, packets: usize) {
+        let _ = packets;
+    }
+
+    /// Waits for the first packet that is behind, if there is one, and adds its
+    /// pictures that are ready.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the packet is broken.
+    fn settle(&mut self, out: &mut Vec<Arc<Frame>>) -> Result<(), Broken> {
+        let _ = out;
+        Ok(())
+    }
+
+    /// Returns how many packets were given to the decoder but are not done.
+    fn behind(&self) -> usize {
+        0
     }
 
     /// Adds the pictures that still wait for others.

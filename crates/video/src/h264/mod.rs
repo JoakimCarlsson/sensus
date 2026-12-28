@@ -14,21 +14,25 @@ mod motion;
 mod picture;
 mod sets;
 mod slice;
+mod strips;
 mod tables;
 mod transform;
 mod wide;
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 use bits::{Bits, unescape};
-use buffer::{Buffer, Kept};
+use buffer::{Buffer, Kept, Shown};
 use clock::Clock;
-use frame::Open;
+use frame::{Open, Outcome};
 use header::{Header, Kind, Part, set_number};
-use picture::{Picture, order_of};
+use picture::{Picture, Rooms, Whole, order_of};
 use sets::{Scales, Sequence, Set};
 use slice::Data;
+use strips::Strips;
 
+use crate::crew::{Crew, Later, Promise};
 use crate::{Broken, Decode, Frame};
 
 /// How pictures are coded, and what follows from that for a sequence.
@@ -39,7 +43,22 @@ struct Known {
     scales: Option<(Arc<Sequence>, Arc<Scales>)>,
 }
 
+/// How many packets wait at most. More would be faster, but each takes much
+/// memory.
+const MOST_WAITING: usize = 2;
+/// How many pictures are decoded at once at most.
+const MOST_THREADS: usize = MOST_WAITING + 1;
+/// How many pictures wait to be decoded at most.
+const MOST_JOBS: usize = 8;
+/// Pictures of more macroblocks are decoded one after the other, since several
+/// at once take too much memory.
+const LARGE: u32 = 4096 * 2304 / 256;
+
 /// Decodes H.264.
+///
+/// What is kept and shown follows from the headers alone, so that whole frames
+/// can be decoded beside each other. Where one refers to another it waits for the
+/// rows it needs.
 pub struct Decoder {
     /// How many bytes tell the length of a NAL unit, or 0 if start codes stand
     /// between them.
@@ -71,8 +90,16 @@ pub struct Decoder {
     start: Option<i32>,
     /// The number of the next frame.
     next: u32,
-    /// Frames whose memory can be used again once nobody has them any more.
-    frames: Vec<Arc<Frame>>,
+    /// Memory that is used again.
+    rooms: Arc<Rooms>,
+    /// How many packets may wait.
+    ahead: usize,
+    /// The threads that decode pictures, if packets may wait.
+    crew: Option<Crew>,
+    /// The packets whose pictures were not handed out.
+    waiting: VecDeque<Waiting>,
+    /// How the last pictures are.
+    jobs: VecDeque<Arc<Later<Outcome>>>,
 }
 
 /// Says that a parameter set is missing.
@@ -101,7 +128,11 @@ impl Decoder {
             is_damaged: false,
             start: None,
             next: 0,
-            frames: Vec::new(),
+            rooms: Arc::new(Rooms::new()),
+            ahead: 0,
+            crew: None,
+            waiting: VecDeque::new(),
+            jobs: VecDeque::new(),
         };
         if setup.is_empty() {
             return Ok(decoder);
@@ -172,12 +203,7 @@ impl Decoder {
     /// # Errors
     ///
     /// Fails when it is broken.
-    fn read_unit(
-        &mut self,
-        unit: &[u8],
-        time: i64,
-        out: &mut Vec<Arc<Frame>>,
-    ) -> Result<bool, Broken> {
+    fn read_unit(&mut self, unit: &[u8], time: i64, out: &mut Vec<Shown>) -> Result<bool, Broken> {
         let Some((&first, rest)) = unit.split_first() else {
             return Ok(false);
         };
@@ -189,8 +215,7 @@ impl Decoder {
             1 | 2 | 5 => {
                 let mut data = Vec::new();
                 unescape(rest, &mut data);
-                self.read_slice(kind, first >> 5 & 3, data, time, out)?;
-                return Ok(true);
+                return self.read_slice(kind, first >> 5 & 3, data, time, out);
             }
             3 | 4 => {
                 let mut data = Vec::new();
@@ -211,7 +236,8 @@ impl Decoder {
         Ok(false)
     }
 
-    /// Decodes a slice, or its first part.
+    /// Decodes a slice, or its first part. Returns whether it is known to be
+    /// fine, which it is not yet if it was kept.
     ///
     /// # Errors
     ///
@@ -222,8 +248,8 @@ impl Decoder {
         reference: u8,
         data: Vec<u8>,
         time: i64,
-        out: &mut Vec<Arc<Frame>>,
-    ) -> Result<(), Broken> {
+        out: &mut Vec<Shown>,
+    ) -> Result<bool, Broken> {
         let mut bits = Bits::new(&data);
         let known = self.sets[set_number(&bits)?].as_mut().ok_or(NO_SET)?;
         let set = known.set.clone();
@@ -244,7 +270,7 @@ impl Decoder {
                 .is_some_and(|open| open.header.is_same_picture(&header));
         if !is_same {
             if header.redundancy > 0 {
-                return Ok(());
+                return Ok(true);
             }
             self.finish(out);
             self.start(&header, sequence, time, out)?;
@@ -267,9 +293,9 @@ impl Decoder {
         };
         if unit == 2 {
             self.parts = Some((data, number));
-            return Ok(());
+            return Ok(true);
         }
-        self.decode_slice(&data)
+        self.decode_slice(data, true)
     }
 
     /// Adds the second or third part of a slice.
@@ -299,18 +325,20 @@ impl Decoder {
     /// concealed.
     fn decode_parts(&mut self) {
         if let Some((data, _)) = self.parts.take() {
-            let _ = self.decode_slice(&data);
+            let _ = self.decode_slice(data, false);
         }
     }
 
-    /// Decodes a slice of the picture that is open.
+    /// Decodes a slice of the picture that is open, or keeps it until all are
+    /// there. Then `is_counted` tells whether it matters if it is broken. Returns
+    /// whether it was decoded.
     ///
     /// # Errors
     ///
     /// Fails when it is broken.
-    fn decode_slice(&mut self, data: &Data) -> Result<(), Broken> {
+    fn decode_slice(&mut self, data: Data, is_counted: bool) -> Result<bool, Broken> {
         let Some(open) = &mut self.open else {
-            return Ok(());
+            return Ok(true);
         };
         let header = &data.header;
         let is_inter = header.kind.is_inter();
@@ -330,7 +358,11 @@ impl Decoder {
                 .buffer
                 .lists(header, sequence, order_of(open.order, header.part), lost);
         }
-        open.decode(data, &lists)
+        if open.keeps_slices() {
+            open.keep((data, lists, is_counted));
+            return Ok(false);
+        }
+        open.decode(&data, &lists).map(|()| true)
     }
 
     /// Starts a picture.
@@ -343,7 +375,7 @@ impl Decoder {
         header: &Header,
         sequence: Arc<Sequence>,
         time: i64,
-        out: &mut Vec<Arc<Frame>>,
+        out: &mut Vec<Shown>,
     ) -> Result<(), Broken> {
         let is_recovery = std::mem::take(&mut self.is_recovery);
         if let Some(open) = &mut self.open {
@@ -368,7 +400,7 @@ impl Decoder {
         }
         if !is_alike {
             self.buffer = Buffer::default();
-            self.frames.clear();
+            self.rooms.clear();
             self.is_started = false;
         }
         self.sequence = Some(sequence.clone());
@@ -387,8 +419,8 @@ impl Decoder {
         }
         self.is_started = true;
         let id = self.take_id();
-        let spare = self.take_spare();
-        self.open = Some(Open::new(id, header, sequence, order, time, spare));
+        let rooms = self.rooms.clone();
+        self.open = Some(Open::new(id, header, sequence, order, time, rooms));
         self.is_running = true;
         Ok(())
     }
@@ -399,28 +431,8 @@ impl Decoder {
         self.next
     }
 
-    /// Returns memory that can be used again.
-    fn take_spare(&mut self) -> (Option<Frame>, Vec<picture::Map>) {
-        let mut maps = Vec::new();
-        for picture in self.buffer.spare.drain(..) {
-            if let Ok(picture) = Arc::try_unwrap(picture) {
-                maps = picture.maps;
-                self.frames.push(picture.samples);
-            }
-        }
-        let free = self
-            .frames
-            .iter_mut()
-            .position(|frame| Arc::get_mut(frame).is_some());
-        let frame = free.and_then(|at| Arc::into_inner(self.frames.swap_remove(at)));
-        if self.frames.len() > 8 {
-            self.frames.remove(0);
-        }
-        (frame, maps)
-    }
-
     /// Fills in frames whose numbers were left out before a picture.
-    fn fill_gap(&mut self, header: &Header, sequence: &Arc<Sequence>, out: &mut Vec<Arc<Frame>>) {
+    fn fill_gap(&mut self, header: &Header, sequence: &Arc<Sequence>, out: &mut Vec<Shown>) {
         let count = 1u32 << sequence.frame_bits;
         let last = self.clock.reference;
         if header.number == last {
@@ -437,19 +449,19 @@ impl Decoder {
                 .kept
                 .iter()
                 .rev()
-                .find_map(|kept| kept.picture.as_ref());
+                .find_map(|kept| kept.picture.as_ref())
+                .and_then(|last| last.whole.wait());
             let samples = match last {
                 Some(last) => last.samples.clone(),
-                None => Picture::gray(sequence).samples,
+                None => Picture::gray_frame(sequence),
             };
-            let picture = Picture {
-                id: self.take_id(),
+            let whole = Whole {
                 samples,
                 maps: Vec::new(),
                 notes: Vec::new(),
-                has_fields: false,
-                is_adaptive: false,
+                rooms: None,
             };
+            let picture = Picture::finished(self.take_id(), whole);
             self.buffer.kept.push(Kept {
                 picture: Some(Arc::new(picture)),
                 sequence: sequence.clone(),
@@ -466,38 +478,42 @@ impl Decoder {
     }
 
     /// Finishes the picture that is decoded: a frame or a field.
-    fn finish(&mut self, out: &mut Vec<Arc<Frame>>) {
+    fn finish(&mut self, out: &mut Vec<Shown>) {
         self.decode_parts();
         if !std::mem::take(&mut self.is_running) {
             return;
         }
-        let Some(open) = &mut self.open else {
+        let Some(mut open) = self.open.take() else {
             return;
         };
-        let last = self
-            .buffer
-            .kept
-            .iter()
-            .rev()
-            .find_map(|kept| kept.picture.as_ref());
-        open.finish(last.map(|picture| &*picture.samples));
-        let header = &open.header;
-        let fields = header.part.fields();
-        let mut keeping = buffer::Keeping::default();
-        if header.is_referred {
-            keeping = self.buffer.mark(header, &open.sequence, open.is_second);
+        let kept = self.buffer.kept.iter().rev();
+        let last = kept
+            .filter_map(|kept| kept.picture.as_ref())
+            .next()
+            .cloned();
+        if !open.keeps_slices() {
+            open.finish(last.as_deref());
         }
-        if header.is_reset() {
+        let part = open.header.part;
+        let mut keeping = buffer::Keeping::default();
+        if open.header.is_referred {
+            keeping = self
+                .buffer
+                .mark(&open.header, &open.sequence, open.is_second);
+        }
+        let mut order = open.order;
+        let mut number = open.header.number;
+        if open.header.is_reset() {
             self.buffer.show_all(out);
-            open.order = self.clock.reset(open.order, header.part);
-            open.header.number = 0;
+            order = self.clock.reset(order, part);
+            number = 0;
         }
         if !open.is_second {
             self.buffer.kept.push(Kept {
                 picture: None,
                 sequence: open.sequence.clone(),
-                number: open.header.number,
-                order: open.order,
+                number,
+                order,
                 short: 0,
                 long: 0,
                 long_number: 0,
@@ -506,38 +522,91 @@ impl Decoder {
             });
         }
         if let Some(kept) = self.buffer.kept.last_mut() {
-            kept.order = open.order;
+            kept.order = order;
             if keeping.is_short {
-                kept.short |= fields;
+                kept.short |= part.fields();
             }
             if let Some(number) = keeping.long {
-                kept.long |= fields;
+                kept.long |= part.fields();
                 kept.long_number = number;
             }
         }
-        if fields == 3 || open.is_second {
+        if open.keeps_slices() {
+            let sequence = open.sequence.clone();
+            let picture = self.decode_beside(open, last);
+            if let Some(kept) = self.buffer.kept.last_mut() {
+                kept.picture = Some(picture);
+            }
+            self.buffer.show_ready(&sequence, out);
+            return;
+        }
+        (open.order, open.header.number) = (order, number);
+        let is_whole = part == Part::Frame || open.is_second;
+        self.open = Some(open);
+        if is_whole {
             self.close(out);
         }
     }
 
+    /// Lets the crew decode a frame whose slices were kept, or decodes it now if
+    /// there is none or the frame is so large that several at once take too much
+    /// memory. `last` is the frame before.
+    fn decode_beside(&mut self, open: Open, last: Option<Arc<Picture>>) -> Arc<Picture> {
+        let size = open.sequence.width * open.sequence.height;
+        let crew = self.crew.as_ref().filter(|_| size <= LARGE);
+        let is_needed = crew.is_some() && open.header.is_referred;
+        let (writer, strips) = is_needed.then(|| Strips::new(&open.sequence)).unzip();
+        let (promise, whole) = Promise::new();
+        let picture = Arc::new(Picture {
+            id: open.id,
+            whole,
+            strips: Mutex::new(strips),
+            has_fields: false,
+            is_adaptive: false,
+        });
+        let (told, outcome) = Promise::new();
+        let own = picture.clone();
+        let job = move || {
+            let (whole, outcome) = open.complete(writer, last.as_deref());
+            promise.keep(whole);
+            own.drop_strips();
+            told.keep(outcome);
+        };
+        while self.jobs.len() >= if crew.is_some() { MOST_JOBS } else { 1 } {
+            self.jobs.pop_front().map(|job| job.wait().is_some());
+        }
+        match crew {
+            Some(crew) => crew.add(job),
+            None => job(),
+        }
+        self.jobs.push_back(outcome.clone());
+        if let Some(last) = self.waiting.back_mut() {
+            last.jobs.push(outcome);
+        }
+        picture
+    }
+
     /// Finishes the frame that is decoded, and shows those that are ready.
-    fn close(&mut self, out: &mut Vec<Arc<Frame>>) {
-        let Some(open) = self.open.take() else {
+    fn close(&mut self, out: &mut Vec<Shown>) {
+        let Some(mut open) = self.open.take() else {
             return;
         };
-        let sequence = open.sequence.clone();
-        if let Some(kept) = self.buffer.kept.last_mut() {
-            kept.picture = Some(Arc::new(open.close()));
+        let whole = open.close();
+        if let Some(last) = self.waiting.back_mut() {
+            let (promise, outcome) = Promise::new();
+            promise.keep(open.outcome);
+            last.jobs.push(outcome);
         }
-        self.buffer.show_ready(&sequence, out);
+        if let Some(kept) = self.buffer.kept.last_mut() {
+            kept.picture = Some(Arc::new(open.picture(whole)));
+        }
+        self.buffer.show_ready(&open.sequence, out);
     }
-}
 
-impl Decode for Decoder {
-    fn decode(&mut self, data: &[u8], time: i64, out: &mut Vec<Arc<Frame>>) -> Result<(), Broken> {
-        let mut error = None;
-        let mut has_picture = false;
-        let mut is_damaged = false;
+    /// Starts to decode a packet, and adds it to those that wait.
+    fn submit(&mut self, data: &[u8], time: i64) {
+        self.waiting.push_back(Waiting::default());
+        let mut own = Waiting::default();
         let mut rest = data;
         while !rest.is_empty() {
             let next = match self.length {
@@ -545,22 +614,96 @@ impl Decode for Decoder {
                 length => take_unit(rest, length),
             };
             let Some((unit, behind)) = next else {
-                error = error.or(Some(Broken("a packet is cut off")));
+                own.outcome.add(Err(Broken("a packet is cut off")));
                 break;
             };
             rest = behind;
-            is_damaged |= unit.first().is_some_and(|head| head & 0x80 != 0);
-            match self.read_unit(unit, time, out) {
-                Ok(is_picture) => has_picture |= is_picture,
-                Err(broken) => error = error.or(Some(broken)),
+            own.is_damaged |= unit.first().is_some_and(|head| head & 0x80 != 0);
+            match self.read_unit(unit, time, &mut own.shown) {
+                Ok(is_picture) => own.outcome.is_good |= is_picture,
+                Err(broken) => own.outcome.add(Err(broken)),
             }
         }
-        self.finish(out);
-        self.is_damaged = is_damaged || error.is_some();
-        match error {
-            Some(error) if !has_picture => Err(error),
+        self.finish(&mut own.shown);
+        if let Some(last) = self.waiting.back_mut() {
+            own.jobs = std::mem::take(&mut last.jobs);
+            *last = own;
+        }
+    }
+
+    /// Waits for the first packet and hands out what is shown then.
+    ///
+    /// # Errors
+    ///
+    /// Fails when nothing of a picture in the packet could be decoded.
+    fn settle_first(&mut self, out: &mut Vec<Arc<Frame>>) -> Result<(), Broken> {
+        let Some(own) = self.waiting.pop_front() else {
+            return Ok(());
+        };
+        let mut outcome = own.outcome;
+        for job in &own.jobs {
+            let done = job.wait().copied().unwrap_or_default();
+            outcome.is_good |= done.is_good;
+            outcome.error = outcome.error.or(done.error);
+        }
+        out.extend(own.shown.iter().filter_map(Shown::frame));
+        self.is_damaged = own.is_damaged || outcome.error.is_some();
+        match outcome.error {
+            Some(error) if !outcome.is_good => Err(error),
             _ => Ok(()),
         }
+    }
+}
+
+/// A packet whose pictures are being decoded.
+#[derive(Default)]
+struct Waiting {
+    /// How those of its slices are that do not belong to a job.
+    outcome: Outcome,
+    /// Whether it is said to be damaged.
+    is_damaged: bool,
+    /// How the pictures are that are decoded elsewhere.
+    jobs: Vec<Arc<Later<Outcome>>>,
+    /// What is shown after it.
+    shown: Vec<Shown>,
+}
+
+impl Waiting {
+    /// Reports whether nobody has to wait for it.
+    fn is_settled(&self) -> bool {
+        self.jobs.iter().all(|job| job.is_settled())
+            && self.shown.iter().all(|own| own.picture.whole.is_settled())
+    }
+}
+
+impl Decode for Decoder {
+    fn decode(&mut self, data: &[u8], time: i64, out: &mut Vec<Arc<Frame>>) -> Result<(), Broken> {
+        self.submit(data, time);
+        while let Some(first) = self.waiting.front() {
+            if self.waiting.len() <= self.ahead && !first.is_settled() {
+                break;
+            }
+            self.settle_first(out)?;
+        }
+        Ok(())
+    }
+
+    fn work_ahead(&mut self, packets: usize) {
+        self.ahead = packets.min(MOST_WAITING);
+        if packets == 0 {
+            self.crew = None;
+        } else if self.crew.is_none() {
+            let most = std::thread::available_parallelism().map_or(1, usize::from);
+            self.crew = Some(Crew::new(most.min(MOST_THREADS)));
+        }
+    }
+
+    fn settle(&mut self, out: &mut Vec<Arc<Frame>>) -> Result<(), Broken> {
+        self.settle_first(out)
+    }
+
+    fn behind(&self) -> usize {
+        self.waiting.len()
     }
 
     fn was_damaged(&self) -> bool {
@@ -568,9 +711,14 @@ impl Decode for Decoder {
     }
 
     fn flush(&mut self, out: &mut Vec<Arc<Frame>>) {
-        self.finish(out);
-        self.close(out);
-        self.buffer.show_all(out);
+        let mut shown = Vec::new();
+        self.finish(&mut shown);
+        self.close(&mut shown);
+        self.buffer.show_all(&mut shown);
+        while !self.waiting.is_empty() {
+            let _ = self.settle_first(out);
+        }
+        out.extend(shown.iter().filter_map(Shown::frame));
     }
 
     fn reset(&mut self) {
@@ -582,6 +730,10 @@ impl Decode for Decoder {
         self.is_started = false;
         self.is_recovery = false;
         self.start = None;
+        self.waiting.clear();
+        if let Some(crew) = &self.crew {
+            crew.clear();
+        }
     }
 }
 

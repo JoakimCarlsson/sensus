@@ -1,12 +1,18 @@
 //! Slices: which macroblocks they have, and what is around these.
 
+use std::sync::Arc;
+
 use super::bits::Bits;
 use super::cabac::{Block, Cabac, States, first_states};
+use super::filter::Filter;
 use super::header::{Header, Part, Weight};
 use super::inter::{Room, Tile, View};
 use super::intra::Around;
-use super::picture::{Coding, Macroblock, Map, Motion, Picture, Pixel, Reference, field_bits};
+use super::picture::{
+    Coding, Macroblock, Map, Motion, Picture, Pixel, Reference, SliceNote, Whole, field_bits,
+};
 use super::sets::{Groups, Scales, Sequence, Set};
+use super::strips::{Strips, Writer};
 use super::tables::COLOR_QUANTIZER;
 use crate::Broken;
 
@@ -53,6 +59,10 @@ pub struct Source<'a, P> {
     pub planes: [View<'a, P>; 3],
     /// What is known about it.
     pub picture: &'a Picture,
+    /// What is known about it once it is finished.
+    pub whole: Option<&'a Whole>,
+    /// Its finished rows, if it is not.
+    pub strips: Option<&'a Strips>,
     /// When its fields are shown.
     pub order: [i32; 2],
     /// Which part of its frame it is.
@@ -64,14 +74,24 @@ pub struct Source<'a, P> {
 }
 
 impl<'a, P: Pixel> Source<'a, P> {
-    /// Makes a picture ready to be read. `sizes` are those of the planes of
-    /// frames.
-    pub fn new(reference: &'a Reference, sizes: [(usize, usize); 3]) -> Source<'a, P> {
+    /// Makes a picture ready to be read, from its strips if it is still decoded.
+    /// `sizes` are those of the planes of frames.
+    pub fn new(
+        reference: &'a Reference,
+        strips: Option<&'a Strips>,
+        sizes: [(usize, usize); 3],
+    ) -> Source<'a, P> {
         let picture = &*reference.picture;
+        let whole = match strips {
+            None => picture.whole.wait(),
+            Some(_) => None,
+        };
         let planes = std::array::from_fn(|at| {
             let (width, height) = sizes[at];
-            let (samples, stride) = match picture.samples.planes.get(at) {
+            let plane = whole.and_then(|whole| whole.samples.planes.get(at));
+            let (samples, stride) = match plane {
                 Some(plane) => (P::view(&plane.samples), plane.stride),
+                None if strips.is_some() => (&[][..], width),
                 None => (&[][..], 0),
             };
             let whole = View {
@@ -79,6 +99,7 @@ impl<'a, P: Pixel> Source<'a, P> {
                 stride,
                 width,
                 height,
+                strips: strips.filter(|_| width > 0).map(|strips| (strips, at)),
             };
             match reference.part {
                 Part::Frame => whole,
@@ -88,12 +109,25 @@ impl<'a, P: Pixel> Source<'a, P> {
         Source {
             planes,
             picture,
+            whole,
+            strips,
             order: reference.order,
             part: reference.part,
             is_long: reference.is_long,
             name: reference.name(),
         }
     }
+}
+
+/// Which rows of macroblocks of a picture are finished.
+#[derive(Default)]
+pub struct Progress {
+    /// How many are decoded without a gap.
+    decoded: usize,
+    /// How many of them are smoothed.
+    pub smoothed: usize,
+    /// Hands them out, if somebody may need them.
+    pub writer: Option<Writer>,
 }
 
 /// The data of a slice.
@@ -153,6 +187,10 @@ pub struct Slice<'a, P: Pixel> {
     pub map: &'a mut Map,
     /// The slice's number in the picture, from 1 on.
     pub number: u16,
+    /// What must be known about all slices so far.
+    pub notes: &'a [SliceNote],
+    /// Which rows are finished, if they are smoothed on the way.
+    pub progress: Option<&'a mut Progress>,
     /// Which macroblocks belong to which group.
     pub groups: Option<Vec<u8>>,
     /// Whether pairs of macroblocks choose between frame and field.
@@ -206,23 +244,31 @@ pub struct Slice<'a, P: Pixel> {
 }
 
 impl<'a, P: Pixel> Slice<'a, P> {
-    /// Makes a slice ready to be decoded.
+    /// Makes a slice ready to be decoded. `notes` are those of all slices of the
+    /// picture up to this one, and `strips` those of the pictures of both lists
+    /// that are still decoded.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         data: &'a Data,
         lists: &'a [Vec<Reference>; 2],
+        strips: &'a [Option<Arc<Strips>>],
         sequence: &'a Sequence,
         order: [i32; 2],
-        number: u16,
+        notes: &'a [SliceNote],
         canvas: &'a mut Canvas<P>,
         map: &'a mut Map,
+        progress: Option<&'a mut Progress>,
     ) -> Slice<'a, P> {
+        let number = notes.len() as u16;
         let header = &data.header;
         let width = sequence.width as usize;
         let height = sequence.height as usize;
         let sizes = [0, 1, 2].map(|plane: usize| sequence.plane_size(plane));
+        let mut strips = strips.iter();
         let lists = lists.each_ref().map(|list| -> Vec<Source<P>> {
-            list.iter()
-                .map(|reference| Source::new(reference, sizes))
+            let strips = strips.by_ref();
+            let both = list.iter().zip(strips);
+            both.map(|(reference, strips)| Source::new(reference, strips.as_deref(), sizes))
                 .collect()
         });
         let is_field = header.part.is_field();
@@ -246,6 +292,8 @@ impl<'a, P: Pixel> Slice<'a, P> {
             order,
             canvas,
             map,
+            notes,
+            progress,
             number,
             groups: groups_of(&data.set.groups, sequence, header),
             is_adaptive: sequence.is_adaptive && !is_field,
@@ -302,6 +350,48 @@ impl<'a, P: Pixel> Slice<'a, P> {
         self.decode_plain(first)
     }
 
+    /// Smooths and hands out the rows that are finished, if the macroblock ends
+    /// one. A row is smoothed when the one below it is decoded, since that is
+    /// predicted from samples that are not smoothed.
+    #[inline(always)]
+    fn follow_rows(&mut self) {
+        if self.x + 1 == self.width && self.progress.is_some() {
+            self.smooth_rows();
+        }
+    }
+
+    /// Smooths and hands out the rows that are finished.
+    fn smooth_rows(&mut self) {
+        let Some(progress) = &mut self.progress else {
+            return;
+        };
+        let height = self.count / self.width;
+        let rows = self.map.blocks.chunks_exact(self.width);
+        let is_full = |row: &&[Macroblock]| row.iter().all(|block| block.slice != 0);
+        progress.decoded += rows.skip(progress.decoded).take_while(is_full).count();
+        let end = match progress.decoded {
+            decoded if decoded >= height => height,
+            decoded => decoded.saturating_sub(1),
+        };
+        let start = std::mem::replace(&mut progress.smoothed, end);
+        if start == end {
+            return;
+        }
+        let mut filter = Filter {
+            sequence: self.sequence,
+            canvas: self.canvas,
+            map: self.map,
+            notes: self.notes,
+            part: Part::Frame,
+            is_adaptive: false,
+            plane: 0,
+        };
+        filter.smooth_rows(start..end);
+        if let Some(writer) = &mut progress.writer {
+            writer.publish(self.canvas, self.map, self.notes, end);
+        }
+    }
+
     /// Decodes macroblocks from a number on whose codes are arithmetic.
     ///
     /// # Errors
@@ -348,6 +438,7 @@ impl<'a, P: Pixel> Slice<'a, P> {
             if self.cabac.is_over() {
                 return Err(Broken("a slice is cut off"));
             }
+            self.follow_rows();
             match self.after(number) {
                 Some(next) => number = next,
                 None => return Ok(()),
@@ -404,6 +495,7 @@ impl<'a, P: Pixel> Slice<'a, P> {
                     return Ok(());
                 }
             }
+            self.follow_rows();
             match self.after(number) {
                 Some(next) => number = next,
                 None => return Ok(()),

@@ -6,6 +6,7 @@ use super::header::{ALTERNATE, ALTERNATE_2, BACKWARD, GOLDEN, Header, LAST, Sequ
 use super::inter::Warp;
 use super::shape::Shape;
 use super::store::{Motion, Stored};
+use crate::Broken;
 
 /// The largest distance of frames that counts.
 const FARTHEST: i32 = 31;
@@ -101,7 +102,15 @@ pub(super) struct Field {
 
 impl Field {
     /// Collects the motion of the references of a frame.
-    pub fn new(sequence: &Sequence, header: &Header, references: [&Stored; 7]) -> Field {
+    ///
+    /// # Errors
+    ///
+    /// Fails when a reference is broken.
+    pub fn new(
+        sequence: &Sequence,
+        header: &Header,
+        references: [&Stored; 7],
+    ) -> Result<Field, Broken> {
         let columns = header.size.columns() / 2;
         let rows = header.size.rows() / 2;
         let mut own = Field {
@@ -111,24 +120,28 @@ impl Field {
         let is_later = |at: usize| sequence.distance(header.orders[at], header.order) > 0;
         let mut add = |at: usize, sign| own.add(sequence, header, at, references[at - 1], sign);
         if references[0].orders[ALTERNATE] != header.orders[GOLDEN] {
-            add(LAST, -1);
+            add(LAST, -1)?;
         }
         let mut left = 1;
         for at in [BACKWARD, ALTERNATE_2] {
-            if is_later(at) && add(at, 1) {
+            if is_later(at) && add(at, 1)? {
                 left -= 1;
             }
         }
-        if left >= 0 && is_later(ALTERNATE) && add(ALTERNATE, 1) {
+        if left >= 0 && is_later(ALTERNATE) && add(ALTERNATE, 1)? {
             left -= 1;
         }
         if left >= 0 {
-            add(LAST + 1, -1);
+            add(LAST + 1, -1)?;
         }
-        own
+        Ok(own)
     }
 
     /// Adds the motion of a reference. Reports whether it has some.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the reference is broken.
     fn add(
         &mut self,
         sequence: &Sequence,
@@ -136,20 +149,20 @@ impl Field {
         at: usize,
         stored: &Stored,
         sign: i32,
-    ) -> bool {
+    ) -> Result<bool, Broken> {
         let rows = self.all.len() / self.columns;
         let is_same_size = stored.size.columns() == header.size.columns()
             && stored.size.rows() == header.size.rows();
         if !is_same_size || stored.kind.is_intra() {
-            return false;
+            return Ok(false);
         }
         let order = header.orders[at];
         let to_frame = sequence.distance(order, header.order);
         if to_frame.abs() > FARTHEST {
-            return true;
+            return Ok(true);
         }
         let distances = stored.orders.map(|own| sequence.distance(order, own));
-        for (y, row) in stored.motion.chunks_exact(self.columns).enumerate() {
+        for (y, row) in stored.read()?.motion.chunks_exact(self.columns).enumerate() {
             for (x, kept) in row.iter().enumerate() {
                 let frames = distances[usize::from(kept.reference & 7)];
                 if kept.reference == 0 || !(1..=FARTHEST).contains(&frames) {
@@ -166,7 +179,7 @@ impl Field {
                 }
             }
         }
-        true
+        Ok(true)
     }
 }
 

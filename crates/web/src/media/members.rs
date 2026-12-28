@@ -88,8 +88,10 @@ fn set_object(web: &Web, this: Obj, value: Value) -> Result {
 struct Quality {
     /// When it was made.
     time: f64,
-    /// How many pictures were shown.
+    /// How many pictures there were to show.
     total: u32,
+    /// How many of them were not, since they were decoded too late.
+    dropped: u32,
 }
 
 unsafe impl Trace for Quality {
@@ -286,9 +288,16 @@ pub const CLASSES: &[Class] = &[
                     None => 0,
                 };
                 let first = usize::from(is_shown && media.pictures.get() + running == 0);
+                let late = media
+                    .projector
+                    .borrow()
+                    .as_ref()
+                    .map_or(0, |own| own.late());
+                let total = (media.pictures.get() + running + first) as u32;
                 let made = Quality {
                     time: web.now(),
-                    total: (media.pictures.get() + running + first) as u32,
+                    total,
+                    dropped: late.min(total),
                 };
                 let interface = Interface::named("VideoPlaybackQuality");
                 Ok(web.new_platform(interface, made).into())
@@ -304,7 +313,9 @@ pub const CLASSES: &[Class] = &[
             call("totalVideoFrames", |_, this, _| {
                 Ok(quality(&this).total.into())
             }),
-            call("droppedVideoFrames", |_, _, _| Ok(0u32.into())),
+            call("droppedVideoFrames", |_, this, _| {
+                Ok(quality(&this).dropped.into())
+            }),
             call("corruptedVideoFrames", |_, _, _| Ok(0u32.into())),
         ],
     ),

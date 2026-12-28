@@ -2,7 +2,8 @@
 
 use super::cdf::Chances;
 use super::header::{FilterDeltas, Grain, Kind, Size};
-use crate::Layout;
+use crate::crew::{Later, Shelf};
+use crate::{Broken, Layout};
 use std::sync::Arc;
 
 /// Motion in eighths of a pixel, down and to the right.
@@ -23,20 +24,37 @@ pub(super) struct Kept {
     pub reference: u8,
 }
 
+/// The samples of all planes and how many lie between the starts of two rows of
+/// each.
+type Planes = ([Vec<u16>; 3], [usize; 3]);
+
+/// Memory of pictures that is used again.
+pub(super) type Pictures = Shelf<Planes>;
+
 /// Samples of 16 bits in rows, for all planes.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Picture {
     /// The samples of each plane.
     pub planes: [Vec<u16>; 3],
     /// How many samples lie between the starts of two rows of each plane.
     pub strides: [usize; 3],
+    /// Where the memory goes in the end.
+    shelf: Arc<Pictures>,
+}
+
+impl Drop for Picture {
+    /// Puts the memory back.
+    fn drop(&mut self) {
+        self.shelf
+            .put((std::mem::take(&mut self.planes), self.strides));
+    }
 }
 
 impl Picture {
     /// Makes room for a frame whose width and height are rounded up to
-    /// superblocks. Takes memory from `spare` where it fits; it is not
+    /// superblocks. Takes memory from the shelf where it fits; it is not
     /// cleared.
-    pub fn new(width: usize, height: usize, layout: Layout, spare: &mut Vec<Picture>) -> Picture {
+    pub fn new(width: usize, height: usize, layout: Layout, shelf: &Arc<Pictures>) -> Picture {
         let (right, down) = layout.shifts();
         let (width, height) = (width.next_multiple_of(128), height.next_multiple_of(128));
         let mut strides = [width, width >> right, width >> right];
@@ -45,17 +63,15 @@ impl Picture {
             (strides[1], strides[2]) = (0, 0);
             (counts[1], counts[2]) = (0, 0);
         }
-        let fits = |own: &Picture| {
-            own.strides == strides
-                && (0..3).all(|plane| own.planes[plane].len() == strides[plane] * counts[plane])
-        };
-        if let Some(at) = spare.iter().position(fits) {
-            return spare.swap_remove(at);
-        }
-        spare.clear();
+        let old = shelf.take(|(planes, own)| {
+            *own == strides
+                && (0..3).all(|plane| planes[plane].len() == strides[plane] * counts[plane])
+        });
+        let make = || std::array::from_fn(|plane| vec![0; strides[plane] * counts[plane]]);
         Picture {
-            planes: std::array::from_fn(|plane| vec![0; strides[plane] * counts[plane]]),
+            planes: old.map_or_else(make, |old| old.0),
             strides,
+            shelf: shelf.clone(),
         }
     }
 
@@ -65,6 +81,16 @@ impl Picture {
         let stride = self.strides[plane];
         &self.planes[plane][y * stride..(y + 1) * stride]
     }
+}
+
+/// What is known about a frame once its tiles are read.
+pub(super) struct Read {
+    /// The chances at the end of it.
+    pub chances: Arc<Chances>,
+    /// The motion of blocks of 8 by 8 pixels.
+    pub motion: Vec<Kept>,
+    /// The segments of blocks of 4 by 4 pixels.
+    pub segments: Arc<Vec<u8>>,
 }
 
 /// A frame and all that others may need of it.
@@ -84,20 +110,31 @@ pub(super) struct Stored {
     pub order: u32,
     /// These places of its references.
     pub orders: [u32; 8],
-    /// The samples.
-    pub picture: Arc<Picture>,
     /// How its references are warped.
     pub warps: [[i32; 6]; 8],
     /// How the loop filter depends on prediction.
     pub filter_deltas: FilterDeltas,
     /// The features of segments.
     pub features: [[Option<i32>; 8]; 8],
-    /// The chances at the end of it.
-    pub chances: Arc<Chances>,
     /// The grain.
     pub grain: Option<Grain>,
-    /// The motion of blocks of 8 by 8 pixels.
-    pub motion: Arc<Vec<Kept>>,
-    /// The segments of blocks of 4 by 4 pixels.
-    pub segments: Arc<Vec<u8>>,
+    /// What its tiles say, or why they are broken.
+    pub read: Arc<Later<Result<Read, Broken>>>,
+    /// The samples.
+    pub picture: Arc<Later<Picture>>,
+}
+
+impl Stored {
+    /// Waits until its tiles are read and returns what they say.
+    ///
+    /// # Errors
+    ///
+    /// Fails when they are broken or need others that are.
+    pub fn read(&self) -> Result<&Read, Broken> {
+        match self.read.wait() {
+            Some(Ok(read)) => Ok(read),
+            Some(Err(broken)) => Err(*broken),
+            None => Err(Broken("a frame needs others that are broken")),
+        }
+    }
 }

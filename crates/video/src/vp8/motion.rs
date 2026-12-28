@@ -115,19 +115,180 @@ pub(crate) fn blend_plain<P: Sample>(from: Source<'_, P>, to: Target<'_, P>, how
     }
 }
 
-/// Predicts a block of samples of 16 bits.
+/// Predicts a block of samples of 16 bits, of which at most 12 are used.
 pub(crate) fn blend_words(from: Source<'_, u16>, to: Target<'_, u16>, how: Blend<'_>) {
-    if has_wide() {
-        unsafe { blend_words_wide(from, to, how) };
-    } else {
-        blend_plain(from, to, how);
+    if !has_wide() {
+        return blend_plain(from, to, how);
+    }
+    let (width, height) = (how.width, how.height);
+    assert!(width <= MOST_SIDE && (1..=MOST_SIDE).contains(&height));
+    let (left, right) = if how.across.is_some() { (3, 4) } else { (0, 0) };
+    let (above, below) = if how.down.is_some() { (3, 4) } else { (0, 0) };
+    assert!(from.at >= above * from.stride + left);
+    assert!(
+        from.at + (height - 1 + below) * from.stride + width + right + SLACK <= from.samples.len()
+    );
+    assert!(to.at + (height - 1) * to.stride + width <= to.samples.len());
+    unsafe {
+        let source = from.samples.as_ptr().add(from.at);
+        let place = to.samples.as_mut_ptr().add(to.at);
+        if how.is_mean {
+            blend_words_wide::<true>(source, place, (from.stride, to.stride), how);
+        } else {
+            blend_words_wide::<false>(source, place, (from.stride, to.stride), how);
+        }
     }
 }
 
-/// The same for processors that [`has_wide`] tells of.
-#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
-fn blend_words_wide(from: Source<'_, u16>, to: Target<'_, u16>, how: Blend<'_>) {
-    blend_plain(from, to, how);
+/// The same for processors that [`has_wide`] tells of. `steps` is how many
+/// samples lie between two rows of the source and of the target.
+///
+/// # Safety
+///
+/// Both must have the samples that the size and the weights ask for, the source
+/// with [`SLACK`] behind them.
+#[target_feature(enable = "avx2")]
+unsafe fn blend_words_wide<const MEAN: bool>(
+    source: *const u16,
+    place: *mut u16,
+    steps: (usize, usize),
+    how: Blend<'_>,
+) {
+    let size = (how.width, how.height);
+    unsafe {
+        match (how.across, how.down) {
+            (None, None) => copy_words::<MEAN>(source, place, steps, size),
+            (Some(weights), None) => {
+                weigh_words::<MEAN>((source, 1), place, steps, size, (weights, how.most));
+            }
+            (None, Some(weights)) => {
+                weigh_words::<MEAN>((source, steps.0), place, steps, size, (weights, how.most));
+            }
+            (Some(first), Some(second)) => {
+                let mut middle = std::mem::MaybeUninit::<[u16; MIDDLE]>::uninit();
+                let start = middle.as_mut_ptr().cast::<u16>();
+                let own = source.sub(3 * steps.0);
+                let rows = (how.width.next_multiple_of(16), how.height + 7);
+                let between = (steps.0, MOST_SIDE);
+                weigh_words::<false>((own, 1), start, between, rows, (first, how.most));
+                let own = start.add(3 * MOST_SIDE).cast_const();
+                let after = (MOST_SIDE, steps.1);
+                weigh_words::<MEAN>((own, MOST_SIDE), place, after, size, (second, how.most));
+            }
+        }
+    }
+}
+
+/// Writes 4, 8 or 16 samples of 16 bits, or their mean with what is there.
+///
+/// # Safety
+///
+/// So many samples must be there.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn put_words<const MEAN: bool>(place: *mut u16, value: __m256i, count: usize) {
+    let low = _mm256_castsi256_si128(value);
+    unsafe {
+        match count {
+            16.. => {
+                let own = if MEAN {
+                    _mm256_avg_epu16(value, _mm256_loadu_si256(place.cast()))
+                } else {
+                    value
+                };
+                _mm256_storeu_si256(place.cast(), own);
+            }
+            8.. => {
+                let own = if MEAN {
+                    _mm_avg_epu16(low, _mm_loadu_si128(place.cast()))
+                } else {
+                    low
+                };
+                _mm_storeu_si128(place.cast(), own);
+            }
+            _ => {
+                let own = if MEAN {
+                    _mm_avg_epu16(low, _mm_loadl_epi64(place.cast()))
+                } else {
+                    low
+                };
+                _mm_storel_epi64(place.cast(), own);
+            }
+        }
+    }
+}
+
+/// Copies a block of samples of 16 bits, or takes the mean of both.
+///
+/// # Safety
+///
+/// Both must have so many samples, the source with [`SLACK`] behind it.
+#[target_feature(enable = "avx2")]
+unsafe fn copy_words<const MEAN: bool>(
+    source: *const u16,
+    place: *mut u16,
+    steps: (usize, usize),
+    (width, height): (usize, usize),
+) {
+    unsafe {
+        for y in 0..height {
+            let (source, place) = (source.add(y * steps.0), place.add(y * steps.1));
+            let mut x = 0;
+            while x < width {
+                let own = _mm256_loadu_si256(source.add(x).cast());
+                put_words::<MEAN>(place.add(x), own, width - x);
+                x += piece(width - x);
+            }
+        }
+    }
+}
+
+/// Weighs samples of 16 bits. The source comes with how far the samples that
+/// are weighed together lie apart: one, or a row. The weights come with the
+/// largest sample.
+///
+/// # Safety
+///
+/// Both must have so many samples, the source with three such steps before each
+/// sample, four after it and [`SLACK`] behind that.
+#[target_feature(enable = "avx2")]
+unsafe fn weigh_words<const MEAN: bool>(
+    (source, apart): (*const u16, usize),
+    place: *mut u16,
+    steps: (usize, usize),
+    (width, height): (usize, usize),
+    (weights, most): (&Weights, i32),
+) {
+    let weights: [__m256i; 4] = std::array::from_fn(|at| {
+        let (low, high) = (weights[at * 2], weights[at * 2 + 1]);
+        _mm256_set1_epi32(i32::from(low as u16) | i32::from(high) << 16)
+    });
+    let half = _mm256_set1_epi32(64);
+    let most = _mm256_set1_epi16(most as i16);
+    unsafe {
+        for y in 0..height {
+            let source = source.add(y * steps.0).sub(3 * apart);
+            let place = place.add(y * steps.1);
+            let mut x = 0;
+            while x < width {
+                let (mut low, mut high) = (half, half);
+                for (at, weights) in weights.iter().enumerate() {
+                    let near = source.add(x + at * 2 * apart);
+                    let one = _mm256_loadu_si256(near.cast());
+                    let other = _mm256_loadu_si256(near.add(apart).cast());
+                    let first = _mm256_unpacklo_epi16(one, other);
+                    let last = _mm256_unpackhi_epi16(one, other);
+                    low = _mm256_add_epi32(low, _mm256_madd_epi16(first, *weights));
+                    high = _mm256_add_epi32(high, _mm256_madd_epi16(last, *weights));
+                }
+                let low = _mm256_srai_epi32::<7>(low);
+                let high = _mm256_srai_epi32::<7>(high);
+                let out = _mm256_min_epu16(_mm256_packus_epi32(low, high), most);
+                put_words::<MEAN>(place.add(x), out, width - x);
+                x += piece(width - x);
+            }
+        }
+    }
 }
 
 /// Predicts a block of samples of 8 bits.

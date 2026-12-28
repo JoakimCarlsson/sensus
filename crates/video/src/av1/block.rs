@@ -4,7 +4,7 @@ use super::header::{Header, Sequence, WarpKind};
 use super::inter::Warp;
 use super::motion::{Field, shear};
 use super::shape::Shape;
-use super::store::{Motion, Stored};
+use super::store::{Motion, Picture, Stored};
 use std::sync::Arc;
 
 /// The motion found first.
@@ -172,7 +172,9 @@ pub(super) struct Frame<'a> {
     /// The height in blocks of 4 pixels.
     pub rows: usize,
     /// The references. The first is always missing.
-    pub references: [Option<Reference>; 8],
+    pub references: &'a [Option<Reference>; 8],
+    /// The samples of the references, once pixels are computed.
+    pub pictures: [Option<&'a Picture>; 8],
     /// How far each reference is away in the order in which frames are shown.
     pub distances: [i32; 8],
     /// The motion of references, if it is used.

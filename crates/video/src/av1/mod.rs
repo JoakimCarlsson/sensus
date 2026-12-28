@@ -8,6 +8,7 @@ mod cdf;
 mod coef;
 mod compose;
 mod deblock;
+mod edge;
 mod grain;
 mod header;
 mod inter;
@@ -22,28 +23,26 @@ mod shape;
 mod store;
 mod symbol;
 mod tables;
+mod task;
 mod threads;
 mod tile;
 mod transform;
 mod weigh;
 
+use crate::crew::{Crew, Later, Promise, Shelf};
 use crate::{Broken, Decode, Frame, Layout, Meaning};
-use area::Area;
 use bits::{Bits, ENDS, take_size};
-use block::{Bounds, Cell, Reference};
-use cdf::Chances;
-use header::{Header, Kind, Restoration, Said, Sequence, Size, Slots};
-use motion::Field;
-use paint::Painting;
-use restore::Unit;
-use std::sync::Arc;
-use store::{Kept, Motion, Picture, Stored};
-use tile::{Done, Parts, Tile};
+use block::Reference;
+use header::{Header, Kind, Said, Sequence, Size, Slots};
+use std::collections::VecDeque;
+use std::sync::{Arc, mpsc};
+use store::{Pictures, Stored};
+use task::{Notes, Task};
 
 /// The most pixels of a frame.
 const MOST_PIXELS: u64 = 1 << 28;
-/// The largest motion that is kept for other frames.
-const MOST_KEPT: u16 = (1 << 12) - 1;
+/// How many threads paint a frame at most while others are decoded.
+const MOST_THREADS: usize = 6;
 
 /// What the header of a sequence says about its frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,7 +195,64 @@ impl<'a> Started<'a> {
     }
 }
 
+/// What a decoder knew before a frame.
+struct Before {
+    /// The frames others are predicted from.
+    slots: Slots,
+    /// The sequence.
+    sequence: Option<Arc<Sequence>>,
+}
+
+/// A frame of a packet.
+struct Step {
+    /// The frame, if it is a new one.
+    stored: Option<Arc<Stored>>,
+    /// What was known before it, until it is certain that it is not broken.
+    before: Option<Box<Before>>,
+    /// The frame as it is shown, if it is.
+    shown: Option<Arc<Later<Arc<Frame>>>>,
+}
+
+/// A packet whose frames are being decoded.
+struct Waiting {
+    /// The packet.
+    data: Vec<u8>,
+    /// When it is shown.
+    time: i64,
+    /// Its frames.
+    steps: Vec<Step>,
+    /// What is wrong with it behind these.
+    end: Result<(), Broken>,
+}
+
+impl Waiting {
+    /// Reports whether nobody has to wait for its frames.
+    fn is_settled(&self) -> bool {
+        self.steps.iter().all(|step| {
+            let is_read = |own: &Arc<Stored>| own.read.is_settled();
+            step.stored.as_ref().is_none_or(is_read)
+                && step.shown.as_ref().is_none_or(|own| own.is_settled())
+        })
+    }
+}
+
+/// How many threads read tiles of frames while others are read.
+const READERS: usize = 3;
+/// How many frames are painted at once at most.
+const PAINTERS: usize = 3;
+/// How many frames there may be of which it is not certain that they are not
+/// broken.
+const MOST_UNSURE: usize = 8;
+/// From how many pixels on no other frame is decoded beside one, since that
+/// takes too much memory.
+const LARGE: u64 = 4096 * 2304;
+
 /// Decodes AV1. Packets are temporal units.
+///
+/// Frames may be decoded while those before them are not done. All that is
+/// needed to read the headers of frames is known at once. When a frame turns
+/// out to be broken, the decoder goes back to what it knew before it and decodes
+/// the packets behind it again, so that the result is always the same.
 pub struct Decoder {
     /// The sequence.
     sequence: Option<Arc<Sequence>>,
@@ -206,14 +262,18 @@ pub struct Decoder {
     layer: Option<u32>,
     /// The frames others are predicted from.
     slots: Slots,
-    /// Pictures whose memory can be used again.
-    spare: Vec<Picture>,
-    /// Room for what is known about blocks.
-    cells: Vec<Cell>,
-    /// Room for the strengths of the directional filter.
-    strengths: Vec<i8>,
-    /// Room for what has to be done to the pixels of tiles.
-    paintings: Vec<Painting>,
+    /// Memory for pictures.
+    pictures: Arc<Pictures>,
+    /// Room for what is known about frames.
+    notes: Arc<Shelf<Notes>>,
+    /// How many packets may wait.
+    ahead: usize,
+    /// The threads that read tiles, and those that paint, if packets may wait.
+    crews: Option<[Crew; 2]>,
+    /// The packets whose frames were not handed out.
+    waiting: VecDeque<Waiting>,
+    /// Whether the last frame was so large that nothing may wait.
+    is_large: bool,
 }
 
 impl Decoder {
@@ -238,10 +298,12 @@ impl Decoder {
             point: point.into(),
             layer: layer.map(u32::from),
             slots: Slots::default(),
-            spare: Vec::new(),
-            cells: Vec::new(),
-            strengths: Vec::new(),
-            paintings: Vec::new(),
+            pictures: Arc::new(Shelf::new(4)),
+            notes: Arc::new(Shelf::new(READERS)),
+            ahead: 0,
+            crews: None,
+            waiting: VecDeque::new(),
+            is_large: false,
         };
         for unit in Units(units_of(setup)) {
             let unit = unit?;
@@ -255,15 +317,10 @@ impl Decoder {
     /// Puts a frame into slots, given as bits.
     fn keep(&mut self, stored: &Arc<Stored>, slots: u32) {
         for (at, slot) in self.slots.iter_mut().enumerate() {
-            if slots >> at & 1 == 0 {
-                continue;
-            }
-            let old = slot.replace(stored.clone()).and_then(Arc::into_inner);
-            if let Some(picture) = old.and_then(|old| Arc::into_inner(old.picture)) {
-                self.spare.push(picture);
+            if slots >> at & 1 == 1 {
+                *slot = Some(stored.clone());
             }
         }
-        self.spare.truncate(4);
     }
 
     /// Returns the frame in a slot that is shown again.
@@ -281,297 +338,180 @@ impl Decoder {
         Ok(stored)
     }
 
-    /// Decodes a frame and keeps it if others need it.
-    fn decode_frame(
-        &mut self,
-        sequence: &Sequence,
-        started: &Started,
-    ) -> Result<Arc<Stored>, Broken> {
-        let header = &*started.header;
-        let size = &header.size;
-        if u64::from(size.full_width) * u64::from(size.height) > MOST_PIXELS {
-            return Err(Broken("a frame is too large"));
+    /// Does a job now, or lets a crew do it: 0 for one that reads and 1 for one
+    /// that paints.
+    fn run(&self, crew: usize, job: impl FnOnce() + Send + 'static) {
+        match &self.crews {
+            Some(crews) if !self.is_large => crews[crew].add(job),
+            _ => job(),
         }
-        let frame = &start_frame(sequence, header, &self.slots);
-        let (columns, rows) = (frame.columns, frame.rows);
-        let primary = header.primary.map(|at| header.slots[at]);
-        let primary = primary.and_then(|slot| self.slots[slot].as_ref());
-        let chances = match primary {
-            Some(stored) => stored.chances.clone(),
-            None => Arc::from(Chances::first(header.quantizers.base)),
-        };
-        let layout = sequence.layout;
-        let mut picture = Picture::new(columns * 4, rows * 4, layout, &mut self.spare);
-        self.cells.resize(columns * rows, Cell::default());
-        self.strengths.clear();
-        self.strengths
-            .resize(columns.div_ceil(16) * rows.div_ceil(16), -1);
-        let threads = threads::count(size.width as usize * size.height as usize);
-        let parts = split(frame, &mut self.cells, &mut self.strengths);
-        let paintings = std::mem::take(&mut self.paintings);
-        let done = decode_tiles(frame, &started.tiles, parts, &chances, paintings, threads)?;
-        let mut units = count_units(frame);
-        let mut last = None;
-        for (at, done) in done.into_iter().enumerate() {
-            for (plane, place, unit) in done.units {
-                units[plane][place] = unit;
-            }
-            if at == header.tiles.kept {
-                last = Some(done.chances);
-            }
-            self.paintings.push(done.painting);
-        }
-        paint::run(frame, &self.paintings, &self.cells, &mut picture, threads);
-        let chances = match last.filter(|_| header.keeps_chances) {
-            Some(mut chances) => {
-                chances.settle();
-                Arc::from(chances)
-            }
-            None => chances,
-        };
-        let picture = self.filter(frame, picture, &units, threads);
-        let segments = if header.segments.is_on && !header.segments.has_map {
-            let old = frame.segments.clone();
-            old.unwrap_or_else(|| Arc::new(vec![0; columns * rows]))
+    }
+
+    /// Returns how many threads paint a frame of some size.
+    fn threads(&self, size: &Size) -> usize {
+        let threads = threads::count(size.full_width as usize * size.height as usize);
+        if self.crews.is_some() && !self.is_large {
+            threads.min(MOST_THREADS)
         } else {
-            Arc::new(self.cells.iter().map(|cell| cell.segment).collect())
-        };
+            threads
+        }
+    }
+
+    /// Starts to decode a frame.
+    fn start(&self, sequence: &Arc<Sequence>, header: Box<Header>, tiles: &[&[u8]]) -> Arc<Stored> {
+        let (made, read) = Promise::new();
+        let (painted, picture) = Promise::new();
         let stored = Arc::new(Stored {
-            size: *size,
+            size: header.size,
             depth: sequence.depth,
-            layout,
+            layout: sequence.layout,
             kind: header.kind,
             is_showable: header.is_showable,
             order: header.order,
             orders: header.orders,
-            picture: Arc::new(picture),
             warps: header.warps,
             filter_deltas: header.loop_filter.deltas,
             features: header.segments.features,
-            chances,
             grain: header.grain,
-            motion: Arc::new(kept_motion(frame, &self.cells)),
-            segments,
+            read,
+            picture,
         });
-        Ok(stored)
-    }
-
-    /// Applies all filters to a decoded picture and returns the result.
-    fn filter(
-        &mut self,
-        frame: &block::Frame,
-        mut picture: Picture,
-        units: &[Vec<Unit>; 3],
-        threads: usize,
-    ) -> Picture {
-        let header = frame.header;
-        let layout = frame.sequence.layout;
         let size = &header.size;
-        let spare = &mut self.spare;
-        let (width, height) = (frame.columns * 4, frame.rows * 4);
-        deblock::run(frame, &self.cells, &mut picture, threads);
-        let cdef = &header.cdef;
-        let has_strength = cdef
-            .light
-            .iter()
-            .chain(&cdef.colour)
-            .any(|own| *own != [0; 2]);
-        let mut smooth = None;
-        if cdef.is_on && has_strength {
-            let mut out = Picture::new(width, height, layout, spare);
-            let cells = &self.cells;
-            cdef::run(frame, cells, &self.strengths, &picture, &mut out, threads);
-            smooth = Some(out);
-        }
-        let is_restored = header.restorations != [Restoration::None; 3];
-        if !is_restored && let Some(smooth) = smooth.take() {
-            spare.push(std::mem::replace(&mut picture, smooth));
-        }
-        if size.width != size.full_width {
-            let mut stretch = |picture: Picture| {
-                let width = size.full_width as usize;
-                let mut out = Picture::new(width, height, layout, spare);
-                restore::stretch(frame, &picture, &mut out, threads);
-                spare.push(picture);
-                out
-            };
-            smooth = smooth.map(&mut stretch);
-            picture = stretch(picture);
-        }
-        if !is_restored {
-            return picture;
-        }
-        let width = (size.full_width as usize).next_multiple_of(8);
-        let mut out = Picture::new(width, height, layout, spare);
-        for (plane, kind) in header.restorations.iter().enumerate() {
-            if *kind == Restoration::None {
-                let from = smooth.as_mut().unwrap_or(&mut picture);
-                std::mem::swap(&mut from.planes[plane], &mut out.planes[plane]);
+        let mut references = [const { None }; 8];
+        if !header.is_intra() {
+            for (reference, slot) in references[1..].iter_mut().zip(header.slots) {
+                *reference = self.slots[slot].as_ref().map(|stored| Reference {
+                    stored: stored.clone(),
+                    scale: [
+                        scale(stored.size.full_width, size.width),
+                        scale(stored.size.height, size.height),
+                    ],
+                });
             }
         }
-        let after = smooth.as_ref().unwrap_or(&picture);
-        restore::restore(frame, units, &picture, after, &mut out, threads);
-        spare.push(picture);
-        spare.extend(smooth);
-        out
-    }
-}
-
-/// Collects what holds for all blocks of a frame.
-fn start_frame<'a>(sequence: &'a Sequence, header: &'a Header, slots: &Slots) -> block::Frame<'a> {
-    let size = &header.size;
-    let (columns, rows) = (size.columns(), size.rows());
-    let mut references = [const { None }; 8];
-    let mut field = None;
-    if !header.is_intra() {
-        for (reference, slot) in references[1..].iter_mut().zip(header.slots) {
-            *reference = slots[slot].as_ref().map(|stored| Reference {
-                stored: stored.clone(),
-                scale: [
-                    scale(stored.size.full_width, size.width),
-                    scale(stored.size.height, size.height),
-                ],
-            });
-        }
-        let all = header.slots.map(|slot| slots[slot].as_deref());
-        if header.has_motion_field
-            && let [
-                Some(a),
-                Some(b),
-                Some(c),
-                Some(d),
-                Some(e),
-                Some(f),
-                Some(g),
-            ] = all
-        {
-            field = Some(Field::new(sequence, header, [a, b, c, d, e, f, g]));
-        }
-    }
-    let primary = header.primary.map(|at| header.slots[at]);
-    let segments = primary
-        .filter(|_| header.segments.is_on)
-        .and_then(|slot| slots[slot].as_ref())
-        .filter(|own| (own.size.columns(), own.size.rows()) == (columns, rows))
-        .map(|stored| stored.segments.clone());
-    block::Frame {
-        sequence,
-        header,
-        columns,
-        rows,
-        references,
-        distances: header
-            .orders
-            .map(|order| sequence.distance(header.order, order)),
-        field,
-        segments,
-        warps: block::Frame::find_warps(header),
-    }
-}
-
-/// Returns how much larger a length of a reference is, in 16384ths.
-fn scale(from: u32, to: u32) -> i64 {
-    ((i64::from(from) << 14) + i64::from(to / 2)) / i64::from(to)
-}
-
-/// Splits what is written into the parts of all tiles.
-fn split<'a>(
-    frame: &block::Frame,
-    cells: &'a mut [Cell],
-    strengths: &'a mut [i8],
-) -> Vec<Parts<'a>> {
-    let tiles = &frame.header.tiles;
-    let blocks = |starts: &[usize]| -> Vec<usize> {
-        starts.iter().map(|start| start.div_ceil(16)).collect()
-    };
-    let cells = Area::split(cells, frame.columns, &tiles.columns, &tiles.rows);
-    let (across, down) = (blocks(&tiles.columns), blocks(&tiles.rows));
-    let strengths = Area::split(strengths, frame.columns.div_ceil(16), &across, &down);
-    let both = cells.into_iter().zip(strengths);
-    both.map(|(cells, strengths)| Parts { cells, strengths })
-        .collect()
-}
-
-/// Decodes all tiles of a frame.
-fn decode_tiles(
-    frame: &block::Frame,
-    data: &[&[u8]],
-    parts: Vec<Parts>,
-    chances: &Chances,
-    mut paintings: Vec<Painting>,
-    threads: usize,
-) -> Result<Vec<Done>, Broken> {
-    let tiles = &frame.header.tiles;
-    let across = tiles.columns.len() - 1;
-    let mut results: Vec<Result<Done, Broken>> = Vec::new();
-    results.resize_with(data.len(), || Err(ENDS));
-    paintings.resize_with(data.len(), Painting::default);
-    let jobs = data.iter().zip(parts).zip(paintings).zip(&mut results);
-    threads::each(
-        jobs.enumerate().collect(),
-        threads,
-        || (),
-        |(), (at, (((data, parts), mut painting), result))| {
-            let (row, column) = (at / across, at % across);
-            let bounds = Bounds {
-                left: tiles.columns[column],
-                right: tiles.columns[column + 1],
-                top: tiles.rows[row],
-                bottom: tiles.rows[row + 1],
-            };
-            let chances = Box::new(chances.clone());
-            painting.clear();
-            *result = Tile::new(frame, bounds, data, parts, chances, painting).run();
-        },
-    );
-    results.into_iter().collect()
-}
-
-/// Makes room for the filters of the units of all planes.
-fn count_units(frame: &block::Frame) -> [Vec<Unit>; 3] {
-    let Size {
-        full_width, height, ..
-    } = frame.header.size;
-    std::array::from_fn(|plane| {
-        if frame.header.restorations[plane] == Restoration::None {
-            return Vec::new();
-        }
-        let (across, down) = frame.shifts(plane);
-        let unit = 1 << frame.header.unit_bits[plane];
-        let count = |length: u32, shift: u32| {
-            restore::count_units((length as usize).div_ceil(1 << shift), unit)
+        let primary = header.primary.map(|at| header.slots[at]);
+        let mut end = 0;
+        let mut place = |tile: &&[u8]| {
+            let start = end;
+            end += tile.len();
+            start..end
         };
-        vec![Unit::None; count(full_width, across) * count(height, down)]
-    })
-}
-
-/// Returns the motion of a frame that others may need.
-fn kept_motion(frame: &block::Frame, cells: &[Cell]) -> Vec<Kept> {
-    let header = frame.header;
-    if header.is_intra() {
-        return Vec::new();
+        let task = Arc::new(Task {
+            sequence: sequence.clone(),
+            data: tiles.concat(),
+            tiles: tiles.iter().map(&mut place).collect(),
+            references,
+            primary: primary.and_then(|slot| self.slots[slot].clone()),
+            pictures: self.pictures.clone(),
+            notes: self.notes.clone(),
+            threads: self.threads(size),
+            header,
+        });
+        let (send, receive) = mpsc::channel();
+        let reader = task.clone();
+        self.run(0, move || match reader.read() {
+            Ok((notes, read)) => {
+                made.keep(Ok(read));
+                let _ = send.send(notes);
+            }
+            Err(broken) => made.keep(Err(broken)),
+        });
+        self.run(1, move || {
+            let notes = receive.recv().ok();
+            if let Some(picture) = notes.and_then(|notes| task.paint(notes)) {
+                painted.keep(picture);
+            }
+        });
+        stored
     }
-    let is_kept = |reference: i8, motion: Motion| {
-        reference > block::ITSELF
-            && frame.distances[reference as usize] > 0
-            && motion.down.unsigned_abs() <= MOST_KEPT
-            && motion.right.unsigned_abs() <= MOST_KEPT
-    };
-    let rows = cells.chunks_exact(frame.columns).skip(1).step_by(2);
-    rows.flat_map(|row| row.iter().skip(1).step_by(2))
-        .map(|cell| {
-            let both = cell.references.into_iter().zip(cell.motion);
-            let kept = both.rev().find(|(own, motion)| is_kept(*own, *motion));
-            kept.map_or(Kept::default(), |(reference, motion)| Kept {
-                motion,
-                reference: reference as u8,
-            })
-        })
-        .collect()
-}
 
-impl Decode for Decoder {
-    fn decode(&mut self, data: &[u8], time: i64, out: &mut Vec<Arc<Frame>>) -> Result<(), Broken> {
+    /// Makes what is shown of a frame.
+    fn show(&self, stored: Arc<Stored>, meaning: Meaning, time: i64) -> Step {
+        let (promise, shown) = Promise::new();
+        let threads = self.threads(&stored.size);
+        self.run(1, move || {
+            if let Some(picture) = stored.picture.wait() {
+                let frame = grain::shown(&stored, picture, meaning, time, threads);
+                promise.keep(Arc::new(frame));
+            }
+        });
+        Step {
+            stored: None,
+            before: None,
+            shown: Some(shown),
+        }
+    }
+
+    /// Waits until there are at most `most` frames that may be broken. Reports
+    /// whether none is.
+    fn confirm(&mut self, most: usize) -> bool {
+        let steps = self.waiting.iter_mut().flat_map(|own| &mut own.steps);
+        let mut unsure: Vec<_> = steps.filter(|step| step.before.is_some()).collect();
+        let count = unsure.len().saturating_sub(most);
+        unsure.iter_mut().take(count).all(|step| {
+            let is_whole = step
+                .stored
+                .as_ref()
+                .is_none_or(|own| own.read().is_ok() && own.picture.wait().is_some());
+            if is_whole {
+                step.before = None;
+            }
+            is_whole
+        })
+    }
+
+    /// Adds something to the last packet.
+    fn push(&mut self, step: Step) {
+        if let Some(last) = self.waiting.back_mut() {
+            last.steps.push(step);
+        }
+    }
+
+    /// Starts to decode a packet.
+    fn submit(&mut self, data: Vec<u8>, time: i64) {
+        self.waiting.push_back(Waiting {
+            data: Vec::new(),
+            time,
+            steps: Vec::new(),
+            end: Ok(()),
+        });
+        let end = self.read_units(&data, time);
+        if let Some(last) = self.waiting.back_mut() {
+            (last.data, last.end) = (data, end);
+        }
+    }
+
+    /// Waits for the frames of the first packet and hands them out.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the packet is broken. Those behind it are decoded again if they
+    /// need that.
+    fn settle_first(&mut self, out: &mut Vec<Arc<Frame>>) -> Result<(), Broken> {
+        let Some(own) = self.waiting.pop_front() else {
+            return Ok(());
+        };
+        for step in own.steps {
+            if let Some(Err(broken)) = step.stored.map(|own| own.read().map(drop)) {
+                if let Some(before) = step.before {
+                    (self.slots, self.sequence) = (before.slots, before.sequence);
+                }
+                for own in std::mem::take(&mut self.waiting) {
+                    self.submit(own.data, own.time);
+                }
+                return Err(broken);
+            }
+            out.extend(step.shown.and_then(|own| own.wait().cloned()));
+        }
+        own.end
+    }
+
+    /// Starts to decode the frames of a packet.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the headers in it are broken.
+    fn read_units(&mut self, data: &[u8], time: i64) -> Result<(), Broken> {
         let mut started: Option<Started> = None;
         let mut highest: Option<(u32, Arc<Stored>)> = None;
         for unit in Units(data) {
@@ -615,13 +555,36 @@ impl Decode for Decoder {
             if unit.kind != HEADER && shown.is_none() {
                 let own = started.as_mut();
                 let own = own.ok_or(Broken("the header of a frame is missing"))?;
-                if own.add(tiles)? {
-                    let stored = self.decode_frame(&sequence, own)?;
-                    self.keep(&stored, own.header.refresh);
-                    if own.header.is_shown {
+                if own.add(tiles)?
+                    && let Some(own) = started.take()
+                {
+                    let (is_shown, refresh) = (own.header.is_shown, own.header.refresh);
+                    let size = &own.header.size;
+                    let pixels = u64::from(size.full_width) * u64::from(size.height);
+                    if pixels > MOST_PIXELS {
+                        return Err(Broken("a frame is too large"));
+                    }
+                    self.is_large = pixels > LARGE;
+                    if self.is_large && !self.confirm(0) {
+                        return Ok(());
+                    }
+                    let stored = self.start(&sequence, own.header, &own.tiles);
+                    self.push(Step {
+                        stored: Some(stored.clone()),
+                        before: Some(Box::new(Before {
+                            slots: self.slots.clone(),
+                            sequence: self.sequence.clone(),
+                        })),
+                        shown: None,
+                    });
+                    self.keep(&stored, refresh);
+                    let has_crew = self.crews.is_some() && !self.is_large;
+                    if !self.confirm(if has_crew { MOST_UNSURE } else { 0 }) {
+                        return Ok(());
+                    }
+                    if is_shown {
                         shown = Some(stored);
                     }
-                    started = None;
                 }
             }
             let Some(shown) = shown else {
@@ -631,25 +594,69 @@ impl Decode for Decoder {
                 continue;
             }
             if wanted >> 9 == 0 {
-                let frame = grain::shown(&shown, sequence.meaning, time)?;
-                out.push(Arc::new(frame));
+                let step = self.show(shown, sequence.meaning, time);
+                self.push(step);
             } else if highest.as_ref().is_none_or(|own| own.0 <= layers[1]) {
                 highest = Some((layers[1], shown));
             }
         }
         if let (Some((_, shown)), Some(sequence)) = (highest, &self.sequence) {
-            let frame = grain::shown(&shown, sequence.meaning, time)?;
-            out.push(Arc::new(frame));
+            let step = self.show(shown, sequence.meaning, time);
+            self.push(step);
         }
         if started.is_some() {
             return Err(ENDS);
         }
         Ok(())
     }
+}
 
-    fn flush(&mut self, _out: &mut Vec<Arc<Frame>>) {}
+/// Returns how much larger a length of a reference is, in 16384ths.
+fn scale(from: u32, to: u32) -> i64 {
+    ((i64::from(from) << 14) + i64::from(to / 2)) / i64::from(to)
+}
+
+impl Decode for Decoder {
+    fn decode(&mut self, data: &[u8], time: i64, out: &mut Vec<Arc<Frame>>) -> Result<(), Broken> {
+        self.submit(data.to_vec(), time);
+        let most = if self.is_large { 0 } else { self.ahead };
+        while let Some(first) = self.waiting.front() {
+            if self.waiting.len() <= most && !first.is_settled() {
+                break;
+            }
+            self.settle(out)?;
+        }
+        Ok(())
+    }
+
+    fn work_ahead(&mut self, packets: usize) {
+        self.ahead = packets;
+        if packets == 0 {
+            self.crews = None;
+        } else if self.crews.is_none() {
+            self.crews = Some([READERS, PAINTERS].map(Crew::new));
+        }
+    }
+
+    fn settle(&mut self, out: &mut Vec<Arc<Frame>>) -> Result<(), Broken> {
+        self.settle_first(out)
+    }
+
+    fn behind(&self) -> usize {
+        self.waiting.len()
+    }
+
+    fn flush(&mut self, out: &mut Vec<Arc<Frame>>) {
+        while !self.waiting.is_empty() {
+            let _ = self.settle(out);
+        }
+    }
 
     fn reset(&mut self) {
         self.slots = Slots::default();
+        self.waiting.clear();
+        for crew in self.crews.iter().flatten() {
+            crew.clear();
+        }
     }
 }
