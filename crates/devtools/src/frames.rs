@@ -542,9 +542,7 @@ impl Agent {
         self.emit(place, Topic::Page, "Page.frameNavigated", || {
             object! { "frame": describe(self, place), "type": "Navigation" }
         });
-        if self.top_of(place) == place {
-            self.preload_all(window, place);
-        }
+        self.preload_all(window, place);
         let states = ["init", "commit", "DOMContentLoaded", "load"];
         for state in states.into_iter().take(if is_loaded { 4 } else { 3 }) {
             self.reach(place, state);

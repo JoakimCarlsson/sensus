@@ -530,7 +530,7 @@ impl Web {
             Act::Release => hand.buttons.set(before & !bit),
             Act::Move => {}
         }
-        let device = self.device.get();
+        let device = self.device_for(Some(global));
         let is_out =
             !(0.0..device.width).contains(&mouse.x) || !(0.0..device.height).contains(&mouse.y);
         if is_out && before == 0 && hand.drag.get().is_none() {

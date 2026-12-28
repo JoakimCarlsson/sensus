@@ -672,7 +672,10 @@ impl Agent {
     fn hold(&self, request: &Request, paused: Paused, reason: Option<&str>) {
         let number = self.traffic.last.get() + 1;
         self.traffic.last.set(number);
-        let name = format!("interception-job-{number}.{}", self.engine);
+        let name = match paused.is_login {
+            true => format!("interception-job-login-{}.{}", paused.ticket, self.engine),
+            false => format!("interception-job-{number}.{}", self.engine),
+        };
         let kind = kind_of(request);
         let mut params = object! {
             "requestId": name.clone(),
@@ -814,7 +817,10 @@ impl Agent {
             }
             shown
         });
-        let text = (!listeners.is_empty() && !is_served).then(|| head_text(head));
+        let came = (!listeners.is_empty() && !is_served).then(|| self.loader().came(ticket));
+        let came = came.flatten();
+        let came = came.as_ref().unwrap_or(head);
+        let text = (!listeners.is_empty() && !is_served).then(|| head_text(came));
         let text = text.flatten();
         let known = {
             let mut calls = self.traffic.calls.borrow_mut();
@@ -850,9 +856,9 @@ impl Agent {
             let mut extra = object! {
                 "requestId": id.clone(),
                 "blockedCookies": Json::Array(Vec::new()),
-                "headers": show_headers(head.headers.iter()),
+                "headers": show_headers(came.headers.iter()),
                 "resourceIPAddressSpace": "Loopback",
-                "statusCode": u32::from(head.status),
+                "statusCode": u32::from(came.status),
             };
             if let Some(text) = &text {
                 extra.set("headersText", text.clone());

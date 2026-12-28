@@ -90,7 +90,7 @@ fn mouse(agent: &Agent, session: &Session, params: &Json) -> Answer {
     };
     let clicks = params.get("clickCount").as_i64().unwrap_or(0);
     let is_free = params.get("buttons").as_i64().unwrap_or(0) == 0;
-    let device = agent.web().device.get();
+    let device = agent.web().device_for(Some(window));
     let is_outside = x < 0.0 || y < 0.0 || x >= device.width || y >= device.height;
     if matches!(act, Act::Move) && is_free && is_outside {
         return Ok(nothing());

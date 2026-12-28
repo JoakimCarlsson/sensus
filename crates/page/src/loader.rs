@@ -406,6 +406,12 @@ impl Loader {
         None
     }
 
+    /// Returns the start of a response as the server sent it, which may say only
+    /// that what is kept is still right.
+    pub fn came(&self, ticket: u32) -> Option<Head> {
+        self.transfers.borrow().get(&ticket)?.came.clone()
+    }
+
     /// Sends a request again with a name and password.
     pub fn log_in(&self, ticket: u32, user: &str, password: &str) -> bool {
         let Some(transfer) = self.transfers.borrow_mut().remove(&ticket) else {

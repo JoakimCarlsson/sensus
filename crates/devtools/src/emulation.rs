@@ -51,9 +51,8 @@ pub fn set_agent(agent: &Agent, params: &Json) -> Answer {
     let name = text(params, "userAgent")?;
     let mut overrides = agent.loader().overrides.borrow_mut();
     overrides.user_agent = Some(name.to_owned()).filter(|name| !name.is_empty());
-    if let Some(language) = params.get("acceptLanguage").as_str() {
-        overrides.language = Some(language.to_owned()).filter(|text| !text.is_empty());
-    }
+    let language = params.get("acceptLanguage").as_str();
+    overrides.language = language.filter(|text| !text.is_empty()).map(str::to_owned);
     overrides.hints = hints(params.get("userAgentMetadata"));
     let platform = params.get("platform").as_str();
     overrides.platform = platform.filter(|name| !name.is_empty()).map(str::to_owned);

@@ -579,6 +579,11 @@ impl Web {
         };
         let first = view
             .first_spot(node)
+            .or_else(|| {
+                let length = node.as_text()?.len() as u32;
+                let (number, _) = view.text_rects(node, 0, length).into_iter().next()?;
+                Some(number)
+            })
             .or_else(|| match crate::shapes::root_of(&view, node) {
                 Some(root) => view.first_spot(root),
                 None => {

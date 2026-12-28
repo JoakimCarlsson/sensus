@@ -248,7 +248,10 @@ impl Web {
             let Some(anchor) = held.or_else(|| seen.choose(old_port, now)) else {
                 continue;
             };
-            let Some(found) = seen.node(anchor).and_then(|node| now.first_spot(node)) else {
+            let Some((first, found)) = seen
+                .node(anchor)
+                .and_then(|node| Some((before.first_spot(node)?, now.first_spot(node)?)))
+            else {
                 continue;
             };
             if seen.has_changed(anchor, now) {
@@ -259,7 +262,7 @@ impl Web {
                 port: new_port,
                 ..seen
             };
-            let moved = after.edge(found) - seen.edge(anchor);
+            let moved = after.edge(found) - seen.edge(first);
             if moved.abs() < 0.5 {
                 continue;
             }
