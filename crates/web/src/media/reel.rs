@@ -174,7 +174,7 @@ impl Content {
                 let place = movie.seek(track.id, time).ok()?;
                 Some(Spot::File(place, track))
             }
-            Content::Stock(stock) => stock.seek(side, time).map(Spot::Stock),
+            Content::Stock(stock) => stock.seek(side, time.max(0)).map(Spot::Stock),
         }
     }
 

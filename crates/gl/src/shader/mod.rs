@@ -18,7 +18,7 @@ mod tests;
 mod tokens;
 mod tree;
 
-use run::{Input, Machine, Register, NONE};
+use run::{Input, Machine, NONE, Register};
 use std::sync::Arc;
 
 /// How many vertices or pixels take a step together. Pixels come in squares of

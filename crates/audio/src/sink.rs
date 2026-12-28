@@ -1,6 +1,5 @@
 //! Where sound goes in the end.
 
-use std::sync::Arc;
 use std::time::Instant;
 
 /// Something that plays sound. What is written is played in order at the pace of
@@ -19,9 +18,6 @@ pub trait Sink: Send {
     /// Returns how many samples of each channel were not played yet.
     fn buffered(&mut self) -> usize;
 }
-
-/// Makes a sink for a rate and a number of channels, which it must take.
-pub type MakeSink = Arc<dyn Fn(u32, usize) -> Box<dyn Sink> + Send + Sync>;
 
 /// Plays nothing, but takes as long as if it did.
 pub struct Silent {

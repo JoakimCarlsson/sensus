@@ -253,7 +253,7 @@ fn settle(web: &Web, own: &Context) {
 
 /// Reports whether sound may start by itself.
 fn may_start(web: &Web) -> bool {
-    web.shared.sound.is_free() || web.was_active()
+    super::is_free() || web.was_active()
 }
 
 /// Notes that a node will be told something: that it ended, or that it is to
@@ -462,7 +462,7 @@ fn build(
     let rate = graph.rate();
     let engine = match &offline {
         Some(own) => Engine::hasty(graph, own.channels, own.length, tell),
-        None => Engine::paced(graph, 2 * latency, sink(web, rate, is_mute), tell),
+        None => Engine::paced(graph, 2 * latency, sink(rate, is_mute), tell),
     };
     let name = if offline.is_some() {
         "OfflineAudioContext"
@@ -495,11 +495,10 @@ fn build(
 }
 
 /// Returns what makes the sink of a context.
-fn sink(web: &Web, rate: f64, is_mute: bool) -> impl Fn() -> Box<dyn Sink> + Send + 'static {
-    let shared = Arc::clone(&web.shared);
+fn sink(rate: f64, is_mute: bool) -> impl Fn() -> Box<dyn Sink> + Send + 'static {
     move || match is_mute {
         true => Box::new(Silent::new(rate as u32, CHANNELS)),
-        false => shared.sound.sink(rate as u32, CHANNELS),
+        false => super::sink(rate as u32, CHANNELS),
     }
 }
 
@@ -722,7 +721,7 @@ fn set_sink(web: &Web, this: Obj, args: &[Value]) -> Result {
         crate::object::head(&this)
             .expect("the interface was checked")
             .forget("sinkId");
-        let make = sink(web, own.engine.rate(), is_mute);
+        let make = sink(own.engine.rate(), is_mute);
         own.engine.change_sink(make);
         web.resolve_promise(promise, Value::UNDEFINED);
         tell(web, this, "sinkchange");

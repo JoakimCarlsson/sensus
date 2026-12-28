@@ -351,7 +351,7 @@ impl Web {
     /// Reports whether an element may be heard though the user never did
     /// anything, or will not be heard.
     fn may_play(&self, node: NodeRef) -> bool {
-        self.shared.sound.is_free()
+        crate::audio::is_free()
             || self.was_active()
             || self.media(node).is_free.get()
             || self.is_quiet(node)
@@ -378,7 +378,7 @@ impl Web {
         if !is_asked || !self.may_play(node) {
             return;
         }
-        let waits_for_sight = !self.shared.sound.is_free()
+        let waits_for_sight = !crate::audio::is_free()
             && !self.is_unseen.get()
             && node.is_html(name::video)
             && media.loudness() == 0.0;
@@ -443,20 +443,18 @@ impl Web {
         let media = self.media(node);
         media.laps.set(0.0);
         let queue = stream::queue_of(node);
-        let sound = &self.shared.sound;
-        let is_heard = sound.has_sink() && media.loudness() > 0.0;
+        let is_heard = crate::audio::has_ears() && media.loudness() > 0.0;
         if (queue.is_none() && !is_heard) || media.rate.get() == 0.0 {
             return;
         }
-        let shared = Arc::clone(&self.shared);
-        let make = move |rate, channels| shared.sound.sink(rate, channels);
+
         let output = match queue {
             Some(queue) => {
                 queue.clear();
                 queue.set_volume(media.audible());
                 Output::Node(queue)
             }
-            None => Output::Device(Box::new(make)),
+            None => Output::Device(Box::new(crate::audio::sink)),
         };
         if let Some(object) = media.object.get().as_object()
             && media.reel().is_none()
@@ -489,7 +487,7 @@ impl Web {
             }
             speaker.is_some() == (media.loudness() > 0.0)
         };
-        if !is_kept && stream::queue_of(node).is_none() && self.shared.sound.has_sink() {
+        if !is_kept && stream::queue_of(node).is_none() && crate::audio::has_ears() {
             self.restart_clock(node);
         }
     }
@@ -558,7 +556,9 @@ impl Web {
             return self.play_again(node, duration);
         }
         media.stop_clock();
-        media.speaker.take();
+        if let Some(speaker) = media.speaker.take() {
+            speaker.finish();
+        }
         media.put(duration);
         self.time_marches(node, true);
         if media.paused.get() {

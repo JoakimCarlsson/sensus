@@ -206,8 +206,6 @@ pub struct Shared {
     pub caches: Mutex<crate::service::cache::Caches>,
     /// The service workers.
     pub services: Mutex<crate::service::registry::Registry>,
-    /// How sound is played.
-    pub sound: crate::audio::Settings,
     /// Whether there were any.
     has_services: AtomicBool,
 }

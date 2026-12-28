@@ -22,6 +22,11 @@ const NAP: Duration = Duration::from_millis(40);
 const RATE: u32 = 48_000;
 /// Channels of the sound a device is given.
 const EARS: usize = 2;
+/// How long the end of a sound may take to be played.
+const LAST: Duration = Duration::from_millis(300);
+/// How much silence follows the end, in microseconds, as devices may keep a last
+/// piece that is too short for them.
+const TAIL: i64 = 50_000;
 /// Gaps between packets that are filled with silence, in microseconds.
 const GAP: i64 = 20_000;
 /// How many packets may fail one after the other before playback does.
@@ -54,6 +59,8 @@ struct State {
     manner: Manner,
     /// Whether nobody needs it anymore.
     is_over: bool,
+    /// When it is over though there may be more, as the end was reached.
+    until: Option<Instant>,
     /// The position that was heard at some moment, counted on when the sound
     /// starts again.
     heard: Option<(i64, Instant)>,
@@ -81,7 +88,9 @@ pub struct Speaker {
 
 impl Drop for Speaker {
     fn drop(&mut self) {
-        lock(&self.booth.state).is_over = true;
+        let mut state = lock(&self.booth.state);
+        state.is_over = state.until.is_none();
+        drop(state);
         self.booth.wake.notify_all();
     }
 }
@@ -99,6 +108,7 @@ impl Speaker {
         let state = State {
             manner,
             is_over: false,
+            until: None,
             heard: None,
         };
         let booth = Arc::new(Booth {
@@ -118,6 +128,11 @@ impl Speaker {
     pub fn tune(&self, manner: Manner) {
         lock(&self.booth.state).manner = manner;
         self.booth.wake.notify_all();
+    }
+
+    /// Lets what is left of the sound be heard, as its end was reached.
+    pub fn finish(self) {
+        lock(&self.booth.state).until = Some(Instant::now() + LAST);
     }
 
     /// Notes that there is more to read.
@@ -152,6 +167,8 @@ struct Player<'b> {
     stretch: Option<(Stretch, u32, usize)>,
     /// How many packets failed since the last that did not.
     broken: u32,
+    /// Whether the end was read.
+    is_done: bool,
 }
 
 /// What came of reading.
@@ -176,6 +193,7 @@ impl<'b> Player<'b> {
             laps: 0,
             stretch: None,
             broken: 0,
+            is_done: false,
         }
     }
 
@@ -194,7 +212,8 @@ impl<'b> Player<'b> {
             };
             let manner = {
                 let mut state = lock(&self.booth.state);
-                if state.is_over {
+                let is_late = state.until.is_some_and(|until| until <= Instant::now());
+                if state.is_over || is_late {
                     return;
                 }
                 let is_heard = sink.is_some() && waiting > 0.0;
@@ -249,7 +268,7 @@ impl<'b> Player<'b> {
             let Some(track) = content.track(Side::Sound) else {
                 return Turn::Missing;
             };
-            self.spot = content.seek(Side::Sound, (self.at - track.warmup).max(0));
+            self.spot = content.seek(Side::Sound, self.at - track.warmup);
         }
         let Some(spot) = &mut self.spot else {
             return Turn::Missing;
@@ -271,7 +290,12 @@ impl<'b> Player<'b> {
                 }
                 self.silence(missing)
             }
-            Step::End => Turn::Missing,
+            Step::End if self.is_done => Turn::Missing,
+            Step::End => {
+                self.is_done = true;
+                self.at += TAIL;
+                self.silence(TAIL)
+            }
         }
     }
 
@@ -312,6 +336,7 @@ impl<'b> Player<'b> {
             return Turn::Nothing;
         }
         self.broken = 0;
+        self.is_done = false;
         media::trim(packet, &track, 0, &mut sound);
         if sound.is_empty() || sound.rate == 0 {
             return Turn::Nothing;

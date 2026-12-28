@@ -8,53 +8,42 @@ pub mod param;
 pub mod stream;
 pub mod worklet;
 
-use crate::shared::lock;
 use crate::web::Web;
 use audio::Sound;
 use audio::graph::News;
-use audio::sink::{MakeSink, Silent, Sink};
+use audio::sink::{Silent, Sink};
 use js::value::Value;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// How the sound of pages is played.
-#[derive(Default)]
-pub struct Settings {
-    /// Makes what plays it, if not a clock that plays nothing.
-    make: Mutex<Option<MakeSink>>,
-    /// Whether it may start though the user never did anything.
-    is_free: AtomicBool,
+/// Whether sound may start though the user never did anything.
+pub static IS_FREE: AtomicBool = AtomicBool::new(false);
+/// Whether the user hears the sound of pages.
+static IS_HEARD: AtomicBool = AtomicBool::new(false);
+
+/// Lets the user hear the sound of pages. Returns whether there is something to
+/// play it.
+pub fn let_hear() -> bool {
+    IS_HEARD.store(true, Ordering::Relaxed);
+    audio::pulse::is_there()
 }
 
-impl Settings {
-    /// Sets what makes the sinks of contexts that are made from now on.
-    pub fn set_sink(&self, make: MakeSink) {
-        *lock(&self.make) = Some(make);
+/// Makes what plays sound: a clock that plays nothing unless the user is to hear
+/// it.
+pub fn sink(rate: u32, channels: usize) -> Box<dyn Sink> {
+    match has_ears() {
+        true => audio::pulse::open(rate, channels),
+        false => Box::new(Silent::new(rate, channels)),
     }
+}
 
-    /// Makes a sink.
-    pub fn sink(&self, rate: u32, channels: usize) -> Box<dyn Sink> {
-        let make = lock(&self.make).clone();
-        match make {
-            Some(make) => make(rate, channels),
-            None => Box::new(Silent::new(rate, channels)),
-        }
-    }
+/// Reports whether somebody can hear anything.
+pub fn has_ears() -> bool {
+    IS_HEARD.load(Ordering::Relaxed)
+}
 
-    /// Reports whether somebody can hear anything.
-    pub fn has_sink(&self) -> bool {
-        lock(&self.make).is_some()
-    }
-
-    /// Sets whether sound may start though the user never did anything.
-    pub fn set_free(&self, is_free: bool) {
-        self.is_free.store(is_free, Ordering::Relaxed);
-    }
-
-    /// Reports whether sound may start though the user never did anything.
-    pub fn is_free(&self) -> bool {
-        self.is_free.load(Ordering::Relaxed)
-    }
+/// Reports whether sound may start though the user never did anything.
+pub fn is_free() -> bool {
+    IS_FREE.load(Ordering::Relaxed)
 }
 
 /// What other threads tell about sound.

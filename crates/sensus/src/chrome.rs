@@ -122,6 +122,14 @@ impl Flags {
                     flags.extensions = value.split(',').map(str::to_owned).collect();
                 }
                 "--auto-open-devtools-for-tabs" => flags.opens_tools = true,
+                "--autoplay-policy" if value == "no-user-gesture-required" => {
+                    web::audio::IS_FREE.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                "--play-sound" => {
+                    if !web::audio::let_hear() {
+                        eprintln!("sensus: no PulseAudio server to play sound with");
+                    }
+                }
                 _ if !name.starts_with('-') => flags.page = Some(word.clone()),
                 _ => {}
             }

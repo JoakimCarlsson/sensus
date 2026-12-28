@@ -7,6 +7,7 @@ pub mod graph;
 pub mod mp3;
 pub mod opus;
 pub mod pcm;
+pub mod pulse;
 pub mod resample;
 pub mod sink;
 pub mod stretch;
