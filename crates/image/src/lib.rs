@@ -1,5 +1,6 @@
-//! Reads and writes pictures: PNG, JPEG, GIF, WebP, BMP and ICO.
+//! Reads and writes pictures: PNG, JPEG, GIF, WebP, AVIF, BMP and ICO.
 
+mod avif;
 mod bmp;
 mod gif;
 mod jpeg;
@@ -190,6 +191,8 @@ pub enum Kind {
     Gif,
     /// WebP.
     Webp,
+    /// AV1 Image File Format.
+    Avif,
     /// Windows bitmap.
     Bmp,
     /// Windows icon or cursor.
@@ -220,6 +223,7 @@ impl Kind {
             ] => Some(Kind::Webp),
             [b'B', b'M', ..] => Some(Kind::Bmp),
             [0, 0, 1 | 2, 0, ..] => Some(Kind::Ico),
+            data if avif::is_avif(data) => Some(Kind::Avif),
             _ => None,
         }
     }
@@ -231,6 +235,7 @@ impl Kind {
             Kind::Jpeg => "image/jpeg",
             Kind::Gif => "image/gif",
             Kind::Webp => "image/webp",
+            Kind::Avif => "image/avif",
             Kind::Bmp => "image/bmp",
             Kind::Ico => "image/x-icon",
         }
@@ -259,6 +264,7 @@ pub fn read_small(data: &[u8], shift: u32) -> Result<Picture, Broken> {
         Kind::Jpeg => jpeg::read(data, shift),
         Kind::Gif => gif::read(data),
         Kind::Webp => webp::read(data),
+        Kind::Avif => avif::read(data),
         Kind::Bmp => bmp::read(data),
         Kind::Ico => bmp::read_icon(data),
     }

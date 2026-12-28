@@ -3,8 +3,13 @@
 pub mod av1;
 mod color;
 pub mod h264;
+mod light;
 pub mod vp8;
 pub mod vp9;
+mod wide;
+
+pub use light::Shades;
+use wide::wide;
 
 use std::sync::Arc;
 

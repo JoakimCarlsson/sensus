@@ -125,6 +125,7 @@ pub fn measure(data: &[u8]) -> Result<(u32, u32), Broken> {
         Some(Kind::Jpeg) => jpeg(data),
         Some(Kind::Gif) => little16(data, 6).zip(little16(data, 8)),
         Some(Kind::Webp) => webp(data),
+        Some(Kind::Avif) => crate::avif::measure(data),
         Some(Kind::Bmp | Kind::Ico) => return Ok(crate::read(data)?.size()),
         None => return Err(Broken("the format is not known")),
     };

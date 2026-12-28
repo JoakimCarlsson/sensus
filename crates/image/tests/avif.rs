@@ -1,0 +1,62 @@
+//! Reads small AVIF files. The sums are those of pixels that were compared
+//! with what Chrome shows.
+
+use image::{Kind, Picture, measure, read};
+
+/// A picture that lets light through, is cut to 40 by 30 pixels, turned and
+/// mirrored.
+const TURNED: &[u8] = include_bytes!("turned.avif");
+/// A picture of 10 bits made of four cells.
+const GRID: &[u8] = include_bytes!("grid.avif");
+/// Two frames that are shown three times.
+const MOVING: &[u8] = include_bytes!("moving.avif");
+
+/// Returns the FNV-1a sum of the pixels of all frames.
+fn sum(picture: &Picture) -> u64 {
+    let frames = picture.frames.iter();
+    let bytes = frames.flat_map(|frame| frame.bitmap.pixels.as_flattened());
+    bytes.fold(0xcbf2_9ce4_8422_2325, |sum, byte| {
+        (sum ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
+/// Pictures that do not move come out as in Chrome.
+#[test]
+fn reads_stills() {
+    let picture = read(TURNED).unwrap();
+    assert_eq!((picture.size(), picture.orientation), ((40, 30), 5));
+    assert_eq!(sum(&picture), 0x5bed_87cd_188a_66ad);
+    let picture = read(GRID).unwrap();
+    assert_eq!((picture.size(), picture.orientation), ((128, 128), 1));
+    assert_eq!(sum(&picture), 0xa002_3694_f4bb_394a);
+}
+
+/// Frames come with their times.
+#[test]
+fn reads_frames() {
+    let picture = read(MOVING).unwrap();
+    let times: Vec<u32> = picture.frames.iter().map(|frame| frame.duration).collect();
+    assert_eq!((picture.loops, &times[..]), (3, &[80, 300][..]));
+    assert_eq!(sum(&picture), 0xcd0_74f6_c40f_80a9);
+}
+
+/// The format and the size are known without decoding.
+#[test]
+fn measures() {
+    assert_eq!(Kind::of(TURNED), Some(Kind::Avif));
+    assert_eq!(measure(TURNED), Ok((30, 40)));
+    assert_eq!(measure(GRID), Ok((128, 128)));
+    assert_eq!(measure(MOVING), Ok((48, 32)));
+}
+
+/// Damaged files may fail, but nothing else.
+#[test]
+fn survives_damage() {
+    for file in [TURNED, GRID, MOVING] {
+        for at in 0..file.len().min(900) {
+            let mut own = file.to_vec();
+            own[at] ^= 1 << (at % 8);
+            let _ = (measure(&own), read(&own), read(&file[..at]));
+        }
+    }
+}
