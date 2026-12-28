@@ -345,8 +345,8 @@ impl Pixels {
         }))
     }
 
-    /// Draws the picture made of shapes of an element. Returns nothing if it has
-    /// no size.
+    /// Draws the picture made of shapes of an element. One without a size has no
+    /// pixels.
     fn drawn(web: &Web, node: NodeRef, document: NodeRef) -> Option<Pixels> {
         let given = |local| {
             let value = attribute(node, local).and_then(|value| parse_integer(&value));
@@ -357,7 +357,16 @@ impl Pixels {
         let given = (given(name::width), given(name::height));
         let (natural, size) =
             with_picture(node, |shown| (shown.natural(), shown.vector_size(given)))?;
-        let size = size.filter(|(width, height)| *width >= 0.5 && *height >= 0.5)?;
+        let is_large = |own: &(f64, f64)| own.0 >= 0.5 && own.1 >= 0.5;
+        let Some(size) = size.filter(is_large) else {
+            return Some(Pixels {
+                width: 0,
+                height: 0,
+                surface: Arc::default(),
+                raw: None,
+                is_fixed: None,
+            });
+        };
         let own = natural
             .and_then(|own| own.width.zip(own.height))
             .unwrap_or(size);

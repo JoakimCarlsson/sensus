@@ -459,12 +459,13 @@ fn read_sizes(text: &str, device: &Device) -> f64 {
 /// Returns whether pictures of a type can be shown.
 fn is_shown_type(kind: &str) -> bool {
     let kind = kind.split(';').next().unwrap_or("").trim();
-    const KNOWN: [&str; 9] = [
+    const KNOWN: [&str; 10] = [
         "image/png",
         "image/apng",
         "image/jpeg",
         "image/gif",
         "image/webp",
+        "image/avif",
         "image/bmp",
         "image/x-icon",
         "image/vnd.microsoft.icon",
