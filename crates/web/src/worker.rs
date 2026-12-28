@@ -495,6 +495,12 @@ impl Web {
         self.scope().worker().is_ready.get()
     }
 
+    /// Reports whether the script of a worker is on its way.
+    pub fn is_worker_loading(&self) -> bool {
+        let own = self.scope().worker();
+        own.first.borrow().is_none() && !own.is_ready.get()
+    }
+
     /// Ends a worker soon.
     pub fn stop_worker(&self) {
         self.mailbox.stop();

@@ -20,6 +20,7 @@ net = { workspace = true }
 page = { workspace = true }
 render = { workspace = true }
 time = { workspace = true }
+ring = { workspace = true }
 url = { workspace = true }
 web = { workspace = true }
 

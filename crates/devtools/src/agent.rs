@@ -1,6 +1,7 @@
 //! The part of the protocol that runs next to a page: it takes commands of
 //! clients between the tasks of the page and tells them what happens.
 
+use crate::extensions::Program;
 use crate::message::{self, Answer, Sink, fail, frame_name, invalid, loader_name, unknown};
 use crate::remote::Handles;
 use dom::NodeRef;
@@ -13,13 +14,16 @@ use page::{Loader, Page};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 use web::Web;
 use web::shared::{Waker, lock};
 
 /// How long to wait for something that may never come.
 const LONGEST: Duration = Duration::from_secs(3600);
+/// How long a document may take to come before those who asked for it are told
+/// that it does.
+const SLOW: Duration = Duration::from_millis(200);
 /// How long nothing is loaded before the network counts as idle.
 const IDLE: Duration = Duration::from_millis(500);
 
@@ -34,6 +38,21 @@ pub struct Command {
     pub method: String,
     /// More about it.
     pub params: Json,
+}
+
+/// The size, place and state of a window on the desktop.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Shape {
+    /// How far it is from the left.
+    pub left: f64,
+    /// How far it is from the top.
+    pub top: f64,
+    /// The width.
+    pub width: f64,
+    /// The height.
+    pub height: f64,
+    /// The word for its state.
+    pub state: &'static str,
 }
 
 /// Something for a page to take care of.
@@ -60,6 +79,21 @@ pub enum Note {
     Close(u32),
     /// What pages may do changed.
     Granted,
+    /// The window on the desktop has another size, place or state.
+    Moved(Shape),
+    /// Whether any certificate is accepted.
+    Trust(bool),
+    /// The time zone and language of the page that began a worker.
+    Settle(String, String),
+    /// A page came to the front of its window or is not there anymore.
+    Shown {
+        /// The place of the page.
+        place: u32,
+        /// Whether it is in front.
+        is_shown: bool,
+        /// Whether its window is the one that is used.
+        is_used: bool,
+    },
     /// The page is to end.
     Quit,
 }
@@ -131,14 +165,32 @@ pub trait Host: Send + Sync {
     fn opened(&self, engine: u32, place: u32, opener: Option<u32>, url: &str) -> bool;
     /// A window shows something else.
     fn changed(&self, engine: u32, place: u32, title: &str, url: &str);
+    /// A client wants a window in front of others.
+    fn raised(&self, engine: u32, place: u32);
     /// A window got something to be stored under a name.
     fn downloaded(&self, engine: u32, place: u32, url: &str, name: &str, body: &[u8]);
     /// A page or worker starts a worker.
     fn spawned(&self, agent: &Agent, start: web::worker::Start);
     /// A window was closed.
     fn closed(&self, engine: u32, place: u32);
+    /// Returns what extensions add to a document of a page.
+    fn programs(&self, engine: u32, address: &url::Url, is_top: bool) -> Vec<Program>;
     /// The page ended.
     fn ended(&self, engine: u32);
+}
+
+/// A command that asked for a document and waits for it.
+pub struct Visit {
+    /// The number of the request.
+    pub ticket: u32,
+    /// The number of the command.
+    pub command: i64,
+    /// Who sent it.
+    pub session: Rc<Session>,
+    /// The place of the window.
+    pub place: u32,
+    /// When a server began to answer.
+    pub since: Option<Instant>,
 }
 
 /// What a session wants to be told about.
@@ -156,6 +208,8 @@ pub enum Topic {
     Log,
     /// Nodes.
     Dom,
+    /// Questions about accounts of other sites.
+    Accounts,
 }
 
 /// A client that follows a window.
@@ -173,11 +227,17 @@ pub struct Session {
     /// Functions of the client by name, with the world they are for.
     pub bindings: RefCell<Vec<(String, Option<String>)>>,
     /// Programs for new documents.
-    pub scripts: RefCell<Vec<Preload>>,
+    pub scripts: RefCell<Vec<Rc<Preload>>>,
     /// Whether it takes care of elements that are dragged.
     pub intercepts_drags: Cell<bool>,
     /// Whether it takes care of controls that want files.
     pub intercepts_files: Cell<bool>,
+    /// Whether it turns down controls that want files.
+    pub cancels_files: Cell<bool>,
+    /// Whether it is told about them in any case.
+    pub follows_files: Cell<bool>,
+    /// Whether what programs log comes with copies for WebDriver.
+    pub copies: Cell<bool>,
     /// Whether it follows the page around this worker.
     pub is_shadow: bool,
 }
@@ -210,6 +270,8 @@ pub struct Preload {
     pub source: String,
     /// The world it runs in, if not that of the page.
     pub world: Option<String>,
+    /// The channels the function in the source gets, if it is one.
+    pub channels: Option<Json>,
 }
 
 /// Where programs of clients run: a window or a world in it.
@@ -264,6 +326,8 @@ pub struct Awaited {
     pub has_preview: bool,
     /// The group of the value.
     pub group: String,
+    /// How it is copied for WebDriver.
+    pub copied: Json,
 }
 
 /// Something a program wrote to the console.
@@ -341,8 +405,10 @@ pub struct Agent {
     last: Cell<u32>,
     /// Where the first window goes once clients are ready.
     pub start: RefCell<Option<url::Url>>,
+    /// Commands for a worker whose script did not come yet.
+    late: RefCell<Vec<Command>>,
     /// Commands to go to an address, by the number of the request.
-    pub visits: RefCell<Vec<(u32, i64, Rc<Session>)>>,
+    pub visits: RefCell<Vec<Visit>>,
     /// What is known about requests.
     pub traffic: crate::traffic::Traffic,
     /// What clients have not read yet.
@@ -357,20 +423,28 @@ pub struct Agent {
     pub is_going: Cell<bool>,
     /// What clients pretend.
     pub pretence: RefCell<crate::emulation::Pretence>,
+    /// The files clients chose last, by the number of the control.
+    pub chosen: RefCell<HashMap<u32, Vec<String>>>,
     /// Whether the page is to end.
     is_over: Cell<bool>,
     /// The name of the frame a worker was made in; none for pages.
     pub owner: Option<String>,
+    /// Whether it is a worker several pages use.
+    pub is_apart: bool,
+    /// The workers it began.
+    pub workers: RefCell<Vec<Weak<Link>>>,
 }
 
 impl Agent {
-    /// Makes an agent for a page, or for a worker if it has an owner.
+    /// Makes an agent for a page, or for a worker if it has an owner. The flag
+    /// tells whether several pages use that.
     pub fn new(
         page: Page,
         engine: u32,
         link: Arc<Link>,
         host: Arc<dyn Host>,
         owner: Option<String>,
+        is_apart: bool,
     ) -> Rc<Agent> {
         let kept = Rc::new(Kept::default());
         let roots = Rc::clone(&kept);
@@ -387,6 +461,7 @@ impl Agent {
             last: Cell::new(0),
             start: RefCell::default(),
             visits: RefCell::default(),
+            late: RefCell::default(),
             traffic: crate::traffic::Traffic::default(),
             streams: crate::print::Streams::default(),
             coverage: crate::coverage::Coverage::default(),
@@ -394,8 +469,11 @@ impl Agent {
             is_download: Cell::new(false),
             is_going: Cell::new(false),
             pretence: RefCell::default(),
+            chosen: RefCell::default(),
             is_over: Cell::new(false),
             owner,
+            is_apart,
+            workers: RefCell::default(),
         });
         agent.web().is_controlled.set(true);
         let main = match agent.owner {
@@ -417,6 +495,29 @@ impl Agent {
         if was_offline != is_offline {
             self.web().tell_online(!is_offline);
         }
+    }
+
+    /// Changes the time zone and language programs see, also in the workers it
+    /// began. Returns whether there is such a time zone, and changes nothing
+    /// otherwise.
+    pub fn relocate(&self, zone: String, locale: String) -> bool {
+        let mut overrides = self.loader().overrides.borrow_mut();
+        let old_zone = std::mem::replace(&mut overrides.zone, zone.clone());
+        let old_locale = std::mem::replace(&mut overrides.locale, locale.clone());
+        drop(overrides);
+        if !self.page.settle() {
+            let mut overrides = self.loader().overrides.borrow_mut();
+            (overrides.zone, overrides.locale) = (old_zone, old_locale);
+            return false;
+        }
+        self.workers.borrow_mut().retain(|link| {
+            let link = link.upgrade();
+            if let Some(link) = &link {
+                link.put(Note::Settle(zone.clone(), locale.clone()));
+            }
+            link.is_some()
+        });
+        true
     }
 
     /// Returns the engine.
@@ -530,6 +631,11 @@ impl Agent {
             if self.is_over.get() {
                 break;
             }
+            if !self.late.borrow().is_empty() && !self.web().is_worker_loading() {
+                for command in self.late.take() {
+                    self.command(&command);
+                }
+            }
             let wait = self.settle_network();
             if !self.page.step(wait) {
                 if self.owner.is_some() {
@@ -565,6 +671,9 @@ impl Agent {
                     scripts: RefCell::default(),
                     intercepts_drags: Cell::new(false),
                     intercepts_files: Cell::new(false),
+                    cancels_files: Cell::new(false),
+                    follows_files: Cell::new(false),
+                    copies: Cell::new(false),
                     is_shadow,
                 });
                 if self.owner.is_some() && !is_shadow && self.web().is_worker_ready() {
@@ -585,7 +694,17 @@ impl Agent {
                     }
                 }
             }
-            Note::Command(command) => self.command(&command),
+            Note::Command(command) => {
+                let is_run = matches!(
+                    command.method.as_str(),
+                    "Runtime.evaluate" | "Runtime.callFunctionOn"
+                );
+                if is_run && self.owner.is_some() && self.web().is_worker_loading() {
+                    self.late.borrow_mut().push(command);
+                } else {
+                    self.command(&command);
+                }
+            }
             Note::Release(place) => self.release(place),
             Note::Close(_) if self.owner.is_some() => self.web().stop_worker(),
             Note::Close(place) => {
@@ -595,6 +714,35 @@ impl Agent {
                 }
             }
             Note::Granted => self.web().grants_changed(),
+            Note::Moved(shape) => {
+                let mut device = self.web().device.get();
+                if self.pretence.borrow().size.is_none() {
+                    (device.width, device.height) = (shape.width, shape.height);
+                    (device.screen_width, device.screen_height) = (
+                        device.screen_width.max(shape.width),
+                        device.screen_height.max(shape.height),
+                    );
+                }
+                (device.left, device.top) = (shape.left, shape.top);
+                device.outer = Some((shape.width, shape.height));
+                device.is_hidden = shape.state == "minimized";
+                self.web().set_device(device);
+            }
+            Note::Shown {
+                place,
+                is_shown,
+                is_used,
+            } => {
+                if let Some(window) = self.window_at(place) {
+                    self.web().set_front(window, is_shown, is_used);
+                }
+            }
+            Note::Trust(is_insecure) => {
+                self.loader().overrides.borrow_mut().is_insecure = is_insecure;
+            }
+            Note::Settle(zone, locale) => {
+                self.relocate(zone, locale);
+            }
             Note::Quit => self.is_over.set(true),
         }
     }
@@ -672,10 +820,17 @@ impl Agent {
             "Profiler" => Some(crate::coverage::run_profiler(self, name)),
             "Tracing" => Some(crate::tracing::run(self, session, name, &command.params)),
             "Security" | "Performance" | "Audits" | "HeapProfiler" | "Inspector"
-            | "ServiceWorker" | "WebAuthn" | "Overlay"
+            | "ServiceWorker" | "Overlay"
                 if matches!(name, "enable" | "disable") =>
             {
                 Some(Ok(message::nothing()))
+            }
+            "WebAuthn" => Some(crate::passkeys::run(self, name, &command.params)),
+            "FedCm" => {
+                if matches!(name, "enable" | "disable") {
+                    session.follow(Topic::Accounts, name == "enable");
+                }
+                Some(crate::passkeys::run_accounts(self, name, &command.params))
             }
             "Log" => Some(match name {
                 "enable" | "disable" => {
@@ -788,6 +943,19 @@ impl Agent {
                 wait = wait.min(left);
             }
         }
+        let mut slow = Vec::new();
+        for visit in &*self.visits.borrow() {
+            let Some(since) = visit.since else { continue };
+            let left = (since + SLOW).saturating_duration_since(now);
+            if left.is_zero() {
+                slow.push((visit.place, visit.ticket));
+            } else {
+                wait = wait.min(left);
+            }
+        }
+        for (place, ticket) in slow {
+            self.visited(place, ticket, None);
+        }
         for place in quiet {
             self.reach(place, "networkAlmostIdle");
             self.reach(place, "networkIdle");
@@ -875,6 +1043,7 @@ impl Agent {
             group: "console",
             context,
             session: session.number,
+            copied: None,
         };
         crate::remote::show(self.web(), &self.handles, value, look)
             .unwrap_or_else(|_| object! { "type": "undefined" })

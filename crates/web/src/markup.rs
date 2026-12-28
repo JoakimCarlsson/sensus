@@ -44,7 +44,7 @@ fn parse(web: &Web, around: NodeRef, markup: &str, runs: bool) -> NodeRef {
     };
     let global = document::info(around.owner()).and_then(|info| info.global.get());
     let options = Options {
-        scripting: global.is_some(),
+        scripting: global.is_some() && web.device.get().has_scripts,
         shadow_roots: true,
         srcdoc: false,
     };

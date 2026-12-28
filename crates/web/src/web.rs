@@ -1,7 +1,7 @@
 //! The state all windows of a page share, and running programs in them.
 
 use crate::bind::{Classes, HOOKS};
-use crate::fetching::{Request, Waiting};
+use crate::fetching::{Request, Response, Waiting};
 use crate::idl::Interface;
 use crate::object::{data, is_a};
 use crate::range::WeakList;
@@ -163,6 +163,10 @@ pub trait Client {
     fn ask(&self, kind: crate::dialog::Question, text: &str, given: &str) -> Option<String>;
     /// Returns what the browser calls itself.
     fn user_agent(&self) -> String;
+    /// Returns the system pages are told it runs on.
+    fn platform(&self) -> String;
+    /// Returns what else pages are told about the browser.
+    fn hints(&self) -> crate::hints::Hints;
 
     /// Returns the languages the user reads as servers are told.
     fn language(&self) -> String;
@@ -173,6 +177,8 @@ pub trait Client {
     fn spawn(&self, start: crate::worker::Start);
     /// A service worker is asked for something instead of the network.
     fn passes(&self, ticket: u32, request: &Request);
+    /// The browser itself answered a request.
+    fn made(&self, ticket: u32, request: &Request, response: &Response);
     /// The service worker answered, or failed to.
     fn served(&self, ticket: u32, request: &Request, outcome: &crate::fetching::Outcome);
 }
@@ -231,6 +237,8 @@ pub struct Roots {
     pub fingers: crate::touch::Fingers,
     /// What is known of service workers.
     pub services: crate::service::container::Services,
+    /// What the user is asked about accounts.
+    pub dialog: RefCell<Option<crate::identity::Dialog>>,
 }
 
 unsafe impl Trace for Roots {
@@ -252,6 +260,9 @@ unsafe impl Trace for Roots {
         self.iterators.trace(marker);
         for waiting in self.fetches.borrow().values() {
             waiting.held.trace(marker);
+            for (held, _) in &waiting.others {
+                held.trace(marker);
+            }
         }
         for flow in self.flows.borrow().values() {
             flow.held.trace(marker);
@@ -263,6 +274,9 @@ unsafe impl Trace for Roots {
             database.trace(marker);
         }
         self.new_transactions.borrow().trace(marker);
+        if let Some(dialog) = &*self.dialog.borrow() {
+            dialog.trace(marker);
+        }
         self.sources.borrow().trace(marker);
         for module in self.modules.borrow().values() {
             module.trace(marker);
@@ -295,6 +309,8 @@ pub struct Web {
     is_flushing: Cell<bool>,
     /// Whether a program uses the browser instead of a user.
     pub is_controlled: Cell<bool>,
+    /// Whether pages are to believe that they are looked at.
+    pub is_watched: Cell<bool>,
     /// Whether observers are to be told about mutations.
     pub notifies: Cell<bool>,
     /// Whether nobody will see the page, so that style sheets need not move
@@ -328,6 +344,8 @@ pub struct Web {
     pub is_frame_due: Cell<bool>,
     /// Whether there is a network as far as programs know.
     pub is_online: Cell<bool>,
+    /// How fast programs are told the network is.
+    pub speed: Cell<crate::hints::Speed>,
     /// When the engine was made.
     pub started: Instant,
     /// What pages are shown on.
@@ -340,6 +358,8 @@ pub struct Web {
     pub clipboard: RefCell<Vec<(String, String)>>,
     /// Where the device is said to be.
     pub spot: Cell<Option<crate::grants::Spot>>,
+    /// The authenticators a tool pretends to have.
+    pub authenticators: RefCell<Vec<crate::passkeys::Authenticator>>,
     /// Is told what happens.
     pub watcher: RefCell<Option<Rc<dyn Watcher>>>,
     /// What instances of WebAssembly share, once there are any.
@@ -375,6 +395,7 @@ impl Web {
             depth: Cell::new(0),
             is_flushing: Cell::new(false),
             is_controlled: Cell::new(false),
+            is_watched: Cell::new(false),
             notifies: Cell::new(false),
             is_unseen: Cell::new(false),
             hears_motion: Cell::new(false),
@@ -391,12 +412,14 @@ impl Web {
             import_maps: RefCell::default(),
             is_frame_due: Cell::new(false),
             is_online: Cell::new(true),
+            speed: Cell::default(),
             started: clock::now(),
             device: Cell::default(),
             is_writing_style: Cell::new(false),
             turn: Cell::new(1),
             clipboard: RefCell::default(),
             spot: Cell::default(),
+            authenticators: RefCell::default(),
             watcher: RefCell::default(),
             instances: crate::wasm::Place::new(),
         });

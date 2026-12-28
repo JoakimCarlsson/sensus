@@ -284,6 +284,7 @@ impl Vm {
         let is_cycle = |text: &str| Cycle::ALL.iter().any(|(name, _)| *name == text);
         let cycle = self.checked_option(options, "hourCycle", is_cycle)?;
         let resolved = resolve(
+            self,
             &requested,
             &[
                 Keyword {

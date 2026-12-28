@@ -1,6 +1,7 @@
 //! Frames and their documents: the `Page` domain.
 
-use crate::agent::{Agent, Command, Frame, Preload, Session, Topic};
+use crate::agent::{Agent, Command, Frame, Preload, Session, Topic, Visit};
+use crate::deep::Maker;
 use crate::message::{self, Answer, fail, invalid, is_set, nothing, text, timestamp, unknown};
 use js::object::Obj;
 use js::value::Value;
@@ -16,6 +17,7 @@ use web::dialog::Question;
 use web::document::Ready;
 use web::fetching::{Mode, Request, Response};
 use web::navigation::{How, Opening};
+use web::passkeys::Passkey;
 use web::watch::Watcher;
 use web::worker::Failure;
 
@@ -30,6 +32,9 @@ pub fn run(
     let answer = match name {
         "enable" => {
             session.follow(Topic::Page, true);
+            session
+                .follows_files
+                .set(is_set(params, "enableFileChooserOpenedEvent"));
             Ok(nothing())
         }
         "disable" => {
@@ -50,7 +55,7 @@ pub fn run(
         "reload" => {
             if let Some(window) = agent.window_at(session.place) {
                 agent.is_going.set(true);
-                agent.web().reload(window);
+                agent.web().reload(window, is_set(params, "ignoreCache"));
                 agent.is_going.set(false);
             }
             Ok(nothing())
@@ -81,13 +86,17 @@ pub fn run(
         }
         "setInterceptFileChooserDialog" => {
             session.intercepts_files.set(is_set(params, "enabled"));
+            session.cancels_files.set(is_set(params, "cancel"));
             Ok(nothing())
         }
         "getLayoutMetrics" => crate::capture::metrics(agent, session),
         "captureScreenshot" => crate::capture::screenshot(agent, session, params),
         "printToPDF" => crate::print::to_pdf(agent, session, params),
-        "bringToFront"
-        | "setBypassCSP"
+        "bringToFront" => {
+            agent.host.raised(agent.engine, agent.top_of(session.place));
+            Ok(nothing())
+        }
+        "setBypassCSP"
         | "setFontFamilies"
         | "setFontSizes"
         | "setWebLifecycleState"
@@ -253,8 +262,13 @@ fn navigate(
         return Ok(Some(shown));
     }
     shown.set("loaderId", agent.loader_id(ticket));
-    let visit = (ticket, command.id, Rc::clone(session));
-    agent.visits.borrow_mut().push(visit);
+    agent.visits.borrow_mut().push(Visit {
+        ticket,
+        command: command.id,
+        session: Rc::clone(session),
+        place,
+        since: None,
+    });
     Ok(None)
 }
 
@@ -305,16 +319,18 @@ fn add_script(agent: &Agent, session: &Session, params: &Json) -> Answer {
     let world = params.get("worldName").as_str();
     let world = world.filter(|name| !name.is_empty()).map(str::to_owned);
     let name = agent.next().to_string();
-    let script = Preload {
+    let channels = params.get("channels");
+    let script = Rc::new(Preload {
         name: name.clone(),
         source,
         world,
-    };
+        channels: (!channels.is_null()).then(|| channels.clone()),
+    });
     let is_blank = agent.frame(session.place, |frame| frame.is_blank);
     if is_set(params, "runImmediately") && is_blank == Some(false) {
         for place in inside(agent, session.place) {
             if let Some(window) = agent.window_at(place) {
-                agent.preload(window, &script.source, script.world.as_deref());
+                agent.preload(session, window, &script);
             }
         }
     }
@@ -395,7 +411,9 @@ impl Agent {
         self.emit(place, Topic::Page, "Page.frameNavigated", || {
             object! { "frame": describe(self, place), "type": "Navigation" }
         });
-        self.preload_all(window, place);
+        if self.top_of(place) == place {
+            self.preload_all(window, place);
+        }
         let states = ["init", "commit", "DOMContentLoaded", "load"];
         for state in states.into_iter().take(if is_loaded { 4 } else { 3 }) {
             self.reach(place, state);
@@ -403,7 +421,38 @@ impl Agent {
     }
 
     /// Runs a program of a client in a document that is new.
-    fn preload(&self, window: Obj, source: &str, world: Option<&str>) {
+    fn preload(&self, session: &Session, window: Obj, script: &Preload) {
+        let web = self.web();
+        let realm = match script.world.as_deref() {
+            Some(name) => {
+                self.add_context(window, Some(name));
+                web.world(window, name)
+            }
+            None => web.realm_of_window(window),
+        };
+        web.nested(|| {
+            web.enter(realm, || {
+                let Some(channels) = &script.channels else {
+                    return web.run_script(script.source.as_bytes(), "");
+                };
+                let maker = Maker {
+                    agent: self,
+                    session,
+                    place: web.place_number(window),
+                };
+                let list = web.new_array(&[]);
+                for channel in channels.items() {
+                    web.push(list, maker.channel(channel.get("value")));
+                }
+                let source = format!("({}\n)", script.source);
+                let function = web.run_script(source.as_bytes(), "")?;
+                web.call(function, Value::UNDEFINED, list.dense())
+            })
+        });
+    }
+
+    /// Runs a program of an extension in a document.
+    pub fn add_program(&self, window: Obj, world: Option<&str>, source: &str) {
         let web = self.web();
         let realm = match world {
             Some(name) => {
@@ -420,28 +469,27 @@ impl Agent {
         let top = self.top_of(place);
         let sessions = self.sessions.borrow().clone();
         for session in sessions.iter().filter(|session| session.place == top) {
-            let scripts: Vec<(String, Option<String>)> = {
-                let scripts = session.scripts.borrow();
-                let copied = scripts
-                    .iter()
-                    .map(|script| (script.source.clone(), script.world.clone()));
-                copied.collect()
-            };
-            for (source, world) in scripts {
-                self.preload(window, &source, world.as_deref());
+            let scripts = session.scripts.borrow().clone();
+            for script in scripts {
+                self.preload(session, window, &script);
             }
         }
     }
 
     /// Answers the commands that asked for a document.
-    fn visited(&self, place: u32, ticket: u32, why: Option<&str>) {
+    pub fn visited(&self, place: u32, ticket: u32, why: Option<&str>) {
         let done: Vec<_> = {
             let mut visits = self.visits.borrow_mut();
             visits
-                .extract_if(.., |(known, ..)| *known == ticket)
+                .extract_if(.., |visit| visit.ticket == ticket)
                 .collect()
         };
-        for (_, id, session) in done {
+        for Visit {
+            command: id,
+            session,
+            ..
+        } in done
+        {
             let mut shown = object! {
                 "frameId": self.frame_id(place),
                 "loaderId": self.loader_id(ticket),
@@ -521,9 +569,7 @@ impl Watcher for Eyes {
                 agent.visited(place, ticket, None);
             }
             agent.add_context(global, None);
-            if response.is_some() || agent.top_of(place) == place {
-                agent.preload_all(global, place);
-            }
+            agent.preload_all(global, place);
             if agent.top_of(place) == place {
                 agent.tell_target(place);
             }
@@ -568,15 +614,14 @@ impl Watcher for Eyes {
     fn frame_gone(&self, web: &Web, global: Obj) {
         self.with(|agent| {
             let place = web.place_number(global);
-            let mut gone = inside(agent, place);
-            gone.reverse();
-            for place in gone {
-                agent.emit(place, Topic::Page, "Page.frameDetached", || {
-                    object! { "frameId": agent.frame_id(place), "reason": "remove" }
+            let gone = inside(agent, place);
+            for place in &gone {
+                agent.emit(*place, Topic::Page, "Page.frameDetached", || {
+                    object! { "frameId": agent.frame_id(*place), "reason": "remove" }
                 });
-                let mut frames = agent.kept.frames.borrow_mut();
-                frames.retain(|frame| frame.place != place);
             }
+            let mut frames = agent.kept.frames.borrow_mut();
+            frames.retain(|frame| !gone.contains(&frame.place));
         });
     }
 
@@ -591,17 +636,24 @@ impl Watcher for Eyes {
                 .as_element()
                 .is_some_and(|own| own.has_attribute(dom::name::multiple));
             let sessions = agent.sessions.borrow().clone();
-            let takes =
-                |session: &&Rc<Session>| session.place == top && session.intercepts_files.get();
             let mut is_taken = false;
-            for session in sessions.iter().filter(takes) {
-                is_taken = true;
+            let mut is_canceled = false;
+            for session in sessions.iter().filter(|session| session.place == top) {
+                let intercepts = session.intercepts_files.get();
+                is_taken |= intercepts;
+                is_canceled |= intercepts && session.cancels_files.get();
+                if !intercepts && !session.follows_files.get() {
+                    continue;
+                }
                 let params = object! {
                     "frameId": agent.frame_id(place),
                     "mode": if is_many { "selectMultiple" } else { "selectSingle" },
                     "backendNodeId": agent.number_of(node),
                 };
                 session.send("Page.fileChooserOpened", params);
+            }
+            if is_canceled {
+                web.cancel_choice(node);
             }
             is_taken
         })
@@ -623,6 +675,36 @@ impl Watcher for Eyes {
             session.send("Input.dragIntercepted", crate::hands::show_drag(transfer));
             true
         })
+    }
+
+    fn asks_account(&self, web: &Web) {
+        self.with(|agent| {
+            let shown = web
+                .roots
+                .dialog
+                .borrow()
+                .as_ref()
+                .map(crate::passkeys::show);
+            if let Some(shown) = shown {
+                agent.tell_dialog("FedCm.dialogShown", &shown);
+            }
+        });
+    }
+
+    fn key_used(&self, web: &Web, authenticator: &str, key: &Passkey, is_new: bool) {
+        self.with(|agent| {
+            let place = web.place_number(web.realm().global);
+            let method = match is_new {
+                true => "WebAuthn.credentialAdded",
+                false => "WebAuthn.credentialAsserted",
+            };
+            agent.emit_all(place, method, || {
+                object! {
+                    "authenticatorId": authenticator,
+                    "credential": crate::passkeys::describe(key),
+                }
+            });
+        });
     }
 
     fn visit_began(&self, web: &Web, global: Obj, ticket: u32, request: &Request) {
@@ -657,13 +739,15 @@ impl Watcher for Eyes {
         self.with(|agent| {
             let place = web.place_number(global);
             agent.visited(place, ticket, why);
-            if why == Some("net::ERR_ABORTED") {
-                agent.came_to_nothing(ticket);
-            }
-            if why == Some("net::ERR_ABORTED") {
-                agent.emit(place, Topic::Page, "Page.frameStoppedLoading", || {
-                    object! { "frameId": agent.frame_id(place) }
-                });
+            match why {
+                Some("net::ERR_ABORTED") => {
+                    agent.came_to_nothing(ticket);
+                    agent.emit(place, Topic::Page, "Page.frameStoppedLoading", || {
+                        object! { "frameId": agent.frame_id(place) }
+                    });
+                }
+                Some(why) => agent.refused(ticket, why),
+                None => {}
             }
         });
     }
@@ -703,7 +787,12 @@ impl Watcher for Eyes {
                 });
             }
             agent.reach(place, state);
+            if ready == Ready::Interactive {
+                agent.extend(global, place);
+            }
             if ready == Ready::Complete {
+                let scope = web.scope_of(global).expect("the object is a window");
+                let _ = web.view_of(scope.document());
                 agent.frame(place, |frame| frame.quiet_since = Instant::now());
                 agent.emit(place, Topic::Page, "Page.frameStoppedLoading", || {
                     object! { "frameId": agent.frame_id(place) }
@@ -730,6 +819,10 @@ impl Watcher for Eyes {
             let opener = (!how.is_users).then_some(opener);
             agent.host.opened(agent.engine, place, opener, url)
         })
+    }
+
+    fn holds(&self, web: &Web, global: Obj) {
+        self.with(|agent| agent.greet(web.place_number(global)));
     }
 
     fn closed(&self, web: &Web, outer: Obj) {
@@ -761,6 +854,10 @@ impl Watcher for Eyes {
         });
     }
 
+    fn sent(&self, _: &Web, global: Obj, session: &str, channel: &str, value: Value) {
+        self.with(|agent| agent.tell_sent(global, session, channel, value));
+    }
+
     fn called(&self, _: &Web, global: Obj, name: &str, payload: &str) {
         self.with(|agent| agent.tell_called(global, name, payload));
     }
@@ -775,6 +872,14 @@ impl Tap for Eyes {
         self.with(|agent| agent.passes(ticket, request));
     }
 
+    fn made(&self, ticket: u32, request: &Request, response: &web::fetching::Response) {
+        self.with(|agent| agent.made(ticket, request, response));
+    }
+
+    fn reused(&self, ticket: u32) {
+        self.with(|agent| agent.reused(ticket));
+    }
+
     fn served(&self, ticket: u32, request: &Request, outcome: &web::fetching::Outcome) {
         self.with(|agent| agent.served(ticket, request, outcome));
     }
@@ -784,7 +889,17 @@ impl Tap for Eyes {
     }
 
     fn answered(&self, ticket: u32, request: &Request, head: &Head) -> bool {
-        self.with(|agent| agent.answered(ticket, request, head))
+        self.with(|agent| {
+            let is_held = agent.answered(ticket, request, head);
+            if !is_held {
+                for visit in &mut *agent.visits.borrow_mut() {
+                    if visit.ticket == ticket {
+                        visit.since = Some(std::time::Instant::now());
+                    }
+                }
+            }
+            is_held
+        })
     }
 
     fn received(&self, ticket: u32, count: usize) {

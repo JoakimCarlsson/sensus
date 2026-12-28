@@ -107,10 +107,12 @@ pub struct Look<'l> {
     pub context: u32,
     /// The session.
     pub session: u32,
+    /// How it is copied for WebDriver, if it is.
+    pub copied: Option<&'l Json>,
 }
 
 /// Returns a number that JSON cannot hold as text.
-fn odd_number(number: f64) -> Option<&'static str> {
+pub fn odd_number(number: f64) -> Option<&'static str> {
     if number.is_nan() {
         Some("NaN")
     } else if number == f64::INFINITY {

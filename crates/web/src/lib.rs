@@ -41,8 +41,10 @@ pub mod formdata;
 pub mod frame;
 pub mod geometry;
 pub mod grants;
+pub mod hints;
 pub mod html;
 pub mod http;
+pub mod identity;
 pub mod idl;
 pub mod info;
 pub mod input;
@@ -63,6 +65,7 @@ pub mod object;
 pub mod observable;
 pub mod observer;
 pub mod origin;
+pub mod passkeys;
 pub mod pen;
 pub mod picture;
 pub mod pixels;
@@ -141,6 +144,8 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     attributes::CLASSES,
     dialog::CLASSES,
     grants::CLASSES,
+    identity::CLASSES,
+    passkeys::CLASSES,
     origin::CLASSES,
     text::CLASSES,
     collection::CLASSES,
@@ -156,6 +161,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     files::CLASSES,
     fonts::CLASSES,
     formdata::CLASSES,
+    hints::CLASSES,
     http::CLASSES,
     xhr::CLASSES,
     wasm::CLASSES,

@@ -104,7 +104,7 @@ impl Vm {
             option,
             allows: &|name, _| figures(name).is_some(),
         };
-        let mut resolved = resolve(requested, &[system]);
+        let mut resolved = resolve(self, requested, &[system]);
         let system = resolved.values.remove(0);
         let system = system.unwrap_or_else(|| usual_system(&resolved.tag));
         (resolved, system)

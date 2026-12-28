@@ -1,5 +1,6 @@
 //! What a page gets from the network, with its cookies.
 
+use crate::cache::{Cache, Entry, Found};
 use crate::tap::{Login, Tap};
 use net::websocket::{Frame, Reader, check_answer, opening_headers, to_base64};
 use net::{
@@ -14,7 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use url::Url;
 use web::Web;
-use web::fetching::{Mode, Outcome, Piece, Request, Response};
+use web::fetching::{Mode, Outcome, Piece, Request, Response, is_trustworthy};
+use web::hints::Hints;
 use web::random;
 use web::shared::lock;
 use web::websocket::{Message, Opening, SocketEvent};
@@ -62,22 +64,34 @@ pub struct Overrides {
     pub headers: Vec<(String, String)>,
     /// What the browser calls itself.
     pub user_agent: Option<String>,
+    /// The system pages are told the browser runs on.
+    pub platform: Option<String>,
     /// The languages for servers.
     pub language: Option<String>,
     /// Whether there is no network.
     pub is_offline: bool,
+    /// Responses that are kept, if some are.
+    pub cache: Option<Arc<Mutex<Cache>>>,
+    /// Whether none are kept or used again for now.
+    pub skips_cache: bool,
     /// Parts of addresses that are not asked for.
     pub blocked: Vec<String>,
     /// Whether any certificate is accepted.
     pub is_insecure: bool,
+    /// What servers are told about the browser besides its name.
+    pub hints: Option<Hints>,
+    /// The time zone, or nothing for that of the machine.
+    pub zone: String,
+    /// The language of texts for people, or nothing for the usual one.
+    pub locale: String,
 }
 
 /// A request that is under way.
 struct Transfer {
     /// Tells it from others with the same number.
     turn: u32,
-    /// The request, to give it up.
-    handle: Handle,
+    /// The request, to give it up, unless the response was kept.
+    handle: Option<Handle>,
     /// What was asked for.
     request: Request,
     /// The start of the response.
@@ -90,6 +104,21 @@ struct Transfer {
     parked: Option<Vec<Event>>,
     /// Whether a name and password were tried.
     has_login: bool,
+    /// The headers it was sent with.
+    sent: Headers,
+    /// The response that was kept, if the server is asked whether it changed.
+    stale: Option<Entry>,
+    /// The start of the response as the server sent it.
+    came: Option<Head>,
+}
+
+impl Transfer {
+    /// Gives it up.
+    fn cancel(&self) {
+        if let Some(handle) = &self.handle {
+            handle.cancel();
+        }
+    }
 }
 
 /// A web socket.
@@ -301,7 +330,7 @@ impl Loader {
         let held = self.held.borrow_mut().remove(&ticket);
         let request = held.or_else(|| {
             let transfer = self.transfers.borrow_mut().remove(&ticket)?;
-            transfer.handle.cancel();
+            transfer.cancel();
             Some(transfer.request)
         });
         let Some(request) = request else { return false };
@@ -372,7 +401,7 @@ impl Loader {
         let Some(transfer) = self.transfers.borrow_mut().remove(&ticket) else {
             return false;
         };
-        transfer.handle.cancel();
+        transfer.cancel();
         let is_proxy = transfer.head.is_some_and(|head| head.status == 407);
         let name = match is_proxy {
             true => "Proxy-Authorization",
@@ -514,6 +543,15 @@ impl Loader {
         let language = overrides.language.as_ref();
         let language = language.unwrap_or(&self.settings.language);
         headers.set_default("Accept-Language", language.as_str());
+        let hints = web::Client::hints(self);
+        if !hints.brands.is_empty() && is_trustworthy(&url) {
+            let brands = hints.brands.iter();
+            let brands = brands.map(|(brand, version)| format!("\"{brand}\";v=\"{version}\""));
+            let is_mobile = u8::from(hints.is_mobile);
+            headers.set_default("Sec-CH-UA", brands.collect::<Vec<_>>().join(", "));
+            headers.set_default("Sec-CH-UA-Mobile", format!("?{is_mobile}"));
+            headers.set_default("Sec-CH-UA-Platform", format!("\"{}\"", hints.platform));
+        }
         if url.has_credentials() {
             let part = |text: &str| url::percent_decode(text.as_bytes());
             let pair = [part(url.username()), part(url.password())].join(&b':');
@@ -535,6 +573,18 @@ impl Loader {
             .get_mut(&ticket)
             .filter(|transfer| transfer.turn == turn)?;
         let tap = self.tap();
+        if let Event::Head(head) = &event
+            && transfer.came.is_none()
+        {
+            transfer.came = Some((**head).clone());
+            let has_checked = !self.settings.insecure && !self.overrides.borrow().is_insecure;
+            if let Some(text) = head.headers.get("strict-transport-security")
+                && transfer.request.url.scheme() == "https"
+                && has_checked
+            {
+                lock(&self.jar).note_strict(&transfer.request.url.hostname(), text);
+            }
+        }
         if let Some(parked) = &mut transfer.parked {
             let is_over = matches!(event, Event::End(_) | Event::Failed(_));
             parked.push(event);
@@ -547,7 +597,7 @@ impl Loader {
         if let Some(tap) = &tap {
             match &event {
                 Event::Head(head) if transfer.head.is_none() => {
-                    let wants_login = matches!(head.status, 401 | 407) && !transfer.has_login;
+                    let wants_login = matches!(head.status, 401 | 407);
                     let is_basic = |name: &str| {
                         let mut all = head.headers.all(name);
                         all.any(|text| text.trim_start().to_ascii_lowercase().starts_with("basic"))
@@ -558,10 +608,12 @@ impl Loader {
                         true => tap.asks_login(ticket, &transfer.request, head),
                         false => Login::Decline,
                     };
-                    if let Login::Give(user, password) = login {
+                    if let Login::Give(user, password) = &login
+                        && !transfer.has_login
+                    {
                         transfer.head = Some((**head).clone());
                         drop(transfers);
-                        self.log_in(ticket, &user, &password);
+                        self.log_in(ticket, user, password);
                         return None;
                     }
                     let waits = login == Login::Wait || {
@@ -583,7 +635,9 @@ impl Loader {
             }
         }
         let transfer = transfers.get_mut(&ticket)?;
-        if let Event::Data(data) = &event {
+        if let Event::Data(data) = &event
+            && transfer.handle.is_some()
+        {
             transfer.size += data.len();
         }
         if let Event::End(framing) = &event {
@@ -593,9 +647,7 @@ impl Loader {
             Event::Head(head) => Some(&**head),
             _ => transfer.head.as_ref(),
         };
-        if transfer.request.in_pieces
-            && known.is_none_or(|head| !needs_all(&transfer.request, head))
-        {
+        if transfer.request.in_pieces && known.is_none_or(|head| !needs_all(transfer, head)) {
             let has_begun = transfer.head.is_some();
             let delivery = match event {
                 Event::Head(head) => {
@@ -608,7 +660,7 @@ impl Loader {
                     return Some(Delivery::Outcome(Ok(response)));
                 }
                 Event::Data(data) => {
-                    if tap.is_some() {
+                    if tap.is_some() || self.cache().is_some() {
                         transfer.body.extend_from_slice(&data);
                     }
                     return Some(Delivery::Piece(Piece::Data(data)));
@@ -626,6 +678,7 @@ impl Loader {
                     Delivery::Outcome(Err(error.name().to_owned()))
                 }
                 Event::End(_) => {
+                    self.keep(transfer);
                     if let Some(tap) = &tap {
                         tap.finished(ticket, &transfer.request, &transfer.body, transfer.size);
                     }
@@ -654,7 +707,7 @@ impl Loader {
                     transfer.body.extend_from_slice(&data);
                 }
                 if transfer.body.len() > MOST_BYTES {
-                    transfer.handle.cancel();
+                    transfer.cancel();
                     transfers.remove(&ticket);
                     return fail("the response is too large");
                 }
@@ -668,8 +721,19 @@ impl Loader {
                 fail(error.name())
             }
             Event::End(_) => {
-                let transfer = transfers.remove(&ticket)?;
-                let head = transfer.head?;
+                let mut transfer = transfers.remove(&ticket)?;
+                let mut head = transfer.head.take()?;
+                match transfer.stale.take().filter(|_| head.status == 304) {
+                    Some(mut entry) => {
+                        entry.renew(&head);
+                        transfer.body = entry.body.to_vec();
+                        head = entry.head.clone();
+                        if let Some(cache) = self.cache() {
+                            lock(&cache).put(entry);
+                        }
+                    }
+                    None => self.keep(&transfer),
+                }
                 let body = match decode_body(&head.headers, transfer.body, MOST_BYTES) {
                     Ok(body) => body,
                     Err(error) => {
@@ -686,6 +750,24 @@ impl Loader {
                 Some(Delivery::Outcome(Ok(response)))
             }
         }
+    }
+
+    /// Keeps a response that came from a server.
+    fn keep(&self, transfer: &Transfer) {
+        if let (Some(cache), Some(head), Some(_)) = (self.cache(), &transfer.came, &transfer.handle)
+        {
+            lock(&cache).keep(&transfer.request, &transfer.sent, head, &transfer.body);
+        }
+    }
+
+    /// Returns the cookies a request is sent with.
+    pub fn cookies_to(&self, request: &Request) -> Vec<Cookie> {
+        if !request.sends_cookies {
+            return Vec::new();
+        }
+        let jar = lock(&self.jar);
+        let found = jar.matching(&request.url, false, Self::context(request));
+        found.into_iter().cloned().collect()
     }
 
     /// Returns how a request relates to the page that makes it.
@@ -732,6 +814,12 @@ impl Loader {
     fn refusal(&self, url: &Url) -> Option<String> {
         let asked = Request::get(url.clone(), "websocket");
         self.settings.answer.as_ref()?(&asked)?.err()
+    }
+
+    /// Returns where responses are kept, if some are.
+    fn cache(&self) -> Option<Arc<Mutex<Cache>>> {
+        let overrides = self.overrides.borrow();
+        overrides.cache.clone().filter(|_| !overrides.skips_cache)
     }
 
     /// Asks for something, whatever tools think of it.
@@ -784,7 +872,6 @@ impl Loader {
         if request.api != "EventSource" {
             headers.set_default("Accept-Encoding", ACCEPT_ENCODING);
         }
-        headers.set_default("Accept", "*/*");
         let cookies = self.cookies_for(&request);
         if !cookies.is_empty() {
             headers.push("Cookie", cookies);
@@ -793,15 +880,44 @@ impl Loader {
         if let Some(body) = &request.body {
             sent.body = body.as_slice().into();
         }
-        if let Some(tap) = &tap {
-            tap.sent(ticket, &request, &sent.headers);
+        let cache = self.cache();
+        let found = match &cache {
+            Some(cache) => lock(cache).find(&request, &sent.headers),
+            None => Found::Nothing,
+        };
+        let is_strict =
+            request.url.scheme() == "http" && lock(&self.jar).is_strict(&request.url.hostname());
+        let (stale, fresh) = match found {
+            _ if is_strict => (None, Some((upgrade(&request.url), Vec::new()))),
+            Found::Fresh(entry) => (None, Some((entry.head, entry.body.to_vec()))),
+            Found::Stale(entry) => (Some(entry), None),
+            Found::Nothing => (None, None),
+        };
+        for (name, value) in stale.iter().flat_map(Entry::conditions) {
+            sent.headers.set_default(name, value);
         }
+        if let Some(tap) = &tap {
+            match fresh.is_some() && !is_strict {
+                true => tap.reused(ticket),
+                false => tap.sent(ticket, &request, &sent.headers),
+            }
+        }
+        let headers = sent.headers.clone();
         let turn = self.turns.get() + 1;
         self.turns.set(turn);
         let sender = self.sender.clone();
-        let handle = self.client.start(sent, move |event| {
+        let tell = move |event| {
             let _ = sender.send(News::Net(ticket, turn, event));
-        });
+        };
+        let handle = match fresh {
+            Some((head, body)) => {
+                tell(Event::Head(Box::new(head)));
+                tell(Event::Data(body));
+                tell(Event::End(0));
+                None
+            }
+            None => Some(self.client.start(sent, tell)),
+        };
         let transfer = Transfer {
             turn,
             handle,
@@ -811,10 +927,13 @@ impl Loader {
             size: 0,
             parked: None,
             has_login: false,
+            sent: headers,
+            stale,
+            came: None,
         };
         let old = self.transfers.borrow_mut().insert(ticket, transfer);
         if let Some(old) = old {
-            old.handle.cancel();
+            old.cancel();
         }
     }
 
@@ -826,6 +945,16 @@ impl Loader {
         }
         let path = url::percent_decode(request.url.path().as_bytes());
         let path = String::from_utf8_lossy(&path).into_owned();
+        if std::path::Path::new(&path).is_dir() {
+            let kind = vec![("Content-Type".to_owned(), "text/html".to_owned())];
+            let body = list_folder(&path).map_err(|error| error.to_string())?;
+            return Ok(Response::new(
+                request.url.clone(),
+                200,
+                kind,
+                body.into_bytes(),
+            ));
+        }
         let body = std::fs::read(&path).map_err(|error| error.to_string())?;
         let kind = vec![("Content-Type".to_owned(), kind_of(&path).to_owned())];
         Ok(Response::new(request.url.clone(), 200, kind, body))
@@ -840,10 +969,69 @@ fn length_of(head: &Head) -> usize {
     length.unwrap_or(0).min(MOST_RESERVED)
 }
 
+/// Returns the answer the browser itself gives to a request without encryption
+/// for a host that wants it.
+fn upgrade(url: &Url) -> Head {
+    let mut headers = Headers::default();
+    let address = url.to_string();
+    headers.push("Location", format!("https{}", &address["http".len()..]));
+    headers.push("Non-Authoritative-Reason", "HSTS");
+    Head {
+        status: 307,
+        reason: "Internal Redirect".to_owned(),
+        headers,
+        version: net::Version::Http11,
+        remote: None,
+        connection: (0, false),
+        tls: None,
+        timing: None,
+        size: 0,
+    }
+}
+
+/// Returns the version of Chrome in what a browser calls itself.
+fn version_in(name: &str) -> &str {
+    let rest = name.split_once("Chrome/").map_or("", |(_, rest)| rest);
+    rest.split(' ').next().unwrap_or("")
+}
+
+/// Writes a page that lists what is in a folder.
+fn list_folder(path: &str) -> std::io::Result<String> {
+    let escape = |text: &str| {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('"', "&quot;")
+    };
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let end = if entry.path().is_dir() { "/" } else { "" };
+        names.push(format!("{}{end}", entry.file_name().to_string_lossy()));
+    }
+    names.sort();
+    let title = format!("Index of {}/", escape(path.trim_end_matches('/')));
+    let mut page = format!("<!DOCTYPE html><title>{title}</title><h1>{title}</h1><ul>");
+    for name in names {
+        let address = url::serialize_form([("", name.as_str())], encoding::Encoding::UTF_8);
+        let address = address
+            .trim_start_matches('=')
+            .replace('+', "%20")
+            .replace("%2F", "/");
+        let folder = path.trim_end_matches('/');
+        page.push_str(&format!(
+            "<li><a href=\"file://{}/{address}\">{}</a>",
+            escape(folder),
+            escape(&name)
+        ));
+    }
+    Ok(page + "</ul>")
+}
+
 /// Reports whether a response is of use to the page only once all of it came: it
 /// is packed, leads elsewhere or gives permission.
-fn needs_all(request: &Request, head: &Head) -> bool {
-    request.is_preflight
+fn needs_all(transfer: &Transfer, head: &Head) -> bool {
+    transfer.request.asker.is_some()
+        || head.status == 304 && transfer.stale.is_some()
         || head.headers.contains("content-encoding")
         || (300..400).contains(&head.status) && head.headers.contains("location")
 }
@@ -989,7 +1177,7 @@ impl web::Client for Loader {
         let held = self.held.borrow_mut().remove(&ticket);
         let request = held.or_else(|| {
             let transfer = transfer?;
-            transfer.handle.cancel();
+            transfer.cancel();
             Some(transfer.request)
         });
         if let (Some(tap), Some(request)) = (self.tap(), request) {
@@ -1046,6 +1234,21 @@ impl web::Client for Loader {
         own.unwrap_or_else(|| self.settings.user_agent.clone())
     }
 
+    fn platform(&self) -> String {
+        let own = self.overrides.borrow().platform.clone();
+        own.unwrap_or_else(|| "Linux x86_64".to_owned())
+    }
+
+    fn hints(&self) -> Hints {
+        let overrides = self.overrides.borrow();
+        let is_named = overrides.user_agent.is_some();
+        let own = overrides.hints.clone();
+        own.unwrap_or_else(|| match is_named {
+            true => Hints::default(),
+            false => Hints::new(version_in(&self.settings.user_agent)),
+        })
+    }
+
     fn language(&self) -> String {
         let own = self.overrides.borrow().language.clone();
         own.unwrap_or_else(|| self.settings.language.clone())
@@ -1070,6 +1273,12 @@ impl web::Client for Loader {
     fn passes(&self, ticket: u32, request: &Request) {
         if let Some(tap) = self.tap() {
             tap.passes(ticket, request);
+        }
+    }
+
+    fn made(&self, ticket: u32, request: &Request, response: &Response) {
+        if let Some(tap) = self.tap() {
+            tap.made(ticket, request, response);
         }
     }
 

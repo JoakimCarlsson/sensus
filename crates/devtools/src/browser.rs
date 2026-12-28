@@ -1,13 +1,15 @@
 //! The browser around pages: the `Browser` and `Target` domains, and who
 //! follows which page.
 
-use crate::agent::{Agent, Command, Host, Link, Note, SILENT};
+use crate::agent::{Agent, Command, Host, Link, Note, SILENT, Shape};
 use crate::crew::Crew;
+use crate::extensions::{Extension, Program};
 use crate::frames::Eyes;
 use crate::message::{
     self, Answer, Sink, fail, frame_name, invalid, is_set, nothing, text, unknown, write_answer,
     write_event,
 };
+use crate::profile::Profile;
 use json::{Json, object};
 use net::{Client, Jar};
 use page::{Page, Settings};
@@ -34,6 +36,8 @@ struct Group {
     settings: Settings,
     /// What happens to what its pages store.
     saving: Saving,
+    /// The responses its pages keep.
+    cache: Arc<Mutex<page::cache::Cache>>,
 }
 
 /// What happens to what pages store.
@@ -68,6 +72,48 @@ impl Saving {
         Some(path)
     }
 }
+
+/// The names pages use for things that can be allowed.
+const GRANTS: &[&str] = &[
+    "accelerometer",
+    "ambient-light-sensor",
+    "background-fetch",
+    "background-sync",
+    "camera",
+    "captured-surface-control",
+    "clipboard-read",
+    "clipboard-write",
+    "display-capture",
+    "fullscreen",
+    "geolocation",
+    "gyroscope",
+    "hand-tracking",
+    "idle-detection",
+    "keyboard-lock",
+    "local-fonts",
+    "local-network",
+    "local-network-access",
+    "loopback-network",
+    "magnetometer",
+    "microphone",
+    "midi",
+    "nfc",
+    "notifications",
+    "payment-handler",
+    "periodic-background-sync",
+    "persistent-storage",
+    "pointer-lock",
+    "push",
+    "screen-wake-lock",
+    "speaker-selection",
+    "storage-access",
+    "system-wake-lock",
+    "top-level-storage-access",
+    "web-app-installation",
+    "web-printing",
+    "window-management",
+    "xr-spatial-tracking",
+];
 
 /// Returns the name pages use for something a client allows, if it is known.
 fn grant_name(name: &str) -> Option<&'static str> {
@@ -133,6 +179,35 @@ struct Target {
     url: String,
     /// The title of that.
     title: String,
+    /// The number of the window on the desktop it is in.
+    window: u32,
+    /// Whether it was told to be in front, and that its window is used.
+    look: (bool, bool),
+}
+
+/// A window on the desktop, which can hold several pages.
+struct Desk {
+    /// Its number.
+    number: u32,
+    /// The name of the group its pages are of.
+    group: String,
+    /// Its size, place and state.
+    shape: Shape,
+    /// The name of the page in front.
+    active: String,
+}
+
+impl Desk {
+    /// Describes its size.
+    fn show(&self) -> Json {
+        object! {
+            "left": self.shape.left,
+            "top": self.shape.top,
+            "width": self.shape.width,
+            "height": self.shape.height,
+            "windowState": self.shape.state,
+        }
+    }
 }
 
 /// Which new targets a session follows.
@@ -177,10 +252,18 @@ struct State {
     targets: Vec<Target>,
     /// The sessions.
     sessions: Vec<Session>,
+    /// The windows on the desktop.
+    desks: Vec<Desk>,
+    /// The extensions, which pages of the first group have.
+    extensions: Vec<Extension>,
+    /// The number of the window on the desktop that is used.
+    front: u32,
     /// The connections.
     connections: Vec<Connection>,
     /// The number of the last page or connection.
     last: u32,
+    /// Whether it ended.
+    is_over: bool,
 }
 
 /// The browser.
@@ -195,6 +278,8 @@ pub struct Browser {
     crew: Crew,
     /// What changes.
     state: Mutex<State>,
+    /// Where it keeps things between runs, if anywhere.
+    profile: Mutex<Option<Profile>>,
 }
 
 impl State {
@@ -246,6 +331,75 @@ impl State {
     /// Returns the target with a name.
     fn target(&self, name: &str) -> Option<&Target> {
         self.targets.iter().find(|target| target.name == name)
+    }
+
+    /// Returns the number of the window on the desktop a new page of a group
+    /// goes to: the last one, or a new one if that is wanted.
+    fn desk_for(&mut self, group: &str, is_new: bool) -> u32 {
+        let mut known = self.desks.iter().rev();
+        if let Some(desk) = known.find(|desk| desk.group == group).filter(|_| !is_new) {
+            return desk.number;
+        }
+        let mut groups = self.groups.iter();
+        let size = groups.find(|known| known.name == group);
+        let (width, height) = size.map_or((1280.0, 720.0), |group| group.settings.size);
+        self.last += 1;
+        self.desks.push(Desk {
+            number: self.last,
+            group: group.to_owned(),
+            shape: Shape {
+                left: 0.0,
+                top: 0.0,
+                width,
+                height,
+                state: "normal",
+            },
+            active: String::new(),
+        });
+        self.last
+    }
+
+    /// Returns the window on the desktop a command names.
+    fn desk(&mut self, params: &Json) -> Result<&mut Desk, message::Failure> {
+        let number = params.get("windowId").as_i64();
+        let mut desks = self.desks.iter_mut();
+        match desks.find(|desk| Some(i64::from(desk.number)) == number) {
+            Some(desk) => Ok(desk),
+            None => fail("Browser window not found"),
+        }
+    }
+
+    /// Puts a page in front of others.
+    fn raise(&mut self, name: &str) {
+        let Some(window) = self.target(name).map(|target| target.window) else {
+            return;
+        };
+        if let Some(desk) = self.desks.iter_mut().find(|desk| desk.number == window) {
+            name.clone_into(&mut desk.active);
+            self.front = window;
+        }
+        self.tell_looks();
+    }
+
+    /// Tells pages whether they are in front.
+    fn tell_looks(&mut self) {
+        for target in self
+            .targets
+            .iter_mut()
+            .filter(|target| target.kind == "page")
+        {
+            let mut desks = self.desks.iter();
+            let is_shown = desks.any(|desk| desk.active == target.name);
+            let look = (is_shown, is_shown && target.window == self.front);
+            if target.look != look {
+                target.look = look;
+                target.link.put(Note::Shown {
+                    place: target.place,
+                    is_shown: look.0,
+                    is_used: look.1,
+                });
+            }
+        }
     }
 
     /// Tells those who are interested about a target.
@@ -448,6 +602,20 @@ impl State {
             self.detach(&follower);
         }
         self.targets.retain(|target| target.name != name);
+        let targets = &self.targets;
+        self.desks
+            .retain(|desk| targets.iter().any(|target| target.window == desk.number));
+        for desk in &mut self.desks {
+            if targets.iter().all(|target| target.name != desk.active) {
+                let mut others = targets.iter().rev();
+                let next = others.find(|target| target.window == desk.number);
+                desk.active = next.map_or_else(String::new, |next| next.name.clone());
+            }
+        }
+        if self.desks.iter().all(|desk| desk.number != self.front) {
+            self.front = self.desks.last().map_or(0, |desk| desk.number);
+        }
+        self.tell_looks();
         for session in self.sessions.iter().filter(|session| session.discovers) {
             let params = object! { "targetId": name };
             self.send(session, "Target.targetDestroyed", params);
@@ -456,8 +624,8 @@ impl State {
 }
 
 impl Browser {
-    /// Makes a browser without pages.
-    pub fn new(settings: Settings) -> Arc<Browser> {
+    /// Makes a browser without pages, which goes on with what a profile kept.
+    pub fn new(settings: Settings, profile: Option<Profile>) -> Arc<Browser> {
         let client = Arc::new(Client::new(settings.config.clone()));
         let group = Group {
             name: random::uuid().replace('-', "").to_uppercase(),
@@ -465,7 +633,11 @@ impl Browser {
             shared: Arc::default(),
             settings,
             saving: Saving::default(),
+            cache: Arc::default(),
         };
+        if let Some(profile) = &profile {
+            profile.load(&mut lock(&group.jar), &group.shared);
+        }
         Arc::new_cyclic(|this| Browser {
             this: Weak::clone(this),
             id: random::uuid(),
@@ -475,6 +647,7 @@ impl Browser {
                 groups: vec![group],
                 ..State::default()
             }),
+            profile: Mutex::new(profile),
         })
     }
 
@@ -549,6 +722,36 @@ impl Browser {
         true
     }
 
+    /// Returns the number of the window on the desktop a page is in.
+    pub fn window_of(&self, target: &str) -> u32 {
+        let state = lock(&self.state);
+        state.target(target).map_or(0, |target| target.window)
+    }
+
+    /// Reports whether it ended.
+    pub fn is_over(&self) -> bool {
+        lock(&self.state).is_over
+    }
+
+    /// Ends all pages and keeps what outlives the browser.
+    pub fn end(&self) {
+        let mut state = lock(&self.state);
+        if let Some(profile) = lock(&self.profile).take() {
+            let group = &state.groups[0];
+            if let Err(error) = profile.save(&lock(&group.jar), &group.shared) {
+                eprintln!("sensus: cannot save the profile: {error}");
+            }
+        }
+        for target in &state.targets {
+            target.link.put(Note::Quit);
+        }
+        for group in &state.groups {
+            group.shared.close();
+        }
+        state.targets.clear();
+        state.is_over = true;
+    }
+
     /// Returns what the browser calls itself.
     pub fn user_agent(&self) -> String {
         lock(&self.state).groups[0].settings.user_agent.clone()
@@ -621,11 +824,30 @@ impl Browser {
             "Browser" => self.browser(name, &params, target.as_deref()),
             "Target" => self.target(name, &params, connection, &given, target.as_deref()),
             "Storage" => self.storage(name, &params),
+            "Extensions" => {
+                crate::extensions::run(&mut lock(&self.state).extensions, name, &params)
+            }
+            "Security" if name == "setIgnoreCertificateErrors" => {
+                self.trust(is_set(&params, "ignore"));
+                Ok(nothing())
+            }
             _ => unknown(&method),
         };
         sink(write_answer(id, answer, &given));
         if method == "Browser.close" {
+            self.end();
             std::process::exit(0);
+        }
+    }
+
+    /// Notes whether pages accept any certificate.
+    fn trust(&self, is_insecure: bool) {
+        let mut state = lock(&self.state);
+        for group in &mut state.groups {
+            group.settings.insecure = is_insecure;
+        }
+        for target in &state.targets {
+            target.link.put(Note::Trust(is_insecure));
         }
     }
 
@@ -645,13 +867,19 @@ impl Browser {
             "getWindowForTarget" => {
                 let given = params.get("targetId").as_str().or(target);
                 let state = lock(&self.state);
-                let mut targets = state.targets.iter();
-                match targets.position(|known| Some(known.name.as_str()) == given) {
-                    Some(at) => Ok(object! { "windowId": at + 1, "bounds": bounds() }),
+                let window = given.and_then(|given| state.target(given));
+                let mut desks = state.desks.iter();
+                let desk = desks.find(|desk| Some(desk.number) == window.map(|own| own.window));
+                match desk {
+                    Some(desk) => Ok(object! { "windowId": desk.number, "bounds": desk.show() }),
                     None => fail("No web contents for the given target id"),
                 }
             }
-            "getWindowBounds" => Ok(object! { "bounds": bounds() }),
+            "getWindowBounds" => {
+                let mut state = lock(&self.state);
+                Ok(object! { "bounds": state.desk(params)?.show() })
+            }
+            "setWindowBounds" => self.move_window(params),
             "setDownloadBehavior" => {
                 let behavior = text(params, "behavior")?;
                 let folder = params.get("downloadPath").as_str().map(PathBuf::from);
@@ -668,18 +896,75 @@ impl Browser {
             "grantPermissions" | "setPermission" | "resetPermissions" => {
                 self.grant(name, params, target)
             }
-            "close" | "setWindowBounds" | "cancelDownload" | "setContentsSize" | "setDockTile" => {
-                Ok(nothing())
-            }
+            "close" | "cancelDownload" | "setContentsSize" | "setDockTile" => Ok(nothing()),
             _ => unknown(&format!("Browser.{name}")),
         }
     }
 
+    /// Changes the size, place or state of a window on the desktop.
+    fn move_window(&self, params: &Json) -> Answer {
+        let given = params.get("bounds");
+        let mut state = lock(&self.state);
+        let screen = state.groups[0].settings.size;
+        let desk = state.desk(params)?;
+        let wanted = given.get("windowState").as_str().unwrap_or("normal");
+        let read = |name: &str, known: f64| given.get(name).as_f64().unwrap_or(known);
+        let has_size = ["left", "top", "width", "height"]
+            .iter()
+            .any(|name| !given.get(name).is_null());
+        let word = match wanted {
+            "normal" => "normal",
+            "minimized" => "minimized",
+            "maximized" => "maximized",
+            "fullscreen" => "fullscreen",
+            _ => return invalid("Invalid window state"),
+        };
+        if has_size && word != "normal" {
+            let why = "The 'minimized', 'maximized' and 'fullscreen' states cannot be combined \
+                       with 'left', 'top', 'width' or 'height'";
+            return invalid(why);
+        }
+        if word != "normal" && !matches!(desk.shape.state, "normal") && desk.shape.state != word {
+            let why = "To make a window minimized, maximized or fullscreen, restore it to normal \
+                       state first.";
+            return fail(why);
+        }
+        desk.shape = Shape {
+            left: read("left", desk.shape.left),
+            top: read("top", desk.shape.top),
+            width: read("width", desk.shape.width),
+            height: read("height", desk.shape.height),
+            state: word,
+        };
+        if matches!(word, "maximized" | "fullscreen") {
+            (desk.shape.left, desk.shape.top) = (0.0, 0.0);
+            (desk.shape.width, desk.shape.height) = screen;
+        }
+        let (number, shape) = (desk.number, desk.shape);
+        let mut told = Vec::new();
+        for target in state
+            .targets
+            .iter()
+            .filter(|target| target.window == number)
+        {
+            if !told.contains(&target.engine) {
+                told.push(target.engine);
+                target.link.put(Note::Moved(shape));
+            }
+        }
+        Ok(nothing())
+    }
+
     /// Changes what pages may do.
     fn grant(&self, name: &str, params: &Json, target: Option<&str>) -> Answer {
-        let origin = params.get("origin").as_str();
-        let origin = origin.and_then(|origin| Url::parse(origin, None));
-        let origin = origin.map(|origin| origin.origin());
+        let read = |name: &str| {
+            let origin = Url::parse(params.get(name).as_str()?, None)?;
+            Some(origin.origin())
+        };
+        let origin = match (read("origin"), read("embeddedOrigin")) {
+            (Some(around), Some(own)) if around != own => Some(web::grants::inside(&around, &own)),
+            (origin, _) => origin,
+        };
         let state = lock(&self.state);
         let own = target.and_then(|name| state.target(name));
         let at = match own.filter(|_| params.get("browserContextId").is_null()) {
@@ -707,6 +992,10 @@ impl Browser {
             }
             "setPermission" => {
                 let name = params.get("permission").get("name").as_str().unwrap_or("");
+                let is_known = grant_name(name).is_some() || GRANTS.contains(&name);
+                if !is_known {
+                    return invalid(format!("Invalid PermissionDescriptor name: {name}"));
+                }
                 grants.set(origin, name, text(params, "setting")?);
             }
             _ => grants.clear(),
@@ -812,7 +1101,9 @@ impl Browser {
             }
             "createTarget" => {
                 let group = params.get("browserContextId").as_str();
-                let made = self.open(text(params, "url")?, group)?;
+                let is_window = is_set(params, "newWindow");
+                let is_behind = is_set(params, "background");
+                let made = self.open(text(params, "url")?, group, is_window, is_behind)?;
                 Ok(object! { "targetId": made })
             }
             "attachToTarget" => {
@@ -853,7 +1144,11 @@ impl Browser {
                     None => fail("No target with given id found"),
                 }
             }
-            "activateTarget" | "setRemoteLocations" | "exposeDevToolsProtocol" => Ok(nothing()),
+            "activateTarget" => {
+                lock(&self.state).raise(text(params, "targetId")?);
+                Ok(nothing())
+            }
+            "setRemoteLocations" | "exposeDevToolsProtocol" => Ok(nothing()),
             _ => unknown(&format!("Target.{name}")),
         }
     }
@@ -880,13 +1175,10 @@ impl Browser {
         let mut settings = state.groups[0].settings.clone();
         if let Some(server) = params.get("proxyServer").as_str() {
             let hosts = params.get("proxyBypassList").as_str().unwrap_or("");
-            match net::Proxy::parse(server) {
-                Some(mut proxy) => {
-                    proxy.bypass = split_hosts(hosts);
-                    settings.proxy = Some(Arc::new(proxy));
-                }
-                None => return invalid("Invalid proxy server"),
-            }
+            settings.proxy = net::Proxy::parse_rules(server).map(|mut proxy| {
+                proxy.bypass = split_hosts(hosts);
+                Arc::new(proxy)
+            });
         }
         let name = random::uuid().replace('-', "").to_uppercase();
         state.groups.push(Group {
@@ -895,6 +1187,7 @@ impl Browser {
             shared: Arc::default(),
             settings,
             saving: Saving::default(),
+            cache: Arc::default(),
         });
         Ok(object! { "browserContextId": name })
     }
@@ -920,12 +1213,19 @@ impl Browser {
         Ok(nothing())
     }
 
-    /// Opens a page. Returns the name of its target.
+    /// Opens a page, in a window of its own or behind others if that is wanted.
+    /// Returns the name of its target.
     ///
     /// # Errors
     ///
     /// Fails when there is no such group or the address is not valid.
-    pub fn open(&self, address: &str, group: Option<&str>) -> Result<String, message::Failure> {
+    pub fn open(
+        &self,
+        address: &str,
+        group: Option<&str>,
+        is_window: bool,
+        is_behind: bool,
+    ) -> Result<String, message::Failure> {
         let address = if address.is_empty() {
             "about:blank"
         } else {
@@ -935,7 +1235,7 @@ impl Browser {
             return fail("Failed to open a new tab");
         };
         let link = Arc::<Link>::default();
-        let (engine, settings, jar, shared, group) = {
+        let (engine, settings, jar, shared, cache, group) = {
             let mut state = lock(&self.state);
             state.last += 1;
             let engine = state.last;
@@ -952,6 +1252,7 @@ impl Browser {
                 found.settings.clone(),
                 Arc::clone(&found.jar),
                 Arc::clone(&found.shared),
+                Arc::clone(&found.cache),
                 found.name.clone(),
             )
         };
@@ -961,8 +1262,9 @@ impl Browser {
         let start = (address != "about:blank").then_some(url);
         let work = move || {
             let page = Page::with(settings, client, jar, shared);
-            let agent = Agent::new(page, engine, own, host, None);
+            let agent = Agent::new(page, engine, own, host, None, false);
             *agent.start.borrow_mut() = start;
+            agent.loader().overrides.borrow_mut().cache = Some(cache);
             let place = agent.kept.frames.borrow()[0].place;
             let _ = sender.send(place);
             follow(&agent);
@@ -975,6 +1277,7 @@ impl Browser {
         };
         let name = frame_name(engine, place);
         let mut state = lock(&self.state);
+        let window = state.desk_for(&group, is_window);
         state.targets.push(Target {
             kind: "page",
             parent: None,
@@ -987,9 +1290,21 @@ impl Browser {
             opener: None,
             url: "about:blank".to_owned(),
             title: "about:blank".to_owned(),
+            window,
+            look: (true, true),
         });
         let made = state.target(&name).expect("just added");
         state.announce("Target.targetCreated", made);
+        if is_behind && state.targets.len() > 1 {
+            let mut desks = state.desks.iter_mut();
+            let own = desks.find(|desk| desk.number == window && desk.active.is_empty());
+            if let Some(desk) = own {
+                name.clone_into(&mut desk.active);
+            }
+            state.tell_looks();
+        } else {
+            state.raise(&name);
+        }
         if !state.attach_all(&name) {
             link.put(Note::Release(place));
         }
@@ -1004,13 +1319,6 @@ pub fn split_hosts(text: &str) -> Vec<String> {
         .filter(|host| !host.is_empty())
         .map(str::to_owned)
         .collect()
-}
-
-/// Describes the size of a window.
-fn bounds() -> Json {
-    object! {
-        "left": 0, "top": 0, "width": 1280, "height": 720, "windowState": "normal",
-    }
 }
 
 /// Runs an agent that is told what its page does.
@@ -1057,6 +1365,8 @@ impl Host for Browser {
                 true => format!("Service Worker {}", start.url()),
                 false => start.name().to_owned(),
             },
+            window: 0,
+            look: (true, true),
         });
         state.share_all_holds(&name);
         let made = state.target(&name).expect("just added");
@@ -1066,10 +1376,11 @@ impl Host for Browser {
         }
         drop(state);
         let host: Arc<dyn Host> = self.this.upgrade().expect("the browser is there");
+        agent.workers.borrow_mut().push(Arc::downgrade(&link));
         let twin = agent.loader().twin();
         let work = move || {
             let page = Page::worker(twin(), start);
-            follow(&Agent::new(page, engine, link, host, Some(owner)));
+            follow(&Agent::new(page, engine, link, host, Some(owner), is_apart));
         };
         if self.crew.run(work).is_err() {
             lock(&self.state).remove(&name);
@@ -1096,10 +1407,13 @@ impl Host for Browser {
             opener,
             url: url.to_owned(),
             title: url.to_owned(),
+            window: from.window,
+            look: (true, true),
         };
         state.targets.push(made);
         let made = state.target(&name).expect("just added");
         state.announce("Target.targetCreated", made);
+        state.raise(&name);
         state.attach_all(&name)
     }
 
@@ -1117,6 +1431,10 @@ impl Host for Browser {
         url.clone_into(&mut target.url);
         let changed = state.target(&name).expect("it was found");
         state.announce("Target.targetInfoChanged", changed);
+    }
+
+    fn raised(&self, engine: u32, place: u32) {
+        lock(&self.state).raise(&frame_name(engine, place));
     }
 
     fn downloaded(&self, engine: u32, place: u32, url: &str, name: &str, body: &[u8]) {
@@ -1171,6 +1489,17 @@ impl Host for Browser {
             };
             tell("Browser.downloadProgress", params);
         }
+    }
+
+    fn programs(&self, engine: u32, address: &Url, is_top: bool) -> Vec<Program> {
+        let state = lock(&self.state);
+        let mut targets = state.targets.iter();
+        let group = targets.find(|target| target.engine == engine);
+        if group.is_none_or(|target| target.group != state.groups[0].name) {
+            return Vec::new();
+        }
+        let all = state.extensions.iter();
+        all.flat_map(|own| own.programs(address, is_top)).collect()
     }
 
     fn closed(&self, engine: u32, place: u32) {

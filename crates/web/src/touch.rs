@@ -4,7 +4,7 @@ use crate::bind::{Class, NEW, call};
 use crate::event::{self, Target, event as data_of, flag};
 use crate::exotic::Rules;
 use crate::idl::Interface;
-use crate::input::{Act, Moment, Mouse, held_fields};
+use crate::input::{Act, Moment, Mouse, Nib, held_fields};
 use crate::object::data;
 use crate::web::Web;
 use dom::NodeRef;
@@ -50,6 +50,8 @@ pub struct Finger {
     pub x: f64,
     /// Where it is from the top.
     pub y: f64,
+    /// How it touches.
+    pub nib: Nib,
 }
 
 /// The fingers that are on the screen.
@@ -74,6 +76,8 @@ impl Web {
     fn new_touch(&self, finger: &Finger, node: NodeRef, at: (f64, f64)) -> Obj {
         let document = crate::document::info(node.owner());
         let scroll = document.map_or((0.0, 0.0), |info| info.scroll.get());
+        let nib = finger.nib;
+        let (across, down) = nib.size.unwrap_or((2.0, 2.0));
         let fields = [
             ("identifier", finger.id.into()),
             ("target", self.wrap(node)),
@@ -83,9 +87,9 @@ impl Web {
             ("screenY", finger.y.into()),
             ("pageX", (at.0 + scroll.0).into()),
             ("pageY", (at.1 + scroll.1).into()),
-            ("radiusX", Value::int(1)),
-            ("radiusY", Value::int(1)),
-            ("force", Value::int(1)),
+            ("radiusX", (across / 2.0).into()),
+            ("radiusY", (down / 2.0).into()),
+            ("force", nib.pressure.unwrap_or(1.0).into()),
         ];
         let given = self.object_with(&fields);
         self.new_platform(Interface::named("Touch"), TouchData(given.into()))
@@ -147,7 +151,9 @@ impl Web {
             held: keys,
             is_touch: true,
         };
+        self.roots.hand.nib.set(finger.nib);
         self.tell_mouse(node, kind, &moment, None);
+        self.roots.hand.nib.set(Nib::default());
     }
 
     /// Puts fingers on the screen, one for each that is not there yet.

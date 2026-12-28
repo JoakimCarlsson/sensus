@@ -370,6 +370,13 @@ impl Zone {
             .unwrap_or_else(|| Arc::new(Zone::fixed("UTC", 0)))
     }
 
+    /// Makes a zone that is as far from universal time all year as its name
+    /// says, such as `GMT+10:00`.
+    pub fn shifted(name: &str) -> Option<Arc<Zone>> {
+        let minutes = crate::parse::parse_offset_zone(name.strip_prefix("GMT")?)?;
+        Some(Arc::new(Zone::fixed(name, minutes * 60)))
+    }
+
     /// Makes a zone whose clocks never change.
     fn fixed(name: &str, offset: i32) -> Zone {
         Zone {

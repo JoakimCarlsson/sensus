@@ -37,6 +37,7 @@ dom = { path = "crates/dom" }
 encoding = { path = "crates/encoding" }
 web = { path = "crates/web" }
 wasm = { path = "crates/wasm" }
+webdriver = { path = "crates/webdriver" }
 
 [workspace.lints.rust]
 missing_docs = "warn"

@@ -431,19 +431,11 @@ impl Web {
             return class;
         }
         if interface.is_namespace() {
-            let shape = self.root_shape(Some(scope.realm().proto(Proto::Object)));
-            let object = Object::with(
-                self,
-                Kind::Object,
-                shape,
-                ProtoData::new(interface, scope.realm()),
-            );
+            let object = self.new_namespace(scope.realm(), interface);
             place.set(Some(object));
-            self.add_tag(object, interface.name());
             if interface == wasm::NAMESPACE {
                 wasm::install(self, scope, object);
             }
-            object.set_lazy(true);
             return object;
         }
         let proto = self.proto_in(scope, interface);
@@ -489,6 +481,15 @@ impl Web {
         class
     }
 
+    /// Makes the object of a namespace for a realm.
+    fn new_namespace(&self, realm: gc::Gc<js::vm::Realm>, interface: Interface) -> Obj {
+        let shape = self.root_shape(Some(realm.proto(Proto::Object)));
+        let object = Object::with(self, Kind::Object, shape, ProtoData::new(interface, realm));
+        self.add_tag(object, interface.name());
+        object.set_lazy(true);
+        object
+    }
+
     /// Returns the constructor of an interface in the current realm.
     pub fn class_of_interface(&self, interface: Interface) -> Obj {
         self.class_in(self.scope(), interface)
@@ -506,7 +507,12 @@ impl Web {
     fn resolve_global(&self, global: Obj, scope: &Scope, name: &[u8], key: Key) {
         if let Some(interface) = Interface::find(name) {
             if self.sees_interface(scope, interface) && !interface.is_nameless() {
-                let class = self.class_in(scope, interface);
+                let twin = crate::object::data::<crate::watch::Twin>(&global);
+                let world = twin.and_then(|twin| twin.realm.get());
+                let class = match world.filter(|_| interface.is_namespace()) {
+                    Some(world) => self.new_namespace(world, interface),
+                    None => self.class_in(scope, interface),
+                };
                 self.put(global, key, class.into(), Attributes::HIDDEN);
             }
             if name != b"Window" {
@@ -610,7 +616,7 @@ impl Web {
     /// Adds a member to a prototype, constructor or object if it is
     /// implemented.
     pub fn add_member(&self, target: Obj, interface: Interface, member: Member, key: Key) {
-        if member.name().starts_with("ontouch") && !self.device.get().is_touch {
+        if member.name().starts_with("ontouch") && self.device.get().touches == 0 {
             return;
         }
         let part = match member.kind() {

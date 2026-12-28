@@ -70,6 +70,8 @@ pub struct Cookie {
     pub expires: Option<f64>,
     /// The site of the outermost page, for partitioned cookies.
     pub partition: Option<String>,
+    /// Whether nobody knows if the connection it came over was encrypted.
+    pub is_sourceless: bool,
     /// Counts up with every new cookie.
     created: u64,
 }
@@ -144,6 +146,7 @@ impl Cookie {
             same_site: SameSite::Unset,
             expires: None,
             partition: None,
+            is_sourceless: false,
             created: 0,
         };
         let (mut domain, mut max_age, mut partitioned) = (String::new(), None, false);
@@ -276,6 +279,7 @@ impl Cookie {
             same_site: SameSite::Unset,
             expires: None,
             partition: None,
+            is_sourceless: false,
             created: 0,
         }
     }
@@ -306,13 +310,16 @@ impl Cookie {
     }
 }
 
-/// All cookies of a browsing profile.
+/// All cookies of a browsing profile, and the hosts that want no other than
+/// encrypted connections.
 #[derive(Clone, Default, Debug)]
 pub struct Jar {
     /// The cookies in no particular order.
     cookies: Vec<Cookie>,
     /// Number of cookies stored so far.
     count: u64,
+    /// Those hosts, whether hosts below them want that too, and until when.
+    strict: Vec<(String, bool, f64)>,
 }
 
 impl Jar {
@@ -401,6 +408,31 @@ impl Jar {
     /// Removes the cookies for which `remove` holds.
     pub fn remove(&mut self, remove: impl Fn(&Cookie) -> bool) {
         self.cookies.retain(|cookie| !remove(cookie));
+    }
+
+    /// Notes what a host says in a `Strict-Transport-Security` header.
+    pub fn note_strict(&mut self, host: &str, text: &str) {
+        let parts = || text.split(';').map(|part| part.trim().to_ascii_lowercase());
+        let age = parts().find_map(|part| {
+            let age = part.strip_prefix("max-age=")?.trim_matches('"').parse();
+            age.ok()
+        });
+        let Some(age): Option<f64> = age else { return };
+        if host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[') {
+            return;
+        }
+        self.strict.retain(|(known, ..)| known != host);
+        if age > 0.0 {
+            let is_wide = parts().any(|part| part == "includesubdomains");
+            self.strict.push((host.to_owned(), is_wide, now() + age));
+        }
+    }
+
+    /// Reports whether a host wants no other than encrypted connections.
+    pub fn is_strict(&self, host: &str) -> bool {
+        self.strict.iter().any(|(known, is_wide, end)| {
+            *end > now() && (known == host || *is_wide && domain_matches(host, known))
+        })
     }
 }
 

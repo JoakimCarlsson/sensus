@@ -2,7 +2,7 @@
 
 use net::{Head, Headers};
 use web::dialog::Question;
-use web::fetching::{Outcome, Request};
+use web::fetching::{Outcome, Request, Response};
 use web::websocket::Opening;
 use web::worker::Start;
 
@@ -27,6 +27,10 @@ pub trait Tap {
     }
     /// A service worker is asked for something instead of the network.
     fn passes(&self, ticket: u32, request: &Request) {}
+    /// The browser itself answered a request.
+    fn made(&self, ticket: u32, request: &Request, response: &Response) {}
+    /// A response that was kept answers a request.
+    fn reused(&self, ticket: u32) {}
     /// A service worker answered, or failed to.
     fn served(&self, ticket: u32, request: &Request, outcome: &Outcome) {}
     /// A request goes to a server with these headers.

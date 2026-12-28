@@ -6,6 +6,7 @@ use crate::fetching::{Request, Response};
 use crate::idl::Interface;
 use crate::navigation::Opening;
 use crate::object::{Head, Platform, data};
+use crate::passkeys::Passkey;
 use crate::web::{WINDOW, Web};
 use crate::worker::Failure;
 use dom::NodeRef;
@@ -45,6 +46,8 @@ pub trait Watcher {
     fn opened(&self, web: &Web, global: Obj, from: Obj, url: &str, how: Opening) -> bool {
         false
     }
+    /// A new window waits. Returns once it does not have to anymore.
+    fn holds(&self, web: &Web, global: Obj) {}
     /// The window an object stands for was closed.
     fn closed(&self, web: &Web, outer: Obj) {}
     /// A program wrote to the console.
@@ -83,8 +86,15 @@ pub trait Watcher {
     fn worker_ready(&self, web: &Web) {}
     /// A program called a function a tool gave it.
     fn called(&self, web: &Web, global: Obj, name: &str, payload: &str) {}
+    /// A program sent a value over a channel a tool gave it for one of its
+    /// sessions.
+    fn sent(&self, web: &Web, global: Obj, session: &str, channel: &str, value: Value) {}
     /// The page asked for a picture of itself on paper.
     fn printed(&self, web: &Web, global: Obj) {}
+    /// A page asks the user which account of another site to use.
+    fn asks_account(&self, web: &Web) {}
+    /// A page used a key of an authenticator, or got a new one.
+    fn key_used(&self, web: &Web, authenticator: &str, key: &Passkey, is_new: bool) {}
 }
 
 /// The data of the global object of a world of its own, which shares the
@@ -206,10 +216,12 @@ impl Web {
     }
 
     /// Returns the number of the place a window is shown in, which stays the
-    /// same while it shows other documents; for workers that is 0.
+    /// same while it shows other documents; for workers and what is gone that
+    /// is 0.
     pub fn place_number(&self, global: Obj) -> u32 {
-        let scope = self.scope_of(global).expect("the object is a window");
-        scope.window.as_ref().map_or(0, |own| own.place.id)
+        let scope = self.scope_of(global);
+        let window = scope.as_ref().and_then(|scope| scope.window.as_ref());
+        window.map_or(0, |own| own.place.id)
     }
 
     /// Returns an interface that is there for sure.

@@ -152,8 +152,10 @@ pub struct Request {
     pub is_careful: bool,
     /// The number of the place whose document asks, or 0.
     pub place: u32,
-    /// Whether it only asks a server for permission.
-    pub is_preflight: bool,
+    /// The request it asks a server for permission for, if it does only that.
+    pub asker: Option<Box<Request>>,
+    /// The address of the style sheet that asks, if one does.
+    pub sheet: Option<String>,
     /// The number service workers know the window or worker by that asks, or
     /// 0 if none is to answer.
     pub client: u32,
@@ -205,7 +207,8 @@ impl Request {
             sends_cookies: true,
             is_careful: false,
             place: 0,
-            is_preflight: false,
+            asker: None,
+            sheet: None,
             client: 0,
             visit: Visit::New,
             is_lasting: false,
@@ -396,6 +399,8 @@ pub struct Waiting {
     pub held: Vec<AnyGc>,
     /// What to do with the response.
     work: Work,
+    /// What else is done with it, with cells that must stay alive.
+    pub others: Vec<(Vec<AnyGc>, Work)>,
     /// The request as it is now.
     request: Request,
     /// How often the server named another address.
@@ -454,7 +459,7 @@ pub fn is_safe_header(name: &str, value: &str) -> bool {
 }
 
 /// Reports whether an address cannot be read or changed on the way.
-fn is_trustworthy(url: &Url) -> bool {
+pub fn is_trustworthy(url: &Url) -> bool {
     let host = url.hostname();
     ["https", "wss", "file"].contains(&url.scheme())
         || host == "localhost"
@@ -612,8 +617,8 @@ impl Waiting {
         self.left.max(Relation::of(&self.request.url, &self.asker))
     }
 
-    /// Returns the request as it is sent.
-    fn packed(&self) -> Request {
+    /// Returns the request as it is sent, or the one that asks for permission.
+    fn packed(&self, is_asking: bool) -> Request {
         let mut request = self.request.clone();
         let relation = self.relation();
         request.is_foreign |= relation == Relation::CrossSite;
@@ -628,7 +633,7 @@ impl Waiting {
             Credentials::SameOrigin => !is_cross && self.tainting == Tainting::Basic,
         };
         let is_cors = self.tainting == Tainting::Cors;
-        if self.is_asking {
+        if is_asking {
             let names = self.unsafe_names();
             request.headers = vec![
                 ("Accept".to_owned(), "*/*".to_owned()),
@@ -638,7 +643,7 @@ impl Waiting {
                 let name = "Access-Control-Request-Headers".to_owned();
                 request.headers.push((name, names.join(",")));
             }
-            request.is_preflight = true;
+            request.asker = Some(Box::new(self.packed(false)));
             request.method = "OPTIONS".to_owned();
             request.body = None;
             request.sends_cookies = false;
@@ -650,7 +655,7 @@ impl Waiting {
             }
         };
         let is_quiet = ["GET", "HEAD"].contains(&&*self.request.method);
-        if !self.is_asking {
+        if !is_asking {
             for (name, value) in &self.request.own_headers {
                 add(name, value);
             }
@@ -811,7 +816,46 @@ impl Web {
         held: Vec<AnyGc>,
         work: impl FnOnce(&Web, &[AnyGc], Outcome) + 'static,
     ) -> u32 {
-        let ticket = self.start(request, held, Box::new(work), false);
+        self.fetch_as(self.take_ticket(), request, held, work)
+    }
+
+    /// Does what [`Web::fetch`] does, but shares the answer with requests of the
+    /// same document for the same thing that are under way.
+    pub fn fetch_shared(
+        &self,
+        request: Request,
+        held: Vec<AnyGc>,
+        work: impl FnOnce(&Web, &[AnyGc], Outcome) + 'static,
+    ) {
+        let is_same = |waiting: &&mut Waiting| {
+            let own = &waiting.request;
+            waiting.hops == 0
+                && own.api == request.api
+                && own.client == request.client
+                && own.place == request.place
+                && own.url == request.url
+                && own.destination == request.destination
+                && own.mode == request.mode
+                && own.credentials == request.credentials
+        };
+        let mut fetches = self.roots.fetches.borrow_mut();
+        if let Some(same) = fetches.values_mut().find(is_same) {
+            same.others.push((held, Box::new(work)));
+            return;
+        }
+        drop(fetches);
+        self.fetch(request, held, work);
+    }
+
+    /// Does what [`Web::fetch`] does with a number that was taken before.
+    pub fn fetch_as(
+        &self,
+        ticket: u32,
+        request: Request,
+        held: Vec<AnyGc>,
+        work: impl FnOnce(&Web, &[AnyGc], Outcome) + 'static,
+    ) -> u32 {
+        self.start(ticket, request, held, Box::new(work), false);
         self.advance(ticket);
         ticket
     }
@@ -856,7 +900,8 @@ impl Web {
             server: None,
             client,
         };
-        let ticket = self.start(request, held, Box::new(begin), false);
+        let ticket = self.take_ticket();
+        self.start(ticket, request, held, Box::new(begin), false);
         number.set(ticket);
         self.roots.flows.borrow_mut().insert(ticket, flow);
         self.advance(ticket);
@@ -886,12 +931,13 @@ impl Web {
     /// Hands over an answer that is there already as if it was fetched.
     pub fn answer(
         &self,
+        ticket: u32,
         held: Vec<AnyGc>,
         outcome: Outcome,
         work: impl FnOnce(&Web, &[AnyGc], Outcome) + 'static,
     ) -> u32 {
         let request = Request::get(crate::document::blank(), "document");
-        let ticket = self.start(request, held, Box::new(work), false);
+        self.start(ticket, request, held, Box::new(work), false);
         self.queue_task(Vec::new(), move |web, _| web.finish(ticket, outcome));
         ticket
     }
@@ -903,7 +949,8 @@ impl Web {
         let work = Box::new(move |_: &Web, _: &[AnyGc], outcome| {
             *inner.borrow_mut() = Some(outcome);
         });
-        let ticket = self.start(request, Vec::new(), work, true);
+        let ticket = self.take_ticket();
+        self.start(ticket, request, Vec::new(), work, true);
         self.advance(ticket);
         while result.borrow().is_none() {
             if let Some(news) = self.mailbox.take_answer(ticket) {
@@ -927,15 +974,28 @@ impl Web {
         outcome.expect("the loop ended")
     }
 
-    /// Notes a new request.
-    fn start(&self, request: Request, held: Vec<AnyGc>, work: Work, is_blocking: bool) -> u32 {
+    /// Returns a number for a new request.
+    pub fn take_ticket(&self) -> u32 {
         let ticket = self.next_ticket.get();
         self.next_ticket.set(ticket + 1);
+        ticket
+    }
+
+    /// Notes a new request.
+    fn start(
+        &self,
+        ticket: u32,
+        request: Request,
+        held: Vec<AnyGc>,
+        work: Work,
+        is_blocking: bool,
+    ) {
         let waiting = Waiting {
             asker: request.origin.clone(),
             left: Relation::SameOrigin,
             held,
             work,
+            others: Vec::new(),
             request,
             hops: 0,
             tainting: Tainting::Basic,
@@ -947,7 +1007,6 @@ impl Web {
             coming: None,
         };
         self.roots.fetches.borrow_mut().insert(ticket, waiting);
-        ticket
     }
 
     /// Forgets a request.
@@ -1040,7 +1099,13 @@ impl Web {
             }
             "data" => {
                 return match read_data_url(&url) {
-                    Some((kind, body)) => local(kind.to_string(), body),
+                    Some((kind, body)) => {
+                        let next = local(kind.to_string(), body);
+                        if let Next::Done(Ok(response)) = &next {
+                            self.client.made(ticket, request, response);
+                        }
+                        next
+                    }
                     None => fail("the address is broken"),
                 };
             }
@@ -1053,11 +1118,11 @@ impl Web {
         }
         let request = &waiting.request;
         if is_blocked_port(&url) {
-            return fail("the port is not allowed");
+            return fail("net::ERR_UNSAFE_PORT");
         }
         let is_free = request.mode == Mode::Navigate;
         if is_free || (!waiting.is_cross() && waiting.tainting == Tainting::Basic) {
-            return Next::Send(waiting.packed());
+            return Next::Send(waiting.packed(false));
         }
         match request.mode {
             Mode::SameOrigin => return fail("the address is of another origin"),
@@ -1072,7 +1137,7 @@ impl Web {
                 waiting.is_asking = !waiting.is_allowed && waiting.needs_permission();
             }
         }
-        Next::Send(waiting.packed())
+        Next::Send(waiting.packed(waiting.is_asking))
     }
 
     /// Returns the service worker that is to answer a request, with what it is
@@ -1289,8 +1354,18 @@ impl Web {
     fn finish(&self, ticket: u32, outcome: Outcome) {
         let waiting = self.roots.fetches.borrow_mut().remove(&ticket);
         if let Some(waiting) = waiting {
+            if waiting.is_asking {
+                self.client.served(ticket, &waiting.request, &outcome);
+            }
+            let shared = waiting.others.into_iter();
+            let all: Vec<_> = shared
+                .map(|(held, work)| (List::from_vec(&self.heap, held), work, outcome.clone()))
+                .collect();
             let held = List::from_vec(&self.heap, waiting.held);
             (waiting.work)(self, &held, outcome);
+            for (held, work, outcome) in all {
+                work(self, &held, outcome);
+            }
         }
     }
 
@@ -1364,7 +1439,7 @@ fn judge_served(waiting: &mut Waiting, mut response: Response) -> Option<Outcome
     if is_document {
         response.url = waiting.request.url.clone();
     }
-    if !isolation::lets_in(&response, &waiting.packed()) {
+    if !isolation::lets_in(&response, &waiting.packed(false)) {
         return fail("the server does not let the response be embedded");
     }
     Some(Ok(response))
@@ -1416,7 +1491,7 @@ fn judge(waiting: &mut Waiting, mut response: Response) -> Option<Outcome> {
             };
         }
     }
-    if !isolation::lets_in(&response, &waiting.packed()) {
+    if !isolation::lets_in(&response, &waiting.packed(false)) {
         return fail("the server does not let the response be embedded");
     }
     response.tainting = waiting.tainting;

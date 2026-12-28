@@ -202,6 +202,10 @@ pub struct Place {
     is_leaving: Cell<bool>,
     /// Whether it is about to be closed.
     is_closing: Cell<bool>,
+    /// Whether another tab is in front of it.
+    pub(crate) is_behind: Cell<bool>,
+    /// Whether another window is used.
+    pub(crate) is_left: Cell<bool>,
     /// What service workers know the next document by, with the registration
     /// that is for it.
     reserved: RefCell<Option<(String, Option<u32>)>>,
@@ -335,7 +339,7 @@ impl Web {
     }
 
     /// Returns where a window is.
-    fn place(&self, global: Obj) -> Rc<Place> {
+    pub(crate) fn place(&self, global: Obj) -> Rc<Place> {
         let scope = self.scope_of(global).expect("the object is a window");
         Rc::clone(&scope.window().place)
     }
@@ -834,6 +838,15 @@ impl Web {
             self.visit_script(global, from, &request.url);
             return true;
         }
+        let mut request = request;
+        request.place = place.id;
+        request.visit = match &how {
+            How::Reload => Visit::Reload,
+            How::Traverse(_) => Visit::History,
+            _ => Visit::New,
+        };
+        let ticket = self.take_ticket();
+        self.tell(|watcher| watcher.visit_began(self, global, ticket, &request));
         place.is_leaving.set(true);
         let may_leave = self.ask_to_leave(global);
         place.is_leaving.set(false);
@@ -841,6 +854,9 @@ impl Web {
             self.forget_lazy(frame);
         }
         if scope.window().is_closed.get() || !may_leave {
+            self.tell(|watcher| {
+                watcher.visit_ended(self, global, ticket, Some("net::ERR_ABORTED"))
+            });
             return may_leave;
         }
         let old = place.ticket.take();
@@ -856,13 +872,11 @@ impl Web {
         let outer = self.outer_of(global).as_object().expect("windows have one");
         let held = vec![outer.erase(), from.erase()];
         let asked = request.clone();
-        let source = self.source_of(from);
+        let mut source = self.source_of(from);
+        if request.client == 0 && from == global && matches!(how, How::Push) {
+            source.origin = Origin::opaque();
+        }
         let given = text.clone();
-        let visit = match &how {
-            How::Reload => Visit::Reload,
-            How::Traverse(_) => Visit::History,
-            _ => Visit::New,
-        };
         let work = move |web: &Web, held: &[AnyGc], outcome: Outcome| {
             let global = web.inner_of(object_of(held[0]));
             let entry = match &how {
@@ -871,7 +885,7 @@ impl Web {
                     url: asked.url.clone(),
                     request: asked,
                     text,
-                    state: None,
+                    state: kept_state(web, global, &how),
                     document: 0,
                     source: RefCell::new(Some(source)),
                     is_manual: Cell::new(false),
@@ -882,28 +896,22 @@ impl Web {
             }
             web.show(global, outcome, &entry, how);
         };
-        let mut request = request;
-        request.place = place.id;
-        request.visit = visit;
         let parent = self.parent_of(global);
         request.is_top = parent.is_none();
         request.is_foreign = self.is_under_strangers(parent, &request.url);
         request.embedding = parent.map_or_else(Embedding::default, |it| self.embedding_of(it));
-        let ticket = self.next_ticket.get();
         place.ticket.set(ticket);
         place.visit.set(ticket);
-        self.tell(|watcher| watcher.visit_began(self, global, ticket, &request));
-        let ticket = match given {
+        match given {
             Some(text) => {
                 let kind = "text/html;charset=utf-8".to_owned();
                 let headers = vec![("Content-Type".to_owned(), kind)];
                 let body = text.as_bytes().to_vec();
                 let response = Response::new(request.url, 200, headers, body);
-                self.answer(held, Ok(response), work)
+                self.answer(ticket, held, Ok(response), work)
             }
-            None => self.fetch(request, held, work),
+            None => self.fetch_as(ticket, request, held, work),
         };
-        place.ticket.set(ticket);
         true
     }
 
@@ -1145,8 +1153,14 @@ impl Web {
         let severs = frame.is_none()
             && !place.keeps_policy.take()
             && self.takes_ties(&place, &url, source.as_ref(), &response, is_first);
-        let (global, document) =
-            self.navigate_window(global, url.clone(), source.as_ref(), is_gone, severs);
+        let stays = is_first && !severs && !self.shown_in(global).is_open.get();
+        let (global, document) = self.navigate_window(
+            global,
+            url.clone(),
+            source.as_ref(),
+            is_gone,
+            (severs, stays),
+        );
         let own = info(document).expect("just made");
         match &how {
             How::Traverse(entry) => own.number.set(entry.document),
@@ -1312,11 +1326,12 @@ impl Web {
         let own = self.info(node);
         if let Some(global) = own.window.get() {
             let place = self.place(global);
-            self.stop_fetch(place.ticket.take());
+            let ticket = place.ticket.take();
             self.leave(global);
             own.window.set(None);
             self.destroy_window(global);
             self.tell(|watcher| watcher.frame_gone(self, global));
+            self.stop_fetch(ticket);
             self.let_go(&place, Some(node));
         }
     }
@@ -1377,8 +1392,9 @@ impl Web {
         self.visit(global, global, request, entry.text.clone(), how);
     }
 
-    /// Loads the document of a window again.
-    pub fn reload(&self, global: Obj) {
+    /// Loads the document of a window again, past responses that were kept if
+    /// the flag is set.
+    pub fn reload(&self, global: Obj, is_fresh: bool) {
         let place = self.place(global);
         let Some(entry) = place.entry.borrow().clone() else {
             return;
@@ -1387,7 +1403,8 @@ impl Web {
         if request.body.is_none() {
             request.url.clone_from(&entry.url);
         }
-        "reload".clone_into(&mut request.cache);
+        let cache = if is_fresh { "no-store" } else { "reload" };
+        cache.clone_into(&mut request.cache);
         self.visit(global, global, request, entry.text.clone(), How::Reload);
     }
 
@@ -1500,6 +1517,9 @@ impl Web {
             is_apart: how.is_apart || self.cuts_openers(from),
             ..how
         };
+        if !how.is_users {
+            self.use_activation();
+        }
         let made = self.new_top(Some(from), how);
         let scope = self.scope_of(made).expect("just made");
         if !name.eq_ignore_ascii_case("_blank") && !how.is_apart {
@@ -1513,6 +1533,7 @@ impl Web {
             let place = self.place(made);
             place.is_held.set(true);
             *place.held.borrow_mut() = Some(first);
+            self.tell(|watcher| watcher.holds(self, made));
         } else {
             self.show_first(made, first);
         }
@@ -1888,11 +1909,20 @@ fn set_state(web: &Web, this: Obj, args: &[Value], how: How) -> Result {
 fn walk(web: &Web, this: Obj, delta: i32) -> Result {
     let global = active(web, this)?;
     if delta == 0 {
-        web.reload(global);
+        web.reload(global, false);
     } else {
         web.traverse(global, delta);
     }
     Ok(Value::UNDEFINED)
+}
+
+/// Returns what a program keeps with the entry a window shows, if that is loaded
+/// again.
+fn kept_state(web: &Web, global: Obj, how: &How) -> Option<Rc<Message>> {
+    let place = web.place(global);
+    let entry = place.entry.borrow();
+    let entry = entry.as_ref().filter(|_| matches!(how, How::Reload));
+    entry.and_then(|entry| entry.state.clone())
 }
 
 /// The data of an object that tells about a part of the window: whether that

@@ -4,7 +4,7 @@ use crate::connection::{Step, Wire};
 use crate::http1::{Item, Reader, write_request};
 use crate::http2::{Http2, StreamEvent};
 use crate::sys::{Interest, Poller, Readiness, Waker, start_connect};
-use crate::{Error, Event, Proxy, ProxyKind, Request, Timing, TlsInfo};
+use crate::{Error, Event, KeyHash, Proxy, ProxyKind, Request, Timing, TlsInfo};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,6 +34,8 @@ pub struct Config {
     /// Addresses for names; a name that starts with a dot stands for all names
     /// that end with it.
     pub hosts: Vec<(String, IpAddr)>,
+    /// The hashes of public keys whose certificates are always accepted.
+    pub keys: Arc<[KeyHash]>,
 }
 
 /// Something for the network thread to do.
@@ -194,10 +196,9 @@ impl Key {
     fn new(request: &Request) -> Self {
         let host = request.url.hostname();
         let secure = matches!(request.url.scheme(), "https" | "wss");
-        let proxy = request
-            .proxy
-            .clone()
-            .filter(|proxy| !proxy.bypasses(host.trim_matches(['[', ']'])));
+        let bare = host.trim_matches(['[', ']']);
+        let proxy = request.proxy.as_ref();
+        let proxy = proxy.and_then(|proxy| proxy.choose(request.url.scheme(), bare));
         let mut key = Key {
             secure,
             host,
@@ -237,8 +238,9 @@ impl Key {
         }
     }
 
-    /// Returns what to do between connecting and the first request.
-    fn steps(&self) -> Vec<Step> {
+    /// Returns what to do between connecting and the first request. Certificates
+    /// with one of the keys are accepted.
+    fn steps(&self, keys: &Arc<[KeyHash]>) -> Vec<Step> {
         let mut steps = Vec::new();
         if let Some(proxy) = &self.proxy {
             if proxy.kind == ProxyKind::Https {
@@ -246,6 +248,7 @@ impl Key {
                     host: proxy.host.clone(),
                     http2: false,
                     insecure: self.insecure,
+                    keys: Arc::clone(keys),
                 });
             }
             if proxy.kind == ProxyKind::Socks5 {
@@ -261,6 +264,7 @@ impl Key {
                 host: self.host.clone(),
                 http2: !self.upgrade,
                 insecure: self.insecure,
+                keys: Arc::clone(keys),
             });
         }
         steps
@@ -885,7 +889,7 @@ impl Driver {
             match socket.take_error() {
                 Ok(None) => {
                     connection.connected = Some(Instant::now());
-                    let wire = Wire::new(socket, connection.key.steps());
+                    let wire = Wire::new(socket, connection.key.steps(&self.config.keys));
                     connection.phase = Phase::Preparing(wire);
                     connection.deadline = Instant::now() + CONNECT_TIMEOUT;
                 }

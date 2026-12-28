@@ -31,8 +31,8 @@ pub struct Device {
     pub has_contrast: bool,
     /// Whether colours are restricted.
     pub has_forced_colors: bool,
-    /// Whether it is used with a finger.
-    pub is_touch: bool,
+    /// How many fingers it can tell apart, 0 without a touch screen.
+    pub touches: u32,
     /// Whether scripts run.
     pub has_scripts: bool,
     /// Whether pages may choose the width they are laid out in.
@@ -42,6 +42,14 @@ pub struct Device {
     pub turn: Option<(&'static str, i32)>,
     /// The colour schemes the page names for its root: 1 for light, 2 for dark.
     pub scheme: u8,
+    /// How far the window is from the left of the screen.
+    pub left: f64,
+    /// How far the window is from the top of the screen.
+    pub top: f64,
+    /// The size of the window with what is around the page, if that differs.
+    pub outer: Option<(f64, f64)>,
+    /// Whether the window is not shown.
+    pub is_hidden: bool,
 }
 
 impl Default for Device {
@@ -57,11 +65,15 @@ impl Default for Device {
             is_still: false,
             has_contrast: false,
             has_forced_colors: false,
-            is_touch: false,
+            touches: 0,
             has_scripts: true,
             is_mobile: false,
             turn: None,
             scheme: 0,
+            left: 0.0,
+            top: 0.0,
+            outer: None,
+            is_hidden: false,
         }
     }
 }
@@ -727,9 +739,9 @@ fn evaluate(feature: &Feature, device: &Device) -> Option<bool> {
                 "color-gamut" => "srgb",
                 "dynamic-range" | "video-dynamic-range" => "standard",
                 "inverted-colors" => "none",
-                "pointer" | "any-pointer" if device.is_touch => "coarse",
+                "pointer" | "any-pointer" if device.touches > 0 => "coarse",
                 "pointer" | "any-pointer" => "fine",
-                "hover" | "any-hover" if device.is_touch => "none",
+                "hover" | "any-hover" if device.touches > 0 => "none",
                 "hover" | "any-hover" => "hover",
                 "display-mode" => "browser",
                 "scripting" if !device.has_scripts => "none",

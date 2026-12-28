@@ -741,7 +741,8 @@ fn try_place(web: &Web, object: Obj, at: usize) {
         .expect("fonts belong to globals")
         .document();
     web.hold_load(document);
-    let request = web.request(document, url, "font").shared_with(Some(""));
+    let mut request = web.request(document, url, "font").shared_with(Some(""));
+    request.sheet = Some(own.base.clone());
     let held = vec![object.erase(), document.erase()];
     web.fetch(request, held, move |web, held, outcome| {
         let object: Obj = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };

@@ -299,14 +299,18 @@ impl Vm {
 }
 
 /// Finds the language to use and the types of keys: those of options, then those
-/// of the tag.
-fn resolve(requested: &[Tag], keywords: &[Keyword]) -> Resolved {
+/// of the tag. The language of the browser is used if none is asked for.
+fn resolve(vm: &Vm, requested: &[Tag], keywords: &[Keyword]) -> Resolved {
     let found = requested
         .iter()
         .find_map(|tag| Some((available(tag)?, tag)));
     let (mut tag, wanted) = match found {
         Some((name, wanted)) => (Tag::parse(&name).unwrap_or_default(), Some(wanted)),
-        None => (Tag::parse(DEFAULT).unwrap_or_default(), None),
+        None => {
+            let usual = Tag::parse(&vm.language.borrow()).and_then(|tag| available(&tag));
+            let usual = usual.as_deref().unwrap_or(DEFAULT);
+            (Tag::parse(usual).unwrap_or_default(), None)
+        }
     };
     let base = tag.clone();
     let mut values = Vec::new();

@@ -357,6 +357,16 @@ impl Web {
         Some(block)
     }
 
+    /// Returns the address of the style sheet that names a picture.
+    pub fn sheet_naming(&self, document: NodeRef, address: &str) -> Option<String> {
+        let name = address.rsplit('/').next().unwrap_or(address);
+        let mut owned = owners_in(document).into_iter().filter_map(owned);
+        owned.find_map(|owned| {
+            let source = owned.sheet.source.borrow();
+            source.text.contains(name).then(|| source.base.clone())
+        })
+    }
+
     /// Follows an element that may have a style sheet: when it came, left or
     /// changed.
     pub fn update_sheet(&self, node: NodeRef) {
@@ -439,7 +449,7 @@ impl Web {
         }
         let integrity = attribute(node, name::integrity).unwrap_or_default();
         let fallback = attribute(node, name::charset).and_then(|label| Encoding::for_label(&label));
-        self.fetch(request, vec![node.erase()], move |web, held, outcome| {
+        self.fetch_shared(request, vec![node.erase()], move |web, held, outcome| {
             let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
             if web.info(node).ticket.get() != ticket {
                 return;
@@ -476,9 +486,7 @@ impl Web {
         let is_local = response.url.scheme() == "file" || response.url.scheme() == "data";
         let is_basic = response.tainting == Tainting::Basic;
         let has_none = response.header("content-type").is_none();
-        if !(is_css || is_quirky && is_basic || has_none && is_local)
-            || !(response.is_ok() || is_local)
-        {
+        if !(is_css || is_quirky && is_basic || has_none) || !(response.is_ok() || is_local) {
             return None;
         }
         let kind = response.header("content-type").unwrap_or("").to_owned();
@@ -550,6 +558,8 @@ impl Web {
         let own = self.info(node);
         let ticket = own.ticket.get();
         let document = node.owner();
+        let device = self.device_for(self.global_for(document));
+        let is_used = sheet.media.borrow().matches(&device);
         let rules = sheet.rules.borrow().clone();
         for rule in rules {
             let RuleKind::Import(import) = &rule.kind else {
@@ -563,16 +573,18 @@ impl Web {
                 continue;
             };
             if own.sheet_wait.get() == 0 {
-                self.hold_sheet(node, true);
+                self.hold_sheet(node, is_used);
             } else {
                 own.sheet_wait.set(own.sheet_wait.get() + 1);
-                self.hold_scripts(node);
+                if is_used {
+                    self.hold_scripts(node);
+                }
             }
             let mut request = self.request(document, url, "style");
             if let Some(base) = Url::parse(&sheet.source.borrow().base, None) {
                 request.referrer = Some(base);
             }
-            self.fetch(request, vec![node.erase()], move |web, held, outcome| {
+            self.fetch_shared(request, vec![node.erase()], move |web, held, outcome| {
                 let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
                 if web.info(node).ticket.get() != ticket {
                     return;
@@ -603,14 +615,14 @@ impl Web {
         }
     }
 
-    /// Makes scripts of the parser wait for the sheet of an element.
+    /// Makes scripts of the parser wait for the sheet of an element that the
+    /// parser inserted.
     fn hold_scripts(&self, node: NodeRef) {
         let own = self.info(node);
         let Some(info) = info(node.owner()) else {
             return;
         };
-        let is_parsing = info.parser.borrow().is_some() || info.xml.borrow().is_some();
-        if is_parsing && !own.holds_scripts.replace(true) {
+        if info.is_following.get() && !own.holds_scripts.replace(true) {
             info.sheets_waiting.set(info.sheets_waiting.get() + 1);
         }
     }

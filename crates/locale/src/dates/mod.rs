@@ -13,10 +13,18 @@ use skeleton::{
 };
 use std::cell::OnceCell;
 use std::rc::Rc;
+use std::sync::Arc;
 use time::calendar::{Calendar, Shown};
 use time::instant::TimeZone;
 use time::plain::DateTime;
 use zones::ZoneNames;
+
+/// Returns the long name of the time in a zone at a second since 1970.
+pub fn zone_name(tag: &Tag, zone: &Arc<time::Zone>, second: i64) -> String {
+    let figures: Vec<char> = ('0'..='9').collect();
+    let zone = TimeZone::Named(Arc::clone(zone));
+    ZoneNames::new(tag, &figures).name(&zone, second, 'z', 4)
+}
 
 pub use skeleton::Skeleton;
 

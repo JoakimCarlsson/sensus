@@ -1319,6 +1319,17 @@ fn window_size(web: &Web) -> (f64, f64) {
     (device.width, device.height)
 }
 
+/// Returns how far a window is from the left and top of the screen: where the
+/// device says it is, or else where it was opened.
+fn corner(web: &Web, this: Obj) -> (Value, Value) {
+    let device = web.device.get();
+    if (device.left, device.top) != (0.0, 0.0) {
+        return (device.left.into(), device.top.into());
+    }
+    let [_, _, left, top] = web.bounds_of(this);
+    (left.into(), top.into())
+}
+
 /// The members.
 pub const CLASSES: &[Class] = &[
     (
@@ -1459,15 +1470,10 @@ pub const CLASSES: &[Class] = &[
             call("moveBy", |_, _, _| Ok(Value::UNDEFINED)),
             call("resizeTo", |_, _, _| Ok(Value::UNDEFINED)),
             call("resizeBy", |_, _, _| Ok(Value::UNDEFINED)),
-            call("screenX", |web, this, _| Ok(web.bounds_of(this)[2].into())),
-            call("screenLeft", |web, this, _| {
-                Ok(web.bounds_of(this)[2].into())
-            }),
-            call("screenY", |web, this, _| Ok(web.bounds_of(this)[3].into())),
-            call(
-                "screenTop",
-                |web, this, _| Ok(web.bounds_of(this)[3].into()),
-            ),
+            call("screenX", |web, this, _| Ok(corner(web, this).0)),
+            call("screenLeft", |web, this, _| Ok(corner(web, this).0)),
+            call("screenY", |web, this, _| Ok(corner(web, this).1)),
+            call("screenTop", |web, this, _| Ok(corner(web, this).1)),
             call("screen", |web, this, _| {
                 single(web, this, "screen", Interface::named("Screen"))
             }),
@@ -1492,6 +1498,8 @@ pub const CLASSES: &[Class] = &[
             call("availHeight", |web, _, _| {
                 Ok(web.device.get().screen_height.into())
             }),
+            call("availLeft", |_, _, _| Ok(Value::ZERO)),
+            call("availTop", |_, _, _| Ok(Value::ZERO)),
             call("colorDepth", |_, _, _| Ok(Value::int(24))),
             call("pixelDepth", |_, _, _| Ok(Value::int(24))),
             call("orientation", |web, this, _| {

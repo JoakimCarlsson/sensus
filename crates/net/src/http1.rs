@@ -28,7 +28,7 @@ pub(crate) fn write_request(out: &mut Vec<u8>, request: &Request, absolute: bool
     if !request.headers.contains("host") {
         field("Host", &request.url.host_and_port());
     }
-    if !request.upgrade {
+    if !request.upgrade && !request.headers.contains("connection") {
         field("Connection", "keep-alive");
     }
     if needs_length(request) {

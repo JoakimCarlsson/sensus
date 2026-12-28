@@ -198,6 +198,33 @@ impl Web {
         if let Some(head) = crate::object::head(&global) {
             head.rules.set(Some(&FRAMES));
         }
+        *scope.origin.borrow_mut() = self.origin_for(global, &url, source, is_broken);
+        self.give_document(global, url, source);
+        self.in_realm(scope.realm(), || self.add_unforgeable(global, WINDOW));
+        self.add_mobile_members(global);
+        self.enter_window(global);
+        self.tell(|watcher| watcher.window_made(self, global));
+    }
+
+    /// Returns the origin of a document that a window is about to show.
+    fn origin_for(
+        &self,
+        global: Obj,
+        url: &Url,
+        source: Option<&Source>,
+        is_broken: bool,
+    ) -> Origin {
+        if is_broken || self.is_apart(global) {
+            return Origin::opaque();
+        }
+        let own = Origin::of(url);
+        own.or_else(|| source.map(|source| source.origin.clone()))
+            .unwrap_or_default()
+    }
+
+    /// Gives a window a new empty document.
+    fn give_document(&self, global: Obj, url: Url, source: Option<&Source>) {
+        let scope = self.scope_of(global).expect("the object is a window");
         if url.scheme() == "about"
             && let Some(parent) = scope.window().parent.get()
             && let Some(above) = self.scope_of(parent)
@@ -213,39 +240,56 @@ impl Web {
         let around = around.and_then(|parent| self.scope_of(parent));
         let is_held_safely = around.is_none_or(|around| around.is_secure.get());
         scope.is_secure.set(is_secure && is_held_safely);
-        let is_apart = self.is_apart(global);
-        *scope.origin.borrow_mut() = if is_apart || is_broken {
-            Origin::opaque()
-        } else {
-            let own = Origin::of(&url);
-            own.or_else(|| source.map(|source| source.origin.clone()))
-                .unwrap_or_default()
-        };
         let document = self.new_document(Mode::Html, url, "text/html");
         let own = info(document).expect("just made");
         own.global.set(Some(global));
         *own.fallback.borrow_mut() = source.map(|source| source.base.clone());
         scope.window().document.set(Some(document));
         scope.set_document(document);
-        self.in_realm(scope.realm(), || self.add_unforgeable(global, WINDOW));
-        self.add_mobile_members(global);
-        self.enter_window(global);
-        self.tell(|watcher| watcher.window_made(self, global));
     }
 
-    /// Replaces what a window shows. Returns the new global object and
-    /// document. With `severs` the object that stood for the window is left
-    /// to stand for a closed one, and the window joins a group of its own,
-    /// without name or opener.
+    /// Replaces the empty document a window began with, and keeps everything
+    /// else.
+    fn replace_first(&self, global: Obj, url: Url, source: Option<&Source>) {
+        let scope = self.scope_of(global).expect("the object is a window");
+        let document = scope.document();
+        for frame in self.frames(document) {
+            self.destroy_window(frame);
+        }
+        if let Some(own) = info(document) {
+            own.parser.borrow_mut().take();
+            own.global.set(None);
+        }
+        self.tell(|watcher| watcher.window_gone(self, global));
+        self.drop_services(global);
+        if let Some(head) = crate::object::head(&global) {
+            head.forget("history");
+        }
+        scope.window().registry.set(None);
+        self.give_document(global, url, source);
+        self.enter_window(global);
+    }
+
+    /// Replaces what a window shows. Returns the global object and the
+    /// document. The first flag leaves the object that stood for the window to
+    /// stand for a closed one, and the window joins a group of its own, without
+    /// name or opener. The second one keeps the global object if the next
+    /// document has the same origin.
     pub fn navigate_window(
         &self,
         old: Obj,
         url: Url,
         source: Option<&Source>,
         is_broken: bool,
-        severs: bool,
+        (severs, stays): (bool, bool),
     ) -> (Obj, NodeRef) {
         let before = self.scope_of(old).expect("the object is a window");
+        let origin = self.origin_for(old, &url, source, is_broken);
+        if stays && before.origin.borrow().key() == origin.key() {
+            *before.origin.borrow_mut() = origin;
+            self.replace_first(old, url, source);
+            return (old, before.document());
+        }
         let held = before.realm().outer.get();
         let outer = held.filter(|_| !severs);
         self.destroy_window(old);
@@ -468,6 +512,23 @@ fn start_timer(
         };
         let window = scope.window.as_ref();
         if window.is_some_and(|window| window.is_closed.get()) {
+            return;
+        }
+        if !web.device.get().has_scripts {
+            if repeats {
+                let given = List::from_vec(&web.heap, given.dense().to_vec());
+                web.in_realm(scope.realm(), || {
+                    start_timer(
+                        web,
+                        handler,
+                        delay,
+                        true,
+                        &given,
+                        inner.get(),
+                        nesting.max(6),
+                    )
+                });
+            }
             return;
         }
         scope.nesting.set(nesting);
@@ -716,9 +777,16 @@ pub const CLASSES: &[Class] = &[
             call("innerHeight", |web, this, _| {
                 Ok(web.device_for(Some(this)).height.into())
             }),
-            call("outerWidth", |web, _, _| Ok(web.device.get().width.into())),
+            call("outerWidth", |web, _, _| {
+                let device = web.device.get();
+                Ok(device.outer.map_or(device.width, |(width, _)| width).into())
+            }),
             call("outerHeight", |web, _, _| {
-                Ok(web.device.get().height.into())
+                let device = web.device.get();
+                Ok(device
+                    .outer
+                    .map_or(device.height, |(_, height)| height)
+                    .into())
             }),
             call("devicePixelRatio", |web, _, _| {
                 Ok(web.device.get().ratio.into())
@@ -828,7 +896,7 @@ pub const CLASSES: &[Class] = &[
             call("productSub", |web, _, _| Ok(web.text("20030107"))),
             call("vendor", |web, _, _| Ok(web.text("Google Inc."))),
             call("vendorSub", |web, _, _| Ok(web.text(""))),
-            call("platform", |web, _, _| Ok(web.text("Linux x86_64"))),
+            call("platform", |web, _, _| Ok(web.text(&web.client.platform()))),
             call("language", |web, _, _| {
                 let languages = web.languages();
                 Ok(web.text(languages.first().map_or("", String::as_str)))
@@ -847,7 +915,7 @@ pub const CLASSES: &[Class] = &[
             call("webdriver", |web, _, _| Ok(web.is_controlled.get().into())),
             call("pdfViewerEnabled", |_, _, _| Ok(Value::FALSE)),
             call("maxTouchPoints", |web, _, _| {
-                Ok(u32::from(web.device.get().is_touch).into())
+                Ok(web.device.get().touches.into())
             }),
             call("hardwareConcurrency", |_, _, _| {
                 let count = std::thread::available_parallelism().map_or(1, |count| count.get());
@@ -927,7 +995,7 @@ pub const CLASSES: &[Class] = &[
                 Ok(Value::UNDEFINED)
             }),
             call("reload", |web, this, _| {
-                web.reload(owner(this));
+                web.reload(owner(this), false);
                 Ok(Value::UNDEFINED)
             }),
             call("ancestorOrigins", |web, this, _| {

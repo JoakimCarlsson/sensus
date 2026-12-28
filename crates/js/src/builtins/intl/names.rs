@@ -74,7 +74,7 @@ fn construct(vm: &Vm, args: &Args) -> Result {
     let has_codes = vm.choice(options, "fallback", &choices, Some(true))?;
     let choices = [("dialect", true), ("standard", false)];
     let has_dialects = vm.choice(options, "languageDisplay", &choices, Some(true))?;
-    let tag = resolve(&requested, &[]).tag;
+    let tag = resolve(vm, &requested, &[]).tag;
     let data = DisplayNames {
         tag: tag.to_string(),
         subject,

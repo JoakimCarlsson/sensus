@@ -104,6 +104,11 @@ impl Grants {
     }
 }
 
+/// Returns the name of an origin in frames of pages of another one.
+pub fn inside(around: &str, own: &str) -> String {
+    format!("{around} {own}")
+}
+
 /// Where the device is said to be.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spot {
@@ -275,7 +280,13 @@ fn locate(web: &Web, found: Value, failed: Value) {
 impl Web {
     /// Returns `granted`, `denied` or `prompt` for something a page wants.
     pub fn grant_state(&self, global: Obj, name: &str) -> String {
-        let origin = self.origin_of(global);
+        let mut origin = self.origin_of(global);
+        if name == "storage-access" {
+            let around = self.origin_of(self.top_of(global));
+            if around != origin {
+                origin = inside(&around, &origin);
+            }
+        }
         lock(&self.shared.grants).state(&origin, name).to_owned()
     }
 

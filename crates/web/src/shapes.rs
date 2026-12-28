@@ -277,6 +277,21 @@ pub const CLASSES: &[Class] = &[
         ],
     ),
     (
+        "SVGElement",
+        &[call("ownerSVGElement", |web, this, _| {
+            let is_drawing = |node: &NodeRef| {
+                let element = node.as_element();
+                element.is_some_and(|own| {
+                    own.namespace == Namespace::Svg && own.local.as_str() == "svg"
+                })
+            };
+            let above = web.node(this).parent();
+            let own = std::iter::successors(above, |node| node.parent()).find(is_drawing);
+            Ok(web.wrap_or_null(own))
+        })],
+    ),
+    ("SVGSVGElement", &[]),
+    (
         "SVGGeometryElement",
         &[
             call("getTotalLength", |web, this, _| {

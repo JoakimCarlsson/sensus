@@ -24,7 +24,7 @@ pub fn node_name(node: NodeRef) -> String {
 }
 
 /// Returns the number programs know a kind of node by.
-fn node_type(node: NodeRef) -> u32 {
+pub fn node_type(node: NodeRef) -> u32 {
     match node.kind() {
         Kind::Element => 1,
         Kind::Attr => 2,
@@ -245,9 +245,7 @@ pub fn read_files(agent: &Agent, paths: &[String]) -> Result<Vec<js::object::Obj
     let web = agent.web();
     let list = web.new_array(&[]);
     for (path, shown) in paths.iter().flat_map(|path| files_in(Path::new(path))) {
-        let Ok(bytes) = std::fs::read(&path) else {
-            return fail(format!("Could not read {}", path.display()));
-        };
+        let bytes = std::fs::read(&path);
         let name = path.file_name().map(|name| name.to_string_lossy());
         let kind = web::mime::kind_for_name(&name.clone().unwrap_or_default());
         let modified = std::fs::metadata(&path).and_then(|data| data.modified());
@@ -256,7 +254,7 @@ pub fn read_files(agent: &Agent, paths: &[String]) -> Result<Vec<js::object::Obj
             Some(since.as_millis() as f64)
         });
         let made = web.new_file_in(
-            Blob::new(bytes, kind),
+            bytes.map_or_else(|_| Blob::gone(kind), |bytes| Blob::new(bytes, kind)),
             &name.unwrap_or_default(),
             modified.unwrap_or(0.0),
             &shown,
@@ -282,7 +280,22 @@ fn set_files(agent: &Agent, params: &Json) -> Answer {
         .collect();
     let web = agent.web();
     web.in_realm(web.realm_for(node), || {
-        let files = read_files(agent, &paths)?;
+        let known = agent
+            .chosen
+            .borrow_mut()
+            .insert(agent.number_of(node), paths.clone());
+        if !paths.is_empty()
+            && known.as_ref() == Some(&paths)
+            && web.files_of(node).len() == paths.len()
+        {
+            web.cancel_choice(node);
+            return Ok(nothing());
+        }
+        let mut files = read_files(agent, &paths)?;
+        let has_many = web::form::attribute(node, dom::name::multiple).is_some();
+        if has_many && crate::message::is_set(params, "append") {
+            files.splice(0..0, web.files_of(node));
+        }
         web.choose_files(node, files);
         Ok(nothing())
     })

@@ -155,7 +155,7 @@ impl Web {
         if start == end {
             return String::new();
         }
-        crate::html::text_between(start, end)
+        crate::html::text_between(self, start, end)
     }
 
     /// Moves the end of what is selected, or all of it.

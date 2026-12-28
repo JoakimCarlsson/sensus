@@ -1033,6 +1033,10 @@ fn call_listener(web: &Web, object: Obj, owner: Obj, listener: &Listener, place:
         return;
     };
     let realm = web.realm_of(function).unwrap_or_else(|_| web.realm());
+    let is_main = crate::watch::main_of(realm.global) == realm.global;
+    if is_main && !web.device.get().has_scripts {
+        return;
+    }
     let scope = web.scope_of(realm.global);
     let in_shadow = place
         .node()

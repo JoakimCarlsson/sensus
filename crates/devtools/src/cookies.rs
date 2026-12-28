@@ -24,7 +24,11 @@ pub fn describe(cookie: &Cookie) -> Json {
         "secure": cookie.secure,
         "session": cookie.expires.is_none(),
         "priority": "Medium",
-        "sourceScheme": if cookie.secure { "Secure" } else { "NonSecure" },
+        "sourceScheme": match (cookie.is_sourceless, cookie.secure) {
+            (true, _) => "Unset",
+            (_, true) => "Secure",
+            _ => "NonSecure",
+        },
         "sourcePort": if cookie.secure { 443 } else { 80 },
     };
     let same_site = match cookie.same_site {
@@ -82,6 +86,7 @@ pub fn read(given: &Json, other: Option<&Url>) -> Result<Cookie, Failure> {
         .as_str()
         .or(partition.as_str());
     cookie.partition = partition.map(str::to_owned);
+    cookie.is_sourceless = given.get("sourceScheme").as_str() == Some("Unset");
     Ok(cookie)
 }
 

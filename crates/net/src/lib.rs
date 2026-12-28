@@ -22,7 +22,7 @@ pub use date::{format_date, parse_date};
 pub use headers::Headers;
 pub use proxy::{Proxy, ProxyKind};
 pub use sys::{Interest, Poller, Readiness, Waker};
-pub use tls::TlsInfo;
+pub use tls::{KeyHash, TlsInfo};
 
 use std::fmt;
 use std::net::SocketAddr;

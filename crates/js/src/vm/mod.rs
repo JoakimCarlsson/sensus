@@ -455,9 +455,13 @@ pub struct Vm {
     next_wait: Cell<u32>,
     /// The local time zone.
     pub zone: RefCell<Arc<time::Zone>>,
+    /// The language of texts for people if a program names none.
+    pub language: RefCell<String>,
     /// The first second, the end and the milliseconds from universal time of the
     /// span of local time that was used last.
     pub(crate) zone_span: Cell<(i64, i64, f64)>,
+    /// The name of the local time last written, with the seconds it holds for.
+    pub(crate) zone_name: RefCell<(i64, i64, String)>,
     /// The state of the random numbers.
     random: Cell<[u64; 2]>,
     /// The lowest address the native stack may reach.
@@ -519,7 +523,9 @@ impl Vm {
             next_load: Cell::new(1),
             next_wait: Cell::new(1),
             zone: RefCell::new(time::Zone::local()),
+            language: RefCell::new("en-US".to_owned()),
             zone_span: Cell::new((0, 0, 0.0)),
+            zone_name: RefCell::default(),
             random: Cell::new(seed()),
             stack_limit: address.saturating_sub(STACK_SIZE),
         }

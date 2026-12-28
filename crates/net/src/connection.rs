@@ -3,7 +3,7 @@
 
 use crate::http1::parse_head;
 use crate::tls::Session;
-use crate::{Error, Proxy, TlsInfo};
+use crate::{Error, KeyHash, Proxy, TlsInfo};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -19,6 +19,8 @@ pub(crate) enum Step {
         http2: bool,
         /// Whether to accept any certificate.
         insecure: bool,
+        /// The hashes of public keys whose certificates are accepted.
+        keys: Arc<[KeyHash]>,
     },
     /// Ask an HTTP proxy for a tunnel to `host:port`.
     Tunnel(String, Arc<Proxy>),
@@ -185,8 +187,10 @@ impl Wire {
                 host,
                 http2,
                 insecure,
+                keys,
             } => {
-                self.sessions.push(Session::new(host, *insecure, *http2)?);
+                let session = Session::new(host, *insecure, *http2, keys)?;
+                self.sessions.push(session);
             }
             Step::Tunnel(target, proxy) => {
                 bytes.extend_from_slice(

@@ -729,7 +729,8 @@ impl Web {
         let url = Url::parse(address, None)?;
         self.hold_load(document);
         let key = address.to_owned();
-        let request = self.request(document, url, "image");
+        let mut request = self.request(document, url, "image");
+        request.sheet = self.sheet_naming(document, address);
         self.fetch(
             request,
             vec![document.erase()],

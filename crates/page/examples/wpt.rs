@@ -54,7 +54,10 @@ fn settings(is_done: Arc<AtomicBool>) -> Settings {
     ];
     let hosts = names.map(|name| (name.to_owned(), local)).to_vec();
     Settings {
-        config: net::Config { hosts },
+        config: net::Config {
+            hosts,
+            ..net::Config::default()
+        },
         user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36".to_owned(),
         language: "en-US,en;q=0.9".to_owned(),
         headers: Vec::new(),

@@ -57,8 +57,8 @@ pub fn screenshot(agent: &Agent, session: &Session, params: &Json) -> Answer {
         let area = [
             read("x", 0.0) - scroll.0,
             read("y", 0.0) - scroll.1,
-            read("width", device.width),
-            read("height", device.height),
+            read("width", device.width).floor(),
+            read("height", device.height).floor(),
         ];
         (area, read("scale", 1.0))
     };

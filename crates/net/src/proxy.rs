@@ -1,5 +1,6 @@
 //! Proxies.
 
+use std::sync::Arc;
 use url::Url;
 
 /// How to talk to a proxy.
@@ -27,6 +28,10 @@ pub struct Proxy {
     /// Hosts that are reached directly: names, suffixes that start with a dot
     /// or `*`, or `<local>` for names without dots.
     pub bypass: Vec<String>,
+    /// The scheme of the addresses it is for, if not for all.
+    pub only: Option<String>,
+    /// The one to look at if it is not for an address.
+    pub next: Option<Arc<Proxy>>,
 }
 
 impl Proxy {
@@ -58,7 +63,44 @@ impl Proxy {
                 .has_credentials()
                 .then(|| (decode(url.username()), decode(url.password()))),
             bypass: Vec::new(),
+            only: None,
+            next: None,
         })
+    }
+
+    /// Parses rules as Chrome takes them, such as `http=host:80;socks=host:1`,
+    /// or one address for all. Leaves out what makes no sense.
+    pub fn parse_rules(text: &str) -> Option<Proxy> {
+        let mut first = None;
+        for rule in text.split(';').rev() {
+            let (scheme, address) = match rule.split_once('=') {
+                Some((scheme, address)) => (Some(scheme.trim()), address),
+                None => (None, rule),
+            };
+            if let Some(proxy) = Proxy::parse(address) {
+                first = Some(Proxy {
+                    only: scheme
+                        .filter(|scheme| *scheme != "socks")
+                        .map(str::to_owned),
+                    next: first.map(Arc::new),
+                    ..proxy
+                });
+            }
+        }
+        first
+    }
+
+    /// Returns the one that takes requests to a host, if one does.
+    pub(crate) fn choose(self: &Arc<Self>, scheme: &str, host: &str) -> Option<Arc<Proxy>> {
+        let scheme = match scheme {
+            "ws" => "http",
+            "wss" => "https",
+            scheme => scheme,
+        };
+        let mut all = std::iter::successors(Some(self), |proxy| proxy.next.as_ref());
+        all.find(|proxy| proxy.only.as_deref().is_none_or(|only| only == scheme))
+            .filter(|_| !self.bypasses(host))
+            .cloned()
     }
 
     /// Reports whether a host is reached directly.

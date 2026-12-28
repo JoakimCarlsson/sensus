@@ -18,3 +18,4 @@ page.workspace = true
 tools.workspace = true
 url.workspace = true
 web.workspace = true
+webdriver.workspace = true

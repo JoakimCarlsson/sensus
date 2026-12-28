@@ -135,6 +135,8 @@ pub struct DocumentInfo {
     pub album: crate::picture::Album,
     /// How many style sheets scripts wait for.
     pub sheets_waiting: Cell<u32>,
+    /// Whether what the parser inserted is being followed.
+    pub is_following: Cell<bool>,
     /// The script that waits for them, if it needs nothing else.
     pub held_script: Cell<Option<NodeRef>>,
     /// Its animations.
@@ -244,6 +246,7 @@ impl Web {
             looks: RefCell::default(),
             album: crate::picture::Album::default(),
             sheets_waiting: Cell::new(0),
+            is_following: Cell::new(false),
             held_script: Cell::new(None),
             view: RefCell::default(),
             motion: crate::motion::Motion::default(),
@@ -372,7 +375,17 @@ impl Web {
                 return false;
             }
         }
-        self.global_for(document).is_some()
+        let is_used = |global| self.is_watched.get() || !self.place(global).is_left.get();
+        self.global_for(document).is_some_and(is_used)
+    }
+
+    /// Reports whether people cannot see a document.
+    fn is_hidden(&self, document: NodeRef) -> bool {
+        let is_left = info(document).is_some_and(|info| info.is_hidden.get());
+        is_left
+            || self
+                .global_for(document)
+                .is_none_or(|global| self.is_unseen(global))
     }
 
     /// Makes the document programs get from `createHTMLDocument`.
@@ -1087,14 +1100,18 @@ pub const CLASSES: &[Class] = &[
                 web.close_document(web.node(this));
                 Ok(Value::UNDEFINED)
             }),
+            call("webkitIsFullScreen", |web, this, _| {
+                let shown = web.get_value(this.into(), web.key("fullscreenElement"))?;
+                Ok(shown.as_object().is_some().into())
+            }),
             call("hasFocus", |web, this, _| {
                 Ok(web.has_focus(web.node(this)).into())
             }),
             call("hidden", |web, this, _| {
-                Ok(own_info(web, this).is_hidden.get().into())
+                Ok(web.is_hidden(web.node(this)).into())
             }),
             call("visibilityState", |web, this, _| {
-                let is_hidden = own_info(web, this).is_hidden.get();
+                let is_hidden = web.is_hidden(web.node(this));
                 Ok(web.text(if is_hidden { "hidden" } else { "visible" }))
             }),
             call("location", |web, this, _| match shown_global(web, this) {

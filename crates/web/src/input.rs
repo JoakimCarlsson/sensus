@@ -23,6 +23,8 @@ use time::clock;
 
 /// How far the mouse moves before something is dragged.
 const DRAG_DISTANCE: f64 = 3.0;
+/// How large the corner is that changes the size of an element.
+const CORNER: f64 = 15.0;
 
 /// How long the page may open things after the user did something.
 const ACTIVATION: std::time::Duration = std::time::Duration::from_secs(5);
@@ -87,6 +89,39 @@ pub struct Drag {
     pub is_welcome: bool,
 }
 
+/// How a pen or finger touches the screen.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Nib {
+    /// Whether it is a pen.
+    pub is_pen: bool,
+    /// The size of what touches, if that is known.
+    pub size: Option<(f64, f64)>,
+    /// How hard it is pressed, if that is known.
+    pub pressure: Option<f64>,
+    /// How hard its barrel is pressed.
+    pub barrel: f64,
+    /// How far it leans to the right and down, in degrees.
+    pub tilt: (f64, f64),
+    /// How far it is turned, in degrees.
+    pub twist: f64,
+}
+
+impl Nib {
+    /// Returns how high it stands and where it leans to, in radians.
+    fn angles(&self) -> (f64, f64) {
+        let (x, y) = (
+            self.tilt.0.to_radians().tan(),
+            self.tilt.1.to_radians().tan(),
+        );
+        let length = x.hypot(y);
+        let turn = if length == 0.0 { 0.0 } else { y.atan2(x) };
+        (
+            (1.0 / length).atan(),
+            turn.rem_euclid(std::f64::consts::TAU),
+        )
+    }
+}
+
 /// What is known about the hand of the user.
 #[derive(Default)]
 pub struct Hand {
@@ -96,6 +131,8 @@ pub struct Hand {
     pub pressed: Cell<Option<NodeRef>>,
     /// What any button was pressed on last.
     clicked: Cell<Option<NodeRef>>,
+    /// The option that was chosen last, from where Shift chooses others.
+    chosen: Cell<Option<NodeRef>>,
     /// The buttons that are pressed, as bits.
     pub buttons: Cell<u16>,
     /// Where the mouse was in the outermost window.
@@ -113,6 +150,8 @@ pub struct Hand {
     field: Cell<Option<(NodeRef, u32)>>,
     /// What may be dragged from where the button was pressed.
     draggable: Cell<Option<NodeRef>>,
+    /// The element whose corner is pulled, and its size when that began.
+    sized: Cell<Option<(NodeRef, (f64, f64))>>,
     /// What is dragged.
     pub drag: Cell<Option<Drag>>,
     /// What it is over.
@@ -121,6 +160,10 @@ pub struct Hand {
     pub by_mouse: Cell<bool>,
     /// Whether it only does what a finger did, which was told already.
     pub is_tapping: Cell<bool>,
+    /// How many clicks the last press of a button was, until one is released.
+    count: Cell<u32>,
+    /// How the pen or finger touches that is used now.
+    pub nib: Cell<Nib>,
     /// When the user last did something that lets the page open things, until
     /// it did.
     activated: Cell<Option<std::time::Instant>>,
@@ -135,6 +178,7 @@ unsafe impl Trace for Hand {
         }
         self.pressed.trace(marker);
         self.clicked.trace(marker);
+        self.chosen.trace(marker);
         self.captured.trace(marker);
         self.draggable.trace(marker);
         self.drag_over.trace(marker);
@@ -142,6 +186,9 @@ unsafe impl Trace for Hand {
             node.trace(marker);
         }
         if let Some((node, _)) = self.field.get() {
+            node.trace(marker);
+        }
+        if let Some((node, _)) = self.sized.get() {
             node.trace(marker);
         }
         if let Some(drag) = self.drag.get() {
@@ -338,13 +385,29 @@ impl Web {
         ];
         fields.extend(held_fields(moment.held));
         if is_pointer || is_click {
-            let pressure = if moment.buttons != 0 { 0.5 } else { 0.0 };
+            let nib = self.roots.hand.nib.get();
+            let (width, height) = nib.size.unwrap_or((1.0, 1.0));
+            let (altitude, azimuth) = nib.angles();
+            let pressure = match moment.buttons {
+                0 => 0.0,
+                _ => nib.pressure.unwrap_or(0.5),
+            };
             let is_touch = moment.is_touch || self.roots.hand.is_tapping.get();
-            let name = if is_touch { "touch" } else { "mouse" };
+            let name = match (is_touch, nib.is_pen) {
+                (true, _) => "touch",
+                (_, true) => "pen",
+                _ => "mouse",
+            };
             fields.extend([
                 ("pointerId", Value::int(if is_touch { 2 } else { 1 })),
-                ("width", Value::int(1)),
-                ("height", Value::int(1)),
+                ("width", width.into()),
+                ("height", height.into()),
+                ("tangentialPressure", nib.barrel.into()),
+                ("tiltX", nib.tilt.0.round().into()),
+                ("tiltY", nib.tilt.1.round().into()),
+                ("altitudeAngle", altitude.into()),
+                ("azimuthAngle", azimuth.into()),
+                ("twist", nib.twist.into()),
                 ("pressure", if is_click { 0.0 } else { pressure }.into()),
                 ("pointerType", self.text(name)),
                 ("isPrimary", is_pointer.into()),
@@ -441,6 +504,12 @@ impl Web {
             Act::Release => hand.buttons.set(before & !bit),
             Act::Move => {}
         }
+        let device = self.device.get();
+        let is_out =
+            !(0.0..device.width).contains(&mouse.x) || !(0.0..device.height).contains(&mouse.y);
+        if is_out && before == 0 && hand.drag.get().is_none() {
+            return self.hover(&[], &self.idle_moment());
+        }
         let spots = self.spots_at(global, mouse.x, mouse.y);
         let Some(mut spot) = spots.last().copied() else {
             return;
@@ -469,7 +538,11 @@ impl Web {
             buttons: hand.buttons.get(),
             detail: match mouse.act {
                 Act::Move => 0,
-                _ => mouse.clicks,
+                Act::Press => {
+                    hand.count.set(mouse.clicks);
+                    mouse.clicks
+                }
+                Act::Release => hand.count.take(),
             },
             held: mouse.held,
             is_touch: false,
@@ -543,6 +616,7 @@ impl Web {
                     hand.pressed.set(None);
                     hand.anchor.set(None);
                     hand.field.set(None);
+                    hand.sized.set(None);
                     hand.draggable.set(None);
                     crate::info::bump();
                 }
@@ -580,7 +654,7 @@ impl Web {
             return;
         }
         self.tell_mouse(target, "click", moment, None);
-        if moment.detail == 2 && crate::node::is_connected(target) {
+        if moment.detail % 2 == 0 && crate::node::is_connected(target) {
             self.tell_mouse(target, "dblclick", moment, None);
         }
     }
@@ -621,6 +695,9 @@ impl Web {
             return;
         }
         hand.draggable.set(None);
+        if let Some(size) = self.size_at_corner(target, moment.at) {
+            return hand.sized.set(Some((target, size)));
+        }
         let field = around(self, target).find(|node| is_field(*node));
         if let Some(field) = field {
             return self.press_field(field, moment);
@@ -703,13 +780,29 @@ impl Web {
         }
         let is_many = attribute(select, name::multiple).is_some();
         let adds = is_many && keys & (held::CONTROL | held::META) != 0;
-        if is_many && !adds {
-            for other in crate::select::options_of(select) {
-                crate::select::set_selected(self, other, false);
+        let others = crate::select::options_of(select);
+        let place = |wanted: Option<NodeRef>| others.iter().position(|one| Some(*one) == wanted);
+        let anchor = place(self.roots.hand.chosen.get());
+        let range = anchor.zip(place(Some(option)));
+        if is_many
+            && keys & held::SHIFT != 0
+            && let Some((from, to)) = range
+        {
+            for (at, other) in others.iter().enumerate() {
+                let is_in = (from.min(to)..=from.max(to)).contains(&at);
+                let is_on = is_in && !css::is_disabled(*other);
+                crate::select::set_selected(self, *other, is_on);
             }
+        } else {
+            self.roots.hand.chosen.set(Some(option));
+            if is_many && !adds {
+                for other in others {
+                    crate::select::set_selected(self, other, false);
+                }
+            }
+            let is_on = !adds || !crate::form::is_selected(option);
+            crate::select::set_selected(self, option, is_on);
         }
-        let is_on = !adds || !crate::form::is_selected(option);
-        crate::select::set_selected(self, option, is_on);
         event::fire_at(self, select, "input", flag::BUBBLES | flag::COMPOSED);
         event::fire_at(self, select, "change", flag::BUBBLES);
     }
@@ -732,10 +825,67 @@ impl Web {
         crate::control::slide_to(self, node, share);
     }
 
+    /// Returns the size of an element users may change if its corner is at a
+    /// point of the window: what its `width` and `height` say.
+    fn size_at_corner(&self, node: NodeRef, at: (f64, f64)) -> Option<(f64, f64)> {
+        use layout::tree::Page;
+        let (scene, view) = self.view_of(node.owner())?;
+        let style = scene.style(node);
+        if matches!(style.word(Property::RESIZE), Word::NONE) {
+            return None;
+        }
+        let fragment = &view.spot(view.first_spot(node)?).fragment;
+        let inside = fragment.padding_box().size;
+        let (width, height) = (inside.width.to_f64(), inside.height.to_f64());
+        let (x, y) = crate::boxes::offset_in(self, node, at.0, at.1);
+        let is_near = |place: f64, size: f64| (size - CORNER..size).contains(&place);
+        if !is_near(x, width) || !is_near(y, height) {
+            return None;
+        }
+        let size = match style.word(Property::BOX_SIZING) {
+            Word::BORDER_BOX => fragment.size,
+            _ => fragment.content_box().size,
+        };
+        Some((size.width.to_f64(), size.height.to_f64()))
+    }
+
+    /// Changes the size of an element as far as its style lets users do.
+    fn change_size(&self, node: NodeRef, size: (f64, f64)) {
+        use layout::tree::Page;
+        let Some((scene, _)) = self.view_of(node.owner()) else {
+            return;
+        };
+        let way = scene.style(node).word(Property::RESIZE);
+        let sides = [
+            (
+                Property::WIDTH,
+                size.0,
+                !matches!(way, Word::VERTICAL | Word::BLOCK),
+            ),
+            (
+                Property::HEIGHT,
+                size.1,
+                !matches!(way, Word::HORIZONTAL | Word::INLINE),
+            ),
+        ];
+        crate::cssom::edit_inline(self, node, |block| {
+            for (property, size, _) in sides.into_iter().filter(|(_, _, is_free)| *is_free) {
+                let value = css::Value::px(size.max(0.0).round());
+                block.push(css::block::Target::Known(property), value, false);
+            }
+            true
+        });
+    }
+
     /// Goes on with what began when the button was pressed: selects more or
     /// begins to drag.
     fn pull(&self, global: Obj, spot: Spot, mouse: &Mouse) {
         let hand = &self.roots.hand;
+        if let Some((node, (width, height))) = hand.sized.get() {
+            let start = hand.start.get();
+            let size = (width + mouse.x - start.0, height + mouse.y - start.1);
+            return self.change_size(node, size);
+        }
         if let Some((node, start)) = hand.field.get() {
             if !is_field(node) {
                 return self.slide(node, (spot.x, spot.y));
@@ -848,7 +998,7 @@ impl Web {
     }
 
     /// Reports whether the user did something short ago.
-    fn is_activated(&self) -> bool {
+    pub(crate) fn is_activated(&self) -> bool {
         let last = self.roots.hand.activated.get();
         last.is_some_and(|last| clock::since(last) < ACTIVATION)
     }
@@ -902,6 +1052,7 @@ impl Web {
         if self.hands_over(source, transfer) {
             return;
         }
+        self.drag_over(global, (mouse.x, mouse.y), mouse.held);
         self.drag_on(global, mouse);
     }
 
@@ -932,14 +1083,10 @@ impl Web {
     /// Goes on with a drag as the mouse moves or its button is released.
     fn drag_on(&self, global: Obj, mouse: &Mouse) {
         let at = (mouse.x, mouse.y);
-        match mouse.act {
-            Act::Release if mouse.button == 0 => {
-                self.drag_over(global, at, mouse.held);
-                self.drop(global, at, mouse.held);
-            }
-            _ => {
-                self.drag_over(global, at, mouse.held);
-            }
+        if mouse.act == Act::Release && mouse.button == 0 {
+            self.drop(global, at, mouse.held);
+        } else {
+            self.drag_over(global, at, mouse.held);
         }
     }
 

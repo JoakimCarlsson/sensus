@@ -49,6 +49,7 @@ dependencies = [
  "net",
  "page",
  "render",
+ "ring",
  "time",
  "url",
  "web",
@@ -312,6 +313,7 @@ dependencies = [
  "tools",
  "url",
  "web",
+ "webdriver",
 ]
 
 [[package]]
@@ -398,6 +400,20 @@ dependencies = [
  "unicode",
  "url",
  "wasm",
+]
+
+[[package]]
+name = "webdriver"
+version = "0.1.0"
+dependencies = [
+ "devtools",
+ "json",
+ "net",
+ "page",
+ "time",
+ "unicode",
+ "url",
+ "web",
 ]
 
 [[package]]

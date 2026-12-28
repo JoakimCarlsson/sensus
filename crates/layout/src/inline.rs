@@ -370,7 +370,7 @@ impl Transform {
             Word::CAPITALIZE => {
                 let is_inside = before.is_some_and(|c| {
                     c.is_alphanumeric()
-                        || matches!(c, '\'' | '’' | '·' | '\u{ad}' | 'Ĳ')
+                        || matches!(c, '\'' | '’' | '·' | '\u{ad}' | 'Ĳ' | '_')
                         || unicode::category(c).is_mark()
                 });
                 if before == Some('Ĳ') && matches!(c, 'j' | 'J') {
@@ -454,6 +454,21 @@ fn math_italic(c: char) -> char {
         _ => code,
     };
     char::from_u32(made).unwrap_or(c)
+}
+
+/// Returns a text with the letters `text-transform` asks for.
+pub fn transformed(style: &Style, language: &str, text: String) -> String {
+    let Some(transform) = Transform::of(style, language) else {
+        return text;
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut before = None;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let last = transform.write(c, before, chars.peek().copied(), &mut out);
+        before = (!c.is_whitespace()).then_some(last);
+    }
+    out
 }
 
 /// Returns a letter as it is at the start of a title.

@@ -326,6 +326,7 @@ impl Web {
         }
         let options = html::Options {
             scripting: !context.is_html(name::template)
+                && self.device.get().has_scripts
                 && crate::document::info(context.owner())
                     .is_some_and(|info| info.global.get().is_some()),
             ..html::Options::default()

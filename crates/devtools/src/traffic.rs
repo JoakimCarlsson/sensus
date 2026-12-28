@@ -42,6 +42,8 @@ struct Call {
     is_counted: bool,
     /// Whether a service worker is asked first.
     is_passed: bool,
+    /// Whether a response that was kept answers it.
+    is_cached: bool,
 }
 
 /// What a client wants to hold.
@@ -77,6 +79,8 @@ struct Paused {
 pub struct Traffic {
     /// The requests under way.
     calls: RefCell<HashMap<u32, Call>>,
+    /// Requests that wait until a server gives permission.
+    askers: RefCell<HashMap<u32, Call>>,
     /// Bodies by the name of the request, the oldest first.
     bodies: RefCell<VecDeque<(String, Vec<u8>)>>,
     /// The size of them all.
@@ -91,6 +95,8 @@ pub struct Traffic {
     parked: RefCell<Vec<(u32, i64, Rc<Session>)>>,
     /// The addresses of web sockets.
     sockets: RefCell<HashMap<u32, u32>>,
+    /// The last document that came whole, which its window can still refuse.
+    document: RefCell<Option<(u32, Call)>>,
 }
 
 /// Returns headers as an object, those with the same name in one text with
@@ -157,7 +163,7 @@ fn read_headers(given: &Json) -> Vec<(String, String)> {
 
 /// Returns what clients call the kind of thing a request asks for.
 fn kind_of(request: &Request) -> &'static str {
-    if request.is_preflight {
+    if request.asker.is_some() {
         return "Preflight";
     }
     match request.destination {
@@ -284,6 +290,38 @@ fn show_timing(timing: &Timing) -> Json {
     }
 }
 
+/// Where a response comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// A server.
+    Server,
+    /// A service worker.
+    Worker,
+    /// The responses that are kept.
+    Cache,
+    /// The browser itself.
+    Browser,
+}
+
+/// Returns the start of a response that did not come from a server.
+fn head_of(response: &Response) -> Head {
+    let mut headers = Headers::default();
+    for (name, value) in &response.headers {
+        headers.push(name.as_str(), value.as_str());
+    }
+    Head {
+        status: response.status,
+        reason: response.status_text.clone(),
+        headers,
+        version: Version::Http11,
+        remote: None,
+        connection: (0, false),
+        tls: None,
+        timing: None,
+        size: 0,
+    }
+}
+
 /// Describes a response.
 fn show_response(url: &Url, head: &Head) -> Json {
     let (mime, charset) = mime_of(&head.headers);
@@ -305,6 +343,7 @@ fn show_response(url: &Url, head: &Head) -> Json {
         "encodedDataLength": head.size,
         "responseTime": wall_time() * 1000.0,
         "protocol": match head.version {
+            _ if url.scheme() == "data" => "data",
             Version::Http10 => "http/1.0",
             Version::Http11 => "http/1.1",
             Version::Http2 => "h2",
@@ -353,8 +392,10 @@ fn show_response(url: &Url, head: &Head) -> Json {
 impl Agent {
     /// Returns the name of a request.
     fn call_id(&self, ticket: u32, request: &Request) -> String {
+        let is_asking = request.asker.is_some();
         match request.mode == Mode::Navigate {
             true => self.loader_id(ticket),
+            false if is_asking => format!("{}.{ticket}.0", self.engine),
             false => format!("{}.{ticket}", self.engine),
         }
     }
@@ -366,7 +407,18 @@ impl Agent {
             let call = calls.get_mut(&ticket);
             call.is_some_and(|call| std::mem::replace(&mut call.is_passed, false))
         };
-        if !is_known {
+        let traffic = &self.traffic;
+        let waiting = traffic.askers.borrow_mut().remove(&ticket);
+        if let Some(asker) = &request.asker {
+            self.announce(ticket, asker);
+            let call = traffic.calls.borrow_mut().remove(&ticket);
+            if let Some(call) = call {
+                traffic.askers.borrow_mut().insert(ticket, call);
+            }
+            self.announce(ticket, request);
+        } else if let Some(call) = waiting {
+            traffic.calls.borrow_mut().insert(ticket, call);
+        } else if !is_known {
             self.announce(ticket, request);
         }
         self.pause(ticket, request, request.place, kind_of(request), None)
@@ -386,23 +438,22 @@ impl Agent {
             Ok(response) => response,
             Err(_) => return self.failed(ticket, "net::ERR_FAILED"),
         };
-        let mut headers = Headers::default();
-        for (name, value) in &response.headers {
-            headers.push(name.as_str(), value.as_str());
-        }
-        let head = Head {
-            status: response.status,
-            reason: response.status_text.clone(),
-            headers,
-            version: Version::Http11,
-            remote: None,
-            connection: (0, false),
-            tls: None,
-            timing: None,
-            size: 0,
-        };
-        self.tell_answer(ticket, request, &head, true);
+        self.tell_answer(ticket, request, &head_of(response), Source::Worker);
         self.finished(ticket, request, &response.body, 0);
+    }
+
+    /// Notes that a response that was kept answers a request.
+    pub fn reused(&self, ticket: u32) {
+        if let Some(call) = self.traffic.calls.borrow_mut().get_mut(&ticket) {
+            call.is_cached = true;
+        }
+    }
+
+    /// Notes what the browser itself answered.
+    pub fn made(&self, ticket: u32, request: &Request, response: &Response) {
+        self.announce(ticket, request);
+        self.tell_answer(ticket, request, &head_of(response), Source::Browser);
+        self.finished(ticket, request, &response.body, response.body.len());
     }
 
     /// Tells clients about a request.
@@ -431,6 +482,7 @@ impl Agent {
                 head_size: 0,
                 is_counted,
                 is_passed: false,
+                is_cached: false,
             };
             calls.insert(ticket, call);
             redirect
@@ -448,11 +500,32 @@ impl Agent {
                 true => request.url.to_string(),
                 false => self.address_at(place),
             };
-            let initiator = match kind {
+            let is_top = self.top_of(place) == place;
+            let spots = match kind {
+                "Document" | "Preflight" => Vec::new(),
+                _ => self.web().spots(),
+            };
+            let kind_of_start = match kind {
+                "Document" if !is_top => "parser",
+                "Document" if request.referrer.is_none() => "other",
                 "Document" | "Fetch" | "XHR" | "EventSource" => "script",
                 "Preflight" => "preflight",
+                _ if !spots.is_empty() => "script",
                 _ => "parser",
             };
+            let mut initiator = object! { "type": kind_of_start };
+            if !spots.is_empty() {
+                initiator.set("stack", crate::runtime::stack(&spots));
+            }
+            if kind_of_start == "parser" {
+                let parent = self.frame(place, |frame| frame.parent).flatten();
+                let around = parent.filter(|_| kind == "Document").unwrap_or(place);
+                let sheet = request.sheet.clone();
+                initiator.set("url", sheet.unwrap_or_else(|| self.address_at(around)));
+            }
+            if let Some(asker) = &request.asker {
+                initiator.set("requestId", self.call_id(ticket, asker));
+            }
             for session in listeners {
                 let mut params = object! {
                     "requestId": id.clone(),
@@ -461,12 +534,12 @@ impl Agent {
                     "request": show_request(self, request, false),
                     "timestamp": timestamp(),
                     "wallTime": wall_time(),
-                    "initiator": object! { "type": initiator },
+                    "initiator": initiator.clone(),
                     "redirectHasExtraInfo": before.is_some(),
                     "type": kind,
                     "hasUserGesture": false,
                 };
-                if !request.is_preflight && self.owner.is_none() {
+                if request.asker.is_none() && !self.is_apart {
                     params.set("frameId", self.frame_id(place));
                 }
                 if let Some(before) = &before {
@@ -478,7 +551,7 @@ impl Agent {
     }
 
     /// Returns the address of the document at a place.
-    fn address_at(&self, place: u32) -> String {
+    pub fn address_at(&self, place: u32) -> String {
         let window = self.window_at(place);
         let scope = window.and_then(|window| self.web().scope_of(window));
         let own = scope.and_then(|scope| web::document::info(scope.document()));
@@ -566,6 +639,7 @@ impl Agent {
             "frameId": self.frame_id(request.place),
             "resourceType": kind,
             "networkId": self.call_id(paused.ticket, request),
+            "associatedCookies": self.cookies_to(request),
         };
         let method = match paused.is_login {
             true => "Fetch.authRequired",
@@ -617,12 +691,23 @@ impl Agent {
                 let all = own.chain(headers.iter());
                 object! {
                     "requestId": self.call_id(ticket, request),
-                    "associatedCookies": Json::Array(Vec::new()),
+                    "associatedCookies": self.cookies_to(request),
                     "headers": show_headers(all),
                     "connectTiming": object! { "requestTime": timestamp() },
                 }
             },
         );
+    }
+
+    /// Describes the cookies a request is sent with.
+    fn cookies_to(&self, request: &Request) -> Json {
+        let shown = self.loader().cookies_to(request).into_iter().map(|cookie| {
+            object! {
+                "cookie": crate::cookies::describe(&cookie),
+                "blockedReasons": Json::Array(Vec::new()),
+            }
+        });
+        Json::Array(shown.collect())
     }
 
     /// Notes the start of a response. Returns whether a client holds it.
@@ -631,12 +716,23 @@ impl Agent {
         if self.pause(ticket, request, request.place, kind, Some(head)) {
             return true;
         }
-        self.tell_answer(ticket, request, head, false);
+        let is_cached = {
+            let mut calls = self.traffic.calls.borrow_mut();
+            let call = calls.get_mut(&ticket);
+            call.is_some_and(|call| std::mem::replace(&mut call.is_cached, false))
+        };
+        let source = if is_cached {
+            Source::Cache
+        } else {
+            Source::Server
+        };
+        self.tell_answer(ticket, request, head, source);
         false
     }
 
     /// Tells clients about the start of a response.
-    fn tell_answer(&self, ticket: u32, request: &Request, head: &Head, is_served: bool) {
+    fn tell_answer(&self, ticket: u32, request: &Request, head: &Head, source: Source) {
+        let is_served = source != Source::Server;
         let is_followed = matches!(head.status, 301 | 302 | 303 | 307 | 308)
             && head.headers.contains("location")
             && request.redirect == Redirect::Follow;
@@ -644,7 +740,11 @@ impl Agent {
         let listeners = self.listeners(place, Topic::Network);
         let shown = (!listeners.is_empty()).then(|| {
             let mut shown = show_response(&request.url, head);
-            shown.set("fromServiceWorker", is_served);
+            shown.set("fromServiceWorker", source == Source::Worker);
+            shown.set("fromDiskCache", source == Source::Cache);
+            if source == Source::Cache {
+                shown.set("encodedDataLength", 0);
+            }
             shown
         });
         let text = (!listeners.is_empty() && !is_served).then(|| head_text(head));
@@ -658,7 +758,10 @@ impl Agent {
                 return;
             }
             call.is_answered = true;
-            call.head_size = text.as_ref().map_or(head.size, String::len);
+            call.head_size = match source {
+                Source::Cache => 0,
+                _ => text.as_ref().map_or(head.size, String::len),
+            };
             let mime = head.headers.get("content-type");
             let mime = mime.and_then(web::mime::Mime::parse);
             let way = head.headers.get("content-disposition");
@@ -711,6 +814,14 @@ impl Agent {
         self.failed(ticket, "net::ERR_ABORTED");
     }
 
+    /// Notes that a window refused a document of which all came.
+    pub fn refused(&self, ticket: u32, why: &str) {
+        let last = self.traffic.document.take();
+        if let Some((_, call)) = last.filter(|(known, _)| *known == ticket) {
+            self.tell_failed(&call, why);
+        }
+    }
+
     /// Notes a part of a body.
     pub fn received(&self, ticket: u32, count: usize) {
         let known = {
@@ -745,8 +856,8 @@ impl Agent {
             return;
         }
         let call = self.traffic.calls.borrow_mut().remove(&ticket);
-        let Some(call) = call else { return };
-        if call.is_counted {
+        let Some(mut call) = call else { return };
+        if std::mem::take(&mut call.is_counted) {
             self.count(call.place, false);
         }
         if self.listeners(call.place, Topic::Network).is_empty() {
@@ -782,7 +893,9 @@ impl Agent {
                 },
             );
         }
-        self.keep_body(&call.id, body);
+        if request.asker.is_none() {
+            self.keep_body(&call.id, body);
+        }
         self.emit(
             call.place,
             Topic::Network,
@@ -795,6 +908,9 @@ impl Agent {
                 }
             },
         );
+        if call.kind == "Document" {
+            self.traffic.document.replace(Some((ticket, call)));
+        }
     }
 
     /// Keeps a body for clients that ask for it.
@@ -811,12 +927,19 @@ impl Agent {
 
     /// Notes that there will be no response.
     pub fn failed(&self, ticket: u32, why: &str) {
-        let call = self.traffic.calls.borrow_mut().remove(&ticket);
-        self.traffic
-            .paused
-            .borrow_mut()
-            .retain(|_, paused| paused.ticket != ticket);
-        let Some(call) = call else { return };
+        let traffic = &self.traffic;
+        let call = traffic.calls.borrow_mut().remove(&ticket);
+        let asker = traffic.askers.borrow_mut().remove(&ticket);
+        let mut paused = traffic.paused.borrow_mut();
+        paused.retain(|_, paused| paused.ticket != ticket);
+        drop(paused);
+        for call in call.into_iter().chain(asker) {
+            self.tell_failed(&call, why);
+        }
+    }
+
+    /// Tells clients that there will be no response.
+    fn tell_failed(&self, call: &Call, why: &str) {
         if call.is_counted {
             self.count(call.place, false);
         }
@@ -1017,7 +1140,7 @@ impl Agent {
     /// Lets a response that was held go on.
     fn resume(&self, ticket: u32) {
         if let Some((request, head)) = self.loader().parked_head(ticket) {
-            self.tell_answer(ticket, &request, &head, false);
+            self.tell_answer(ticket, &request, &head, Source::Server);
         }
         self.loader().resume(ticket);
     }
@@ -1081,6 +1204,15 @@ fn show_parked(body: Option<Result<Vec<u8>, String>>) -> Answer {
     }
 }
 
+/// Reads how fast a client pretends the network is.
+fn read_speed(params: &Json) -> web::hints::Speed {
+    let bytes = params.get("downloadThroughput").as_f64();
+    web::hints::Speed {
+        wait: params.get("latency").as_f64().unwrap_or(0.0),
+        bytes: bytes.filter(|bytes| *bytes >= 0.0),
+    }
+}
+
 /// Runs a command of the `Network` domain.
 pub fn run(agent: &Agent, session: &Rc<Session>, name: &str, params: &Json) -> Answer {
     match name {
@@ -1098,8 +1230,10 @@ pub fn run(agent: &Agent, session: &Rc<Session>, name: &str, params: &Json) -> A
         }
         "setExtraHTTPHeaders" => {
             let given = params.get("headers").members().iter();
-            let read =
-                |(name, value): &(String, Json)| Some((name.clone(), value.as_str()?.to_owned()));
+            let read = |(name, value): &(String, Json)| {
+                let value = value.as_str()?.bytes().map(char::from).collect();
+                Some((name.clone(), value))
+            };
             agent.loader().overrides.borrow_mut().headers = given.filter_map(read).collect();
             Ok(nothing())
         }
@@ -1107,6 +1241,7 @@ pub fn run(agent: &Agent, session: &Rc<Session>, name: &str, params: &Json) -> A
         "emulateNetworkConditions" => {
             let is_offline = is_set(params, "offline");
             agent.set_offline(is_offline);
+            agent.web().speed.set(read_speed(params));
             Ok(nothing())
         }
         "emulateNetworkConditionsByRule" | "overrideNetworkState" => {
@@ -1117,6 +1252,9 @@ pub fn run(agent: &Agent, session: &Rc<Session>, name: &str, params: &Json) -> A
                     .iter()
                     .any(|rule| is_set(rule, "offline"));
             agent.set_offline(is_offline);
+            if name == "overrideNetworkState" {
+                agent.web().speed.set(read_speed(params));
+            }
             Ok(object! { "ruleIds": Json::Array(Vec::new()) })
         }
         "setBlockedURLs" => {
@@ -1153,8 +1291,8 @@ pub fn run(agent: &Agent, session: &Rc<Session>, name: &str, params: &Json) -> A
         "setCookie" => {
             let page = Url::parse(&agent.address_at(session.place), None);
             let cookie = crate::cookies::read(params, page.as_ref())?;
-            let is_stored = lock(&agent.loader().jar).store(cookie, false);
-            Ok(object! { "success": is_stored })
+            lock(&agent.loader().jar).store(cookie, false);
+            Ok(object! { "success": true })
         }
         "setCookies" => {
             let page = Url::parse(&agent.address_at(session.place), None);
@@ -1194,9 +1332,17 @@ pub fn run(agent: &Agent, session: &Rc<Session>, name: &str, params: &Json) -> A
         "canClearBrowserCache" | "canClearBrowserCookies" | "canEmulateNetworkConditions" => {
             Ok(object! { "result": true })
         }
-        "setCacheDisabled"
-        | "clearBrowserCache"
-        | "setBypassServiceWorker"
+        "setCacheDisabled" => {
+            agent.loader().overrides.borrow_mut().skips_cache = is_set(params, "cacheDisabled");
+            Ok(nothing())
+        }
+        "clearBrowserCache" => {
+            if let Some(cache) = &agent.loader().overrides.borrow().cache {
+                web::shared::lock(cache).clear();
+            }
+            Ok(nothing())
+        }
+        "setBypassServiceWorker"
         | "setAttachDebugStack"
         | "setAcceptedEncodings"
         | "clearAcceptedEncodingsOverride"
@@ -1440,7 +1586,7 @@ fn fulfill(agent: &Agent, params: &Json) -> Answer {
         timing: None,
         size: 0,
     };
-    agent.tell_answer(ticket, &request, &head, false);
+    agent.tell_answer(ticket, &request, &head, Source::Server);
     let mut response = Response::new(request.url, status, headers, body);
     response.status_text = phrase;
     agent.loader().answer_held(ticket, Ok(response));

@@ -48,6 +48,27 @@ pub fn copy_areas(areas: &Areas) -> Areas {
     areas.map(|(key, area)| (key.clone(), copy(area))).collect()
 }
 
+/// Returns the texts of all areas by origin.
+pub fn list_areas(areas: &Areas) -> Vec<(String, Vec<(String, String)>)> {
+    let list = |area: &Area| {
+        let own = lock(area);
+        let texts = own.texts.iter();
+        texts
+            .map(|(name, text)| (name.clone(), text.clone()))
+            .collect()
+    };
+    let areas = areas.iter();
+    areas.map(|(key, area)| (key.clone(), list(area))).collect()
+}
+
+/// Makes an area of texts by name.
+pub fn new_area(texts: impl Iterator<Item = (String, String)>) -> Area {
+    let texts: BTreeMap<String, String> = texts.collect();
+    let sizes = texts.iter().map(|(name, text)| name.len() + text.len());
+    let size = sizes.sum();
+    Arc::new(Mutex::new(Texts { texts, size }))
+}
+
 /// The data of a storage object.
 struct StorageData {
     /// The texts.

@@ -56,6 +56,11 @@ impl Head {
         }
     }
 
+    /// Forgets the value kept under a name.
+    pub fn forget(&self, name: &str) {
+        self.extras_mut().kept.retain(|(known, _)| *known != name);
+    }
+
     /// Returns the listeners, if there are any.
     pub fn listeners(&self) -> Option<Ref<'_, Vec<Listener>>> {
         let extras = Ref::filter_map(self.extras.borrow(), |extras| {

@@ -3,6 +3,7 @@
 use crate::agent::{Agent, Session};
 use crate::message::{Answer, is_set, nothing, text, unknown};
 use json::{Json, object};
+use web::hints::Hints;
 
 /// What a client pretends beyond what the engine knows.
 #[derive(Clone, Default)]
@@ -15,6 +16,33 @@ pub struct Pretence {
     pub features: Vec<(String, String)>,
 }
 
+/// Reads what a client pretends the browser is.
+fn hints(given: &Json) -> Option<Hints> {
+    let read = |name: &str| given.get(name).as_str().unwrap_or("").to_owned();
+    let list = |name: &str| {
+        let brands = given.get(name).items().iter().map(|brand| {
+            let read = |name: &str| brand.get(name).as_str().unwrap_or("").to_owned();
+            (read("brand"), read("version"))
+        });
+        brands.collect()
+    };
+    let forms = given.get("formFactors").items().iter();
+    (!given.is_null()).then(|| Hints {
+        brands: list("brands"),
+        versions: list("fullVersionList"),
+        is_mobile: is_set(given, "mobile"),
+        platform: read("platform"),
+        platform_version: read("platformVersion"),
+        architecture: read("architecture"),
+        bitness: read("bitness"),
+        model: read("model"),
+        is_inner: is_set(given, "wow64"),
+        forms: forms
+            .filter_map(|form| form.as_str().map(str::to_owned))
+            .collect(),
+    })
+}
+
 /// Changes what the browser calls itself.
 pub fn set_agent(agent: &Agent, params: &Json) -> Answer {
     let name = text(params, "userAgent")?;
@@ -23,6 +51,9 @@ pub fn set_agent(agent: &Agent, params: &Json) -> Answer {
     if let Some(language) = params.get("acceptLanguage").as_str() {
         overrides.language = Some(language.to_owned()).filter(|text| !text.is_empty());
     }
+    overrides.hints = hints(params.get("userAgentMetadata"));
+    let platform = params.get("platform").as_str();
+    overrides.platform = platform.filter(|name| !name.is_empty()).map(str::to_owned);
     Ok(nothing())
 }
 
@@ -90,7 +121,11 @@ pub fn run(agent: &Agent, session: &Session, name: &str, params: &Json) -> Answe
         }
         "setTouchEmulationEnabled" => {
             let mut device = web.device.get();
-            device.is_touch = is_set(params, "enabled");
+            let most = params.get("maxTouchPoints").as_i64().unwrap_or(1);
+            device.touches = match is_set(params, "enabled") {
+                true => u32::try_from(most).unwrap_or(1),
+                false => 0,
+            };
             web.set_device(device);
             Ok(nothing())
         }
@@ -116,11 +151,18 @@ pub fn run(agent: &Agent, session: &Session, name: &str, params: &Json) -> Answe
             Ok(nothing())
         }
         "setTimezoneOverride" => {
-            let zone = text(params, "timezoneId")?;
-            match zone.is_empty() || web.set_zone(zone) {
+            let zone = text(params, "timezoneId")?.to_owned();
+            let locale = agent.loader().overrides.borrow().locale.clone();
+            match agent.relocate(zone, locale) {
                 true => Ok(nothing()),
                 false => crate::message::fail("Invalid timezone ID"),
             }
+        }
+        "setLocaleOverride" => {
+            let locale = params.get("locale").as_str().unwrap_or("").to_owned();
+            let zone = agent.loader().overrides.borrow().zone.clone();
+            agent.relocate(zone, locale);
+            Ok(nothing())
         }
         "setGeolocationOverride" | "clearGeolocationOverride" => {
             let read = |name: &str| params.get(name).as_f64();
@@ -136,10 +178,12 @@ pub fn run(agent: &Agent, session: &Session, name: &str, params: &Json) -> Answe
             web.move_to(spot);
             Ok(nothing())
         }
+        "setFocusEmulationEnabled" => {
+            web.is_watched.set(is_set(params, "enabled"));
+            Ok(nothing())
+        }
         "canEmulate" => Ok(object! { "result": true }),
-        "setFocusEmulationEnabled"
-        | "setLocaleOverride"
-        | "setCPUThrottlingRate"
+        "setCPUThrottlingRate"
         | "setHardwareConcurrencyOverride"
         | "setIdleOverride"
         | "clearIdleOverride"

@@ -1,5 +1,6 @@
 //! A page: the engine with a network, and the loop that drives both.
 
+pub mod cache;
 mod loader;
 pub mod tap;
 
@@ -61,7 +62,20 @@ impl Page {
     pub fn worker(loader: Loader, start: web::worker::Start) -> Page {
         let loader = Rc::new(loader);
         let web = Web::new_worker(loader.clone(), start);
-        Page { web, loader }
+        let page = Page { web, loader };
+        page.settle();
+        page
+    }
+
+    /// Lets programs see the time zone and language tools ask for. Returns
+    /// whether there is such a time zone.
+    pub fn settle(&self) -> bool {
+        let overrides = self.loader.overrides.borrow();
+        let locale = Some(overrides.locale.as_str()).filter(|locale| !locale.is_empty());
+        locale
+            .unwrap_or("en-US")
+            .clone_into(&mut self.web.language.borrow_mut());
+        self.web.set_zone(&overrides.zone)
     }
 
     /// Goes to an address.

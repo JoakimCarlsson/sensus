@@ -1,12 +1,14 @@
 //! Running as a browser other programs drive, started with the flags of Chrome.
 
 use devtools::browser::{Browser, VERSION, split_hosts};
+use devtools::profile::Profile;
 use devtools::server;
 use page::Settings;
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use webdriver::server::{Rules, Server};
 
 /// What the flags say.
 #[derive(Default)]
@@ -35,6 +37,30 @@ struct Flags {
     page: Option<String>,
     /// The size of windows.
     size: Option<(f64, f64)>,
+    /// Addresses for names of hosts.
+    hosts: Vec<(String, IpAddr)>,
+    /// The hashes of keys whose certificates are accepted.
+    keys: Vec<net::KeyHash>,
+}
+
+/// Reads rules like `MAP *.example.com 127.0.0.1` that give hosts an address.
+fn read_rules(text: &str) -> Vec<(String, IpAddr)> {
+    let rules = text.split(',').filter_map(|rule| {
+        let mut words = rule.split_ascii_whitespace();
+        let (word, name, address) = (words.next()?, words.next()?, words.next()?);
+        let address = address.parse().ok().filter(|_| word == "MAP")?;
+        Some((name.trim_start_matches('*').to_owned(), address))
+    });
+    rules.collect()
+}
+
+/// Reads hashes of keys in Base64.
+fn read_keys(text: &str) -> Vec<net::KeyHash> {
+    let keys = text.split(',').filter_map(|key| {
+        let bytes = web::coding::from_base64(key.as_bytes())?;
+        bytes.try_into().ok()
+    });
+    keys.collect()
 }
 
 /// Reports whether words are flags of a browser to be driven.
@@ -59,6 +85,8 @@ impl Flags {
                 "--proxy-server" => flags.proxy = Some(value.to_owned()),
                 "--proxy-bypass-list" => value.clone_into(&mut flags.bypass),
                 "--ignore-certificate-errors" => flags.is_insecure = true,
+                "--host-resolver-rules" => flags.hosts = read_rules(value),
+                "--ignore-certificate-errors-spki-list" => flags.keys = read_keys(value),
                 "--user-data-dir" => flags.folder = Some(value.into()),
                 "--app" => flags.page = Some(value.to_owned()),
                 "--window-size" => {
@@ -83,13 +111,16 @@ impl Flags {
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) \
              HeadlessChrome/{major}.0.0.0 Safari/537.36"
         );
-        let proxy = self.proxy.as_deref().and_then(net::Proxy::parse);
+        let proxy = self.proxy.as_deref().and_then(net::Proxy::parse_rules);
         let language = match self.language.as_deref() {
             None | Some("" | "en-US") => "en-US,en;q=0.9".to_owned(),
             Some(language) => language.to_owned(),
         };
         Settings {
-            config: net::Config::default(),
+            config: net::Config {
+                hosts: self.hosts.clone(),
+                keys: self.keys.clone().into(),
+            },
             user_agent: self.user_agent.clone().unwrap_or(agent),
             language,
             headers: Vec::new(),
@@ -106,13 +137,35 @@ impl Flags {
     }
 }
 
+/// Makes a browser without pages from flags.
+///
+/// # Errors
+///
+/// Fails when the folder for the user's data cannot be made.
+pub fn make(words: &[String]) -> Result<Arc<Browser>, String> {
+    let flags = Flags::parse(words);
+    let profile = flags.folder.as_deref().map(Profile::open).transpose();
+    let profile = profile.map_err(|error| format!("cannot create user data directory: {error}"))?;
+    Ok(Browser::new(flags.settings(), profile))
+}
+
 /// Runs the browser until its clients close it.
 pub fn run(words: &[String]) -> ExitCode {
     let flags = Flags::parse(words);
-    let browser = Browser::new(flags.settings());
+    let profile = match flags.folder.as_deref().map(Profile::open).transpose() {
+        Ok(profile) => profile,
+        Err(error) => {
+            eprintln!(
+                "Failed to create a ProcessSingleton for your profile directory: {error}. \
+                 Aborting now to avoid profile corruption."
+            );
+            return ExitCode::from(21);
+        }
+    };
+    let browser = Browser::new(flags.settings(), profile);
     if !flags.is_empty {
         let page = flags.page.as_deref().unwrap_or("about:blank");
-        if let Err(failure) = browser.open(page, None) {
+        if let Err(failure) = browser.open(page, None, true, false) {
             eprintln!("sensus: {}", failure.message);
         }
     }
@@ -131,21 +184,27 @@ pub fn run(words: &[String]) -> ExitCode {
     let port = listener.local_addr().map_or(port, |local| local.port());
     let path = format!("/devtools/browser/{}", browser.id);
     if let Some(folder) = &flags.folder {
-        let made = std::fs::create_dir_all(folder);
         let text = format!("{port}\n{path}");
-        let written = made.and_then(|()| std::fs::write(folder.join("DevToolsActivePort"), text));
+        let written = std::fs::write(folder.join("DevToolsActivePort"), text);
         if let Err(error) = written {
             eprintln!("sensus: {}: {error}", folder.display());
         }
     }
     eprintln!("\nDevTools listening on ws://{address}:{port}{path}");
+    eprintln!("WebDriver BiDi listening on ws://{address}:{port}");
     if flags.has_pipe {
         let own = Arc::clone(&browser);
         std::thread::spawn(move || {
             server::pipe(&own);
+            own.end();
             std::process::exit(0);
         });
     }
-    server::listen(&browser, &listener);
+    let rules = Rules {
+        shared: Some(browser),
+        is_browser: true,
+        ..Rules::new(Box::new(make))
+    };
+    Server::new(rules).listen(&listener);
     ExitCode::SUCCESS
 }

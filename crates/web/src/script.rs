@@ -266,7 +266,10 @@ impl Web {
                     self.run_parsed(document, node);
                 }
                 Step::Done => {
-                    info.parser.borrow_mut().take();
+                    let parser = info.parser.borrow_mut().take();
+                    if let Some(node) = parser.and_then(|parser| parser.unfinished()) {
+                        self.warm_script(document, node);
+                    }
                     info.xml.borrow_mut().take();
                     info.is_open.set(false);
                     self.end_parsing(document);
@@ -319,8 +322,8 @@ impl Web {
 
     /// Does what elements the parser inserted ask for.
     fn follow_parser(&self, document: NodeRef) {
+        let info = info(document).expect("the document has data");
         let added = {
-            let info = info(document).expect("the document has data");
             let mut parser = info.parser.borrow_mut();
             let mut xml = info.xml.borrow_mut();
             match (&mut *parser, &mut *xml) {
@@ -333,6 +336,7 @@ impl Web {
             return;
         }
         let added = self.hold(added);
+        info.is_following.set(true);
         self.with_reactions(|| {
             for node in added.iter() {
                 if node.shadow().is_some() {
@@ -356,6 +360,7 @@ impl Web {
                 }
             }
         });
+        info.is_following.set(false);
     }
 
     /// Runs a script the parser found.
@@ -504,10 +509,26 @@ impl Web {
         });
     }
 
+    /// Asks for a script that does not run because the source ended inside of
+    /// it, as browsers do that look ahead for what a page needs.
+    fn warm_script(&self, document: NodeRef, node: NodeRef) {
+        let src = crate::form::attribute(node, name::src).filter(|src| !src.is_empty());
+        let url = src.and_then(|src| Url::parse(&src, Some(&self.base_url(document))));
+        let is_module = kind_of(node) == Some(Kind::Module);
+        let Some(url) = url.filter(|_| self.device.get().has_scripts) else {
+            return;
+        };
+        let mut request = self.script_request(node, url);
+        if is_module && request.mode != Mode::Cors {
+            request = request.shared_with(Some(""));
+        }
+        self.fetch(request, Vec::new(), |_, _, _| {});
+    }
+
     /// Decides when a script runs and loads it if needed.
     pub fn prepare_script(&self, node: NodeRef) {
         let own = self.info(node);
-        if own.is_started.get() || !is_connected(node) {
+        if own.is_started.get() || !is_connected(node) || !self.device.get().has_scripts {
             return;
         }
         let document = node.owner();
@@ -912,7 +933,7 @@ impl Web {
         if request.mode != Mode::Cors {
             request = request.shared_with(Some(""));
         }
-        self.fetch(
+        self.fetch_shared(
             request,
             vec![node.erase(), global.erase()],
             move |web, held, outcome| {
@@ -1165,7 +1186,7 @@ impl Host for Modules {
             _ => "script",
         };
         let request = web.request(document, url, destination);
-        web.fetch(
+        web.fetch_shared(
             request.shared_with(Some("")),
             vec![global.erase()],
             move |web, held, outcome| {

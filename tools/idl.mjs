@@ -29,7 +29,7 @@ service-workers web-locks trusted-types notifications geolocation cookiestore re
 mathml-core console scheduling-apis screen-orientation wai-aria beacon web-share vibration gamepad battery-status
 netinfo device-memory ua-client-hints webvtt css-shadow mediacapture-streams entries-api background-sync
 referrer-policy sri savedata gpc page-lifecycle media-capabilities mediasession picture-in-picture pointerlock
-wasm-js-api wasm-web-api push-api credential-management mediaqueries-5 compat autofill-event
+wasm-js-api wasm-web-api push-api credential-management webauthn fedcm mediaqueries-5 compat autofill-event
 keyboard-lock screen-wake-lock orientation-event speech-api file-system-access fs edit-context secure-payment-confirmation`
   .split(/\s+/);
 
@@ -70,8 +70,18 @@ partial interface ShadowRoot {
   Element? elementFromPoint(double x, double y);
   sequence<Element> elementsFromPoint(double x, double y);
 };
+partial interface Document {
+  readonly attribute boolean webkitIsFullScreen;
+};
+partial interface NetworkInformation {
+  readonly attribute boolean saveData;
+};
 partial interface Navigator {
   readonly attribute boolean webdriver;
+};
+partial interface Screen {
+  readonly attribute long availLeft;
+  readonly attribute long availTop;
 };
 dictionary SnapEventInit : EventInit {
   Node? snapTargetBlock = null;
