@@ -8,6 +8,7 @@ mod captions;
 mod constraints;
 pub mod controls;
 mod cues;
+pub mod devices;
 pub mod inset;
 mod load;
 mod members;
@@ -16,12 +17,14 @@ mod playlist;
 mod projector;
 mod reel;
 pub mod remote;
+pub mod session;
 pub mod source;
 mod spans;
 pub mod speaker;
 mod stock;
 pub mod stream;
 pub mod view;
+pub mod written;
 
 use crate::idl::Interface;
 use crate::web::Web;
@@ -138,6 +141,10 @@ pub struct Media {
     shown: RefCell<Option<(Arc<Picture>, Arc<Surface>)>>,
     /// Whether the poster is shown instead of pictures.
     has_poster: Cell<bool>,
+    /// Whether its poster waits for it to come near the view.
+    is_deferred: Cell<bool>,
+    /// Whether it came near the view while its poster waited.
+    is_near: Cell<bool>,
     /// Plays the sound.
     speaker: RefCell<Option<Speaker>>,
     /// Plays a `MediaStream`.
@@ -285,6 +292,8 @@ impl Media {
             projector: RefCell::new(None),
             shown: RefCell::new(None),
             has_poster: Cell::new(true),
+            is_deferred: Cell::new(false),
+            is_near: Cell::new(false),
             speaker: RefCell::new(None),
             relay: RefCell::new(None),
             tap: RefCell::new(None),
@@ -522,6 +531,8 @@ pub struct Known {
     sources: RefCell<Vec<(u32, Obj, Arc<Link>)>>,
     /// The streams.
     streams: RefCell<Vec<Obj>>,
+    /// The `MediaStreamTrackProcessor`s.
+    processors: RefCell<Vec<Obj>>,
     /// What the user holds in controls.
     pub hold: Hold,
     /// Whether controls and cues are being fitted to their videos.
@@ -558,9 +569,9 @@ impl Weak for Known {
         self.sources
             .borrow_mut()
             .retain(|(_, source, _)| marker.is_marked(*source));
-        self.streams
-            .borrow_mut()
-            .retain(|stream| marker.is_marked(*stream));
+        for own in [&self.streams, &self.processors] {
+            own.borrow_mut().retain(|own| marker.is_marked(*own));
+        }
     }
 }
 

@@ -3,6 +3,7 @@
 
 use super::constraints::{self, Format};
 use super::speaker::{Output, Relay};
+use super::written::Written;
 use crate::bind::{Class, NEW, both, call};
 use crate::canvas::element_canvas;
 use crate::event;
@@ -40,6 +41,8 @@ pub enum Source {
     /// A canvas with the most pictures in a second; for 0 a program asks for
     /// each.
     Canvas(NodeRef, f64),
+    /// What a program writes.
+    Written(Written),
 }
 
 /// What all copies of a track share.
@@ -49,7 +52,7 @@ pub struct Feed {
     /// Its name as a device.
     device: String,
     /// Where it comes from.
-    source: Source,
+    pub source: Source,
     /// The width and height of its pictures when it was made.
     size: (u32, u32),
 }
@@ -57,7 +60,7 @@ pub struct Feed {
 impl Feed {
     /// Describes where a track comes from. Pictures have a size.
     pub fn new(source: Source, size: (u32, u32)) -> Rc<Feed> {
-        let (label, device) = match source {
+        let (label, device) = match &source {
             Source::Node(..) => (
                 "MediaStreamAudioDestinationNode".to_owned(),
                 format!("WebAudio-{}", crate::random::uuid()),
@@ -82,14 +85,18 @@ impl Feed {
     }
 
     /// Reports whether it has pictures rather than sound.
-    fn is_video(&self) -> bool {
-        matches!(self.source, Source::Pictures(_) | Source::Canvas(..))
+    pub fn is_video(&self) -> bool {
+        match &self.source {
+            Source::Pictures(_) | Source::Canvas(..) => true,
+            Source::Written(own) => own.is_video,
+            Source::Node(..) | Source::Sound(_) => false,
+        }
     }
 
     /// Returns how many pictures there are in a second at most.
     fn rate(&self) -> f64 {
-        match self.source {
-            Source::Canvas(_, rate) => rate,
+        match &self.source {
+            Source::Canvas(_, rate) => *rate,
             _ => ELEMENT_RATE,
         }
     }
@@ -108,17 +115,17 @@ struct Shown {
 }
 
 /// The data of a `MediaStreamTrack`.
-struct Track {
+pub(super) struct Track {
     /// Its name.
     id: String,
     /// Where it comes from.
-    feed: Rc<Feed>,
+    pub(super) feed: Rc<Feed>,
     /// The queues that play it.
     queues: RefCell<Vec<Queue>>,
     /// Whether a program lets it be heard or seen.
-    is_enabled: Cell<bool>,
+    pub(super) is_enabled: Cell<bool>,
     /// Whether it ended.
-    is_over: Cell<bool>,
+    pub(super) is_over: Cell<bool>,
     /// Whether nothing may be heard or seen as it comes from another site.
     is_muted: bool,
     /// What a program says about its content.
@@ -130,7 +137,7 @@ struct Track {
     /// The last picture.
     shown: RefCell<Option<Shown>>,
     /// How many pictures there were.
-    count: Cell<u32>,
+    pub(super) count: Cell<u32>,
     /// Whether a program asked for a picture.
     is_wanted: Cell<bool>,
     /// Whether its picture is being looked for.
@@ -143,14 +150,19 @@ unsafe impl Trace for Track {
         if let Source::Pictures(node) | Source::Canvas(node, _) = &self.feed.source {
             node.trace(marker);
         }
+        if let Source::Written(own) = &self.feed.source {
+            own.trace(marker);
+        }
     }
 }
 
 impl Track {
     /// Makes a queue that plays the track, if it has sound.
-    fn listen(&self) -> Option<Queue> {
-        let (Source::Node(from, _) | Source::Sound(from)) = &self.feed.source else {
-            return None;
+    pub(super) fn listen(&self) -> Option<Queue> {
+        let from = match &self.feed.source {
+            Source::Node(from, _) | Source::Sound(from) => from,
+            Source::Written(own) if !own.is_video => &own.queues,
+            _ => return None,
         };
         let queue = Queue::default();
         let mut own = self.queues.borrow_mut();
@@ -209,12 +221,28 @@ impl Track {
                     .is_some_and(|own| Arc::ptr_eq(&own.raw, &surface));
                 (!is_same).then_some((surface, 0))
             }
+            Source::Written(own) => {
+                let (surface, change) = own.last()?;
+                let is_same = shown.as_ref().is_some_and(|own| own.change == change);
+                let is_due = !is_same && !limit.is_some_and(is_early);
+                is_due.then_some((surface, change))
+            }
             Source::Node(..) | Source::Sound(_) => None,
         }
     }
 
+    /// Returns its last picture as it is to be seen, if there is one.
+    pub(super) fn last(&self) -> Option<Arc<Surface>> {
+        let shown = self.shown.borrow();
+        let picture = &shown.as_ref()?.picture;
+        Some(match self.is_enabled.get() {
+            true => Arc::clone(picture),
+            false => black((picture.width, picture.height)),
+        })
+    }
+
     /// Looks whether there is a new picture.
-    fn look(&self, web: &Web) {
+    pub(super) fn look(&self, web: &Web) {
         if self.is_over.get() || self.is_busy.replace(true) {
             return;
         }
@@ -265,13 +293,14 @@ impl Track {
         }
         match &self.feed.source {
             Source::Canvas(node, _) => element_canvas(web, *node).size(),
+            Source::Written(own) => own.size(),
             _ => self.feed.size,
         }
     }
 }
 
 /// Makes a black picture.
-fn black((width, height): (u32, u32)) -> Arc<Surface> {
+pub(super) fn black((width, height): (u32, u32)) -> Arc<Surface> {
     let mut made = Surface::new(width, height);
     made.pixels.fill([0, 0, 0, 255]);
     Arc::new(made)
@@ -297,7 +326,7 @@ unsafe impl Trace for Stream {
 }
 
 /// Returns the data of a track.
-fn track(object: &Obj) -> &Track {
+pub(super) fn track(object: &Obj) -> &Track {
     data::<Track>(object).expect("the interface was checked")
 }
 
@@ -308,10 +337,22 @@ fn stream(object: &Obj) -> &Stream {
 
 /// Makes a track, which is muted if it comes from another site.
 pub fn new_track(web: &Web, feed: Rc<Feed>, is_muted: bool) -> Obj {
-    let interface = Interface::named(match feed.source {
+    let interface = Interface::named(match &feed.source {
         Source::Canvas(..) => "CanvasCaptureMediaStreamTrack",
         _ => "MediaStreamTrack",
     });
+    let proto = web.proto_of_interface(interface);
+    new_track_with(web, proto, interface, feed, is_muted)
+}
+
+/// Makes a track of an interface with a prototype.
+pub(super) fn new_track_with(
+    web: &Web,
+    proto: Obj,
+    interface: Interface,
+    feed: Rc<Feed>,
+    is_muted: bool,
+) -> Obj {
     let made = Track {
         id: crate::random::uuid(),
         feed,
@@ -327,7 +368,11 @@ pub fn new_track(web: &Web, feed: Rc<Feed>, is_muted: bool) -> Obj {
         is_wanted: Cell::new(false),
         is_busy: Cell::new(false),
     };
-    web.new_platform(interface, made)
+    let made = web.new_platform_with(proto, interface, made);
+    if let Source::Written(own) = &track(&made).feed.source {
+        own.add(made);
+    }
+    made
 }
 
 /// Makes a copy of a track, which ends by itself.
@@ -415,11 +460,12 @@ fn give_track(web: &Web, this: Obj, own: Obj) {
 }
 
 /// Ends tracks and tells the streams that have them.
-fn end_tracks(web: &Web, gone: &[Obj]) {
+pub(super) fn end_tracks(web: &Web, gone: &[Obj]) {
     for own in gone {
         track(own).is_over.set(true);
         track(own).tune();
     }
+    web.end_processors(gone);
     let streams = web.roots.players.streams.borrow().clone();
     for one in streams {
         let has_some = {
@@ -485,13 +531,16 @@ pub fn picture(web: &Web, this: &Obj) -> Option<(Arc<Surface>, u32)> {
     let object = first_video(this)?;
     let own = track(&object);
     own.look(web);
-    let shown = own.shown.borrow();
-    let shown = shown.as_ref()?;
-    let picture = match own.is_enabled.get() {
-        true => Arc::clone(&shown.picture),
-        false => black((shown.picture.width, shown.picture.height)),
-    };
-    Some((picture, own.count.get()))
+    Some((own.last()?, own.count.get()))
+}
+
+/// Returns the time of the picture a stream shows in seconds, if a program wrote
+/// it.
+pub fn picture_time(this: &Obj) -> Option<f64> {
+    match &track(&first_video(this)?).feed.source {
+        Source::Written(own) => Some(own.time()),
+        _ => None,
+    }
 }
 
 /// Plays the sound of a stream from now on, as loud as given.
@@ -657,16 +706,20 @@ fn settings(web: &Web, this: Obj, _: &[Value]) -> Result {
         return Ok(web.object_with(&[device]).into());
     }
     let bits = ("sampleSize", 16u32.into());
-    let made = match own.feed.source {
+    let made = match &own.feed.source {
         Source::Node(_, rate) => web.object_with(&[
             ("channelCount", 2u32.into()),
             device,
             ("latency", Value::number(0.01)),
-            ("sampleRate", rate.into()),
+            ("sampleRate", (*rate).into()),
             bits,
         ]),
-        Source::Sound(_) => web.object_with(&[device, bits]),
-        Source::Pictures(_) | Source::Canvas(..) => {
+        Source::Written(written) if written.is_video && written.last().is_none() => {
+            let mode = web.text(constraints::MODES[0]);
+            web.object_with(&[device, ("resizeMode", mode)])
+        }
+        _ if !own.feed.is_video() => web.object_with(&[device, bits]),
+        _ => {
             let (width, height) = own.size(web);
             let format = own.format.get();
             let rate = format.map_or(own.feed.rate(), |own| own.rate);
@@ -691,6 +744,9 @@ fn settings(web: &Web, this: Obj, _: &[Value]) -> Result {
 /// Returns what a track can be like.
 fn capabilities(web: &Web, this: Obj, _: &[Value]) -> Result {
     let own = track(&this);
+    if let Source::Written(written) = &own.feed.source {
+        return Ok(written.capabilities(web));
+    }
     let device = ("deviceId", web.text(&own.feed.device));
     let range = |max: f64, min: f64| -> Value {
         let ends = [("max", Value::number(max)), ("min", Value::number(min))];
@@ -732,6 +788,7 @@ fn constrain(web: &Web, this: Obj, args: &[Value]) -> Result {
         true => {
             let size = match &own.feed.source {
                 Source::Canvas(node, _) => element_canvas(web, *node).size(),
+                Source::Written(own) => own.size(),
                 _ => own.feed.size,
             };
             constraints::fit(web, args[0], size, own.feed.rate(), &own.feed.device)
@@ -868,8 +925,8 @@ pub const CLASSES: &[Class] = &[
     (
         "CanvasCaptureMediaStreamTrack",
         &[
-            call("canvas", |web, this, _| match track(&this).feed.source {
-                Source::Canvas(node, _) => Ok(web.wrap(node)),
+            call("canvas", |web, this, _| match &track(&this).feed.source {
+                Source::Canvas(node, _) => Ok(web.wrap(*node)),
                 _ => Ok(Value::NULL),
             }),
             call("requestFrame", |web, this, _| {

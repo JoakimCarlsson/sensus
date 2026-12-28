@@ -1,6 +1,5 @@
 //! Filters with two poles and two zeros.
 
-use super::bus::{Block, QUANTUM};
 use super::{Env, Io, Unit};
 use std::f64::consts::PI;
 
@@ -195,6 +194,8 @@ pub struct Biquad {
     tail: f64,
     /// The numbers and what they were computed of.
     known: Option<([f32; 4], Kind, Factors)>,
+    /// Room for the numbers for each sample, or for all at once.
+    factors: Vec<Factors>,
 }
 
 impl Biquad {
@@ -215,15 +216,15 @@ impl Unit for Biquad {
         let (input, bus) = (io.inputs[0], &mut io.outputs[0].bus);
         let count = input.count();
         let varies = io.params.iter().any(|param| param.varying().is_some());
-        let mut factors = [Factors::scale(1.0); QUANTUM];
+        let mut factors = std::mem::take(&mut self.factors);
+        factors.clear();
         let values = |at: usize| {
             let own = [&io.params[0], &io.params[1], &io.params[2], &io.params[3]];
             own.map(|param| param.at(at))
         };
         if varies {
-            for (at, factors) in factors.iter_mut().enumerate() {
-                *factors = Biquad::factors(self.kind, values(at), env.rate);
-            }
+            let own = (0..env.size).map(|at| Biquad::factors(self.kind, values(at), env.rate));
+            factors.extend(own);
         } else {
             let values = values(0);
             let own = match self.known {
@@ -231,20 +232,21 @@ impl Unit for Biquad {
                 _ => Biquad::factors(self.kind, values, env.rate),
             };
             self.known = Some((values, self.kind, own));
-            factors[0] = own;
+            factors.push(own);
         }
-        let last = if varies { QUANTUM - 1 } else { 0 };
-        self.tail = (factors[last].tail() / env.rate).min(LONGEST_TAIL);
+        self.tail = (factors[factors.len() - 1].tail() / env.rate).min(LONGEST_TAIL);
         self.past.resize(count, Past::default());
         let is_still = |past: &Past| past.x == [0.0; 2] && past.y == [0.0; 2];
         if input.is_silent() && self.past.iter().all(is_still) {
             bus.clear(count);
+            self.factors = factors;
             return true;
         }
         let blocks = bus.open(count).iter_mut().zip(input.channels());
         for ((to, from), past) in blocks.zip(&mut self.past) {
-            filter(to, from, past, &factors, varies);
+            filter(to, from, past, &factors);
         }
+        self.factors = factors;
         true
     }
 
@@ -253,14 +255,9 @@ impl Unit for Biquad {
     }
 }
 
-/// Filters a channel. If the numbers do not vary, only the first are used.
-fn filter(
-    to: &mut Block,
-    from: &Block,
-    past: &mut Past,
-    factors: &[Factors; QUANTUM],
-    varies: bool,
-) {
+/// Filters a channel with numbers for each sample, or the same for all.
+fn filter(to: &mut [f32], from: &[f32], past: &mut Past, factors: &[Factors]) {
+    let varies = factors.len() > 1;
     let Past {
         x: [mut x1, mut x2],
         y: [mut y1, mut y2],

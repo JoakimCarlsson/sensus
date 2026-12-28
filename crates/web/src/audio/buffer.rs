@@ -114,6 +114,13 @@ pub fn put_floats(value: Value, samples: &[f32]) {
     }
 }
 
+/// Makes all samples of a `Float32Array` silent.
+pub fn clear(value: Value) {
+    if let Some((start, count)) = place_of(value) {
+        unsafe { start.cast::<u8>().write_bytes(0, count * size_of::<f32>()) };
+    }
+}
+
 /// Makes a `Float32Array` with samples.
 ///
 /// # Errors

@@ -1,6 +1,6 @@
 //! `AudioData`: sound with a time.
 
-use super::convert::Format;
+use super::convert::{Format, Sample};
 use super::{Memory, fail_type, gifts, micros, take_gifts};
 use crate::bind::{Class, NEW, call};
 use crate::idl::Interface;
@@ -36,6 +36,35 @@ pub struct Piece {
 }
 
 impl Piece {
+    /// Makes one of the samples of some channels at a time in microseconds.
+    pub fn of_channels(channels: &[&[f32]], rate: u32, time: i64) -> Piece {
+        let bytes = channels.iter().copied().flatten();
+        Piece {
+            format: Format {
+                sample: Sample::F32,
+                is_planar: true,
+            },
+            rate,
+            count: channels.first().map_or(0, |own| own.len() as u32),
+            channels: channels.len() as u32,
+            time,
+            bytes: bytes.flat_map(|own| own.to_ne_bytes()).collect(),
+        }
+    }
+
+    /// Returns the samples of its channels.
+    pub fn to_sound(&self) -> audio::Sound {
+        let kind = self.format.sample;
+        let read = |channel| {
+            let all = 0..self.count as usize;
+            all.map(|at| kind.read(self.sample(channel, at))).collect()
+        };
+        audio::Sound {
+            rate: self.rate,
+            channels: (0..self.channels as usize).map(read).collect(),
+        }
+    }
+
     /// Returns how long it is, in microseconds.
     fn duration(&self) -> u64 {
         u64::from(self.count) * 1_000_000 / u64::from(self.rate.max(1))

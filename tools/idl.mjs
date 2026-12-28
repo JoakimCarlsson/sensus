@@ -96,6 +96,27 @@ partial interface HTMLMediaElement {
 partial interface MediaStreamTrack {
   attribute DOMString contentHint;
 };
+dictionary MediaStreamTrackGeneratorInit {
+  required DOMString kind;
+  MediaStreamTrack signalTarget;
+};
+[Exposed=Window]
+interface MediaStreamTrackGenerator : MediaStreamTrack {
+  constructor(MediaStreamTrackGeneratorInit init);
+  constructor(DOMString kind);
+  readonly attribute WritableStream writable;
+};
+[Exposed=Window]
+interface MediaStreamTrackProcessor {
+  [Override] constructor(MediaStreamTrackProcessorInit init);
+  [Override] constructor(MediaStreamTrack track);
+  [Override] readonly attribute ReadableStream readable;
+  [Override] readonly attribute unsigned long long discardedFrames;
+  [Override] readonly attribute unsigned long long totalFrames;
+};
+partial interface MediaMetadata {
+  [Override] attribute FrozenArray<MediaImage> artwork;
+};
 partial interface Screen {
   readonly attribute long availLeft;
   readonly attribute long availTop;

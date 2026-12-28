@@ -1,6 +1,6 @@
 //! Samples on their way between nodes, and how numbers of channels are matched.
 
-/// How many samples are computed at once.
+/// How many samples are computed at once if a program does not care.
 pub const QUANTUM: usize = 128;
 /// The most channels a connection can have.
 pub const MOST_CHANNELS: usize = 32;
@@ -8,7 +8,7 @@ pub const MOST_CHANNELS: usize = 32;
 const HALF_POWER: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
 /// The samples of one channel.
-pub type Block = [f32; QUANTUM];
+pub type Block = Box<[f32]>;
 
 /// What channels stand for when their number has to change.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,6 +25,8 @@ pub enum Meaning {
 pub struct Bus {
     /// The channels, and some that are not used now.
     blocks: Vec<Block>,
+    /// How many samples a channel has.
+    size: usize,
     /// How many channels there are.
     count: usize,
     /// Whether all samples are zero.
@@ -34,14 +36,28 @@ pub struct Bus {
 }
 
 impl Bus {
-    /// Makes a silent bus.
-    pub fn new(count: usize) -> Bus {
+    /// Makes a silent bus for quanta of a size.
+    pub fn new(count: usize, size: usize) -> Bus {
         Bus {
-            blocks: vec![[0.0; QUANTUM]; count],
+            blocks: vec![vec![0.0; size].into(); count],
+            size,
             count,
             is_silent: true,
             is_active: false,
         }
+    }
+
+    /// Returns how many samples a channel has.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// Makes room for some channels.
+    fn grow(&mut self, count: usize) {
+        while self.blocks.len() < count {
+            self.blocks.push(vec![0.0; self.size].into());
+        }
+        self.count = count;
     }
 
     /// Returns the number of channels.
@@ -79,20 +95,16 @@ impl Bus {
     /// Makes the bus silent with some channels.
     pub fn clear(&mut self, count: usize) {
         if !self.is_silent {
-            self.blocks.fill([0.0; QUANTUM]);
+            self.blocks.iter_mut().for_each(|own| own.fill(0.0));
         }
-        self.blocks
-            .resize(count.max(self.blocks.len()), [0.0; QUANTUM]);
-        self.count = count;
+        self.grow(count);
         self.is_silent = true;
     }
 
     /// Returns some channels to be written. What was in them stays, so all of
     /// it must be replaced.
     pub fn open(&mut self, count: usize) -> &mut [Block] {
-        self.blocks
-            .resize(count.max(self.blocks.len()), [0.0; QUANTUM]);
-        self.count = count;
+        self.grow(count);
         self.is_silent = false;
         &mut self.blocks[..count]
     }
@@ -102,7 +114,9 @@ impl Bus {
         if from.is_silent {
             return self.clear(from.count);
         }
-        self.open(from.count).copy_from_slice(from.channels());
+        for (to, from) in self.open(from.count).iter_mut().zip(from.channels()) {
+            to.copy_from_slice(from);
+        }
     }
 
     /// Reports whether any sample can be heard.
@@ -135,7 +149,7 @@ impl Bus {
 
 /// Adds samples times a number to others.
 #[inline]
-fn add(to: &mut Block, from: &Block, scale: f32) {
+fn add(to: &mut [f32], from: &[f32], scale: f32) {
     for (to, from) in to.iter_mut().zip(from) {
         *to += from * scale;
     }

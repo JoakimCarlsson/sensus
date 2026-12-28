@@ -1,6 +1,6 @@
 //! `AudioWorklet`: processors of programs, which run in a thread of their own.
 
-use super::context::{await_module, context, play};
+use super::context::{await_module, await_processor, context, play};
 use super::node::{Limits, node, set_options};
 use super::nodes::add;
 use super::{Note, number, numbers};
@@ -16,7 +16,7 @@ use crate::web::Web;
 use crate::worker::{Failure, Start};
 use audio::graph::engine::Engine;
 use audio::graph::remote::Worklet as Unit;
-use audio::graph::{Bus, Host, MOST_CHANNELS, Node, Outcome, Output, Param, QUANTUM, Rate};
+use audio::graph::{Bus, Host, MOST_CHANNELS, Node, Outcome, Output, Param, Rate};
 use dom::FastMap;
 use gc::{Gc, List, Marker, Trace};
 use js::buffer::{Element, ViewData};
@@ -399,11 +399,13 @@ pub fn make(web: &Web, plan: Plan) {
         web.enter(web.realm(), || {
             let result = construct(web, own, plan);
             own.port.set(None);
-            if result.is_err() {
+            let result = result.map_err(|_| {
                 own.seed.engine.graph().unit::<Unit>(number).fail();
-                return Err(broken(web, own, number));
-            }
-            result
+                failure(web)
+            });
+            let (failure, error) = result.err().unzip();
+            own.tell(Note::Made(own.seed.page.1, number, failure));
+            error.map_or(Ok(()), |error| Err(web.throw(error)))
         });
     });
 }
@@ -441,8 +443,8 @@ fn construct(web: &Web, own: &Own, plan: Plan) -> Result<()> {
     Ok(())
 }
 
-/// Tells the page about what a processor threw, which is thrown again.
-fn broken(web: &Web, own: &Own, number: u32) -> js::value::Thrown {
+/// Takes what a processor threw, and what the page is told of it.
+fn failure(web: &Web) -> (Failure, Value) {
     let error = web.take_exception();
     let (message, name, line, column) = describe(web, error);
     let failure = Failure {
@@ -450,6 +452,12 @@ fn broken(web: &Web, own: &Own, number: u32) -> js::value::Thrown {
         name,
         place: (line, column),
     };
+    (failure, error)
+}
+
+/// Tells the page about what a processor threw, which is thrown again.
+fn broken(web: &Web, own: &Own, number: u32) -> js::value::Thrown {
+    let (failure, error) = failure(web);
     own.tell(Note::Broken(own.seed.page.1, number, failure));
     web.throw(error)
 }
@@ -537,7 +545,8 @@ fn run(
         view.and_then(ViewData::count).unwrap_or(0) > 0
     };
     if *processor.shape.borrow() != shape || !processor.arrays.borrow().iter().all(is_whole) {
-        arrange(web, processor, shape, (inputs.len(), outputs.len()))?;
+        let size = own(web).seed.engine.size();
+        arrange(web, processor, shape, (inputs.len(), outputs.len()), size)?;
     }
     let [first, second, third] = processor.args.get();
     let arrays = List::from_vec(&web.heap, processor.arrays.borrow().clone());
@@ -550,7 +559,7 @@ fn run(
     let count: usize = outputs.iter().map(|output| output.bus.count()).sum();
     let places: Vec<Obj> = rest.by_ref().take(count).copied().collect();
     for array in &places {
-        super::buffer::put_floats((*array).into(), &[0.0; QUANTUM]);
+        super::buffer::clear((*array).into());
     }
     for (own, array) in params.iter().zip(rest) {
         match own.varying() {
@@ -580,12 +589,14 @@ fn lock_down(web: &Web, object: Obj) {
     web.freeze(object);
 }
 
-/// Makes the arguments of a processor for numbers of channels and values.
+/// Makes the arguments of a processor for numbers of channels and values, and
+/// quanta of a size.
 fn arrange(
     web: &Web,
     processor: &Processor,
     shape: Vec<usize>,
     (inputs, outputs): (usize, usize),
+    size: usize,
 ) -> Result<()> {
     let mut arrays: List<'_, Obj> = List::new(&web.heap);
     let lists = [web.new_array(&[]), web.new_array(&[]), web.new_object()];
@@ -594,13 +605,15 @@ fn arrange(
             let array = web.new_typed_of(Element::Float32, *count, None)?;
             arrays.push(array);
             let key = web.key_from(&processor.names[at - inputs - outputs]);
-            let all = js::shape::Attributes::ALL;
-            web.put(lists[2], key, array.into(), all);
+            if !web.set(lists[2], key, array.into(), lists[2].into())? {
+                let message = "The parameters of the processor cannot be stored.";
+                return Err(web.fail(ErrorKind::Type, message));
+            }
             continue;
         }
         let port = web.new_array(&[]);
         for _ in 0..*count {
-            let array = web.new_typed_of(Element::Float32, QUANTUM, None)?;
+            let array = web.new_typed_of(Element::Float32, size, None)?;
             arrays.push(array);
             web.push(port, array.into());
         }
@@ -726,6 +739,7 @@ fn new_node(web: &Web, proto: Obj, args: &[Value]) -> Result {
         options: message,
         end: far,
     };
+    await_processor(web, of);
     mailbox.put(Any::Sound(Note::Make(Box::new(plan))));
     play(web, of, number, object, true);
     Ok(object.into())
@@ -771,6 +785,9 @@ pub const CLASSES: &[Class] = &[
             }),
             call("currentTime", |web, _, _| {
                 Ok(Value::number(own(web).seed.engine.time()))
+            }),
+            call("renderQuantumSize", |web, _, _| {
+                Ok(own(web).seed.engine.size().into())
             }),
             call("sampleRate", |web, _, _| {
                 Ok(Value::number(own(web).seed.engine.rate()))

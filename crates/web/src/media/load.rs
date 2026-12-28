@@ -227,10 +227,11 @@ impl Web {
         });
     }
 
-    /// Keeps the document of an element from being complete.
+    /// Keeps the document of an element from being complete, unless the element
+    /// is lazy.
     fn hold_media(&self, node: NodeRef) {
         let media = self.media(node);
-        if media.holds.get().is_none() {
+        if media.holds.get().is_none() && !self.is_lazy(node) {
             media.holds.set(Some(node.owner()));
             self.hold_load(node.owner());
         }
@@ -298,8 +299,16 @@ impl Web {
         self.is_lazy(node) && !(is_connected(node) && self.is_near_view(node))
     }
 
-    /// Follows a change of the `loading` attribute: starts a load that waited.
+    /// Follows a change of the `loading` attribute, or that a lazy element came
+    /// near the view: starts a load that waited.
     pub fn media_loading_changed(&self, node: NodeRef) {
+        let media = self.media(node);
+        if media.is_deferred.get() && !self.is_lazy_blocked(node) {
+            media.is_deferred.set(false);
+            media.is_near.set(true);
+            self.poster(node);
+            node.touch();
+        }
         let has_source = node.children().any(|child| child.is_html(name::source));
         if self.media(node).network.get() == EMPTY && (has(node, name::src) || has_source) {
             self.select_media(node);

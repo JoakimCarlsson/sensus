@@ -1,6 +1,6 @@
 //! Nodes that let programs look at sound.
 
-use super::bus::{Bus, Meaning, QUANTUM};
+use super::bus::{Bus, Meaning};
 use super::spectrum::Spectrum;
 use super::{Env, Io, Unit};
 
@@ -39,7 +39,7 @@ impl Default for Analyser {
             levels: vec![0.0; 1024],
             spectrum: None,
             looked: None,
-            sum: Bus::new(1),
+            sum: Bus::default(),
         }
     }
 }
@@ -94,10 +94,11 @@ impl Analyser {
 }
 
 impl Unit for Analyser {
-    fn process(&mut self, io: Io<'_>, _: &mut Env<'_>) -> bool {
+    fn process(&mut self, io: Io<'_>, env: &mut Env<'_>) -> bool {
         let input = io.inputs[0];
         if self.samples.is_empty() {
             self.samples = vec![0.0; KEPT];
+            self.sum = Bus::new(1, env.size);
         }
         self.sum.clear(1);
         if input.count() == 1 {
@@ -105,8 +106,12 @@ impl Unit for Analyser {
         } else {
             self.sum.mix(input, Meaning::Speakers);
         }
-        self.samples[self.place..self.place + QUANTUM].copy_from_slice(self.sum.channel(0));
-        self.place = (self.place + QUANTUM) % KEPT;
+        let new = self.sum.channel(0);
+        let new = &new[new.len().saturating_sub(KEPT)..];
+        let (first, second) = new.split_at(new.len().min(KEPT - self.place));
+        self.samples[self.place..self.place + first.len()].copy_from_slice(first);
+        self.samples[..second.len()].copy_from_slice(second);
+        self.place = (self.place + new.len()) % KEPT;
         if let Some(output) = io.outputs.first_mut() {
             output.bus.copy(input);
         }

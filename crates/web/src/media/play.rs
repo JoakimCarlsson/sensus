@@ -879,7 +879,8 @@ impl Web {
             return;
         }
         if media.until.get().is_finite() {
-            media.until.set(media.passed());
+            let time = stream::picture_time(&object).unwrap_or_default();
+            media.until.set(media.passed().max(time));
         }
         let size = (surface.width, surface.height);
         *media.still.borrow_mut() = Some((surface, number));

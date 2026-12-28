@@ -95,7 +95,8 @@ impl Mime {
     pub fn from_headers<'t>(values: impl Iterator<Item = &'t str>) -> Option<Mime> {
         let mut found: Option<Mime> = None;
         let mut charset: Option<String> = None;
-        for part in values.flat_map(split_list) {
+        let whole = values.collect::<Vec<_>>().join(", ");
+        for part in split_list(&whole) {
             let Some(mut read) = Mime::parse(part).filter(|read| read.essence != "*/*") else {
                 continue;
             };

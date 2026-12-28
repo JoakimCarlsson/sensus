@@ -1,6 +1,5 @@
 //! Makes loud parts less loud, with the curves and times browsers agree on.
 
-use super::bus::QUANTUM;
 use super::{Env, Io, Unit};
 use std::f32::consts::FRAC_PI_2;
 
@@ -185,7 +184,7 @@ impl Unit for Compressor {
         let detector = DETECTOR_RELEASE * rate;
         let meter = 1.0 - (-1.0 / (rate * 0.325)).exp();
         let out = bus.open(count);
-        for part in (0..QUANTUM).step_by(PART) {
+        for part in (0..env.size).step_by(PART) {
             if !self.wanted.is_finite() {
                 self.wanted = 1.0;
             }
@@ -204,7 +203,7 @@ impl Unit for Compressor {
                 let part = 0.25 / farthest.max(0.5);
                 1.0 - part.powf(1.0 / attack)
             };
-            for at in part..part + PART {
+            for at in part..(part + PART).min(env.size) {
                 let mut loud = 0f32;
                 for (channel, past) in self.past.iter_mut().enumerate() {
                     let sample = input.channel(channel)[at];

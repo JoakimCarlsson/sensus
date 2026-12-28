@@ -6,6 +6,7 @@ use crate::codecs::frame::{FrameData, Shot};
 use crate::codecs::sound::{Piece, SoundData};
 use crate::error::ExceptionData;
 use crate::files::{Blob, BlobData, FileListData, blob_of};
+use crate::idl::Interface;
 use crate::object::data;
 use crate::pixels::{BitmapData, PixelData};
 use crate::port::End;
@@ -597,6 +598,18 @@ impl Unpacker<'_, '_> {
     fn unpack_object(&mut self, place: usize) -> Result<Obj> {
         let web = self.web;
         let records = self.records;
+        let kind = match &records[place] {
+            Record::Pixels(..) => Some("ImageData"),
+            Record::Bitmap(_) => Some("ImageBitmap"),
+            Record::Blob(_) | Record::Files(_) => Some("Blob"),
+            _ => None,
+        };
+        if let Some(kind) =
+            kind.filter(|kind| !web.sees_interface(web.scope(), Interface::named(kind)))
+        {
+            let message = format!("{kind} is not available to these programs.");
+            return Err(web.fail_dom("DataCloneError", &message));
+        }
         let object = match &records[place] {
             Record::Open => unreachable!("packing ended"),
             Record::Wrapped(inner) => {

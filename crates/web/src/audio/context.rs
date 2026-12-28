@@ -25,11 +25,14 @@ use js::object::Obj;
 use js::value::{Result, Value};
 use js::vm::ErrorKind;
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
 
 /// The rate sound is played with if a program does not care.
 const USUAL_RATE: f32 = 48_000.0;
+/// The most seconds a quantum may last.
+const LONGEST_QUANTUM: f32 = 6.0;
 /// The number of channels that are played.
 const CHANNELS: usize = 2;
 
@@ -48,12 +51,16 @@ enum State {
 struct Offline {
     /// The number of channels.
     channels: usize,
-    /// The number of samples.
-    length: usize,
+    /// The number of samples, if there is an end.
+    length: Option<usize>,
     /// The promises for when the clock stops at frames.
     stops: RefCell<Vec<(u64, Obj)>>,
-    /// The promise for the samples, once they are computed.
-    promise: Cell<Option<Obj>>,
+    /// The promises for pieces of samples, with how many each has.
+    pieces: RefCell<VecDeque<(usize, Obj)>>,
+    /// The first frame after all pieces that were asked for.
+    asked: Cell<usize>,
+    /// Whether the clock stopped before a frame a program chose.
+    is_paused: Cell<bool>,
 }
 
 /// A node that is to be told something.
@@ -98,6 +105,8 @@ pub struct Context {
     waits: RefCell<Vec<Obj>>,
     /// The promises for modules, by number.
     modules: RefCell<FastMap<u32, Obj>>,
+    /// How many processors of programs are being made.
+    making: Cell<u32>,
     /// Who waits for files, by number.
     wishes: RefCell<FastMap<u32, Wish>>,
     /// The way to the thread that decodes files, once there is one.
@@ -125,7 +134,9 @@ unsafe impl Trace for Context {
             for (_, promise) in &*offline.stops.borrow() {
                 promise.trace(marker);
             }
-            offline.promise.trace(marker);
+            for (_, promise) in &*offline.pieces.borrow() {
+                promise.trace(marker);
+            }
         }
         for busy in self.busy.borrow().values() {
             busy.object.trace(marker);
@@ -169,7 +180,8 @@ impl Context {
 
     /// Reports whether something will happen without the program.
     fn is_awaited(&self) -> bool {
-        if !self.modules.borrow().is_empty() || !self.wishes.borrow().is_empty() {
+        let is_waiting = !self.modules.borrow().is_empty() || !self.wishes.borrow().is_empty();
+        if is_waiting || self.making.get() > 0 {
             return true;
         }
         self.is_wanted.get()
@@ -250,6 +262,7 @@ fn settle(web: &Web, own: &Context) {
         && own.moves.borrow().is_empty()
         && own.halts.borrow().is_empty()
         && own.modules.borrow().is_empty()
+        && own.making.get() == 0
         && own.wishes.borrow().is_empty();
     if is_idle {
         web.roots.sounds.borrow_mut().remove(&own.number);
@@ -298,9 +311,13 @@ pub fn notify(web: &Web, number: u32, news: News) {
             own.busy.borrow_mut().remove(&number);
         }
         News::Suspended(frame) => {
-            own.is_wanted.set(false);
-            enter(web, this, State::Suspended);
             let Some(offline) = &own.offline else { return };
+            if own.state.get() == State::Closed {
+                return;
+            }
+            own.is_wanted.set(false);
+            offline.is_paused.set(true);
+            enter(web, this, State::Suspended);
             let mut stops = offline.stops.borrow_mut();
             let found = stops.iter().position(|(known, _)| *known == frame);
             let promise = found.map(|at| stops.swap_remove(at).1);
@@ -309,7 +326,7 @@ pub fn notify(web: &Web, number: u32, news: News) {
                 web.resolve_promise(promise, Value::UNDEFINED);
             }
         }
-        News::Complete => complete(web, this, own),
+        News::Rendered(samples) => rendered(web, this, own, &samples),
         News::Script(number, which, time, input) => {
             compute(web, own, number, (which, time), &input);
         }
@@ -321,35 +338,49 @@ fn started(web: &Web, this: Obj, own: &Context) {
     if !own.is_wanted.get() || own.is_moving.replace(true) {
         return;
     }
+    let waits = own.waits.take();
+    if own.offline.is_some() && waits.is_empty() {
+        return;
+    }
     own.state.set(State::Running);
-    for promise in own.waits.take() {
+    for promise in waits {
         web.resolve_promise(promise, Value::UNDEFINED);
     }
     tell(web, this, "statechange");
 }
 
-/// Hands over the samples of a context that computed all.
-fn complete(web: &Web, this: Obj, own: &Context) {
+/// Hands over a piece of samples. A context that computed all is closed then.
+fn rendered(web: &Web, this: Obj, own: &Context, samples: &[Vec<f32>]) {
     let Some(offline) = &own.offline else { return };
-    let samples = own.engine.take();
-    own.state.set(State::Closed);
-    own.is_wanted.set(false);
-    own.busy.borrow_mut().clear();
-    settle(web, own);
-    let rate = own.engine.rate() as f32;
-    let Some(promise) = offline.promise.get() else {
+    let Some((count, promise)) = offline.pieces.borrow_mut().pop_front() else {
         return;
     };
-    let Ok(buffer) = new_buffer(web, &samples, offline.length, rate) else {
-        let error = web.take_exception();
-        return web.reject_promise(promise, error);
-    };
-    web.resolve_promise(promise, buffer.into());
-    let interface = Interface::named("OfflineAudioCompletionEvent");
-    let fields = [("renderedBuffer", buffer.into())];
-    let made = new_event(web, interface, "complete", 0, &fields);
-    event::dispatch(web, this, made);
-    tell(web, this, "statechange");
+    if offline.pieces.borrow().is_empty() {
+        own.is_wanted.set(false);
+    }
+    let is_over = offline.pieces.borrow().is_empty() && offline.length == Some(offline.asked.get());
+    let rate = own.engine.rate() as f32;
+    let made = new_buffer(web, samples, count, rate);
+    match made {
+        Ok(buffer) => web.resolve_promise(promise, buffer.into()),
+        Err(_) => {
+            let error = web.take_exception();
+            web.reject_promise(promise, error);
+        }
+    }
+    if is_over && own.state.get() != State::Closed {
+        own.state.set(State::Closed);
+        own.engine.close();
+        own.busy.borrow_mut().clear();
+        if let Ok(buffer) = made {
+            let interface = Interface::named("OfflineAudioCompletionEvent");
+            let fields = [("renderedBuffer", buffer.into())];
+            let made = new_event(web, interface, "complete", 0, &fields);
+            event::dispatch(web, this, made);
+        }
+        tell(web, this, "statechange");
+    }
+    settle(web, own);
 }
 
 /// Lets a program compute the samples of a script processor.
@@ -424,6 +455,26 @@ pub fn loaded(
     });
 }
 
+/// Notes that a processor is being made, which it says once it is.
+pub fn await_processor(web: &Web, this: Obj) {
+    let own = context(&this);
+    own.making.set(own.making.get() + 1);
+    web.roots.sounds.borrow_mut().insert(own.number, this);
+}
+
+/// Follows that a processor was made, or tells its node why it was not.
+pub fn made(web: &Web, number: u32, node: u32, failure: Option<Failure>) {
+    if let Some(failure) = failure {
+        broken(web, number, node, failure);
+    }
+    let this = web.roots.sounds.borrow().get(&number).copied();
+    let Some(this) = this else { return };
+    later(web, this, |web, _, own| {
+        own.making.set(own.making.get().saturating_sub(1));
+        settle(web, own);
+    });
+}
+
 /// Tells a node that its processor failed.
 pub fn broken(web: &Web, number: u32, node: u32, failure: Failure) {
     let this = web.roots.sounds.borrow().get(&number).copied();
@@ -466,7 +517,7 @@ fn build(
     let tell = move |news| mailbox.put(Any::Sound(Note::Graph(number, news)));
     let rate = graph.rate();
     let engine = match &offline {
-        Some(own) => Engine::hasty(graph, own.channels, own.length, tell),
+        Some(_) => Engine::hasty(graph, tell),
         None => Engine::paced(graph, 2 * latency, sink(rate, is_mute), tell),
     };
     let name = if offline.is_some() {
@@ -486,6 +537,7 @@ fn build(
         busy: RefCell::default(),
         waits: RefCell::default(),
         modules: RefCell::default(),
+        making: Cell::new(0),
         wishes: RefCell::default(),
         decoder: RefCell::default(),
         moves: RefCell::default(),
@@ -505,6 +557,27 @@ fn sink(rate: f64, is_mute: bool) -> impl Fn() -> Box<dyn Sink> + Send + 'static
         true => Box::new(Silent::new(rate as u32, CHANNELS)),
         false => super::sink(rate as u32, CHANNELS),
     }
+}
+
+/// Reads how many samples a program wants to have computed at once, given how
+/// many the sink takes.
+///
+/// # Errors
+///
+/// Fails if there are none or too many.
+fn read_size(web: &Web, options: Value, rate: f32, usual: usize) -> Result<usize> {
+    let hint = web.field(options, "renderSizeHint");
+    let Some(size) = hint.as_number() else {
+        let is_hardware = !hint.is_undefined() && web.string(hint) == "hardware";
+        return Ok(if is_hardware { usual } else { QUANTUM });
+    };
+    let most = (LONGEST_QUANTUM * rate).floor();
+    if !(1.0..=f64::from(most)).contains(&size) {
+        let message =
+            format!("The renderSizeHint provided ({size}) is outside the range [1, {most}].");
+        return Err(web.fail_dom("NotSupportedError", &message));
+    }
+    Ok(size as usize)
 }
 
 /// Returns how many samples wait between the graph and the sink for the latency
@@ -561,12 +634,13 @@ fn new_context(web: &Web, proto: Obj, args: &[Value]) -> Result {
     }
     let is_mute = read_sink(web, web.field(options, "sinkId"))?;
     let latency = latency_of(web, web.field(options, "latencyHint"), rate);
+    let size = read_size(web, options, rate, latency)?;
     let this = build(
         web,
         proto,
-        Graph::new(rate, CHANNELS),
+        Graph::new(rate, CHANNELS, size),
         None,
-        latency,
+        latency.max(size),
         is_mute,
     );
     if may_start(web) {
@@ -584,28 +658,36 @@ fn new_offline(web: &Web, proto: Obj, args: &[Value]) -> Result {
         let read = |name: &str, usual| number(web, args[0], name, usual);
         (
             read("numberOfChannels", 1.0),
-            read("length", 0.0),
+            web.field(args[0], "length").as_number(),
             read("sampleRate", 0.0),
         )
     } else {
         let read = |at: usize| args[at].as_number().unwrap_or(0.0);
-        (read(0), read(1), read(2))
+        (read(0), Some(read(1)), read(2))
     };
     let message = if !(1.0..=MOST_CHANNELS as f64).contains(&channels) {
         format!("The number of channels provided ({channels}) is outside the range [1, 32].")
-    } else if length < 1.0 {
+    } else if length.is_some_and(|length| length < 1.0) {
         "The number of frames provided (0) is less than the minimum bound (1).".to_owned()
     } else if !RATES.contains(&(rate as f32)) {
         format!("The sampleRate provided ({rate}) is outside the range [3000, 768000].")
     } else {
         let offline = Offline {
             channels: channels as usize,
-            length: length as usize,
+            length: length.map(|length| length as usize),
             stops: RefCell::default(),
-            promise: Cell::new(None),
+            pieces: RefCell::default(),
+            asked: Cell::new(0),
+            is_paused: Cell::new(false),
         };
-        let graph = Graph::new(rate as f32, channels as usize);
-        return Ok(build(web, proto, graph, Some(offline), QUANTUM, false).into());
+        let options = if args.len() == 1 {
+            args[0]
+        } else {
+            Value::UNDEFINED
+        };
+        let size = read_size(web, options, rate as f32, QUANTUM)?;
+        let graph = Graph::new(rate as f32, channels as usize, size);
+        return Ok(build(web, proto, graph, Some(offline), size, false).into());
     };
     Err(web.fail_dom("NotSupportedError", &message))
 }
@@ -738,27 +820,59 @@ fn set_sink(web: &Web, this: Obj, args: &[Value]) -> Result {
     Ok(promise.into())
 }
 
-/// Lets a fast context compute.
-fn start_rendering(web: &Web, this: Obj, _: &[Value]) -> Result {
+/// Lets a fast context compute the next piece: as many quanta as it takes for
+/// the samples a program wants, or all there are.
+fn start_rendering(web: &Web, this: Obj, args: &[Value]) -> Result {
     let own = context(&this);
     let offline = own.offline.as_ref().expect("the interface was checked");
     if web.is_gone(own.global) || own.state.get() == State::Closed {
         let message = "cannot call startRendering on an OfflineAudioContext in a stopped state.";
         return Err(web.fail_dom("InvalidStateError", message));
     }
-    if offline.promise.get().is_some() {
-        let message = "cannot call startRendering more than once";
+    let asked = offline.asked.get();
+    let left = offline.length.map(|length| length - asked);
+    if left == Some(0) {
+        let message = "cannot call startRendering after all frames were asked for";
         return Err(web.fail_dom("InvalidStateError", message));
     }
-    if !own.engine.reserve() {
+    let size = own.engine.size();
+    let count = match args[0].as_number() {
+        Some(wanted) => (wanted as usize).max(1).next_multiple_of(size),
+        None => left.unwrap_or(size),
+    };
+    let count = left.map_or(count, |left| left.min(count));
+    let until = asked + count;
+    if !own.engine.render(until as u64, offline.channels, count) {
         let message = "There is not enough memory for the samples.";
         return Err(web.fail_dom("NotSupportedError", message));
     }
+    offline.asked.set(until);
     let promise = web.new_promise();
-    offline.promise.set(Some(promise));
-    own.state.set(State::Running);
-    begin(web, this);
+    offline.pieces.borrow_mut().push_back((count, promise));
+    if !offline.is_paused.get() {
+        enter(web, this, State::Running);
+        begin(web, this);
+    }
     Ok(promise.into())
+}
+
+/// Ends a fast context. What it did not compute yet will never be there.
+fn close_offline(web: &Web, this: Obj, _: &[Value]) -> Result {
+    let own = context(&this);
+    check_open(web, own, "close")?;
+    let offline = own.offline.as_ref().expect("the interface was checked");
+    let stops = offline.stops.take().into_iter().map(|(_, promise)| promise);
+    let waits = own.waits.take();
+    own.close();
+    for (_, promise) in offline.pieces.take() {
+        let message = "The OfflineAudioContext was closed.";
+        let error = crate::error::new_exception(web, "AbortError", message);
+        web.reject_promise(promise, error.into());
+    }
+    reject_all(web, stops.chain(waits).collect());
+    settle(web, own);
+    tell(web, this, "statechange");
+    Ok(Value::UNDEFINED)
 }
 
 /// Stops the clock of a fast context at a time.
@@ -768,14 +882,14 @@ fn suspend_offline(web: &Web, this: Obj, args: &[Value]) -> Result {
     let time = args[0].as_number().unwrap_or(0.0);
     let rate = own.engine.rate();
     let frame = (time.max(0.0) * rate) as u64;
-    let frame = frame.next_multiple_of(QUANTUM as u64);
+    let frame = frame.next_multiple_of(own.engine.size() as u64);
     let now = (own.engine.time() * rate).round() as u64;
     let length = offline.length;
     let message = if own.state.get() == State::Closed || web.is_gone(own.global) {
         "the rendering is already finished".to_owned()
     } else if time < 0.0 {
         format!("negative suspend time ({time}) is not allowed")
-    } else if time * rate >= length as f64 {
+    } else if let Some(length) = length.filter(|length| time * rate >= *length as f64) {
         format!(
             "cannot schedule a suspend at {time} seconds because it is greater than or equal to the total render duration of {length} frames ({} seconds)",
             length as f64 / rate
@@ -799,7 +913,7 @@ fn resume_offline(web: &Web, this: Obj, _: &[Value]) -> Result {
     let own = context(&this);
     let offline = own.offline.as_ref().expect("the interface was checked");
     let is_open = own.state.get() != State::Closed && !web.is_gone(own.global);
-    if !is_open || offline.promise.get().is_none() {
+    if !is_open || offline.asked.get() == 0 {
         let message = "cannot resume an offline context that has not started";
         return Err(web.fail_dom("InvalidStateError", message));
     }
@@ -810,6 +924,7 @@ fn resume_offline(web: &Web, this: Obj, _: &[Value]) -> Result {
     }
     own.waits.borrow_mut().push(promise);
     own.state.set(State::Running);
+    offline.is_paused.set(false);
     begin(web, this);
     Ok(promise.into())
 }
@@ -961,7 +1076,10 @@ const STATS: [&str; 6] = [
 /// Returns such an attribute.
 fn stat<const AT: usize>(web: &Web, this: Obj, _: &[Value]) -> Result {
     let of = data::<Stats>(&this).expect("the interface was checked").0;
-    let played = |own: &Tally| (own.quanta * QUANTUM as u64) as f64 / context(&of).engine.rate();
+    let played = |own: &Tally| {
+        let engine = &context(&of).engine;
+        (own.quanta * engine.size() as u64) as f64 / engine.rate()
+    };
     let own = tally(web, &this);
     Ok(Value::number(match AT {
         0 => own.missed,
@@ -1022,6 +1140,9 @@ pub const CLASSES: &[Class] = &[
             call("currentTime", |_, this, _| {
                 Ok(Value::number(context(&this).engine.time()))
             }),
+            call("renderQuantumSize", |_, this, _| {
+                Ok(context(&this).engine.size().into())
+            }),
             call("state", |web, this, _| {
                 let own = context(&this);
                 let name = match own.state.get() {
@@ -1079,11 +1200,13 @@ pub const CLASSES: &[Class] = &[
             call(NEW, new_offline),
             call("length", |_, this, _| {
                 let offline = context(&this).offline.as_ref();
-                Ok(offline.map_or(0, |own| own.length).into())
+                let length = offline.and_then(|own| own.length);
+                Ok(length.map_or(Value::NULL, Value::from))
             }),
             call("startRendering", start_rendering),
             call("suspend", suspend_offline),
             call("resume", resume_offline),
+            call("close", close_offline),
         ],
     ),
     (

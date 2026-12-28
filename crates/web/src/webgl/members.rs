@@ -893,6 +893,14 @@ pub const CLASSES: &[Class] = &[
                 let has_alpha = drawing(&this).wishes.settings.alpha;
                 Ok(if has_alpha { RGBA8 } else { RGB8 }.into())
             }),
+            call("drawingBufferStorage", |web, this, args| {
+                let [format, width, height] =
+                    [0, 1, 2].map(|at| args[at].as_number().unwrap_or(0.0));
+                with(web, this, |gl| {
+                    gl.store([width, height].map(|side| side as u32), format as u32)
+                });
+                Ok(Value::UNDEFINED)
+            }),
             both(
                 "drawingBufferColorSpace",
                 |web, this, _| Ok(web.text(context(&this).spaces[0].get())),

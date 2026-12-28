@@ -5,7 +5,7 @@
 //! The model is the one C. P. Brown and R. O. Duda describe in "A structural
 //! model for binaural sound synthesis" (1998).
 
-use super::bus::{Block, QUANTUM};
+use super::bus::Block;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 /// The radius of the head in meters.
@@ -84,19 +84,18 @@ pub struct Head {
 }
 
 /// Adds up the samples before each one, weighted.
-fn sum_up(samples: &[f32], answer: &[f32]) -> Block {
-    let mut out = [0.0; QUANTUM];
-    let start = samples.len() - QUANTUM;
+fn sum_up(samples: &[f32], answer: &[f32], out: &mut [f32]) {
+    out.fill(0.0);
+    let start = samples.len() - out.len();
     for (at, factor) in answer.iter().enumerate() {
         if *factor == 0.0 {
             continue;
         }
-        let from = &samples[start - at..start - at + QUANTUM];
+        let from = &samples[start - at..start - at + out.len()];
         for (out, from) in out.iter_mut().zip(from) {
             *out += from * factor;
         }
     }
-    out
 }
 
 impl Head {
@@ -136,18 +135,20 @@ impl Head {
         for ear in 0..2 {
             let answer = &answers[ear];
             let past = &mut self.past[ear];
-            let count = answer.len() + QUANTUM;
+            let size = input[ear].len();
+            let count = answer.len() + size;
             if past.len() != count {
                 past.clear();
                 past.resize(count, 0.0);
             }
-            past.copy_within(QUANTUM.., 0);
-            past[count - QUANTUM..].copy_from_slice(input[ear]);
-            out[ear] = sum_up(past, answer);
+            past.copy_within(size.., 0);
+            past[count - size..].copy_from_slice(input[ear]);
+            sum_up(past, answer, &mut out[ear]);
             if let Some((_, before)) = &before {
-                let old = sum_up(past, &before[ear]);
+                let mut old = vec![0.0; size];
+                sum_up(past, &before[ear], &mut old);
                 for (at, (out, old)) in out[ear].iter_mut().zip(old).enumerate() {
-                    let part = (at + 1) as f32 / QUANTUM as f32;
+                    let part = (at + 1) as f32 / size as f32;
                     *out = old + (*out - old) * part;
                 }
             }

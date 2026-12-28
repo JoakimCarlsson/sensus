@@ -251,6 +251,28 @@ impl Vm {
         }
     }
 
+    /// Notes where something that is no error, and so has no stack, leaves the
+    /// first function that does not handle it.
+    pub(crate) fn note_origin(&self) {
+        let value = self.state.exception.get();
+        let has_stack = value
+            .as_object()
+            .is_some_and(|own| self.stack_of(own).is_some());
+        let is_known = self.state.origin.get().is_some_and(|own| own.0 == value);
+        if !has_stack && !is_known {
+            let place = self.places().first().copied();
+            self.state.origin.set(place.map(|place| (value, place)));
+        }
+    }
+
+    /// Returns the script, line and column where a value was thrown last, if it
+    /// is no error, and forgets them.
+    pub fn take_origin(&self, value: Value) -> Option<(String, u32, u32)> {
+        let (own, place) = self.state.origin.take()?;
+        let (_, script, line, column) = place.describe();
+        (own == value).then(|| (script.shown_name().to_string(), line, column))
+    }
+
     /// Returns what was thrown last and forgets it.
     pub fn take_exception(&self) -> Value {
         self.state.exception.replace(Value::UNDEFINED)

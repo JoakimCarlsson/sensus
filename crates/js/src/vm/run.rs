@@ -186,9 +186,11 @@ impl Vm {
                 frame.next = handler.target as usize;
                 let register = frame.base + usize::from(handler.register);
                 let error = self.state.exception.replace(Value::UNDEFINED);
+                self.state.origin.set(None);
                 unsafe { stack.register(register).write(error) };
                 return Ok(None);
             }
+            self.note_origin();
             let done = stack.pop();
             let template = done.code.template;
             if template.is_async && !template.is_generator {

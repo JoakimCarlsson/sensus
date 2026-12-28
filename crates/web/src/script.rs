@@ -91,6 +91,23 @@ pub fn decode(bytes: &[u8], content_type: &str, fallback: Encoding) -> String {
     encoding::decode(bytes, named.unwrap_or(fallback))
 }
 
+/// Reports whether what a server says about something keeps it from running as a
+/// plain script: that it is a picture, sound or a table, or that it is no
+/// script and nobody may guess.
+fn is_barred(response: &crate::fetching::Response) -> bool {
+    let kind = response.mime();
+    let is_other = kind.as_ref().is_some_and(|mime| {
+        let starts = ["audio/", "image/", "video/"];
+        starts.iter().any(|start| mime.essence.starts_with(start)) || mime.essence == "text/csv"
+    });
+    let options = response.all("x-content-type-options").next();
+    let is_strict = options
+        .and_then(|options| options.split(',').next())
+        .map(|option| option.trim_matches([' ', '\t']))
+        .is_some_and(|option| option.eq_ignore_ascii_case("nosniff"));
+    is_other || is_strict && !kind.is_some_and(|mime| mime.is_script())
+}
+
 /// Reports whether a server says that something is a script.
 fn is_script_response(response: &crate::fetching::Response) -> bool {
     response.mime().is_some_and(|mime| mime.is_script())
@@ -657,10 +674,13 @@ impl Web {
             let source = match outcome {
                 Ok(response)
                     if response.is_ok()
+                        && !is_barred(&response)
                         && crate::integrity::is_intact(&integrity, &response.body) =>
                 {
-                    let kind = response.header("content-type").unwrap_or("").to_owned();
-                    let text = decode(&response.body, &kind, fallback);
+                    let kind = response.mime();
+                    let named = kind.as_ref().and_then(|kind| kind.parameter("charset"));
+                    let named = named.and_then(Encoding::for_label);
+                    let text = encoding::decode(&response.body, named.unwrap_or(fallback));
                     Source::Classic(Rc::new(text), response.url.to_string())
                 }
                 _ => Source::Missing,

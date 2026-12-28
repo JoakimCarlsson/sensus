@@ -215,7 +215,7 @@ fn create(web: &Web, proto: Option<Obj>, kind: Interface, of: Obj, options: Valu
                 return Err(web.fail_dom("NotSupportedError", &message));
             }
             let params = vec![within("delayTime", 0.0, 0.0, longest as f32)];
-            let unit = Delay::new(longest, rate);
+            let unit = Delay::new(longest, rate, context(&of).engine.size());
             (Limits::None, Node::new(unit, 1, 1, params))
         }
         "DynamicsCompressorNode" => {
@@ -545,7 +545,7 @@ fn set_room(web: &Web, this: Obj, args: &[Value]) -> Result {
     let is_normal = kept(this, "normalize") == Value::TRUE;
     let clip = buffer.as_ref().map(|buffer| parts(buffer).clip());
     let mut made = Convolver::default();
-    made.set(clip.as_ref(), is_normal);
+    made.set(clip.as_ref(), is_normal, node(&this).engine.size());
     with(this, |own: &mut Convolver| *own = made);
     keep(this, "buffer", args[0]);
     Ok(Value::UNDEFINED)
@@ -784,7 +784,18 @@ fn new_script(web: &Web, this: Obj, args: &[Value]) -> Result {
     } else if outputs > MOST_CHANNELS {
         format!("number of output channels ({outputs}) exceeds maximum (32).")
     } else {
-        let size = if size == 0 { 2048 } else { size };
+        let quantum = context(&this).engine.size();
+        let size = if size == 0 {
+            quantum.next_power_of_two().clamp(2048, 16_384)
+        } else {
+            size
+        };
+        if !size.is_multiple_of(quantum) {
+            let message = format!(
+                "buffer size ({size}) must be a multiple of the render quantum size ({quantum})."
+            );
+            return Err(web.fail_dom("NotSupportedError", &message));
+        }
         let unit = Script::new(size, inputs, outputs);
         let made = Node::new(unit, 1, 1, vec![]);
         let made = made.with(inputs.max(1), Mode::Explicit, Meaning::Speakers);

@@ -447,6 +447,19 @@ impl Context {
         self.front = None;
     }
 
+    /// Gives the drawing buffer another size and format, as a program asks for.
+    /// There is only the usual format of 8 bits.
+    pub fn store(&mut self, size: [u32; 2], format: u32) {
+        if format != RGBA8 {
+            self.fail(INVALID_ENUM, "drawingBufferStorage: invalid sizedFormat");
+        } else if size.iter().any(|side| *side > MOST_SIDE) {
+            self.fail(INVALID_VALUE, "drawingBufferStorage: size too large");
+        } else {
+            self.size = [0; 2];
+            self.resize(size);
+        }
+    }
+
     /// Returns the size of the drawing buffer.
     pub fn size(&self) -> [u32; 2] {
         self.size

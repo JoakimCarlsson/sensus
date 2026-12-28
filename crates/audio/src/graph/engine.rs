@@ -5,14 +5,14 @@
 use super::bus::QUANTUM;
 use super::{Graph, Host, News, NoHost};
 use crate::sink::Sink;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-/// How many quanta are computed before others have a look.
-const BATCH: usize = 32;
+/// How many samples are computed before others have a look.
+const BATCH: usize = 32 * QUANTUM;
 
 /// Who computes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +37,18 @@ struct Control {
     driver: Driver,
     /// How many answers of scripts are waited for.
     due: u32,
+    /// The pieces an engine without a clock is to compute.
+    goals: VecDeque<Goal>,
+    /// Whether time stands still because there were none left.
+    is_starved: bool,
+}
+
+/// A piece an engine without a clock is to compute.
+struct Goal {
+    /// The first frame after it.
+    until: u64,
+    /// The samples of each channel so far.
+    lists: Vec<Vec<f32>>,
 }
 
 /// Where the samples go.
@@ -44,8 +56,8 @@ enum Out {
     /// To a sink that plays them, which is made when it is needed first. The
     /// number is how many samples it should have waiting.
     Sink(Option<Box<dyn Sink>>, MakeOwn, usize),
-    /// To lists of a length for each channel.
-    Lists(Vec<Vec<f32>>, usize),
+    /// To the lists of the piece that is computed, if there is one.
+    Lists(Option<Goal>),
 }
 
 /// Makes the sink of an engine.
@@ -121,6 +133,8 @@ pub struct Engine {
     frame: AtomicU64,
     /// Samples in a second.
     rate: f64,
+    /// How many samples a quantum has.
+    size: usize,
     /// Nodes no program can use anymore.
     dropped: Mutex<Vec<u32>>,
     /// Whether there are any.
@@ -162,6 +176,7 @@ impl Engine {
     fn new(graph: Graph, out: Out, tell: Box<dyn Fn(News) + Send + Sync>) -> Arc<Engine> {
         Arc::new(Engine {
             rate: graph.rate(),
+            size: graph.size(),
             graph: Mutex::new(graph),
             waiting: AtomicU32::new(0),
             control: Mutex::new(Control {
@@ -170,6 +185,8 @@ impl Engine {
                 is_closed: false,
                 driver: Driver::None,
                 due: 0,
+                goals: VecDeque::new(),
+                is_starved: false,
             }),
             bell: Condvar::new(),
             out: Mutex::new(out),
@@ -192,7 +209,7 @@ impl Engine {
         make: impl Fn() -> Box<dyn Sink> + Send + 'static,
         tell: impl Fn(News) + Send + Sync + 'static,
     ) -> Arc<Engine> {
-        let ahead = ahead.max(QUANTUM);
+        let ahead = ahead.max(graph.size());
         Engine::new(
             graph,
             Out::Sink(None, Box::new(make), ahead),
@@ -200,16 +217,10 @@ impl Engine {
         )
     }
 
-    /// Makes an engine that computes a number of samples as fast as it can into
-    /// the lists of its channels.
-    pub fn hasty(
-        graph: Graph,
-        channels: usize,
-        length: usize,
-        tell: impl Fn(News) + Send + Sync + 'static,
-    ) -> Arc<Engine> {
-        let lists = vec![Vec::new(); channels];
-        Engine::new(graph, Out::Lists(lists, length), Box::new(tell))
+    /// Makes an engine that computes the pieces it is asked for as fast as it
+    /// can.
+    pub fn hasty(graph: Graph, tell: impl Fn(News) + Send + Sync + 'static) -> Arc<Engine> {
+        Engine::new(graph, Out::Lists(None), Box::new(tell))
     }
 
     /// Returns the graph once nobody else uses it.
@@ -247,6 +258,11 @@ impl Engine {
     /// Returns how many samples a second has.
     pub fn rate(&self) -> f64 {
         self.rate
+    }
+
+    /// Returns how many samples a quantum has.
+    pub fn size(&self) -> usize {
+        self.size
     }
 
     /// Returns the time of the next quantum in seconds.
@@ -307,17 +323,45 @@ impl Engine {
             return;
         }
         (control.is_running, control.is_new) = (true, true);
-        if control.driver == Driver::None {
-            let own = Arc::clone(self);
-            let made = std::thread::Builder::new()
-                .name("audio".to_owned())
-                .spawn(move || own.drive());
-            if made.is_ok() {
-                control.driver = Driver::Thread;
-            }
+        self.spawn(&mut control);
+        drop(control);
+        self.ring();
+    }
+
+    /// Starts a thread that computes if nobody does.
+    fn spawn(self: &Arc<Self>, control: &mut Control) {
+        if control.driver != Driver::None {
+            return;
+        }
+        let own = Arc::clone(self);
+        let made = std::thread::Builder::new()
+            .name("audio".to_owned())
+            .spawn(move || own.drive());
+        if made.is_ok() {
+            control.driver = Driver::Thread;
+        }
+    }
+
+    /// Lets an engine without a clock compute the samples of some channels up to
+    /// a frame, once it did all it was asked for before. Returns whether there is
+    /// enough memory for `count` samples of each.
+    pub fn render(self: &Arc<Self>, until: u64, channels: usize, count: usize) -> bool {
+        let mut lists: Vec<Vec<f32>> = vec![Vec::new(); channels];
+        let has_room = lists
+            .iter_mut()
+            .all(|list| list.try_reserve_exact(count).is_ok());
+        if !has_room {
+            return false;
+        }
+        let mut control = lock(&self.control);
+        control.goals.push_back(Goal { until, lists });
+        if std::mem::take(&mut control.is_starved) && !control.is_closed {
+            control.is_running = true;
+            self.spawn(&mut control);
         }
         drop(control);
         self.ring();
+        true
     }
 
     /// Lets time stand still.
@@ -364,29 +408,10 @@ impl Engine {
         }
     }
 
-    /// Makes room for the samples of an engine without a clock. Returns whether
-    /// there is enough memory.
-    pub fn reserve(&self) -> bool {
-        match &mut *lock(&self.out) {
-            Out::Lists(lists, length) => lists
-                .iter_mut()
-                .all(|list| list.try_reserve_exact(*length).is_ok()),
-            Out::Sink(..) => true,
-        }
-    }
-
     /// Lets an engine without a clock stop before a frame. Returns whether that
     /// was not asked for before.
     pub fn stop_at(&self, frame: u64) -> bool {
         lock(&self.stops).insert(frame)
-    }
-
-    /// Takes the samples an engine without a clock computed.
-    pub fn take(&self) -> Vec<Vec<f32>> {
-        match &mut *lock(&self.out) {
-            Out::Lists(lists, ..) => std::mem::take(lists),
-            Out::Sink(..) => Vec::new(),
-        }
     }
 
     /// Notes that a script answered.
@@ -427,7 +452,7 @@ impl Engine {
                 let sink = sink.get_or_insert_with(|| make());
                 Some(self.step_paced(sink.as_mut(), *ahead, host))
             }
-            Out::Lists(lists, length) => self.step_hasty(lists, *length, host),
+            Out::Lists(goal) => self.step_hasty(goal, host),
         }
     }
 
@@ -470,7 +495,7 @@ impl Engine {
         if buffered == 0 {
             self.note_gap();
         }
-        for _ in 0..BATCH.max(ahead / QUANTUM) {
+        for _ in 0..(BATCH.max(ahead) / self.size).max(1) {
             if buffered >= ahead {
                 break;
             }
@@ -517,34 +542,38 @@ impl Engine {
         }
     }
 
-    /// Computes some samples as fast as it can.
-    fn step_hasty(
-        &self,
-        lists: &mut [Vec<f32>],
-        length: usize,
-        host: &mut dyn Host,
-    ) -> Option<Duration> {
+    /// Computes some samples of a piece as fast as it can. Time stands still when
+    /// there is none left.
+    fn step_hasty(&self, goal: &mut Option<Goal>, host: &mut dyn Host) -> Option<Duration> {
+        if goal.is_none() {
+            let mut control = lock(&self.control);
+            *goal = control.goals.pop_front();
+            if goal.is_none() {
+                (control.is_running, control.is_starved) = (false, true);
+            }
+        }
+        let Goal { until, lists } = goal.as_mut()?;
         let mut graph = lock(&self.graph);
-        for _ in 0..BATCH {
-            let start = graph.frame() as usize;
-            if start >= length {
+        for _ in 0..(BATCH / self.size).max(1) {
+            let start = graph.frame();
+            if start >= *until {
                 break;
             }
-            if lock(&self.stops).remove(&(start as u64)) {
+            if lock(&self.stops).remove(&start) {
                 let news = std::mem::take(&mut graph.news);
                 drop(graph);
                 lock(&self.control).is_running = false;
                 self.report(news, true);
-                (self.tell)(News::Suspended(start as u64));
+                (self.tell)(News::Suspended(start));
                 return None;
             }
             self.quantum(&mut graph, host, |graph| {
                 let bus = graph.heard();
-                let count = (length - start).min(QUANTUM);
+                let count = ((*until - start) as usize).min(self.size);
                 for (at, list) in lists.iter_mut().enumerate() {
                     match bus.channels().get(at) {
                         Some(block) => list.extend_from_slice(&block[..count]),
-                        None => list.resize(start + count, 0.0),
+                        None => list.resize(list.len() + count, 0.0),
                     }
                 }
             });
@@ -554,15 +583,12 @@ impl Engine {
             }
         }
         let news = std::mem::take(&mut graph.news);
-        let is_over = graph.frame() as usize >= length;
+        let is_over = graph.frame() >= *until;
         drop(graph);
         self.report(news, true);
-        if is_over {
-            self.close();
-            (self.tell)(News::Complete);
-            return None;
-        }
-        if self.waiting.load(Ordering::Acquire) > 0 {
+        if is_over && let Some(done) = goal.take() {
+            (self.tell)(News::Rendered(done.lists));
+        } else if self.waiting.load(Ordering::Acquire) > 0 {
             std::thread::yield_now();
         }
         Some(Duration::ZERO)

@@ -53,6 +53,8 @@ pub enum Note {
     /// A module of a context was loaded, or why it was not, as the name and
     /// message of an error.
     Loaded(u32, u32, Result<(), (String, String)>),
+    /// The processor of a node of a context was made, or why it was not.
+    Made(u32, u32, Option<crate::worker::Failure>),
     /// The processor of a node of a context failed.
     Broken(u32, u32, crate::worker::Failure),
     /// A worklet is to load a module.
@@ -70,6 +72,7 @@ pub fn follow(web: &Web, note: Note) {
     match note {
         Note::Graph(number, news) => context::notify(web, number, news),
         Note::Loaded(number, ticket, result) => context::loaded(web, number, ticket, result),
+        Note::Made(number, node, failure) => context::made(web, number, node, failure),
         Note::Broken(number, node, failure) => context::broken(web, number, node, failure),
         Note::Load(order) => worklet::load(web, order),
         Note::Make(plan) => worklet::make(web, *plan),

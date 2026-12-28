@@ -1,6 +1,5 @@
 //! Nodes that play samples somebody computed before.
 
-use super::bus::QUANTUM;
 use super::schedule::Schedule;
 use super::{Env, Io, Param, Unit};
 use std::sync::Arc;
@@ -74,6 +73,8 @@ pub struct Player {
     passed: f64,
     /// Whether it is inside of the part that is played again.
     is_inside: bool,
+    /// Room for where the samples of a quantum come from.
+    picks: Vec<Pick>,
 }
 
 /// Where a sample comes from: two samples of the clip and how much of the
@@ -170,7 +171,9 @@ impl Unit for Player {
             }
         };
         let most = self.duration.map(|duration| duration * clip.rate);
-        let mut picks = [Pick::default(); QUANTUM];
+        let mut picks = std::mem::take(&mut self.picks);
+        picks.clear();
+        picks.resize(env.size, Pick::default());
         let mut is_plain = true;
         let mut is_over = false;
         let mut to = window.to;
@@ -237,7 +240,7 @@ impl Unit for Player {
                 own.windows(2)
                     .all(|pair| pair[1].first == pair[0].first + 1)
             };
-            let is_whole = window.from == 0 && to == QUANTUM;
+            let is_whole = window.from == 0 && to == env.size;
             let blocks = bus.open(clip.channels.len()).iter_mut();
             for (channel, block) in blocks.enumerate() {
                 let samples = clip.channel(channel);
@@ -266,6 +269,7 @@ impl Unit for Player {
                 }
             }
         }
+        self.picks = picks;
         if is_over {
             self.schedule.finish(env);
         }

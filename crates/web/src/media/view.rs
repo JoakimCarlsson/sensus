@@ -146,8 +146,14 @@ impl Web {
     }
 
     /// Returns the picture a video shows before it plays.
-    fn poster(&self, node: NodeRef) -> Option<Rc<crate::picture::Loaded>> {
+    pub(super) fn poster(&self, node: NodeRef) -> Option<Rc<crate::picture::Loaded>> {
         let text = attribute(node, Atom::new("poster")).filter(|text| !text.is_empty())?;
+        let media = self.media(node);
+        if !media.is_near.get() && self.is_lazy(node) {
+            media.is_deferred.set(true);
+            self.defer_lazy(node);
+            return None;
+        }
         let url = self.resolve_url(node.owner(), &text)?;
         self.style_picture(node.owner(), &url.to_string())
     }

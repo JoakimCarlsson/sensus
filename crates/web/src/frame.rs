@@ -120,6 +120,7 @@ impl Web {
                 self.plan_motion(scope.document());
             }
         }
+        self.follow_processors();
         self.tell_sights();
         self.present_drawings();
     }

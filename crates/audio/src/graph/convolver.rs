@@ -6,13 +6,16 @@
 //! is late.
 
 use super::buffer::Clip;
-use super::bus::{Bus, QUANTUM};
+use super::bus::Bus;
 use super::spectrum::Spectrum;
 use super::{Env, Io, Unit};
+use crate::fourier::Real;
 use std::collections::VecDeque;
 
-/// The sizes of the parts and how many of each there are at most.
-const STAGES: [(usize, usize); 3] = [(QUANTUM, 8), (1024, 7), (8192, usize::MAX)];
+/// How many times as large the parts of a stage are as those of the one before.
+const GROWTH: usize = 8;
+/// Parts are not larger than this unless a quantum is.
+const LARGEST: usize = 16_384;
 /// What makes an answer about as loud as its input.
 const CALIBRATION: f32 = 0.001_25;
 /// The rate at which that holds.
@@ -22,8 +25,14 @@ const LEAST_POWER: f32 = 0.000_125;
 
 /// The real and imaginary parts of the lines of a spectrum.
 type Lines = (Vec<f32>, Vec<f32>);
+
 /// The same while they are computed.
 type Fine = (Vec<f64>, Vec<f64>);
+
+/// Makes room for a number of lines.
+fn room<T: Copy + Default>(count: usize) -> (Vec<T>, Vec<T>) {
+    (vec![T::default(); count], vec![T::default(); count])
+}
 
 /// Rounds lines to keep them.
 fn round(to: &mut Lines, from: &Fine) {
@@ -40,15 +49,18 @@ struct Stage {
     size: usize,
     /// How many samples after the input the first part is heard.
     late: usize,
-    /// The transform.
+    /// The transform of what comes in, which is precise as errors in it add up
+    /// over all parts.
     spectrum: Spectrum,
+    /// The transform back.
+    back: Real,
     /// The spectra of the parts.
     parts: Vec<Lines>,
     /// The spectra of the input, the newest first.
     past: VecDeque<Lines>,
-    /// The last two blocks of input.
+    /// The last input, as much as the transform takes.
     input: Vec<f32>,
-    /// How much of the second is there.
+    /// How much of the newest block is there.
     filled: usize,
     /// Room for the spectrum of what comes out.
     sum: Lines,
@@ -72,21 +84,23 @@ fn multiply(sum: &mut Lines, one: &Lines, other: &Lines) {
 impl Stage {
     /// Takes a quantum of input. Adds what it leads to to the output that is
     /// still to be played, which begins with this quantum.
-    fn feed(&mut self, input: &[f32; QUANTUM], out: &mut Ring) {
-        let at = self.size + self.filled;
-        self.input[at..at + QUANTUM].copy_from_slice(input);
-        self.filled += QUANTUM;
+    fn feed(&mut self, input: &[f32], out: &mut Ring) {
+        let first = self.input.len() - self.size;
+        let at = first + self.filled;
+        self.input[at..at + input.len()].copy_from_slice(input);
+        self.filled += input.len();
         if self.filled < self.size {
             return;
         }
         self.filled = 0;
-        let count = self.spectrum.lines();
+        let count = self.sum.0.len();
         let mut lines = if self.past.len() >= self.parts.len() {
             self.past.pop_back().unwrap_or_default()
         } else {
-            (vec![0.0; count], vec![0.0; count])
+            room(count)
         };
-        let (sum, fine) = (&mut self.sum, &mut self.fine);
+        let sum = &mut self.sum;
+        let fine = &mut self.fine;
         self.spectrum.forward(&self.input, &mut fine.0, &mut fine.1);
         round(&mut lines, fine);
         self.input.copy_within(self.size.., 0);
@@ -96,15 +110,9 @@ impl Stage {
         for (part, past) in self.parts.iter().zip(&self.past) {
             multiply(sum, part, past);
         }
-        for (to, from) in [(&mut fine.0, &sum.0), (&mut fine.1, &sum.1)] {
-            for (to, from) in to.iter_mut().zip(from) {
-                *to = f64::from(*from);
-            }
-        }
-        self.spectrum
-            .inverse(&mut fine.0, &mut fine.1, &mut self.samples);
-        let late = self.late + QUANTUM - self.size;
-        out.add(late, &self.samples[self.size..]);
+        self.back.inverse(&sum.0, &sum.1, &mut self.samples);
+        let late = self.late + input.len() - self.size;
+        out.add(late, &self.samples[first..]);
     }
 }
 
@@ -132,12 +140,13 @@ impl Ring {
     }
 
     /// Adds the next quantum to others and forgets it.
-    fn play(&mut self, out: &mut [f32; QUANTUM]) {
-        let own = &mut self.samples[self.place..self.place + QUANTUM];
+    fn play(&mut self, out: &mut [f32]) {
+        let size = out.len();
+        let own = &mut self.samples[self.place..self.place + size];
         for (out, own) in out.iter_mut().zip(own) {
             *out += std::mem::take(own);
         }
-        self.place = (self.place + QUANTUM) % self.samples.len();
+        self.place = (self.place + size) % self.samples.len();
     }
 }
 
@@ -150,26 +159,29 @@ struct Line {
 }
 
 impl Line {
-    /// Cuts an answer into parts.
-    fn new(answer: &[f32], scale: f32) -> Line {
-        let mut stages = Vec::new();
-        let mut start = 0;
-        for (size, most) in STAGES {
-            let rest = answer.get(start..).unwrap_or_default();
-            if rest.is_empty() {
-                break;
-            }
-            let spectrum = Spectrum::new(size * 2);
-            let count = spectrum.lines();
-            let own = scale / size as f32;
+    /// Cuts an answer into parts for quanta of a size. The parts of a stage are
+    /// as late as it takes to fill them with input.
+    fn new(answer: &[f32], scale: f32, quantum: usize) -> Line {
+        let mut stages: Vec<Stage> = Vec::new();
+        let (mut start, mut size) = (0, quantum);
+        while start < answer.len() {
+            let rest = &answer[start..];
+            let most = match stages.len() {
+                _ if size * GROWTH > LARGEST => usize::MAX,
+                0 => GROWTH,
+                _ => GROWTH - 1,
+            };
+            let whole = (size * 2).next_power_of_two().max(4);
+            let spectrum = Spectrum::new(whole);
+            let count = whole / 2 + 1;
+            let own = scale / whole as f32;
             let parts = rest.chunks(size).take(most).map(|part| {
-                let mut samples = vec![0.0; size * 2];
+                let mut samples = vec![0.0; whole];
                 for (sample, part) in samples.iter_mut().zip(part) {
                     *sample = part * own;
                 }
-                let mut fine = (vec![0.0; count], vec![0.0; count]);
+                let (mut lines, mut fine) = (room(count), room(count));
                 spectrum.forward(&samples, &mut fine.0, &mut fine.1);
-                let mut lines = (vec![0.0; count], vec![0.0; count]);
                 round(&mut lines, &fine);
                 lines
             });
@@ -180,21 +192,23 @@ impl Line {
                 size,
                 late,
                 spectrum,
+                back: Real::new(whole),
                 parts,
                 past: VecDeque::new(),
-                input: vec![0.0; size * 2],
+                input: vec![0.0; whole],
                 filled: 0,
-                sum: (vec![0.0; count], vec![0.0; count]),
-                fine: (vec![0.0; count], vec![0.0; count]),
-                samples: vec![0.0; size * 2],
+                sum: room(count),
+                fine: room(count),
+                samples: vec![0.0; whole],
             });
+            size *= GROWTH;
         }
         let longest = stages.iter().map(|stage| stage.late + stage.size).max();
-        let size = longest.unwrap_or(0) + 2 * QUANTUM;
+        let size = longest.unwrap_or(0) + 2 * quantum;
         Line {
             stages,
             ring: Ring {
-                samples: vec![0.0; size.next_multiple_of(QUANTUM)],
+                samples: vec![0.0; size.next_multiple_of(quantum)],
                 place: 0,
             },
         }
@@ -211,7 +225,7 @@ impl Line {
     }
 
     /// Adds the answer to a quantum of input to an output.
-    fn run(&mut self, input: &[f32; QUANTUM], out: &mut [f32; QUANTUM]) {
+    fn run(&mut self, input: &[f32], out: &mut [f32]) {
         for stage in &mut self.stages {
             stage.feed(input, &mut self.ring);
         }
@@ -255,9 +269,9 @@ pub struct Convolver {
 }
 
 impl Convolver {
-    /// Takes the answers of a room, and makes them about as loud as the input if
-    /// wanted.
-    pub fn set(&mut self, clip: Option<&Clip>, is_normal: bool) {
+    /// Takes the answers of a room for quanta of a size, and makes them about as
+    /// loud as the input if wanted.
+    pub fn set(&mut self, clip: Option<&Clip>, is_normal: bool, quantum: usize) {
         self.lines.clear();
         self.length = 0.0;
         let Some(clip) = clip.filter(|clip| clip.is_whole()) else {
@@ -265,7 +279,7 @@ impl Convolver {
         };
         let scale = if is_normal { loudness(clip) } else { 1.0 };
         let count = clip.channels.len();
-        let line = |at: usize| Line::new(clip.channel(at), scale);
+        let line = |at: usize| Line::new(clip.channel(at), scale, quantum);
         self.lines = match count {
             1 => vec![line(0), line(0)],
             2 => vec![line(0), line(1)],
@@ -289,7 +303,7 @@ impl Unit for Convolver {
             return true;
         }
         if !input.is_silent() {
-            let tail = (self.length * env.rate) as u64 + 2 * QUANTUM as u64;
+            let tail = (self.length * env.rate) as u64 + 2 * env.size as u64;
             self.until = env.frame + tail;
             self.is_used = true;
         }
@@ -313,7 +327,7 @@ impl Convolver {
     /// Computes the answer to a quantum of input.
     fn play(&mut self, input: &Bus, bus: &mut Bus, count: usize) {
         let out = bus.open(count);
-        out.fill([0.0; QUANTUM]);
+        out.iter_mut().for_each(|own| own.fill(0.0));
         let (left, right) = (input.channel(0), input.channel(1));
         if let [first, second, third, fourth] = &mut self.lines[..] {
             first.run(left, &mut out[0]);

@@ -273,6 +273,9 @@ pub fn describe(web: &Web, error: Value) -> (String, String, u32, u32) {
             place = found;
         }
     }
+    if let Some(found) = web.take_origin(error).filter(|_| place.0.is_empty()) {
+        place = found;
+    }
     (message, place.0, place.1, place.2)
 }
 

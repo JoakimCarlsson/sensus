@@ -1,6 +1,5 @@
 //! Nodes that hold sound back.
 
-use super::bus::{Block, QUANTUM};
 use super::{Env, Io, Unit};
 
 /// Values closer to zero than this count as zero, so that echoes end.
@@ -21,9 +20,9 @@ pub struct Delay {
 }
 
 impl Delay {
-    /// Makes one that can hold back sound for some seconds.
-    pub fn new(longest: f64, rate: f64) -> Delay {
-        let size = (longest * rate).ceil() as usize + QUANTUM + 1;
+    /// Makes one that can hold back sound for some seconds, for quanta of a size.
+    pub fn new(longest: f64, rate: f64, quantum: usize) -> Delay {
+        let size = (longest * rate).ceil() as usize + quantum + 1;
         Delay {
             longest,
             past: Vec::new(),
@@ -56,28 +55,31 @@ impl Unit for Delay {
         let time = &io.params[0];
         let limit = self.longest * env.rate;
         let frames = |time: f32| (f64::from(time) * env.rate).clamp(0.0, limit);
-        let silence: Block = [0.0; QUANTUM];
-        let place = self.place;
+        let (place, quantum) = (self.place, env.size);
         let steady = frames(time.first());
         let is_whole = time.varying().is_none() && steady.fract() == 0.0;
         for (at, (past, to)) in self.past.iter_mut().zip(bus.open(count)).enumerate() {
             let from = match input.channels().get(at) {
-                Some(from) => from,
-                None if input.count() == 1 && count == 2 => input.channel(0),
-                None => &silence,
+                None if input.count() == 1 && count == 2 => Some(input.channel(0)),
+                from => from,
             };
-            let head = (size - place).min(QUANTUM);
-            past[place..place + head].copy_from_slice(&from[..head]);
-            past[..QUANTUM - head].copy_from_slice(&from[head..]);
-            for at in place..place + QUANTUM {
+            let head = (size - place).min(quantum);
+            if let Some(from) = from {
+                past[place..place + head].copy_from_slice(&from[..head]);
+                past[..quantum - head].copy_from_slice(&from[head..]);
+            } else {
+                past[place..place + head].fill(0.0);
+                past[..quantum - head].fill(0.0);
+            }
+            for at in place..place + quantum {
                 let own = &mut past[if at < size { at } else { at - size }];
                 *own = if own.abs() < NOTHING { 0.0 } else { *own };
             }
             if is_whole {
                 let start = (place + size - steady as usize) % size;
-                let head = (size - start).min(QUANTUM);
+                let head = (size - start).min(quantum);
                 to[..head].copy_from_slice(&past[start..start + head]);
-                to[head..].copy_from_slice(&past[..QUANTUM - head]);
+                to[head..].copy_from_slice(&past[..quantum - head]);
                 continue;
             }
             for (sample, to) in to.iter_mut().enumerate() {
@@ -96,7 +98,7 @@ impl Unit for Delay {
                 *to = past[first] + (past[second] - past[first]) * part;
             }
         }
-        self.place = (place + QUANTUM) % size;
+        self.place = (place + quantum) % size;
         true
     }
 

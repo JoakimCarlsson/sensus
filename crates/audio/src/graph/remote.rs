@@ -1,7 +1,7 @@
 //! Nodes whose samples come from elsewhere: from programs, or from sound that
 //! is played.
 
-use super::bus::{Bus, QUANTUM};
+use super::bus::Bus;
 use super::{Env, Io, News, Outcome, Unit};
 use crate::Sound;
 use std::collections::VecDeque;
@@ -48,7 +48,7 @@ impl Unit for Script {
         if self.place == 0 {
             self.input = vec![vec![0.0; self.size]; count];
         }
-        let part = self.place..self.place + QUANTUM;
+        let part = self.place..self.place + env.size;
         for (at, own) in self.input.iter_mut().enumerate() {
             if let Some(block) = io.inputs[0].channels().get(at) {
                 own[part.clone()].copy_from_slice(block);
@@ -64,7 +64,7 @@ impl Unit for Script {
                 }
             }
         }
-        self.place += QUANTUM;
+        self.place += env.size;
         if self.place >= self.size {
             self.place = 0;
             let time = (env.frame + self.size as u64) as f64 / env.rate;
@@ -232,6 +232,21 @@ impl Queue {
         held.place = 0.0;
     }
 
+    /// Takes all that waits as whole sounds, as loud as they are to be played.
+    pub fn drain(&self) -> Vec<Sound> {
+        let mut held = self.lock();
+        held.place = 0.0;
+        let volume = held.volume;
+        let mut sounds: Vec<Sound> = held.sounds.drain(..).collect();
+        for sample in sounds
+            .iter_mut()
+            .flat_map(|own| own.channels.iter_mut().flatten())
+        {
+            *sample *= volume;
+        }
+        sounds
+    }
+
     /// Sets how loud it is played: 0 for not at all, 1 for as it is.
     pub fn set_volume(&self, volume: f32) {
         self.lock().volume = volume;
@@ -249,8 +264,9 @@ impl Queue {
             return bus.clear(1);
         };
         bus.clear(count);
+        let size = bus.size();
         let out = bus.open(count);
-        for at in 0..QUANTUM {
+        for at in 0..size {
             let Some(first) = sounds.front() else { return };
             let before = *place as usize;
             let part = (*place - before as f64) as f32;

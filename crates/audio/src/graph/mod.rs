@@ -57,8 +57,8 @@ pub enum News {
     /// The clock of a context that computes as fast as it can stopped at a
     /// frame.
     Suspended(u64),
-    /// All samples were computed.
-    Complete,
+    /// The samples of a piece were computed.
+    Rendered(Vec<Vec<f32>>),
     /// A script is to compute samples: the node, which of its buffers, when they
     /// will be heard and what came in.
     Script(u32, usize, f64, Vec<Vec<f32>>),
@@ -113,6 +113,8 @@ pub struct Env<'a> {
     pub frame: u64,
     /// Samples in a second.
     pub rate: f64,
+    /// How many samples a quantum has.
+    pub size: usize,
     /// What the page is told.
     pub news: &'a mut Vec<News>,
     /// Runs processors of programs.
@@ -217,7 +219,7 @@ impl Node {
     /// Makes a node with a number of inputs and outputs.
     pub fn new(unit: impl Unit, inputs: usize, outputs: usize, params: Vec<Param>) -> Node {
         let make = |_| Output {
-            bus: Bus::new(1),
+            bus: Bus::default(),
             targets: Vec::new(),
         };
         Node {
@@ -245,6 +247,14 @@ impl Node {
         (self.inputs.len() as u32, self.outputs.len() as u32)
     }
 
+    /// Makes room for quanta of a size.
+    fn sized(mut self, size: usize) -> Box<Node> {
+        for output in &mut self.outputs {
+            output.bus = Bus::new(1, size);
+        }
+        Box::new(self)
+    }
+
     /// Computes for how many frames something may still come out.
     fn tail(&self, rate: f64) -> u64 {
         (self.unit.tail() * rate) as u64
@@ -255,6 +265,8 @@ impl Node {
 pub struct Graph {
     /// Samples in a second.
     rate: f64,
+    /// How many samples a quantum has.
+    size: usize,
     /// The first sample of the next quantum.
     frame: u64,
     /// The nodes by number.
@@ -297,8 +309,9 @@ impl Unit for Listener {
 }
 
 impl Graph {
-    /// Makes a graph with a destination and a listener.
-    pub fn new(rate: f32, channels: usize) -> Graph {
+    /// Makes a graph with a destination and a listener that computes `size`
+    /// samples at once.
+    pub fn new(rate: f32, channels: usize, size: usize) -> Graph {
         let end = Node::new(Through, 1, 1, Vec::new());
         let end = end.with(channels, Mode::Explicit, Meaning::Speakers);
         let place = [0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0];
@@ -306,15 +319,16 @@ impl Graph {
         let listener = Node::new(Listener, 0, 0, place.into());
         Graph {
             rate: rate.into(),
+            size,
             frame: 0,
-            nodes: vec![Some(Box::new(end)), Some(Box::new(listener))],
+            nodes: vec![Some(end.sized(size)), Some(listener.sized(size))],
             free: Vec::new(),
             order: Vec::new(),
             lost: Vec::new(),
             is_stale: true,
             loose: 0,
             sums: Vec::new(),
-            sum: Bus::new(1),
+            sum: Bus::new(1, size),
             news: Vec::new(),
         }
     }
@@ -322,6 +336,11 @@ impl Graph {
     /// Returns how many samples a second has.
     pub fn rate(&self) -> f64 {
         self.rate
+    }
+
+    /// Returns how many samples a quantum has.
+    pub fn size(&self) -> usize {
+        self.size
     }
 
     /// Returns the first sample of the next quantum.
@@ -347,11 +366,12 @@ impl Graph {
     /// Adds a node and returns its number.
     pub fn add(&mut self, node: Node) -> u32 {
         self.is_stale = true;
+        let node = node.sized(self.size);
         if let Some(number) = self.free.pop() {
-            self.nodes[number as usize] = Some(Box::new(node));
+            self.nodes[number as usize] = Some(node);
             return number;
         }
-        self.nodes.push(Some(Box::new(node)));
+        self.nodes.push(Some(node));
         self.nodes.len() as u32 - 1
     }
 
@@ -526,6 +546,7 @@ impl Graph {
                 node: number,
                 frame: self.frame,
                 rate: self.rate,
+                size: self.size,
                 news: &mut news,
                 host,
                 ear: &[],
@@ -538,8 +559,8 @@ impl Graph {
         }
         (self.order, self.lost) = (order, lost);
         (self.sums, self.sum, self.news) = (sums, sum, news);
-        self.frame += QUANTUM as u64;
-        if self.loose > 0 && (self.frame / QUANTUM as u64).is_multiple_of(SWEEP) {
+        self.frame += self.size as u64;
+        if self.loose > 0 && (self.frame / self.size as u64).is_multiple_of(SWEEP) {
             self.sweep(host);
         }
     }
@@ -566,10 +587,10 @@ impl Graph {
                 }
             }
             let input = has_any.then(|| sum.channel(0));
-            node.params[at].compute(self.frame, self.rate, input);
+            node.params[at].compute(self.frame, self.rate, self.size, input);
         }
         if sums.len() < node.inputs.len() {
-            sums.resize_with(node.inputs.len(), || Bus::new(1));
+            sums.resize_with(node.inputs.len(), || Bus::new(1, self.size));
         }
         let mut is_heard = false;
         let mut one = None;
@@ -635,6 +656,7 @@ impl Graph {
             node: number,
             frame: self.frame,
             rate: self.rate,
+            size: self.size,
             news,
             host,
             ear,
@@ -646,7 +668,7 @@ impl Graph {
         };
         let is_active = node.unit.process(io, &mut env);
         if is_heard {
-            let end = self.frame + QUANTUM as u64;
+            let end = self.frame + self.size as u64;
             node.until = end.saturating_add(node.tail(self.rate));
         }
         for output in &mut node.outputs {
@@ -682,7 +704,7 @@ impl Graph {
         let mut stack = Vec::new();
         for (number, node) in (0..).zip(&self.nodes) {
             let Some(node) = node else { continue };
-            let echo = node.tail(self.rate).saturating_add(QUANTUM as u64);
+            let echo = node.tail(self.rate).saturating_add(self.size as u64);
             let leads = node.outputs.iter().any(|output| !output.targets.is_empty());
             let is_loud =
                 leads && node.until > self.frame && self.frame <= node.loud.saturating_add(echo);

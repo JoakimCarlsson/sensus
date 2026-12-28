@@ -466,7 +466,7 @@ fn relay(queues: &[Queue], output: Output, volume: f32, is_over: &AtomicBool) {
         Output::Device(make) => (Some(make(RATE, EARS)), None),
         Output::Node(queue) => (None, Some(queue)),
     };
-    let mut bus = Bus::new(1);
+    let mut bus = Bus::new(1, QUANTUM);
     while !is_over.load(Ordering::Relaxed) {
         let waiting = match (&mut sink, &node) {
             (Some(sink), _) => sink.buffered() as f64 / f64::from(sink.rate().max(1)),

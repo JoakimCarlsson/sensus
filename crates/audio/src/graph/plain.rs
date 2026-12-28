@@ -1,6 +1,5 @@
 //! Nodes that only scale, sort or make up samples.
 
-use super::bus::{Block, QUANTUM};
 use super::schedule::Schedule;
 use super::{Env, Io, Param, Unit};
 use std::f64::consts::FRAC_PI_2;
@@ -81,7 +80,7 @@ impl Unit for Splitter {
         let input = io.inputs[0];
         for (at, output) in io.outputs.iter_mut().enumerate() {
             match input.channels().get(at) {
-                Some(block) if !input.is_silent() => output.bus.open(1)[0] = *block,
+                Some(block) if !input.is_silent() => output.bus.open(1)[0].copy_from_slice(block),
                 _ => output.bus.clear(1),
             }
         }
@@ -101,7 +100,7 @@ impl Unit for Merger {
         }
         let blocks = bus.open(io.inputs.len()).iter_mut();
         for (to, input) in blocks.zip(io.inputs) {
-            *to = *input.channel(0);
+            to.copy_from_slice(input.channel(0));
         }
         true
     }
@@ -142,7 +141,7 @@ pub fn place_of(pan: f64) -> f64 {
 pub struct StereoPanner;
 
 impl Unit for StereoPanner {
-    fn process(&mut self, io: Io<'_>, _: &mut Env<'_>) -> bool {
+    fn process(&mut self, io: Io<'_>, env: &mut Env<'_>) -> bool {
         let (input, bus) = (io.inputs[0], &mut io.outputs[0].bus);
         if input.is_silent() {
             bus.clear(2);
@@ -159,11 +158,11 @@ impl Unit for StereoPanner {
         };
         let own = |pan: f32| (f64::from(pan), sides(place(pan.into())));
         let steady = own(pan.first());
-        let (left, right): (&Block, &Block) = (input.channel(0), input.channel(1));
+        let (left, right) = (input.channel(0), input.channel(1));
         let [to_left, to_right] = bus.open(2) else {
             return true;
         };
-        for at in 0..QUANTUM {
+        for at in 0..env.size {
             let (pan, gains) = match pan.varying() {
                 Some(values) => own(values[at]),
                 None => steady,

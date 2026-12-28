@@ -2,10 +2,11 @@
 
 use super::buffer::{Clip, Player};
 use super::convolver::Convolver;
+use super::engine::Engine;
 use super::oscillator::{Form, Oscillator, Wave};
 use super::plain::{Constant, Gain};
 use super::spectrum::Spectrum;
-use super::{DESTINATION, Graph, NoHost, Node, Param, Port, QUANTUM, delay::Delay};
+use super::{DESTINATION, Graph, News, NoHost, Node, Param, Port, QUANTUM, delay::Delay};
 use std::sync::Arc;
 
 /// Computes some quanta and returns the first channel.
@@ -50,7 +51,7 @@ fn spectra_turn_back_into_samples() {
 
 #[test]
 fn ramps_reach_their_goals() {
-    let mut graph = Graph::new(128.0, 1);
+    let mut graph = Graph::new(128.0, 1, QUANTUM);
     let source = graph.add(ones());
     graph.connect(source, 0, DESTINATION, Port::Input(0));
     let offset = &mut graph.node(source).params[0];
@@ -66,9 +67,9 @@ fn ramps_reach_their_goals() {
 
 #[test]
 fn delays_are_exact() {
-    let mut graph = Graph::new(48_000.0, 1);
+    let mut graph = Graph::new(48_000.0, 1, QUANTUM);
     let source = graph.add(ones());
-    let delay = Delay::new(1.0, 48_000.0);
+    let delay = Delay::new(1.0, 48_000.0, QUANTUM);
     let delay = graph.add(Node::new(delay, 1, 1, vec![param(300.0 / 48_000.0)]));
     graph.connect(source, 0, delay, Port::Input(0));
     graph.connect(delay, 0, DESTINATION, Port::Input(0));
@@ -77,37 +78,61 @@ fn delays_are_exact() {
     assert!((out[300] - 1.0).abs() < 1e-4);
 }
 
-#[test]
-fn rooms_answer_with_all_their_parts() {
-    let answer: Vec<f32> = (0..20_000)
-        .map(|at| ((at * 37 + 11) % 101) as f32 / 101.0 - 0.5)
-        .collect();
-    let click: Vec<f32> = vec![0.0, 1.0];
+/// Returns what is heard of samples in a room, computed `size` at once.
+fn in_room(samples: Vec<f32>, answer: Vec<f32>, size: usize, length: usize) -> Vec<f32> {
     let clip = |samples: Vec<f32>| Clip {
         rate: 48_000.0,
         length: samples.len(),
         channels: vec![Arc::new(samples)],
     };
-    let mut graph = Graph::new(48_000.0, 1);
+    let mut graph = Graph::new(48_000.0, 1, size);
     let mut player = Player::default();
-    player.play(clip(click));
+    player.play(clip(samples));
     player.start(0.0, 0.0, None);
     let source = graph.add(Node::new(player, 0, 1, vec![param(1.0), param(0.0)]));
     let mut room = Convolver::default();
-    room.set(Some(&clip(answer.clone())), false);
+    room.set(Some(&clip(answer)), false, size);
     let room = graph.add(Node::new(room, 1, 1, Vec::new()));
     graph.connect(source, 0, room, Port::Input(0));
     graph.connect(room, 0, DESTINATION, Port::Input(0));
-    let out = play(&mut graph, 200);
-    for (at, own) in answer.iter().enumerate() {
-        assert!((out[at + 1] - own).abs() < 1e-4, "{at}");
+    play(&mut graph, length.div_ceil(size))
+}
+
+#[test]
+fn rooms_answer_with_all_their_parts() {
+    let answer: Vec<f32> = (0..20_000)
+        .map(|at| ((at * 37 + 11) % 101) as f32 / 101.0 - 0.5)
+        .collect();
+    for size in [1, 13, 100, QUANTUM, 441, 8192, 30_000] {
+        let out = in_room(vec![0.0, 1.0], answer.clone(), size, 25_600);
+        for (at, own) in answer.iter().enumerate() {
+            assert!((out[at + 1] - own).abs() < 1e-4, "{size} {at}");
+        }
+        assert!(out[20_002..].iter().all(|own| own.abs() < 1e-4));
     }
-    assert!(out[20_002..].iter().all(|own| own.abs() < 1e-4));
+}
+
+#[test]
+fn rooms_are_exact() {
+    let count = 44_100;
+    let out = in_room(vec![1.0; count], vec![1.0; count], QUANTUM, 6 * count);
+    let wanted = |at: usize| (at + 1).min((2 * count).saturating_sub(at + 1)) as f32;
+    let error = |at: usize| (out[at] - wanted(at)).abs();
+    let worst = (0..2 * count).max_by(|a, b| error(*a).total_cmp(&error(*b)));
+    let worst = worst.unwrap_or_default();
+    let far = |error: f32, of: f32| 20.0 * (error / of).log10();
+    let of = [error(worst), wanted(worst)];
+    assert!(far(of[0], of[1]) <= -124.41, "{worst} {of:?}");
+    let tail = out[2 * count..]
+        .iter()
+        .fold(0f32, |most, own| most.max(own.abs()));
+    assert!(far(tail, count as f32) <= -129.7, "{tail}");
+    assert!(out[2 * count + 12_800..].iter().all(|own| *own == 0.0));
 }
 
 #[test]
 fn nodes_nobody_needs_go_away() {
-    let mut graph = Graph::new(48_000.0, 1);
+    let mut graph = Graph::new(48_000.0, 1, QUANTUM);
     let wave = Arc::new(Wave::named(48_000.0, Form::Sine));
     for _ in 0..100 {
         let mut own = Oscillator::new(Arc::clone(&wave));
@@ -127,4 +152,34 @@ fn nodes_nobody_needs_go_away() {
     play(&mut graph, 128);
     assert_eq!(graph.len(), 2);
     assert_eq!(QUANTUM, 128);
+}
+
+#[test]
+fn pieces_follow_each_other() {
+    let samples: Vec<f32> = (0..400).map(|at| at as f32).collect();
+    let mut graph = Graph::new(48_000.0, 1, 100);
+    let mut player = Player::default();
+    player.play(Clip {
+        rate: 48_000.0,
+        length: samples.len(),
+        channels: vec![Arc::new(samples.clone())],
+    });
+    player.start(0.0, 0.0, None);
+    let source = graph.add(Node::new(player, 0, 1, vec![param(1.0), param(0.0)]));
+    graph.connect(source, 0, DESTINATION, Port::Input(0));
+    let (sender, pieces) = std::sync::mpsc::channel();
+    let engine = Engine::hasty(graph, move |news| {
+        if let News::Rendered(lists) = news {
+            let _ = sender.send(lists);
+        }
+    });
+    let mut all = Vec::new();
+    engine.start();
+    for (until, count) in [(100, 100), (300, 200), (350, 50)] {
+        assert!(engine.render(until, 1, count));
+        let piece = pieces.recv_timeout(std::time::Duration::from_secs(5));
+        all.extend(piece.expect("a piece comes").remove(0));
+    }
+    engine.close();
+    assert_eq!(all, samples[..350]);
 }

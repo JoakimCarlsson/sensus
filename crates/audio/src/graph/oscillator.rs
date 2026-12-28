@@ -1,6 +1,5 @@
 //! Nodes that play a wave again and again.
 
-use super::bus::QUANTUM;
 use super::schedule::Schedule;
 use super::spectrum::Spectrum;
 use super::{Env, Io, Param, Unit};
@@ -226,7 +225,7 @@ impl Unit for Oscillator {
         if window
             != (super::schedule::Window {
                 from: 0,
-                to: QUANTUM,
+                to: env.size,
             })
         {
             bus.clear(1);

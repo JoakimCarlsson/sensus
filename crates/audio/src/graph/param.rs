@@ -1,6 +1,6 @@
 //! Numbers of nodes that change over time.
 
-use super::bus::{Block, QUANTUM};
+use super::bus::Block;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -173,7 +173,7 @@ pub struct Param {
     /// The outputs that are added: the nodes and which of their outputs.
     pub(super) sources: Vec<(u32, u32)>,
     /// The values of the last quantum, if they differ from each other.
-    values: Block,
+    values: Vec<f32>,
     /// Whether they do.
     varies: bool,
     /// The value for the whole quantum if not.
@@ -192,7 +192,7 @@ impl Param {
             current: None,
             events: VecDeque::new(),
             sources: Vec::new(),
-            values: [value; QUANTUM],
+            values: Vec::new(),
             varies: false,
             steady: value,
         }
@@ -482,9 +482,9 @@ impl Param {
         varies
     }
 
-    /// Computes the values of a quantum. `input` is the sum of what is
+    /// Computes the values of a quantum of a size. `input` is the sum of what is
     /// connected.
-    pub(super) fn compute(&mut self, start: u64, rate: f64, input: Option<&Block>) {
+    pub(super) fn compute(&mut self, start: u64, rate: f64, size: usize, input: Option<&Block>) {
         let (min, max, default) = (self.min, self.max, self.default);
         let tidy = |value: f32| {
             if value.is_nan() {
@@ -493,9 +493,10 @@ impl Param {
                 value.clamp(min, max)
             }
         };
-        let mut values = std::mem::replace(&mut self.values, [0.0; QUANTUM]);
+        let mut values = std::mem::take(&mut self.values);
+        values.resize(size, 0.0);
         let count = match self.rate {
-            Rate::Audio => QUANTUM,
+            Rate::Audio => size,
             Rate::Control => 1,
         };
         self.varies = self.fill(start, rate, &mut values[..count]) && count > 1;
@@ -525,8 +526,8 @@ impl Param {
     }
 
     /// Returns the values of the quantum if they differ.
-    pub fn varying(&self) -> Option<&Block> {
-        self.varies.then_some(&self.values)
+    pub fn varying(&self) -> Option<&[f32]> {
+        self.varies.then_some(&self.values[..])
     }
 
     /// Returns the value at the start of the quantum.

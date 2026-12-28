@@ -445,7 +445,7 @@ impl Web {
     }
 
     /// Reports whether a realm sees an interface.
-    fn sees_interface(&self, scope: &Scope, interface: Interface) -> bool {
+    pub fn sees_interface(&self, scope: &Scope, interface: Interface) -> bool {
         scope.is_exposed(interface.exposure())
             && (scope.window.is_some() || scope.allows(interface))
             && (!interface.is_secure() || scope.is_secure.get())

@@ -1,6 +1,5 @@
 //! Nodes that replace each value with one of a curve.
 
-use super::bus::{Block, QUANTUM};
 use super::{Env, Io, Unit};
 use std::f64::consts::PI;
 use std::sync::Arc;
@@ -144,7 +143,7 @@ fn look_up(curve: &[f32], sample: f32) -> f32 {
 }
 
 impl Unit for Shaper {
-    fn process(&mut self, io: Io<'_>, _: &mut Env<'_>) -> bool {
+    fn process(&mut self, io: Io<'_>, env: &mut Env<'_>) -> bool {
         let (input, bus) = (io.inputs[0], &mut io.outputs[0].bus);
         let count = input.count();
         let Some(curve) = self.curve.clone() else {
@@ -161,14 +160,14 @@ impl Unit for Shaper {
             }
         };
         let fresh = || {
-            let sizes = (0..self.doublings).map(|at| Doubler::new(QUANTUM << at));
+            let sizes = (0..self.doublings).map(|at| Doubler::new(env.size << at));
             sizes.collect()
         };
         self.doublers.resize_with(count, fresh);
         let blocks = bus.open(count).iter_mut().zip(input.channels());
         for ((to, from), doublers) in blocks.zip(&mut self.doublers) {
             if doublers.is_empty() {
-                *to = *from;
+                to.copy_from_slice(from);
                 shape(to);
                 continue;
             }
@@ -180,8 +179,7 @@ impl Unit for Shaper {
             for doubler in doublers.iter_mut().rev() {
                 samples = doubler.halve(&samples, &self.factors);
             }
-            let whole: &Block = samples.as_slice().try_into().unwrap_or(from);
-            *to = *whole;
+            to.copy_from_slice(&samples);
         }
         true
     }

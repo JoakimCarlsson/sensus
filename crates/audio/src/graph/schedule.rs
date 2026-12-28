@@ -1,6 +1,5 @@
 //! When sources begin and end.
 
-use super::bus::QUANTUM;
 use super::{Env, News};
 
 /// Fractions of a sample smaller than one of so many do not count.
@@ -50,14 +49,14 @@ impl Schedule {
         let start = self.start.filter(|_| !self.is_over)?;
         let begin = env.frame as f64;
         let from = frame_at(start.max(0.0), env.rate) - begin;
-        let mut to = QUANTUM as f64;
+        let mut to = env.size as f64;
         if let Some(stop) = self.stop {
             to = to.min(frame_at(stop, env.rate) - begin);
             if to <= 0.0 {
                 self.finish(env);
                 return None;
             }
-            if frame_at(stop, env.rate) <= begin + QUANTUM as f64 {
+            if frame_at(stop, env.rate) <= begin + env.size as f64 {
                 self.finish(env);
             }
         }

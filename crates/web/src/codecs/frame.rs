@@ -146,6 +146,18 @@ impl Shot {
         }
     }
 
+    /// Makes one of what a page shows, at a time in microseconds.
+    pub fn of_surface(surface: &Surface, time: i64) -> Shot {
+        let has_alpha = surface.pixels.iter().any(|own| own[3] != 255);
+        let store = Arc::new(Store::of_surface(surface, has_alpha));
+        Shot::new(store, ColorSpace::SCREEN, time, None)
+    }
+
+    /// Returns when it is shown, in microseconds.
+    pub fn time(&self) -> i64 {
+        self.time
+    }
+
     /// Turns it.
     pub fn turned(mut self, turn: Turn) -> Shot {
         self.turn = turn;

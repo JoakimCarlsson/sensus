@@ -1,6 +1,6 @@
 //! Nodes whose sound comes from a place in a room.
 
-use super::bus::{Block, QUANTUM};
+use super::bus::Block;
 use super::head::Head;
 use super::plain::{place_of, shift, sides, spread};
 use super::{Env, Io, Param, Unit};
@@ -213,7 +213,7 @@ impl Unit for Panner {
         };
         let mut gain = self.gain(params, ear, 0);
         let mut place = sides_at(0);
-        for at in 0..QUANTUM {
+        for at in 0..env.size {
             if varies && at > 0 {
                 gain = self.gain(params, ear, at);
                 place = sides_at(at);

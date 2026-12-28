@@ -2,7 +2,7 @@
 //! that was thrown last.
 
 use super::stack::Stack;
-use super::{ErrorKind, Load, Realm};
+use super::{ErrorKind, Load, Place, Realm};
 use crate::builtins::promise::Job;
 use crate::builtins::regexp::LastMatch;
 use crate::object::Obj;
@@ -111,6 +111,9 @@ pub struct State {
     pub keys: Keys,
     /// What was thrown and not handled yet.
     pub exception: Cell<Value>,
+    /// The last thing that is no error a function threw and did not handle, with
+    /// the place.
+    pub(crate) origin: Cell<Option<(Value, Place)>>,
     /// The last error that no program made.
     pub(super) failure: Cell<Option<Failure>>,
     /// The realm of the running function.
@@ -148,6 +151,10 @@ unsafe impl Trace for State {
     fn trace(&self, marker: &mut Marker) {
         self.keys.trace(marker);
         self.exception.trace(marker);
+        if let Some((value, place)) = self.origin.get() {
+            value.trace(marker);
+            place.trace(marker);
+        }
         self.failure.get().map(|own| own.error).trace(marker);
         self.realm.trace(marker);
         self.stack.trace(marker);
