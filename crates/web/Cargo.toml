@@ -6,16 +6,19 @@ license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
+audio = { workspace = true }
 css = { workspace = true }
 dom = { workspace = true }
 encoding = { workspace = true }
 font = { workspace = true }
 gc = { workspace = true }
+gl = { workspace = true }
 html = { workspace = true }
 image = { workspace = true }
 js = { workspace = true }
 json = { workspace = true }
 layout = { workspace = true }
+media = { workspace = true }
 paint = { workspace = true }
 pdf = { workspace = true }
 regex = { workspace = true }
@@ -24,6 +27,7 @@ ring = { workspace = true }
 time = { workspace = true }
 unicode = { workspace = true }
 url = { workspace = true }
+video = { workspace = true }
 wasm = { workspace = true }
 
 [lints]
