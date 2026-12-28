@@ -12,7 +12,7 @@ use crate::message::{
 use crate::profile::Profile;
 use json::{Json, object};
 use net::{Client, Jar};
-use page::{Page, Settings};
+use page::{Loader, Page, Settings};
 use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -363,6 +363,12 @@ struct State {
     is_whole: bool,
     /// Whether it ended.
     is_over: bool,
+    /// The names of pages with those of the targets of their developer tools.
+    tools: Vec<(String, String)>,
+    /// Whether every new page gets developer tools.
+    opens_tools: bool,
+    /// The web apps that are installed.
+    apps: Vec<crate::pwa::App>,
 }
 
 /// The browser.
@@ -493,6 +499,12 @@ impl State {
                 });
             }
         }
+    }
+
+    /// Returns the target of the page with a name or in the tab with one.
+    fn page(&self, wanted: &str) -> Option<&Target> {
+        let mut pages = self.targets.iter().filter(|target| target.kind == "page");
+        pages.find(|page| page.name == wanted || page.tab.as_deref() == Some(wanted))
     }
 
     /// Tells those who are interested about a target.
@@ -812,6 +824,16 @@ impl State {
             return;
         };
         let gone = self.targets.remove(at);
+        let pages = self.tools.iter().filter(|(page, _)| page == name);
+        let pages: Vec<String> = pages.map(|(_, tool)| tool.clone()).collect();
+        self.tools
+            .retain(|(page, tool)| page != name && tool != name);
+        for tool in pages {
+            if let Some(tool) = self.target(&tool) {
+                tool.link.put(Note::Quit);
+            }
+            self.remove(&tool);
+        }
         for session in self.sessions.iter().filter(|own| own.hears_of(gone.kind)) {
             let params = object! { "targetId": name };
             self.send(session, "Target.targetDestroyed", params);
@@ -1063,9 +1085,9 @@ impl Browser {
             "Browser" => self.browser(name, &params, &given, target.as_deref()),
             "Target" => self.target(name, &params, connection, &given, target.as_deref()),
             "Storage" => self.storage(name, &params),
-            "Extensions" => {
-                crate::extensions::run(&mut lock(&self.state).extensions, name, &params)
-            }
+            "PWA" => self.apps(name, &params),
+            "BluetoothEmulation" if web::devices::emulate(name, &params) => Ok(nothing()),
+            "Extensions" => self.extensions(name, &params),
             "Emulation" => self.screens(name, &params),
             "Security" if name == "setIgnoreCertificateErrors" => {
                 self.trust(is_set(&params, "ignore"));
@@ -1087,6 +1109,54 @@ impl Browser {
         let mut state = lock(&self.state);
         while let Some(name) = state.targets.last().map(|target| target.name.clone()) {
             state.remove(&name);
+        }
+    }
+
+    /// Runs a command about installed web apps.
+    fn apps(&self, name: &str, params: &Json) -> Answer {
+        let id = text(params, "manifestId")?;
+        let missing = || fail(format!("Unknown web-app manifest id {id}"));
+        if name == "install" {
+            let page = params.get("installUrlOrBundleUrl").as_str().unwrap_or(id);
+            let Some(app) = crate::pwa::install(&self.client, id, page) else {
+                return fail(format!("Failed to install {id}"));
+            };
+            let mut state = lock(&self.state);
+            state.apps.retain(|known| known.id != id);
+            state.apps.push(app);
+            return Ok(nothing());
+        }
+        let mut state = lock(&self.state);
+        let Some(at) = state.apps.iter().position(|app| app.id == id) else {
+            return missing();
+        };
+        match name {
+            "uninstall" => {
+                state.apps.remove(at);
+                Ok(nothing())
+            }
+            "changeAppUserSettings" => {
+                if let Some(mode) = params.get("displayMode").as_str() {
+                    state.apps[at].is_standalone = mode == "standalone";
+                }
+                Ok(nothing())
+            }
+            "getOsAppState" => Ok(object! {
+                "badgeCount": 0u32,
+                "fileHandlers": Json::Array(Vec::new()),
+            }),
+            "launch" => {
+                let app = &state.apps[at];
+                let start = params.get("url").as_str().unwrap_or(&app.start).to_owned();
+                let is_standalone = app.is_standalone;
+                drop(state);
+                let made = self.open(&start, None, false, false)?;
+                if is_standalone && let Some(target) = lock(&self.state).target(&made) {
+                    target.link.put(Note::Standalone);
+                }
+                Ok(object! { "targetId": format!("T{made}") })
+            }
+            _ => unknown(&format!("PWA.{name}")),
         }
     }
 
@@ -1421,6 +1491,22 @@ impl Browser {
                 lock(&self.state).activate(text(params, "targetId")?);
                 Ok(nothing())
             }
+            "openDevTools" => {
+                let tool = self.open_tools(text(params, "targetId")?)?;
+                Ok(object! { "targetId": tool })
+            }
+            "getDevToolsTarget" => {
+                let wanted = text(params, "targetId")?;
+                let state = lock(&self.state);
+                let Some(page) = state.page(wanted) else {
+                    return fail("No target with given id found");
+                };
+                let mut tools = state.tools.iter();
+                Ok(match tools.find(|(own, _)| *own == page.name) {
+                    Some((_, tool)) => object! { "targetId": tool.clone() },
+                    None => nothing(),
+                })
+            }
             "setRemoteLocations" | "exposeDevToolsProtocol" => Ok(nothing()),
             _ => unknown(&format!("Target.{name}")),
         }
@@ -1479,6 +1565,7 @@ impl Browser {
             is_apart: wants_window,
             state: state.map(str::to_owned),
             is_behind: is_set(params, "background"),
+            is_tool: false,
         };
         self.open_placed(text(params, "url")?, group, how)
     }
@@ -1643,6 +1730,20 @@ impl Browser {
             window: 0,
             look: (true, true),
         };
+        if how.is_tool {
+            state.targets.push(Target {
+                kind: "other",
+                url: address.to_owned(),
+                title: "DevTools".to_owned(),
+                ..made
+            });
+            let made = state.target(&name).expect("just added");
+            state.announce("Target.targetCreated", made);
+            if !state.attach_all(&name, None) {
+                link.put(Note::Release(place));
+            }
+            return Ok(name);
+        }
         let is_first = !state
             .targets
             .iter()
@@ -1670,7 +1771,163 @@ impl Browser {
         if !waits {
             link.put(Note::Release(place));
         }
+        let opens_tools = state.opens_tools;
+        drop(state);
+        if opens_tools {
+            self.open_tools(&name)?;
+        }
         Ok(name)
+    }
+}
+
+impl Browser {
+    /// Returns the target of the developer tools of a page, which is made if
+    /// there is none. It has an empty document: there is no interface.
+    ///
+    /// # Errors
+    ///
+    /// Fails when there is no such page.
+    fn open_tools(&self, wanted: &str) -> Result<String, message::Failure> {
+        let page = {
+            let state = lock(&self.state);
+            let Some(page) = state.page(wanted) else {
+                return fail("No target with given id found");
+            };
+            let mut tools = state.tools.iter();
+            if let Some((_, tool)) = tools.find(|(own, _)| *own == page.name) {
+                return Ok(tool.clone());
+            }
+            page.name.clone()
+        };
+        let how = Placement {
+            is_tool: true,
+            ..Placement::default()
+        };
+        let tool = self.open_placed("devtools://devtools/bundled/devtools_app.html", None, how)?;
+        lock(&self.state).tools.push((page, tool.clone()));
+        Ok(tool)
+    }
+
+    /// Gives every page that is opened from now on developer tools.
+    pub fn open_tools_for_tabs(&self) {
+        lock(&self.state).opens_tools = true;
+    }
+
+    /// Runs a command of the domain `Extensions`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when an extension cannot be read or is not there.
+    fn extensions(&self, name: &str, params: &Json) -> Answer {
+        if name == "triggerAction" {
+            let id = text(params, "id")?;
+            let wanted = text(params, "targetId")?;
+            let popup = {
+                let state = lock(&self.state);
+                if state.page(wanted).is_none() {
+                    return fail("No target with given id found");
+                }
+                match state.extensions.iter().find(|own| own.id == id) {
+                    Some(own) => own.popup(),
+                    None => return fail("No extension with the given id."),
+                }
+            };
+            if let Some(popup) = popup {
+                self.open(&popup.to_string(), None, false, false)?;
+            }
+            return Ok(nothing());
+        }
+        let answer = crate::extensions::run(&mut lock(&self.state).extensions, name, params)?;
+        match name {
+            "loadUnpacked" => {
+                let id = text(&answer, "id")?;
+                self.unload(id);
+                self.start_background(id);
+            }
+            "uninstall" => self.unload(text(params, "id")?),
+            _ => {}
+        }
+        Ok(answer)
+    }
+
+    /// Adds the extension in a folder, as the flag `--load-extension` does.
+    ///
+    /// # Errors
+    ///
+    /// Fails when it cannot be read.
+    pub fn load_extension(&self, folder: &str) -> Result<(), message::Failure> {
+        self.extensions("loadUnpacked", &object! { "path": folder })?;
+        Ok(())
+    }
+
+    /// Ends the pages and the worker of an extension.
+    fn unload(&self, id: &str) {
+        let own = format!("chrome-extension://{id}/");
+        let mut state = lock(&self.state);
+        let targets = state.targets.iter();
+        let targets = targets.filter(|target| target.url.starts_with(&own) && target.kind != "tab");
+        let targets: Vec<String> = targets.map(|target| target.name.clone()).collect();
+        for target in targets {
+            if let Some(target) = state.target(&target) {
+                target.link.put(Note::Quit);
+            }
+            state.remove(&target);
+        }
+    }
+
+    /// Starts the service worker of an extension that has one.
+    fn start_background(&self, id: &str) {
+        let link = Arc::<Link>::default();
+        let mut state = lock(&self.state);
+        let background = state.extensions.iter().find(|own| own.id == id);
+        let Some((url, is_module, prelude)) = background.and_then(Extension::background) else {
+            return;
+        };
+        state.last += 1;
+        let engine = state.last;
+        let group = &state.groups[0];
+        let (settings, jar) = (group.settings.clone(), Arc::clone(&group.jar));
+        let (shared, group) = (Arc::clone(&group.shared), group.name.clone());
+        let name = frame_name(engine, 0);
+        state.targets.push(Target {
+            kind: "service_worker",
+            parent: None,
+            frame: None,
+            name: name.clone(),
+            engine,
+            place: 0,
+            link: Arc::clone(&link),
+            group,
+            opener: None,
+            url: url.to_string(),
+            title: format!("Service Worker {url}"),
+            tab: None,
+            window: 0,
+            look: (true, true),
+        });
+        let made = state.target(&name).expect("just added");
+        state.announce("Target.targetCreated", made);
+        if !state.attach_all(&name, None) {
+            link.put(Note::Release(0));
+        }
+        drop(state);
+        let host: Arc<dyn Host> = self.this.upgrade().expect("the browser is there");
+        let client = Arc::clone(&self.client);
+        let start = web::worker::Start::extension(url, is_module, shared, prelude);
+        let work = move || {
+            let page = Page::worker(Loader::with(settings, client, jar), start);
+            follow(&Agent::new(
+                page,
+                engine,
+                link,
+                host,
+                Some(String::new()),
+                false,
+            ));
+        };
+        if self.crew.run(work).is_err() {
+            lock(&self.state).remove(&name);
+        }
     }
 }
 
@@ -1687,6 +1944,8 @@ struct Placement {
     state: Option<String>,
     /// Whether it opens behind the page in front.
     is_behind: bool,
+    /// Whether it shows developer tools, which have no tab and no window.
+    is_tool: bool,
 }
 
 /// Describes where a window is.
@@ -1971,6 +2230,17 @@ impl Host for Browser {
         lock(&self.state).activate(&frame_name(engine, place));
     }
 
+    fn programs(&self, engine: u32, address: &Url, is_top: bool) -> Vec<Program> {
+        let state = lock(&self.state);
+        let mut targets = state.targets.iter();
+        let found = targets.find(|target| target.engine == engine);
+        let is_first = found.is_some_and(|target| target.group == state.groups[0].name);
+        let all = state.extensions.iter();
+        all.filter(|own| is_first || own.is_incognito)
+            .flat_map(|own| own.programs(address, is_top))
+            .collect()
+    }
+
     fn download_failed(&self, engine: u32, place: u32, url: &str, name: &str) {
         self.download_begins(engine, place, url, name);
         let mut state = lock(&self.state);
@@ -2050,17 +2320,6 @@ impl Host for Browser {
             };
             lock(&self.state).tell_download(&saving.asker, "Browser.downloadProgress", &params);
         }
-    }
-
-    fn programs(&self, engine: u32, address: &Url, is_top: bool) -> Vec<Program> {
-        let state = lock(&self.state);
-        let mut targets = state.targets.iter();
-        let group = targets.find(|target| target.engine == engine);
-        if group.is_none_or(|target| target.group != state.groups[0].name) {
-            return Vec::new();
-        }
-        let all = state.extensions.iter();
-        all.flat_map(|own| own.programs(address, is_top)).collect()
     }
 
     fn splits_frames(&self) -> bool {

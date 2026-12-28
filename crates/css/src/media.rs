@@ -41,6 +41,8 @@ pub struct Device {
     pub has_scripts: bool,
     /// Whether pages may choose the width they are laid out in.
     pub is_mobile: bool,
+    /// Whether the page is shown in a window of an installed web app's own.
+    pub is_standalone: bool,
     /// How the screen is held, and the angle it was turned by, if that does not
     /// follow from its size.
     pub turn: Option<(&'static str, i32)>,
@@ -74,6 +76,7 @@ impl Default for Device {
             gamut: 0,
             has_scripts: true,
             is_mobile: false,
+            is_standalone: false,
             turn: None,
             scheme: 0,
             left: 0.0,
@@ -753,6 +756,7 @@ fn evaluate(feature: &Feature, device: &Device) -> Option<bool> {
                 "pointer" | "any-pointer" => "fine",
                 "hover" | "any-hover" if device.touches > 0 => "none",
                 "hover" | "any-hover" => "hover",
+                "display-mode" if device.is_standalone => "standalone",
                 "display-mode" => "browser",
                 "scripting" if !device.has_scripts => "none",
                 "scripting" => "enabled",

@@ -108,9 +108,10 @@ fn describe_context(agent: &Agent, context: &Context) -> Json {
     let web = agent.web();
     let scope = web.scope_of(context.window);
     let origin = scope.map_or_else(String::new, |scope| scope.origin.borrow().text().to_owned());
-    let origin = match origin.as_str() {
+    let origin = match &context.world {
+        Some(world) if world.starts_with("chrome-extension://") => world.clone(),
         _ if agent.owner.is_some() => agent.address_at(context.place),
-        "null" => "://".to_owned(),
+        _ if origin == "null" => "://".to_owned(),
         _ => origin,
     };
     let kind = if context.world.is_some() {

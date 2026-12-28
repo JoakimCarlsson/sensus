@@ -75,6 +75,31 @@ pub struct Version {
 }
 
 impl Version {
+    /// Makes the service worker of an extension, which no registration holds,
+    /// with what others see of it.
+    pub fn detached(url: Url, is_module: bool) -> (Arc<Version>, Shown) {
+        let shown = Shown {
+            id: 0,
+            scope: url.clone(),
+            via: "imports".to_owned(),
+            stamp: 0,
+            slots: [None, None, None],
+        };
+        let version = Version {
+            id: 0,
+            registration: 0,
+            url,
+            is_module,
+            mailbox: Arc::default(),
+            state: AtomicU8::new(State::Parsed as u8),
+            skips: AtomicBool::new(false),
+            handles_fetch: AtomicBool::new(false),
+            busy: AtomicU32::new(0),
+            scripts: Mutex::default(),
+        };
+        (Arc::new(version), shown)
+    }
+
     /// Returns how far it is.
     pub fn state(&self) -> State {
         State::ALL[usize::from(self.state.load(Ordering::Acquire))]

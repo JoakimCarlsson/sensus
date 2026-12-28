@@ -62,9 +62,39 @@ pub struct Start {
     client: u32,
     /// What it is as a service worker, with its registration.
     service: Option<(Arc<Version>, Shown)>,
+    /// A program that runs before the script.
+    prelude: String,
 }
 
 impl Start {
+    /// Makes what the service worker of an extension starts with. `shared` is
+    /// what the workers of its pages share, and `prelude` runs before the
+    /// script.
+    pub fn extension(url: Url, is_module: bool, shared: Arc<Shared>, prelude: String) -> Start {
+        let (version, shown) = Version::detached(url.clone(), is_module);
+        Start {
+            origin: Origin::of(&url).unwrap_or_default(),
+            referrer: url.clone(),
+            url,
+            name: String::new(),
+            is_module,
+            is_shared: false,
+            credentials: Credentials::SameOrigin,
+            port: None,
+            mailbox: Arc::clone(&version.mailbox),
+            parent: (Arc::default(), 0),
+            shared,
+            policy: String::new(),
+            is_secure: true,
+            is_isolated: false,
+            client: 0,
+            service: Some((version, shown)),
+            policies: Vec::new(),
+            embedding: Embedding::Open,
+            prelude,
+        }
+    }
+
     /// Returns the address of the script.
     pub fn url(&self) -> &Url {
         &self.url
@@ -281,6 +311,7 @@ fn construct(web: &Web, proto: Obj, args: &[Value], is_shared: bool) -> Result {
         embedding: web.embedding_of(web.realm().global),
         client: scope.visitor.get(),
         service: None,
+        prelude: String::new(),
     });
     Ok(object.into())
 }
@@ -309,6 +340,7 @@ pub fn spawn_service(web: &Web, version: Arc<Version>, shown: Shown) {
         embedding: Embedding::Open,
         client: 0,
         service: Some((version, shown)),
+        prelude: String::new(),
     });
 }
 
@@ -438,6 +470,11 @@ impl Web {
         let info = crate::document::info(document).expect("just made");
         info.global.set(Some(global));
         scope.set_document(document);
+        if !start.prelude.is_empty() {
+            web.enter(scope.realm(), || {
+                web.run_script(start.prelude.as_bytes(), "")
+            });
+        }
         let own = scope.worker();
         if let Some(end) = start.port {
             if start.is_shared {

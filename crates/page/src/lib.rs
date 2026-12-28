@@ -4,7 +4,7 @@ pub mod cache;
 mod loader;
 pub mod tap;
 
-pub use loader::{Loader, Overrides, Settings, fits};
+pub use loader::{Loader, Overrides, Settings, add_package, fits, remove_package};
 pub use tap::Tap;
 
 use net::{Client, Jar};

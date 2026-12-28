@@ -425,6 +425,8 @@ impl Web {
         member.exposure() & scope.exposure != 0
             && (!member.flags().secure() || scope.is_secure.get())
             && (member.name() != "modelContext" || crate::model_context::is_enabled())
+            && (member.name() != "bluetooth"
+                || crate::devices::BLUETOOTH.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Reports whether a realm sees an interface.
@@ -433,6 +435,10 @@ impl Web {
             && (!interface.is_secure() || scope.is_secure.get())
             && !interface.is_nested()
             && (interface != Interface::named("ModelContext") || crate::model_context::is_enabled())
+            && (!["Bluetooth", "BluetoothDevice"]
+                .map(Interface::named)
+                .contains(&interface)
+                || crate::devices::BLUETOOTH.load(std::sync::atomic::Ordering::Relaxed))
             && is_known(interface)
     }
 

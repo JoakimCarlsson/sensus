@@ -30,6 +30,8 @@ struct Flags {
     bypass: String,
     /// Whether any certificate is accepted.
     is_insecure: bool,
+    /// Hashes of public keys whose certificates are accepted.
+    keys: Arc<[net::KeyHash]>,
     /// Where files of the user are.
     folder: Option<PathBuf>,
     /// Whether to begin without a page.
@@ -40,8 +42,10 @@ struct Flags {
     size: Option<(f64, f64)>,
     /// Addresses for names of hosts.
     hosts: Vec<(String, IpAddr)>,
-    /// The hashes of keys whose certificates are accepted.
-    keys: Vec<net::KeyHash>,
+    /// The folders of extensions.
+    extensions: Vec<String>,
+    /// Whether pages get developer tools.
+    opens_tools: bool,
 }
 
 /// Reads rules like `MAP *.example.com 127.0.0.1` that give hosts an address.
@@ -87,7 +91,7 @@ impl Flags {
                 "--proxy-bypass-list" => value.clone_into(&mut flags.bypass),
                 "--host-resolver-rules" => flags.hosts = read_rules(value),
                 "--ignore-certificate-errors" => flags.is_insecure = true,
-                "--ignore-certificate-errors-spki-list" => flags.keys = read_keys(value),
+                "--ignore-certificate-errors-spki-list" => flags.keys = read_keys(value).into(),
                 "--user-data-dir" => flags.folder = Some(value.into()),
                 "--disable-http2" => {
                     net::HTTP1_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -98,6 +102,9 @@ impl Flags {
                         .any(|name| name == "ThirdPartyStoragePartitioning") =>
                 {
                     web::storage::PARTITIONS.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                "--enable-features" if value.split(',').any(|name| name == "WebBluetooth") => {
+                    web::devices::BLUETOOTH.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 "--enable-features" if value.split(',').any(|name| name == "WebMCP") => {
                     web::model_context::ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -111,6 +118,10 @@ impl Flags {
                     }
                 }
                 "--no-startup-window" => flags.is_empty = true,
+                "--load-extension" => {
+                    flags.extensions = value.split(',').map(str::to_owned).collect();
+                }
+                "--auto-open-devtools-for-tabs" => flags.opens_tools = true,
                 _ if !name.starts_with('-') => flags.page = Some(word.clone()),
                 _ => {}
             }
@@ -169,7 +180,8 @@ pub fn run(words: &[String]) -> ExitCode {
     let profile = match flags.folder.as_deref().map(Profile::open).transpose() {
         Ok(profile) => profile,
         Err(error) => {
-            eprintln!(
+            let _ = writeln!(
+                std::io::stderr(),
                 "Failed to create a ProcessSingleton for your profile directory: {error}. \
                  Aborting now to avoid profile corruption."
             );
@@ -177,6 +189,14 @@ pub fn run(words: &[String]) -> ExitCode {
         }
     };
     let browser = Browser::new(flags.settings(), profile);
+    if flags.opens_tools {
+        browser.open_tools_for_tabs();
+    }
+    for folder in &flags.extensions {
+        if let Err(failure) = browser.load_extension(folder) {
+            let _ = writeln!(std::io::stderr(), "sensus: {}", failure.message);
+        }
+    }
     if !flags.is_empty {
         let page = flags.page.as_deref().unwrap_or("about:blank");
         if let Err(failure) = browser.open(page, None, true, false) {

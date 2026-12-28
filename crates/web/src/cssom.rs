@@ -1161,7 +1161,7 @@ impl Web {
     }
 
     /// Returns the value of a property that is no shorthand as it is used.
-    fn used_value(
+    pub(crate) fn used_value(
         &self,
         node: NodeRef,
         pseudo: Option<PseudoKey>,

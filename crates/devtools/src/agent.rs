@@ -81,6 +81,8 @@ pub enum Note {
     Granted,
     /// Whether any certificate is accepted.
     Trust(bool),
+    /// The page is shown in a window of an installed web app's own.
+    Standalone,
     /// The time zone and language of the page that began a worker.
     Settle(String, String),
     /// The window of the page got another size or place, and its content
@@ -236,6 +238,10 @@ pub enum Topic {
     Performance,
     /// What the browser finds wrong.
     Audits,
+    /// The tools documents offer to agents.
+    WebMcp,
+    /// The choices of devices pages wait for.
+    DeviceAccess,
 }
 
 /// A client that follows a window.
@@ -455,6 +461,8 @@ pub struct Agent {
     pub coverage: crate::coverage::Coverage,
     /// The trace that records.
     pub tracing: crate::tracing::Tracing,
+    /// What clients know about the tools of documents.
+    pub tools: crate::webmcp::Tools,
     /// Whether a window got something to be stored just now.
     pub is_download: Cell<bool>,
     /// Whether a client goes to an address right now.
@@ -504,6 +512,7 @@ impl Agent {
             streams: crate::print::Streams::default(),
             coverage: crate::coverage::Coverage::default(),
             tracing: crate::tracing::Tracing::default(),
+            tools: crate::webmcp::Tools::default(),
             is_download: Cell::new(false),
             is_going: Cell::new(false),
             pretence: RefCell::default(),
@@ -692,6 +701,8 @@ impl Agent {
             }
             let wait = self.settle_network();
             let wait = crate::capture::cast(self, wait);
+            let wait = self.settle_tools(wait);
+            self.settle_prompts();
             if !self.page.step(wait) {
                 if self.owner.is_some() {
                     self.web().rest();
@@ -772,6 +783,11 @@ impl Agent {
                 }
             }
             Note::Granted => self.web().grants_changed(),
+            Note::Standalone => {
+                let mut device = self.web().device.get();
+                device.is_standalone = true;
+                self.web().set_device(device);
+            }
             Note::Resize { shape, content } => {
                 let mut device = self.web().device.get();
                 (device.left, device.top) = (shape.left, shape.top);
@@ -838,6 +854,7 @@ impl Agent {
     /// Runs a command. Returns nothing if the answer comes later.
     fn dispatch(self: &Rc<Self>, session: &Rc<Session>, command: &Command) -> Option<Answer> {
         let (domain, name) = command.method.split_once('.').unwrap_or_default();
+        self.flush_tools();
         match domain {
             "Sensus" => Some(crate::read::run(self, session, name, &command.params)),
             "Runtime" => crate::runtime::run(self, session, name, command),
@@ -858,14 +875,18 @@ impl Agent {
                 &command.params,
             )),
             "Autofill" if name == "trigger" => Some(crate::nodes::autofill(self, &command.params)),
-            "Autofill" | "DeviceAccess" if matches!(name, "enable" | "disable") => {
+            "Autofill" if matches!(name, "enable" | "disable") => Some(Ok(message::nothing())),
+            "DeviceAccess" => Some(crate::devices::run(self, session, name, &command.params)),
+            "BluetoothEmulation" if web::devices::emulate(name, &command.params) => {
                 Some(Ok(message::nothing()))
             }
+            "HeapProfiler" if name == "takeHeapSnapshot" => Some(crate::heap::take(self, session)),
             "HeapProfiler" if name == "collectGarbage" => {
                 self.forget_gone_nodes();
                 self.web().heap.collect();
                 Some(Ok(message::nothing()))
             }
+            "WebMCP" => Some(crate::webmcp::run(self, session, name, &command.params)),
             "Performance" => Some(crate::measure::run(self, session, name)),
             "Audits" if matches!(name, "enable" | "disable") => {
                 session.follow(Topic::Audits, name == "enable");

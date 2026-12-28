@@ -41,7 +41,7 @@ pub trait Tap {
         false
     }
     /// A part of a body came.
-    fn received(&self, ticket: u32, count: usize) {}
+    fn received(&self, ticket: u32, data: &[u8]) {}
     /// All of a response came. The body is as the page sees it; its size is
     /// that on the way.
     fn finished(&self, ticket: u32, request: &Request, body: &[u8], size: usize) {}

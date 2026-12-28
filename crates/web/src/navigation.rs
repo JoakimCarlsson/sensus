@@ -1169,7 +1169,13 @@ impl Web {
             request: asked.request.clone(),
             text: asked.text.clone(),
             url,
-            state: asked.state.clone(),
+            state: match how {
+                How::Reload => {
+                    let left = place.entry.borrow();
+                    left.as_ref().and_then(|left| left.state.clone())
+                }
+                _ => asked.state.clone(),
+            },
             document: own.number.get(),
             source: RefCell::new(source),
             is_manual: asked.is_manual.clone(),

@@ -137,6 +137,8 @@ pub struct Request {
     pub in_pieces: bool,
     /// The body.
     pub body: Option<Vec<u8>>,
+    /// Whether a program gave the body as a `Blob`, which tools do not show.
+    pub is_blob_body: bool,
     /// What it is for, as `Sec-Fetch-Dest` names it.
     pub destination: &'static str,
     /// What tools call the kind of request if it is not for an element.
@@ -208,6 +210,7 @@ impl Request {
             own_headers: Vec::new(),
             in_pieces: false,
             body: None,
+            is_blob_body: false,
             destination,
             api: "Fetch",
             mode: Mode::NoCors,
@@ -1124,7 +1127,7 @@ impl Web {
         };
         match url.scheme() {
             "http" | "https" => {}
-            "file" => return Next::Send(request.clone()),
+            "file" | "chrome-extension" | "devtools" => return Next::Send(request.clone()),
             "about" if url.path() == "blank" && request.mode == Mode::Navigate => {
                 return local("text/html;charset=utf-8".to_owned(), Vec::new());
             }

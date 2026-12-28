@@ -24,6 +24,7 @@ pub mod cssom;
 pub mod custom;
 pub mod database;
 pub mod device;
+pub mod devices;
 pub mod dialog;
 pub mod document;
 pub mod drawing;
@@ -150,6 +151,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     grants::CLASSES,
     identity::CLASSES,
     passkeys::CLASSES,
+    devices::CLASSES,
     model_context::CLASSES,
     origin::CLASSES,
     text::CLASSES,

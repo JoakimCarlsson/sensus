@@ -31,6 +31,19 @@ const STACK_SIZE: usize = 8 * 1024 * 1024;
 type Console = Arc<dyn Fn(&str, &str) + Send + Sync>;
 /// Answers requests before the network is asked.
 type Answer = Arc<dyn Fn(&Request) -> Option<Outcome> + Send + Sync>;
+/// The names and folders of the extensions whose files have addresses.
+static PACKAGES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// Gives the files in a folder the addresses of the extension with a name.
+pub fn add_package(name: &str, folder: &str) {
+    remove_package(name);
+    lock(&PACKAGES).push((name.to_owned(), folder.to_owned()));
+}
+
+/// Takes the addresses of the files of an extension away.
+pub fn remove_package(name: &str) {
+    lock(&PACKAGES).retain(|(known, _)| known != name);
+}
 
 /// What a page is made with.
 #[derive(Clone)]
@@ -687,7 +700,7 @@ impl Loader {
                         return None;
                     }
                 }
-                Event::Data(data) => tap.received(ticket, data.len()),
+                Event::Data(data) => tap.received(ticket, data),
                 _ => {}
             }
         }
@@ -912,6 +925,13 @@ impl Loader {
             .then_some("net::ERR_BLOCKED_BY_CLIENT")
     }
 
+    /// Returns what came of the body of a request that is under way.
+    pub fn body_so_far(&self, ticket: u32) -> Vec<u8> {
+        let transfers = self.transfers.borrow();
+        let transfer = transfers.get(&ticket);
+        transfer.map_or_else(Vec::new, |transfer| transfer.body.clone())
+    }
+
     /// Lets the next request for a document pass by the responses that are
     /// kept.
     pub fn reload_anew(&self) {
@@ -943,8 +963,12 @@ impl Loader {
             let delivery = Delivery::Outcome(Err(why.to_owned()));
             self.ready.borrow_mut().push_back((ticket, delivery));
         };
-        if request.url.scheme() == "file" {
-            let outcome = Loader::read_file(&request);
+        if let "file" | "chrome-extension" | "devtools" = request.url.scheme() {
+            let outcome = match request.url.scheme() {
+                "file" => Loader::read_file(&request),
+                "devtools" => Ok(Loader::show_nothing(&request)),
+                _ => Loader::read_package(&request),
+            };
             if let (Some(tap), Ok(response)) = (&tap, &outcome) {
                 tap.finished(ticket, &request, &response.body, response.body.len());
             }
@@ -1026,6 +1050,40 @@ impl Loader {
         if let Some(old) = old {
             old.cancel();
         }
+    }
+
+    /// Returns the empty document of developer tools, which have no interface.
+    fn show_nothing(request: &Request) -> Response {
+        let kind = vec![("Content-Type".to_owned(), "text/html".to_owned())];
+        Response::new(request.url.clone(), 200, kind, Vec::new())
+    }
+
+    /// Reads a file of an extension, which only navigations and the extension
+    /// itself may.
+    ///
+    /// # Errors
+    ///
+    /// Fails as Chrome does when there is no such file or others ask for it.
+    fn read_package(request: &Request) -> Outcome {
+        let lost = || "net::ERR_FILE_NOT_FOUND".to_owned();
+        let name = request.url.hostname();
+        let own = format!("chrome-extension://{name}");
+        if request.mode != Mode::Navigate && request.origin != own && request.origin != "null" {
+            return Err("net::ERR_BLOCKED_BY_CLIENT".to_owned());
+        }
+        let path = url::percent_decode(request.url.path().as_bytes());
+        let path = String::from_utf8_lossy(&path).into_owned();
+        if path.split('/').any(|part| part == "..") {
+            return Err(lost());
+        }
+        let folder = lock(&PACKAGES)
+            .iter()
+            .find(|(known, _)| *known == name)
+            .map(|(_, folder)| folder.clone())
+            .ok_or_else(lost)?;
+        let body = std::fs::read(format!("{folder}{path}")).map_err(|_| lost())?;
+        let kind = vec![("Content-Type".to_owned(), kind_of(&path).to_owned())];
+        Ok(Response::new(request.url.clone(), 200, kind, body))
     }
 
     /// Reads a file.

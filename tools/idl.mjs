@@ -30,7 +30,8 @@ mathml-core console scheduling-apis screen-orientation wai-aria beacon web-share
 netinfo device-memory ua-client-hints webvtt css-shadow mediacapture-streams entries-api background-sync
 referrer-policy sri savedata gpc page-lifecycle media-capabilities mediasession picture-in-picture pointerlock
 wasm-js-api wasm-web-api push-api credential-management webauthn fedcm mediaqueries-5 compat autofill-event
-keyboard-lock screen-wake-lock orientation-event speech-api file-system-access fs edit-context secure-payment-confirmation`
+keyboard-lock screen-wake-lock orientation-event speech-api file-system-access fs edit-context secure-payment-confirmation
+idle-detection netinfo`
   .split(/\s+/);
 
 const interfaces = new Map();
@@ -92,6 +93,19 @@ interface SnapEvent : Event {
   constructor(DOMString type, optional SnapEventInit eventInitDict = {});
   readonly attribute Node? snapTargetBlock;
   readonly attribute Node? snapTargetInline;
+};
+[Exposed=Window, SecureContext]
+interface BluetoothDevice : EventTarget {
+  readonly attribute DOMString id;
+  readonly attribute DOMString? name;
+};
+[Exposed=Window, SecureContext]
+interface Bluetooth : EventTarget {
+  Promise<boolean> getAvailability();
+  Promise<BluetoothDevice> requestDevice(optional object options);
+};
+partial interface Navigator {
+  [SecureContext, SameObject] readonly attribute Bluetooth bluetooth;
 };
 partial namespace console {
   undefined timeStamp(optional DOMString label = "default");

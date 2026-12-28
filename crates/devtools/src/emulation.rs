@@ -15,6 +15,8 @@ pub struct Pretence {
     pub is_emulated: bool,
     /// The color behind pages, if a client chose one.
     pub base: Option<[u8; 4]>,
+    /// The deficiency of vision pictures of pages are shown with.
+    pub vision: String,
     /// The media features a client chose.
     pub features: Vec<(String, String)>,
 }
@@ -192,15 +194,34 @@ pub fn run(agent: &Agent, session: &Session, name: &str, params: &Json) -> Answe
             Ok(nothing())
         }
         "canEmulate" => Ok(object! { "result": true }),
+        "setIdleOverride" | "clearIdleOverride" => {
+            let state = (name == "setIdleOverride").then(|| {
+                let user = is_set(params, "isUserActive");
+                (user, is_set(params, "isScreenUnlocked"))
+            });
+            let places: Vec<u32> = {
+                let frames = agent.kept.frames.borrow();
+                frames.iter().map(|frame| frame.place).collect()
+            };
+            for window in places
+                .into_iter()
+                .filter_map(|place| agent.window_at(place))
+            {
+                web::devices::set_idle(&web, window, state);
+            }
+            Ok(nothing())
+        }
+        "setEmulatedVisionDeficiency" => {
+            let kind = text(params, "type")?.to_owned();
+            agent.pretence.borrow_mut().vision = kind;
+            Ok(nothing())
+        }
         "setFocusEmulationEnabled" => {
             web.force_focus(is_set(params, "enabled"));
             Ok(nothing())
         }
         "setCPUThrottlingRate"
         | "setHardwareConcurrencyOverride"
-        | "setIdleOverride"
-        | "clearIdleOverride"
-        | "setEmulatedVisionDeficiency"
         | "setEmulatedOSTextScale"
         | "setEmitTouchEventsForMouse"
         | "setScrollbarsHidden"

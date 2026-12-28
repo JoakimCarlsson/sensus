@@ -47,6 +47,10 @@ struct Call {
     is_passed: bool,
     /// Whether a response that was kept answers it.
     is_cached: bool,
+    /// Whether the body is packed on the way.
+    is_packed: bool,
+    /// Whether events carry the parts of the body.
+    is_streamed: bool,
     /// The address it asks for.
     url: String,
 }
@@ -257,7 +261,7 @@ fn show_request(agent: &Agent, request: &Request, is_whole: bool) -> Json {
     }
     if let Some(body) = &request.body {
         shown.set("hasPostData", true);
-        if body.len() <= MOST_SHOWN_BODY {
+        if body.len() <= MOST_SHOWN_BODY && !request.is_blob_body {
             shown.set("postData", String::from_utf8_lossy(body).into_owned());
             let entry = object! { "bytes": to_base64(body) };
             shown.set("postDataEntries", Json::Array(vec![entry]));
@@ -520,6 +524,8 @@ impl Agent {
                 is_counted,
                 is_passed: false,
                 is_cached: false,
+                is_packed: false,
+                is_streamed: false,
                 url: request.url.to_string(),
             };
             calls.insert(ticket, call);
@@ -831,6 +837,7 @@ impl Agent {
                 return;
             }
             call.is_answered = true;
+            call.is_packed = head.headers.contains("content-encoding");
             call.head_size = match source {
                 Source::Cache => 0,
                 _ => text.as_ref().map_or(head.size, String::len),
@@ -896,26 +903,68 @@ impl Agent {
     }
 
     /// Notes a part of a body.
-    pub fn received(&self, ticket: u32, count: usize) {
+    pub fn received(&self, ticket: u32, data: &[u8]) {
+        let count = data.len();
         let known = {
             let mut calls = self.traffic.calls.borrow_mut();
             let Some(call) = calls.get_mut(&ticket) else {
                 return;
             };
             call.size += count;
-            (call.id.clone(), call.place, call.redirect.is_some())
+            let is_shown = call.is_streamed && !call.is_packed;
+            (
+                call.id.clone(),
+                call.place,
+                call.redirect.is_some(),
+                is_shown,
+            )
         };
-        let (id, place, is_followed) = known;
+        let (id, place, is_followed, is_shown) = known;
         if !is_followed {
-            self.emit(place, Topic::Network, "Network.dataReceived", || {
-                object! {
-                    "requestId": id.clone(),
-                    "timestamp": timestamp(),
-                    "dataLength": count,
-                    "encodedDataLength": count,
-                }
-            });
+            self.tell_data(place, &id, count, count, is_shown.then_some(data));
         }
+    }
+
+    /// Tells clients that a part of a body came, with the part if they asked
+    /// for it.
+    fn tell_data(&self, place: u32, id: &str, length: usize, size: usize, data: Option<&[u8]>) {
+        self.emit(place, Topic::Network, "Network.dataReceived", || {
+            let mut params = object! {
+                "requestId": id,
+                "timestamp": timestamp(),
+                "dataLength": length,
+                "encodedDataLength": size,
+            };
+            if let Some(data) = data {
+                params.set("data", to_base64(data));
+            }
+            params
+        });
+    }
+
+    /// Lets the parts of a body that is under way be sent to clients and
+    /// returns what came of it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the request is not under way.
+    fn stream_content(&self, id: &str) -> Answer {
+        let found = {
+            let mut calls = self.traffic.calls.borrow_mut();
+            let found = calls.iter_mut().find(|(_, call)| call.id == id);
+            found.map(|(ticket, call)| {
+                call.is_streamed = true;
+                (*ticket, call.is_packed)
+            })
+        };
+        let Some((ticket, is_packed)) = found else {
+            return fail("Request with the provided ID has already finished loading");
+        };
+        let buffered = match is_packed {
+            true => Vec::new(),
+            false => self.loader().body_so_far(ticket),
+        };
+        Ok(object! { "bufferedData": to_base64(&buffered) })
     }
 
     /// Notes that all of a response came.
@@ -965,6 +1014,10 @@ impl Agent {
                     }
                 },
             );
+        }
+
+        if call.is_streamed && call.is_packed {
+            self.tell_data(call.place, &call.id, body.len(), 0, Some(body));
         }
         if request.asker.is_none() {
             self.keep_body(&call.id, body);
@@ -1375,13 +1428,9 @@ pub fn run(agent: &Agent, session: &Rc<Session>, name: &str, params: &Json) -> A
             Ok(nothing())
         }
         "setUserAgentOverride" => crate::emulation::set_agent(agent, params),
-        "emulateNetworkConditions" => {
-            let is_offline = is_set(params, "offline");
-            agent.set_offline(is_offline);
-            agent.web().speed.set(read_speed(params));
-            Ok(nothing())
-        }
-        "overrideNetworkState" => {
+        "emulateNetworkConditions" | "overrideNetworkState" => {
+            let read = |name: &str| params.get(name).as_f64().unwrap_or(0.0);
+            web::devices::set_network(read("latency"), read("downloadThroughput"));
             agent.set_offline(is_set(params, "offline"));
             agent.web().speed.set(read_speed(params));
             Ok(nothing())
@@ -1488,6 +1537,7 @@ pub fn run(agent: &Agent, session: &Rc<Session>, name: &str, params: &Json) -> A
             agent.web().bypasses_workers.set(bypasses);
             Ok(nothing())
         }
+        "streamResourceContent" => agent.stream_content(text(params, "requestId")?),
         "setCacheDisabled" => {
             agent.loader().overrides.borrow_mut().skips_cache = is_set(params, "cacheDisabled");
             Ok(nothing())

@@ -178,6 +178,9 @@ unsafe impl Trace for Hand {
         for spot in &*self.over.borrow() {
             spot.node.trace(marker);
         }
+        if let Some((node, ..)) = self.sized.get() {
+            node.trace(marker);
+        }
         self.pressed.trace(marker);
         self.clicked.trace(marker);
         self.chosen.trace(marker);

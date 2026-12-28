@@ -219,6 +219,8 @@ fn new_headers(web: &Web, list: Vec<(String, String)>, guard: Guard) -> Obj {
 struct Body {
     /// The bytes, if they are known.
     bytes: RefCell<Option<Arc<Vec<u8>>>>,
+    /// Whether a program gave the bytes as a `Blob`.
+    is_blob: bool,
     /// The stream, once somebody asked for it or if a program gave one.
     stream: Cell<Option<Obj>>,
     /// Whether somebody read it without a stream.
@@ -286,7 +288,11 @@ fn new_body(web: &Web, value: Value) -> Result<(Body, Option<String>)> {
         return Ok((body, None));
     }
     let (bytes, kind) = extract(web, value);
-    Ok((Body::new(bytes), kind))
+    let body = Body {
+        is_blob: value.as_object().as_ref().and_then(blob_of).is_some(),
+        ..Body::new(bytes)
+    };
+    Ok((body, kind))
 }
 
 /// Returns the stream of a body, or `null`.
@@ -651,6 +657,7 @@ fn new_request(web: &Web, proto: Obj, args: &[Value]) -> Result<Obj> {
         }
     } else if let Some(old) = old_body {
         old.check(web)?;
+        body.is_blob = old.is_blob;
         if let Some(bytes) = &*old.bytes.borrow() {
             *body.bytes.borrow_mut() = Some(bytes.clone());
             old.mark_used(web);
@@ -965,6 +972,7 @@ pub fn send(web: &Web, object: Obj) -> Result {
     let given = request(&object);
     let mut asked = given.inner.clone();
     asked.headers = headers(&given.headers).list.borrow().clone();
+    asked.is_blob_body = given.body.is_blob;
     asked.body = given
         .body
         .bytes
@@ -1074,6 +1082,7 @@ fn clone_body(web: &Web, body: &Body) -> Result<Body> {
         bytes: RefCell::new(bytes),
         stream: Cell::new(copy),
         is_used: Cell::new(false),
+        is_blob: body.is_blob,
     })
 }
 

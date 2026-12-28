@@ -277,6 +277,104 @@ impl Surface {
         }
     }
 
+    /// Shows an opaque picture as it is seen with a deficiency of vision, which
+    /// is named as tools name it. Other names leave it as it is. The colors
+    /// are mixed in linear light with the matrices of Machado, Oliveira and
+    /// Fernandes, as Chrome does.
+    pub fn see_as(&mut self, deficiency: &str) {
+        let linear: [f32; 256] = std::array::from_fn(|value| {
+            let value = value as f32 / 255.0;
+            match value <= 0.04045 {
+                true => value / 12.92,
+                false => ((value + 0.055) / 1.055).powf(2.4),
+            }
+        });
+        let coded = |value: f32| {
+            let value = value.clamp(0.0, 1.0);
+            let value = match value <= 0.003_130_8 {
+                true => value * 12.92,
+                false => 1.055 * value.powf(1.0 / 2.4) - 0.055,
+            };
+            (value * 255.0).round() as u8
+        };
+        let matrix: [[f32; 3]; 3] = match deficiency {
+            "blurredVision" => return self.soften(2.0, &linear, coded),
+            "reducedContrast" => {
+                for pixel in &mut self.pixels {
+                    for part in &mut pixel[..3] {
+                        *part = coded(linear[usize::from(*part)] + 0.5);
+                    }
+                }
+                return;
+            }
+            "achromatopsia" => [[0.2126, 0.7152, 0.0722]; 3],
+            "deuteranopia" => [
+                [0.367, 0.861, -0.228],
+                [0.280, 0.673, 0.047],
+                [-0.012, 0.043, 0.969],
+            ],
+            "protanopia" => [
+                [0.152, 1.053, -0.205],
+                [0.115, 0.786, 0.099],
+                [-0.004, -0.048, 1.052],
+            ],
+            "tritanopia" => [
+                [1.256, -0.077, -0.179],
+                [-0.078, 0.931, 0.148],
+                [0.005, 0.691, 0.304],
+            ],
+            _ => return,
+        };
+        for pixel in &mut self.pixels {
+            let given = [0, 1, 2].map(|at| linear[usize::from(pixel[at])]);
+            for (at, row) in matrix.iter().enumerate() {
+                pixel[at] = coded(row[0] * given[0] + row[1] * given[1] + row[2] * given[2]);
+            }
+        }
+    }
+
+    /// Blurs the colors by a standard deviation in linear light. The pixels at
+    /// the edges are mixed with the white that lies behind a page.
+    fn soften(&mut self, deviation: f32, linear: &[f32; 256], coded: impl Fn(f32) -> u8) {
+        let (width, height) = (self.width as usize, self.height as usize);
+        if width == 0 || height == 0 {
+            return;
+        }
+        let reach = (deviation * 3.0).ceil() as isize;
+        let weight = |at: isize| (-((at * at) as f32) / (2.0 * deviation * deviation)).exp();
+        let sum: f32 = (-reach..=reach).map(weight).sum();
+        let weights: Vec<f32> = (-reach..=reach).map(|at| weight(at) / sum).collect();
+        let mix = |from: &[[f32; 3]], place: usize, step: usize, at: usize, length: usize| {
+            let mut mixed = [0.0; 3];
+            for (far, weight) in (-reach..=reach).zip(&weights) {
+                let other = at as isize + far;
+                let is_inside = (0..length as isize).contains(&other);
+                let color = match is_inside {
+                    true => from[place + other as usize * step],
+                    false => [1.0; 3],
+                };
+                for (mixed, part) in mixed.iter_mut().zip(color) {
+                    *mixed += part * weight;
+                }
+            }
+            mixed
+        };
+        let given: Vec<[f32; 3]> = self
+            .pixels
+            .iter()
+            .map(|pixel| [0, 1, 2].map(|at| linear[usize::from(pixel[at])]))
+            .collect();
+        let across: Vec<[f32; 3]> = (0..width * height)
+            .map(|place| mix(&given, place - place % width, 1, place % width, width))
+            .collect();
+        for (place, pixel) in self.pixels.iter_mut().enumerate() {
+            let mixed = mix(&across, place % width, width, place / width, height);
+            for (part, mixed) in pixel.iter_mut().zip(mixed) {
+                *part = coded(mixed);
+            }
+        }
+    }
+
     /// Makes a picture from the surface.
     pub fn to_bitmap(&self) -> image::Bitmap {
         image::Bitmap {

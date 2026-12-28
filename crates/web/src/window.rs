@@ -334,7 +334,11 @@ impl Web {
         if to.frame.get().is_none() {
             self.heap.collect_grown(DEAD_BYTES);
         }
-        (global, to.document())
+        let document = to.document();
+        if let Some(own) = crate::document::info(document) {
+            own.is_broken.set(is_broken);
+        }
+        (global, document)
     }
 
     /// Stops everything a window does.

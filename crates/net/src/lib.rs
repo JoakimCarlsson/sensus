@@ -8,6 +8,7 @@ mod cookie;
 mod date;
 mod headers;
 mod hpack;
+mod hsts;
 mod http1;
 mod http2;
 mod proxy;

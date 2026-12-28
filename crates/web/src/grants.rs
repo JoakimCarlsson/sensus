@@ -310,7 +310,7 @@ impl Web {
 
     /// Returns something the navigator of a global object keeps, if a program
     /// used it.
-    fn from_navigator(&self, global: Obj, name: &str) -> Option<Obj> {
+    pub(crate) fn from_navigator(&self, global: Obj, name: &str) -> Option<Obj> {
         let navigator = head(&global)?.kept("navigator")?.as_object()?;
         head(&navigator)?.kept(name)?.as_object()
     }

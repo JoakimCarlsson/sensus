@@ -190,7 +190,10 @@ fn describe(agent: &Agent, place: u32) -> Json {
     let web = agent.web();
     let scope = web.scope_of(window).expect("frames are windows");
     let own = web::document::info(scope.document());
+    let broken = own.filter(|own| own.is_broken.get());
+    let unreachable = broken.map(|own| own.url.borrow().to_string());
     let url = own.map(|own| own.url.borrow().clone());
+    let url = url.filter(|_| unreachable.is_none());
     let fragment = url.as_ref().and_then(|url| url.fragment());
     let fragment = fragment.map(|fragment| format!("#{fragment}"));
     let address = url.as_ref().map(address_of).unwrap_or_default();
@@ -210,6 +213,10 @@ fn describe(agent: &Agent, place: u32) -> Json {
         },
         "gatedAPIFeatures": Json::Array(Vec::new()),
     };
+    if let Some(unreachable) = unreachable {
+        shown.set("url", "chrome-error://chromewebdata/");
+        shown.set("unreachableUrl", unreachable);
+    }
     if let Some(fragment) = fragment {
         shown.set("urlFragment", fragment);
     }
@@ -596,6 +603,7 @@ impl Agent {
 
     /// Runs all programs of clients in a document that is new.
     fn preload_all(&self, window: Obj, place: u32) {
+        self.extend(window, place, true);
         let root = self.root_of(place);
         let sessions = self.sessions.borrow().clone();
         for session in sessions.iter().filter(|session| session.place == root) {
@@ -970,7 +978,7 @@ impl Watcher for Eyes {
             }
             agent.reach(place, state);
             if ready == Ready::Interactive {
-                agent.extend(global, place);
+                agent.extend(global, place, false);
             }
             if ready == Ready::Complete {
                 let scope = web.scope_of(global).expect("the object is a window");
@@ -1111,8 +1119,8 @@ impl Tap for Eyes {
         })
     }
 
-    fn received(&self, ticket: u32, count: usize) {
-        self.with(|agent| agent.received(ticket, count));
+    fn received(&self, ticket: u32, data: &[u8]) {
+        self.with(|agent| agent.received(ticket, data));
     }
 
     fn finished(&self, ticket: u32, request: &Request, body: &[u8], size: usize) {

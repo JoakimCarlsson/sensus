@@ -1,12 +1,14 @@
-//! Extensions: the domain `Extensions`, and the programs and styles extensions
-//! add to pages.
+//! Extensions: the domain `Extensions`, the programs and styles extensions add
+//! to pages, and what their own programs see as `chrome`.
 
 use crate::agent::Agent;
 use crate::message::{Answer, fail, nothing, text, unknown};
 use js::object::Obj;
 use json::{Json, object};
+use page::{add_package, remove_package};
 use ring::digest::{SHA256, digest};
 use std::path::Path;
+use url::Url;
 use web::coding::from_base64;
 
 /// What an extension adds to pages.
@@ -26,13 +28,15 @@ struct Addition {
 /// An extension.
 pub struct Extension {
     /// Its name.
-    id: String,
+    pub id: String,
     /// What it says about itself.
     manifest: Json,
     /// Where it is.
     path: String,
     /// What it adds to pages.
     additions: Vec<Addition>,
+    /// Whether it adds that to pages of other browser contexts too.
+    pub is_incognito: bool,
 }
 
 /// A program for a page, with the world it runs in if that is not the page's.
@@ -51,7 +55,7 @@ fn fits(pattern: &str, text: &str) -> bool {
 }
 
 /// Reports whether an address fits a pattern of an extension.
-fn matches(pattern: &str, address: &url::Url) -> bool {
+fn matches(pattern: &str, address: &Url) -> bool {
     let is_web = matches!(address.scheme(), "http" | "https");
     if pattern == "<all_urls>" {
         return is_web || address.scheme() == "file";
@@ -140,26 +144,73 @@ impl Extension {
             manifest,
             path,
             additions,
+            is_incognito: false,
         })
     }
 
+    /// Returns the address of one of its files.
+    fn address(&self, file: &str) -> Option<Url> {
+        let file = file.trim_start_matches('/');
+        Url::parse(&format!("chrome-extension://{}/{file}", self.id), None)
+    }
+
+    /// Returns the program that gives its own programs the object `chrome`.
+    /// Running it again changes nothing.
+    fn prelude(&self) -> String {
+        format!(
+            "if (!globalThis.chrome?.runtime) {{ const event = () => {{ const all = new Set(); \
+             return {{ addListener: own => void all.add(own), \
+             removeListener: own => void all.delete(own), hasListener: own => all.has(own), \
+             dispatch: (...given) => all.forEach(own => own(...given)) }}; }}; \
+             const id = '{id}'; const manifest = {manifest}; \
+             globalThis.chrome = {{ ...globalThis.chrome, runtime: {{ id, \
+             getManifest: () => structuredClone(manifest), \
+             getURL: path => `chrome-extension://${{id}}/${{String(path).replace(/^\\//, '')}}`, \
+             onInstalled: event() }}, action: {{ onClicked: event() }} }}; \
+             if ('ServiceWorkerGlobalScope' in globalThis) addEventListener('activate', \
+             () => chrome.runtime.onInstalled.dispatch({{ reason: 'install' }})); }}\n;",
+            id = self.id,
+            manifest = self.manifest,
+        )
+    }
+
+    /// Returns the address of its service worker, whether that is a module and
+    /// the program that runs before it.
+    pub fn background(&self) -> Option<(Url, bool, String)> {
+        let background = self.manifest.get("background");
+        let url = self.address(background.get("service_worker").as_str()?)?;
+        let is_module = background.get("type").as_str() == Some("module");
+        Some((url, is_module, self.prelude()))
+    }
+
+    /// Returns the address of the page its action opens, if it opens one.
+    pub fn popup(&self) -> Option<Url> {
+        let action = self.manifest.get("action");
+        self.address(action.get("default_popup").as_str()?)
+    }
+
     /// Returns what it adds to a page.
-    pub fn programs(&self, address: &url::Url, is_top: bool) -> Vec<Program> {
+    pub fn programs(&self, address: &Url, is_top: bool) -> Vec<Program> {
+        if address.scheme() == "chrome-extension" {
+            let is_own = address.hostname() == self.id;
+            return is_own.then(|| (None, self.prelude())).into_iter().collect();
+        }
         let own = self.additions.iter().filter(|own| {
             let is_any = |list: &[String]| list.iter().any(|pattern| matches(pattern, address));
             (is_top || own.is_for_all) && is_any(&own.matches) && !is_any(&own.excluded)
         });
-        own.map(|own| {
-            (
-                (!own.is_shared).then(|| self.id.clone()),
-                own.source.clone(),
-            )
+        own.map(|own| match own.is_shared {
+            true => (None, own.source.clone()),
+            false => (
+                Some(format!("chrome-extension://{}", self.id)),
+                self.prelude() + &own.source,
+            ),
         })
         .collect()
     }
 }
 
-/// Runs a command of the domain `Extensions`.
+/// Runs a command of the domain `Extensions` that needs no pages.
 ///
 /// # Errors
 ///
@@ -167,8 +218,10 @@ impl Extension {
 pub fn run(all: &mut Vec<Extension>, name: &str, params: &Json) -> Answer {
     match name {
         "loadUnpacked" => match Extension::read(text(params, "path")?) {
-            Ok(made) => {
+            Ok(mut made) => {
                 let id = made.id.clone();
+                made.is_incognito = params.get("enableInIncognito").as_bool() == Some(true);
+                add_package(&id, &made.path);
                 all.retain(|known| known.id != id);
                 all.push(made);
                 Ok(object! { "id": id })
@@ -180,7 +233,10 @@ pub fn run(all: &mut Vec<Extension>, name: &str, params: &Json) -> Answer {
             let count = all.len();
             all.retain(|known| known.id != id);
             match all.len() < count {
-                true => Ok(nothing()),
+                true => {
+                    remove_package(id);
+                    Ok(nothing())
+                }
                 false => fail("Uninstall failed. Reason: could not find extension."),
             }
         }
@@ -201,14 +257,18 @@ pub fn run(all: &mut Vec<Extension>, name: &str, params: &Json) -> Answer {
 }
 
 impl Agent {
-    /// Runs what extensions add to a document that was read.
-    pub fn extend(&self, window: Obj, place: u32) {
+    /// Runs what extensions add to a document. `is_early` is for the documents
+    /// of extensions, which are served before their programs run, unlike others.
+    pub fn extend(&self, window: Obj, place: u32, is_early: bool) {
         let web = self.web();
         let scope = web.scope_of(window).expect("frames are windows");
         let Some(info) = web::document::info(scope.document()) else {
             return;
         };
         let address = info.url.borrow().clone();
+        if (address.scheme() == "chrome-extension") != is_early {
+            return;
+        }
         let is_top = self.top_of(place) == place;
         for (world, source) in self.host.programs(self.engine, &address, is_top) {
             self.add_program(window, world.as_deref(), &source);

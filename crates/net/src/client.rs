@@ -1,6 +1,7 @@
 //! The thread that runs all connections.
 
 use crate::connection::{Step, Wire};
+use crate::hsts::Hosts;
 use crate::http1::{Item, Reader, write_request};
 use crate::http2::{Http2, StreamEvent};
 use crate::sys::{Interest, Poller, Readiness, Waker, start_connect};
@@ -45,6 +46,8 @@ pub struct Config {
 enum Command {
     /// Send a request.
     Start(Box<Job>),
+    /// Answer a request without sending it.
+    Answer(Box<Job>, Box<crate::Head>),
     /// Send bytes on an upgraded connection.
     Write(u64, Vec<u8>),
     /// Forget a request.
@@ -85,6 +88,8 @@ impl Shared {
 pub struct Client {
     /// What the network thread sees too.
     shared: Arc<Shared>,
+    /// The hosts that asked to be reached only with encryption.
+    hosts: Arc<Mutex<Hosts>>,
 }
 
 /// A request in progress.
@@ -143,27 +148,50 @@ impl Client {
             .stack_size(512 * 1024)
             .spawn(move || driver.run())
             .expect("a process can have one more thread");
-        Client { shared }
+        Client {
+            shared,
+            hosts: Arc::default(),
+        }
     }
 
     /// Sends a request. `sink` is called on the network thread and must not
     /// block.
-    pub fn start(&self, mut request: Request, sink: impl FnMut(Event) + Send + 'static) -> Handle {
+    pub fn start(
+        &self,
+        mut request: Request,
+        mut sink: impl FnMut(Event) + Send + 'static,
+    ) -> Handle {
         let id = self.shared.next.fetch_add(1, Ordering::Relaxed);
+        let known = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
+        let upgrade = known.upgrade(&request.url);
+        drop(known);
         let key = Key::new(&request);
         if key.login.is_some() {
             request.headers.remove("proxy-authorization");
         }
-        self.shared.send(Command::Start(Box::new(Job {
+        let hosts = Arc::clone(&self.hosts);
+        let asked =
+            (request.url.scheme() == "https" && !request.insecure).then(|| request.url.clone());
+        let job = Box::new(Job {
             id,
             key,
             request,
-            sink: Box::new(sink),
+            sink: Box::new(move |event| {
+                if let (Some(url), Event::Head(head)) = (&asked, &event) {
+                    let mut known = hosts.lock().unwrap_or_else(PoisonError::into_inner);
+                    known.note(url, head);
+                }
+                sink(event);
+            }),
             queued: Instant::now(),
             sent: None,
             answered: false,
             retried: false,
-        })));
+        });
+        self.shared.send(match upgrade {
+            Some(head) => Command::Answer(job, Box::new(head)),
+            None => Command::Start(job),
+        });
         Handle {
             shared: self.shared.clone(),
             id,
@@ -631,6 +659,7 @@ impl Driver {
     fn command(&mut self, command: Command) {
         match command {
             Command::Start(job) => self.start(job),
+            Command::Answer(job, head) => job.answer(head),
             Command::Cancel(id) => self.cancel(id, None),
             Command::Write(id, bytes) => {
                 let found =

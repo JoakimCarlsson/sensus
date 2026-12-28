@@ -72,6 +72,9 @@ pub struct DocumentInfo {
     pub writing: Cell<u32>,
     /// Whether programs opened it to write it anew.
     pub is_open: Cell<bool>,
+    /// Whether it stands for one that could not be loaded, which tools show at
+    /// an address of its own.
+    pub is_broken: Cell<bool>,
     /// Whether the parser waits for a script.
     pub is_blocked: Cell<bool>,
     /// Whether it was told that everything is parsed.
@@ -226,6 +229,7 @@ impl Web {
             writing: Cell::new(0),
             is_open: Cell::new(false),
             is_blocked: Cell::new(false),
+            is_broken: Cell::new(false),
             is_loaded: Cell::new(false),
             blocking: RefCell::default(),
             soon: RefCell::default(),

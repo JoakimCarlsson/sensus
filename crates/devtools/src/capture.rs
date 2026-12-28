@@ -216,9 +216,10 @@ pub fn screenshot(agent: &Agent, session: &Session, params: &Json) -> Answer {
         scale: scale.min(most),
         base: agent.pretence.borrow().base.unwrap_or([255; 4]),
     };
-    let Some(surface) = web.shoot(document, &shot) else {
+    let Some(mut surface) = web.shoot(document, &shot) else {
         return fail("Unable to capture screenshot");
     };
+    surface.see_as(&agent.pretence.borrow().vision);
     let bitmap = surface.into_bitmap();
     let bytes = match params.get("format").as_str() {
         Some("jpeg") => {

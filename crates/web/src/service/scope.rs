@@ -219,6 +219,9 @@ pub fn check_script(web: &Web, outcome: Outcome) -> Option<Response> {
         refuse(web, "SecurityError", &why);
         return None;
     }
+    if version.registration == 0 {
+        return Some(response);
+    }
     let owner = open(&web.shared.services).owner(version);
     if !owner.is_some_and(|(_, scope)| may_serve(&response, &version.url, &scope)) {
         let why = "The path of the provided scope is not under the max scope allowed. Adjust the scope, move the Service Worker script, or use the Service-Worker-Allowed HTTP header to allow the scope.";
@@ -242,6 +245,11 @@ pub fn evaluated(web: &Web) {
     version
         .handles_fetch
         .store(listens == Some(true), Ordering::Release);
+    if version.registration == 0 {
+        let _ = version.give(News::Install);
+        let _ = version.give(News::Activate);
+        return;
+    }
     open(&web.shared.services).install(version);
 }
 
