@@ -472,7 +472,7 @@ impl Web {
                     classes: Classes::default(),
                     realm: Cell::new(None),
                     started: clock::now(),
-                    origin_time: crate::files::wall_time(),
+                    origin_time: (clock::date().as_micros() / 5) as f64 / 200.0,
                     window,
                     worker,
                     origin: RefCell::default(),
