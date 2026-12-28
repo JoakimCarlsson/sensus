@@ -87,6 +87,15 @@ impl Web {
             "" => Some(own.url.borrow().clone()),
             text => self.resolve_url(document, text),
         };
+        if self.is_without_scripts(document) {
+            let message = format!(
+                "Refused to execute the redirect specified via '<meta http-equiv='refresh' \
+                 content='{content}'>'. The document is sandboxed, and the 'allow-scripts' \
+                 keyword is not set."
+            );
+            self.report_to_console(document, "security", &message);
+            return;
+        }
         let Some(url) = url.filter(|url| url.scheme() != "javascript") else {
             return;
         };

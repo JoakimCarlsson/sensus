@@ -1793,6 +1793,7 @@ impl Styles {
             (own, inner, matcher.nameless()),
             (scopes.get(&outer), base, matcher),
         ];
+        let was_inside = self.is_inside.replace(true);
         for (rules, base, matcher) in sources {
             let Some(rules) = rules else {
                 continue;
@@ -1825,6 +1826,7 @@ impl Styles {
                 }
             }
         }
+        self.is_inside.set(was_inside);
         if name != CUE_PART && name != "cue" {
             return;
         }

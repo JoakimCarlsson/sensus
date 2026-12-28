@@ -597,6 +597,22 @@ impl Web {
         if self.bypasses_csp.get() || data::<Twin>(&self.realm().global).is_some() {
             return true;
         }
+        let is_forbidden = self.is_without_scripts(document);
+        if is_forbidden {
+            let url = info(document).map(|own| own.url.borrow().to_string());
+            let message = format!(
+                "Blocked script execution in '{}' because the document's frame is sandboxed and \
+                 the 'allow-scripts' permission is not set.",
+                url.unwrap_or_default()
+            );
+            self.report_to_console(document, "security", &message);
+        }
+        !is_forbidden
+    }
+
+    /// Reports whether a document is in a sandbox without scripts, where nothing
+    /// happens by itself.
+    pub fn is_without_scripts(&self, document: NodeRef) -> bool {
         let allows = |mut words: std::str::SplitAsciiWhitespace| {
             words.any(|word| word.eq_ignore_ascii_case("allow-scripts"))
         };
@@ -614,16 +630,7 @@ impl Web {
             is_framed_out |= words.is_some_and(|words| !allows(words.split_ascii_whitespace()));
             global = self.parent_of(at);
         }
-        if is_forbidden || is_framed_out {
-            let url = info(document).map(|own| own.url.borrow().to_string());
-            let message = format!(
-                "Blocked script execution in '{}' because the document's frame is sandboxed and \
-                 the 'allow-scripts' permission is not set.",
-                url.unwrap_or_default()
-            );
-            self.report_to_console(document, "security", &message);
-        }
-        !(is_forbidden || is_framed_out)
+        is_forbidden || is_framed_out
     }
 
     /// Tells the console of a document something the browser found.
