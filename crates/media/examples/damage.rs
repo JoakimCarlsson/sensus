@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
-use media::{Kind, Movie, Next, Packet, Parser};
+use media::playlist::{self, Playlist};
+use media::{Kind, Movie, Next, Packet, Parser, decrypt};
 
 /// How many bytes are in use.
 static USED: AtomicUsize = AtomicUsize::new(0);
@@ -196,8 +197,16 @@ fn asked(name: &str, bytes: &[u8], whole: &[Vec<Mark>], dice: &mut Dice, is_soun
 
 /// Reads bytes as streams of Media Source of all kinds.
 fn streams(bytes: &[u8], dice: &mut Dice) {
-    for kind in ["video/mp4", "video/webm", "audio/mpeg", "audio/aac"] {
-        let Some(mut parser) = Parser::new(&Kind::new(kind)) else {
+    let names = [
+        "video/mp4",
+        "video/webm",
+        "audio/mpeg",
+        "audio/aac",
+        "video/mp2t",
+    ];
+    let all = names.into_iter().map(Kind::new).chain(Kind::of_part(bytes));
+    for kind in all {
+        let Some(mut parser) = Parser::new(&kind) else {
             continue;
         };
         let mut out = Vec::new();
@@ -206,10 +215,29 @@ fn streams(bytes: &[u8], dice: &mut Dice) {
             let (piece, more) = rest.split_at((1 + dice.below(100_000)).min(rest.len()));
             rest = more;
             if parser.append(piece, &mut out).is_err() || dice.below(20) == 0 {
+                parser.flush(&mut out);
                 parser.reset();
             }
             out.clear();
         }
+    }
+}
+
+/// Reads bytes as a playlist and chooses from it, and as something encrypted.
+fn lists(bytes: &[u8]) {
+    match playlist::read(&String::from_utf8_lossy(bytes), None) {
+        Ok(Playlist::Choice(choice)) => {
+            for own in choice.playable() {
+                let _ = choice.sound(own, Some("x"));
+            }
+        }
+        Ok(Playlist::Parts(parts)) => {
+            let _ = parts.duration();
+        }
+        Err(_) => {}
+    }
+    if let Some((key, data)) = bytes.split_at_checked(16) {
+        let _ = decrypt(key, [0; 16], &data[..data.len().min(4096) & !15]);
     }
 }
 
@@ -278,6 +306,7 @@ fn main() {
             let _ = grown(&broken, &mut dice, 50_000);
             asked(&name, &broken, &marks, &mut dice, false);
             streams(&broken, &mut dice);
+            lists(&broken);
             let used = MOST.load(Relaxed) - before;
             let time = start.elapsed().as_millis();
             slowest = slowest.max(time);

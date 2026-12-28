@@ -4,6 +4,7 @@
 
 use super::spans::{Spans, micros, seconds};
 use media::{Broken, Codec, Content, Event, Kind, Packet, Parser, Track};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use video::Meaning;
 
@@ -13,6 +14,9 @@ const MOST_SOUND: usize = 12 << 20;
 const MOST_PICTURES: usize = 150 << 20;
 /// How much later than asked for playback may start, in microseconds.
 const FIRST_GAP: i64 = 1_000_000;
+/// How far apart packets of playlists may be and still follow each other, in
+/// microseconds. Where variants change sound and pictures do not end together.
+const PLAYLIST_GAP: i64 = 250_000;
 
 /// Returns what samples mean whose colours, light and matrix have one number.
 pub const fn same_colors(number: u8) -> Meaning {
@@ -77,6 +81,9 @@ struct Held {
     /// How much of its start is left out, in microseconds, after which its time
     /// is.
     early: i64,
+    /// When the packets begin that were appended together with it, if it is the
+    /// first of its track among them.
+    from: Option<i64>,
 }
 
 impl Held {
@@ -109,6 +116,8 @@ struct Lane {
     group: i64,
     /// The longest packet.
     longest: i64,
+    /// How far apart packets may be at least and still follow each other.
+    least_gap: i64,
     /// The packets by their place.
     held: Vec<Held>,
     /// How many bytes they have.
@@ -117,7 +126,7 @@ struct Lane {
 
 impl Lane {
     /// Starts one without packets.
-    fn new(track: Track) -> Lane {
+    fn new(track: Track, least_gap: i64) -> Lane {
         Lane {
             side: Side::of(&track),
             id: track.id,
@@ -127,6 +136,7 @@ impl Lane {
             needs_key: true,
             group: 0,
             longest: 0,
+            least_gap,
             held: Vec::new(),
             bytes: 0,
         }
@@ -139,7 +149,7 @@ impl Lane {
 
     /// Returns how far apart packets may be and still follow each other.
     fn gap(&self) -> i64 {
-        2 * self.longest
+        self.least_gap.max(2 * self.longest)
     }
 
     /// Returns the groups of packets: which ones they are, when the first is
@@ -153,7 +163,8 @@ impl Lane {
             let from = at;
             at += count;
             let own = &self.held[from..at];
-            let start = own.iter().map(|own| own.packet.time).min()?;
+            let begun = own.iter().filter_map(|own| own.from);
+            let start = own.iter().map(|own| own.packet.time).chain(begun).min()?;
             let end = own.iter().map(Held::end).max()?;
             Some((from..at, start, end))
         })
@@ -209,8 +220,9 @@ impl Lane {
         has_cut
     }
 
-    /// Puts a packet at its place, of whose start a time was left out.
-    fn put(&mut self, packet: Packet, early: i64) {
+    /// Puts a packet at its place, of whose start a time was left out. `from` is when
+    /// those begin that were appended together, if it is the first.
+    fn put(&mut self, packet: Packet, early: i64, from: Option<i64>) {
         if packet.is_key {
             self.group = packet.time;
         }
@@ -220,6 +232,7 @@ impl Lane {
             track: Arc::clone(&self.track),
             packet,
             early,
+            from,
         };
         self.bytes += own.packet.bytes().len();
         let place = own.place();
@@ -312,6 +325,8 @@ pub struct Part {
     pub group_start: Option<i64>,
     /// When the packets appended last end.
     group_end: i64,
+    /// When the first packet is played of those that follow each other now.
+    begun: Option<i64>,
 }
 
 impl Part {
@@ -331,6 +346,7 @@ impl Part {
             window: (0.0, f64::INFINITY),
             group_start: None,
             group_end: 0,
+            begun: None,
         })
     }
 
@@ -368,12 +384,52 @@ impl Part {
         !self.lanes.is_empty()
     }
 
+    /// Forgets where the last packets were, as the next ones belong elsewhere.
+    fn part(&mut self) {
+        self.lanes.iter_mut().for_each(Lane::part);
+        self.begun = None;
+    }
+
     /// Forgets what was appended in part.
     pub fn reset(&mut self) {
         self.parser.reset();
-        self.lanes.iter_mut().for_each(Lane::part);
+        self.part();
         if self.is_sequence {
             self.group_start = Some(self.group_end);
+        }
+    }
+
+    /// Reports whether something of a type can be appended without a change.
+    pub fn is_of(&self, kind: &Kind) -> bool {
+        self.kind == *kind
+    }
+
+    /// Reports whether transport streams are appended.
+    pub fn is_transport(&self) -> bool {
+        self.kind.is_transport()
+    }
+
+    /// Forgets all packets, and what was appended in part.
+    pub fn clear(&mut self) {
+        self.reset();
+        for lane in &mut self.lanes {
+            lane.held.clear();
+            lane.bytes = 0;
+        }
+    }
+
+    /// Lets the next packet be played at a time.
+    pub fn go_on_at(&mut self, time: i64) {
+        self.part();
+        (self.group_start, self.group_end) = (Some(time), time);
+    }
+
+    /// Forgets the packets that were played before a time.
+    pub fn forget_before(&mut self, time: i64) {
+        for lane in &mut self.lanes {
+            if lane.held.first().is_some_and(|first| first.end() < time) {
+                lane.evict(time, i64::MAX, usize::MAX);
+            }
         }
     }
 
@@ -387,12 +443,13 @@ impl Part {
     /// say all about them, whatever the size of its pictures.
     fn assume_colors(&self, track: &mut Track) {
         let is_mp4 = self.kind.is_mp4();
-        let is_guessed = is_mp4 || track.codec == Codec::Vp8;
+        let is_usual = is_mp4 || track.codec == Codec::H264;
+        let is_guessed = is_usual || track.codec == Codec::Vp8;
         if let Content::Video { meaning, .. } = &mut track.content
             && [meaning.primaries, meaning.transfer, meaning.matrix].contains(&2)
             && is_guessed
         {
-            *meaning = same_colors(if is_mp4 { 1 } else { 6 });
+            *meaning = same_colors(if is_usual { 1 } else { 6 });
         }
     }
 
@@ -418,7 +475,9 @@ impl Part {
         }
         tracks.iter_mut().for_each(|own| self.assume_colors(own));
         if self.lanes.is_empty() {
-            self.lanes = tracks.into_iter().map(Lane::new).collect();
+            let gap = if self.kind.is_part() { PLAYLIST_GAP } else { 0 };
+            let lanes = tracks.into_iter().map(|own| Lane::new(own, gap));
+            self.lanes = lanes.collect();
             return Ok(true);
         }
         let count = |side: Side| tracks.iter().filter(|own| Side::of(own) == side).count();
@@ -472,7 +531,7 @@ impl Part {
                 true => self.group_start = Some(self.group_end),
                 false => self.group_end = packet.time,
             }
-            self.lanes.iter_mut().for_each(Lane::part);
+            self.part();
         }
         let lane = &mut self.lanes[at];
         let window = (micros(self.window.0), micros(self.window.1));
@@ -486,6 +545,10 @@ impl Part {
             return false;
         }
         lane.needs_key = false;
+        let begun = *self.begun.get_or_insert(packet.time);
+        let is_near = (0..FIRST_GAP).contains(&(packet.time - begun));
+        let is_first = lane.high.is_none() && self.kind.is_part();
+        let begun = (is_first && is_near).then_some(begun);
         lane.longest = lane.longest.max(packet.duration.min(1_000_000));
         let from = match lane.high {
             Some(high) if high <= packet.time => high,
@@ -495,7 +558,7 @@ impl Part {
         let has_cut = from < i64::MAX && lane.cut(from, end.max(from + 1));
         lane.last = Some((packet.order, packet.duration));
         lane.high = Some(lane.high.map_or(end, |high| high.max(end)));
-        lane.put(packet, early);
+        lane.put(packet, early, begun);
         self.group_end = self.group_end.max(end);
         if self.is_timeless {
             self.offset = seconds(end);
@@ -540,6 +603,57 @@ fn meet(mut all: Vec<Spans>, is_ended: bool) -> Spans {
     all.fold(first, |shared, own| shared.shared(&own))
 }
 
+/// The packets of a track that wait, each with how many came before it.
+type Waiting = (u32, VecDeque<(usize, Packet)>);
+
+/// Puts the packets between initialization segments in the order in which they are
+/// decoded, those of each track as they came.
+fn in_order(events: Vec<Event>) -> Vec<Event> {
+    let mut made = Vec::with_capacity(events.len());
+    let mut lanes: Vec<Waiting> = Vec::new();
+    for (at, event) in events.into_iter().enumerate() {
+        match event {
+            Event::Packet(packet) => {
+                let id = packet.track;
+                match lanes.iter_mut().find(|own| own.0 == id) {
+                    Some(lane) => lane.1.push_back((at, packet)),
+                    None => lanes.push((id, VecDeque::from([(at, packet)]))),
+                }
+            }
+            start => {
+                merge(&mut lanes, &mut made);
+                made.push(start);
+            }
+        }
+    }
+    merge(&mut lanes, &mut made);
+    made
+}
+
+/// Takes the packets of tracks, always the one that is decoded first. Of two that
+/// are decoded together Chrome takes that of the later track. Where times jump,
+/// what came first goes first.
+fn merge(lanes: &mut Vec<Waiting>, made: &mut Vec<Event>) {
+    let order = |own: &Waiting| own.1.front().map_or(i64::MAX, |own| own.1.order);
+    let came = |own: &Waiting| own.1.front().map_or(usize::MAX, |own| own.0);
+    loop {
+        lanes.retain(|own| !own.1.is_empty());
+        let first = lanes.iter().map(|own| (came(own), order(own))).min();
+        let next = lanes.iter().map(order).min();
+        let Some((first, next)) = first.zip(next) else {
+            return;
+        };
+        let has_jump = first.1.saturating_sub(next) > FIRST_GAP;
+        let is_next = |own: &&mut Waiting| match has_jump {
+            true => came(own) == first.0,
+            false => order(own) == next,
+        };
+        let lane = lanes.iter_mut().filter(is_next).max_by_key(|own| own.0);
+        let packet = lane.and_then(|own| own.1.pop_front());
+        made.extend(packet.map(|own| Event::Packet(own.1)));
+    }
+}
+
 /// What appending led to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
@@ -564,6 +678,8 @@ pub struct Stock {
     pub edition: u64,
     /// Where the element plays, in microseconds.
     pub playhead: i64,
+    /// How many source buffers there have to be before anything is played.
+    pub least: usize,
 }
 
 impl Stock {
@@ -586,13 +702,40 @@ impl Stock {
     ///
     /// Fails when it is broken.
     pub fn append(&mut self, id: u32, bytes: &[u8]) -> Result<Outcome, Broken> {
+        self.read(id, |parser, events| parser.append(bytes, events))
+    }
+
+    /// Takes what a source buffer held back, as nothing more comes that belongs to
+    /// what was appended.
+    ///
+    /// # Errors
+    ///
+    /// Fails when that is broken.
+    pub fn flush(&mut self, id: u32) -> Result<Outcome, Broken> {
+        self.read(id, |parser, events| {
+            parser.flush(events);
+            Ok(())
+        })
+    }
+
+    /// Follows what the parser of a source buffer finds.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `work` does or tracks are not as they should be.
+    fn read(
+        &mut self,
+        id: u32,
+        work: impl FnOnce(&mut Parser, &mut Vec<Event>) -> Result<(), Broken>,
+    ) -> Result<Outcome, Broken> {
         let mut outcome = Outcome::default();
         let Some(at) = self.parts.iter().position(|part| part.id == id) else {
             return Ok(outcome);
         };
         let mut events = Vec::new();
         let part = &mut self.parts[at];
-        let mut result = part.parser.append(bytes, &mut events);
+        let mut result = work(&mut part.parser, &mut events);
+        let events = in_order(events);
         let has_news = !events.is_empty();
         for event in events {
             let part = &mut self.parts[at];
@@ -683,7 +826,8 @@ impl Stock {
 
     /// Reports whether the tracks of all source buffers are known.
     pub fn is_ready(&self) -> bool {
-        !self.parts.is_empty() && self.parts.iter().all(Part::is_ready)
+        let is_whole = !self.parts.is_empty() && self.parts.len() >= self.least;
+        is_whole && self.parts.iter().all(Part::is_ready)
     }
 
     /// Reports whether all was appended.
@@ -784,7 +928,8 @@ impl Stock {
                 false => Step::Missing,
             };
         };
-        let is_near = own.packet.time <= spot.until + lane.gap();
+        let begins = own.from.unwrap_or(own.packet.time);
+        let is_near = begins <= spot.until + lane.gap();
         if own.group != spot.last.0 && !is_near {
             return Step::Missing;
         }

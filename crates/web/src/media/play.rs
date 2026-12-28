@@ -182,7 +182,7 @@ impl Web {
 
     /// Returns the ready state for what follows the position.
     fn readiness(&self, node: NodeRef, media: &Media, ahead: Option<f64>) -> u16 {
-        let is_stock = media.link.borrow().is_some();
+        let is_stock = media.link.borrow().is_some() || media.is_show();
         let Some(ahead) = ahead else {
             return match media.ready.get() >= HAVE_CURRENT_DATA && !media.seeking.get() {
                 true => HAVE_CURRENT_DATA,
@@ -595,6 +595,7 @@ impl Web {
             if media.since.get().is_some() {
                 self.trim_supply(&media);
                 self.follow_reel(node);
+                self.drive_show(node);
             }
             if media.since.get().is_some() {
                 self.schedule_tick(node);
@@ -648,6 +649,9 @@ impl Web {
         if media.reel().is_none() && media.object.get().is_object() {
             return;
         }
+        if media.is_live_show() {
+            return;
+        }
         media.stop_clock();
         media.hush();
         let to = match media.length() {
@@ -688,6 +692,8 @@ impl Web {
         if was_ready && is_playing {
             self.media_event(node, "waiting");
         }
+        self.seek_show(node);
+        self.drive_show(node);
         if !is_loop {
             node.touch();
         }
@@ -711,6 +717,7 @@ impl Web {
         if !media.paused.get() {
             media.paused.set(true);
             self.update_clock(node);
+            self.pause_show(node);
             let waits = self.take_plays(node);
             self.queue_plays(node, &["timeupdate", "pause"], waits, Some(PAUSED));
         }
@@ -744,6 +751,7 @@ impl Web {
             media.has_poster.set(false);
             self.time_marches(node, false);
             self.media_event(node, "play");
+            self.resume_show(node);
             if media.ready.get() < HAVE_FUTURE_DATA {
                 self.media_event(node, "waiting");
             } else {
@@ -755,6 +763,7 @@ impl Web {
             self.queue_plays(node, &[], waits, None);
         }
         media.can_autoplay.set(false);
+        self.drive_show(node);
         self.update_clock(node);
         promise
     }

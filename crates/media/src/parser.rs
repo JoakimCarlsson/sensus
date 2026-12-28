@@ -6,6 +6,7 @@ use crate::file::{File, Stop};
 use crate::mp4::Mp4;
 use crate::mpeg::Frames;
 use crate::scan::{Entry, Found, Scan};
+use crate::transport::Transport;
 use crate::types::{Container, Kind};
 use crate::webm::Webm;
 use crate::{Broken, Codec, Packet, Track};
@@ -49,9 +50,11 @@ impl Parser {
     pub fn new(kind: &Kind) -> Option<Parser> {
         let scan: Box<dyn Scan> = match kind.container? {
             Container::Webm => Box::new(Webm::new(true)),
+            Container::Mp4 if kind.is_part => Box::new(Mp4::part()),
             Container::Mp4 => Box::new(Mp4::new(true)),
             Container::Mpeg => Box::new(Frames::source(Codec::Mp3)),
             Container::Adts => Box::new(Frames::source(Codec::Aac)),
+            Container::Transport => Box::new(Transport::new(kind.codecs().collect())),
             _ => return None,
         };
         Some(Parser {
@@ -79,29 +82,52 @@ impl Parser {
             self.file.add(self.end, Arc::from(bytes));
             self.end += bytes.len() as u64;
         }
+        let result = self.read(out);
+        self.broken = result.err();
+        self.forget();
+        result
+    }
+
+    /// Gives out what was held back until more is known, as nothing more comes
+    /// that belongs to it.
+    pub fn flush(&mut self, out: &mut Vec<Event>) {
+        if self.broken.is_none() {
+            self.scan.finish(&self.file, &mut self.found);
+            self.broken = self.read(out).err();
+        }
+    }
+
+    /// Reads as much as there is.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the stream is broken.
+    fn read(&mut self, out: &mut Vec<Event>) -> Result<(), Broken> {
         let result = loop {
+            self.announce(out);
             if let Err(broken) = self.give(out) {
                 break Err(broken);
             }
-            let step = self.scan.step(&self.file, &mut self.found);
-            match step {
+            match self.scan.step(&self.file, &mut self.found) {
                 Ok(()) => {}
                 Err(Stop::Broken(broken)) => break Err(broken),
                 Err(_) => break Ok(()),
             }
-            if let Some(header) = self.found.header.take() {
-                self.tracks = header.tracks.iter().map(|track| track.id).collect();
-                self.given = vec![0; header.tracks.len()];
-                out.push(Event::Start {
-                    tracks: header.tracks,
-                    duration: header.duration,
-                });
-            }
         };
-        let result = result.and_then(|()| self.give(out));
-        self.broken = result.err();
-        self.forget();
-        result
+        self.announce(out);
+        result.and_then(|()| self.give(out))
+    }
+
+    /// Follows tracks that were found, to which the packets that follow belong.
+    fn announce(&mut self, out: &mut Vec<Event>) {
+        if let Some(header) = self.found.header.take() {
+            self.tracks = header.tracks.iter().map(|track| track.id).collect();
+            self.given = vec![0; header.tracks.len()];
+            out.push(Event::Start {
+                tracks: header.tracks,
+                duration: header.duration,
+            });
+        }
     }
 
     /// Forgets a segment that is half read, as `abort` does. The next bytes

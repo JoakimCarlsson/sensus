@@ -241,6 +241,7 @@ impl Stream {
             });
             if packet.parts.len() > 1 {
                 let extra = Extra {
+                    bytes: None,
                     parts: packet.parts,
                     alpha: None,
                 };

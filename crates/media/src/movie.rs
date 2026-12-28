@@ -11,7 +11,7 @@ use crate::ogg::Ogg;
 use crate::scan::{Entry, Found, Header, Scan};
 use crate::wave::{self, Wave};
 use crate::webm::Webm;
-use crate::{Broken, Packet, Track, size};
+use crate::{Broken, Packet, Track, size, transport};
 
 /// A part of the file that is read from its front to its back.
 struct Run {
@@ -513,6 +513,15 @@ impl Movie {
                     let size = bytes[6..10].iter();
                     let size = size.fold(0, |sum, byte| sum << 7 | u64::from(byte & 0x7f));
                     at += 10 + size;
+                }
+                Ok(bytes) if bytes.first() == Some(&0x47) || bytes.get(4) == Some(&0x47) => {
+                    break match self.file.read_most(at, transport::START) {
+                        Ok(bytes) if transport::is_start(&bytes) => {
+                            return Err(Broken("Transport streams are not files"));
+                        }
+                        Err(Stop::Needs(_)) => return Ok(None),
+                        _ => bytes,
+                    };
                 }
                 Ok(bytes) => break bytes,
                 Err(Stop::Needs(_)) => return Ok(None),

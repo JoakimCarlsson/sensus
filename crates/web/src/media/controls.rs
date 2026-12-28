@@ -1527,6 +1527,7 @@ impl Web {
         let is_file = media.url.borrow().starts_with("http");
         is_file
             && media.link.borrow().is_none()
+            && !media.is_show()
             && media.length().is_finite()
             && !has_word(node, "controlslist", "nodownload")
     }

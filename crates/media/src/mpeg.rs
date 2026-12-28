@@ -7,7 +7,7 @@ use crate::{Broken, Codec, Content, Track};
 
 /// The header of a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Frame {
+pub enum Frame {
     /// MPEG audio.
     Mpeg(Mpeg),
     /// AAC.
@@ -19,7 +19,7 @@ impl Frame {
     const HEAD: u64 = 7;
 
     /// Reads a header of a codec, or of any.
-    fn read(bytes: &[u8], wanted: Option<Codec>) -> Option<Frame> {
+    pub fn read(bytes: &[u8], wanted: Option<Codec>) -> Option<Frame> {
         let mpeg = || Mpeg::read(bytes).map(Frame::Mpeg);
         let adts = || Adts::read(bytes).map(Frame::Adts);
         match wanted {
@@ -31,7 +31,7 @@ impl Frame {
 
     /// Returns how many bytes the frame has, and how many of them its packet
     /// leaves out at the start.
-    fn size(&self) -> (u32, u32) {
+    pub fn size(&self) -> (u32, u32) {
         match self {
             Frame::Mpeg(own) => (own.size, 0),
             Frame::Adts(own) => (own.size, own.head),
@@ -39,7 +39,7 @@ impl Frame {
     }
 
     /// Returns the samples it holds, samples in a second and channels.
-    fn sound(&self) -> (u32, u32, u16) {
+    pub fn sound(&self) -> (u32, u32, u16) {
         match self {
             Frame::Mpeg(own) => (own.samples, own.rate, own.channels),
             Frame::Adts(own) => (own.samples, own.rate, own.channels),
@@ -56,7 +56,7 @@ impl Frame {
     }
 
     /// Returns the track that starts with this frame.
-    fn track(&self, skip: u32) -> Track {
+    pub fn track(&self, skip: u32) -> Track {
         let (_, rate, channels) = self.sound();
         let (codec, setup) = match self {
             Frame::Mpeg(_) => (Codec::Mp3, Vec::new()),

@@ -489,6 +489,12 @@ fn add_buffer(web: &Web, this: Obj, args: &[Value]) -> Result {
         return Err(web.fail(ErrorKind::Type, message));
     }
     let kind = Kind::new(&text);
+    if kind.is_source() && !kind.is_buffer() {
+        let essence = text.split(';').next().unwrap_or_default().trim();
+        let message =
+            format!("The type provided ('{essence}') is not supported for SourceBuffer creation.");
+        return Err(web.fail_dom("NotSupportedError", &message));
+    }
     let part = kind.is_source().then(|| Part::new(web.next_number(), kind));
     let Some(part) = part.flatten() else {
         let message = format!("The type provided ('{text}') is unsupported.");
@@ -673,11 +679,22 @@ fn abort(web: &Web, this: Obj, _: &[Value]) -> Result {
         return Err(fail_state(web, message));
     }
     stop_update(web, this);
+    finish_streams(own);
     with_part(own, |part| {
         part.reset();
         part.window = (0.0, f64::INFINITY);
     });
     Ok(Value::UNDEFINED)
+}
+
+/// Takes what the parser of a transport stream held back, as Chrome does before it
+/// forgets what was appended in part.
+fn finish_streams(own: &Buffer) {
+    own.link.stock(|stock| {
+        if stock.part(own.id).is_some_and(|part| part.is_transport()) {
+            let _ = stock.flush(own.id);
+        }
+    });
 }
 
 /// Lets something of another type be appended.
@@ -694,6 +711,7 @@ fn change_type(web: &Web, this: Obj, args: &[Value]) -> Result {
         return Err(web.fail_dom("NotSupportedError", &message));
     }
     reopen(web, own);
+    finish_streams(own);
     with_part(own, |part| {
         part.reset();
         part.change(kind);

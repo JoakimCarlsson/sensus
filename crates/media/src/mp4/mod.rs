@@ -36,6 +36,9 @@ struct Part {
 pub struct Mp4 {
     /// Whether it is a stream of Media Source, for which other rules hold.
     is_source: bool,
+    /// Whether edits that start with an empty one do not count, as for Chrome in
+    /// what playlists name.
+    ignores_waits: bool,
     /// Up to where everything was read.
     at: u64,
     /// The tracks, once the `moov` box was read.
@@ -54,11 +57,20 @@ impl Mp4 {
     pub fn new(is_source: bool) -> Mp4 {
         Mp4 {
             is_source,
+            ignores_waits: false,
             at: 0,
             parts: None,
             is_fragmented: true,
             spare: SPARE,
             is_open: false,
+        }
+    }
+
+    /// Starts to read what a playlist names.
+    pub fn part() -> Mp4 {
+        Mp4 {
+            ignores_waits: true,
+            ..Mp4::new(true)
         }
     }
 
@@ -100,7 +112,10 @@ impl Mp4 {
                 shift: 0,
                 last: 0,
                 usual: 0,
-                moved: own.moved(moov.scale, self.is_source),
+                moved: match self.ignores_waits && own.has_wait() {
+                    true => 0,
+                    false => own.moved(moov.scale, self.is_source),
+                },
                 own,
                 list,
             });
@@ -456,6 +471,12 @@ fn is_known(name: &Name) -> bool {
         b"meco", b"styp", b"sidx", b"ssix", b"prft", b"uuid", b"emsg",
     ];
     KNOWN.contains(&name)
+}
+
+/// Reports whether bytes start like a part of a stream of Media Source.
+pub fn is_part(bytes: &[u8]) -> bool {
+    let name = bytes.get(4..8).and_then(|name| name.try_into().ok());
+    name.is_some_and(is_known)
 }
 
 /// Reports whether a file starts like one of this format.

@@ -430,6 +430,11 @@ impl Own {
         (edits, start > 0)
     }
 
+    /// Reports whether the first edit is empty.
+    pub fn has_wait(&self) -> bool {
+        self.edits.first().is_some_and(|edit| edit.start < 0)
+    }
+
     /// Returns by how many of its units the edits move the track when it comes
     /// in fragments. `units` is how many units the movie has in a second.
     pub fn moved(&self, units: u32, is_source: bool) -> i64 {

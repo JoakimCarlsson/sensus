@@ -561,6 +561,7 @@ impl Webm {
             time += i64::from(entry.duration);
             if let Some(alpha) = &block.alpha {
                 let extra = Extra {
+                    bytes: None,
                     parts: Vec::new(),
                     alpha: Some(alpha.clone()),
                 };

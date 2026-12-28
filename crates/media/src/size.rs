@@ -6,6 +6,8 @@ use crate::file::Bits;
 
 /// How many of the first bytes of a key frame say how large it is.
 pub const HEAD: usize = 32;
+/// How many bytes of a sequence parameter set are looked at.
+const MOST_SET: usize = 1024;
 
 /// Returns the width and height of a key frame from its first bytes, if they
 /// say it.
@@ -28,7 +30,30 @@ pub fn of_setup(codec: Codec, setup: &[u8]) -> Option<(u32, u32)> {
         return None;
     }
     let size = usize::from(u16::from_be_bytes([*setup.get(6)?, *setup.get(7)?]));
-    h264(setup.get(8..8 + size)?)
+    Some(h264(setup.get(8..8 + size)?)?.0)
+}
+
+/// Returns the width and height of a key frame of H.264 whose units stand behind
+/// marks, if it says it.
+pub fn of_units(data: &[u8]) -> Option<(u32, u32)> {
+    let mut marks = data.windows(4);
+    let at = marks.position(|own| own[..3] == [0, 0, 1] && own[3] & 31 == 7)?;
+    let unit = &data[at + 3..];
+    Some(h264(&unit[..unit.len().min(MOST_SET)])?.0)
+}
+
+/// Returns the width and height at which pictures are shown by a sequence
+/// parameter set of H.264.
+pub fn shown(unit: &[u8]) -> Option<(u32, u32)> {
+    let ((width, height), (wide, high)) = h264(unit)?;
+    let scaled = |side: u32, by: u32, over: u32| {
+        let scaled = u64::from(side) * u64::from(by) / u64::from(over);
+        scaled.clamp(1, 1 << 16) as u32
+    };
+    Some(match wide >= high {
+        true => (scaled(width, wide, high), height),
+        false => (width, scaled(height, high, wide)),
+    })
 }
 
 /// Reads the header of a key frame of VP9.
@@ -88,8 +113,41 @@ fn skip_table(bits: &mut Bits, count: usize) -> Option<()> {
     Some(())
 }
 
-/// Reads a sequence parameter set of H.264.
-fn h264(unit: &[u8]) -> Option<(u32, u32)> {
+/// Returns how wide and how high the samples of pictures are by what stands behind
+/// their size.
+fn shape(bits: &mut Bits) -> Option<(u32, u32)> {
+    const KNOWN: [(u32, u32); 17] = [
+        (1, 1),
+        (1, 1),
+        (12, 11),
+        (10, 11),
+        (16, 11),
+        (40, 33),
+        (24, 11),
+        (20, 11),
+        (32, 11),
+        (80, 33),
+        (18, 11),
+        (15, 11),
+        (64, 33),
+        (160, 99),
+        (4, 3),
+        (3, 2),
+        (2, 1),
+    ];
+    if bits.take(2)? != 3 {
+        return None;
+    }
+    let shape = match bits.take(8)? {
+        255 => (bits.take(16)?, bits.take(16)?),
+        known => *KNOWN.get(known as usize)?,
+    };
+    (shape.0 > 0 && shape.1 > 0).then_some(shape)
+}
+
+/// Reads a sequence parameter set of H.264: how large pictures are, and how wide
+/// and high their samples.
+fn h264(unit: &[u8]) -> Option<((u32, u32), (u32, u32))> {
     const RICH: [u32; 13] = [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135];
     let mut plain = Vec::with_capacity(unit.len());
     for (at, byte) in unit.iter().enumerate() {
@@ -154,8 +212,9 @@ fn h264(unit: &[u8]) -> Option<(u32, u32)> {
     let wide = if matches!(kind, 1 | 2) { 2 } else { 1 };
     let high = if kind == 1 { 2 } else { 1 } * if is_whole { 1 } else { 2 };
     let less = |a: u32, b: u32, unit: u32| a.checked_add(b)?.checked_mul(unit);
-    Some((
+    let size = (
         across.checked_sub(less(cut[0], cut[1], wide)?)?,
         down.checked_sub(less(cut[2], cut[3], high)?)?,
-    ))
+    );
+    Some((size, shape(&mut bits).unwrap_or((1, 1))))
 }

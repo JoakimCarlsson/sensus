@@ -1,6 +1,7 @@
 //! Tells which MIME types can be played, as Chrome does on Linux.
 
-use crate::{Codec, Sample};
+use crate::mpeg::Frame;
+use crate::{Codec, Sample, mp4, transport};
 
 /// How sure it is that something can be played.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -49,6 +50,8 @@ pub(crate) enum Container {
     Flac,
     /// A list of other files.
     Playlist,
+    /// MPEG transport streams.
+    Transport,
 }
 
 /// How a codec was written, as far as containers care.
@@ -84,13 +87,16 @@ pub struct Kind {
     is_sound: bool,
     /// The codecs it names. Nothing stands for one that is not known.
     codecs: Vec<Option<Named>>,
+    /// Whether it was found out from a part a playlist names.
+    pub(crate) is_part: bool,
 }
 
 impl Kind {
     /// Reads a MIME type with its parameters.
     pub fn new(mime: &str) -> Kind {
         let (essence, rest) = mime.split_once(';').unwrap_or((mime, ""));
-        let essence = essence.trim().to_ascii_lowercase();
+        let written = essence.trim();
+        let essence = written.to_ascii_lowercase();
         let container = match essence.as_str() {
             "video/webm" | "audio/webm" => Some(Container::Webm),
             "video/x-matroska" | "audio/x-matroska" | "video/matroska" | "audio/matroska" => {
@@ -108,6 +114,7 @@ impl Kind {
             | "application/x-mpegurl"
             | "audio/mpegurl"
             | "audio/x-mpegurl" => Some(Container::Playlist),
+            _ if written == "video/mp2t" => Some(Container::Transport),
             _ => None,
         };
         let codecs = parameter(rest, "codecs").unwrap_or_default();
@@ -119,7 +126,50 @@ impl Kind {
             container,
             is_sound: essence.starts_with("audio/") && container != Some(Container::Playlist),
             codecs,
+            is_part: false,
         }
+    }
+
+    /// Returns the kind of a part of a stream that came by itself, from its first
+    /// bytes, if it is one that can be played in parts.
+    pub fn of_part(bytes: &[u8]) -> Option<Kind> {
+        let mut rest = bytes;
+        while rest.starts_with(b"ID3") {
+            let size = rest.get(6..10)?.iter();
+            let size = size.fold(0, |sum, byte| sum << 7 | usize::from(byte & 0x7f));
+            rest = rest.get(10 + size..)?;
+        }
+        let container = match Frame::read(rest, None) {
+            Some(Frame::Mpeg(_)) => Container::Mpeg,
+            Some(Frame::Adts(_)) => Container::Adts,
+            None if mp4::is_part(bytes) => Container::Mp4,
+            None if (0..188).any(|at| bytes.get(at..).is_some_and(transport::is_part)) => {
+                Container::Transport
+            }
+            None => return None,
+        };
+        Some(Kind {
+            container: Some(container),
+            is_sound: false,
+            codecs: Vec::new(),
+            is_part: true,
+        })
+    }
+
+    /// Reports whether it is MPEG audio without a container, which Chrome does not
+    /// play from playlists.
+    pub fn is_mpeg(&self) -> bool {
+        self.container == Some(Container::Mpeg)
+    }
+
+    /// Reports whether it is that of a part a playlist names.
+    pub fn is_part(&self) -> bool {
+        self.is_part
+    }
+
+    /// Reports whether it is a transport stream.
+    pub fn is_transport(&self) -> bool {
+        self.container == Some(Container::Transport)
     }
 
     /// Returns the codecs it names, without those that are not known.
@@ -129,7 +179,8 @@ impl Kind {
 
     /// Returns what `canPlayType` answers.
     pub fn answer(&self) -> Answer {
-        let Some(container) = self.container else {
+        let playable = self.container.filter(|own| *own != Container::Transport);
+        let Some(container) = playable else {
             return Answer::No;
         };
         let codecs = self.codecs.iter().map(|named| {
@@ -149,6 +200,12 @@ impl Kind {
     pub fn is_source(&self) -> bool {
         match self.container {
             Some(Container::Mpeg | Container::Adts) => self.codecs.is_empty(),
+            Some(Container::Transport) => self.codecs.iter().all(|named| {
+                named.is_some_and(|named| {
+                    let is_said = named.is_source || named.answer == Answer::Probably;
+                    is_said && self.holds(Container::Transport, &named)
+                })
+            }),
             Some(container @ (Container::Webm | Container::Mp4)) => {
                 !self.codecs.is_empty()
                     && self.codecs.iter().all(|named| {
@@ -159,11 +216,19 @@ impl Kind {
         }
     }
 
+    /// Reports whether a source buffer can be made of it, if [`Kind::is_source`].
+    /// Transport streams need codecs for that.
+    pub fn is_buffer(&self) -> bool {
+        let is_made = |named: &Named| named.is_source || named.codec == Codec::Mp3;
+        self.container != Some(Container::Transport)
+            || (!self.codecs.is_empty() && self.codecs.iter().flatten().all(is_made))
+    }
+
     /// Reports whether a source buffer can be changed to it, for which codecs
     /// need not be named.
     pub fn is_change(&self) -> bool {
         let is_known = matches!(self.container, Some(Container::Webm | Container::Mp4));
-        self.is_source() || (is_known && self.codecs.is_empty())
+        (self.is_source() && self.is_buffer()) || (is_known && self.codecs.is_empty())
     }
 
     /// Reports whether Media Source makes up the times of what it holds, as it
@@ -198,8 +263,50 @@ impl Kind {
             Container::Wave => matches!(codec, Pcm(_)),
             Container::Mpeg => codec == Mp3,
             Container::Playlist => named.form == Form::Usual && matches!(codec, H264 | Aac | Mp3),
+            Container::Transport => matches!(codec, H264 | Aac | Mp3),
             Container::OtherMpeg | Container::Adts | Container::Flac => false,
         }
+    }
+}
+
+/// What can be played of something that names its codecs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Mix {
+    /// Whether it has pictures.
+    pub has_pictures: bool,
+    /// Whether it has sound.
+    pub has_sound: bool,
+}
+
+impl Mix {
+    /// Both.
+    pub const ALL: Mix = Mix {
+        has_pictures: true,
+        has_sound: true,
+    };
+    /// Only sound.
+    pub const SOUND: Mix = Mix {
+        has_pictures: false,
+        has_sound: true,
+    };
+
+    /// Reads a list of codecs. Nothing can be played if one of them is known not
+    /// to be, but names of other things do not matter.
+    pub fn of(codecs: &str) -> Mix {
+        const OTHERS: [&str; 20] = [
+            "hvc1", "hev1", "dvh1", "dvhe", "dva1", "dvav", "avc1", "avc3", "vp08", "vp09", "av01",
+            "vvc1", "vvi1", "mp4v", "ac-3", "ec-3", "ac-4", "mp4a", "dtsc", "alac",
+        ];
+        let mut mix = Mix::default();
+        for name in codecs.split(',').map(str::trim) {
+            match named(name).map(|own| own.codec) {
+                Some(Codec::Av1 | Codec::Vp9 | Codec::Vp8 | Codec::H264) => mix.has_pictures = true,
+                Some(_) => mix.has_sound = true,
+                None if OTHERS.iter().any(|own| name.starts_with(own)) => return Mix::default(),
+                None => {}
+            }
+        }
+        mix
     }
 }
 

@@ -12,6 +12,7 @@ pub mod inset;
 mod load;
 mod members;
 pub mod play;
+mod playlist;
 mod projector;
 mod reel;
 pub mod remote;
@@ -35,6 +36,7 @@ use load::Supply;
 use media::Kind;
 pub use members::CLASSES;
 use paint::Surface;
+use playlist::Show;
 use projector::{Picture, Projector};
 use reel::{Reel, Scout};
 use source::Link;
@@ -100,6 +102,8 @@ pub struct Media {
     ticket: Cell<u32>,
     /// How the chosen file is loaded.
     supply: RefCell<Option<Supply>>,
+    /// How the parts of a playlist are loaded, if it plays one.
+    show: RefCell<Option<Rc<Show>>>,
     /// The `source` elements that were looked at.
     tried: RefCell<Vec<NodeRef>>,
     /// Whether another `source` element is waited for.
@@ -267,6 +271,7 @@ impl Media {
             holds: Cell::new(None),
             ticket: Cell::new(0),
             supply: RefCell::new(None),
+            show: RefCell::new(None),
             tried: RefCell::default(),
             is_waiting: Cell::new(false),
             reel: RefCell::new(None),
@@ -353,6 +358,16 @@ impl Media {
     /// Returns what is played.
     fn reel(&self) -> Option<Arc<Reel>> {
         self.reel.borrow().clone()
+    }
+
+    /// Reports whether it plays a playlist.
+    fn is_show(&self) -> bool {
+        self.show.borrow().is_some()
+    }
+
+    /// Reports whether it plays a playlist to which more is added.
+    fn is_live_show(&self) -> bool {
+        self.show.borrow().as_ref().is_some_and(|own| own.is_live())
     }
 
     /// Returns the duration in seconds, or NaN.

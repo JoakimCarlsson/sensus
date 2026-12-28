@@ -1,10 +1,14 @@
 //! Reads containers of sound and moving pictures: MP4, WebM, Ogg, WAVE, FLAC,
-//! MP3 and ADTS, whole or piece by piece, and finds the decoders for them.
+//! MP3, ADTS and MPEG transport streams, whole or piece by piece, and finds the
+//! decoders for them.
 //!
 //! - [`Movie`] reads a file for a media element, also while it still grows.
 //! - [`Parser`] reads the byte streams of Media Source.
 //! - [`Kind`] tells which MIME types can be played.
+//! - [`playlist`] reads the lists of HTTP Live Streaming, and [`decrypt`] what
+//!   they name if it is encrypted.
 
+mod cipher;
 mod codec;
 mod file;
 mod flac;
@@ -14,8 +18,10 @@ mod mpeg;
 mod ogg;
 mod open;
 mod parser;
+pub mod playlist;
 mod scan;
 mod size;
+mod transport;
 mod types;
 mod wave;
 mod webm;
@@ -23,6 +29,7 @@ mod webm;
 use std::ops::Range;
 use std::sync::Arc;
 
+pub use cipher::decrypt;
 pub use codec::adts;
 pub use movie::{Movie, Next, Place, Reach};
 pub use open::{MOST_SAMPLES, open_audio, open_video, sound, trim};
@@ -181,6 +188,9 @@ impl Packet {
     pub fn picture_size(&self, track: &Track) -> Option<(u32, u32)> {
         match &self.setup {
             Some(setup) => size::of_setup(track.codec, setup),
+            None if track.codec == Codec::H264 && track.setup.is_empty() => {
+                self.is_key.then(|| size::of_units(self.bytes()))?
+            }
             None => size::of_key(track.codec, self.bytes()),
         }
     }

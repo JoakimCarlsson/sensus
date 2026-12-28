@@ -40,6 +40,8 @@ impl Entry {
 pub struct Extra {
     /// The parts the packet is made of, if it does not lie in one piece.
     pub parts: Vec<Range<u64>>,
+    /// Its bytes, if they do not lie in the file as they are.
+    pub bytes: Option<Arc<[u8]>>,
     /// Where the picture of how opaque it is lies.
     pub alpha: Option<Range<u64>>,
 }
@@ -79,9 +81,12 @@ impl List {
             .binary_search_by_key(&entry.at, |extra| extra.0)
             .ok()
             .map(|found| &self.extras[found].1);
-        let data = match extra.filter(|extra| !extra.parts.is_empty()) {
-            Some(extra) => join(file, &extra.parts)?,
-            None => file.read(entry.at, u64::from(entry.size))?.0,
+        let data = match extra {
+            Some(Extra {
+                bytes: Some(bytes), ..
+            }) => (bytes.clone(), 0..bytes.len()),
+            Some(extra) if !extra.parts.is_empty() => join(file, &extra.parts)?,
+            _ => file.read(entry.at, u64::from(entry.size))?.0,
         };
         let alpha = match extra.and_then(|extra| extra.alpha.as_ref()) {
             Some(alpha) => Some(file.read(alpha.start, alpha.end - alpha.start)?.0),

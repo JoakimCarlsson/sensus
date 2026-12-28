@@ -345,7 +345,11 @@ impl Media {
             return Vec::new();
         };
         if let Content::Stock(stock) = &*reel.open() {
-            return stock.seekable();
+            let is_unknown = self.is_show() && self.ready.get() == HAVE_NOTHING;
+            return match is_unknown || self.is_live_show() {
+                true => Vec::new(),
+                false => stock.seekable(),
+            };
         }
         if self.ready.get() == HAVE_NOTHING {
             return Vec::new();

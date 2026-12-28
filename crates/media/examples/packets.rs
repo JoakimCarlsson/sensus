@@ -76,7 +76,9 @@ fn pieces(kind: &Kind, bytes: &[u8], mut next: impl FnMut() -> usize) -> (Vec<Ev
             return (out, format!("{broken:?}"));
         }
     }
-    (out, format!("inside {}", parser.is_inside()))
+    let is_inside = parser.is_inside();
+    parser.flush(&mut out);
+    (out, format!("inside {is_inside}"))
 }
 
 /// Shows a file as Media Source sees it.
@@ -85,6 +87,7 @@ fn source(name: &str, bytes: &[u8], is_long: bool) {
         Some("mp3") => "audio/mpeg",
         Some("aac" | "adts") => "audio/aac",
         Some("webm" | "mkv") => "video/webm",
+        Some("ts") => "video/mp2t",
         _ => "video/mp4",
     });
     let (events, result) = pieces(&kind, bytes, || bytes.len());

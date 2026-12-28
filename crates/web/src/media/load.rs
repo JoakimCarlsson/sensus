@@ -1,6 +1,7 @@
 //! How an element chooses what to play, and how files are loaded: from where it
 //! is needed, and not much farther ahead than that.
 
+use super::playlist;
 use super::projector::Projector;
 use super::reel::{Content, Reel, Scout};
 use super::spans::micros;
@@ -30,6 +31,8 @@ use url::Url;
 
 /// What is said about a file of no known kind.
 const BAD_FORMAT: &str = "MEDIA_ELEMENT_ERROR: Format error";
+/// What is said about an address the policies of the document forbid.
+const BAD_ADDRESS: &str = "MEDIA_ELEMENT_ERROR: Media load rejected by URL safety check";
 /// What is said about a file that cannot be read.
 const BAD_FILE: &str =
     "PipelineStatus::DEMUXER_ERROR_COULD_NOT_OPEN: FFmpegDemuxer: open context failed";
@@ -60,11 +63,11 @@ const MOST_TRIES: u32 = 3;
 /// How a file is loaded.
 pub struct Supply {
     /// Its address.
-    url: Url,
+    pub url: Url,
     /// The `source` element it comes from.
     pub source: Option<NodeRef>,
     /// The number of the request under way, or 0.
-    flow: Cell<u32>,
+    pub flow: Cell<u32>,
     /// Where the next bytes belong.
     at: Cell<u64>,
     /// How many bytes it has, if that is known.
@@ -124,7 +127,7 @@ impl Supply {
 
 /// Reads the first byte, the one behind the last and the length of a file from a
 /// `Content-Range` header.
-fn read_range(text: &str) -> Option<(u64, u64, Option<u64>)> {
+pub(super) fn read_range(text: &str) -> Option<(u64, u64, Option<u64>)> {
     let (range, length) = text.trim().strip_prefix("bytes")?.trim().split_once('/')?;
     let (start, last) = range.split_once('-')?;
     let end = last.trim().parse::<u64>().ok()?.checked_add(1)?;
@@ -360,6 +363,8 @@ impl Web {
     pub(super) fn drop_reel(&self, node: NodeRef) {
         let media = self.media(node);
         media.stop_clock();
+        self.stop_show(&media);
+        media.show.take();
         let supply = media.supply.take();
         if let Some(flow) = supply.map(|own| own.flow.get()).filter(|flow| *flow != 0) {
             self.stop_fetch(flow);
@@ -549,11 +554,44 @@ impl Web {
         }
     }
 
+    /// Describes a request for bytes of something an element plays, which may be
+    /// compressed as `coding` says.
+    pub(super) fn media_request(
+        &self,
+        node: NodeRef,
+        url: Url,
+        range: String,
+        coding: &str,
+    ) -> Request {
+        let kind = match node.is_html(name::video) {
+            true => "video",
+            false => "audio",
+        };
+        let shared = attribute(node, name::crossorigin);
+        let request = self.request(node.owner(), url, kind);
+        let mut request: Request = request.shared_with(shared.as_deref());
+        request.own_headers = vec![
+            ("Accept-Encoding".to_owned(), coding.to_owned()),
+            ("Range".to_owned(), range),
+        ];
+        self.guard(&mut request, node.owner(), Some(node));
+        request
+    }
+
     /// Asks for a file from some byte on.
     fn fetch_media(&self, node: NodeRef, at: u64) {
         let media = self.media(node);
         let supply = media.supply.borrow();
         let Some(supply) = &*supply else { return };
+        let range = format!("bytes={at}-");
+        let url = supply.url.clone();
+        let request = self.media_request(node, url.clone(), range, "identity;q=1, *;q=0");
+        if at == 0 && request.refusal.is_some() {
+            return self.media_task(node, |web, node, _| web.refuse_file(node, BAD_ADDRESS));
+        }
+        if at == 0 && url.path().ends_with(".m3u8") {
+            return self.start_show(node, url);
+        }
         let old = supply.flow.take();
         if old != 0 {
             self.stop_fetch(old);
@@ -563,18 +601,6 @@ impl Web {
         supply.came.set(Instant::now());
         supply.told.set(Some(Instant::now()));
         supply.is_stalled.set(false);
-        let kind = match node.is_html(name::video) {
-            true => "video",
-            false => "audio",
-        };
-        let shared = attribute(node, name::crossorigin);
-        let request = self.request(node.owner(), supply.url.clone(), kind);
-        let mut request: Request = request.shared_with(shared.as_deref());
-        let own = |name: &str, value: String| (name.to_owned(), value);
-        request.own_headers = vec![
-            own("Accept-Encoding", "identity;q=1, *;q=0".to_owned()),
-            own("Range", format!("bytes={at}-")),
-        ];
         let ticket = media.ticket.get();
         let held: Vec<AnyGc> = vec![node.erase()];
         let number = std::rc::Rc::new(Cell::new(0));
@@ -624,6 +650,10 @@ impl Web {
                 self.tune_media(node);
             }
             Piece::Data(bytes) => {
+                let at = media.supply.borrow().as_ref().map(|own| own.at.get());
+                if at == Some(0) && playlist::is_start(&bytes) {
+                    return self.become_show(node);
+                }
                 let is_good = {
                     let supply = media.supply.borrow();
                     let Some(supply) = &*supply else { return };
@@ -943,12 +973,22 @@ impl Web {
         media.error.set(Some(error));
         media.code.set(code);
         self.media_event(node, "error");
+        self.stop_show(&media);
         if code == UNSUPPORTED {
-            self.drop_reel(node);
+            match media.ready.get() {
+                HAVE_NOTHING => self.drop_reel(node),
+                _ => {
+                    media.stop_clock();
+                    media.hush();
+                }
+            }
             media.network.set(NO_SOURCE);
             let waits = self.take_plays(node);
             if !waits.is_empty() {
                 self.queue_plays(node, &[], waits, Some(super::play::NO_SUPPORT));
+            }
+            if !media.paused.replace(true) {
+                self.media_event(node, "pause");
             }
         } else {
             if let Some(link) = &*media.link.borrow() {
