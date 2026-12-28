@@ -2,8 +2,8 @@
 //! whole, and what differs is kept as exactly as the quality asks for.
 
 use crate::Bitmap;
-use crate::vp8::{BANDS, DC, HE, LARGE, ORDER, Plane, Steps, TM, VE, spread};
-use crate::vp8_tables::{CHANCES, STEPS, UPDATES};
+use video::vp8::blocks::{self, BANDS, DC, HE, LARGE, ORDER, Steps, TM, VE, spread};
+use video::vp8::tables::{CHANCES, STEPS, UPDATES};
 
 /// The most pixels on a side.
 const MOST_SIDE: u32 = 16383;
@@ -159,11 +159,26 @@ struct Source {
 }
 
 impl Source {
+    /// Makes an empty one.
+    fn new(width: usize, height: usize) -> Source {
+        Source {
+            width,
+            samples: vec![0; width * height],
+        }
+    }
+
+    /// Adds what a small block differs from its prediction.
+    fn add(&mut self, x: usize, y: usize, own: &[i32; 16]) {
+        let at = y * self.width + x;
+        let own = own.map(|value| value as i16);
+        blocks::add(&mut self.samples, self.width, at, &own);
+    }
+
     /// Returns how far a square is from what was predicted.
-    fn distance(&self, plane: &Plane, x: usize, y: usize, size: usize) -> u32 {
+    fn distance(&self, plane: &Source, x: usize, y: usize, size: usize) -> u32 {
         let rows = (0..size).map(|row| {
             let own = &self.samples[(y + row) * self.width + x..][..size];
-            let guess = &plane.samples[plane.at(x, y + row)..][..size];
+            let guess = &plane.samples[(y + row) * plane.width + x..][..size];
             let pairs = own.iter().zip(guess);
             pairs
                 .map(|(own, guess)| u32::from(own.abs_diff(*guess)).pow(2))
@@ -174,11 +189,11 @@ impl Source {
 
     /// Returns the frequencies of what a small block differs from its
     /// prediction.
-    fn difference(&self, plane: &Plane, x: usize, y: usize) -> [i32; 16] {
+    fn difference(&self, plane: &Source, x: usize, y: usize) -> [i32; 16] {
         let mut middle = [0; 16];
         for row in 0..4 {
             let own = &self.samples[(y + row) * self.width + x..][..4];
-            let guess = &plane.samples[plane.at(x, y + row)..][..4];
+            let guess = &plane.samples[(y + row) * plane.width + x..][..4];
             let [a, b, c, d]: [i32; 4] =
                 std::array::from_fn(|at| i32::from(own[at]) - i32::from(guess[at]));
             let (outer, inner) = (a + d, b + c);
@@ -205,10 +220,7 @@ impl Source {
 /// half the size.
 fn split(bitmap: &Bitmap, across: usize, down: usize) -> [Source; 3] {
     let (width, height) = (bitmap.width as usize, bitmap.height as usize);
-    let plane = |size: usize| Source {
-        width: across * size,
-        samples: vec![0; across * down * size * size],
-    };
+    let plane = |size: usize| Source::new(across * size, down * size);
     let [mut bright, mut blue, mut red] = [plane(16), plane(8), plane(8)];
     let mut sums = vec![[0i32; 3]; across * 8];
     for y in 0..down * 16 {
@@ -275,18 +287,18 @@ fn round(own: &mut [i32], first: usize, steps: [i32; 2]) -> [i32; 16] {
 
 /// Predicts a square of some planes in the way that is closest to them all and
 /// returns how.
-fn guess(sources: &[Source], planes: &mut [Plane], (x, y): (usize, usize), size: usize) -> u8 {
+fn guess(sources: &[Source], planes: &mut [Source], (x, y): (usize, usize), size: usize) -> u8 {
     let mut best = (u32::MAX, DC);
     for mode in [DC, TM, VE, HE] {
         let mut far = 0;
         for (source, plane) in sources.iter().zip(&mut *planes) {
-            plane.predict(x, y, size, mode);
+            blocks::predict(&mut plane.samples, plane.width, (x, y), size, mode);
             far += source.distance(plane, x, y, size);
         }
         best = best.min((far, mode));
     }
     for plane in planes {
-        plane.predict(x, y, size, best.1);
+        blocks::predict(&mut plane.samples, plane.width, (x, y), size, best.1);
     }
     best.1
 }
@@ -327,7 +339,7 @@ pub fn write(bitmap: &Bitmap, quality: u8) -> Option<Vec<u8>> {
         (bitmap.height as usize).div_ceil(16),
     );
     let sources = split(bitmap, across, down);
-    let mut planes = [16, 8, 8].map(|size| Plane::new(across * size, down * size));
+    let mut planes = [16, 8, 8].map(|size| Source::new(across * size, down * size));
     let (mut head, mut body) = (Writer::new(), Writer::new());
     write_head(&mut head, base);
     let mut used_above = vec![[0u8; 9]; across];
@@ -368,7 +380,7 @@ pub fn write(bitmap: &Bitmap, quality: u8) -> Option<Vec<u8>> {
                     let before = usize::from(above[up] + used_left[side]);
                     let has = body.block(&CHANCES[2], before, 0, &levels);
                     (above[up], used_left[side]) = (u8::from(has), u8::from(has));
-                    plane.add(plane.at(left, top), &own);
+                    plane.add(left, top, &own);
                 }
             }
         }
@@ -393,7 +405,7 @@ pub fn write(bitmap: &Bitmap, quality: u8) -> Option<Vec<u8>> {
 /// left have coefficients.
 fn write_bright(
     bits: &mut Writer,
-    (source, plane): (&Source, &mut Plane),
+    (source, plane): (&Source, &mut Source),
     (x, y): (usize, usize),
     steps: &Steps,
     (above, left): (&mut [u8; 9], &mut [u8; 9]),
@@ -412,8 +424,9 @@ fn write_bright(
         let has = bits.block(&CHANCES[0], before, 1, &levels);
         (above[column], left[row]) = (u8::from(has), u8::from(has));
     }
-    spread(&means, parts.as_flattened_mut());
-    for (at, own) in parts.iter().enumerate() {
-        plane.add(plane.at(x + at % 4 * 4, y + at / 4 * 4), own);
+    let means = spread(&means.map(|value| value as i16));
+    for (at, (own, mean)) in parts.iter_mut().zip(means).enumerate() {
+        own[0] = mean.into();
+        plane.add(x + at % 4 * 4, y + at / 4 * 4, own);
     }
 }
