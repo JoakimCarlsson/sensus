@@ -83,9 +83,7 @@ fn site_of(url: &Url) -> String {
         scheme => scheme,
     };
     let host = url.hostname();
-    let is_address = host.parse::<std::net::Ipv4Addr>().is_ok();
-    let owned = registrable_domain(&host).filter(|_| !is_address);
-    let domain = owned.unwrap_or(&host);
+    let domain = registrable_domain(&host).unwrap_or(&host);
     format!("{scheme}://{domain}")
 }
 

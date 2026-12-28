@@ -27,6 +27,8 @@ struct Told {
 /// What is followed for clients that ask what was used.
 #[derive(Default)]
 pub struct Coverage {
+    /// The clients that hear of new scripts.
+    debuggers: Rc<RefCell<Vec<Rc<Session>>>>,
     /// The session that enabled `CSS`.
     listener: RefCell<Option<Rc<Session>>>,
     /// The style sheets it was told of; the place of each names it.
@@ -371,11 +373,26 @@ fn address_of(script: &Script) -> &str {
     }
 }
 
+impl Agent {
+    /// Tells a session of no more scripts.
+    pub fn stop_debugging(&self, session: u32) {
+        let mut debuggers = self.coverage.debuggers.borrow_mut();
+        debuggers.retain(|own| own.number != session);
+        if debuggers.is_empty() {
+            self.web().tell_scripts(None);
+        }
+    }
+}
+
 /// Runs a command of the `Debugger` domain.
 pub fn run_debugger(agent: &Agent, session: &Rc<Session>, command: &str, params: &Json) -> Answer {
     match command {
         "enable" => {
-            let session = Rc::clone(session);
+            let debuggers = Rc::clone(&agent.coverage.debuggers);
+            let is_known = |own: &Rc<Session>| Rc::ptr_eq(own, session);
+            if !debuggers.borrow().iter().any(is_known) {
+                debuggers.borrow_mut().push(Rc::clone(session));
+            }
             agent
                 .web()
                 .tell_scripts(Some(Rc::new(move |script: &Script| {
@@ -390,12 +407,14 @@ pub fn run_debugger(agent: &Agent, session: &Rc<Session>, command: &str, params:
                         "hash": "",
                         "scriptLanguage": "JavaScript",
                     };
-                    session.send("Debugger.scriptParsed", parsed);
+                    for session in &*debuggers.borrow() {
+                        session.send("Debugger.scriptParsed", parsed.clone());
+                    }
                 })));
             Ok(object! { "debuggerId": "sensus" })
         }
         "disable" => {
-            agent.web().tell_scripts(None);
+            agent.stop_debugging(session.number);
             Ok(nothing())
         }
         "setSkipAllPauses" => Ok(nothing()),

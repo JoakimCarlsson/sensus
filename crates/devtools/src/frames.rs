@@ -981,10 +981,8 @@ impl Watcher for Eyes {
                 agent.extend(global, place, false);
             }
             if ready == Ready::Complete {
-                let scope = web.scope_of(global).expect("the object is a window");
-                let _ = web.view_of(scope.document());
                 agent.frame(place, |frame| frame.quiet_since = Instant::now());
-                if is_top {
+                if agent.shows_requests(place) {
                     crate::capture::draw_once(agent, global);
                 }
                 agent.emit(place, Topic::Page, "Page.frameStoppedLoading", || {

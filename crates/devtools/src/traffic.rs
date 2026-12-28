@@ -902,6 +902,13 @@ impl Agent {
         }
     }
 
+    /// Reports whether a client could notice which requests a page makes.
+    pub fn shows_requests(&self, place: u32) -> bool {
+        !self.host.splits_frames()
+            || !self.traffic.patterns.borrow().is_empty()
+            || !self.listeners(place, Topic::Network).is_empty()
+    }
+
     /// Notes a part of a body.
     pub fn received(&self, ticket: u32, data: &[u8]) {
         let count = data.len();
@@ -1277,6 +1284,7 @@ impl Agent {
     /// Lets go of everything a session holds.
     pub fn let_go(&self, session: &Session) {
         self.traffic.patterns.borrow_mut().remove(&session.number);
+        self.stop_debugging(session.number);
         let held: Vec<String> = {
             let paused = self.traffic.paused.borrow();
             let own = paused
