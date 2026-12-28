@@ -1,7 +1,13 @@
 //! PNG, also with several frames.
 
-use crate::{Bitmap, Broken, Budget, Frame, MOST_PIXELS, Picture, Pixel, over, wide};
+use crate::{
+    Bitmap, Broken, Budget, Deep, Frame, MOST_DEEP_PIXELS, MOST_PIXELS, Picture, Pixel, Space,
+    over, wide,
+};
+use std::iter::{StepBy, Take};
+use std::slice::IterMut;
 use std::sync::Arc;
+use video::Colours;
 
 /// The first bytes of a file.
 const MARK: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
@@ -16,6 +22,11 @@ const PASSES: [(u32, u32, u32, u32); 7] = [
     (1, 0, 2, 2),
     (0, 1, 1, 2),
 ];
+/// The most bytes a profile may have.
+const MOST_PROFILE: usize = 1 << 22;
+
+/// Where the pixels of a row go.
+type Places<'p, T> = Take<StepBy<IterMut<'p, T>>>;
 
 /// Reads a number of four bytes.
 fn long(data: &[u8], at: usize) -> u32 {
@@ -121,6 +132,22 @@ impl Header {
     /// transparent.
     fn unpack(&self, data: &[u8], width: u32, height: u32) -> Result<Bitmap, Broken> {
         let mut out = Bitmap::new(width, height, [0; 4])?;
+        self.unpack_rows(data, width, height, &mut out.pixels, |row, places| {
+            self.unpack_row(row, places);
+        })?;
+        Ok(out)
+    }
+
+    /// Unpacks the data of a frame and hands over each row with the places its
+    /// pixels go to.
+    fn unpack_rows<T>(
+        &self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        out: &mut [T],
+        fill: impl Fn(&[u8], Places<T>),
+    ) -> Result<(), Broken> {
         let passes: &[(u32, u32, u32, u32)] = if self.is_interlaced {
             &PASSES
         } else {
@@ -159,13 +186,13 @@ impl Header {
                 let row = &mut raw[at + 1..at + 1 + stride];
                 unfilter(filter, row, &before, unit);
                 let to = (pass.1 + y * pass.3) as usize * width as usize + pass.0 as usize;
-                let places = out.pixels[to..].iter_mut().step_by(pass.2 as usize);
-                self.unpack_row(row, places.take(across as usize));
+                let places = out[to..].iter_mut().step_by(pass.2 as usize);
+                fill(row, places.take(across as usize));
                 before.copy_from_slice(row);
                 at += 1 + stride;
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Turns a row into pixels.
@@ -186,6 +213,25 @@ impl Header {
                     *place = self.pixel(row, x);
                 }
             }
+        }
+    }
+
+    /// Turns a row of colours with 16 bits into pixels, given the numbers from
+    /// 0 to 1 that samples stand for.
+    fn unpack_deep_row(&self, row: &[u8], numbers: &[f32], places: Places<[f32; 4]>) {
+        let count = self.samples();
+        for (place, pixel) in places.zip(row.chunks_exact(count * 2)) {
+            let sample = |at: usize| short(pixel, at * 2);
+            let own = [sample(0), sample(1), sample(2)];
+            let alpha = if count == 4 {
+                sample(3)
+            } else if self.clear == Some(own) {
+                0
+            } else {
+                u16::MAX
+            };
+            let [red, green, blue] = own;
+            *place = [red, green, blue, alpha].map(|sample| numbers[usize::from(sample)]);
         }
     }
 }
@@ -256,97 +302,220 @@ struct Place {
     blends: bool,
 }
 
+/// What a file says about its colours.
+#[derive(Default)]
+struct Meaning<'d> {
+    /// The numbers of primaries, transfer, matrix and range.
+    numbers: Option<&'d [u8; 4]>,
+    /// A packed ICC profile.
+    profile: Option<&'d [u8]>,
+    /// Whether they are those of sRGB.
+    is_plain: bool,
+    /// The power that leads from light to numbers, multiplied by 100000.
+    power: Option<u32>,
+    /// The places of white, red, green and blue in the diagram of the CIE.
+    points: Option<&'d [u8]>,
+}
+
+impl Meaning<'_> {
+    /// Unpacks the profile, if it is what counts.
+    fn profile(&self) -> Option<Vec<u8>> {
+        let own = self.profile.filter(|_| self.numbers.is_none())?;
+        let name = own.iter().position(|byte| *byte == 0)?;
+        compress::unzlib(own.get(name + 2..)?, MOST_PROFILE).ok()
+    }
+
+    /// Returns the colours, given the profile, or nothing if they are those of
+    /// sRGB.
+    fn colours<'p>(&self, profile: Option<&'p [u8]>) -> Option<Colours<'p>> {
+        if let Some(&[primaries, transfer, ..]) = self.numbers {
+            return Some(Colours::Numbered(primaries, transfer));
+        }
+        if let Some(profile) = profile {
+            return Some(Colours::Profile(profile));
+        }
+        let power = self.power.filter(|power| *power > 0 && !self.is_plain)?;
+        let light = 100_000.0 / power as f32;
+        let Some(points) = self.points else {
+            return (power != 45455).then_some(Colours::Power(light, SRGB_POINTS));
+        };
+        let point = |at: usize| [0, 4].map(|next| long(points, at + next) as f32 / 100_000.0);
+        Some(Colours::Power(
+            light,
+            [point(8), point(16), point(24), point(0)],
+        ))
+    }
+}
+
+/// The places of red, green, blue and white of sRGB in the diagram of the CIE.
+const SRGB_POINTS: [[f32; 2]; 4] = [[0.64, 0.33], [0.3, 0.6], [0.15, 0.06], [0.3127, 0.329]];
+
+/// What is in a file.
+struct File<'d> {
+    /// What the start says.
+    header: Header,
+    /// What the colours are.
+    meaning: Meaning<'d>,
+    /// How often the frames are shown, if it moves.
+    loops: Option<u32>,
+    /// The packed data of the picture.
+    packed: Vec<u8>,
+    /// The frames with their packed data.
+    frames: Vec<(Place, Vec<u8>)>,
+    /// Whether the picture is the first frame, whose data is missing there.
+    first_is_frame: bool,
+}
+
 /// Reads a file.
 pub fn read(data: &[u8]) -> Result<Picture, Broken> {
-    let mut header: Option<Header> = None;
-    let mut loops = None;
-    let mut packed: Vec<u8> = Vec::new();
-    let mut frames: Vec<(Place, Vec<u8>)> = Vec::new();
-    let mut first_is_frame = false;
-    let mut at = MARK.len();
-    while at + 8 <= data.len() {
-        let length = long(data, at) as usize;
-        let kind = &data[at + 4..at + 8];
-        let end = (at + 8).saturating_add(length).min(data.len());
-        let body = &data[at + 8..end];
-        match (kind, &mut header) {
-            (b"IHDR", None) if body.len() >= 13 => {
-                let made = Header {
-                    width: long(body, 0),
-                    height: long(body, 4),
-                    depth: body[8],
-                    color: body[9],
-                    is_interlaced: body[12] == 1,
-                    palette: Vec::new(),
-                    clear: None,
-                };
-                let fits = match made.color {
-                    0 => [1, 2, 4, 8, 16].contains(&made.depth),
-                    3 => [1, 2, 4, 8].contains(&made.depth),
-                    2 | 4 | 6 => [8, 16].contains(&made.depth),
-                    _ => false,
-                };
-                let count = u64::from(made.width) * u64::from(made.height);
-                if !fits || count == 0 || count > MOST_PIXELS {
-                    return Err(Broken("the header is damaged"));
-                }
-                header = Some(made);
-            }
-            (b"PLTE", Some(header)) => {
-                let colors = body.as_chunks::<3>().0.iter();
-                header.palette = colors.map(|&[r, g, b]| [r, g, b, 255]).collect();
-            }
-            (b"tRNS", Some(header)) => match header.color {
-                3 => {
-                    for (color, alpha) in header.palette.iter_mut().zip(body) {
-                        color[3] = *alpha;
-                    }
-                }
-                0 => header.clear = Some([short(body, 0); 3]),
-                2 => header.clear = Some([0, 2, 4].map(|at| short(body, at))),
-                _ => {}
-            },
-            (b"acTL", _) => loops = Some(long(body, 4)),
-            (b"fcTL", _) if body.len() >= 26 => {
-                first_is_frame |= packed.is_empty() && frames.is_empty();
-                let (over, under) = (short(body, 20), short(body, 22));
-                let under = if under == 0 { 100 } else { under };
-                frames.push((
-                    Place {
-                        width: long(body, 4),
-                        height: long(body, 8),
-                        x: long(body, 12),
-                        y: long(body, 16),
-                        duration: u32::from(over) * 1000 / u32::from(under),
-                        dispose: body[24],
-                        blends: body[25] == 1,
-                    },
-                    Vec::new(),
-                ));
-            }
-            (b"IDAT", _) => packed.extend_from_slice(body),
-            (b"fdAT", _) => {
-                if let Some((_, packed)) = frames.last_mut() {
-                    packed.extend_from_slice(body.get(4..).unwrap_or_default());
-                }
-            }
-            (b"IEND", _) => break,
-            _ => {}
-        }
-        at = end + 4;
-    }
-    let header = header.ok_or(Broken("there is no header"))?;
-    if packed.is_empty() {
-        return Err(Broken("there are no pixels"));
-    }
-    if loops.is_none() || frames.is_empty() {
-        let bitmap = header.unpack(&packed, header.width, header.height)?;
+    let mut file = File::read(data)?;
+    let header = &file.header;
+    if !file.is_moving() {
+        let bitmap = header.unpack(&file.packed, header.width, header.height)?;
         return Ok(Picture::still(bitmap));
     }
-    if first_is_frame {
-        frames[0].1 = packed;
+    if file.first_is_frame {
+        file.frames[0].1 = file.packed;
     }
-    animate(&header, &frames, loops.unwrap_or(0))
+    animate(header, &file.frames, file.loops.unwrap_or(0))
+}
+
+/// Reads the first picture of a file whose colours have 16 bits.
+pub fn read_deep(data: &[u8], space: Space) -> Option<Deep> {
+    if data.get(24) != Some(&16) {
+        return None;
+    }
+    let file = File::read(data).ok()?;
+    let (width, height) = (file.header.width, file.header.height);
+    let count = u64::from(width) * u64::from(height);
+    let is_deep = file.header.depth == 16 && matches!(file.header.color, 2 | 6);
+    let is_whole = !file.is_moving()
+        || file.first_is_frame
+            && (file.frames[0].0.width, file.frames[0].0.height) == (width, height);
+    if !is_deep || !is_whole || count > MOST_DEEP_PIXELS {
+        return None;
+    }
+    let numbers: Vec<f32> = (0..=u16::MAX)
+        .map(|sample| video::nearest_half(f32::from(sample) / 65535.0))
+        .collect();
+    let mut made = Deep {
+        width,
+        height,
+        pixels: vec![[0.0; 4]; count as usize],
+    };
+    let header = &file.header;
+    let fill = |row: &[u8], places: Places<_>| header.unpack_deep_row(row, &numbers, places);
+    let done = header.unpack_rows(&file.packed, width, height, &mut made.pixels, fill);
+    done.ok()?;
+    let profile = file.meaning.profile();
+    made.finish(file.meaning.colours(profile.as_deref()), space);
+    Some(made)
+}
+
+impl File<'_> {
+    /// Reports whether there are several frames.
+    fn is_moving(&self) -> bool {
+        self.loops.is_some() && !self.frames.is_empty()
+    }
+
+    /// Finds the parts of a file.
+    fn read(data: &[u8]) -> Result<File<'_>, Broken> {
+        let mut header: Option<Header> = None;
+        let mut meaning = Meaning::default();
+        let mut loops = None;
+        let mut packed: Vec<u8> = Vec::new();
+        let mut frames: Vec<(Place, Vec<u8>)> = Vec::new();
+        let mut first_is_frame = false;
+        let mut at = MARK.len();
+        while at + 8 <= data.len() {
+            let length = long(data, at) as usize;
+            let kind = &data[at + 4..at + 8];
+            let end = (at + 8).saturating_add(length).min(data.len());
+            let body = &data[at + 8..end];
+            match (kind, &mut header) {
+                (b"IHDR", None) if body.len() >= 13 => {
+                    let made = Header {
+                        width: long(body, 0),
+                        height: long(body, 4),
+                        depth: body[8],
+                        color: body[9],
+                        is_interlaced: body[12] == 1,
+                        palette: Vec::new(),
+                        clear: None,
+                    };
+                    let fits = match made.color {
+                        0 => [1, 2, 4, 8, 16].contains(&made.depth),
+                        3 => [1, 2, 4, 8].contains(&made.depth),
+                        2 | 4 | 6 => [8, 16].contains(&made.depth),
+                        _ => false,
+                    };
+                    let count = u64::from(made.width) * u64::from(made.height);
+                    if !fits || count == 0 || count > MOST_PIXELS {
+                        return Err(Broken("the header is damaged"));
+                    }
+                    header = Some(made);
+                }
+                (b"PLTE", Some(header)) => {
+                    let colors = body.as_chunks::<3>().0.iter();
+                    header.palette = colors.map(|&[r, g, b]| [r, g, b, 255]).collect();
+                }
+                (b"tRNS", Some(header)) => match header.color {
+                    3 => {
+                        for (color, alpha) in header.palette.iter_mut().zip(body) {
+                            color[3] = *alpha;
+                        }
+                    }
+                    0 => header.clear = Some([short(body, 0); 3]),
+                    2 => header.clear = Some([0, 2, 4].map(|at| short(body, at))),
+                    _ => {}
+                },
+                (b"cICP", _) => meaning.numbers = body.first_chunk(),
+                (b"iCCP", _) => meaning.profile = Some(body),
+                (b"sRGB", _) => meaning.is_plain = true,
+                (b"gAMA", _) => meaning.power = Some(long(body, 0)),
+                (b"cHRM", _) => meaning.points = Some(body),
+                (b"acTL", _) => loops = Some(long(body, 4)),
+                (b"fcTL", _) if body.len() >= 26 => {
+                    first_is_frame |= packed.is_empty() && frames.is_empty();
+                    let (over, under) = (short(body, 20), short(body, 22));
+                    let under = if under == 0 { 100 } else { under };
+                    frames.push((
+                        Place {
+                            width: long(body, 4),
+                            height: long(body, 8),
+                            x: long(body, 12),
+                            y: long(body, 16),
+                            duration: u32::from(over) * 1000 / u32::from(under),
+                            dispose: body[24],
+                            blends: body[25] == 1,
+                        },
+                        Vec::new(),
+                    ));
+                }
+                (b"IDAT", _) => packed.extend_from_slice(body),
+                (b"fdAT", _) => {
+                    if let Some((_, packed)) = frames.last_mut() {
+                        packed.extend_from_slice(body.get(4..).unwrap_or_default());
+                    }
+                }
+                (b"IEND", _) => break,
+                _ => {}
+            }
+            at = end + 4;
+        }
+        let header = header.ok_or(Broken("there is no header"))?;
+        if packed.is_empty() {
+            return Err(Broken("there are no pixels"));
+        }
+        Ok(File {
+            header,
+            meaning,
+            loops,
+            packed,
+            frames,
+            first_is_frame,
+        })
+    }
 }
 
 /// Puts frames onto each other.
@@ -486,5 +655,72 @@ fn filter_row(filter: u8, row: &[u8], before: &[u8], unit: usize, out: &mut [u8]
             }
         }
         _ => out.copy_from_slice(row),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Writes a file with pixels of 16 bits and some parts before them.
+    fn file(width: u32, pixels: &[[u16; 4]], parts: &[([u8; 4], &[u8])]) -> Vec<u8> {
+        let mut packer = compress::Packer::default();
+        for row in pixels.chunks(width as usize) {
+            packer.write(&[0]);
+            let samples = row.as_flattened().iter();
+            packer.write(
+                &samples
+                    .flat_map(|own| own.to_be_bytes())
+                    .collect::<Vec<u8>>(),
+            );
+        }
+        let mut header = width.to_be_bytes().to_vec();
+        header.extend((pixels.len() as u32 / width).to_be_bytes());
+        header.extend([16, 6, 0, 0, 0]);
+        let mut out = MARK.to_vec();
+        write_part(&mut out, *b"IHDR", &header);
+        for (kind, body) in parts {
+            write_part(&mut out, *kind, body);
+        }
+        write_part(&mut out, *b"IDAT", &packer.finish());
+        write_part(&mut out, *b"IEND", &[]);
+        out
+    }
+
+    /// Reports whether numbers are as near to others as Chrome's are.
+    fn are_near(own: [f32; 4], other: [f32; 4]) -> bool {
+        own.iter()
+            .zip(other)
+            .all(|(own, other)| (own - other).abs() < 0.002)
+    }
+
+    /// The bits of samples survive, and alpha does not count in colours.
+    #[test]
+    fn keeps_16_bits() {
+        let pixels = [[0, 64, 128, 65535], [192, 256, 65535, 32768]];
+        let made = read_deep(&file(1, &pixels, &[]), Space::Srgb).unwrap();
+        assert_eq!((made.width, made.height), (1, 2));
+        for (own, given) in made.pixels.iter().zip(pixels) {
+            assert!(are_near(*own, given.map(|own| f32::from(own) / 65535.0)));
+        }
+        assert!(made.pixels[0][1] > 0.0 && made.pixels[0][1] < 1.0 / 255.0);
+    }
+
+    /// Colours of Display P3 leave the range of sRGB, unless nothing is turned.
+    #[test]
+    fn turns_colours() {
+        let numbers: ([u8; 4], &[u8]) = (*b"cICP", &[12, 13, 0, 1]);
+        let data = file(1, &[[0, 65535, 0, 65535]], &[numbers]);
+        let read = |space| read_deep(&data, space).unwrap().pixels[0];
+        assert!(are_near(read(Space::Srgb), [-0.5118, 1.0183, -0.3107, 1.0]));
+        assert!(are_near(read(Space::DisplayP3), [0.0, 1.0, 0.0, 1.0]));
+        assert!(are_near(read(Space::Own), [0.0, 1.0, 0.0, 1.0]));
+    }
+
+    /// Files of 8 bits have nothing more to give.
+    #[test]
+    fn leaves_out_bytes() {
+        let bitmap = Bitmap::new(2, 2, [1, 2, 3, 4]).unwrap();
+        assert_eq!(read_deep(&write_png(&bitmap), Space::Srgb), None);
     }
 }

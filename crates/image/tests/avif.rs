@@ -1,7 +1,7 @@
 //! Reads small AVIF files. The sums are those of pixels that were compared
 //! with what Chrome shows.
 
-use image::{Kind, Picture, measure, read};
+use image::{Kind, Picture, Space, measure, read, read_deep};
 
 /// A picture that lets light through, is cut to 40 by 30 pixels, turned and
 /// mirrored.
@@ -31,6 +31,27 @@ fn reads_stills() {
     assert_eq!(sum(&picture), 0xa002_3694_f4bb_394a);
 }
 
+/// Pictures of 10 bits keep them, with the numbers Chrome gives to textures.
+#[test]
+fn reads_all_bits() {
+    let made = read_deep(GRID, Space::Srgb).unwrap();
+    assert_eq!((made.width, made.height), (128, 128));
+    let seen = [
+        ([22, 14], [0.886_72, 0.505_37, 0.831_54, 1.0]),
+        ([82, 42], [0.448, 0.582_03, 0.431_15, 1.0]),
+        ([38, 82], [0.093_87, 0.514_65, 0.017_11, 1.0]),
+        ([126, 126], [0.953_13, 0.498_78, 0.830_08, 1.0]),
+    ];
+    for ([x, y], pixel) in seen {
+        let own = made.pixels[y * 128 + x];
+        let mut parts = own.iter().zip(pixel);
+        let is_near = parts.all(|(own, seen)| (own - seen).abs() < 0.002);
+        assert!(is_near, "{own:?} instead of {pixel:?}");
+    }
+    assert_eq!(read_deep(TURNED, Space::Srgb), None);
+    assert_eq!(read_deep(MOVING, Space::Srgb), None);
+}
+
 /// Frames come with their times.
 #[test]
 fn reads_frames() {
@@ -57,6 +78,8 @@ fn survives_damage() {
             let mut own = file.to_vec();
             own[at] ^= 1 << (at % 8);
             let _ = (measure(&own), read(&own), read(&file[..at]));
+            let _ = read_deep(&own, Space::DisplayP3);
+            let _ = read_deep(&file[..at], Space::Srgb);
         }
     }
 }

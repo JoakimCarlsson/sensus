@@ -11,6 +11,7 @@ use crate::web::Web;
 use gl::names::*;
 use gl::object::*;
 use gl::{Active, Answer, Call, Given, Layout, Location, Sink, Source, Values};
+use image::Space;
 use js::object::Obj;
 use js::value::{Result, Value};
 use std::rc::Rc;
@@ -311,6 +312,19 @@ fn read_pixels(web: &Web, this: Obj, args: &[Value]) -> Result {
     })
 }
 
+/// Reports whether texels of a type have more than 8 bits, so that Chrome keeps
+/// those of pictures.
+fn is_deep(kind: u32) -> bool {
+    matches!(
+        kind,
+        FLOAT
+            | HALF_FLOAT
+            | HALF_FLOAT_OES
+            | UNSIGNED_INT_2_10_10_10_REV
+            | UNSIGNED_INT_10F_11F_11F_REV
+    )
+}
+
 /// Where the texels an argument stands for come from.
 enum Origin {
     /// The page.
@@ -327,17 +341,20 @@ enum Origin {
     Wrong,
     /// The source is a `VideoFrame` that was closed.
     Closed,
+    /// A picture made of shapes without a size.
+    Flat,
     /// The source has no pixels.
     Empty,
 }
 
 impl Origin {
-    /// Reads an argument, which may be followed by where to start.
+    /// Reads an argument, which may be followed by where to start. The type of
+    /// texels tells whether pictures keep more than 8 bits.
     ///
     /// # Errors
     ///
     /// Fails if programs may not look at the pixels.
-    fn of(web: &Web, args: &[Value], at: usize) -> Result<Origin> {
+    fn of(web: &Web, this: &Obj, args: &[Value], at: usize, kind: u32) -> Result<Origin> {
         let own = args[at];
         if own.is_number() {
             return Ok(Origin::Buffer(long(args, at)));
@@ -357,18 +374,22 @@ impl Origin {
         if frame.is_some_and(|frame| frame.shot().is_none()) {
             return Ok(Origin::Closed);
         }
-        let pixels = Pixels::of(web, args, at)?;
-        Ok(pixels.map_or(Origin::Empty, Origin::Pixels))
-    }
-
-    /// Turns pixels of the page into the color space textures get.
-    fn spaced(mut self, this: &Obj) -> Origin {
-        if let Origin::Pixels(pixels) = &mut self
-            && context(this).spaces[1].get() == "display-p3"
-        {
+        let is_wide = context(this).spaces[1].get() == "display-p3";
+        let space = is_deep(kind).then(|| match drawing(this).gl.borrow().unpacking.conversion {
+            NONE => Space::Own,
+            _ if is_wide => Space::DisplayP3,
+            _ => Space::Srgb,
+        });
+        let Some(mut pixels) = Pixels::of(web, args, at, space)? else {
+            return Ok(Origin::Empty);
+        };
+        if pixels.width == 0 {
+            return Ok(Origin::Flat);
+        }
+        if is_wide {
             pixels.widen();
         }
-        self
+        Ok(Origin::Pixels(pixels))
     }
 
     /// Hands them over as a context takes them.
@@ -399,7 +420,7 @@ impl Origin {
             }
             Origin::Empty => gl.fail(INVALID_VALUE, "texture: the source has no pixels"),
             Origin::Closed => gl.fail(INVALID_OPERATION, "texture: the VideoFrame was closed"),
-            Origin::Late => {}
+            Origin::Late | Origin::Flat => {}
         }
     }
 
@@ -426,11 +447,11 @@ fn tex_image<const IS_SOLID: bool>(web: &Web, this: Obj, args: &[Value]) -> Resu
     } else {
         8 + usize::from(IS_SOLID)
     };
-    let given = Origin::of(web, args, last)?.spaced(&this);
     let layout = Layout {
         base: uint(args, last - 2),
         kind: uint(args, last - 1),
     };
+    let given = Origin::of(web, &this, args, last, layout.kind)?;
     let (size, border) = if is_short {
         (given.size(), 0)
     } else {
@@ -439,6 +460,10 @@ fn tex_image<const IS_SOLID: bool>(web: &Web, this: Obj, args: &[Value]) -> Resu
     run(web, this, |gl| {
         let (target, level, internal) = (uint(args, 0), int(args, 1), int(args, 2) as u32);
         if !gl.is_for(uint(args, 0), IS_SOLID) {
+            return;
+        }
+        if matches!(given, Origin::Flat) {
+            gl.tex_nothing(target, level, layout);
             return;
         }
         given.pass(gl, !is_short, |gl, source| {
@@ -455,11 +480,11 @@ fn tex_sub_image<const IS_SOLID: bool>(web: &Web, this: Obj, args: &[Value]) -> 
     } else {
         8 + 2 * usize::from(IS_SOLID)
     };
-    let given = Origin::of(web, args, last)?.spaced(&this);
     let layout = Layout {
         base: uint(args, last - 2),
         kind: uint(args, last - 1),
     };
+    let given = Origin::of(web, &this, args, last, layout.kind)?;
     let depth = usize::from(IS_SOLID);
     let at = [
         int(args, 2),
@@ -475,6 +500,10 @@ fn tex_sub_image<const IS_SOLID: bool>(web: &Web, this: Obj, args: &[Value]) -> 
         if !gl.is_for(uint(args, 0), IS_SOLID) {
             return;
         }
+        if matches!(given, Origin::Flat) {
+            gl.tex_nothing(uint(args, 0), int(args, 1), layout);
+            return;
+        }
         given.pass(gl, !is_short, |gl, source| {
             gl.tex_sub_image(uint(args, 0), int(args, 1), at, size, layout, source);
         });
@@ -485,7 +514,7 @@ fn tex_sub_image<const IS_SOLID: bool>(web: &Web, this: Obj, args: &[Value]) -> 
 fn compressed_image<const IS_SOLID: bool>(web: &Web, this: Obj, args: &[Value]) -> Result {
     let last = 6 + usize::from(IS_SOLID);
     let is_buffer = args[last].is_number();
-    let given = Origin::of(web, args, last + usize::from(is_buffer))?;
+    let given = Origin::of(web, &this, args, last + usize::from(is_buffer), 0)?;
     let (size, border) = (size::<IS_SOLID>(args, 3), int(args, last - 1));
     let count = if is_buffer { int(args, last) } else { 0 };
     run(web, this, |gl| {
@@ -504,7 +533,7 @@ fn compressed_sub_image<const IS_SOLID: bool>(web: &Web, this: Obj, args: &[Valu
     let depth = usize::from(IS_SOLID);
     let last = 7 + 2 * depth;
     let is_buffer = args[last].is_number();
-    let given = Origin::of(web, args, last + usize::from(is_buffer))?;
+    let given = Origin::of(web, &this, args, last + usize::from(is_buffer), 0)?;
     let at = [
         int(args, 2),
         int(args, 3),

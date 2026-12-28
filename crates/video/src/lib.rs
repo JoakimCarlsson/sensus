@@ -9,7 +9,7 @@ pub mod vp8;
 pub mod vp9;
 mod wide;
 
-pub use light::Shades;
+pub use light::{Colours, Depths, Shades, finish_deep, nearest_half};
 use wide::wide;
 
 use std::sync::Arc;

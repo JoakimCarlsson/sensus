@@ -139,7 +139,8 @@ fn blend_rows(near: &[u16], far: &[u16], out: &mut [u16]) {
 }
 
 /// Stretches a row to twice the width, blending neighbours, and divides four
-/// times the sum by `1 << shift`.
+/// times the sum by `1 << shift`. The last pixel of an odd number is only blended
+/// where Chrome computes exactly, which is where there is nothing to divide.
 #[inline(always)]
 fn stretch(row: &[u16], shift: u32, out: &mut [u16]) {
     let half = (1 << shift) >> 1;
@@ -150,7 +151,11 @@ fn stretch(row: &[u16], shift: u32, out: &mut [u16]) {
         pair[0] = (two[0] * 3 + two[1] + half) >> shift;
         pair[1] = (two[1] * 3 + two[0] + half) >> shift;
     }
-    out[last] = (row[last / 2] * 4 + half) >> shift;
+    out[last] = if shift == 0 && last > 0 && last.is_multiple_of(2) {
+        row[last / 2] * 3 + row[last / 2 - 1]
+    } else {
+        (row[last / 2] * 4 + half) >> shift
+    };
 }
 
 /// Mixes a row of samples of `depth` bits.
@@ -248,6 +253,33 @@ struct Rows {
     both: Vec<u16>,
 }
 
+/// Runs work on parts of an image at once if it is large. It is told which row
+/// a part starts with.
+pub(crate) fn share<T: Send>(out: &mut [T], width: usize, work: impl Fn(usize, &mut [T]) + Sync) {
+    let height = out.len() / width.max(1);
+    if height == 0 {
+        return;
+    }
+    let count = if out.len() < 1 << 20 { 1 } else { 4 };
+    let rows = height.div_ceil(count);
+    let work = &work;
+    std::thread::scope(|scope| {
+        for (at, part) in out.chunks_mut(rows * width).enumerate() {
+            let mut run = move || {
+                crate::wide(
+                    #[inline(always)]
+                    || work(at * rows, part),
+                );
+            };
+            if (at + 1) * rows < height {
+                scope.spawn(run);
+            } else {
+                run();
+            }
+        }
+    });
+}
+
 impl Frame {
     /// Returns the pixels as red, green, blue and full alpha, the way Chrome
     /// shows videos: colours are repeated for the pixels they stand for, and
@@ -287,6 +319,40 @@ impl Frame {
         })
     }
 
+    /// Returns the pixels as red, green, blue and full alpha from 0 to 1, computed
+    /// with all their bits as Chrome does for pictures it keeps so. What the
+    /// numbers mean is not looked at.
+    pub fn to_numbers(&self) -> Vec<[f32; 4]> {
+        let (width, height) = (self.width as usize, self.height as usize);
+        let mut out = vec![[0.0; 4]; width * height];
+        if out.is_empty() || self.planes.is_empty() {
+            return out;
+        }
+        share(
+            &mut out,
+            width,
+            #[inline(always)]
+            |top, out| {
+                let mut numbers = vec![[0.0; 3]; width];
+                let (exact, ranges) = self.exact();
+                self.each_row(
+                    top,
+                    true,
+                    4,
+                    out,
+                    #[inline(always)]
+                    |rows, out| {
+                        mix_exact(exact, &ranges, rows, &mut numbers);
+                        for (out, [red, green, blue]) in out.iter_mut().zip(&numbers) {
+                            *out = [*red, *green, *blue, 1.0];
+                        }
+                    },
+                );
+            },
+        );
+        out
+    }
+
     /// Returns the pixels, computed in some way.
     fn mixed(&self, way: Way) -> Vec<[u8; 4]> {
         let (width, height) = (self.width as usize, self.height as usize);
@@ -294,44 +360,97 @@ impl Frame {
         if out.is_empty() || self.planes.is_empty() {
             return out;
         }
-        let count = if width * height < 1 << 20 { 1 } else { 4 };
-        let rows = height.div_ceil(count);
-        std::thread::scope(|scope| {
-            for (at, part) in out.chunks_mut(rows * width).enumerate() {
-                let mut work = move || {
-                    crate::wide(
-                        #[inline(always)]
-                        || self.mix_rows(way, at * rows, part),
-                    );
-                };
-                if (at + 1) * rows < height {
-                    scope.spawn(work);
-                } else {
-                    work();
-                }
-            }
-        });
+        share(
+            &mut out,
+            width,
+            #[inline(always)]
+            |top, out| self.mix_rows(way, top, out),
+        );
         out
+    }
+
+    /// Returns the bits of samples that are looked at.
+    fn bits(&self) -> u32 {
+        u32::from(self.depth).clamp(8, 12)
+    }
+
+    /// Reports whether there are planes of colour.
+    fn has_colour(&self) -> bool {
+        self.layout != Layout::Gray && self.planes.len() == 3
+    }
+
+    /// Returns how samples are mixed exactly.
+    fn exact(&self) -> (Exact, Ranges) {
+        let meaning = if self.has_colour() {
+            self.meaning
+        } else {
+            Meaning {
+                matrix: 6,
+                ..self.meaning
+            }
+        };
+        (Exact::of(meaning), Ranges::of(meaning, self.bits()))
     }
 
     /// Computes the rows from `top` on.
     #[inline(always)]
     fn mix_rows(&self, way: Way, top: usize, out: &mut [[u8; 4]]) {
-        let width = self.width as usize;
-        let depth = u32::from(self.depth).clamp(8, 12);
-        let has_colour = self.layout != Layout::Gray && self.planes.len() == 3;
-        let (exact, ranges) = if has_colour {
-            (Exact::of(self.meaning), Ranges::of(self.meaning, depth))
-        } else {
-            let meaning = Meaning {
-                matrix: 6,
-                ..self.meaning
-            };
-            (Exact::of(meaning), Ranges::of(meaning, depth))
+        let Some(mix) = way.mix else {
+            let mut numbers = vec![[0.0; 3]; self.width as usize];
+            let (exact, ranges) = self.exact();
+            self.each_row(
+                top,
+                way.is_smooth,
+                4,
+                out,
+                #[inline(always)]
+                |rows, out| {
+                    mix_exact(exact, &ranges, rows, &mut numbers);
+                    match way.shades {
+                        Some(shades) => shades.show_numbers(&numbers, out),
+                        None => {
+                            for (out, numbers) in out.iter_mut().zip(&numbers) {
+                                let [red, green, blue] =
+                                    numbers.map(|value| (value * 255.0 + 0.5) as u8);
+                                *out = [red, green, blue, 255];
+                            }
+                        }
+                    }
+                },
+            );
+            return;
         };
-        let up = if way.mix.is_some() { 0 } else { 4 };
+        let depth = self.bits();
+        self.each_row(
+            top,
+            way.is_smooth,
+            0,
+            out,
+            #[inline(always)]
+            |rows, out| {
+                mix_row(mix, depth, rows, out);
+                if let Some(shades) = way.shades {
+                    shades.show(out);
+                }
+            },
+        );
+    }
+
+    /// Hands over the samples of the rows from `top` on, one of each plane for
+    /// every pixel, with where the pixels go. Those of colours are multiplied by
+    /// `1 << up`.
+    #[inline(always)]
+    fn each_row<T>(
+        &self,
+        top: usize,
+        is_smooth: bool,
+        up: u32,
+        out: &mut [T],
+        mut show: impl FnMut([&[u16]; 3], &mut [T]),
+    ) {
+        let width = self.width as usize;
         let part_width = width.div_ceil(1 << self.layout.shifts().0);
-        let middle = 1u16 << (depth - 1);
+        let middle = 1u16 << (self.bits() - 1);
         let mut light = vec![0; width];
         let mut colours = [vec![middle << up; width], vec![middle << up; width]];
         let mut parts = Rows {
@@ -339,33 +458,14 @@ impl Frame {
             far: vec![middle; part_width],
             both: vec![0; part_width],
         };
-        let mut numbers = vec![[0.0; 3]; if way.mix.is_some() { 0 } else { width }];
         for (at, out) in out.chunks_exact_mut(width).enumerate() {
             copy_row(&self.planes[0], top + at, &mut light);
-            if has_colour {
+            if self.has_colour() {
                 for (plane, to) in self.planes[1..].iter().zip(&mut colours) {
-                    self.colour_row(plane, top + at, way.is_smooth, up, &mut parts, to);
+                    self.colour_row(plane, top + at, is_smooth, up, &mut parts, to);
                 }
             }
-            let rows = [&light[..], &colours[0], &colours[1]];
-            let Some(mix) = way.mix else {
-                mix_exact(exact, &ranges, rows, &mut numbers);
-                match way.shades {
-                    Some(shades) => shades.show_numbers(&numbers, out),
-                    None => {
-                        for (out, numbers) in out.iter_mut().zip(&numbers) {
-                            let [red, green, blue] =
-                                numbers.map(|value| (value * 255.0 + 0.5) as u8);
-                            *out = [red, green, blue, 255];
-                        }
-                    }
-                }
-                continue;
-            };
-            mix_row(mix, depth, rows, out);
-            if let Some(shades) = way.shades {
-                shades.show(out);
-            }
+            show([&light, &colours[0], &colours[1]], out);
         }
     }
 

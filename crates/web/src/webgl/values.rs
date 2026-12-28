@@ -12,7 +12,8 @@ use dom::{NodeRef, name};
 use gl::Answer;
 use gl::names::*;
 use gl::object::Object;
-use gl::{Handle, Picture};
+use gl::{Colors, Handle, Picture};
+use image::{Deep, Space};
 use js::buffer::{Element, ViewData};
 use js::object::Obj;
 use js::value::{Result, Thrown, Value};
@@ -294,17 +295,26 @@ pub struct Pixels {
     surface: Arc<Surface>,
     /// The pixels, if they are not.
     raw: Option<Vec<[u8; 4]>>,
+    /// The pixels with all their bits, instead of the others.
+    deep: Option<Deep>,
     /// Whether they are given as they are, whatever the context was told.
     is_fixed: Option<bool>,
 }
 
 impl Pixels {
-    /// Returns those an argument stands for, or nothing if it has none.
+    /// Returns those an argument stands for, or nothing if it has none. The
+    /// colors of pictures with more than 8 bits keep them if `space` tells
+    /// which ones they are to be.
     ///
     /// # Errors
     ///
     /// Fails if programs may not look at them.
-    pub fn of(web: &Web, args: &[Value], at: usize) -> Result<Option<Pixels>> {
+    pub fn of(
+        web: &Web,
+        args: &[Value],
+        at: usize,
+        space: Option<Space>,
+    ) -> Result<Option<Pixels>> {
         let source = args.get(at).copied().unwrap_or(Value::UNDEFINED);
         let object: Option<Obj> = source.as_object();
         if let Some(pixels) = object.as_ref().and_then(data::<PixelData>) {
@@ -313,6 +323,7 @@ impl Pixels {
                 height: pixels.height,
                 surface: Arc::default(),
                 raw: Some(raw),
+                deep: None,
                 is_fixed: None,
             }));
         }
@@ -323,6 +334,21 @@ impl Pixels {
                 return Err(fail_origin(web));
             }
             return Ok(Pixels::drawn(web, node, document));
+        }
+        if let Some(space) = space
+            && let Some(node) = web.as_node(source).filter(|node| node.is_html(name::img))
+            && let Some(loaded) = with_picture(node, |shown| shown.loaded.clone()).flatten()
+            && loaded.is_clean
+            && let Some(deep) = loaded.deep(space)
+        {
+            return Ok(Some(Pixels {
+                width: deep.width,
+                height: deep.height,
+                surface: Arc::default(),
+                raw: None,
+                deep: Some(deep),
+                is_fixed: None,
+            }));
         }
         let Ok(found) = web.drawable(source) else {
             web.take_exception();
@@ -341,6 +367,7 @@ impl Pixels {
             height: found.surface.height,
             surface: found.surface,
             raw,
+            deep: None,
             is_fixed: bitmap.map(|bitmap| bitmap.is_multiplied),
         }))
     }
@@ -364,6 +391,7 @@ impl Pixels {
                 height: 0,
                 surface: Arc::default(),
                 raw: None,
+                deep: None,
                 is_fixed: None,
             });
         };
@@ -377,13 +405,15 @@ impl Pixels {
             height: surface.height,
             surface,
             raw: None,
+            deep: None,
             is_fixed: None,
         })
     }
 
-    /// Turns the colors into those of Display P3. A bitmap keeps its own.
+    /// Turns the colors into those of Display P3. A bitmap keeps its own, and
+    /// those with all their bits were read so.
     pub fn widen(&mut self) {
-        if self.is_fixed.is_some() {
+        if self.is_fixed.is_some() || self.deep.is_some() {
             return;
         }
         let mut known = vec![None; 4096];
@@ -414,11 +444,15 @@ impl Pixels {
     /// Returns them as a context takes them. `has_part` tells whether it leaves
     /// some out as it was told to.
     pub fn picture(&self, gl: &gl::Context, has_part: bool) -> Picture<'_> {
+        let colors = match &self.deep {
+            Some(deep) => Colors::Numbers(&deep.pixels),
+            None => Colors::Bytes(self.raw.as_ref().unwrap_or(&self.surface.pixels)),
+        };
         Picture {
-            pixels: self.raw.as_ref().unwrap_or(&self.surface.pixels),
+            colors,
             width: self.width,
             height: self.height,
-            is_multiplied: self.raw.is_none(),
+            is_multiplied: self.raw.is_none() && self.deep.is_none(),
             multiplies: self.is_fixed.unwrap_or(gl.unpacking.multiplies),
             is_flipped: self.is_fixed.is_none() && gl.unpacking.is_flipped,
             has_part,

@@ -22,11 +22,14 @@ pub use png::write_png;
 pub use webp::write_webp;
 
 use std::sync::Arc;
+use video::{Colours, Depths, finish_deep};
 
 /// The most pixels a picture may have.
 const MOST_PIXELS: u64 = 1 << 28;
 /// The most pixels all frames of a picture may have together.
 const MOST_FRAMES_PIXELS: u64 = 1 << 29;
+/// The most pixels a picture with more than 8 bits may have.
+const MOST_DEEP_PIXELS: u64 = MOST_PIXELS / 4;
 
 /// A color with red, green, blue and alpha, where the others are not
 /// multiplied by alpha.
@@ -258,6 +261,55 @@ pub fn samples(data: &[u8]) -> Option<video::Frame> {
         Kind::Jpeg => jpeg::samples(data),
         Kind::Webp => webp::samples(data),
         Kind::Avif => avif::samples(data),
+        _ => None,
+    }
+}
+
+/// Which colours the numbers of a [`Deep`] picture are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Space {
+    /// Those of the file, whatever they mean.
+    Own,
+    /// Those of sRGB.
+    Srgb,
+    /// Those of Display P3.
+    DisplayP3,
+}
+
+/// A picture with more than 8 bits for each part of a pixel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Deep {
+    /// Pixels in a row.
+    pub width: u32,
+    /// Rows.
+    pub height: u32,
+    /// Red, green, blue and alpha, where the others are not multiplied by
+    /// alpha. Those from 0 to 1 are shown by common displays; brighter or
+    /// stronger colours lie outside.
+    pub pixels: Vec<[f32; 4]>,
+}
+
+impl Deep {
+    /// Turns the pixels into those of some space.
+    fn finish(&mut self, colours: Option<Colours>, space: Space) {
+        let is_wide = space == Space::DisplayP3;
+        let own = colours.filter(|_| space != Space::Own);
+        let own = own.and_then(|colours| Depths::new(colours, is_wide));
+        let depths = match own {
+            None if is_wide => Depths::new(Colours::SRGB, true),
+            own => own,
+        };
+        finish_deep(&mut self.pixels, depths.as_ref());
+    }
+}
+
+/// Reads the first picture of a file with all its bits. Returns nothing if
+/// it has no more than 8 of them, is damaged, or is of a kind that Chrome shows
+/// with 8 bits only, such as pictures that are turned or gray PNG files.
+pub fn read_deep(data: &[u8], space: Space) -> Option<Deep> {
+    match Kind::of(data)? {
+        Kind::Png => png::read_deep(data, space),
+        Kind::Avif => avif::read_deep(data, space),
         _ => None,
     }
 }

@@ -13,6 +13,45 @@ const WHITE: f32 = 203.0;
 /// per square metre.
 const BRIGHTEST: f32 = 1000.0;
 
+/// The smallest normal floating point number of 16 bits.
+const SMALL: f32 = 1.0 / 16384.0;
+
+/// How many numbers of 16 bits there are from 0 to 1, without the last one.
+const HALVES: usize = 0x3c00;
+
+/// Returns the floating point number of 16 bits below one from 0 to 1, as its
+/// bits.
+#[inline(always)]
+fn half_below(value: f32) -> usize {
+    if value >= SMALL {
+        (value.to_bits() >> 13) as usize - 0x1_c000
+    } else {
+        (value * 16_777_216.0) as usize
+    }
+}
+
+/// Undoes [`half_below`].
+#[inline(always)]
+fn from_half(half: usize) -> f32 {
+    if half < 0x400 {
+        half as f32 / 16_777_216.0
+    } else {
+        f32::from_bits((half as u32 + 0x1_c000) << 13)
+    }
+}
+
+/// Returns the floating point number of 16 bits nearest to one from 0 to 1.
+pub fn nearest_half(value: f32) -> f32 {
+    let half = half_below(value.clamp(0.0, 1.0));
+    let (below, above) = (from_half(half), from_half(half + 1));
+    let (down, up) = (value - below, above - value);
+    if down < up || down == up && half & 1 == 0 {
+        below
+    } else {
+        above
+    }
+}
+
 /// Multiplies a matrix by numbers.
 #[inline(always)]
 fn apply(matrix: &Matrix, by: [f32; 3]) -> [f32; 3] {
@@ -40,26 +79,36 @@ fn inverse(of: &Matrix) -> Matrix {
     std::array::from_fn(|row| std::array::from_fn(|column| minor(column, row) / whole))
 }
 
+/// The place of the white of daylight, D65, in the diagram of the CIE.
+const DAY: [f32; 2] = [0.3127, 0.329];
+
 /// Returns the matrix from red, green and blue of some primaries, numbered as
 /// in ISO/IEC 23091-2, to XYZ.
 pub(crate) fn to_xyz(primaries: u8) -> Matrix {
-    let day = [0.3127, 0.329];
-    let (red, green, blue, white) = match primaries {
-        4 => ([0.67, 0.33], [0.21, 0.71], [0.14, 0.08], [0.31, 0.316]),
-        5 => ([0.64, 0.33], [0.29, 0.6], [0.15, 0.06], day),
-        6 | 7 => ([0.63, 0.34], [0.31, 0.595], [0.155, 0.07], day),
-        8 => (
+    let day = DAY;
+    let points = match primaries {
+        4 => [[0.67, 0.33], [0.21, 0.71], [0.14, 0.08], [0.31, 0.316]],
+        5 => [[0.64, 0.33], [0.29, 0.6], [0.15, 0.06], day],
+        6 | 7 => [[0.63, 0.34], [0.31, 0.595], [0.155, 0.07], day],
+        8 => [
             [0.681, 0.319],
             [0.243, 0.692],
             [0.145, 0.049],
             [0.31, 0.316],
-        ),
-        9 => ([0.708, 0.292], [0.17, 0.797], [0.131, 0.046], day),
-        11 => ([0.68, 0.32], [0.265, 0.69], [0.15, 0.06], [0.314, 0.351]),
-        12 => ([0.68, 0.32], [0.265, 0.69], [0.15, 0.06], day),
-        22 => ([0.63, 0.34], [0.295, 0.605], [0.155, 0.077], day),
-        _ => ([0.64, 0.33], [0.3, 0.6], [0.15, 0.06], day),
+        ],
+        9 => [[0.708, 0.292], [0.17, 0.797], [0.131, 0.046], day],
+        11 => [[0.68, 0.32], [0.265, 0.69], [0.15, 0.06], [0.314, 0.351]],
+        12 => [[0.68, 0.32], [0.265, 0.69], [0.15, 0.06], day],
+        22 => [[0.63, 0.34], [0.295, 0.605], [0.155, 0.077], day],
+        _ => [[0.64, 0.33], [0.3, 0.6], [0.15, 0.06], day],
     };
+    points_to_xyz(points)
+}
+
+/// Returns the matrix from red, green and blue to XYZ, given the places of
+/// those and of white in the diagram of the CIE.
+fn points_to_xyz([red, green, blue, white]: [[f32; 2]; 4]) -> Matrix {
+    let day = DAY;
     let stretched = |[x, y]: [f32; 2]| [x / y, 1.0, (1.0 - x - y) / y];
     let points = [red, green, blue].map(stretched);
     let plain: Matrix = std::array::from_fn(|row| points.map(|point| point[row]));
@@ -195,6 +244,178 @@ enum Glow {
     Scene,
 }
 
+/// What says how the numbers of a still picture are to be shown.
+#[derive(Clone, Copy, Debug)]
+pub enum Colours<'a> {
+    /// The primaries and the transfer, numbered as in ISO/IEC 23091-2.
+    Numbered(u8, u8),
+    /// An ICC profile.
+    Profile(&'a [u8]),
+    /// The power of numbers that gives light, and the places of red, green,
+    /// blue and white in the diagram of the CIE.
+    Power(f32, [[f32; 2]; 4]),
+}
+
+impl Colours<'_> {
+    /// The colours of sRGB.
+    pub const SRGB: Colours<'static> = Colours::Numbered(1, 13);
+
+    /// Returns the colours of numbers that mean something, or nothing if they
+    /// are those of sRGB anyway. Chrome looks at neither primaries nor transfer
+    /// if it does not know the matrix.
+    pub fn of(meaning: Meaning) -> Option<Colours<'static>> {
+        let Meaning {
+            primaries,
+            transfer,
+            matrix,
+            is_full: _,
+        } = meaning;
+        let has_transfer = matches!(transfer, 4 | 5 | 7..=10 | 16..=18);
+        let is_plain = matrix >= 10 || matches!(primaries, 0..=3) && !has_transfer;
+        (!is_plain).then_some(Colours::Numbered(primaries, transfer))
+    }
+
+    /// Returns the light some numbers stand for, for red, green and blue, or
+    /// nothing if a profile is broken or not made of a matrix and curves.
+    fn lights(self, numbers: &[f32]) -> Option<[Vec<f32>; 3]> {
+        let same = |light: &dyn Fn(f32) -> f32| {
+            let own: Vec<f32> = numbers.iter().map(|value| light(*value)).collect();
+            Some([own.clone(), own.clone(), own])
+        };
+        match self {
+            Colours::Numbered(_, transfer) => same(&|value| light_of(transfer, value)),
+            Colours::Power(power, _) => same(&|value| value.powf(power)),
+            Colours::Profile(profile) => {
+                let mut lights = [const { Vec::new() }; 3];
+                for (lights, name) in lights.iter_mut().zip([b"rTRC", b"gTRC", b"bTRC"]) {
+                    let own = profile.get(find_in_profile(profile, name)?..)?;
+                    *lights = curve_of_profile(own, numbers)?;
+                }
+                Some(lights)
+            }
+        }
+    }
+
+    /// Returns the matrix that leads from light of the picture to that of other
+    /// primaries, or nothing if a profile has none.
+    fn matrix(self, primaries: u8) -> Option<Matrix> {
+        let goal = to_xyz(primaries);
+        let made = match self {
+            Colours::Numbered(own, _) => product(&inverse(&goal), &to_xyz(own)),
+            Colours::Power(_, points) => product(&inverse(&goal), &points_to_xyz(points)),
+            Colours::Profile(profile) => {
+                if profile.get(16..20)? != b"RGB " {
+                    return None;
+                }
+                let part = |at: usize| Some(word_of(profile, at)? as i32 as f32 / 65536.0);
+                let mut columns = [[0.0; 3]; 3];
+                for (column, name) in columns.iter_mut().zip([b"rXYZ", b"gXYZ", b"bXYZ"]) {
+                    let at = find_in_profile(profile, name)?;
+                    *column = [part(at + 8)?, part(at + 12)?, part(at + 16)?];
+                }
+                let own: Matrix = std::array::from_fn(|row| columns.map(|column| column[row]));
+                let paper = [0.9642, 1.0, 0.8249];
+                let day = [0.3127 / 0.329, 1.0, 0.3583 / 0.329];
+                product(&inverse(&adapted(goal, day, paper)), &own)
+            }
+        };
+        let is_finite = made.as_flattened().iter().all(|part| part.is_finite());
+        is_finite.then_some(made)
+    }
+
+    /// Returns what lights need besides a matrix.
+    fn glow(self) -> Glow {
+        match self {
+            Colours::Numbered(_, 16) => Glow::Display,
+            Colours::Numbered(_, 18) => Glow::Scene,
+            _ => Glow::None,
+        }
+    }
+}
+
+/// Reads four bytes of an ICC profile.
+fn word_of(profile: &[u8], at: usize) -> Option<u32> {
+    let bytes = profile.get(at..at.checked_add(4)?)?;
+    Some(u32::from_be_bytes(bytes.try_into().ok()?))
+}
+
+/// Returns where a part of an ICC profile starts.
+fn find_in_profile(profile: &[u8], name: &[u8; 4]) -> Option<usize> {
+    let count = word_of(profile, 128)?.min(200) as usize;
+    let mut entries = (0..count).map(|at| 132 + at * 12);
+    let entry = entries.find(|at| profile.get(*at..at + 4) == Some(name))?;
+    Some(word_of(profile, entry + 4)? as usize)
+}
+
+/// Returns by what the light of a scene in BT.2020 is multiplied to be that of
+/// a display.
+#[inline(always)]
+fn scene_factor(light: [f32; 3]) -> f32 {
+    let whole = 0.2627 * light[0] + 0.678 * light[1] + 0.0593 * light[2];
+    whole.powf(0.2) * BRIGHTEST / WHITE
+}
+
+/// Turns numbers with more than 8 bits of a still picture into those of another
+/// display. Light such a display cannot show leads to numbers below 0 or above
+/// 1.
+pub struct Depths {
+    /// The light of all numbers of 16 bits from 0 to 1, for red, green and
+    /// blue.
+    lights: [Vec<f32>; 3],
+    /// Leads from light of the picture to that of the display.
+    matrix: Matrix,
+    /// Whether light is that of a scene.
+    is_scene: bool,
+}
+
+impl Depths {
+    /// Makes one for a display of sRGB, or of Display P3 if it `is_wide`.
+    /// Returns nothing if a profile cannot be used.
+    pub fn new(colours: Colours, is_wide: bool) -> Option<Depths> {
+        let numbers: Vec<f32> = (0..=HALVES).map(from_half).collect();
+        Some(Depths {
+            matrix: colours.matrix(if is_wide { 12 } else { 1 })?,
+            lights: colours.lights(&numbers)?,
+            is_scene: colours.glow() == Glow::Scene,
+        })
+    }
+
+    /// Returns the numbers for a colour, given as bits of 16.
+    #[inline(always)]
+    fn shown(&self, halves: [usize; 3]) -> [f32; 3] {
+        let mut light: [f32; 3] = std::array::from_fn(|at| self.lights[at][halves[at]]);
+        if self.is_scene {
+            let factor = scene_factor(light);
+            light = light.map(|value| value * factor);
+        }
+        apply(&self.matrix, light).map(|value| {
+            let own = value.abs();
+            let number = if own <= 0.003_130_8 {
+                own * 12.92
+            } else {
+                1.055 * own.powf(1.0 / 2.4) - 0.055
+            };
+            number.copysign(value)
+        })
+    }
+}
+
+/// Finishes pixels from 0 to 1 with alpha that does not count in the colours:
+/// they get the precision of 16 bits, as in Chrome, and are then turned into
+/// those of a display if `depths` are given.
+pub fn finish_deep(pixels: &mut [[f32; 4]], depths: Option<&Depths>) {
+    crate::color::share(pixels, 1, |_, pixels| {
+        for pixel in pixels {
+            let halves = pixel.map(|value| half_below(value.clamp(0.0, 1.0)));
+            *pixel = halves.map(from_half);
+            if let Some(depths) = depths {
+                let [red, green, blue] = depths.shown([halves[0], halves[1], halves[2]]);
+                *pixel = [red, green, blue, pixel[3]];
+            }
+        }
+    });
+}
+
 /// What the numbers of a still picture mean, and how a display of sRGB shows
 /// them.
 pub struct Shades {
@@ -216,86 +437,45 @@ pub struct Shades {
     bytes: Vec<u8>,
 }
 
+/// Returns the numbers from 0 to 1 that `most` steps apart lead to.
+fn numbers_to(most: usize) -> Vec<f32> {
+    let steps = 0..=most;
+    steps.map(|value| value as f32 / most as f32).collect()
+}
+
 /// The largest number of colours that are finer than bytes.
 const FINE: usize = 4095;
 
 impl Shades {
     /// Makes the shades of numbers that mean something, or nothing if they
     /// are those of sRGB anyway. `brightest` is the light of the brightest
-    /// pixel in candela per square metre, if the picture tells. Chrome looks at
-    /// neither primaries nor transfer if it does not know the matrix.
+    /// pixel in candela per square metre, if the picture tells.
     pub fn of(meaning: Meaning, brightest: Option<f32>) -> Option<Shades> {
-        let Meaning {
-            primaries,
-            transfer,
-            matrix,
-            is_full: _,
-        } = meaning;
-        let has_transfer = matches!(transfer, 4 | 5 | 7..=10 | 16..=18);
-        if matrix >= 10 || matches!(primaries, 0..=3) && !has_transfer {
-            return None;
+        let colours = Colours::of(meaning)?;
+        let mut made = Shades::new(colours, brightest.unwrap_or(BRIGHTEST))?;
+        made.wide = colours.matrix(9)?;
+        if made.glow != Glow::None {
+            let [fine, ..] = colours.lights(&numbers_to(FINE))?;
+            made.fine = fine;
         }
-        let light = |most: usize| -> Vec<f32> {
-            let numbers = (0..=most).map(|value| value as f32 / most as f32);
-            numbers.map(|value| light_of(transfer, value)).collect()
-        };
-        let glow = match transfer {
-            16 => Glow::Display,
-            18 => Glow::Scene,
-            _ => Glow::None,
-        };
-        let bytes = light(255);
-        Some(Shades {
-            lights: [bytes.clone(), bytes.clone(), bytes],
-            fine: if glow == Glow::None {
-                Vec::new()
-            } else {
-                light(FINE)
-            },
-            matrix: product(&inverse(&to_xyz(1)), &to_xyz(primaries)),
-            wide: product(&inverse(&to_xyz(9)), &to_xyz(primaries)),
-            glow,
-            curve: Curve::new(brightest.unwrap_or(BRIGHTEST)),
-            bytes: bytes_of_light(),
-        })
+        Some(made)
     }
 
     /// Reads the shades of an ICC profile made of a matrix and curves.
     /// Returns nothing for others and those that are broken.
     pub fn of_profile(profile: &[u8]) -> Option<Shades> {
-        let word = |at: usize| {
-            let bytes = profile.get(at..at.checked_add(4)?)?;
-            Some(u32::from_be_bytes(bytes.try_into().ok()?))
-        };
-        let part = |at: usize| Some(word(at)? as i32 as f32 / 65536.0);
-        if profile.get(16..20)? != b"RGB " {
-            return None;
-        }
-        let find = |name: &[u8; 4]| {
-            let count = word(128)?.min(200) as usize;
-            let mut entries = (0..count).map(|at| 132 + at * 12);
-            let entry = entries.find(|at| profile.get(*at..at + 4) == Some(name))?;
-            Some(word(entry + 4)? as usize)
-        };
-        let mut columns = [[0.0; 3]; 3];
-        for (column, name) in columns.iter_mut().zip([b"rXYZ", b"gXYZ", b"bXYZ"]) {
-            let at = find(name)?;
-            *column = [part(at + 8)?, part(at + 12)?, part(at + 16)?];
-        }
-        let own: Matrix = std::array::from_fn(|row| columns.map(|column| column[row]));
-        let paper = [0.9642, 1.0, 0.8249];
-        let day = [0.3127 / 0.329, 1.0, 0.3583 / 0.329];
-        let mut lights = [const { Vec::new() }; 3];
-        for (lights, name) in lights.iter_mut().zip([b"rTRC", b"gTRC", b"bTRC"]) {
-            *lights = curve_of_profile(profile.get(find(name)?..)?)?;
-        }
+        Shades::new(Colours::Profile(profile), BRIGHTEST)
+    }
+
+    /// Makes the shades of colours that are only looked at as bytes.
+    fn new(colours: Colours, brightest: f32) -> Option<Shades> {
         Some(Shades {
-            lights,
+            matrix: colours.matrix(1)?,
+            lights: colours.lights(&numbers_to(255))?,
             fine: Vec::new(),
-            matrix: product(&inverse(&adapted(to_xyz(1), day, paper)), &own),
             wide: [[0.0; 3]; 3],
-            glow: Glow::None,
-            curve: Curve::new(BRIGHTEST),
+            glow: colours.glow(),
+            curve: Curve::new(brightest),
             bytes: bytes_of_light(),
         })
     }
@@ -309,8 +489,7 @@ impl Shades {
     #[inline(always)]
     fn shown(&self, mut light: [f32; 3]) -> [u8; 4] {
         if self.glow == Glow::Scene {
-            let whole = 0.2627 * light[0] + 0.678 * light[1] + 0.0593 * light[2];
-            let factor = whole.powf(0.2) * BRIGHTEST / WHITE;
+            let factor = scene_factor(light);
             light = light.map(|value| value * factor);
         }
         if self.glow != Glow::None {
@@ -351,14 +530,14 @@ impl Shades {
     }
 }
 
-/// Reads a curve of an ICC profile for the numbers from 0 to 255.
-fn curve_of_profile(data: &[u8]) -> Option<Vec<f32>> {
+/// Returns the light a curve of an ICC profile gives numbers.
+fn curve_of_profile(data: &[u8], numbers: &[f32]) -> Option<Vec<f32>> {
     let half = |at: usize| {
         let bytes = data.get(at..at + 2)?;
         Some(u16::from_be_bytes([bytes[0], bytes[1]]))
     };
     let long = |at: usize| Some(u32::from(half(at)?) << 16 | u32::from(half(at + 2)?));
-    let values = (0..256).map(|value| value as f32 / 255.0);
+    let values = numbers.iter().copied();
     match data.get(..4)? {
         b"curv" => {
             let count = long(8)? as usize;

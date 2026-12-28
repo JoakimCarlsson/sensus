@@ -1,7 +1,7 @@
 //! Draws small pictures and checks their pixels.
 
 use crate::names::*;
-use crate::{Call, Context, Layout, Picture, Settings, Sink, Source};
+use crate::{Call, Colors, Context, Layout, Picture, Settings, Sink, Source};
 
 /// The layout of the pixels tests read.
 const COLORS: Layout = Layout {
@@ -169,7 +169,7 @@ fn turns_pictures_before_parts() {
     let texture = gl.new_texture();
     gl.bind_texture(TEXTURE_2D, Some(&texture));
     let picture = Picture {
-        pixels: &pixels,
+        colors: Colors::Bytes(&pixels),
         width: 1,
         height: 3,
         is_multiplied: false,
@@ -193,4 +193,53 @@ fn turns_pictures_before_parts() {
         [[3, 0, 0, 255], [2, 0, 0, 255]]
     );
     assert_eq!(gl.take_error(), NO_ERROR);
+}
+
+/// Numbers of pictures keep their bits, are multiplied by alpha and packed by
+/// cutting off fractions.
+#[test]
+fn keeps_bits_of_pictures() {
+    let mut gl = context(true);
+    let pixels = [[0.5, 0.001, 1.0, 0.5], [0.002, 0.25, 0.0, 1.0]];
+    let texture = gl.new_texture();
+    gl.bind_texture(TEXTURE_2D, Some(&texture));
+    let picture = Picture {
+        colors: Colors::Numbers(&pixels),
+        width: 1,
+        height: 2,
+        is_multiplied: false,
+        multiplies: true,
+        is_flipped: true,
+        has_part: false,
+    };
+    let mut write = |internal, kind| {
+        let layout = Layout { base: RGBA, kind };
+        let source = Source::Picture(picture);
+        gl.tex_image(TEXTURE_2D, 0, internal, [1, 2, 1], 0, layout, source);
+        assert_eq!(gl.take_error(), NO_ERROR);
+        let image = texture.image(0, 0).unwrap();
+        [0, 1].map(|at| image.load(at).map(f32::from_bits))
+    };
+    let made = write(RGBA32F, FLOAT);
+    assert_eq!(made, [[0.002, 0.25, 0.0, 1.0], [0.25, 0.0005, 0.5, 0.5]]);
+    let made = write(RGB10_A2, UNSIGNED_INT_2_10_10_10_REV);
+    let steps = made.map(|[red, green, blue, alpha]| {
+        [red * 1023.0, green * 1023.0, blue * 1023.0, alpha * 3.0].map(|part| part.round() as u32)
+    });
+    assert_eq!(steps, [[2, 255, 0, 3], [255, 0, 511, 1]]);
+}
+
+/// A picture without a size fails and takes the texels away.
+#[test]
+fn takes_pictures_without_size() {
+    let mut gl = context(true);
+    let texture = gl.new_texture();
+    gl.tex_nothing(TEXTURE_2D, 0, COLORS);
+    assert_eq!(gl.take_error(), INVALID_OPERATION);
+    gl.bind_texture(TEXTURE_2D, Some(&texture));
+    gl.tex_image(TEXTURE_2D, 0, RGBA, [2, 2, 1], 0, COLORS, Source::None);
+    gl.tex_nothing(TEXTURE_2D, 0, COLORS);
+    assert_eq!(gl.take_error(), INVALID_VALUE);
+    assert_eq!(gl.take_error(), NO_ERROR);
+    assert_eq!(texture.image(0, 0).unwrap().size(), [0, 0, 1]);
 }

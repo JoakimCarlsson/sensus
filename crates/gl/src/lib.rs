@@ -30,7 +30,7 @@ pub use format::Layout;
 pub use frame::{Sink, Values};
 pub use object::Location;
 pub use program::{Active, Given};
-pub use texture::{Picture, Source};
+pub use texture::{Colors, Picture, Source};
 
 /// Keeps a number between two others. What is not a number becomes the lower.
 #[inline(always)]

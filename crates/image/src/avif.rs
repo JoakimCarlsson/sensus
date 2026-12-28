@@ -1,10 +1,12 @@
 //! AVIF: pictures of AV1 in the boxes of ISO/IEC 23008-12, also with several
 //! frames.
 
-use crate::{Bitmap, Broken, Budget, Frame, MOST_PIXELS, Picture};
+use crate::{
+    Bitmap, Broken, Budget, Deep, Frame, MOST_DEEP_PIXELS, MOST_PIXELS, Picture, Pixel, Space,
+};
 use std::borrow::Cow;
 use std::sync::Arc;
-use video::{Decode, Layout, Meaning, Plane, Samples, Shades, av1};
+use video::{Colours, Decode, Layout, Meaning, Plane, Samples, Shades, av1};
 
 /// The most cells of a grid that are decoded at once.
 const MOST_AT_ONCE: usize = 8;
@@ -520,13 +522,11 @@ fn decode_grid(grid: &Grid, cells: &[&Item]) -> Result<video::Frame, Broken> {
 }
 
 /// Turns frames into bitmaps as the properties say.
-struct Look {
+struct Look<'d> {
     /// What the samples mean, if the file tells.
     meaning: Option<Meaning>,
-    /// How colours of a profile are shown.
-    profile: Option<Shades>,
-    /// Whether there is a profile. Those that cannot be read are left out.
-    has_profile: bool,
+    /// The profile, even if it cannot be read, which leaves it out.
+    profile: Option<&'d [u8]>,
     /// The light of the brightest pixel, in candela per square metre.
     brightest: Option<f32>,
     /// The width and height of what is shown.
@@ -535,12 +535,11 @@ struct Look {
     is_multiplied: bool,
 }
 
-impl Look {
+impl<'d> Look<'d> {
     /// Reads the properties of a picture.
-    fn read(properties: &Properties, size: Option<[u32; 2]>, is_multiplied: bool) -> Look {
+    fn read(properties: &Properties<'d>, size: Option<[u32; 2]>, is_multiplied: bool) -> Look<'d> {
         let mut meaning = None;
         let mut profile = None;
-        let mut has_profile = false;
         for (_, body) in properties.iter().filter(|own| own.0 == *b"colr") {
             match body.split_first_chunk::<4>() {
                 Some((b"nclx", &[_, primaries, _, transfer, _, matrix, range, ..])) => {
@@ -551,10 +550,7 @@ impl Look {
                         is_full: range >> 7 == 1,
                     }));
                 }
-                Some((b"prof" | b"rICC", own)) if !has_profile => {
-                    has_profile = true;
-                    profile = Shades::of_profile(own);
-                }
+                Some((b"prof" | b"rICC", own)) => profile = profile.or(Some(own)),
                 _ => {}
             }
         }
@@ -564,19 +560,20 @@ impl Look {
         Look {
             meaning,
             profile,
-            has_profile,
             brightest: light.filter(|own| *own > 0.0),
             crop: crop.and_then(|(clap, size)| read_crop(clap, size)),
             is_multiplied,
         }
     }
 
-    /// Turns a frame into a bitmap.
-    fn show(
-        &self,
-        mut frame: video::Frame,
-        alpha: Option<&video::Frame>,
-    ) -> Result<Bitmap, Broken> {
+    /// Returns how the colours of a profile are shown.
+    fn shades(&self) -> Option<Shades> {
+        self.profile.and_then(Shades::of_profile)
+    }
+
+    /// Cuts a frame and gives it its meaning. Fails if the colours are not known
+    /// or what says how opaque it is does not fit.
+    fn fit(&self, frame: &mut video::Frame, alpha: Option<&video::Frame>) -> Result<(), Broken> {
         frame.meaning = self.meaning.unwrap_or(frame.meaning);
         if matches!(frame.meaning.matrix, 3 | 10 | 11 | 13 | 14 | 16..) {
             return Err(Broken("the colours of a picture are not known"));
@@ -589,7 +586,18 @@ impl Look {
             frame.width = width.min(frame.width);
             frame.height = height.min(frame.height);
         }
-        let known = if self.has_profile {
+        Ok(())
+    }
+
+    /// Turns a frame into a bitmap, given the shades of the profile.
+    fn show(
+        &self,
+        mut frame: video::Frame,
+        alpha: Option<&video::Frame>,
+        shades: Option<&Shades>,
+    ) -> Result<Bitmap, Broken> {
+        self.fit(&mut frame, alpha)?;
+        let known = if self.profile.is_some() {
             None
         } else {
             Shades::of(frame.meaning, self.brightest)
@@ -597,44 +605,97 @@ impl Look {
         let mut bitmap = Bitmap {
             width: frame.width,
             height: frame.height,
-            pixels: frame.to_rgba_still(self.profile.as_ref().or(known.as_ref())),
+            pixels: frame.to_rgba_still(shades.or(known.as_ref())),
         };
         if let Some(alpha) = alpha {
             add_alpha(&mut bitmap, alpha, self.is_multiplied);
         }
         Ok(bitmap)
     }
+
+    /// Turns a frame into a picture with all its bits.
+    fn show_deep(
+        &self,
+        mut frame: video::Frame,
+        alpha: Option<&video::Frame>,
+        space: Space,
+    ) -> Result<Deep, Broken> {
+        self.fit(&mut frame, alpha)?;
+        let mut made = Deep {
+            width: frame.width,
+            height: frame.height,
+            pixels: frame.to_numbers(),
+        };
+        if let Some(alpha) = alpha {
+            add_deep_alpha(&mut made, alpha, self.is_multiplied);
+        }
+        let colours = match self.profile {
+            Some(profile) => Some(Colours::Profile(profile)),
+            None => Colours::of(frame.meaning),
+        };
+        made.finish(colours, space);
+        Ok(made)
+    }
 }
 
-/// Makes pixels as opaque as a frame says, which may be larger.
-fn add_alpha(bitmap: &mut Bitmap, alpha: &video::Frame, is_multiplied: bool) {
-    let (width, pixels) = (bitmap.width as usize, &mut bitmap.pixels);
+/// Sets how opaque pixels are as a frame says, which may be larger. The samples
+/// are looked up in a table that is made of how far they are from none and how
+/// far all is.
+fn set_alpha<P, T: Copy>(
+    (pixels, width): (&mut [P], u32),
+    alpha: &video::Frame,
+    value: impl Fn(i32, i32) -> T,
+    set: impl Fn(&mut P, T),
+) {
     let scale = 1 << (alpha.depth - 8);
     let (least, span) = if alpha.meaning.is_full {
         (0, 256 * scale - 1)
     } else {
         (16 * scale, 219 * scale)
     };
-    let table: Vec<u8> = (0..256 * scale)
-        .map(|own| (((own - least).clamp(0, span) * 255 + span / 2) / span) as u8)
+    let table: Vec<T> = (0..256 * scale)
+        .map(|own| value((own - least).clamp(0, span), span))
         .collect();
     let plane = &alpha.planes[0];
     let last = table.len() - 1;
-    for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
+    for (y, row) in pixels.chunks_exact_mut(width as usize).enumerate() {
         let start = y * plane.stride;
         match &plane.samples {
             Samples::Bytes(all) => {
                 for (pixel, own) in row.iter_mut().zip(&all[start..]) {
-                    pixel[3] = table[usize::from(*own)];
+                    set(pixel, table[usize::from(*own)]);
                 }
             }
             Samples::Words(all) => {
                 for (pixel, own) in row.iter_mut().zip(&all[start..]) {
-                    pixel[3] = table[usize::from(*own).min(last)];
+                    set(pixel, table[usize::from(*own).min(last)]);
                 }
             }
         }
     }
+}
+
+/// Makes the pixels of a picture with all bits as opaque as a frame says.
+fn add_deep_alpha(picture: &mut Deep, alpha: &video::Frame, is_multiplied: bool) {
+    let value = |own: i32, span: i32| own as f32 / span as f32;
+    let set = |pixel: &mut [f32; 4], own| pixel[3] = own;
+    set_alpha((&mut picture.pixels, picture.width), alpha, value, set);
+    if !is_multiplied {
+        return;
+    }
+    for [colors @ .., alpha] in &mut picture.pixels {
+        for color in colors {
+            *color = if *alpha > 0.0 { *color / *alpha } else { 0.0 };
+        }
+    }
+}
+
+/// Makes pixels as opaque as a frame says.
+fn add_alpha(bitmap: &mut Bitmap, alpha: &video::Frame, is_multiplied: bool) {
+    let pixels = &mut bitmap.pixels;
+    let value = |own: i32, span: i32| ((own * 255 + span / 2) / span) as u8;
+    let set = |pixel: &mut Pixel, own| pixel[3] = own;
+    set_alpha((pixels, bitmap.width), alpha, value, set);
     if !is_multiplied {
         return;
     }
@@ -846,24 +907,44 @@ impl<'d> Tracks<'d> {
         Some(Tracks { color, alpha })
     }
 
+    /// Returns how the frames are shown.
+    fn look(&self) -> Look<'d> {
+        let color = &self.color;
+        let mut alpha = self.alpha.iter();
+        let is_multiplied = alpha.any(|alpha| color.is_linked(b"prem", alpha.id));
+        Look::read(&color.properties, Some(color.size), is_multiplied)
+    }
+
+    /// Starts to decode the frames.
+    fn reel(&self) -> Result<Reel<'_, 'd>, Broken> {
+        Ok(Reel {
+            tracks: self,
+            color: self.color.decoder()?,
+            alpha: self.alpha.as_ref().map(Track::decoder).transpose()?,
+        })
+    }
+
+    /// Decodes the first frame with all its bits.
+    fn decode_deep(&self, space: Space) -> Option<Deep> {
+        let data = self.color.samples[0].0;
+        if orientation(&self.color.properties) != 1 || !is_deep(data) {
+            return None;
+        }
+        let (own, alpha) = self.reel().ok()?.next(0, data).ok()?;
+        self.look().show_deep(own, alpha.as_ref(), space).ok()
+    }
+
     /// Decodes all frames up to the first that is broken.
     fn decode(&self) -> Result<Picture, Broken> {
         let color = &self.color;
-        let alpha = self.alpha.as_ref();
-        let is_multiplied = alpha.is_some_and(|alpha| color.is_linked(b"prem", alpha.id));
-        let look = Look::read(&color.properties, Some(color.size), is_multiplied);
-        let mut decoder = color.decoder()?;
-        let mut alpha_decoder = alpha.map(Track::decoder).transpose()?;
+        let look = self.look();
+        let shades = look.shades();
+        let mut reel = self.reel()?;
         let mut budget = Budget(0);
         let mut show = |at: usize, data: &[u8]| -> Result<Bitmap, Broken> {
-            let own = next(&mut decoder, data)?;
+            let (own, alpha) = reel.next(at, data)?;
             budget.take(own.width, own.height)?;
-            let sample = alpha.and_then(|own| own.samples.get(at));
-            let alpha = match (&mut alpha_decoder, sample) {
-                (Some(decoder), Some(sample)) => Some(next(decoder, sample.0)?),
-                _ => None,
-            };
-            look.show(own, alpha.as_ref())
+            look.show(own, alpha.as_ref(), shades.as_ref())
         };
         let mut frames = Vec::new();
         for (at, (data, duration)) in color.samples.iter().enumerate() {
@@ -887,6 +968,43 @@ impl<'d> Tracks<'d> {
     }
 }
 
+/// Decodes the frames of tracks one after the other.
+struct Reel<'t, 'd> {
+    /// The tracks.
+    tracks: &'t Tracks<'d>,
+    /// Decodes the colours.
+    color: av1::Decoder,
+    /// Decodes how opaque they are.
+    alpha: Option<av1::Decoder>,
+}
+
+impl Reel<'_, '_> {
+    /// Decodes the colours of the next frame, given its number and data, and how
+    /// opaque they are.
+    fn next(
+        &mut self,
+        at: usize,
+        data: &[u8],
+    ) -> Result<(video::Frame, Option<video::Frame>), Broken> {
+        let own = next(&mut self.color, data)?;
+        let track = self.tracks.alpha.as_ref();
+        let sample = track.and_then(|track| track.samples.get(at));
+        let alpha = match (&mut self.alpha, sample) {
+            (Some(decoder), Some(sample)) => Some(next(decoder, sample.0)?),
+            _ => None,
+        };
+        Ok((own, alpha))
+    }
+}
+
+/// Reports whether AV1 has more than 8 bits and is not too large to be kept with
+/// all of them.
+fn is_deep(data: &[u8]) -> bool {
+    av1::describe(data).is_some_and(|own| {
+        own.depth > 8 && u64::from(own.width) * u64::from(own.height) <= MOST_DEEP_PIXELS
+    })
+}
+
 /// Decodes the next frame of a track.
 fn next(decoder: &mut av1::Decoder, data: &[u8]) -> Result<video::Frame, Broken> {
     let mut frames = Vec::new();
@@ -900,22 +1018,86 @@ pub fn read(data: &[u8]) -> Result<Picture, Broken> {
     if let Some(tracks) = Tracks::read(data) {
         return tracks.decode();
     }
-    let items = Items::read(data)?;
-    let item = items.item(items.primary)?;
-    let (frame, alpha) = std::thread::scope(|scope| {
-        let alpha = scope.spawn(|| items.decode_alpha(item));
-        let frame = items.decode(item);
-        let failed = Err(Broken("how opaque a picture is cannot be decoded"));
-        (frame, alpha.join().unwrap_or(failed))
-    });
-    let (frame, alpha) = (frame?, alpha?);
-    let mut links = items.links.iter();
-    let is_multiplied = links.any(|link| link.kind == *b"prem" && link.from == item.id);
-    let size = Some([frame.width, frame.height]);
-    let look = Look::read(&item.properties, size, is_multiplied);
-    let mut picture = Picture::still(look.show(frame, alpha.as_ref())?);
-    picture.orientation = orientation(&item.properties);
+    let still = Still::read(data)?;
+    let (frame, alpha) = still.decode()?;
+    let look = still.look(&frame);
+    let shades = look.shades();
+    let mut picture = Picture::still(look.show(frame, alpha.as_ref(), shades.as_ref())?);
+    picture.orientation = orientation(&still.item().properties);
     Ok(picture)
+}
+
+/// Reads the first picture of a file with more than 8 bits.
+pub fn read_deep(data: &[u8], space: Space) -> Option<Deep> {
+    if let Some(tracks) = Tracks::read(data) {
+        return tracks.decode_deep(space);
+    }
+    let still = Still::read(data).ok()?;
+    if orientation(&still.item().properties) != 1 || !still.is_deep() {
+        return None;
+    }
+    let (frame, alpha) = still.decode().ok()?;
+    let look = still.look(&frame);
+    look.show_deep(frame, alpha.as_ref(), space).ok()
+}
+
+/// A file with a single picture.
+struct Still<'d> {
+    /// What is in the file.
+    items: Items<'d>,
+    /// The place of the one that is shown.
+    shown: usize,
+}
+
+impl<'d> Still<'d> {
+    /// Reads what a file says.
+    fn read(data: &'d [u8]) -> Result<Still<'d>, Broken> {
+        let items = Items::read(data)?;
+        let mut all = items.all.iter();
+        let shown = all.position(|item| item.id == items.primary);
+        Ok(Still {
+            shown: shown.ok_or(Broken("an item is missing"))?,
+            items,
+        })
+    }
+
+    /// Returns the item that is shown.
+    fn item(&self) -> &Item<'d> {
+        &self.items.all[self.shown]
+    }
+
+    /// Reports whether it has more than 8 bits.
+    fn is_deep(&self) -> bool {
+        let item = self.item();
+        if item.kind != *b"grid" {
+            return is_deep(&item.data);
+        }
+        let size = Grid::read(&item.data).map(|grid| grid.size);
+        let fits = size
+            .is_ok_and(|[width, height]| u64::from(width) * u64::from(height) <= MOST_DEEP_PIXELS);
+        let cells = self.items.cells(item.id).unwrap_or_default();
+        fits && cells.first().is_some_and(|cell| is_deep(&cell.data))
+    }
+
+    /// Decodes its colours and how opaque they are.
+    fn decode(&self) -> Result<(video::Frame, Option<video::Frame>), Broken> {
+        let item = self.item();
+        std::thread::scope(|scope| {
+            let alpha = scope.spawn(|| self.items.decode_alpha(item));
+            let frame = self.items.decode(item);
+            let failed = Err(Broken("how opaque a picture is cannot be decoded"));
+            Ok((frame?, alpha.join().unwrap_or(failed)?))
+        })
+    }
+
+    /// Returns how it is shown once it was decoded.
+    fn look(&self, frame: &video::Frame) -> Look<'d> {
+        let item = self.item();
+        let mut links = self.items.links.iter();
+        let is_multiplied = links.any(|link| link.kind == *b"prem" && link.from == item.id);
+        let size = Some([frame.width, frame.height]);
+        Look::read(&item.properties, size, is_multiplied)
+    }
 }
 
 /// Returns the samples of a file with a single picture that has colours and

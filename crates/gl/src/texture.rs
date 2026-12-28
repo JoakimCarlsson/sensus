@@ -9,6 +9,7 @@ use crate::names::*;
 use crate::object::{Attachment, Object, Sampler, Texture};
 use crate::sample::{Params, Unit};
 use crate::shader::Numbers;
+use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -17,11 +18,20 @@ const MOST_LEVELS: u32 = MOST_SIDE.ilog2() + 1;
 /// The most bytes an image may take.
 const MOST_BYTES: u64 = 1 << 31;
 
+/// The colors of pixels of the page.
+#[derive(Clone, Copy, Debug)]
+pub enum Colors<'a> {
+    /// Parts of 8 bits.
+    Bytes(&'a [[u8; 4]]),
+    /// Fractions with more bits, which may lie outside of 0 to 1.
+    Numbers(&'a [[f32; 4]]),
+}
+
 /// Pixels of the page, the top row first.
 #[derive(Clone, Copy, Debug)]
 pub struct Picture<'a> {
     /// The pixels.
-    pub pixels: &'a [[u8; 4]],
+    pub colors: Colors<'a>,
     /// Pixels in a row.
     pub width: u32,
     /// Rows.
@@ -36,12 +46,14 @@ pub struct Picture<'a> {
     pub has_part: bool,
 }
 
-impl Picture<'_> {
-    /// Returns the pixels with the last row first.
-    fn turn(&self) -> Vec<[u8; 4]> {
-        let rows = self.pixels.chunks_exact(self.width.max(1) as usize);
-        rows.rev().flatten().copied().collect()
+/// Returns pixels from one on. If they are to be flipped before a part is
+/// chosen, their last row of a width comes first.
+fn chosen<'p, T: Copy>(pixels: &'p [T], picture: &Picture, start: usize) -> Cow<'p, [T]> {
+    if !(picture.is_flipped && picture.has_part) {
+        return Cow::Borrowed(&pixels[start.min(pixels.len())..]);
     }
+    let rows = pixels.chunks_exact(picture.width.max(1) as usize);
+    Cow::Owned(rows.rev().flatten().skip(start).copied().collect())
 }
 
 /// Where texels come from.
@@ -143,6 +155,65 @@ impl Packing {
             end,
         })
     }
+}
+
+/// Writes pixels with many bits into an image, packed as programs would give
+/// them.
+fn write_numbers(
+    image: &mut Image,
+    part: Part,
+    pixels: &[[f32; 4]],
+    picture: &Picture,
+    layout: Layout,
+    extent: Extent,
+) {
+    let multiplies = picture.multiplies && !picture.is_multiplied;
+    let is_short = layout.kind == UNSIGNED_INT_2_10_10_10_REV && image.format.name == RGB5_A1;
+    let given = if is_short {
+        Layout {
+            base: RGBA,
+            kind: UNSIGNED_SHORT_5_5_5_1,
+        }
+    } else {
+        layout
+    };
+    let texel = given.size();
+    let mut bytes = vec![0; pixels.len() * texel];
+    for (pixel, out) in pixels.iter().zip(bytes.chunks_exact_mut(texel)) {
+        let mut pixel = *pixel;
+        if multiplies {
+            let alpha = pixel[3];
+            for color in &mut pixel[..3] {
+                *color *= alpha;
+            }
+        }
+        match layout.kind {
+            UNSIGNED_INT_2_10_10_10_REV if is_short => {
+                let word = pack_ten(pixel);
+                let color = |from: u32, to: u32| (word >> from & 31) << to;
+                let short = color(5, 11) | color(15, 6) | color(25, 1) | word >> 31;
+                out.copy_from_slice(&(short as u16).to_ne_bytes());
+            }
+            UNSIGNED_INT_2_10_10_10_REV => out.copy_from_slice(&pack_ten(pixel).to_ne_bytes()),
+            _ => layout.write(pixel.map(f32::to_bits), out),
+        }
+    }
+    let rows = Rows {
+        bytes: &bytes,
+        layout: given,
+        row: extent.row / 4 * texel,
+        plane: extent.plane / 4 * texel,
+        is_flipped: picture.is_flipped && !picture.has_part,
+        multiplies: false,
+    };
+    image.write(part, &rows);
+}
+
+/// Packs a color for `UNSIGNED_INT_2_10_10_10_REV`. Fractions are cut off, as
+/// Chrome does.
+fn pack_ten(pixel: [f32; 4]) -> u32 {
+    let part = |at: usize, most: f32| (pixel[at] * most).clamp(0.0, most) as u32;
+    part(0, 1023.0) | part(1, 1023.0) << 10 | part(2, 1023.0) << 20 | part(3, 3.0) << 30
 }
 
 impl Context {
@@ -424,6 +495,11 @@ impl Context {
                 self.fail(INVALID_VALUE, why);
                 return None;
             }
+            Source::Picture(_) if layout.kind == UNSIGNED_INT_5_9_9_9_REV => {
+                let why = "texture: the type cannot be used with pixels of the page";
+                self.fail(INVALID_ENUM, why);
+                return None;
+            }
             Source::Picture(picture) => {
                 let [left, top] = if picture.has_part {
                     [self.unpack.skips[0], self.unpack.skips[1]]
@@ -525,51 +601,92 @@ impl Context {
                 image.write(part, &rows);
             }
             Source::Picture(picture) => {
-                let is_whole = image.format.is_whole();
-                rows.layout = Layout {
-                    base: if is_whole { RGBA_INTEGER } else { RGBA },
-                    kind: UNSIGNED_BYTE,
-                };
-                let mut picture = *picture;
-                let turned = (picture.is_flipped && picture.has_part).then(|| picture.turn());
-                if let Some(turned) = &turned {
-                    picture.pixels = turned;
-                    picture.is_flipped = false;
-                }
-                rows.is_flipped = picture.is_flipped;
-                rows.multiplies = picture.multiplies && !picture.is_multiplied;
-                let start = extent.start / 4;
-                let pixels = &picture.pixels[start.min(picture.pixels.len())..];
-                let small = format::sized(layout.base, layout.kind).filter(|format| {
-                    !format.is_even() && format.kind == Kind::Unorm && *format != image.format
-                });
-                let is_ready = small.is_none() && !(is_whole && rows.multiplies);
-                if (picture.multiplies || !picture.is_multiplied) && is_ready {
-                    rows.bytes = pixels.as_flattened();
-                    image.write(part, &rows);
-                    return;
-                }
-                let mut own = pixels.to_vec();
-                for pixel in &mut own {
-                    let alpha = u32::from(pixel[3]);
-                    for color in &mut pixel[..3] {
-                        let value = u32::from(*color);
-                        if picture.is_multiplied && !picture.multiplies && alpha != 0 {
-                            *color = ((value * 255 + alpha / 2) / alpha).min(255) as u8;
-                        } else if rows.multiplies {
-                            *color = ((value * alpha + 127) / 255) as u8;
-                        }
-                    }
-                    if let Some(small) = small {
-                        let texel = pixel.map(|part| (f32::from(part) / 255.0).to_bits());
-                        let texel = small.round(texel).map(f32::from_bits);
-                        *pixel = texel.map(|part| (part * 255.0).round() as u8);
-                    }
-                }
-                rows.multiplies = false;
-                rows.bytes = own.as_flattened();
-                image.write(part, &rows);
+                self.write_picture(image, part, picture, layout, extent);
             }
+        }
+    }
+
+    /// Writes pixels of the page into an image.
+    fn write_picture(
+        &self,
+        image: &mut Image,
+        part: Part,
+        picture: &Picture,
+        layout: Layout,
+        extent: Extent,
+    ) {
+        let start = extent.start / 4;
+        let pixels = match picture.colors {
+            Colors::Bytes(pixels) => chosen(pixels, picture, start),
+            Colors::Numbers(pixels) => {
+                let pixels = chosen(pixels, picture, start);
+                write_numbers(image, part, &pixels, picture, layout, extent);
+                return;
+            }
+        };
+        let is_whole = image.format.is_whole();
+        let mut rows = Rows {
+            bytes: &[],
+            layout: Layout {
+                base: if is_whole { RGBA_INTEGER } else { RGBA },
+                kind: UNSIGNED_BYTE,
+            },
+            row: extent.row,
+            plane: extent.plane,
+            is_flipped: picture.is_flipped && !picture.has_part,
+            multiplies: picture.multiplies && !picture.is_multiplied,
+        };
+        let small = format::sized(layout.base, layout.kind).filter(|format| {
+            !format.is_even() && format.kind == Kind::Unorm && *format != image.format
+        });
+        let is_ten = layout.kind == UNSIGNED_INT_2_10_10_10_REV;
+        let is_ready = small.is_none() && !is_ten && !(is_whole && rows.multiplies);
+        if (picture.multiplies || !picture.is_multiplied) && is_ready {
+            rows.bytes = pixels.as_flattened();
+            image.write(part, &rows);
+            return;
+        }
+        let mut own = pixels.into_owned();
+        for pixel in &mut own {
+            let alpha = u32::from(pixel[3]);
+            for color in &mut pixel[..3] {
+                let value = u32::from(*color);
+                if picture.is_multiplied && !picture.multiplies && alpha != 0 {
+                    *color = ((value * 255 + alpha / 2) / alpha).min(255) as u8;
+                } else if rows.multiplies && !is_ten {
+                    *color = ((value * alpha + 127) / 255) as u8;
+                }
+            }
+            if let Some(small) = small.filter(|_| !is_ten) {
+                let texel = pixel.map(|part| (f32::from(part) / 255.0).to_bits());
+                let texel = small.round(texel).map(f32::from_bits);
+                *pixel = texel.map(|part| (part * 255.0).round() as u8);
+            }
+        }
+        if is_ten {
+            let numbers = own
+                .iter()
+                .map(|pixel| pixel.map(|part| f32::from(part) / 255.0));
+            let numbers: Vec<[f32; 4]> = numbers.collect();
+            write_numbers(image, part, &numbers, picture, layout, extent);
+            return;
+        }
+        rows.multiplies = false;
+        rows.bytes = own.as_flattened();
+        image.write(part, &rows);
+    }
+
+    /// Does what Chrome does for a picture of the page without a size: it fails
+    /// and leaves the image a function names without texels.
+    pub fn tex_nothing(&mut self, target: u32, level: i32, layout: Layout) {
+        let is_solid = matches!(target, TEXTURE_3D | TEXTURE_2D_ARRAY);
+        if self.goal(target, is_solid).is_none() {
+            return;
+        }
+        self.fail(INVALID_VALUE, "texture: the picture has no size");
+        if self.is_for(target, false) && (self.is_modern || level == 0) {
+            let size = [0, 0, 1];
+            self.tex_image(target, level, layout.base, size, 0, layout, Source::None);
         }
     }
 

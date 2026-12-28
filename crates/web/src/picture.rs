@@ -13,6 +13,7 @@ use css::style::{Basis, FontSizes};
 use css::{Property, Value as CssValue};
 use dom::{Atom, NodeRef, Tree, name};
 use gc::{AnyGc, Gc, Marker, Trace};
+use image::{Deep, Space};
 use js::object::Obj;
 use js::value::{Result, Value};
 use layout::tree::Natural;
@@ -113,6 +114,12 @@ impl Loaded {
         let mut picture = image::read_small(&self.bytes, 0).ok()?;
         picture.turn();
         Some(picture.into_first())
+    }
+
+    /// Reads the pixels with all their bits, if there are more than 8 and Chrome
+    /// keeps them too. They are not kept here.
+    pub fn deep(&self, space: Space) -> Option<Deep> {
+        image::read_deep(&self.bytes, space)
     }
 
     /// Returns the pixels.
