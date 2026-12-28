@@ -5,6 +5,7 @@ use super::{
     ActiveData, ContextData, Drawing, LocationData, POWERS, PrecisionData, data, with, wrap_as,
 };
 use crate::bind::{Class, both, call};
+use crate::codecs::frame::FrameData;
 use crate::idl::Interface;
 use crate::web::Web;
 use gl::names::*;
@@ -324,6 +325,8 @@ enum Origin {
     Late,
     /// The part that was asked for is not there.
     Wrong,
+    /// The source is a `VideoFrame` that was closed.
+    Closed,
     /// The source has no pixels.
     Empty,
 }
@@ -348,6 +351,11 @@ impl Origin {
         }
         if is_loading(web, args, at) {
             return Ok(Origin::Late);
+        }
+        let object = own.as_object();
+        let frame = object.as_ref().and_then(crate::object::data::<FrameData>);
+        if frame.is_some_and(|frame| frame.shot().is_none()) {
+            return Ok(Origin::Closed);
         }
         let pixels = Pixels::of(web, args, at)?;
         Ok(pixels.map_or(Origin::Empty, Origin::Pixels))
@@ -390,6 +398,7 @@ impl Origin {
                 gl.fail(INVALID_OPERATION, "texture: a PIXEL_UNPACK_BUFFER is bound");
             }
             Origin::Empty => gl.fail(INVALID_VALUE, "texture: the source has no pixels"),
+            Origin::Closed => gl.fail(INVALID_OPERATION, "texture: the VideoFrame was closed"),
             Origin::Late => {}
         }
     }

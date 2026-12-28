@@ -94,6 +94,16 @@ impl Picture {
         self.frame.time
     }
 
+    /// Returns its samples with what they mean, and by how many quarters it is
+    /// turned to the right, unless parts of it can be seen through.
+    pub fn samples(&self) -> Option<(Frame, u8)> {
+        let frame = Frame {
+            meaning: self.meaning.unwrap_or(self.frame.meaning),
+            ..Frame::clone(&self.frame)
+        };
+        self.alpha.is_none().then_some((frame, self.turns))
+    }
+
     /// Returns the pixels.
     pub fn surface(&self) -> Surface {
         let (width, height) = (self.frame.width, self.frame.height);

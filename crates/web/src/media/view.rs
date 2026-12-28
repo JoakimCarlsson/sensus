@@ -45,6 +45,11 @@ fn request(vm: &Vm, args: &Args) -> Result {
     let web = Web::of(vm);
     let node = video_of(web, args)?;
     let function = args.get(0);
+    if args.list.is_empty() {
+        let message = "Failed to execute 'requestVideoFrameCallback' on 'HTMLVideoElement': \
+                       1 argument required, but only 0 present.";
+        return Err(web.fail(ErrorKind::Type, message));
+    }
     if !function.as_object().is_some_and(|own| own.is_callable()) {
         let message = "Failed to execute 'requestVideoFrameCallback' on 'HTMLVideoElement': \
                        parameter 1 is not of type 'Function'.";
@@ -83,6 +88,11 @@ impl Web {
     /// Returns the pixels of the picture a video shows, unless it has none.
     pub fn video_surface(&self, node: NodeRef) -> Option<Arc<Surface>> {
         let media = self.media(node);
+        if media.reel().is_none() && self.stream_of(node).is_some() {
+            self.notice_picture(node);
+            let still = media.still.borrow();
+            return still.as_ref().map(|own| Arc::clone(&own.0));
+        }
         if media.ready.get() < HAVE_CURRENT_DATA && media.shown.borrow().is_none() {
             return None;
         }
@@ -104,6 +114,20 @@ impl Web {
         }
         let shown = media.shown.borrow();
         shown.as_ref().map(|own| Arc::clone(&own.1))
+    }
+
+    /// Returns the samples of the picture of a file a video shows, as they were
+    /// decoded, and by how many quarters it is turned to the right.
+    pub fn video_samples(&self, node: NodeRef) -> Option<(video::Frame, u8)> {
+        let media = self.media(node);
+        media.reel()?;
+        self.video_surface(node)?;
+        media.shown.borrow().as_ref()?.0.samples()
+    }
+
+    /// Returns the position of a video in microseconds.
+    pub fn video_time(&self, node: NodeRef) -> i64 {
+        super::spans::micros(self.media(node).now())
     }
 
     /// Returns what a video shows to a program that draws it. Nothing is
@@ -192,7 +216,11 @@ impl Web {
     fn tell_video(&self, node: NodeRef) {
         let media = self.media(node);
         let is_ready = media.ready.get() >= HAVE_CURRENT_DATA && !media.seeking.get();
-        if media.callbacks.borrow().is_empty() || !is_ready || !self.projector(node) {
+        let is_stream = media.reel().is_none();
+        if media.callbacks.borrow().is_empty() || !is_ready {
+            return;
+        }
+        if !is_stream && !self.projector(node) {
             return;
         }
         let is_playing = media.since.get().is_some();
@@ -200,21 +228,30 @@ impl Web {
             true => Duration::ZERO,
             false => PATIENCE,
         };
-        let picture = {
+        let picture = if is_stream {
+            self.notice_picture(node);
+            let still = media.still.borrow();
+            still.as_ref().map(|own| i64::from(own.1))
+        } else {
             let projector = media.projector.borrow();
             projector
                 .as_ref()
                 .and_then(|own| own.picture(self.pace(&media), patience))
+                .map(|own| own.time())
         };
         if is_playing {
             self.want_frame();
         }
-        let Some(time) = picture.map(|own| own.time()) else {
+        let Some(picture) = picture else {
             return;
         };
-        if media.presented.replace(Some(time)) == Some(time) {
+        if media.presented.replace(Some(picture)) == Some(picture) {
             return;
         }
+        let time = match is_stream {
+            true => super::spans::micros(media.now()),
+            false => picture,
+        };
         media.presentations.set(media.presentations.get() + 1);
         self.call_back(node, &media, time);
     }

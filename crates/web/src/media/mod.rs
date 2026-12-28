@@ -4,6 +4,7 @@
 //! promises are those programs see in Chrome.
 
 pub mod capabilities;
+mod constraints;
 mod cues;
 pub mod inset;
 mod load;
@@ -11,10 +12,12 @@ mod members;
 pub mod play;
 mod projector;
 mod reel;
+pub mod remote;
 pub mod source;
 mod spans;
 pub mod speaker;
 mod stock;
+pub mod stream;
 pub mod view;
 
 use crate::idl::Interface;
@@ -35,6 +38,7 @@ use speaker::{Relay, Speaker};
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::time::Instant;
+use stream::Queues;
 use time::clock;
 
 /// No source was chosen.
@@ -128,6 +132,18 @@ pub struct Media {
     speaker: RefCell<Option<Speaker>>,
     /// Plays a `MediaStream`.
     relay: RefCell<Option<Relay>>,
+    /// Hands the sound to the streams that were made of the element.
+    tap: RefCell<Option<Speaker>>,
+    /// Hands the sound of the stream the element plays to them.
+    tap_relay: RefCell<Option<Relay>>,
+    /// The queues of those streams.
+    taps: Queues,
+    /// Those streams.
+    captures: RefCell<Vec<Obj>>,
+    /// The picture of the `MediaStream` that is shown and its number.
+    still: RefCell<Option<(Arc<Surface>, u32)>>,
+    /// The name of the device that is to play the sound.
+    pub sink: RefCell<String>,
     /// How many seconds were played before playback started again, since the
     /// sound began.
     laps: Cell<f64>,
@@ -203,6 +219,7 @@ unsafe impl Trace for Media {
         for (object, _) in &*self.pending.borrow() {
             object.trace(marker);
         }
+        self.captures.borrow().trace(marker);
         self.list.trace(marker);
         self.element_tracks.borrow().trace(marker);
         self.own_tracks.borrow().trace(marker);
@@ -249,6 +266,12 @@ impl Media {
             has_poster: Cell::new(true),
             speaker: RefCell::new(None),
             relay: RefCell::new(None),
+            tap: RefCell::new(None),
+            tap_relay: RefCell::new(None),
+            taps: Queues::default(),
+            captures: RefCell::default(),
+            still: RefCell::new(None),
+            sink: RefCell::default(),
             laps: Cell::new(0.0),
             is_told: Cell::new(false),
             is_sought: Cell::new(true),
@@ -383,6 +406,14 @@ impl Media {
         self.clock.set(self.clock.get() + 1);
     }
 
+    /// Stops all that plays its sound.
+    fn hush(&self) {
+        self.speaker.take();
+        self.relay.take();
+        self.tap.take();
+        self.tap_relay.take();
+    }
+
     /// Moves the stopped clock to a position.
     fn put(&self, at: f64) {
         self.position.set(at);
@@ -447,8 +478,8 @@ fn ranges(web: &Web, parts: Vec<(f64, f64)>) -> Value {
         .into()
 }
 
-/// Media elements and `MediaSource`s other threads may know, by number.
-/// Elements are only there as long as something else keeps them. Sources live as
+/// Media elements and `MediaSource`s other threads may know, by number, and
+/// `MediaStream`s. Elements and streams are only there as long as something else keeps them. Sources live as
 /// long as the element that plays them, or as their address.
 #[derive(Default)]
 pub struct Known {
@@ -456,6 +487,8 @@ pub struct Known {
     nodes: RefCell<Vec<(u32, NodeRef)>>,
     /// The sources.
     sources: RefCell<Vec<(u32, Obj, Arc<Link>)>>,
+    /// The streams.
+    streams: RefCell<Vec<Obj>>,
 }
 
 unsafe impl Trace for Known {
@@ -487,6 +520,9 @@ impl Weak for Known {
         self.sources
             .borrow_mut()
             .retain(|(_, source, _)| marker.is_marked(*source));
+        self.streams
+            .borrow_mut()
+            .retain(|stream| marker.is_marked(*stream));
     }
 }
 

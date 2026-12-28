@@ -334,7 +334,7 @@ fn read_descriptors(web: &Web, class: Obj) -> Result<Vec<Descriptor>> {
     let kind = dictionary_named("AudioParamDescriptor").expect("the interfaces name it");
     let (iterator, next) = web.get_iterator(given)?;
     while let Some(own) = web.next_value(iterator, next)? {
-        let own = web.convert_dictionary(kind, own, "registerProcessor")?;
+        let own = web.convert_dictionary(kind, own)?;
         let read = |name: &str, usual| super::number(web, own, name, usual) as f32;
         let made = Descriptor {
             name: web.string_field(own, "name").unwrap_or_default(),

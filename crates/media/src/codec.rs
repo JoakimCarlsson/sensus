@@ -195,6 +195,14 @@ impl Adts {
     }
 }
 
+/// Reads the header of an ADTS frame. Returns the AudioSpecificConfig that says
+/// the same, and the data behind the header.
+pub fn adts(bytes: &[u8]) -> Option<([u8; 2], &[u8])> {
+    let head = Adts::read(bytes)?;
+    let end = (head.size as usize).min(bytes.len());
+    Some((head.setup, bytes.get(head.head as usize..end)?))
+}
+
 /// What STREAMINFO says about a FLAC stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlacInfo {

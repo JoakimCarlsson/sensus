@@ -34,6 +34,8 @@ pub struct Decoder {
     pool: Pool,
     /// The segments of all blocks.
     segments: Vec<u8>,
+    /// Whether the last packet was broken.
+    is_damaged: bool,
 }
 
 impl Decoder {
@@ -186,7 +188,9 @@ impl Decode for Decoder {
     /// Decodes a packet. If it is empty or damaged, the last picture is shown
     /// again.
     fn decode(&mut self, data: &[u8], time: i64, out: &mut Vec<Arc<Frame>>) -> Result<(), Broken> {
-        match self.frame(data, time) {
+        let result = self.frame(data, time);
+        self.is_damaged = result.is_err();
+        match result {
             Ok(shown) => out.extend(shown),
             Err(broken) => {
                 let last = self.slots[0].as_ref().ok_or(broken)?;
@@ -197,6 +201,10 @@ impl Decode for Decoder {
             }
         }
         Ok(())
+    }
+
+    fn was_damaged(&self) -> bool {
+        self.is_damaged
     }
 
     fn flush(&mut self, _out: &mut Vec<Arc<Frame>>) {}

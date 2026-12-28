@@ -239,7 +239,7 @@ pub fn new_event(
     let given = web.object_with(fields);
     let members = match dictionary_of(interface) {
         Some(number) if !fields.is_empty() || interface != EVENT => web
-            .convert_dictionary(number, given.into(), "event")
+            .convert_dictionary(number, given.into())
             .unwrap_or_else(|_| {
                 web.take_exception();
                 given.into()

@@ -918,6 +918,29 @@ pub fn read(data: &[u8]) -> Result<Picture, Broken> {
     Ok(picture)
 }
 
+/// Returns the samples of a file with a single picture that has colours and
+/// through which nothing is seen.
+pub fn samples(data: &[u8]) -> Option<video::Frame> {
+    if Tracks::read(data).is_some() {
+        return None;
+    }
+    let items = Items::read(data).ok()?;
+    let item = items.item(items.primary).ok()?;
+    if items.decode_alpha(item).ok()?.is_some() {
+        return None;
+    }
+    let mut frame = items.decode(item).ok()?;
+    let size = Some([frame.width, frame.height]);
+    let look = Look::read(&item.properties, size, false);
+    frame.meaning = look.meaning.unwrap_or(frame.meaning);
+    if let Some([width, height]) = look.crop {
+        frame.width = width.min(frame.width);
+        frame.height = height.min(frame.height);
+    }
+    let is_plain = frame.meaning.matrix == 0 || frame.layout == video::Layout::Gray;
+    (!is_plain).then_some(frame)
+}
+
 /// Returns the size of the picture after it was turned.
 pub fn measure(data: &[u8]) -> Option<(u32, u32)> {
     let (properties, size) = match Tracks::read(data) {

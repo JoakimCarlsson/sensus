@@ -40,6 +40,8 @@ pub enum Note {
     Sound(crate::audio::Note),
     /// Something happened to what a media element plays.
     Media(crate::media::Note),
+    /// Something happened to what a decoder of a program does.
+    Codec(Box<crate::codecs::Note>),
 }
 
 /// Where other threads leave notes for an engine.
@@ -246,6 +248,7 @@ impl Web {
                 Note::Service(news) => crate::service::container::follow(self, news),
                 Note::Sound(note) => crate::audio::follow(self, note),
                 Note::Media(note) => crate::media::follow(self, note),
+                Note::Codec(note) => crate::codecs::follow(self, *note),
             }
         }
     }

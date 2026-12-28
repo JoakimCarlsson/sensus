@@ -286,6 +286,8 @@ pub struct Roots {
     pub inset: crate::media::inset::Inset,
     /// Contexts of sound that something may happen to, by number.
     pub sounds: RefCell<FastMap<u32, Obj>>,
+    /// Decoders of programs that have something to do, by number.
+    pub codecs: RefCell<FastMap<u32, Obj>>,
     /// What is to be done later.
     pub tasks: Tasks,
     /// What the user does with the mouse.
@@ -347,6 +349,9 @@ unsafe impl Trace for Roots {
         self.inset.trace(marker);
         for sound in self.sounds.borrow().values() {
             sound.trace(marker);
+        }
+        for codec in self.codecs.borrow().values() {
+            codec.trace(marker);
         }
         for port in self.ports.borrow().values() {
             port.trace(marker);
@@ -643,6 +648,18 @@ impl Web {
         result
     }
 
+    /// Does something with an object in a task and in the realm of a window or
+    /// worker, unless that is gone by then.
+    pub fn queue_in(&self, global: Obj, object: Obj, work: impl FnOnce(&Web, Obj) + 'static) {
+        self.queue_task(vec![global.erase(), object.erase()], move |web, held| {
+            let global: Obj = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
+            let object: Obj = unsafe { Gc::from_ptr(held[1].as_ptr().cast()) };
+            if let Some(scope) = web.scope_of(global).filter(|_| !web.is_gone(global)) {
+                web.in_realm(scope.realm(), || work(web, object));
+            }
+        });
+    }
+
     /// Runs a function during which no microtasks run.
     pub fn nested<R>(&self, body: impl FnOnce() -> R) -> R {
         self.depth.set(self.depth.get() + 1);
@@ -744,8 +761,7 @@ impl Web {
 
     /// Throws an exception of the platform.
     pub fn fail_dom(&self, name: &str, message: &str) -> Thrown {
-        let error = crate::error::new_exception(self, name, message);
-        self.throw(error.into())
+        self.fail_with(crate::error::new_exception(self, name, message), None)
     }
 
     /// Returns the current document.

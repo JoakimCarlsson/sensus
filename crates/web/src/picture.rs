@@ -518,6 +518,29 @@ fn pick(
     best.map(|(offer, density)| (offer.url.clone(), density))
 }
 
+/// Reports whether an element is a picture inside of a drawing.
+pub fn is_svg_image(node: NodeRef) -> bool {
+    node.as_element()
+        .is_some_and(|own| own.namespace == dom::Namespace::Svg && own.local == name::image)
+}
+
+/// Reports whether an element shows a picture that programs hear of.
+pub fn is_picture(node: NodeRef) -> bool {
+    node.is_html(name::img) || is_svg_image(node)
+}
+
+/// Returns the address an element names for its picture, as it was written.
+fn source_of(node: NodeRef) -> Option<String> {
+    if !is_svg_image(node) {
+        return attribute(node, name::src);
+    }
+    attribute(node, name::href).or_else(|| {
+        let linked = node.as_element()?;
+        let linked = linked.attribute_ns(dom::Namespace::XLink, name::href);
+        linked.map(|own| own.to_string())
+    })
+}
+
 /// Returns the `picture` around an element.
 fn picture_around(node: NodeRef) -> Option<NodeRef> {
     node.parent()
@@ -552,7 +575,7 @@ impl Web {
                 }
             }
         }
-        read(node, attribute(node, name::src))
+        read(node, source_of(node))
     }
 
     /// Changes what is known about the picture of an element.
@@ -578,7 +601,7 @@ impl Web {
         let own = self.info(node);
         let ticket = own.ticket.get() + 1;
         own.ticket.set(ticket);
-        let src = attribute(node, name::src).unwrap_or_default();
+        let src = source_of(node).unwrap_or_default();
         let has_offers = attribute(node, name::srcset).is_some() || picture_around(node).is_some();
         if !src.is_empty()
             && !has_offers
@@ -687,7 +710,7 @@ impl Web {
     fn load_picture(&self, node: NodeRef, ticket: u32) {
         let document = node.owner();
         let Some((text, density)) = self.choose_picture(node) else {
-            let has_any = attribute(node, name::src).is_some()
+            let has_any = source_of(node).is_some()
                 || attribute(node, name::srcset).is_some()
                 || picture_around(node).is_some();
             return self.fail_picture(node, Progress::Missing, String::new(), has_any);
@@ -861,7 +884,7 @@ impl Web {
         if self.global_for(top.owner()).is_none() {
             return;
         }
-        let pictures = top.descendants().filter(|node| node.is_html(name::img));
+        let pictures = top.descendants().filter(|node| is_picture(*node));
         for node in self.hold(pictures.collect()).iter() {
             self.update_picture(*node);
         }
@@ -869,7 +892,7 @@ impl Web {
 
     /// Follows an element that came into or left a `picture`, or changed there.
     pub fn picture_moved(&self, node: NodeRef, parent: Option<NodeRef>) {
-        if node.is_html(name::img) {
+        if is_picture(node) {
             self.update_picture(node);
         } else if node.is_html(name::source)
             && let Some(parent) = parent.filter(|parent| parent.is_html(Atom::new("picture")))

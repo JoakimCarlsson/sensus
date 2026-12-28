@@ -377,6 +377,7 @@ impl Web {
         self.drop_services(global);
         self.drop_sources(global, false);
         self.drop_sounds(global);
+        self.drop_codecs(global);
         self.drop_players(global);
         self.stop_workers(Some(global));
     }

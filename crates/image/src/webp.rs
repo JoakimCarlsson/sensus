@@ -157,6 +157,20 @@ pub fn read(data: &[u8]) -> Result<Picture, Broken> {
     })
 }
 
+/// Returns the samples of a file with a single picture that lost detail and
+/// through which nothing is seen.
+pub fn samples(data: &[u8]) -> Option<video::Frame> {
+    let mut found = None;
+    for (kind, body) in Parts(data.get(12..)?) {
+        match &kind {
+            b"ALPH" | b"ANMF" | b"VP8L" => return None,
+            b"VP8 " => found = found.or(Some(body)),
+            _ => {}
+        }
+    }
+    vp8::samples(found?)
+}
+
 /// Makes a file of some parts.
 fn join(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
     let sizes = parts

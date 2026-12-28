@@ -141,6 +141,12 @@ fn supported(object: Obj) -> Option<&'static [&'static str]> {
             "allow-top-navigation-by-user-activation",
             "allow-top-navigation-to-custom-protocols",
         ]),
+        ("video" | "audio", "controlslist") => Some(&[
+            "nodownload",
+            "nofullscreen",
+            "noplaybackrate",
+            "noremoteplayback",
+        ]),
         ("link", "blocking") | ("script", "blocking") | ("style", "blocking") => Some(&["render"]),
         _ => None,
     }

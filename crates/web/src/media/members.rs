@@ -5,16 +5,16 @@ use super::{
     Failure, HAVE_CURRENT_DATA, HAVE_NOTHING, Media, Ranges, can_play, is_ended, ranges, spans,
 };
 use crate::bind::{Class, both, call};
+use crate::convert::shown_number;
 use crate::form::attribute;
 use crate::idl::Interface;
 use crate::object::data;
 use crate::reflect::enumerated;
 use crate::web::Web;
-use dom::name;
+use dom::{Atom, name};
 use gc::{Gc, Marker, Trace};
 use js::object::Obj;
 use js::value::{Result, Value};
-use js::vm::ErrorKind;
 
 /// Returns the state of the element an object stands for.
 fn state(web: &Web, this: Obj) -> Gc<Media> {
@@ -27,21 +27,39 @@ fn part(web: &Web, this: Obj, index: Value, pick: fn((f64, f64)) -> f64) -> Resu
     let index = index.as_number().unwrap_or(0.0) as usize;
     match parts.get(index) {
         Some(part) => Ok(Value::number(pick(*part))),
-        None => Err(crate::exotic::fail_index(web)),
+        None => {
+            let (count, index) = (parts.len(), index as u32);
+            let is_equal = if index as usize == count {
+                "or equal to "
+            } else {
+                ""
+            };
+            let message = format!(
+                "The index provided ({index}) is greater than {is_equal}the maximum bound ({count})."
+            );
+            Err(web.fail_dom("IndexSizeError", &message))
+        }
     }
 }
 
-/// Changes the playback rate or the one to start with.
+/// Changes the playback rate or the one to start with, which Chrome leaves as it
+/// is if it is given one that cannot be had.
 fn set_rate(web: &Web, this: Obj, value: Value, is_default: bool) -> Result {
     let node = web.node(this);
     let media = web.media(node);
     let rate = value.as_number().unwrap_or(1.0);
     if rate != 0.0 && !(0.0625..=16.0).contains(&rate) {
+        if is_default {
+            return Ok(Value::UNDEFINED);
+        }
         let message = format!(
             "The provided playback rate ({}) is not in the supported playback range.",
-            web.string(web.to_str(value)?.into())
+            shown_number(rate)
         );
         return Err(web.fail_dom("NotSupportedError", &message));
+    }
+    if web.stream_of(node).is_some() {
+        return Ok(Value::UNDEFINED);
     }
     if is_default {
         if media.default_rate.replace(rate) != rate {
@@ -58,13 +76,6 @@ fn set_rate(web: &Web, this: Obj, value: Value, is_default: bool) -> Result {
 
 /// Sets what an element plays instead of a file.
 fn set_object(web: &Web, this: Obj, value: Value) -> Result {
-    if let Some(object) = value.as_object()
-        && !super::source::is_handle(&object)
-        && crate::audio::stream::is_live(&object).is_none()
-    {
-        let message = "The provided value is not of type '(MediaSourceHandle or MediaStream)'.";
-        return Err(web.fail(ErrorKind::Type, message));
-    }
     if let Some(object) = value.as_object() {
         super::source::use_up(&object);
     }
@@ -161,6 +172,7 @@ pub const CLASSES: &[Class] = &[
                 "currentTime",
                 |web, this, _| {
                     let media = state(web, this);
+                    web.notice_picture(web.node(this));
                     let time = match media.ready.get() {
                         HAVE_NOTHING => media.start.get(),
                         _ => media.now(),
@@ -172,10 +184,6 @@ pub const CLASSES: &[Class] = &[
                     Ok(Value::UNDEFINED)
                 },
             ),
-            call("fastSeek", |web, this, args| {
-                web.seek_media(web.node(this), args[0].as_number().unwrap_or(0.0));
-                Ok(Value::UNDEFINED)
-            }),
             call("duration", |web, this, _| {
                 Ok(Value::number(state(web, this).length()))
             }),
@@ -211,7 +219,7 @@ pub const CLASSES: &[Class] = &[
                 |web, this, args| {
                     let volume = args[0].as_number().unwrap_or(0.0);
                     if !(0.0..=1.0).contains(&volume) {
-                        return Err(crate::exotic::fail_index(web));
+                        return Err(web.fail_range("IndexSizeError", "volume", volume, "[0, 1]"));
                     }
                     if state(web, this).volume.replace(volume) != volume {
                         web.tune_media(web.node(this));
@@ -238,6 +246,10 @@ pub const CLASSES: &[Class] = &[
             call("pause", |web, this, _| {
                 web.pause_media(web.node(this));
                 Ok(Value::UNDEFINED)
+            }),
+            call("controlsList", |web, this, _| {
+                let local = Atom::new("controlslist");
+                crate::tokens::list_for(web, this, "controlsList", local)
             }),
             call("textTracks", |web, this, _| {
                 let node = web.node(this);

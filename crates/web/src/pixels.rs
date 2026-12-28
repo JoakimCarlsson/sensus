@@ -2,6 +2,7 @@
 
 use crate::bind::{Class, NEW, call};
 use crate::canvas::Canvas;
+use crate::codecs::frame::FrameData;
 use crate::files::blob_of;
 use crate::idl::Interface;
 use crate::object::data;
@@ -228,6 +229,9 @@ impl Web {
         if let Some(bitmap) = data::<BitmapData>(&object) {
             return bitmap.raw.borrow().clone();
         }
+        if let Some(frame) = data::<FrameData>(&object) {
+            return frame.plain();
+        }
         if let Some(canvas) = self.canvas_of(object) {
             return canvas.plain().map(|pixels| pixels.to_vec());
         }
@@ -261,6 +265,12 @@ impl Web {
                 surface,
                 is_clean: bitmap.is_clean.get(),
             }));
+        }
+        if let Some(frame) = data::<FrameData>(&object) {
+            return match frame.drawable() {
+                None => fail("The VideoFrame has been closed"),
+                found => Ok(found),
+            };
         }
         if let Some(canvas) = self.canvas_of(object) {
             let (width, height) = canvas.size();

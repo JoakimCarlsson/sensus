@@ -215,6 +215,11 @@ impl Queue {
         }
     }
 
+    /// Returns how many hold on to it.
+    pub fn users(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+
     /// Returns how many seconds of sound wait.
     pub fn seconds(&self) -> f64 {
         self.lock().seconds()
@@ -295,6 +300,17 @@ impl Unit for Stream {
 /// The most seconds of sound that wait for somebody who does not take them.
 const MOST_WAITING: f64 = 0.5;
 
+/// Hands a sound to all queues that somebody still plays and that are not full.
+pub fn hand(queues: &Mutex<Vec<Queue>>, sound: &Sound) {
+    let mut queues = queues.lock().unwrap_or_else(PoisonError::into_inner);
+    queues.retain(|queue| queue.users() > 1);
+    for queue in &*queues {
+        if queue.seconds() < MOST_WAITING {
+            queue.push(sound.clone());
+        }
+    }
+}
+
 /// Hands its input to queues.
 #[derive(Default)]
 pub struct Tap {
@@ -304,20 +320,12 @@ pub struct Tap {
 
 impl Unit for Tap {
     fn process(&mut self, io: Io<'_>, env: &mut Env<'_>) -> bool {
-        let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
-        queues.retain(|queue| Arc::strong_count(&queue.0) > 1);
-        for queue in &*queues {
-            if queue.seconds() < MOST_WAITING {
-                queue.push(Sound {
-                    rate: env.rate as u32,
-                    channels: io.inputs[0]
-                        .channels()
-                        .iter()
-                        .map(|own| own.to_vec())
-                        .collect(),
-                });
-            }
-        }
+        let channels = io.inputs[0].channels().iter();
+        let sound = Sound {
+            rate: env.rate as u32,
+            channels: channels.map(|own| own.to_vec()).collect(),
+        };
+        hand(&self.queues, &sound);
         true
     }
 

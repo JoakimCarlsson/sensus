@@ -6,6 +6,21 @@ use video::{Decode, Frame, Samples};
 /// Why a frame cannot be read.
 const DAMAGED: Broken = Broken("the frame is damaged");
 
+/// Returns the samples of a frame.
+pub fn samples(data: &[u8]) -> Option<Frame> {
+    let mut frames = Vec::new();
+    let mut decoder = video::vp8::Decoder::new(&[]).ok()?;
+    decoder.decode(data, 0, &mut frames).ok()?;
+    let mut frame = Frame::clone(frames.first()?);
+    frame.meaning = video::Meaning {
+        primaries: 1,
+        transfer: 13,
+        matrix: 6,
+        is_full: false,
+    };
+    Some(frame)
+}
+
 /// Reads a frame and returns its size and the brightness and color planes as
 /// pixels without transparency.
 pub fn read(data: &[u8]) -> Result<Bitmap, Broken> {

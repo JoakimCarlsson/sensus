@@ -151,6 +151,11 @@ impl Drop for Context {
 }
 
 impl Context {
+    /// Returns how many samples it computes in a second.
+    pub fn rate(&self) -> u32 {
+        self.engine.rate() as u32
+    }
+
     /// Returns a wave with a name.
     pub fn wave(&self, form: Form) -> Arc<Wave> {
         let mut waves = self.waves.borrow_mut();

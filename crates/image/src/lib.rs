@@ -251,6 +251,17 @@ pub fn read(data: &[u8]) -> Result<Picture, Broken> {
     read_small(data, 0)
 }
 
+/// Returns the samples of a file with a single picture of brightness and colour,
+/// as they were stored, unless parts of it can be seen through. It is not turned.
+pub fn samples(data: &[u8]) -> Option<video::Frame> {
+    match Kind::of(data)? {
+        Kind::Jpeg => jpeg::samples(data),
+        Kind::Webp => webp::samples(data),
+        Kind::Avif => avif::samples(data),
+        _ => None,
+    }
+}
+
 /// Reads a picture that is going to be shown at least `1 << shift` times
 /// smaller than it is. It may come out that much smaller, each pixel an average, but only by
 /// powers of two and only if that saves work.

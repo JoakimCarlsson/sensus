@@ -4,13 +4,14 @@
 use super::projector::Pace;
 use super::reel::{Content, Reel};
 use super::spans::{micros, seconds};
-use super::speaker::{Manner, Output, Speaker};
+use super::speaker::{Manner, Output, Speaker, Tapped};
 use super::stock::{Fault, Side};
+use super::stream;
 use super::{
     EMPTY, HAVE_CURRENT_DATA, HAVE_ENOUGH_DATA, HAVE_FUTURE_DATA, HAVE_METADATA, HAVE_NOTHING,
-    LOADING, Media, NETWORK, UNSUPPORTED, has, is_ended,
+    IDLE, LOADING, Media, NETWORK, UNSUPPORTED, has, is_ended,
 };
-use crate::audio::stream;
+use crate::audio::stream::queue_of;
 use crate::event;
 use crate::web::Web;
 use dom::{NodeRef, name};
@@ -31,6 +32,8 @@ const TRACKS_WAIT: Duration = Duration::from_millis(5);
 /// How long it takes until an element that starts once it is seen is looked at
 /// again.
 const SIGHT_WAIT: Duration = Duration::from_millis(200);
+/// How long it takes until the pictures of a stream are looked at again.
+const STREAM_WAIT: Duration = Duration::from_millis(40);
 /// What must follow the position for playback to go on, in seconds.
 const LEAST_AHEAD: f64 = 0.05;
 /// What is said when the program could not append more.
@@ -116,7 +119,9 @@ impl Web {
     /// there, or that it was played to some place.
     pub(super) fn follow_reel(&self, node: NodeRef) {
         let media = self.media(node);
-        let Some(reel) = media.reel() else { return };
+        let Some(reel) = media.reel() else {
+            return self.follow_stream(node);
+        };
         if media.code.get() != 0 {
             return;
         }
@@ -233,6 +238,7 @@ impl Web {
                 web.seek_media(node, start);
             }
             let ticket = media.ticket.get();
+            web.feed_captures(node);
             event::fire_at(web, node, "loadedmetadata", 0);
             if media.ticket.get() != ticket {
                 return;
@@ -400,12 +406,14 @@ impl Web {
         let is_playing = !media.paused.get()
             && media.ready.get() >= HAVE_FUTURE_DATA
             && !media.seeking.get()
-            && !is_ended(node, &media);
+            && !is_ended(node, &media)
+            && self
+                .stream_of(node)
+                .is_none_or(|own| stream::is_live(&own) == Some(true));
         if !is_playing {
             media.stop_clock();
-            media.speaker.take();
-            media.relay.take();
-            if let Some(queue) = stream::queue_of(node) {
+            media.hush();
+            if let Some(queue) = queue_of(node) {
                 queue.clear();
             }
             return;
@@ -413,6 +421,7 @@ impl Web {
         if media.since.get().is_none() {
             media.since.set(Some(clock::now()));
             self.start_speaker(node);
+            self.start_tap(node);
             self.want_media_frame(node);
         }
         self.schedule_tick(node);
@@ -422,8 +431,7 @@ impl Web {
     pub fn restart_clock(&self, node: NodeRef) {
         let media = self.media(node);
         media.stop_clock();
-        media.speaker.take();
-        media.relay.take();
+        media.hush();
         self.update_clock(node);
     }
 
@@ -442,7 +450,7 @@ impl Web {
     fn start_speaker(&self, node: NodeRef) {
         let media = self.media(node);
         media.laps.set(0.0);
-        let queue = stream::queue_of(node);
+        let queue = queue_of(node);
         let is_heard = crate::audio::has_ears() && media.loudness() > 0.0;
         if (queue.is_none() && !is_heard) || media.rate.get() == 0.0 {
             return;
@@ -456,9 +464,7 @@ impl Web {
             }
             None => Output::Device(Box::new(crate::audio::sink)),
         };
-        if let Some(object) = media.object.get().as_object()
-            && media.reel().is_none()
-        {
+        if let Some(object) = self.stream_of(node) {
             *media.relay.borrow_mut() = stream::relay(&object, output, media.loudness());
             return;
         }
@@ -471,14 +477,54 @@ impl Web {
         *media.speaker.borrow_mut() = Speaker::new(reel, from, self.manner(node), output, fail);
     }
 
+    /// Hands the sound of an element to the streams that were made of it, if
+    /// there are any, whatever its volume is.
+    pub(super) fn start_tap(&self, node: NodeRef) {
+        let media = self.media(node);
+        let is_needed = !media.captures.borrow().is_empty()
+            && media.since.get().is_some()
+            && media.tap.borrow().is_none()
+            && media.rate.get() != 0.0
+            && media.is_clean();
+        if !is_needed {
+            return;
+        }
+        let queues = Arc::clone(&media.taps);
+        let make = move |rate, channels| -> Box<dyn audio::sink::Sink> {
+            Box::new(Tapped::new(rate, channels, queues))
+        };
+        let output = Output::Device(Box::new(make));
+        if let Some(object) = self.stream_of(node) {
+            if media.tap_relay.borrow().is_none() {
+                *media.tap_relay.borrow_mut() = stream::relay(&object, output, 1.0);
+            }
+            return;
+        }
+        let reel = media.reel().filter(|own| own.open().has(Side::Sound));
+        let Some(reel) = reel else { return };
+        let manner = Manner {
+            volume: 1.0,
+            ..self.manner(node)
+        };
+        let from = micros(media.now());
+        let fail = self.broken_teller(node);
+        *media.tap.borrow_mut() = Speaker::new(reel, from, manner, output, fail);
+    }
+
     /// Follows a change of the volume or pitch.
     pub(super) fn tune_media(&self, node: NodeRef) {
         let media = self.media(node);
-        if let Some(queue) = stream::queue_of(node) {
+        if let Some(queue) = queue_of(node) {
             queue.set_volume(media.audible());
         }
         if media.since.get().is_none() {
             return;
+        }
+        if let Some(tap) = &*media.tap.borrow() {
+            tap.tune(Manner {
+                volume: 1.0,
+                ..self.manner(node)
+            });
         }
         let is_kept = {
             let speaker = media.speaker.borrow();
@@ -487,7 +533,7 @@ impl Web {
             }
             speaker.is_some() == (media.loudness() > 0.0)
         };
-        if !is_kept && stream::queue_of(node).is_none() && crate::audio::has_ears() {
+        if !is_kept && queue_of(node).is_none() && crate::audio::has_ears() {
             self.restart_clock(node);
         }
     }
@@ -510,6 +556,7 @@ impl Web {
         }
         let rate = media.rate.get();
         let delay = match rate > 0.0 {
+            _ if media.reel().is_none() => STREAM_WAIT.as_secs_f64(),
             true => (until / rate).clamp(0.001, TICK),
             false => TICK,
         };
@@ -530,6 +577,7 @@ impl Web {
         let media = self.media(node);
         let duration = media.length();
         if !duration.is_finite() || media.now() < duration {
+            let has_moved = media.reel().is_some() || media.now() != media.last_time.get();
             self.time_marches(node, true);
             if media.now() >= media.stop.get() {
                 media.stop.set(f64::INFINITY);
@@ -539,7 +587,7 @@ impl Web {
                 .told
                 .get()
                 .is_none_or(|told| clock::since(told) >= TOLD_EVERY);
-            if is_due {
+            if is_due && has_moved {
                 media.told.set(Some(clock::now()));
                 self.media_event(node, "timeupdate");
             }
@@ -556,9 +604,8 @@ impl Web {
             return self.play_again(node, duration);
         }
         media.stop_clock();
-        if let Some(speaker) = media.speaker.take() {
-            speaker.finish();
-        }
+        let speakers = [media.speaker.take(), media.tap.take()];
+        speakers.into_iter().flatten().for_each(Speaker::finish);
         media.put(duration);
         self.time_marches(node, true);
         if media.paused.get() {
@@ -568,7 +615,10 @@ impl Web {
             let waits = self.take_plays(node);
             self.queue_plays(node, &["timeupdate", "pause"], waits, Some(PAUSED));
         }
-        self.media_event(node, "ended");
+        self.media_task(node, |web, node, _| {
+            web.end_captures(node);
+            event::fire_at(web, node, "ended", 0);
+        });
     }
 
     /// Goes on at the start without a gap, as the resource was played to its
@@ -591,14 +641,14 @@ impl Web {
     pub(super) fn seek_media(&self, node: NodeRef, time: f64) {
         let media = self.media(node);
         if media.ready.get() == HAVE_NOTHING {
-            media.start.set(time.max(0.0));
+            media.start.set(time);
             return;
         }
         if media.reel().is_none() && media.object.get().is_object() {
             return;
         }
         media.stop_clock();
-        media.speaker.take();
+        media.hush();
         let to = match media.length() {
             length if length.is_finite() => time.min(length),
             _ => self.nearest_time(&media, time),
@@ -717,27 +767,119 @@ impl Web {
         }
     }
 
-    /// Lets an element play a `MediaStream`. Returns whether the object is one.
-    pub(super) fn play_stream(&self, node: NodeRef, object: Obj) -> bool {
-        let Some(is_live) = stream::is_live(&object) else {
-            return false;
-        };
+    /// Lets an element play the `MediaStream` it was given.
+    pub(super) fn play_stream(&self, node: NodeRef) {
         let media = self.media(node);
-        media.network.set(LOADING);
-        if !is_live {
-            self.release_media(node);
-            return true;
+        self.media_number(node);
+        media.until.set(0.0);
+        self.release_media(node);
+        self.media_task(node, |web, node, _| web.follow_stream(node));
+    }
+
+    /// Follows the elements that play a stream whose tracks changed.
+    pub(super) fn stream_changed(&self, object: Obj) {
+        let nodes = self.roots.players.nodes.borrow().clone();
+        for (_, node) in nodes {
+            let media = self.media(node);
+            let is_ours = media.object.get() == object.into() && media.network.get() != EMPTY;
+            if is_ours && media.reel().is_none() {
+                self.follow_stream(node);
+                if media.since.get().is_some() {
+                    self.restart_clock(node);
+                }
+            }
         }
-        self.media_task(node, |web, node, media| {
-            media.duration.set(f64::INFINITY);
-            media.until.set(f64::INFINITY);
-            media.ready.set(HAVE_METADATA);
-            media.is_told.set(true);
-            web.media_event(node, "durationchange");
-            web.media_event(node, "loadedmetadata");
-            web.enter_ready(node, HAVE_ENOUGH_DATA);
+    }
+
+    /// Follows the stream an element plays: that there is something to be shown
+    /// or heard, that this changed, or that all its tracks ended.
+    fn follow_stream(&self, node: NodeRef) {
+        let media = self.media(node);
+        let network = media.network.get();
+        let Some(object) = self.stream_of(node) else {
+            return;
+        };
+        if network != LOADING && network != IDLE {
+            return;
+        }
+        self.notice_picture(node);
+        let has_sound = stream::has_sound(&object);
+        let has_pictures = stream::has_pictures(&object);
+        if media.ready.get() == HAVE_NOTHING {
+            let shows = has_pictures && (node.is_html(name::video) || !has_sound);
+            let is_there = match shows {
+                true => media.still.borrow().is_some(),
+                false => has_sound,
+            };
+            if is_there {
+                self.begin_stream(node);
+            } else if has_pictures {
+                self.look_later(node, STREAM_WAIT);
+            }
+            return;
+        }
+        let is_live = has_sound || has_pictures;
+        if !is_live && network == LOADING {
+            media.network.set(IDLE);
+            self.media_event(node, "progress");
+            self.media_event(node, "suspend");
+            self.update_clock(node);
+        } else if is_live && network == IDLE {
+            media.network.set(LOADING);
+            self.update_clock(node);
+        }
+    }
+
+    /// Follows a stream of which something can be shown or heard now.
+    fn begin_stream(&self, node: NodeRef) {
+        let media = self.media(node);
+        media.duration.set(f64::INFINITY);
+        media.ready.set(HAVE_METADATA);
+        media.is_told.set(true);
+        self.media_event(node, "durationchange");
+        if node.is_html(name::video) {
+            self.media_event(node, "resize");
+        }
+        self.media_task(node, |web, node, _| {
+            web.feed_captures(node);
+            event::fire_at(web, node, "loadedmetadata", 0);
         });
-        true
+        self.enter_ready(node, HAVE_ENOUGH_DATA);
+    }
+
+    /// Looks whether the stream an element plays has a new picture and shows it,
+    /// unless playback is paused. The position follows the pictures if there is
+    /// no sound.
+    pub(super) fn notice_picture(&self, node: NodeRef) {
+        let media = self.media(node);
+        let Some(object) = self.stream_of(node).filter(|_| media.reel().is_none()) else {
+            return;
+        };
+        if stream::has_sound(&object) {
+            media.until.set(f64::INFINITY);
+        }
+        if media.paused.get() && media.still.borrow().is_some() {
+            return;
+        }
+        let Some((surface, number)) = stream::picture(self, &object) else {
+            return;
+        };
+        let before = media.still.borrow().as_ref().map(|own| own.1);
+        if before == Some(number) {
+            return;
+        }
+        if media.until.get().is_finite() {
+            media.until.set(media.passed());
+        }
+        let size = (surface.width, surface.height);
+        *media.still.borrow_mut() = Some((surface, number));
+        media.pictures.set(media.pictures.get() + 1);
+        if node.is_html(name::video) && media.size.replace(size) != size {
+            node.touch();
+            if media.ready.get() > HAVE_NOTHING {
+                self.media_event(node, "resize");
+            }
+        }
     }
 
     /// Returns what tells the page that the packets of an element are broken.

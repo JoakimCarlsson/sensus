@@ -318,6 +318,7 @@ impl Web {
         }
         if network != EMPTY {
             self.interrupt_plays(node);
+            self.end_captures(node);
             self.media_event(node, "emptied");
             media.stop_clock();
         }
@@ -349,7 +350,8 @@ impl Web {
         for object in self.tracks_of(node) {
             track(&object).active.borrow_mut().clear();
         }
-        self.select_media(node);
+        let is_stream = self.stream_of(node).is_some();
+        self.begin_choice(node, network != EMPTY || is_stream);
     }
 
     /// Lets go of what an element plays.
@@ -364,13 +366,13 @@ impl Web {
             link.detach();
         }
         self.leave_inset(node);
-        media.relay.take();
         media.scouts.take();
         let had_pictures = media.size.replace((0, 0)) != (0, 0);
         media.reel.take();
         media.projector.take();
         media.shown.take();
-        media.speaker.take();
+        media.hush();
+        media.still.take();
         media.look_anew();
         media.has_data.set(false);
         media.is_told.set(false);
@@ -392,14 +394,24 @@ impl Web {
         }
     }
 
-    /// Begins to choose a resource.
+    /// Begins to choose the first resource of an element.
     pub(super) fn select_media(&self, node: NodeRef) {
+        self.begin_choice(node, false);
+    }
+
+    /// Begins to choose a resource, at once or in a task. If another one was given
+    /// up or a stream is to be played, programs see as in Chrome that nothing is
+    /// chosen before that.
+    fn begin_choice(&self, node: NodeRef, is_later: bool) {
         if self.global_for(node.owner()).is_none() {
             return;
         }
         self.media(node).network.set(NO_SOURCE);
         self.hold_media(node);
-        self.media_microtask(node, choose_later);
+        match is_later {
+            true => self.media_task(node, |web, node, _| web.choose_media(node)),
+            false => self.media_microtask(node, choose_later),
+        }
     }
 
     /// Chooses a resource once the program that asked for it is over.
@@ -425,7 +437,10 @@ impl Web {
             media.url.borrow_mut().clear();
             let is_open = match super::source::link_of(&object) {
                 Some(link) => self.attach_media(node, link),
-                None => self.play_stream(node, object),
+                None => {
+                    self.play_stream(node);
+                    true
+                }
             };
             if !is_open {
                 self.fail_media(node, UNSUPPORTED, BAD_FORMAT);
@@ -943,7 +958,7 @@ impl Web {
             }
             media.network.set(IDLE);
             media.stop_clock();
-            media.speaker.take();
+            media.hush();
         }
         self.media_task(node, |web, node, _| web.release_media(node));
     }

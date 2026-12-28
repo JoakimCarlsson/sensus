@@ -481,6 +481,7 @@ impl Vm {
         let state = heap.alloc(State {
             keys: Keys::new(&heap, atoms),
             exception: Cell::new(Value::UNDEFINED),
+            failure: Cell::new(None),
             realm: Cell::new(None),
             stack: stack::Stack::new(),
             jobs: RefCell::default(),

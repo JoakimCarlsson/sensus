@@ -64,6 +64,8 @@ pub struct Decoder {
     is_started: bool,
     /// Whether the next picture is said to be one to start from.
     is_recovery: bool,
+    /// Whether a part of the last packet was broken.
+    is_damaged: bool,
     /// When the picture is shown that decoding started from, if ones that come
     /// before it may need others that are not there.
     start: Option<i32>,
@@ -96,6 +98,7 @@ impl Decoder {
             parts: None,
             is_started: false,
             is_recovery: false,
+            is_damaged: false,
             start: None,
             next: 0,
             frames: Vec::new(),
@@ -534,6 +537,7 @@ impl Decode for Decoder {
     fn decode(&mut self, data: &[u8], time: i64, out: &mut Vec<Arc<Frame>>) -> Result<(), Broken> {
         let mut error = None;
         let mut has_picture = false;
+        let mut is_damaged = false;
         let mut rest = data;
         while !rest.is_empty() {
             let next = match self.length {
@@ -545,16 +549,22 @@ impl Decode for Decoder {
                 break;
             };
             rest = behind;
+            is_damaged |= unit.first().is_some_and(|head| head & 0x80 != 0);
             match self.read_unit(unit, time, out) {
                 Ok(is_picture) => has_picture |= is_picture,
                 Err(broken) => error = error.or(Some(broken)),
             }
         }
         self.finish(out);
+        self.is_damaged = is_damaged || error.is_some();
         match error {
             Some(error) if !has_picture => Err(error),
             _ => Ok(()),
         }
+    }
+
+    fn was_damaged(&self) -> bool {
+        self.is_damaged
     }
 
     fn flush(&mut self, out: &mut Vec<Arc<Frame>>) {

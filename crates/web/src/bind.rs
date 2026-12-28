@@ -12,7 +12,7 @@ use js::object::{Accessor, Obj, Object};
 use js::shape::Attributes;
 use js::string::Chars;
 use js::symbol::Key;
-use js::value::{Kind, Result, Value};
+use js::value::{Kind, Result, Thrown, Value};
 use js::vm::{Args, Descriptor, ErrorKind, Hooks, Property, Proto, Vm};
 use std::cell::Cell;
 use std::sync::OnceLock;
@@ -883,6 +883,95 @@ impl Web {
     }
 }
 
+/// The interfaces whose own mistakes are told with the name of the member, as
+/// those of conversions are for all.
+const EXPLAINED: &[&str] = &[
+    "AudioData",
+    "AudioDecoder",
+    "CanvasCaptureMediaStreamTrack",
+    "EncodedAudioChunk",
+    "EncodedVideoChunk",
+    "HTMLCanvasElement",
+    "HTMLMediaElement",
+    "HTMLVideoElement",
+    "ImageDecoder",
+    "MediaCapabilities",
+    "MediaSource",
+    "MediaStream",
+    "MediaStreamTrack",
+    "RemotePlayback",
+    "SourceBuffer",
+    "SourceBufferList",
+    "TextTrack",
+    "TextTrackCue",
+    "TextTrackCueList",
+    "TextTrackList",
+    "TimeRanges",
+    "VTTCue",
+    "VideoColorSpace",
+    "VideoDecoder",
+    "VideoFrame",
+];
+
+/// What a program did with a member.
+#[derive(Clone, Copy)]
+enum Act {
+    /// It called it.
+    Call,
+    /// It read it.
+    Get,
+    /// It changed it.
+    Set,
+    /// It made an object.
+    New,
+}
+
+/// Says in the message of a mistake what the program tried to do.
+#[cold]
+fn blame(web: &Web, thrown: Thrown, act: Act, interface: Interface, member: &str) -> Thrown {
+    let owner = interface.name();
+    web.explain(thrown, || match act {
+        Act::Call => format!("Failed to execute '{member}' on '{owner}': "),
+        Act::Get => format!("Failed to read the '{member}' property from '{owner}': "),
+        Act::Set => format!("Failed to set the '{member}' property on '{owner}': "),
+        Act::New => format!("Failed to construct '{owner}': "),
+    })
+}
+
+/// Does what [`blame`] does for a mistake a member found itself, if it is one of
+/// an interface that tells it that way and does not do so itself.
+#[cold]
+fn blame_own(web: &Web, thrown: Thrown, act: Act, interface: Interface, member: &str) -> Thrown {
+    if !EXPLAINED.contains(&interface.name()) || is_explained(web) {
+        return thrown;
+    }
+    blame(web, thrown, act, interface, member)
+}
+
+/// Reports whether what was thrown says already what the program tried to do.
+fn is_explained(web: &Web) -> bool {
+    const STARTS: [&str; 5] = [
+        "Failed to execute '",
+        "Failed to construct '",
+        "Failed to set the '",
+        "Failed to read the '",
+        "Illegal invocation",
+    ];
+    let Some(failure) = web.own_failure() else {
+        return true;
+    };
+    let message = match crate::error::plain_parts(&failure.error) {
+        Some((_, message)) => message,
+        None => {
+            let place = failure.error.find(web.state.keys.message);
+            place.map_or_else(String::new, |place| {
+                web.string(failure.error.load(place.slot))
+            })
+        }
+    };
+    STARTS.iter().any(|start| message.starts_with(start))
+}
+
 /// Calls a method.
 fn call_method(vm: &Vm, args: &Args) -> Result {
     let web = Web::of(vm);
@@ -893,10 +982,17 @@ fn call_method(vm: &Vm, args: &Args) -> Result {
         let this = if interface.is_namespace() {
             args.callee
         } else {
-            web.receiver(args.this, interface, member)?
+            let this = web.receiver(args.this, interface, member);
+            this.map_err(|thrown| match flags.promise() && !web.is_kept_out() {
+                true => blame(web, thrown, Act::Call, interface, member.name()),
+                false => thrown,
+            })?
         };
-        let list = web.convert_arguments(member.signature(), args.list, member.name())?;
-        unsafe { run(address, web, this, &list) }
+        let list = web.convert_arguments(member.signature(), args.list);
+        let list =
+            list.map_err(|thrown| blame(web, thrown, Act::Call, interface, member.name()))?;
+        let result = unsafe { run(address, web, this, &list) };
+        result.map_err(|thrown| blame_own(web, thrown, Act::Call, interface, member.name()))
     };
     let result = if flags.reactions() {
         web.with_reactions(run)
@@ -918,8 +1014,12 @@ fn call_static(vm: &Vm, args: &Args) -> Result {
     if member.kind() == MemberKind::StaticGetter {
         return unsafe { run(address, web, class, &[]) };
     }
-    let list = web.convert_arguments(member.signature(), args.list, member.name());
-    let result = list.and_then(|list| unsafe { run(address, web, class, &list) });
+    let list = web.convert_arguments(member.signature(), args.list);
+    let list = list.map_err(|thrown| blame(web, thrown, Act::Call, interface, member.name()));
+    let result = list.and_then(|list| {
+        let result = unsafe { run(address, web, class, &list) };
+        result.map_err(|thrown| blame_own(web, thrown, Act::Call, interface, member.name()))
+    });
     if member.flags().promise() {
         return web.promised(result);
     }
@@ -964,7 +1064,8 @@ fn call_getter(vm: &Vm, args: &Args) -> Result {
     if address == event::GET_FIELD {
         return event::get_field(web, this, member.name(), member.attribute_type().peek());
     }
-    unsafe { run(address, web, this, &[]) }
+    let result = unsafe { run(address, web, this, &[]) };
+    result.map_err(|thrown| blame_own(web, thrown, Act::Get, interface, member.name()))
 }
 
 /// Calls a setter.
@@ -1010,7 +1111,9 @@ fn call_setter(vm: &Vm, args: &Args) -> Result {
         return Ok(Value::UNDEFINED);
     }
     let mut kind = member.attribute_type();
-    let Some(value) = web.convert_attribute(&mut kind, value, member.name())? else {
+    let value = web.convert_attribute(&mut kind, value);
+    let value = value.map_err(|thrown| blame(web, thrown, Act::Set, interface, member.name()))?;
+    let Some(value) = value else {
         return Ok(Value::UNDEFINED);
     };
     let run = || {
@@ -1020,7 +1123,8 @@ fn call_setter(vm: &Vm, args: &Args) -> Result {
         if address == event::SET_HANDLER {
             return event::set_handler(web, this, member.name(), value);
         }
-        unsafe { run(address, web, this, &[value]) }
+        let result = unsafe { run(address, web, this, &[value]) };
+        result.map_err(|thrown| blame_own(web, thrown, Act::Set, interface, member.name()))
     };
     if flags.reactions() {
         web.with_reactions(run)?;
@@ -1038,7 +1142,8 @@ fn call_setter(vm: &Vm, args: &Args) -> Result {
 pub fn proto_for_new(web: &Web, args: &Args, interface: Interface) -> Result<Obj> {
     let Some(target) = args.new_target.as_object() else {
         let message = format!(
-            "Class constructor {} cannot be invoked without 'new'",
+            "Failed to construct '{}': Please use the 'new' operator, this DOM object constructor \
+             cannot be called as a function.",
             interface.name()
         );
         return Err(web.fail(ErrorKind::Type, &message));
@@ -1061,14 +1166,20 @@ fn construct(vm: &Vm, args: &Args) -> Result {
     let (address, number) = args.host();
     let interface = Interface(number as u16);
     let (Some(signature), true) = (interface.constructor(), address != 0) else {
-        return Err(web.fail(ErrorKind::Type, "Illegal constructor"));
+        let thrown = web.fail(ErrorKind::Type, "Illegal constructor");
+        return Err(match args.new_target.is_undefined() {
+            true => thrown,
+            false => blame(web, thrown, Act::New, interface, NEW),
+        });
     };
     if args.new_target.is_undefined() {
         proto_for_new(web, args, interface)?;
     }
-    let list = web.convert_arguments(signature, args.list, NEW)?;
+    let list = web.convert_arguments(signature, args.list);
+    let list = list.map_err(|thrown| blame(web, thrown, Act::New, interface, NEW))?;
     let proto = proto_for_new(web, args, interface)?;
-    unsafe { run(address, web, proto, &list) }
+    let result = unsafe { run(address, web, proto, &list) };
+    result.map_err(|thrown| blame_own(web, thrown, Act::New, interface, NEW))
 }
 
 /// Calls a factory function such as `Image`.
@@ -1079,7 +1190,7 @@ fn construct_with_factory(vm: &Vm, args: &Args) -> Result {
     let (Some((_, signature)), true) = (interface.factory(), address != 0) else {
         return Err(web.fail(ErrorKind::Type, "Illegal constructor"));
     };
-    let list = web.convert_arguments(signature, args.list, interface.name())?;
+    let list = web.convert_arguments(signature, args.list)?;
     let target = args.new_target.as_object();
     let proto = match target.filter(|target| *target != args.callee) {
         Some(_) => proto_for_new(web, args, interface)?,

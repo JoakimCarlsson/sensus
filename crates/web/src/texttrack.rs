@@ -594,7 +594,7 @@ fn construct_cue(web: &Web, proto: Obj, args: &[Value]) -> Result {
     let start = args[0].as_number().unwrap_or(0.0);
     let end = args[1].as_number().unwrap_or(0.0);
     if end.is_nan() || end == f64::NEG_INFINITY {
-        return Err(web.fail_argument("Failed to construct 'VTTCue': endTime is NaN."));
+        return Err(web.fail_argument("The provided double value is non-finite."));
     }
     let own = vtt::Cue::new(start, end, web.string(args[2]));
     Ok(web.new_cue(proto, own).into())
@@ -616,7 +616,7 @@ fn read_auto(web: &Web, this: Obj, pick: fn(&vtt::Cue) -> Option<f64>) -> Result
 fn check_percentage(web: &Web, number: f64) -> Result<f64> {
     match (0.0..=100.0).contains(&number) {
         true => Ok(number),
-        false => Err(crate::exotic::fail_index(web)),
+        false => Err(web.fail_range("IndexSizeError", "value", number, "[0, 100]")),
     }
 }
 
@@ -737,7 +737,7 @@ pub const CLASSES: &[Class] = &[
                 |web, this, args| {
                     let time = args[0].as_number().unwrap_or(0.0);
                     if time.is_nan() || time == f64::NEG_INFINITY {
-                        return Err(web.fail_argument("The end time is not a number."));
+                        return Err(web.fail_argument("The provided double value is non-finite."));
                     }
                     move_cue(web, this, |own| own.end = time)
                 },

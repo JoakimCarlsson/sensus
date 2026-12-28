@@ -117,12 +117,12 @@ impl Web {
         &self,
         signature: Signature,
         list: &[Value],
-        name: &str,
     ) -> Result<Converted<'_>> {
         if list.len() < usize::from(signature.required()) {
+            let required = signature.required();
             let message = format!(
-                "Failed to execute '{name}': {} argument(s) required, but only {} present.",
-                signature.required(),
+                "{required} argument{} required, but only {} present.",
+                if required == 1 { "" } else { "s" },
                 list.len()
             );
             return Err(self.fail(ErrorKind::Type, &message));
@@ -133,7 +133,7 @@ impl Web {
         let overload = if count == 1 {
             read_overload(&mut reader)
         } else {
-            self.pick_overload(reader, count, list, name)?
+            self.pick_overload(reader, count, list)?
         };
         let mut converted = Converted {
             few: [Value::UNDEFINED; FEW],
@@ -148,16 +148,16 @@ impl Web {
             let default = reader.default();
             if flags & 2 != 0 {
                 for value in list.iter().skip(at) {
-                    let value = self.convert(&mut start.clone(), *value, name)?;
+                    let value = self.convert_at(&mut start.clone(), *value, Some(at + 1))?;
                     converted.push(self, value);
                 }
                 break;
             }
             let given = list.get(at).copied().unwrap_or(Value::UNDEFINED);
             let value = if flags & 1 != 0 && given.is_undefined() {
-                self.default_value(start, default, name)?
+                self.default_value(start, default)?
             } else {
-                self.convert(&mut start.clone(), given, name)?
+                self.convert_at(&mut start.clone(), given, Some(at + 1))?
             };
             converted.push(self, value);
         }
@@ -165,13 +165,7 @@ impl Web {
     }
 
     /// Picks the method that fits the arguments best.
-    fn pick_overload(
-        &self,
-        mut reader: Reader,
-        count: u8,
-        list: &[Value],
-        name: &str,
-    ) -> Result<Overload> {
+    fn pick_overload(&self, mut reader: Reader, count: u8, list: &[Value]) -> Result<Overload> {
         let all: Vec<Overload> = (0..count).map(|_| read_overload(&mut reader)).collect();
         let most = all.iter().map(|overload| {
             if overload.is_variadic {
@@ -187,8 +181,7 @@ impl Web {
         };
         let fitting: Vec<&Overload> = all.iter().filter(fits).collect();
         if fitting.is_empty() {
-            let message = format!("Failed to execute '{name}': wrong number of arguments");
-            return Err(self.fail(ErrorKind::Type, &message));
+            return Err(self.fail(ErrorKind::Type, "Overload resolution failed."));
         }
         if fitting.len() == 1 {
             return Ok(*fitting[0]);
@@ -212,8 +205,7 @@ impl Web {
                 return Ok(*fitting[found]);
             }
             if best == u8::MAX {
-                let message = format!("Failed to execute '{name}': the arguments fit no overload");
-                return Err(self.fail(ErrorKind::Type, &message));
+                return Err(self.fail(ErrorKind::Type, "Overload resolution failed."));
             }
         }
         Ok(*fitting[0])
@@ -365,7 +357,7 @@ impl Web {
     }
 
     /// Returns the value of something that is not given.
-    fn default_value(&self, reader: Reader, default: Default, name: &str) -> Result {
+    fn default_value(&self, reader: Reader, default: Default) -> Result {
         Ok(match default {
             Default::Missing => Value::UNDEFINED,
             Default::Null => Value::NULL,
@@ -373,16 +365,16 @@ impl Web {
             Default::Number(number) => Value::number(number),
             Default::Text(text) => self.text(text),
             Default::List => self.new_array(&[]).into(),
-            Default::Dictionary => return self.default_dictionary(reader, name),
+            Default::Dictionary => return self.default_dictionary(reader),
         })
     }
 
     /// Returns a dictionary with nothing but defaults, whose type may be one of
     /// several.
-    fn default_dictionary(&self, mut reader: Reader, name: &str) -> Result {
+    fn default_dictionary(&self, mut reader: Reader) -> Result {
         loop {
             match reader.peek() {
-                tag::DICTIONARY => return self.convert(&mut reader, Value::UNDEFINED, name),
+                tag::DICTIONARY => return self.convert(&mut reader, Value::UNDEFINED),
                 tag::UNION => {
                     reader.byte();
                     for _ in 0..reader.byte() {
@@ -397,11 +389,54 @@ impl Web {
         }
     }
 
-    /// Fails because a value does not have the right type.
+    /// Fails because a value, which may be a parameter with a place, does not have
+    /// the right type.
     #[cold]
-    fn fail_type(&self, name: &str, wanted: &str) -> Thrown {
-        let message = format!("Failed to execute '{name}': the value is not of type '{wanted}'.");
+    fn fail_type(&self, place: Option<usize>, wanted: &str) -> Thrown {
+        let message = match place {
+            Some(place) => format!("parameter {place} is not of type '{wanted}'."),
+            None if wanted == "Function" => "The given value is not a function.".to_owned(),
+            None => format!("Failed to convert value to '{wanted}'."),
+        };
         self.fail(ErrorKind::Type, &message)
+    }
+
+    /// Fails because a value is none of several things, or no dictionary.
+    #[cold]
+    fn fail_provided(&self, wanted: &str) -> Thrown {
+        let message = format!("The provided value is not of type '{wanted}'.");
+        self.fail(ErrorKind::Type, &message)
+    }
+
+    /// Fails because a number is outside a range, which is shown as given.
+    #[cold]
+    pub fn fail_range(&self, name: &str, what: &str, number: f64, range: &str) -> Thrown {
+        let message = format!(
+            "The {what} provided ({}) is outside the range {range}.",
+            shown_number(number)
+        );
+        match name {
+            "TypeError" => self.fail(ErrorKind::Type, &message),
+            _ => self.fail_dom(name, &message),
+        }
+    }
+
+    /// Puts words before the message of what was thrown, if the platform found
+    /// the mistake itself rather than a program it called.
+    #[cold]
+    pub(crate) fn explain(&self, thrown: Thrown, words: impl FnOnce() -> String) -> Thrown {
+        let Some(failure) = self.own_failure() else {
+            return thrown;
+        };
+        if let Some((name, message)) = crate::error::plain_parts(&failure.error) {
+            return self.fail_dom(&name, &(words() + &message));
+        }
+        let place = failure.error.find(self.state.keys.message);
+        let message = place.map(|place| self.string(failure.error.load(place.slot)));
+        match failure.kind.zip(message) {
+            Some((kind, message)) => self.fail(kind, &(words() + &message)),
+            None => thrown,
+        }
     }
 
     /// Converts the value for an attribute. Returns nothing for a value that is
@@ -414,7 +449,6 @@ impl Web {
         &self,
         reader: &mut Reader,
         value: Value,
-        name: &str,
     ) -> Result<Option<Value>> {
         let mut inner = *reader;
         let is_nullable = inner.peek() == tag::NULLABLE;
@@ -431,7 +465,7 @@ impl Web {
             let is_known = enum_values(number).any(|known| text.is(known));
             return Ok(is_known.then_some(text.into()));
         }
-        self.convert(reader, value, name).map(Some)
+        self.convert(reader, value).map(Some)
     }
 
     /// Converts a value to a type and moves the reader behind the type.
@@ -439,7 +473,13 @@ impl Web {
     /// # Errors
     ///
     /// Fails when it cannot be converted.
-    pub(crate) fn convert(&self, reader: &mut Reader, value: Value, name: &str) -> Result {
+    pub(crate) fn convert(&self, reader: &mut Reader, value: Value) -> Result {
+        self.convert_at(reader, value, None)
+    }
+
+    /// Converts a value, which may be the parameter at a place, as
+    /// [`Web::convert`] does.
+    fn convert_at(&self, reader: &mut Reader, value: Value, place: Option<usize>) -> Result {
         match reader.byte() {
             tag::ANY => Ok(value),
             tag::UNDEFINED => Ok(Value::UNDEFINED),
@@ -462,7 +502,8 @@ impl Web {
                 };
                 let is_loose = kind == tag::UNRESTRICTED_FLOAT || kind == tag::UNRESTRICTED_DOUBLE;
                 if !is_loose && !number.is_finite() {
-                    let message = format!("Failed to execute '{name}': the value is not finite");
+                    let kind = if is_float { "float" } else { "double" };
+                    let message = format!("The provided {kind} value is non-finite.");
                     return Err(self.fail(ErrorKind::Type, &message));
                 }
                 Ok(Value::number(number))
@@ -471,19 +512,19 @@ impl Web {
             tag::BYTE_STRING => {
                 let text = self.to_str(value)?;
                 if text.chars().units().any(|unit| unit > 255) {
-                    let message = format!("Failed to execute '{name}': a character is too large");
-                    return Err(self.fail(ErrorKind::Type, &message));
+                    let message = "String contains non ISO-8859-1 code point.";
+                    return Err(self.fail(ErrorKind::Type, message));
                 }
                 Ok(text.into())
             }
             tag::USV_STRING => self.to_scalars(value).map(Value::from),
             tag::OBJECT | tag::UNKNOWN => match value.as_object() {
                 Some(_) => Ok(value),
-                None => Err(self.fail_type(name, "object")),
+                None => Err(self.fail_type(place, "object")),
             },
             tag::SYMBOL => match value.is_symbol() {
                 true => Ok(value),
-                false => Err(self.fail_type(name, "symbol")),
+                false => Err(self.fail_type(place, "symbol")),
             },
             tag::BIGINT => self.to_primitive(value, Hint::Number),
             tag::NULLABLE => {
@@ -501,16 +542,16 @@ impl Web {
                     reader.skip_type();
                     return Ok(Value::NULL);
                 }
-                self.convert(reader, value, name)
+                self.convert_at(reader, value, place)
             }
             tag::NULL_TO_EMPTY => {
                 if value.is_null() {
                     reader.skip_type();
                     return Ok(self.text(""));
                 }
-                self.convert(reader, value, name)
+                self.convert_at(reader, value, place)
             }
-            tag::SHARED => self.convert(reader, value, name),
+            tag::SHARED => self.convert_at(reader, value, place),
             tag::CLAMP => {
                 let kind = reader.byte();
                 let number = self.to_number(value)?;
@@ -528,35 +569,42 @@ impl Web {
                 let (low, high) = limits(kind);
                 let whole = number.trunc() + 0.0;
                 if !number.is_finite() || whole < low || whole > high {
-                    let message = format!("Failed to execute '{name}': the value is out of range");
+                    let kind = number_name(kind);
+                    let message = match number {
+                        _ if number.is_nan() => format!("Value is not of type '{kind}'."),
+                        _ if number.is_infinite() => {
+                            format!("Value is infinite and not of type '{kind}'.")
+                        }
+                        _ => format!("Value is outside the '{kind}' value range."),
+                    };
                     return Err(self.fail(ErrorKind::Type, &message));
                 }
                 Ok(Value::number(whole))
             }
-            tag::SEQUENCE | tag::FROZEN => self.convert_sequence(reader, value, name),
+            tag::SEQUENCE | tag::FROZEN => self.convert_sequence(reader, value),
             tag::ASYNC_SEQUENCE => {
                 reader.skip_type();
                 match value.as_object() {
                     Some(_) => Ok(value),
-                    None => Err(self.fail_type(name, "async iterable")),
+                    None => Err(self.fail_type(place, "async iterable")),
                 }
             }
-            tag::RECORD => self.convert_record(reader, value, name),
+            tag::RECORD => self.convert_record(reader, value),
             tag::PROMISE => {
                 reader.skip_type();
                 self.promise_of(value).map(Value::from)
             }
-            tag::UNION => self.convert_union(reader, value, name),
+            tag::UNION => self.convert_union(reader, value, place),
             tag::INTERFACE => {
                 let interface = Interface(reader.number(2) as u16);
                 match value.as_object() {
                     Some(object) if self.is_instance(object, interface) => Ok(value),
-                    _ => Err(self.fail_type(name, interface.name())),
+                    _ => Err(self.fail_type(place, interface.name())),
                 }
             }
             tag::DICTIONARY => {
                 let number = reader.number(2) as u16;
-                self.convert_dictionary(number, value, name)
+                self.convert_dictionary(number, value)
             }
             tag::ENUM => {
                 let number = reader.number(2) as u16;
@@ -566,7 +614,7 @@ impl Web {
                     return Ok(text.into());
                 }
                 let message = format!(
-                    "Failed to execute '{name}': '{}' is not a valid value for {}",
+                    "The provided value '{}' is not a valid enum value of type {}.",
                     *text,
                     enum_name(number)
                 );
@@ -576,14 +624,14 @@ impl Web {
                 let takes_any = reader.byte() == 1;
                 match value.as_object() {
                     Some(object) if takes_any || object.is_callable() => Ok(value),
-                    _ => Err(self.fail_type(name, "Function")),
+                    _ => Err(self.fail_type(place, "Function")),
                 }
             }
             tag::CALLBACK_OBJECT => {
                 reader.byte();
                 match value.as_object() {
                     Some(_) => Ok(value),
-                    None => Err(self.fail_type(name, "object")),
+                    None => Err(self.fail_type(place, "object")),
                 }
             }
             kind @ (tag::BUFFER_VIEW | tag::BUFFER | tag::TYPED) => {
@@ -593,7 +641,7 @@ impl Web {
                 }
                 match value.as_object() {
                     Some(object) if fits_buffer(kind, &mut start, object, false) => Ok(value),
-                    _ => Err(self.fail_type(name, "BufferSource")),
+                    _ => Err(self.fail_type(place, "BufferSource")),
                 }
             }
             _ => Ok(value),
@@ -623,7 +671,7 @@ impl Web {
     }
 
     /// Converts all a value goes over to an array.
-    fn convert_sequence(&self, reader: &mut Reader, value: Value, name: &str) -> Result {
+    fn convert_sequence(&self, reader: &mut Reader, value: Value) -> Result {
         let start = *reader;
         reader.skip_type();
         let is_iterable = match value.as_object() {
@@ -631,12 +679,16 @@ impl Web {
             None => false,
         };
         if !is_iterable {
-            return Err(self.fail_type(name, "sequence"));
+            let message = match value.is_object() {
+                true => "The object must have a callable @@iterator property.",
+                false => "The provided value cannot be converted to a sequence.",
+            };
+            return Err(self.fail(ErrorKind::Type, message));
         }
         let (iterator, next) = self.get_iterator(value)?;
         let list = self.new_array(&[]);
         while let Some(item) = self.next_value(iterator, next)? {
-            let item = self.convert(&mut start.clone(), item, name)?;
+            let item = self.convert(&mut start.clone(), item)?;
             self.push(list, item);
         }
         Ok(list.into())
@@ -644,13 +696,14 @@ impl Web {
 
     /// Converts the properties of an object to an array of keys and values in
     /// turn.
-    fn convert_record(&self, reader: &mut Reader, value: Value, name: &str) -> Result {
+    fn convert_record(&self, reader: &mut Reader, value: Value) -> Result {
         let keys = *reader;
         reader.skip_type();
         let values = *reader;
         reader.skip_type();
         let Some(object) = value.as_object() else {
-            return Err(self.fail_type(name, "record"));
+            let message = "Only objects can be converted to record<K,V> types";
+            return Err(self.fail(ErrorKind::Type, message));
         };
         let list = self.new_array(&[]);
         let mut seen: Vec<(Value, u32)> = Vec::new();
@@ -659,9 +712,9 @@ impl Web {
             if !own.is_some_and(|own| own.attributes.is_enumerable()) {
                 continue;
             }
-            let text = self.convert(&mut keys.clone(), key.to_value(&self.heap), name)?;
+            let text = self.convert(&mut keys.clone(), key.to_value(&self.heap))?;
             let value = self.get(object, *key)?;
-            let value = self.convert(&mut values.clone(), value, name)?;
+            let value = self.convert(&mut values.clone(), value)?;
             let same = |(known, _): &&(Value, u32)| js::vm::Vm::strict_equals(*known, text);
             if let Some((_, place)) = seen.iter().find(same) {
                 self.put(list, Key::index(place + 1), value, Attributes::ALL);
@@ -674,9 +727,9 @@ impl Web {
         Ok(list.into())
     }
 
-    /// Converts a value to the type of several that fits best. The tables have
-    /// older types for `srcObject`, which checks its values itself.
-    fn convert_union(&self, reader: &mut Reader, value: Value, name: &str) -> Result {
+    /// Converts a value to the type of several that fits best.
+    fn convert_union(&self, reader: &mut Reader, value: Value, place: Option<usize>) -> Result {
+        let all = *reader;
         let count = reader.byte();
         let mut best = (u8::MAX, *reader);
         for _ in 0..count {
@@ -686,21 +739,18 @@ impl Web {
                 best = (rank, start);
             }
         }
-        if best.0 == u8::MAX && name == "srcObject" {
-            return Ok(value);
-        }
         if best.0 == u8::MAX {
-            return Err(self.fail_type(name, "one of several types"));
+            return Err(self.fail_provided(&union_name(all)));
         }
-        self.convert(&mut best.1, value, name)
+        self.convert_at(&mut best.1, value, place)
     }
 
     /// Converts an object to one without a prototype that has the members of a
     /// dictionary and nothing else.
-    pub(crate) fn convert_dictionary(&self, number: u16, value: Value, name: &str) -> Result {
+    pub(crate) fn convert_dictionary(&self, number: u16, value: Value) -> Result {
         let source = value.as_object();
         if source.is_none() && !value.is_nullish() {
-            return Err(self.fail_type(name, dictionary_name(number)));
+            return Err(self.fail_provided(dictionary_name(number)));
         }
         let made = Object::plain(self, self.bare_shape, 4);
         each_field(number, &mut |mut field| {
@@ -710,18 +760,23 @@ impl Web {
                 None => Value::UNDEFINED,
             };
             let value = if !given.is_undefined() {
-                self.convert(&mut field.value, given, name)?
+                self.convert(&mut field.value, given)
             } else if field.is_required {
-                let message = format!(
-                    "Failed to execute '{name}': the member {} is required",
-                    field.name
-                );
-                return Err(self.fail(ErrorKind::Type, &message));
+                Err(self.fail(ErrorKind::Type, "Required member is undefined."))
             } else if field.default == Default::Missing {
                 return Ok(());
             } else {
-                self.default_value(field.value, field.default, name)?
+                self.default_value(field.value, field.default)
             };
+            let value = value.map_err(|thrown| {
+                self.explain(thrown, || {
+                    let owner = dictionary_name(number);
+                    format!(
+                        "Failed to read the '{}' property from '{owner}': ",
+                        field.name
+                    )
+                })
+            })?;
             made.add(self, key, value, Attributes::ALL);
             Ok(())
         })?;
@@ -737,7 +792,7 @@ impl Web {
     pub(crate) fn options_of(&self, interface: Interface, method: &str, value: Value) -> Result {
         let member = interface.members_named(method.as_bytes()).next();
         let signature = member.expect("the method is known").signature();
-        let converted = self.convert_arguments(signature, &[value], method)?;
+        let converted = self.convert_arguments(signature, &[value])?;
         Ok(converted.first().copied().unwrap_or(Value::UNDEFINED))
     }
 
@@ -783,6 +838,106 @@ fn fits_buffer(kind: u8, reader: &mut Reader, object: Obj, any_buffer: bool) -> 
                     && view.is_some_and(|view| Some(view.element.name()) == wanted)
             }
         },
+    }
+}
+
+/// Returns a number as Chrome writes it in messages, with six digits.
+pub fn shown_number(number: f64) -> String {
+    if !number.is_finite() {
+        return if number.is_nan() { "NaN" } else { "Infinity" }.to_owned();
+    }
+    let text = js::number::to_precision(number, 6);
+    match text.contains('.') && !text.contains('e') {
+        true => text.trim_end_matches('0').trim_end_matches('.').to_owned(),
+        false => text,
+    }
+}
+
+/// Returns the name of an integer type.
+fn number_name(kind: u8) -> &'static str {
+    match kind {
+        3 => "byte",
+        4 => "octet",
+        5 => "short",
+        6 => "unsigned short",
+        7 => "long",
+        8 => "unsigned long",
+        9 => "long long",
+        _ => "unsigned long long",
+    }
+}
+
+/// Returns the names of the types of a union, sorted, as they are shown in
+/// messages. The reader is at their number.
+fn union_name(mut reader: Reader) -> String {
+    let mut names = Vec::new();
+    list_names(&mut reader, &mut names);
+    if let Some(shared) = names.iter().position(|own| own == "SharedArrayBuffer")
+        && let Some(plain) = names.iter().position(|own| own == "ArrayBuffer")
+    {
+        names[plain] = "[AllowShared] ArrayBuffer".to_owned();
+        names.remove(shared);
+    }
+    if names.iter().filter(|own| *own == "object").count() > 2 {
+        names.retain(|own| own != "object");
+        names.push("ArrayBufferView".to_owned());
+    }
+    names.sort();
+    format!("({})", names.join(" or "))
+}
+
+/// Adds the names of the types of a union to a list, those of unions in it
+/// too, and moves the reader behind them.
+fn list_names(reader: &mut Reader, names: &mut Vec<String>) {
+    for _ in 0..reader.byte() {
+        if reader.peek() == tag::UNION {
+            reader.byte();
+            list_names(reader, names);
+        } else {
+            names.push(type_name(reader));
+        }
+    }
+}
+
+/// Returns the name of a type as it is shown in messages and moves the reader
+/// behind it.
+fn type_name(reader: &mut Reader) -> String {
+    let start = *reader;
+    let tag = reader.byte();
+    match tag {
+        tag::NULLABLE | tag::CLAMP | tag::ENFORCE | tag::NULL_TO_EMPTY => type_name(reader),
+        tag::SHARED => format!("[AllowShared] {}", type_name(reader)),
+        tag::SEQUENCE | tag::FROZEN => format!("sequence<{}>", type_name(reader)),
+        tag::RECORD => format!("record<{}, {}>", type_name(reader), type_name(reader)),
+        tag::UNION => {
+            let own = *reader;
+            *reader = start;
+            reader.skip_type();
+            match union_name(own) {
+                name if name == "(ArrayBufferView)" => "ArrayBufferView".to_owned(),
+                name => name,
+            }
+        }
+        tag::INTERFACE => Interface(reader.number(2) as u16).name().to_owned(),
+        tag::DICTIONARY => dictionary_name(reader.number(2) as u16).to_owned(),
+        tag::ENUM => enum_name(reader.number(2) as u16).to_owned(),
+        tag::BUFFER_VIEW => "ArrayBufferView".to_owned(),
+        tag::BUFFER => match reader.byte() {
+            0 => "ArrayBuffer".to_owned(),
+            _ => "SharedArrayBuffer".to_owned(),
+        },
+        tag::BYTE..=tag::UNSIGNED_LONG_LONG => number_name(tag).to_owned(),
+        tag::FLOAT | tag::UNRESTRICTED_FLOAT => "float".to_owned(),
+        tag::DOUBLE | tag::UNRESTRICTED_DOUBLE => "double".to_owned(),
+        tag::BOOLEAN => "boolean".to_owned(),
+        tag::STRING => "DOMString".to_owned(),
+        tag::BYTE_STRING => "ByteString".to_owned(),
+        tag::USV_STRING => "USVString".to_owned(),
+        _ => {
+            *reader = start;
+            reader.skip_type();
+            "object".to_owned()
+        }
     }
 }
 

@@ -23,10 +23,11 @@ mod webm;
 use std::ops::Range;
 use std::sync::Arc;
 
+pub use codec::adts;
 pub use movie::{Movie, Next, Place, Reach};
 pub use open::{MOST_SAMPLES, open_audio, open_video, sound, trim};
 pub use parser::{Event, Parser};
-pub use types::{Answer, Kind};
+pub use types::{Answer, Kind, codec_of};
 
 /// Why a file cannot be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

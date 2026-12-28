@@ -56,6 +56,8 @@ pub struct Drawing {
     errors: RefCell<Vec<u32>>,
     /// Whether it waits for the next picture of the page.
     is_waiting: Cell<bool>,
+    /// How often a program worked with it after it had drawn.
+    pub changes: Cell<u32>,
     /// How many errors the console was told about.
     notes: Cell<u32>,
 }
@@ -237,6 +239,9 @@ fn with<R>(web: &Web, this: Obj, work: impl FnOnce(&mut gl::Context) -> R) -> Op
     let notes = gl.take_notes();
     let is_changed = gl.is_changed();
     drop(gl);
+    if is_changed {
+        own.changes.set(own.changes.get().wrapping_add(1));
+    }
     if is_changed && !own.is_waiting.replace(true) {
         web.roots.drawings.borrow_mut().push(context);
         web.want_frame();
@@ -295,6 +300,7 @@ pub fn new_context(web: &Web, canvas: &Rc<Canvas>, owner: Obj, wishes: Wishes) -
         is_restorable: Cell::new(false),
         errors: RefCell::default(),
         is_waiting: Cell::new(false),
+        changes: Cell::new(0),
         notes: Cell::new(0),
     };
     let made = ContextData {

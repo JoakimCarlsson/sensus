@@ -3,10 +3,11 @@
 
 use super::reel::{Reel, Spot};
 use super::stock::{Side, Step};
+use super::stream::Queues;
 use crate::shared::lock;
-use audio::graph::remote::Queue;
+use audio::graph::remote::{Queue, hand};
 use audio::graph::{Bus, QUANTUM};
-use audio::sink::Sink;
+use audio::sink::{Silent, Sink};
 use audio::stretch::Stretch;
 use audio::{Decode, Sound};
 use media::{Packet, Track};
@@ -393,6 +394,47 @@ impl<'b> Player<'b> {
         let made = stretch.push(&sound);
         self.stretch = Some((stretch, key.0, key.1));
         made
+    }
+}
+
+/// Hands sound to queues at the pace of a clock, for tracks of streams.
+pub struct Tapped {
+    /// The clock.
+    clock: Silent,
+    /// The queues.
+    queues: Queues,
+}
+
+impl Tapped {
+    /// Makes one for a rate and a number of channels.
+    pub fn new(rate: u32, channels: usize, queues: Queues) -> Tapped {
+        Tapped {
+            clock: Silent::new(rate, channels),
+            queues,
+        }
+    }
+}
+
+impl Sink for Tapped {
+    fn rate(&self) -> u32 {
+        self.clock.rate()
+    }
+
+    fn channels(&self) -> usize {
+        self.clock.channels()
+    }
+
+    fn write(&mut self, channels: &[&[f32]]) {
+        self.clock.write(channels);
+        let sound = Sound {
+            rate: self.rate(),
+            channels: channels.iter().map(|own| own.to_vec()).collect(),
+        };
+        hand(&self.queues, &sound);
+    }
+
+    fn buffered(&mut self) -> usize {
+        self.clock.buffered()
     }
 }
 

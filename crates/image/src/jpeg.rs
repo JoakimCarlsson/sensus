@@ -288,6 +288,52 @@ fn short(data: &[u8], at: usize) -> usize {
 /// often it may be made half as large, which happens as often as both sides
 /// allow without a rest.
 pub fn read(data: &[u8], shift: u32) -> Result<Picture, Broken> {
+    let mut reader = parse(data, shift)?;
+    let mut picture = Picture::still(reader.finish()?);
+    picture.orientation = reader.orientation;
+    Ok(picture)
+}
+
+/// Returns the samples of a file with brightness and two colours, if those stand
+/// for as many pixels as those of videos do.
+pub fn samples(data: &[u8]) -> Option<video::Frame> {
+    let mut reader = parse(data, 0).ok()?;
+    let planes = reader.planes();
+    let [first, blue, red] = &planes[..] else {
+        return None;
+    };
+    let layout = match blue.share {
+        (1, 1) => video::Layout::Full,
+        (2, 1) => video::Layout::HalfWide,
+        (2, 2) => video::Layout::Half,
+        _ => return None,
+    };
+    if reader.is_plain(3) || first.share != (1, 1) || red.share != blue.share {
+        return None;
+    }
+    let planes = planes.into_iter().map(|own| video::Plane {
+        samples: video::Samples::Bytes(own.samples),
+        stride: own.stride,
+    });
+    Some(video::Frame {
+        width: reader.width as u32,
+        height: reader.height as u32,
+        depth: 8,
+        layout,
+        meaning: video::Meaning {
+            primaries: 1,
+            transfer: 13,
+            matrix: 6,
+            is_full: true,
+        },
+        planes: planes.collect(),
+        time: 0,
+    })
+}
+
+/// Reads all of a file but does not put the colors together. `shift` is how
+/// often it may be made half as large.
+fn parse(data: &[u8], shift: u32) -> Result<Reader, Broken> {
     let mut reader = Reader {
         width: 0,
         height: 0,
@@ -351,9 +397,7 @@ pub fn read(data: &[u8], shift: u32) -> Result<Picture, Broken> {
     if !has_pixels {
         return Err(Broken("there are no pixels"));
     }
-    let mut picture = Picture::still(reader.finish()?);
-    picture.orientation = reader.orientation;
-    Ok(picture)
+    Ok(reader)
 }
 
 /// Finds in EXIF data how the picture is turned.
@@ -633,10 +677,8 @@ impl Reader {
         Ok(())
     }
 
-    /// Puts the colors together.
-    fn finish(&mut self) -> Result<Bitmap, Broken> {
-        (self.width, self.height) = (self.width >> self.shift, self.height >> self.shift);
-        let mut out = Bitmap::new(self.width as u32, self.height as u32, [0, 0, 0, 255])?;
+    /// Turns what was read of all colors into samples.
+    fn planes(&mut self) -> Vec<Plane> {
         let across = self.parts.iter().map(|part| part.across).max().unwrap_or(1);
         let down = self.parts.iter().map(|part| part.down).max().unwrap_or(1);
         let mut planes = Vec::new();
@@ -655,14 +697,28 @@ impl Reader {
                 most,
             ));
         }
-        let is_plain = match self.adobe {
-            _ if planes.len() == 4 => self.adobe != Some(2),
+        planes
+    }
+
+    /// Reports whether the colors are red, green and blue or, for 4 of them, cyan,
+    /// magenta, yellow and black themselves.
+    fn is_plain(&self, count: usize) -> bool {
+        match self.adobe {
+            _ if count == 4 => self.adobe != Some(2),
             Some(kind) => kind == 0,
             None => {
                 let ids: Vec<u8> = self.parts.iter().map(|part| part.id).collect();
                 !self.is_jfif && ids == *b"RGB"
             }
-        };
+        }
+    }
+
+    /// Puts the colors together.
+    fn finish(&mut self) -> Result<Bitmap, Broken> {
+        (self.width, self.height) = (self.width >> self.shift, self.height >> self.shift);
+        let mut out = Bitmap::new(self.width as u32, self.height as u32, [0, 0, 0, 255])?;
+        let mut planes = self.planes();
+        let is_plain = self.is_plain(planes.len());
         let mut lines = vec![vec![0; self.width]; planes.len()];
         for (y, row) in out.pixels.chunks_exact_mut(self.width).enumerate() {
             for (plane, line) in planes.iter_mut().zip(&mut lines) {

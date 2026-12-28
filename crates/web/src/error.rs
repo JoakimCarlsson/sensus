@@ -94,6 +94,13 @@ pub fn is_exception(object: Obj) -> bool {
     data::<ExceptionData>(&object).is_some()
 }
 
+/// Returns the name and message of an exception that holds nothing else.
+pub fn plain_parts(object: &Obj) -> Option<(String, String)> {
+    let own = data::<ExceptionData>(object)?;
+    let is_plain = crate::object::head(object)?.interface.get() == EXCEPTION;
+    is_plain.then(|| (own.name.to_string(), own.message.to_string()))
+}
+
 /// Reports whether a value is an exception with a name.
 pub fn is_named(value: Value, name: &str) -> bool {
     value
@@ -150,6 +157,25 @@ pub fn new_socket_error(
         let code = code.map_or(Value::NULL, |code| u32::from(code).into());
         head.keep("closeCode", code);
         head.keep("reason", web.text(reason));
+    }
+    Ok(made)
+}
+
+/// Makes the error about a constraint that cannot be met, with a prototype.
+///
+/// # Errors
+///
+/// Fails if the message is no string.
+pub fn new_constraint_error(
+    web: &Web,
+    proto: Obj,
+    constraint: Value,
+    message: Value,
+) -> Result<Obj> {
+    let made = make(web, proto, web.text("OverconstrainedError"), message)?;
+    if let Some(head) = crate::object::head(&made) {
+        head.interface.set(Interface::named("OverconstrainedError"));
+        head.keep("constraint", constraint);
     }
     Ok(made)
 }
@@ -218,6 +244,15 @@ pub const CLASSES: &[Class] = &[
             }),
             call("quota", |_, this, _| Ok(kept(this, "quota"))),
             call("requested", |_, this, _| Ok(kept(this, "requested"))),
+        ],
+    ),
+    (
+        "OverconstrainedError",
+        &[
+            call(NEW, |web, proto, args| {
+                new_constraint_error(web, proto, args[0], args[1]).map(Value::from)
+            }),
+            call("constraint", |_, this, _| Ok(kept(this, "constraint"))),
         ],
     ),
 ];

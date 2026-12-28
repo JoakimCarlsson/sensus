@@ -6,6 +6,7 @@ use super::spans::micros;
 use super::stock::{Fault, Part, State, Stock};
 use super::{Note, ranges};
 use crate::bind::{Class, NEW, both, call};
+use crate::convert::shown_number;
 use crate::event;
 use crate::exotic::Rules;
 use crate::idl::Interface;
@@ -452,8 +453,14 @@ fn end(web: &Web, this: Obj, fault: Option<Fault>) {
 /// Changes the duration of a source.
 fn set_duration(web: &Web, this: Obj, duration: f64) -> Result {
     if duration.is_nan() || duration < 0.0 {
-        let message = "The duration provided is negative or not a number.";
-        return Err(web.fail(ErrorKind::Type, message));
+        let message = match duration.is_nan() {
+            true => "The duration is not a number.".to_owned(),
+            false => format!(
+                "The duration provided ({}) is less than the minimum bound (0).",
+                shown_number(duration)
+            ),
+        };
+        return Err(web.fail(ErrorKind::Type, &message));
     }
     let own = source(&this);
     check_open(web, own)?;
@@ -478,7 +485,7 @@ fn set_duration(web: &Web, this: Obj, duration: f64) -> Result {
 fn add_buffer(web: &Web, this: Obj, args: &[Value]) -> Result {
     let text = web.string(args[0]);
     if text.is_empty() {
-        let message = "The type provided is empty.";
+        let message = "The type provided is empty";
         return Err(web.fail(ErrorKind::Type, message));
     }
     let kind = Kind::new(&text);
@@ -627,12 +634,16 @@ fn remove(web: &Web, this: Obj, args: &[Value]) -> Result {
     let (start, until) = (number(0), number(1));
     let duration = own.link.stock(|stock| stock.duration);
     if duration.is_nan() || start < 0.0 || start > duration {
-        let message = "The start provided is outside the range (0, duration).";
-        return Err(web.fail(ErrorKind::Type, message));
+        let range = format!("(0, {})", shown_number(duration));
+        return Err(web.fail_range("TypeError", "start", start, &range));
     }
     if until.is_nan() || until <= start {
-        let message = "The end value provided must be greater than the start value provided.";
-        return Err(web.fail(ErrorKind::Type, message));
+        let message = format!(
+            "The end value provided ({}) must be greater than the start value provided ({}).",
+            shown_number(until),
+            shown_number(start)
+        );
+        return Err(web.fail(ErrorKind::Type, &message));
     }
     reopen(web, own);
     own.is_removing.set(true);
@@ -673,7 +684,7 @@ fn abort(web: &Web, this: Obj, _: &[Value]) -> Result {
 fn change_type(web: &Web, this: Obj, args: &[Value]) -> Result {
     let text = web.string(args[0]);
     if text.is_empty() {
-        let message = "The type provided is empty.";
+        let message = "The type provided is empty";
         return Err(web.fail(ErrorKind::Type, message));
     }
     let own = check_idle(web, &this)?;
@@ -739,9 +750,21 @@ fn set_window(web: &Web, this: Obj, value: Value, is_end: bool) -> Result {
         true => (start, time),
         false => (time, until),
     };
-    if start < 0.0 || until.is_nan() || until <= start {
-        let message = "The value provided is outside the range of the append window.";
-        return Err(web.fail(ErrorKind::Type, message));
+    if is_end && until.is_nan() {
+        return Err(web.fail(ErrorKind::Type, "The value provided is not a number."));
+    }
+    if is_end && until <= start {
+        let is_equal = if until == start { "or equal to " } else { "" };
+        let message = format!(
+            "The value provided ({}) is less than {is_equal}the minimum bound ({}).",
+            shown_number(until),
+            shown_number(start)
+        );
+        return Err(web.fail(ErrorKind::Type, &message));
+    }
+    if start < 0.0 || until <= start {
+        let range = format!("(0, {}]", shown_number(until));
+        return Err(web.fail_range("TypeError", "value", start, &range));
     }
     with_part(own, |part| part.window = (start, until));
     Ok(Value::UNDEFINED)
@@ -763,9 +786,9 @@ fn set_live(web: &Web, this: Obj, live: Option<(f64, f64)>) -> Result {
             "The MediaSource's readyState is not 'open'.",
         ));
     }
-    if live.is_some_and(|(start, end)| start < 0.0 || start > end) {
-        let message = "The start value provided must be from 0 to the end value.";
-        return Err(web.fail(ErrorKind::Type, message));
+    if let Some((start, end)) = live.filter(|(start, end)| *start < 0.0 || start > end) {
+        let range = format!("[0, {}]", shown_number(end));
+        return Err(web.fail_range("TypeError", "start value", start, &range));
     }
     own.link.stock(|stock| stock.live = live);
     Ok(Value::UNDEFINED)

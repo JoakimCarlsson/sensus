@@ -39,6 +39,8 @@ pub struct Canvas {
     /// The pixels an element shares with the `OffscreenCanvas` that draws on
     /// it.
     link: RefCell<Option<Link>>,
+    /// How often its pixels were changed.
+    changes: Cell<u32>,
 }
 
 /// Pixels that two canvases share, which may be in different threads.
@@ -61,6 +63,7 @@ impl Canvas {
             is_opaque: Cell::new(false),
             is_given: Cell::new(false),
             link: RefCell::default(),
+            changes: Cell::new(0),
         }
     }
 
@@ -107,8 +110,28 @@ impl Canvas {
         surface
     }
 
+    /// Returns a number that changes with the pixels, and is 0 before anything
+    /// was drawn.
+    pub fn changes(&self) -> u32 {
+        if self.is_given.get()
+            && let Some(link) = &*self.link.borrow()
+        {
+            let shared = crate::shared::lock(link);
+            let place = shared.as_ref().map(|own| Arc::as_ptr(own) as usize);
+            return place.map_or(0, |place| (place >> 4) as u32 | 1);
+        }
+        let drawn = self.drawing().map_or(0, |drawing| drawing.changes.get());
+        self.changes.get().wrapping_add(drawn)
+    }
+
+    /// Notes that the pixels changed.
+    fn note_change(&self) {
+        self.changes.set(self.changes.get().wrapping_add(1));
+    }
+
     /// Changes the pixels.
     pub fn change<R>(&self, change: impl FnOnce(&mut Surface) -> R) -> R {
+        self.note_change();
         let mut own = self.surface.borrow_mut();
         let surface = own.get_or_insert_with(|| Arc::new(self.fresh()));
         let link = self.link.borrow();
@@ -170,6 +193,9 @@ impl Canvas {
 
     /// Replaces the pixels.
     pub fn replace(&self, surface: Option<Arc<Surface>>) {
+        if surface.is_some() {
+            self.note_change();
+        }
         *self.surface.borrow_mut() = surface;
     }
 

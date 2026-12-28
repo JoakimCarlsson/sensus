@@ -224,6 +224,23 @@ fn parameter(mut rest: &str, wanted: &str) -> Option<String> {
     None
 }
 
+/// Returns the codec a name stands for, unless it leaves open which variant is
+/// meant.
+pub fn codec_of(name: &str) -> Option<Codec> {
+    let own = named(name)?;
+    let is_short = own.form == Form::Short || !name.contains('.') && own.answer != Answer::Probably;
+    let is_said = !is_short && !matches!(name, "1" | "vp8.0" | "mp4a.40");
+    let level = name.get(name.len().saturating_sub(2)..).unwrap_or_default();
+    let level = u32::from_str_radix(level, 16).unwrap_or(0);
+    let is_known = own.codec != Codec::H264 || AVC_LEVELS.contains(&level);
+    (is_said && is_known).then_some(own.codec)
+}
+
+/// The levels of H.264, ten times as large as they are called.
+const AVC_LEVELS: [u32; 19] = [
+    10, 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41, 42, 50, 51, 52, 60, 61, 62,
+];
+
 /// Reads the name of a codec.
 fn named(name: &str) -> Option<Named> {
     let make = |codec, form, answer, is_source| {
@@ -268,9 +285,6 @@ fn named(name: &str) -> Option<Named> {
 /// but not played for sure may work. The constraints can say that a stream is
 /// also one of the simpler profiles, or of the extended one.
 fn h264(text: &str) -> Option<Answer> {
-    const LEVELS: [u32; 19] = [
-        10, 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41, 42, 50, 51, 52, 60, 61, 62,
-    ];
     if text.len() != 6 || !text.bytes().all(|digit| digit.is_ascii_hexdigit()) {
         return None;
     }
@@ -287,7 +301,7 @@ fn h264(text: &str) -> Option<Answer> {
         0x53 | 0x56 | 0x58 | 0x76 | 0x7a | 0x80 | 0xf4 => is_compatible,
         _ => return None,
     };
-    Some(match is_sure && LEVELS.contains(&level) {
+    Some(match is_sure && AVC_LEVELS.contains(&level) {
         true => Answer::Probably,
         false => Answer::Maybe,
     })

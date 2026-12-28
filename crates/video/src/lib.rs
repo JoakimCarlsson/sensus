@@ -114,6 +114,12 @@ pub trait Decode: Send {
     /// the same.
     fn decode(&mut self, data: &[u8], time: i64, out: &mut Vec<Arc<Frame>>) -> Result<(), Broken>;
 
+    /// Reports whether the last packet was broken though it could be decoded, so
+    /// that a part of a picture or all of it is made up.
+    fn was_damaged(&self) -> bool {
+        false
+    }
+
     /// Adds the pictures that still wait for others.
     fn flush(&mut self, out: &mut Vec<Arc<Frame>>);
 

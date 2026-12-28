@@ -55,7 +55,7 @@ impl Web {
                 });
             }
             let is_new = info(node).is_none_or(|info| info.picture.borrow().is_none());
-            if is_new && node.is_html(name::img) {
+            if is_new && crate::picture::is_picture(node) {
                 self.update_picture(node);
             } else if let Some(parent) = node.parent()
                 && parent.is_html(Atom::new("picture"))
@@ -223,6 +223,9 @@ impl Web {
                 self.media_wishes_changed(node);
             }
             name::src if node.is_html(name::track) => self.track_source_changed(node),
+            name::href | name::crossorigin if crate::picture::is_svg_image(node) => {
+                self.update_picture(node);
+            }
             name::src
             | name::srcset
             | name::sizes

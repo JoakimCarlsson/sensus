@@ -14,6 +14,7 @@ pub mod canvas;
 pub mod caret;
 pub mod changes;
 pub mod clone;
+mod codecs;
 pub mod coding;
 pub mod collection;
 pub mod console;
@@ -193,6 +194,8 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     picture::CLASSES,
     media::CLASSES,
     media::source::CLASSES,
+    media::stream::CLASSES,
+    media::remote::CLASSES,
     media::inset::CLASSES,
     media::capabilities::CLASSES,
     audio::context::CLASSES,
@@ -204,6 +207,12 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     audio::worklet::CLASSES,
     texttrack::CLASSES,
     pixels::CLASSES,
+    codecs::chunk::CLASSES,
+    codecs::color::CLASSES,
+    codecs::decoder::CLASSES,
+    codecs::frame::CLASSES,
+    codecs::picture::CLASSES,
+    codecs::sound::CLASSES,
     canvas::CLASSES,
     drawing::CLASSES,
     webgl::CLASSES,

@@ -2,6 +2,7 @@
 
 use crate::bind::{Class, both, call};
 use crate::canvas::Canvas;
+use crate::codecs::frame::FrameData;
 use crate::idl::Interface;
 use crate::object::data;
 use crate::pen::{PathData, Pen, finite, flat};
@@ -791,9 +792,19 @@ fn draw_image(web: &Web, this: Obj, args: &[Value]) -> Result {
     if numbers.iter().any(|number| !number.is_finite()) {
         return Ok(Value::UNDEFINED);
     }
-    let Some(found) = web.drawable(args[0])? else {
+    let Some(mut found) = web.drawable(args[0])? else {
         return Ok(Value::UNDEFINED);
     };
+    if let Some(object) = args[0].as_object()
+        && let Some(frame) = data::<FrameData>(&object)
+        && let Some(node) = web.as_node(own.owner.into())
+        && web
+            .style_of(node)
+            .get(Property::IMAGE_ORIENTATION)
+            .is(Word::NONE)
+    {
+        found = frame.unturned().unwrap_or(found);
+    }
     let (width, height) = found.size;
     let (mut from, mut to) = match numbers[..] {
         [x, y] => ([0.0, 0.0, width, height], [x, y, width, height]),

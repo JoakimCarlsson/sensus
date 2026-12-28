@@ -193,7 +193,8 @@ pub const CLASSES: &[Class] = &[
                 if web.close_inset() {
                     return Ok(Value::UNDEFINED);
                 }
-                let message = "There is no Picture-in-Picture element in this document.";
+                let message = "Failed to execute 'exitPictureInPicture' on 'Document': There is \
+                               no Picture-in-Picture element in this document.";
                 Err(web.fail_dom("InvalidStateError", message))
             }),
         ],
