@@ -32,7 +32,8 @@ referrer-policy sri savedata gpc page-lifecycle media-capabilities mediasession 
 wasm-js-api wasm-web-api push-api credential-management webauthn fedcm mediaqueries-5 compat autofill-event
 keyboard-lock screen-wake-lock orientation-event speech-api file-system-access fs edit-context secure-payment-confirmation
 idle-detection netinfo webaudio media-source media-playback-quality mediacapture-fromelement remote-playback
-audio-output webcodecs webcodecs-avc-codec-registration webgl1 webgl2 ANGLE_instanced_arrays EXT_blend_minmax
+audio-output autoplay-detection mediastream-recording mediacapture-transform webcodecs webcodecs-avc-codec-registration
+webcodecs-aac-codec-registration webcodecs-av1-codec-registration webcodecs-opus-codec-registration webcodecs-vp9-codec-registration webgl1 webgl2 ANGLE_instanced_arrays EXT_blend_minmax
 EXT_color_buffer_float EXT_color_buffer_half_float EXT_float_blend EXT_frag_depth EXT_shader_texture_lod EXT_sRGB
 EXT_texture_compression_bptc EXT_texture_compression_rgtc EXT_texture_filter_anisotropic EXT_texture_mirror_clamp_to_edge
 EXT_texture_norm16 KHR_parallel_shader_compile OES_draw_buffers_indexed OES_element_index_uint OES_fbo_render_mipmap

@@ -1,7 +1,8 @@
-//! Decodes moving pictures: AV1, VP9, VP8 and H.264.
+//! Decodes and encodes moving pictures: AV1, VP9, VP8 and H.264.
 
 pub mod av1;
 mod color;
+pub mod encode;
 pub mod h264;
 mod light;
 pub mod vp8;
