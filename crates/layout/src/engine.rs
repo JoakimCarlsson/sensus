@@ -1035,9 +1035,11 @@ impl<'a> Engine<'a> {
             return Logical::new(limit_inline(size.inline), limit_block(size.block));
         }
         if !has_natural.0 && !has_natural.1 {
-            if !room.is_endless() && !space.is_tight {
-                size.inline = room;
-            }
+            size.inline = if room.is_endless() {
+                frame.inline()
+            } else {
+                room
+            };
             size.block = self
                 .from_inline(id, frame, size.inline)
                 .unwrap_or(size.block);

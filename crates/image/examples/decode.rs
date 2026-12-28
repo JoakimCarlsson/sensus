@@ -26,7 +26,7 @@ fn main() -> ExitCode {
     let out = match format.as_str() {
         "png" => image::write_png(first),
         "jpeg" => image::write_jpeg(first, 92),
-        "webp" => image::write_webp(first),
+        "webp" => image::write_webp(first, None),
         _ => {
             let frames = picture.frames.iter();
             frames

@@ -320,7 +320,14 @@ fn write(surface: &Surface, kind: &str, quality: Value) -> (Vec<u8>, &'static st
             let quality = (quality.unwrap_or(0.92) * 100.0).round() as u8;
             (image::write_jpeg(&bitmap, quality), "image/jpeg")
         }
-        "image/webp" => (image::write_webp(&surface.to_bitmap()), "image/webp"),
+        "image/webp" => {
+            let quality = quality.unwrap_or(0.8);
+            let quality = (quality < 1.0).then(|| (quality * 100.0).round() as u8);
+            (
+                image::write_webp(&surface.to_bitmap(), quality),
+                "image/webp",
+            )
+        }
         _ => (image::write_png(&surface.to_bitmap()), "image/png"),
     }
 }

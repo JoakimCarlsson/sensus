@@ -8,6 +8,7 @@ mod measure;
 mod png;
 mod vp8;
 mod vp8_tables;
+mod vp8_write;
 mod vp8l;
 mod waves;
 mod webp;

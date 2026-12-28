@@ -65,7 +65,7 @@ pub(super) fn may_assign(expr: &Expr, depth: u32) -> bool {
         | ExprKind::PrivateIn(_, inner)
         | ExprKind::SuperIndex(inner)
         | ExprKind::Await(inner) => may_assign(inner, depth),
-        ExprKind::Binary(_, a, b) | ExprKind::Logical(_, a, b) | ExprKind::Index(a, b, _) => {
+        ExprKind::Binary(_, a, b) | ExprKind::Logical(_, a, b) | ExprKind::Index(a, b, ..) => {
             may_assign(a, depth) || may_assign(b, depth)
         }
         ExprKind::Conditional(a, b, c) => {
@@ -134,6 +134,16 @@ fn small_int(expr: &Expr) -> Option<i16> {
             (number != 0.0 || number.is_sign_positive()).then_some(number as i16)
         }
         _ => None,
+    }
+}
+
+/// Returns the offset that errors about reading an expression name: that of the
+/// last name or index of a property.
+fn place(expr: &Expr) -> u32 {
+    match expr.kind {
+        ExprKind::Member(.., at) | ExprKind::PrivateMember(.., at) => at,
+        ExprKind::Index(.., at) => at,
+        _ => expr.at,
     }
 }
 
@@ -408,29 +418,31 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
                     None => self.emit(Code::NewWithArray, 0, to, start, 0),
                 };
             }
-            ExprKind::Member(object, name, optional) => {
+            ExprKind::Member(object, name, optional, _) => {
                 let object = self.any(object)?;
                 self.leave_chain(object, optional);
-                self.at = expr.at;
+                self.at = place(expr);
                 let key = self.unit.key(name);
                 self.get(to, object, key)?;
             }
-            ExprKind::Index(object, index, optional) => {
+            ExprKind::Index(object, index, optional, _) => {
                 let object = self.stable(object, &[index])?;
                 self.leave_chain(object, optional);
+                self.at = place(expr);
                 if let ExprKind::String(name) = bare(index).kind {
                     let key = self.unit.key(name);
                     self.get(to, object, key)?;
                 } else {
                     let index = self.any(index)?;
-                    self.at = expr.at;
+                    self.at = place(expr);
                     self.emit(Code::GetIndex, 0, to, object, index);
                 }
             }
-            ExprKind::PrivateMember(object, name, optional) => {
+            ExprKind::PrivateMember(object, name, optional, _) => {
                 let object = self.any(object)?;
                 self.leave_chain(object, optional);
                 let key = self.private_name(name)?;
+                self.at = place(expr);
                 self.emit(Code::GetPrivate, 0, to, object, key);
             }
             ExprKind::SuperMember(_) | ExprKind::SuperIndex(_) => {
@@ -762,7 +774,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
     fn delete(&mut self, operand: &Expr<'a>, to: Reg) -> Result {
         let strict = self.strict.into();
         match bare(operand).kind {
-            ExprKind::Member(object, name, optional) => {
+            ExprKind::Member(object, name, optional, _) => {
                 let object = self.any(object)?;
                 self.leave_chain(object, optional);
                 let register = self.temp();
@@ -770,7 +782,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
                 self.load_key(register, key);
                 self.emit(Code::Delete, strict, to, object, register);
             }
-            ExprKind::Index(object, index, optional) => {
+            ExprKind::Index(object, index, optional, _) => {
                 let object = self.stable(object, &[index])?;
                 self.leave_chain(object, optional);
                 let index = self.any(index)?;
@@ -934,23 +946,24 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
     /// are only used as they are if evaluating `later` cannot change them.
     pub(super) fn reference(&mut self, expr: &Expr<'a>, later: &[&Expr<'a>]) -> Result<Reference> {
         let expr = bare(expr);
-        self.at = expr.at;
-        Ok(match expr.kind {
+        self.at = place(expr);
+        let found = match expr.kind {
             ExprKind::Ident(name) => self.variable(name)?,
-            ExprKind::Member(object, name, _) => {
+            ExprKind::Member(object, name, ..) => {
                 let object = self.stable(object, later)?;
                 Reference::Property(object, self.unit.key(name))
             }
-            ExprKind::Index(object, index, _) => {
+            ExprKind::Index(object, index, ..) => {
                 let mut all = vec![index];
                 all.extend(later);
                 let object = self.stable(object, &all)?;
                 if let ExprKind::String(name) = bare(index).kind {
-                    return Ok(Reference::Property(object, self.unit.key(name)));
+                    Reference::Property(object, self.unit.key(name))
+                } else {
+                    Reference::Index(object, self.stable(index, later)?)
                 }
-                Reference::Index(object, self.stable(index, later)?)
             }
-            ExprKind::PrivateMember(object, name, _) => {
+            ExprKind::PrivateMember(object, name, ..) => {
                 let object = self.stable(object, later)?;
                 Reference::Private(object, self.private_name(name)?)
             }
@@ -962,7 +975,14 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
                 self.throw(ErrorKind::Reference, "Invalid left-hand side in assignment");
                 Reference::Invalid
             }
-        })
+        };
+        self.at = match expr.kind {
+            ExprKind::Member(object, ..)
+            | ExprKind::PrivateMember(object, ..)
+            | ExprKind::Index(object, ..) => place(object),
+            _ => expr.at,
+        };
+        Ok(found)
     }
 
     /// Finds out which variable a name stands for before a value for it is
@@ -1198,7 +1218,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
         }
         let at = self.at;
         let mut reference = match bare(target).kind {
-            ExprKind::Index(object, index, _) => {
+            ExprKind::Index(object, index, ..) => {
                 let start = self.temps(2);
                 self.to(object, start)?;
                 self.to(index, start + 1)?;
@@ -1241,24 +1261,25 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
         let this = start + 1;
         self.at = inner.at;
         match inner.kind {
-            ExprKind::Member(object, name, optional) => {
+            ExprKind::Member(object, name, optional, _) => {
                 self.to(object, this)?;
                 self.leave_chain(this, optional);
-                self.at = inner.at;
+                self.at = place(inner);
                 let key = self.unit.key(name);
                 self.get(start, this, key)?;
             }
-            ExprKind::Index(object, index, optional) => {
+            ExprKind::Index(object, index, optional, _) => {
                 self.to(object, this)?;
                 self.leave_chain(this, optional);
                 let index = self.any(index)?;
-                self.at = inner.at;
+                self.at = place(inner);
                 self.emit(Code::GetIndex, 0, start, this, index);
             }
-            ExprKind::PrivateMember(object, name, optional) => {
+            ExprKind::PrivateMember(object, name, optional, _) => {
                 self.to(object, this)?;
                 self.leave_chain(this, optional);
                 let key = self.private_name(name)?;
+                self.at = place(inner);
                 self.emit(Code::GetPrivate, 0, start, this, key);
             }
             ExprKind::SuperMember(_) | ExprKind::SuperIndex(_) => {
@@ -1322,10 +1343,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
         self.callee_with_this(callee, start)?;
         self.leave_chain(start, optional);
         let count = self.arguments(args)?;
-        self.at = match bare(callee).kind {
-            ExprKind::Index(..) => callee.at,
-            _ => expr.at,
-        };
+        self.at = expr.at;
         let is_eval = matches!(bare(callee).kind, ExprKind::Ident(known::EVAL)) && !optional;
         if is_eval {
             let scope = self.info();

@@ -13,6 +13,7 @@ use crate::profile::Profile;
 use json::{Json, object};
 use net::{Client, Jar};
 use page::{Page, Settings};
+use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::channel;
@@ -542,8 +543,8 @@ impl State {
     }
 
     /// Lets everybody who wants to follow a new target. Returns whether it has
-    /// to wait.
-    fn attach_all(&mut self, target: &str) -> bool {
+    /// to wait. `maker` is a page that is not above it and follows it all the same.
+    fn attach_all(&mut self, target: &str, maker: Option<&str>) -> bool {
         let Some(found) = self.target(target) else {
             return false;
         };
@@ -551,7 +552,11 @@ impl State {
         let followers: Vec<(String, u32, bool)> = self
             .sessions
             .iter()
-            .filter(|session| session.target == parent || (tab.is_some() && session.target == tab))
+            .filter(|session| {
+                session.target == parent
+                    || (maker.is_some() && session.target.as_deref() == maker)
+                    || (tab.is_some() && session.target == tab)
+            })
             .filter_map(|session| {
                 let auto = session.auto.as_ref()?;
                 let is_wanted = admits(&auto.filter, kind);
@@ -616,8 +621,8 @@ impl State {
             let made = self.target(made).expect("just added");
             self.announce("Target.targetCreated", made);
         }
-        let waits = self.attach_all(&tab);
-        self.attach_all(&name) || waits
+        let waits = self.attach_all(&tab, None);
+        self.attach_all(&name, None) || waits
     }
 
     /// Returns the pages of a window in the order they were opened.
@@ -960,7 +965,10 @@ impl Browser {
         if let Some(profile) = lock(&self.profile).take() {
             let group = &state.groups[0];
             if let Err(error) = profile.save(&lock(&group.jar), &group.shared) {
-                eprintln!("sensus: cannot save the profile: {error}");
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "sensus: cannot save the profile: {error}"
+                );
             }
         }
         for target in &state.targets {
@@ -1856,6 +1864,7 @@ impl Host for Browser {
             return;
         };
         let is_service = start.is_service();
+        let maker = is_service.then(|| above.clone());
         let (is_apart, name) = (start.is_shared() || is_service, frame_name(engine, 0));
         state.targets.push(Target {
             kind: match (is_service, is_apart) {
@@ -1883,7 +1892,7 @@ impl Host for Browser {
         state.share_all_holds(&name);
         let made = state.target(&name).expect("just added");
         state.announce("Target.targetCreated", made);
-        if !state.attach_all(&name) {
+        if !state.attach_all(&name, maker.as_deref()) {
             link.put(Note::Release(0));
         }
         drop(state);
@@ -2084,7 +2093,7 @@ impl Host for Browser {
         state.targets.push(made);
         let made = state.target(&name).expect("just added");
         state.announce("Target.targetCreated", made);
-        state.attach_all(&name)
+        state.attach_all(&name, None)
     }
 
     fn joined(&self, engine: u32, place: u32) {

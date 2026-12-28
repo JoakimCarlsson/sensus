@@ -533,7 +533,7 @@ impl Web {
         let device = self.device_for(Some(global));
         let is_out =
             !(0.0..device.width).contains(&mouse.x) || !(0.0..device.height).contains(&mouse.y);
-        if is_out && before == 0 && hand.drag.get().is_none() {
+        if is_out && matches!(mouse.act, Act::Move) && before == 0 && hand.drag.get().is_none() {
             return self.hover(&[], &self.idle_moment());
         }
         let spots = self.spots_at(global, mouse.x, mouse.y);

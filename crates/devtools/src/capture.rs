@@ -225,7 +225,11 @@ pub fn screenshot(agent: &Agent, session: &Session, params: &Json) -> Answer {
             let quality = params.get("quality").as_i64().unwrap_or(80);
             image::write_jpeg(&bitmap, quality.clamp(0, 100) as u8)
         }
-        Some("webp") => image::write_webp(&bitmap),
+        Some("webp") => {
+            let quality = params.get("quality").as_i64();
+            let quality = quality.filter(|quality| *quality < 100);
+            image::write_webp(&bitmap, quality.map(|quality| quality.max(0) as u8))
+        }
         _ => image::write_png(&bitmap),
     };
     Ok(object! { "data": to_base64(&bytes) })

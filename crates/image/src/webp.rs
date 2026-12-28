@@ -1,6 +1,6 @@
 //! WebP, also with several frames.
 
-use crate::{Bitmap, Broken, Budget, Frame, Picture, over, vp8, vp8l};
+use crate::{Bitmap, Broken, Budget, Frame, Picture, over, vp8, vp8_write, vp8l};
 use std::sync::Arc;
 
 /// Goes through the parts of a file.
@@ -157,15 +157,47 @@ pub fn read(data: &[u8]) -> Result<Picture, Broken> {
     })
 }
 
-/// Writes a bitmap as a WebP file that keeps every pixel.
-pub fn write_webp(bitmap: &Bitmap) -> Vec<u8> {
-    let body = vp8l::write(bitmap);
-    let mut out = b"RIFF".to_vec();
-    let size = body.len().next_multiple_of(2);
-    out.extend_from_slice(&(size as u32 + 12).to_le_bytes());
-    out.extend_from_slice(b"WEBPVP8L");
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(&body);
-    out.resize(20 + size, 0);
+/// Makes a file of some parts.
+fn join(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let sizes = parts
+        .iter()
+        .map(|(_, body)| 8 + body.len().next_multiple_of(2));
+    let size = 4 + sizes.sum::<usize>();
+    let mut out = Vec::with_capacity(8 + size);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(size as u32).to_le_bytes());
+    out.extend_from_slice(b"WEBP");
+    for (kind, body) in parts {
+        out.extend_from_slice(*kind);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body);
+        out.resize(out.len().next_multiple_of(2), 0);
+    }
     out
+}
+
+/// Writes a bitmap as a WebP file with a quality from 0 to 100, or so that it
+/// keeps every pixel. What is too large to lose detail keeps it.
+pub fn write_webp(bitmap: &Bitmap, quality: Option<u8>) -> Vec<u8> {
+    let Some(frame) = quality.and_then(|quality| vp8_write::write(bitmap, quality)) else {
+        return join(&[(b"VP8L", &vp8l::write(bitmap))]);
+    };
+    if bitmap.pixels.iter().all(|pixel| pixel[3] == 255) {
+        return join(&[(b"VP8 ", &frame)]);
+    }
+    let alpha = Bitmap {
+        width: bitmap.width,
+        height: bitmap.height,
+        pixels: bitmap
+            .pixels
+            .iter()
+            .map(|pixel| [0, pixel[3], 0, 255])
+            .collect(),
+    };
+    let mut hidden = vp8l::write(&alpha).split_off(4);
+    hidden[0] = 1;
+    let mut head = [0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    head[4..7].copy_from_slice(&(bitmap.width - 1).to_le_bytes()[..3]);
+    head[7..].copy_from_slice(&(bitmap.height - 1).to_le_bytes()[..3]);
+    join(&[(b"VP8X", &head), (b"ALPH", &hidden), (b"VP8 ", &frame)])
 }

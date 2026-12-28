@@ -160,12 +160,12 @@ pub enum ExprKind<'a> {
     },
     /// `new`
     New(&'a Expr<'a>, &'a [Item<'a>]),
-    /// `a.b`, and whether it was written `a?.b`.
-    Member(&'a Expr<'a>, Name, bool),
-    /// `a[b]`, and whether it was written `a?.[b]`.
-    Index(&'a Expr<'a>, &'a Expr<'a>, bool),
-    /// `a.#b`, and whether it was written `a?.#b`.
-    PrivateMember(&'a Expr<'a>, Name, bool),
+    /// `a.b`, whether it was written `a?.b`, and where the name starts.
+    Member(&'a Expr<'a>, Name, bool, u32),
+    /// `a[b]`, whether it was written `a?.[b]`, and where the bracket stands.
+    Index(&'a Expr<'a>, &'a Expr<'a>, bool, u32),
+    /// `a.#b`, whether it was written `a?.#b`, and where the name starts.
+    PrivateMember(&'a Expr<'a>, Name, bool, u32),
     /// `super.a`
     SuperMember(Name),
     /// `super[a]`

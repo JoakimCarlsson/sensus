@@ -23,5 +23,6 @@ mod read;
 pub mod remote;
 pub mod runtime;
 pub mod server;
+pub mod styles;
 pub mod tracing;
 pub mod traffic;

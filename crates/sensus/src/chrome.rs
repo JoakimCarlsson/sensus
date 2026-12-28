@@ -4,6 +4,7 @@ use devtools::browser::{Browser, VERSION, split_hosts};
 use devtools::profile::Profile;
 use devtools::server;
 use page::Settings;
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -179,7 +180,7 @@ pub fn run(words: &[String]) -> ExitCode {
     if !flags.is_empty {
         let page = flags.page.as_deref().unwrap_or("about:blank");
         if let Err(failure) = browser.open(page, None, true, false) {
-            eprintln!("sensus: {}", failure.message);
+            let _ = writeln!(std::io::stderr(), "sensus: {}", failure.message);
         }
     }
     let Some(port) = flags.port else {
@@ -201,11 +202,14 @@ pub fn run(words: &[String]) -> ExitCode {
         let text = format!("{port}\n{path}");
         let written = std::fs::write(folder.join("DevToolsActivePort"), text);
         if let Err(error) = written {
-            eprintln!("sensus: {}: {error}", folder.display());
+            let _ = writeln!(std::io::stderr(), "sensus: {}: {error}", folder.display());
         }
     }
-    eprintln!("\nDevTools listening on ws://{address}:{port}{path}");
-    eprintln!("WebDriver BiDi listening on ws://{address}:{port}");
+    let news = format!(
+        "\nDevTools listening on ws://{address}:{port}{path}\n\
+         WebDriver BiDi listening on ws://{address}:{port}\n"
+    );
+    let _ = std::io::stderr().write_all(news.as_bytes());
     if flags.has_pipe {
         let own = Arc::clone(&browser);
         std::thread::spawn(move || {

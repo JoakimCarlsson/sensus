@@ -4,11 +4,11 @@ use crate::vp8_tables::{CHANCES, FIRST_STEPS, SMALL_MODES, STEPS, UPDATES};
 use crate::{Bitmap, Broken};
 
 /// Which chances a coefficient has, by where it is.
-const BANDS: [u8; 17] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0];
+pub const BANDS: [u8; 17] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0];
 /// Where the coefficients of a block go, in the order they are written.
-const ORDER: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+pub const ORDER: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
 /// The least value and the chances of the bits of large coefficients.
-const LARGE: [(i32, &[u8]); 6] = [
+pub const LARGE: [(i32, &[u8]); 6] = [
     (5, &[159]),
     (7, &[165, 145]),
     (11, &[173, 148, 140]),
@@ -18,13 +18,13 @@ const LARGE: [(i32, &[u8]); 6] = [
 ];
 
 /// Predicts the mean of the neighbors.
-const DC: u8 = 0;
+pub const DC: u8 = 0;
 /// Predicts from the slope between the neighbors.
-const TM: u8 = 1;
+pub const TM: u8 = 1;
 /// Predicts from above.
-const VE: u8 = 2;
+pub const VE: u8 = 2;
 /// Predicts from the left.
-const HE: u8 = 3;
+pub const HE: u8 = 3;
 /// Stands for a block whose small blocks have their own modes.
 const SMALL: u8 = 10;
 
@@ -190,16 +190,16 @@ impl<'d> Bits<'d> {
 
 /// The samples of a color with a row above, a column to the left and some
 /// columns to the right of them.
-struct Plane {
+pub struct Plane {
     /// Samples in a row.
     stride: usize,
     /// The samples.
-    samples: Vec<u8>,
+    pub samples: Vec<u8>,
 }
 
 impl Plane {
     /// Makes a plane whose edges have what predictions expect there.
-    fn new(width: usize, height: usize) -> Plane {
+    pub fn new(width: usize, height: usize) -> Plane {
         let stride = width + 5;
         let mut samples = vec![0; stride * (height + 1)];
         samples[..stride].fill(127);
@@ -211,12 +211,12 @@ impl Plane {
     }
 
     /// Returns where a sample is.
-    fn at(&self, x: usize, y: usize) -> usize {
+    pub fn at(&self, x: usize, y: usize) -> usize {
         (y + 1) * self.stride + x + 1
     }
 
     /// Predicts a square from its neighbors.
-    fn predict(&mut self, x: usize, y: usize, size: usize, mode: u8) {
+    pub fn predict(&mut self, x: usize, y: usize, size: usize, mode: u8) {
         let (at, stride) = (self.at(x, y), self.stride);
         let above = at - stride;
         match mode {
@@ -343,7 +343,7 @@ impl Plane {
     }
 
     /// Adds what a small block differs from its prediction.
-    fn add(&mut self, at: usize, own: &[i32]) {
+    pub fn add(&mut self, at: usize, own: &[i32]) {
         let one = |value: i32| (value * 20091 >> 16) + value;
         let two = |value: i32| value * 35468 >> 16;
         let mut middle = [0; 16];
@@ -441,13 +441,27 @@ struct Strength {
 
 /// What coefficients of a segment are multiplied with.
 #[derive(Clone, Copy, Default)]
-struct Steps {
+pub struct Steps {
     /// Those of brightness.
-    bright: [i32; 2],
+    pub bright: [i32; 2],
     /// Those of the means of brightness.
-    means: [i32; 2],
+    pub means: [i32; 2],
     /// Those of color differences.
-    tint: [i32; 2],
+    pub tint: [i32; 2],
+}
+
+impl Steps {
+    /// Returns those of a coarseness from 0 to 127, to which gaps are added.
+    pub fn at(own: i32, gaps: [i32; 5]) -> Steps {
+        let at = |gap: i32| (own + gap).clamp(0, 127) as usize;
+        let first = |gap: i32| i32::from(FIRST_STEPS[at(gap)]);
+        let other = |gap: i32| i32::from(STEPS[at(gap)]);
+        Steps {
+            bright: [first(gaps[0]), other(0)],
+            means: [first(gaps[1]) * 2, (other(gaps[2]) * 155 / 100).max(8)],
+            tint: [first(gaps[3]).min(132), other(gaps[4])],
+        }
+    }
 }
 
 /// Reads a frame and returns its size and the brightness and color planes as
@@ -508,14 +522,7 @@ pub fn read(data: &[u8]) -> Result<Bitmap, Broken> {
             (true, true) => quality[segment],
             (true, false) => base + quality[segment],
         };
-        let at = |gap: i32| (own + gap).clamp(0, 127) as usize;
-        let first = |gap: i32| i32::from(FIRST_STEPS[at(gap)]);
-        let other = |gap: i32| i32::from(STEPS[at(gap)]);
-        Steps {
-            bright: [first(gaps[0]), other(0)],
-            means: [first(gaps[1]) * 2, (other(gaps[2]) * 155 / 100).max(8)],
-            tint: [first(gaps[3]).min(132), other(gaps[4])],
-        }
+        Steps::at(own, gaps)
     });
     let strengths: [[Strength; 2]; 4] = std::array::from_fn(|segment| {
         let own = match (has_segments, is_absolute) {
@@ -747,7 +754,7 @@ fn residue(
 }
 
 /// Gives every small block its mean.
-fn spread(means: &[i32; 16], own: &mut [i32; 400]) {
+pub fn spread(means: &[i32; 16], own: &mut [i32]) {
     let mut middle = [0; 16];
     for x in 0..4 {
         let (a, b) = (means[x] + means[x + 12], means[x + 4] + means[x + 8]);
