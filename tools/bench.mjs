@@ -103,7 +103,7 @@ const once = (program, list) =>
 
 /** Starts a server and waits until it answers at a path. */
 const start = async (program, list, path) => {
-  const port = 20000 + Math.floor(Math.random() * 20000);
+  const port = 20000 + Math.floor(Math.random() * 12000);
   const child = spawn(program, list.map((word) => word.replace("PORT", port)), { stdio: "ignore" });
   const at = `http://127.0.0.1:${port}`;
   for (let tries = 0; tries < 500; tries++) {
