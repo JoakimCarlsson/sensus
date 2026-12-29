@@ -2,9 +2,9 @@
 
 use crate::connection::{Step, Wire};
 use crate::hsts::Hosts;
-use crate::http1::{write_request, Item, Reader};
+use crate::http1::{Item, Reader, write_request};
 use crate::http2::{Http2, StreamEvent};
-use crate::sys::{start_connect, Interest, Poller, Readiness, Waker};
+use crate::sys::{Interest, Poller, Readiness, Waker, start_connect};
 use crate::{Ending, Error, Event, KeyHash, Proxy, ProxyKind, Request, Timing, TlsInfo};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
@@ -1400,6 +1400,7 @@ impl Driver {
     /// Forgets a connection and returns it.
     fn remove(&mut self, id: u64) -> Option<Connection> {
         let connection = self.connections.remove(&id)?;
+        self.poller.forget(id);
         if let Some(group) = self.groups.get_mut(&connection.key) {
             group.connections.retain(|other| *other != id);
         }

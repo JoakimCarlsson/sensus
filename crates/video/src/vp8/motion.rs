@@ -1,7 +1,10 @@
 //! Predicts blocks from other pictures, as VP8 and VP9 both do: with weights
 //! for eight samples in a row and then for eight below each other.
 
-use super::sample::{Sample, has_wide};
+use super::sample::Sample;
+#[cfg(target_arch = "x86_64")]
+use super::sample::has_wide;
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
 /// The weights of eight samples, of which the fourth is the one at the place.
@@ -117,9 +120,13 @@ pub(crate) fn blend_plain<P: Sample>(from: Source<'_, P>, to: Target<'_, P>, how
 
 /// Predicts a block of samples of 16 bits, of which at most 12 are used.
 pub(crate) fn blend_words(from: Source<'_, u16>, to: Target<'_, u16>, how: Blend<'_>) {
-    if !has_wide() {
-        return blend_plain(from, to, how);
-    }
+    either!(fast_words(from, to, how), blend_plain(from, to, how));
+}
+
+/// The same with wide instructions.
+#[cfg(target_arch = "x86_64")]
+fn fast_words(from: Source<'_, u16>, to: Target<'_, u16>, how: Blend<'_>) {
+    assert!(has_wide());
     let (width, height) = (how.width, how.height);
     assert!(width <= MOST_SIDE && (1..=MOST_SIDE).contains(&height));
     let (left, right) = if how.across.is_some() { (3, 4) } else { (0, 0) };
@@ -147,6 +154,7 @@ pub(crate) fn blend_words(from: Source<'_, u16>, to: Target<'_, u16>, how: Blend
 ///
 /// Both must have the samples that the size and the weights ask for, the source
 /// with [`SLACK`] behind them.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn blend_words_wide<const MEAN: bool>(
     source: *const u16,
@@ -184,6 +192,7 @@ unsafe fn blend_words_wide<const MEAN: bool>(
 /// # Safety
 ///
 /// So many samples must be there.
+#[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn put_words<const MEAN: bool>(place: *mut u16, value: __m256i, count: usize) {
@@ -223,6 +232,7 @@ unsafe fn put_words<const MEAN: bool>(place: *mut u16, value: __m256i, count: us
 /// # Safety
 ///
 /// Both must have so many samples, the source with [`SLACK`] behind it.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn copy_words<const MEAN: bool>(
     source: *const u16,
@@ -230,6 +240,7 @@ unsafe fn copy_words<const MEAN: bool>(
     steps: (usize, usize),
     (width, height): (usize, usize),
 ) {
+    #[cfg(target_arch = "x86_64")]
     unsafe {
         for y in 0..height {
             let (source, place) = (source.add(y * steps.0), place.add(y * steps.1));
@@ -251,6 +262,7 @@ unsafe fn copy_words<const MEAN: bool>(
 ///
 /// Both must have so many samples, the source with three such steps before each
 /// sample, four after it and [`SLACK`] behind that.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn weigh_words<const MEAN: bool>(
     (source, apart): (*const u16, usize),
@@ -259,6 +271,7 @@ unsafe fn weigh_words<const MEAN: bool>(
     (width, height): (usize, usize),
     (weights, most): (&Weights, i32),
 ) {
+    #[cfg(target_arch = "x86_64")]
     let weights: [__m256i; 4] = std::array::from_fn(|at| {
         let (low, high) = (weights[at * 2], weights[at * 2 + 1]);
         _mm256_set1_epi32(i32::from(low as u16) | i32::from(high) << 16)
@@ -293,9 +306,13 @@ unsafe fn weigh_words<const MEAN: bool>(
 
 /// Predicts a block of samples of 8 bits.
 pub(crate) fn blend_bytes(from: Source<'_, u8>, to: Target<'_, u8>, how: Blend<'_>) {
-    if !has_wide() {
-        return blend_plain(from, to, how);
-    }
+    either!(fast_bytes(from, to, how), blend_plain(from, to, how));
+}
+
+/// The same with wide instructions.
+#[cfg(target_arch = "x86_64")]
+fn fast_bytes(from: Source<'_, u8>, to: Target<'_, u8>, how: Blend<'_>) {
+    assert!(has_wide());
     let (width, height) = (how.width, how.height);
     assert!(width <= MOST_SIDE && (1..=MOST_SIDE).contains(&height));
     let (left, right) = if how.across.is_some() { (3, 4) } else { (0, 0) };
@@ -343,6 +360,7 @@ pub(crate) fn blend_bytes(from: Source<'_, u8>, to: Target<'_, u8>, how: Blend<'
 /// # Safety
 ///
 /// So many samples must be there.
+#[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn put<const MEAN: bool>(place: *mut u8, value: __m128i, count: usize) {
@@ -382,6 +400,7 @@ unsafe fn put<const MEAN: bool>(place: *mut u8, value: __m128i, count: usize) {
 /// # Safety
 ///
 /// Both must have so many samples, the source with [`SLACK`] behind it.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn copy<const MEAN: bool>(
     source: *const u8,
@@ -389,6 +408,7 @@ unsafe fn copy<const MEAN: bool>(
     steps: (usize, usize),
     (width, height): (usize, usize),
 ) {
+    #[cfg(target_arch = "x86_64")]
     unsafe {
         for y in 0..height {
             let (source, place) = (source.add(y * steps.0), place.add(y * steps.1));
@@ -411,6 +431,7 @@ unsafe fn copy<const MEAN: bool>(
 }
 
 /// Returns how many samples are written at once when so many are left.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn piece(left: usize) -> usize {
     match left {
@@ -421,6 +442,7 @@ fn piece(left: usize) -> usize {
 }
 
 /// Returns four pairs of weights, each repeated.
+#[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
 fn pairs(weights: &Weights) -> [__m256i; 4] {
@@ -434,6 +456,7 @@ fn pairs(weights: &Weights) -> [__m256i; 4] {
 /// Sums up samples with their weights. The outer ones are small, and of the
 /// inner ones the smaller sum comes first, so that nothing is cut that would
 /// not be cut at the end.
+#[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
 fn sum(near: [__m256i; 4], weights: &[__m256i; 4]) -> __m256i {
@@ -454,6 +477,7 @@ fn sum(near: [__m256i; 4], weights: &[__m256i; 4]) -> __m256i {
 ///
 /// Both must have so many samples, the source with three before each row and
 /// four and [`SLACK`] behind it.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn across<const MEAN: bool>(
     source: *const u8,
@@ -462,6 +486,7 @@ unsafe fn across<const MEAN: bool>(
     (width, height): (usize, usize),
     weights: &Weights,
 ) {
+    #[cfg(target_arch = "x86_64")]
     let weights = pairs(weights);
     let orders: [__m256i; 4] = std::array::from_fn(|at| {
         let first = _mm_setr_epi8(0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8);
@@ -500,6 +525,7 @@ unsafe fn across<const MEAN: bool>(
 ///
 /// Both must have so many samples, the source with three rows above and four
 /// below them and [`SLACK`] behind it.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn down<const MEAN: bool>(
     source: *const u8,
@@ -508,6 +534,7 @@ unsafe fn down<const MEAN: bool>(
     (width, height): (usize, usize),
     weights: &Weights,
 ) {
+    #[cfg(target_arch = "x86_64")]
     let weights = pairs(weights);
     unsafe {
         let source = source.sub(3 * steps.0);

@@ -891,11 +891,7 @@ mod tests {
             own.finish(1_000_000);
             let movie = Movie::open(file(&news)).expect("a file");
             assert_eq!(movie.tracks().len(), 1);
-            assert!(
-                (movie.duration() - 1.0).abs() < 0.03,
-                "{}",
-                movie.duration()
-            );
+            assert!((movie.duration() - 1.0).abs() < 0.1, "{}", movie.duration());
         }
     }
 

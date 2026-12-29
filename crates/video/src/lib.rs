@@ -1,5 +1,26 @@
 //! Decodes and encodes moving pictures: AV1, VP9, VP8 and H.264.
 
+/// Computes with the wide instructions of the processor where it has them, and
+/// in another way elsewhere: `either!(wide, plain)`.
+#[cfg(target_arch = "x86_64")]
+macro_rules! either {
+    ($wide:expr, $plain:expr) => {
+        if crate::vp8::sample::has_wide() {
+            $wide
+        } else {
+            $plain
+        }
+    };
+}
+
+/// Computes without wide instructions, which other processors are not asked for.
+#[cfg(not(target_arch = "x86_64"))]
+macro_rules! either {
+    ($wide:expr, $plain:expr) => {
+        $plain
+    };
+}
+
 pub mod av1;
 mod color;
 mod crew;

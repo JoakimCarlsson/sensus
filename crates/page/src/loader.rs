@@ -1132,7 +1132,8 @@ impl Loader {
             .find(|(known, _)| *known == name)
             .map(|(_, folder)| folder.clone())
             .ok_or_else(lost)?;
-        let body = std::fs::read(format!("{folder}{path}")).map_err(|_| lost())?;
+        let place = std::path::Path::new(&folder).join(path.trim_start_matches('/'));
+        let body = std::fs::read(place).map_err(|_| lost())?;
         let kind = vec![("Content-Type".to_owned(), kind_of(&path).to_owned())];
         Ok(Response::new(request.url.clone(), 200, kind, body))
     }
@@ -1143,11 +1144,11 @@ impl Loader {
         if !is_free && request.mode != Mode::Navigate {
             return Err("a page may not read files".to_owned());
         }
-        let path = url::percent_decode(request.url.path().as_bytes());
-        let path = String::from_utf8_lossy(&path).into_owned();
-        if std::path::Path::new(&path).is_dir() {
+        let place = request.url.file_path();
+        let path = request.url.path();
+        if place.is_dir() {
             let kind = vec![("Content-Type".to_owned(), "text/html".to_owned())];
-            let body = list_folder(&path).map_err(|error| error.to_string())?;
+            let body = list_folder(&place, &path).map_err(|error| error.to_string())?;
             return Ok(Response::new(
                 request.url.clone(),
                 200,
@@ -1155,7 +1156,7 @@ impl Loader {
                 body.into_bytes(),
             ));
         }
-        let body = std::fs::read(&path).map_err(|error| error.to_string())?;
+        let body = std::fs::read(&place).map_err(|error| error.to_string())?;
         let kind = vec![("Content-Type".to_owned(), kind_of(&path).to_owned())];
         Ok(Response::new(request.url.clone(), 200, kind, body))
     }
@@ -1195,21 +1196,22 @@ fn version_in(name: &str) -> &str {
     rest.split(' ').next().unwrap_or("")
 }
 
-/// Writes a page that lists what is in a folder.
-fn list_folder(path: &str) -> std::io::Result<String> {
+/// Writes a page that lists what is in a folder, given the path of its address.
+fn list_folder(folder: &std::path::Path, path: &str) -> std::io::Result<String> {
     let escape = |text: &str| {
         text.replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('"', "&quot;")
     };
     let mut names = Vec::new();
-    for entry in std::fs::read_dir(path)? {
+    for entry in std::fs::read_dir(folder)? {
         let entry = entry?;
         let end = if entry.path().is_dir() { "/" } else { "" };
         names.push(format!("{}{end}", entry.file_name().to_string_lossy()));
     }
     names.sort();
-    let title = format!("Index of {}/", escape(path.trim_end_matches('/')));
+    let shown = url::percent_decode(path.trim_end_matches('/').as_bytes());
+    let title = format!("Index of {}/", escape(&String::from_utf8_lossy(&shown)));
     let mut page = format!("<!DOCTYPE html><title>{title}</title><h1>{title}</h1><ul>");
     for name in names {
         let address = url::serialize_form([("", name.as_str())], encoding::Encoding::UTF_8);
@@ -1514,7 +1516,7 @@ impl web::Client for Loader {
 
     fn platform(&self) -> String {
         let own = self.overrides.borrow().platform.clone();
-        own.unwrap_or_else(|| "Linux x86_64".to_owned())
+        own.unwrap_or_else(|| web::hints::PLATFORM.to_owned())
     }
 
     fn hints(&self) -> Hints {

@@ -1,0 +1,2 @@
+# Files are read as they are when the program is built, so no line may change.
+* -text

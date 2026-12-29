@@ -1,8 +1,9 @@
 //! Measures how far blocks of samples are from each other.
 
 use crate::vp8::motion::Source;
-use crate::vp8::sample::{Sample, has_wide};
+use crate::vp8::sample::Sample;
 use crate::wide;
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
 /// Samples whose blocks can be compared.
@@ -111,11 +112,10 @@ impl Measure for u16 {
     fn sad(a: Source<'_, u16>, b: Source<'_, u16>, width: usize, height: usize) -> u32 {
         check(&a, width, height);
         check(&b, width, height);
-        if has_wide() {
-            unsafe { sad_words(a, b, width, height) }
-        } else {
+        either!(
+            unsafe { sad_words(a, b, width, height) },
             sad_plain(a, b, width, height)
-        }
+        )
     }
 
     fn squares(a: Source<'_, u16>, b: Source<'_, u16>, width: usize, height: usize) -> u64 {
@@ -129,8 +129,11 @@ impl Measure for u16 {
         check(&a, width, height);
         check(&b, width, height);
         let is_paired = width >= 16 || width == 8 && height.is_multiple_of(8);
-        if is_paired && (width % 16).is_multiple_of(8) && has_wide() {
-            unsafe { satd_wide(a, b, width, height) }
+        if is_paired && (width % 16).is_multiple_of(8) {
+            either!(
+                unsafe { satd_wide(a, b, width, height) },
+                satd_plain(a, b, width, height)
+            )
         } else {
             satd_plain(a, b, width, height)
         }
@@ -141,29 +144,30 @@ impl Measure for u8 {
     fn sad(a: Source<'_, u8>, b: Source<'_, u8>, width: usize, height: usize) -> u32 {
         check(&a, width, height);
         check(&b, width, height);
-        if has_wide() {
-            unsafe { sad_wide(a, b, width, height) }
-        } else {
+        either!(
+            unsafe { sad_wide(a, b, width, height) },
             sad_plain(a, b, width, height)
-        }
+        )
     }
 
     fn squares(a: Source<'_, u8>, b: Source<'_, u8>, width: usize, height: usize) -> u64 {
         check(&a, width, height);
         check(&b, width, height);
-        if has_wide() {
-            unsafe { squares_wide(a, b, width, height) }
-        } else {
+        either!(
+            unsafe { squares_wide(a, b, width, height) },
             squares_plain(a, b, width, height)
-        }
+        )
     }
 
     fn satd(a: Source<'_, u8>, b: Source<'_, u8>, width: usize, height: usize) -> u32 {
         check(&a, width, height);
         check(&b, width, height);
         let is_paired = width >= 16 || width == 8 && height.is_multiple_of(8);
-        if is_paired && (width % 16).is_multiple_of(8) && has_wide() {
-            unsafe { satd_wide(a, b, width, height) }
+        if is_paired && (width % 16).is_multiple_of(8) {
+            either!(
+                unsafe { satd_wide(a, b, width, height) },
+                satd_plain(a, b, width, height)
+            )
         } else {
             satd_plain(a, b, width, height)
         }
@@ -175,6 +179,7 @@ impl Measure for u8 {
 /// # Safety
 ///
 /// So many must be there.
+#[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn few(from: *const u8, count: usize) -> __m128i {
@@ -187,6 +192,7 @@ unsafe fn few(from: *const u8, count: usize) -> __m128i {
 }
 
 /// Adds the two or four sums in a register.
+#[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
 fn all(own: __m256i) -> u64 {
@@ -202,6 +208,7 @@ fn all(own: __m256i) -> u64 {
 /// # Safety
 ///
 /// Both blocks must be there, and the processor must have AVX2.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
 unsafe fn sad_wide(a: Source<'_, u8>, b: Source<'_, u8>, width: usize, height: usize) -> u32 {
     let mut sum = _mm256_setzero_si256();
@@ -241,6 +248,7 @@ unsafe fn sad_wide(a: Source<'_, u8>, b: Source<'_, u8>, width: usize, height: u
 /// # Safety
 ///
 /// Both blocks must be there, and the processor must have AVX2.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
 unsafe fn squares_wide(a: Source<'_, u8>, b: Source<'_, u8>, width: usize, height: usize) -> u64 {
     let mut total = 0;
@@ -274,6 +282,7 @@ unsafe fn squares_wide(a: Source<'_, u8>, b: Source<'_, u8>, width: usize, heigh
 }
 
 /// Works out the frequencies of four rows with numbers of 16 bits.
+#[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
 fn turn_wide([a, b, c, d]: [__m256i; 4]) -> [__m256i; 4] {
@@ -293,6 +302,7 @@ fn turn_wide([a, b, c, d]: [__m256i; 4]) -> [__m256i; 4] {
 ///
 /// Both blocks must be there, their width a multiple of 4, the processor must
 /// have AVX2 and the samples must have at most 12 bits.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
 unsafe fn sad_words(a: Source<'_, u16>, b: Source<'_, u16>, width: usize, height: usize) -> u32 {
     let mut sum = _mm256_setzero_si256();
@@ -338,6 +348,7 @@ unsafe fn sad_words(a: Source<'_, u16>, b: Source<'_, u16>, width: usize, height
 /// Both blocks must be there, their width a multiple of 16, or 8 with a height
 /// that is a multiple of 8, or such a sum. The processor must have AVX2, and
 /// samples of two bytes must have at most 12 bits.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
 unsafe fn satd_wide<P: Sample>(
     a: Source<'_, P>,
@@ -345,6 +356,7 @@ unsafe fn satd_wide<P: Sample>(
     width: usize,
     height: usize,
 ) -> u32 {
+    #[cfg(target_arch = "x86_64")]
     let mut sum = _mm256_setzero_si256();
     let ones = _mm256_set1_epi16(1);
     let is_byte = size_of::<P>() == 1;

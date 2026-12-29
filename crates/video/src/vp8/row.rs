@@ -1,6 +1,7 @@
 //! Sixteen numbers that are worked on side by side, for smoothing edges.
 
 use super::sample::Sample;
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
 /// Sixteen numbers of samples side by side. Comparisons give numbers whose
@@ -195,11 +196,13 @@ impl<P: Sample> Row<P> for Plain {
 
 /// A row in a register of a processor with AVX2. It must only be used where
 /// the processor was found to have that.
+#[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
 pub(crate) struct Wide(__m256i);
 
 /// Moves the first half of all samples between those of the second half, so
 /// many times.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn shuffle<const COUNT: usize>(mut own: [__m128i; COUNT], times: usize) -> [__m128i; COUNT] {
     for _ in 0..times {
@@ -216,6 +219,7 @@ fn shuffle<const COUNT: usize>(mut own: [__m128i; COUNT], times: usize) -> [__m1
 }
 
 /// Returns eight bytes from a place on as a number.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn eight(samples: &[u8], at: usize) -> i64 {
     let bytes = samples[at..].first_chunk::<8>();
@@ -224,6 +228,7 @@ fn eight(samples: &[u8], at: usize) -> i64 {
 
 /// Returns where the two halves of a register are in two squares of eight rows:
 /// two rows of eight samples or both halves of one of sixteen.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn halves_of(row: usize, count: usize, at: [usize; 2], stride: usize) -> [usize; 2] {
     let place = |row: usize| at[row / 8] + row % 8 * stride;
@@ -234,6 +239,7 @@ fn halves_of(row: usize, count: usize, at: [usize; 2], stride: usize) -> [usize;
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 impl<P: Stored> Row<P> for Wide {
     #[inline(always)]
     fn halves(first: i32, last: i32) -> Wide {
@@ -335,6 +341,7 @@ impl<P: Stored> Row<P> for Wide {
 
 /// Samples that can be read into a [`Wide`] row, as [`Row`] describes it. Those of
 /// 16 bits must not use more than ten of them.
+#[cfg(target_arch = "x86_64")]
 pub(crate) trait Stored: Copy {
     /// Reads two times eight samples.
     fn read_wide(samples: &[Self], at: [usize; 2]) -> Wide;
@@ -358,6 +365,7 @@ pub(crate) trait Stored: Copy {
     );
 }
 
+#[cfg(target_arch = "x86_64")]
 impl Stored for u8 {
     #[inline(always)]
     fn read_wide(samples: &[u8], at: [usize; 2]) -> Wide {
@@ -413,6 +421,7 @@ impl Stored for u8 {
 }
 
 /// Exchanges rows and columns in each half of eight registers.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn exchange(mut own: [__m256i; 8]) -> [__m256i; 8] {
     for _ in 0..3 {
@@ -428,6 +437,7 @@ fn exchange(mut own: [__m256i; 8]) -> [__m256i; 8] {
     own
 }
 
+#[cfg(target_arch = "x86_64")]
 impl Stored for u16 {
     #[inline(always)]
     fn read_wide(samples: &[u16], at: [usize; 2]) -> Wide {
@@ -482,6 +492,7 @@ impl Stored for u16 {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 impl Wide {
     /// Returns the numbers as bytes.
     #[inline(always)]

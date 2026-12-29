@@ -187,10 +187,7 @@ impl Engine {
         let origins = policy.origins.clone();
         let settings = Settings {
             config: net::Config::default(),
-            user_agent: format!(
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) \
-                 HeadlessChrome/{major}.0.0.0 Safari/537.36"
-            ),
+            user_agent: web::hints::user_agent(major),
             language: "en-US,en;q=0.9".to_owned(),
             headers: Vec::new(),
             proxy: None,

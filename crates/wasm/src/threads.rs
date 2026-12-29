@@ -1,6 +1,6 @@
 //! Instructions for memory several threads use.
 
-use crate::run::{Context, Fp, Handler, Ip, Slot, Trap, a, b, c, go, locate, trap};
+use crate::run::{Context, Fp, Handler, Ip, Slot, Trap, a, b, c, go, handler, locate, trap};
 use js::vm::Vm;
 use std::ptr;
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering::SeqCst};
@@ -9,34 +9,36 @@ use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering::Seq
 /// logarithm of the number of bytes. Its function follows, if there is one.
 pub(crate) struct Atomic(pub (bool, u8), pub Option<Handler>);
 
-/// Runs an instruction on an address. The offset is in the next word, the slots
-/// of the value and of another one in the word behind.
-unsafe fn run<M, R: Slot, F: Fn(&mut Context, *mut M, u64, u64) -> Result<R, Trap> + Copy>(
-    ip: Ip,
-    fp: Fp,
-    word: u64,
-    mem: *mut u8,
-    len: usize,
-    ctx: *mut Context,
-) {
-    const { assert!(size_of::<F>() == 0) };
-    unsafe {
-        let act = ptr::NonNull::<F>::dangling().read();
-        let index = u64::get(fp, b(word));
-        let Some(place) = locate(ctx, c(word), index, ip.read(), size_of::<M>()) else {
-            return trap(ctx, Trap::MemoryBounds);
-        };
-        if !(place as usize).is_multiple_of(size_of::<M>()) {
-            return trap(ctx, Trap::Unaligned);
+handler! {
+    /// Runs an instruction on an address. The offset is in the next word, the slots
+    /// of the value and of another one in the word behind.
+    unsafe fn run<M, R: Slot, F: Fn(&mut Context, *mut M, u64, u64) -> Result<R, Trap> + Copy>(
+        ip: Ip,
+        fp: Fp,
+        word: u64,
+        mem: *mut u8,
+        len: usize,
+        ctx: *mut Context,
+    ) {
+        const { assert!(size_of::<F>() == 0) };
+        unsafe {
+            let act = ptr::NonNull::<F>::dangling().read();
+            let index = u64::get(fp, b(word));
+            let Some(place) = locate(ctx, c(word), index, ip.read(), size_of::<M>()) else {
+                return trap(ctx, Trap::MemoryBounds);
+            };
+            if !(place as usize).is_multiple_of(size_of::<M>()) {
+                return trap(ctx, Trap::Unaligned);
+            }
+            let slots = ip.add(1).read();
+            let value = u64::get(fp, slots as u16 as usize);
+            let other = u64::get(fp, (slots >> 16) as u16 as usize);
+            match act(&mut *ctx, place.cast(), value, other) {
+                Ok(result) => result.put(fp, a(word)),
+                Err(why) => return trap(ctx, why),
+            }
+            go(ip.add(2), fp, mem, len, ctx)
         }
-        let slots = ip.add(1).read();
-        let value = u64::get(fp, slots as u16 as usize);
-        let other = u64::get(fp, (slots >> 16) as u16 as usize);
-        match act(&mut *ctx, place.cast(), value, other) {
-            Ok(result) => result.put(fp, a(word)),
-            Err(why) => return trap(ctx, why),
-        }
-        go(ip.add(2), fp, mem, len, ctx)
     }
 }
 

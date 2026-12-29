@@ -4,6 +4,7 @@
 ///
 /// The function and all it calls must be marked `#[inline(always)]` to gain
 /// from that.
+#[cfg(target_arch = "x86_64")]
 #[inline]
 pub fn wide<R>(body: impl FnOnce() -> R) -> R {
     /// Runs a function that is compiled for them.
@@ -18,5 +19,13 @@ pub fn wide<R>(body: impl FnOnce() -> R) -> R {
     if has_all {
         return unsafe { run(body) };
     }
+    body()
+}
+
+/// Runs a function. Other processors have no instructions that must be asked
+/// for.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+pub fn wide<R>(body: impl FnOnce() -> R) -> R {
     body()
 }

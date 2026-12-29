@@ -12,12 +12,13 @@ mod heap;
 mod list;
 mod marker;
 mod stack;
+#[cfg_attr(windows, path = "sys_windows.rs")]
 mod sys;
 
 pub use heap::{Heap, Stats};
 pub use list::List;
 pub use marker::{Marker, Weak};
-pub use sys::{map, release};
+pub use sys::{commit, map, release};
 
 use std::any::TypeId;
 use std::fmt;

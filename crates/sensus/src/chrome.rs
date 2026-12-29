@@ -127,7 +127,7 @@ impl Flags {
                 }
                 "--play-sound" => {
                     if !web::audio::let_hear() {
-                        eprintln!("sensus: no PulseAudio server to play sound with");
+                        eprintln!("sensus: there is nothing to play sound with");
                     }
                 }
                 _ if !name.starts_with('-') => flags.page = Some(word.clone()),
@@ -140,10 +140,7 @@ impl Flags {
     /// Returns how pages are made.
     fn settings(&self) -> Settings {
         let major = VERSION.split('.').next().unwrap_or_default();
-        let agent = format!(
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) \
-             HeadlessChrome/{major}.0.0.0 Safari/537.36"
-        );
+        let agent = web::hints::user_agent(major);
         let proxy = self.proxy.as_deref().and_then(net::Proxy::parse_rules);
         let language = match self.language.as_deref() {
             None | Some("" | "en-US") => "en-US,en;q=0.9".to_owned(),

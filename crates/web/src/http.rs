@@ -942,7 +942,8 @@ fn take_piece(
     web.in_realm(realm, || match (piece, coming) {
         (Piece::Start(mut found), _) => {
             found.is_partial = true;
-            let (shown, controller) = show_response(web, found, with_cookies, is_head, Some(ticket));
+            let (shown, controller) =
+                show_response(web, found, with_cookies, is_head, Some(ticket));
             if let Some(controller) = controller {
                 web.push(ticket, controller.into());
             }

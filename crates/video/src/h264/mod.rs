@@ -24,6 +24,7 @@ mod strips;
 mod syntax;
 mod tables;
 mod transform;
+#[cfg_attr(not(target_arch = "x86_64"), path = "narrow.rs")]
 mod wide;
 
 pub use encoder::Encoder;

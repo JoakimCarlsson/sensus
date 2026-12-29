@@ -128,6 +128,7 @@ mod plain {
 }
 
 /// For processors with AVX2.
+#[cfg(target_arch = "x86_64")]
 mod quick {
     use std::arch::x86_64::{
         __m256i, _mm_cvtsi32_si128, _mm256_add_epi32, _mm256_loadu_si256, _mm256_mullo_epi32,
@@ -235,6 +236,7 @@ mod quick {
 
 /// Turns the coefficients of all blocks into rows of samples of a length.
 pub fn transform(blocks: &[[i16; 64]], table: &[u16; 64], out: &mut [u8], stride: usize) {
+    #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") {
         return unsafe { quick::all(blocks, table, out, stride) };
     }

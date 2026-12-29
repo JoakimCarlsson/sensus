@@ -59,12 +59,22 @@ impl Block {
     /// Programs cannot give away or shrink such a block. Returns nothing if the
     /// system refuses.
     pub fn reserve(length: usize, capacity: usize) -> Option<Block> {
-        Some(Block {
+        let block = Block {
             start: gc::map(capacity.max(1))?,
             capacity,
             length: AtomicUsize::new(length),
             source: Source::Reserved,
-        })
+        };
+        block.provide(0, length).then_some(block)
+    }
+
+    /// Asks the system for the bytes between two lengths if they are reserved
+    /// only. Returns whether there is enough memory.
+    fn provide(&self, before: usize, after: usize) -> bool {
+        let is_reserved = matches!(self.source, Source::Reserved);
+        !is_reserved
+            || after <= before
+            || unsafe { gc::commit(self.start.add(before), after - before) }
     }
 
     /// Returns a block with the same memory whose length stays as it is.
@@ -113,7 +123,7 @@ impl Block {
     /// Makes a block larger if it still has the length the caller saw. Returns
     /// whether it had, or nothing if there is not enough room.
     pub fn grow_from(&self, before: usize, after: usize) -> Option<bool> {
-        if after > self.capacity {
+        if after > self.capacity || !self.provide(before, after) {
             return None;
         }
         let swap = self
@@ -124,7 +134,10 @@ impl Block {
 
     /// Makes a shared block larger. Returns whether that was possible.
     pub fn grow(&self, length: usize) -> bool {
-        let update = |before| (length >= before && length <= self.capacity).then_some(length);
+        if length > self.capacity || !self.provide(self.len(), length) {
+            return false;
+        }
+        let update = |before| (length >= before).then_some(length);
         self.length
             .try_update(Ordering::SeqCst, Ordering::SeqCst, update)
             .is_ok()

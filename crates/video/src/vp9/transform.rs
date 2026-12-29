@@ -5,7 +5,7 @@
 
 use super::pixel::Pixel;
 use crate::vp8::motion::Target;
-use crate::vp8::sample::has_wide;
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
 /// The most samples on a side.
@@ -443,7 +443,8 @@ fn inverse_lossless<P: Pixel>(own: &mut [P::Coefficient], to: Target<'_, P>, mos
     own[..16].fill(P::Coefficient::default());
 }
 
-/// Turns a block on processors that [`has_wide`] tells of.
+/// Turns a block on processors with wide instructions.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
 fn inverse_wide<P: Pixel, L: Lane<P>, M: Lane<P>, const TWO: usize, const FOUR: usize>(
     own: &mut [P::Coefficient],
@@ -460,10 +461,11 @@ pub(super) fn inverse_bytes(own: &mut [i16], to: Target<'_, u8>, how: Turn) {
     } else if how.reach == 1 && how.kind == 0 {
         let value = mean::<true>(std::mem::take(&mut own[0]).into(), how.size);
         add_all(to, 4 << how.size, value, how.most);
-    } else if has_wide() {
-        unsafe { inverse_wide::<u8, Eight, Sixteen, 1, 2>(own, to, how) };
     } else {
-        inverse_any::<u8, Plain<true>, Plain<true>, 2, 4>(own, to, how);
+        either!(
+            unsafe { inverse_wide::<u8, Eight, Sixteen, 1, 2>(own, to, how) },
+            inverse_any::<u8, Plain<true>, Plain<true>, 2, 4>(own, to, how)
+        );
     }
 }
 
@@ -474,10 +476,11 @@ pub(super) fn inverse_words(own: &mut [i32], to: Target<'_, u16>, how: Turn) {
     } else if how.reach == 1 && how.kind == 0 {
         let value = mean::<false>(std::mem::take(&mut own[0]), how.size);
         add_all(to, 4 << how.size, value, how.most);
-    } else if has_wide() {
-        unsafe { inverse_wide::<u16, Plain<false>, Plain<false>, 2, 4>(own, to, how) };
     } else {
-        inverse_any::<u16, Plain<false>, Plain<false>, 2, 4>(own, to, how);
+        either!(
+            unsafe { inverse_wide::<u16, Plain<false>, Plain<false>, 2, 4>(own, to, how) },
+            inverse_any::<u16, Plain<false>, Plain<false>, 2, 4>(own, to, how)
+        );
     }
 }
 
@@ -581,15 +584,18 @@ impl<P: Pixel, const SMALL: bool> Lane<P> for Plain<SMALL> {
 
 /// Eight numbers in a register. It must only be used where the processor was
 /// found to have AVX2.
+#[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
 struct Eight(__m128i);
 
 /// Returns two factors as a register wants them.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn factors(own: i32, by: i32) -> i32 {
     own & 0xffff | by << 16
 }
 
+#[cfg(target_arch = "x86_64")]
 impl Lane<u8> for Eight {
     type Long = [__m128i; 2];
     const COUNT: usize = 8;
@@ -687,9 +693,11 @@ impl Lane<u8> for Eight {
 
 /// Sixteen numbers in a register. It must only be used where the processor was
 /// found to have AVX2.
+#[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
 struct Sixteen(__m256i);
 
+#[cfg(target_arch = "x86_64")]
 impl Lane<u8> for Sixteen {
     type Long = [__m256i; 2];
     const COUNT: usize = 16;

@@ -1,7 +1,8 @@
 //! Smooths the edges between the blocks of VP8.
 
-use super::row::{Plain, Row, Wide};
-use super::sample::has_wide;
+#[cfg(target_arch = "x86_64")]
+use super::row::Wide;
+use super::row::{Plain, Row};
 
 /// How the blocks of a segment are smoothed.
 #[derive(Clone, Copy, Debug, Default)]
@@ -231,7 +232,8 @@ fn smooth_all<R: Row<u8>>(
     }
 }
 
-/// The same for processors that [`has_wide`] tells of.
+/// The same for processors with wide instructions.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
 fn smooth_wide(
     fields: &mut [Field<'_>; 3],
@@ -249,9 +251,8 @@ pub(super) fn smooth(
     across: usize,
     is_simple: bool,
 ) {
-    if has_wide() {
-        unsafe { smooth_wide(&mut fields, blocks, across, is_simple) };
-    } else {
-        smooth_all::<Plain>(&mut fields, blocks, across, is_simple);
-    }
+    either!(
+        unsafe { smooth_wide(&mut fields, blocks, across, is_simple) },
+        smooth_all::<Plain>(&mut fields, blocks, across, is_simple)
+    );
 }

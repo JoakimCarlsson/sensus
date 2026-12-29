@@ -233,7 +233,8 @@ def flags_for(base, folder, has_secret):
 
 def environment(home, **more):
     """An environment with no provider credentials of the user."""
-    return {"HOME": home, "PATH": os.environ.get("PATH", ""), **more}
+    own = {name: os.environ[name] for name in ("PATH", "SYSTEMROOT") if name in os.environ}
+    return {"HOME": home, "USERPROFILE": home, **own, **more}
 
 
 def modern_params(params):

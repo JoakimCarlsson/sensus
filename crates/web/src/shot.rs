@@ -23,7 +23,12 @@ impl Stage for Scene<'_> {
         let draw = |document: NodeRef| {
             let ratio = self.device().ratio.max(0.1);
             let own = (f64::from(size.0) / ratio, f64::from(size.1) / ratio);
-            self.drawn(document, own, size, self.style(node).shows_dark(&self.device()))
+            self.drawn(
+                document,
+                own,
+                size,
+                self.style(node).shows_dark(&self.device()),
+            )
         };
         if node.is_html(name::video) {
             return self.web.shown_video(node, size, draw);
@@ -117,8 +122,12 @@ impl Web {
         pixels: (u32, u32),
     ) -> Arc<Surface> {
         self.with_still(|| {
-            self.bare_scene(document, self.book())
-                .drawn(document, size, pixels, self.device.get().is_dark)
+            self.bare_scene(document, self.book()).drawn(
+                document,
+                size,
+                pixels,
+                self.device.get().is_dark,
+            )
         })
     }
 

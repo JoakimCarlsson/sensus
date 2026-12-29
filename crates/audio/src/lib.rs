@@ -6,8 +6,18 @@ pub mod fourier;
 pub mod graph;
 pub mod mp3;
 pub mod opus;
+#[cfg(target_os = "linux")]
+#[path = "pulse.rs"]
+pub mod output;
+#[cfg(target_os = "macos")]
+#[path = "queue.rs"]
+pub mod output;
+#[cfg(windows)]
+#[path = "wave.rs"]
+pub mod output;
 pub mod pcm;
-pub mod pulse;
+#[cfg(not(target_os = "linux"))]
+mod pieces;
 pub mod resample;
 pub mod sink;
 pub mod stretch;

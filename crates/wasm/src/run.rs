@@ -26,7 +26,31 @@ pub(crate) type Ip = *const u64;
 pub(crate) type Fp = *mut u64;
 /// Runs an instruction. It is given the address behind its word, the slots, the
 /// word, the start and length of the first memory, and the context.
+#[cfg(not(windows))]
 pub(crate) type Handler = unsafe fn(Ip, Fp, u64, *mut u8, usize, *mut Context);
+/// Runs an instruction, with the parameters above.
+#[cfg(windows)]
+pub(crate) type Handler = unsafe extern "sysv64" fn(Ip, Fp, u64, *mut u8, usize, *mut Context);
+
+/// Defines a function that instructions run through. All its parameters are in
+/// registers, or calls at its end would be no jumps.
+#[cfg(not(windows))]
+macro_rules! handler {
+    ($($item:tt)*) => { $($item)* };
+}
+
+/// Defines a function that instructions run through. All its parameters are in
+/// registers, or calls at its end would be no jumps. Windows has only four
+/// registers for them, so that its functions are called as elsewhere.
+#[cfg(windows)]
+macro_rules! handler {
+    ($(#[$note:meta])* $reach:vis unsafe fn $($rest:tt)*) => {
+        $(#[$note])*
+        #[allow(improper_ctypes_definitions)]
+        $reach unsafe extern "sysv64" fn $($rest)*
+    };
+}
+pub(crate) use handler;
 
 /// The number of slots all running functions have together.
 const SLOTS: usize = 1 << 19;
@@ -161,6 +185,8 @@ impl Context {
     /// Reserves slots.
     pub fn new(vm: &Vm) -> Context {
         let slots = gc::map(SLOTS * 8).expect("there is address space for slots");
+        let is_there = unsafe { gc::commit(slots, SLOTS * 8) };
+        assert!(is_there, "there is memory for slots");
         Context {
             instance: null(),
             places: null(),
@@ -326,11 +352,13 @@ pub(crate) unsafe fn pause(ip: Ip, fp: Fp, _: *mut u8, _: usize, ctx: *mut Conte
     unsafe { (*ctx).next = Some((ip, fp)) };
 }
 
-/// Stops the running functions.
-#[cold]
-#[inline(never)]
-pub(crate) unsafe fn trap(ctx: *mut Context, trap: Trap) {
-    unsafe { (*ctx).failure = Some(Failure::Trap(trap)) };
+handler! {
+    /// Stops the running functions.
+    #[cold]
+    #[inline(never)]
+    pub(crate) unsafe fn trap(ctx: *mut Context, trap: Trap) {
+        unsafe { (*ctx).failure = Some(Failure::Trap(trap)) };
+    }
 }
 
 /// Reports whether a value takes more than a slot.
@@ -338,13 +366,15 @@ const fn is_large<T>() -> bool {
     size_of::<T>() > 8
 }
 
-/// Lets a failure of something the running function called take its way.
-#[cold]
-#[inline(never)]
-pub(crate) unsafe fn fail(ip: Ip, fp: Fp, ctx: *mut Context, failure: Failure) {
-    match failure {
-        Failure::Exn(exn) => unsafe { throw(ip, fp, ctx, exn) },
-        _ => unsafe { (*ctx).failure = Some(failure) },
+handler! {
+    /// Lets a failure of something the running function called take its way.
+    #[cold]
+    #[inline(never)]
+    pub(crate) unsafe fn fail(ip: Ip, fp: Fp, ctx: *mut Context, failure: Failure) {
+        match failure {
+            Failure::Exn(exn) => unsafe { throw(ip, fp, ctx, exn) },
+            _ => unsafe { (*ctx).failure = Some(failure) },
+        }
     }
 }
 
@@ -352,7 +382,8 @@ pub(crate) unsafe fn fail(ip: Ip, fp: Fp, ctx: *mut Context, failure: Failure) {
 /// they return before.
 macro_rules! handlers {
     ($end:ident: $($(#[$note:meta])* fn $name:ident($ip:ident, $fp:ident, $word:ident, $mem:ident, $len:ident, $ctx:ident) $body:block)*) => {
-        $($(#[$note])*
+        $(crate::run::handler! {
+        $(#[$note])*
         #[allow(unused_mut, unused_variables, unused_assignments)]
         pub(crate) unsafe fn $name(
             mut $ip: Ip,
@@ -366,6 +397,7 @@ macro_rules! handlers {
                 $body
                 $end($ip, $fp, $mem, $len, $ctx)
             }
+        }
         })*
     };
 }
@@ -402,94 +434,104 @@ unsafe fn apply_load<M: Copy, R: Slot, F: Fn(M) -> R + Copy>(place: *mut u8, fp:
     }
 }
 
-/// Runs an instruction with one operand.
-unsafe fn run_unary<A: Slot, R: Slot, F: Fn(A) -> R + Copy>(
-    ip: Ip,
-    fp: Fp,
-    word: u64,
-    mem: *mut u8,
-    len: usize,
-    ctx: *mut Context,
-) {
-    unsafe {
-        if const { is_large::<A>() || is_large::<R>() } {
-            apply_unary::<A, R, F>(fp, word);
-        } else {
-            conjure::<F>()(A::get(fp, b(word))).put(fp, a(word));
+handler! {
+    /// Runs an instruction with one operand.
+    unsafe fn run_unary<A: Slot, R: Slot, F: Fn(A) -> R + Copy>(
+        ip: Ip,
+        fp: Fp,
+        word: u64,
+        mem: *mut u8,
+        len: usize,
+        ctx: *mut Context,
+    ) {
+        unsafe {
+            if const { is_large::<A>() || is_large::<R>() } {
+                apply_unary::<A, R, F>(fp, word);
+            } else {
+                conjure::<F>()(A::get(fp, b(word))).put(fp, a(word));
+            }
+            go(ip, fp, mem, len, ctx)
         }
-        go(ip, fp, mem, len, ctx)
     }
 }
 
-/// Runs an instruction with one operand that may trap.
-unsafe fn run_try_unary<A: Slot, R: Slot, F: Fn(A) -> Result<R, Trap> + Copy>(
-    ip: Ip,
-    fp: Fp,
-    word: u64,
-    mem: *mut u8,
-    len: usize,
-    ctx: *mut Context,
-) {
-    unsafe {
-        match conjure::<F>()(A::get(fp, b(word))) {
-            Ok(result) => result.put(fp, a(word)),
-            Err(why) => return trap(ctx, why),
+handler! {
+    /// Runs an instruction with one operand that may trap.
+    unsafe fn run_try_unary<A: Slot, R: Slot, F: Fn(A) -> Result<R, Trap> + Copy>(
+        ip: Ip,
+        fp: Fp,
+        word: u64,
+        mem: *mut u8,
+        len: usize,
+        ctx: *mut Context,
+    ) {
+        unsafe {
+            match conjure::<F>()(A::get(fp, b(word))) {
+                Ok(result) => result.put(fp, a(word)),
+                Err(why) => return trap(ctx, why),
+            }
+            go(ip, fp, mem, len, ctx)
         }
-        go(ip, fp, mem, len, ctx)
     }
 }
 
-/// Runs an instruction with two operands.
-unsafe fn run_binary<A: Slot, B: Slot, R: Slot, F: Fn(A, B) -> R + Copy>(
-    ip: Ip,
-    fp: Fp,
-    word: u64,
-    mem: *mut u8,
-    len: usize,
-    ctx: *mut Context,
-) {
-    unsafe {
-        if const { is_large::<A>() || is_large::<R>() } {
-            apply_binary::<A, B, R, F>(fp, word);
-        } else {
-            let result = conjure::<F>()(A::get(fp, b(word)), B::get(fp, c(word)));
+handler! {
+    /// Runs an instruction with two operands.
+    unsafe fn run_binary<A: Slot, B: Slot, R: Slot, F: Fn(A, B) -> R + Copy>(
+        ip: Ip,
+        fp: Fp,
+        word: u64,
+        mem: *mut u8,
+        len: usize,
+        ctx: *mut Context,
+    ) {
+        unsafe {
+            if const { is_large::<A>() || is_large::<R>() } {
+                apply_binary::<A, B, R, F>(fp, word);
+            } else {
+                let result = conjure::<F>()(A::get(fp, b(word)), B::get(fp, c(word)));
+                result.put(fp, a(word));
+            }
+            go(ip, fp, mem, len, ctx)
+        }
+    }
+}
+
+handler! {
+    /// Runs an instruction with two operands that may trap.
+    unsafe fn run_try_binary<A: Slot, R: Slot, F: Fn(A, A) -> Result<R, Trap> + Copy>(
+        ip: Ip,
+        fp: Fp,
+        word: u64,
+        mem: *mut u8,
+        len: usize,
+        ctx: *mut Context,
+    ) {
+        unsafe {
+            match conjure::<F>()(A::get(fp, b(word)), A::get(fp, c(word))) {
+                Ok(result) => result.put(fp, a(word)),
+                Err(why) => return trap(ctx, why),
+            }
+            go(ip, fp, mem, len, ctx)
+        }
+    }
+}
+
+handler! {
+    /// Runs an instruction whose second operand is a small number.
+    unsafe fn run_small<A: Small, R: Slot, F: Fn(A, A) -> R + Copy>(
+        ip: Ip,
+        fp: Fp,
+        word: u64,
+        mem: *mut u8,
+        len: usize,
+        ctx: *mut Context,
+    ) {
+        unsafe {
+            let result = conjure::<F>()(A::get(fp, b(word)), A::small(c(word) as i16));
             result.put(fp, a(word));
+            go(ip, fp, mem, len, ctx)
         }
-        go(ip, fp, mem, len, ctx)
-    }
-}
-
-/// Runs an instruction with two operands that may trap.
-unsafe fn run_try_binary<A: Slot, R: Slot, F: Fn(A, A) -> Result<R, Trap> + Copy>(
-    ip: Ip,
-    fp: Fp,
-    word: u64,
-    mem: *mut u8,
-    len: usize,
-    ctx: *mut Context,
-) {
-    unsafe {
-        match conjure::<F>()(A::get(fp, b(word)), A::get(fp, c(word))) {
-            Ok(result) => result.put(fp, a(word)),
-            Err(why) => return trap(ctx, why),
-        }
-        go(ip, fp, mem, len, ctx)
-    }
-}
-
-/// Runs an instruction whose second operand is a small number.
-unsafe fn run_small<A: Small, R: Slot, F: Fn(A, A) -> R + Copy>(
-    ip: Ip,
-    fp: Fp,
-    word: u64,
-    mem: *mut u8,
-    len: usize,
-    ctx: *mut Context,
-) {
-    unsafe {
-        let result = conjure::<F>()(A::get(fp, b(word)), A::small(c(word) as i16));
-        result.put(fp, a(word));
-        go(ip, fp, mem, len, ctx)
     }
 }
 
@@ -504,105 +546,117 @@ unsafe fn jump(ip: Ip, by: isize, fp: Fp, mem: *mut u8, len: usize, ctx: *mut Co
     }
 }
 
-/// Jumps if a comparison of two slots says so.
-unsafe fn run_branch<A: Slot, F: Fn(A, A) -> bool + Copy>(
-    ip: Ip,
-    fp: Fp,
-    word: u64,
-    mem: *mut u8,
-    len: usize,
-    ctx: *mut Context,
-) {
-    unsafe {
-        if conjure::<F>()(A::get(fp, a(word)), A::get(fp, b(word))) {
-            return jump(ip, c(word) as i16 as isize, fp, mem, len, ctx);
+handler! {
+    /// Jumps if a comparison of two slots says so.
+    unsafe fn run_branch<A: Slot, F: Fn(A, A) -> bool + Copy>(
+        ip: Ip,
+        fp: Fp,
+        word: u64,
+        mem: *mut u8,
+        len: usize,
+        ctx: *mut Context,
+    ) {
+        unsafe {
+            if conjure::<F>()(A::get(fp, a(word)), A::get(fp, b(word))) {
+                return jump(ip, c(word) as i16 as isize, fp, mem, len, ctx);
+            }
+            go(ip, fp, mem, len, ctx)
         }
-        go(ip, fp, mem, len, ctx)
     }
 }
 
-/// Jumps if a comparison of a slot and a small number says so.
-unsafe fn run_small_branch<A: Small, F: Fn(A, A) -> bool + Copy>(
-    ip: Ip,
-    fp: Fp,
-    word: u64,
-    mem: *mut u8,
-    len: usize,
-    ctx: *mut Context,
-) {
-    unsafe {
-        if conjure::<F>()(A::get(fp, a(word)), A::small(b(word) as i16)) {
-            return jump(ip, c(word) as i16 as isize, fp, mem, len, ctx);
+handler! {
+    /// Jumps if a comparison of a slot and a small number says so.
+    unsafe fn run_small_branch<A: Small, F: Fn(A, A) -> bool + Copy>(
+        ip: Ip,
+        fp: Fp,
+        word: u64,
+        mem: *mut u8,
+        len: usize,
+        ctx: *mut Context,
+    ) {
+        unsafe {
+            if conjure::<F>()(A::get(fp, a(word)), A::small(b(word) as i16)) {
+                return jump(ip, c(word) as i16 as isize, fp, mem, len, ctx);
+            }
+            go(ip, fp, mem, len, ctx)
         }
-        go(ip, fp, mem, len, ctx)
     }
 }
 
-/// Looks at the length of the first memory again after an address was outside
-/// of it, since another thread or function may have made it larger.
-#[cold]
-#[inline(never)]
-unsafe fn outside(ip: Ip, fp: Fp, _: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
-    unsafe {
-        let (_, now) = (*ctx).first_memory();
-        if now > len {
-            return go(ip.sub(1), fp, mem, now, ctx);
+handler! {
+    /// Looks at the length of the first memory again after an address was outside
+    /// of it, since another thread or function may have made it larger.
+    #[cold]
+    #[inline(never)]
+    unsafe fn outside(ip: Ip, fp: Fp, _: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
+        unsafe {
+            let (_, now) = (*ctx).first_memory();
+            if now > len {
+                return go(ip.sub(1), fp, mem, now, ctx);
+            }
+            trap(ctx, Trap::MemoryBounds)
         }
-        trap(ctx, Trap::MemoryBounds)
     }
 }
 
-/// Reads from the first memory.
-unsafe fn run_load<M: Copy, R: Slot, F: Fn(M) -> R + Copy>(
-    ip: Ip,
-    fp: Fp,
-    word: u64,
-    mem: *mut u8,
-    len: usize,
-    ctx: *mut Context,
-) {
-    unsafe {
-        let at = u32::get(fp, b(word)) as usize + c(word);
-        if at + size_of::<M>() > len {
-            return outside(ip, fp, word, mem, len, ctx);
+handler! {
+    /// Reads from the first memory.
+    unsafe fn run_load<M: Copy, R: Slot, F: Fn(M) -> R + Copy>(
+        ip: Ip,
+        fp: Fp,
+        word: u64,
+        mem: *mut u8,
+        len: usize,
+        ctx: *mut Context,
+    ) {
+        unsafe {
+            let at = u32::get(fp, b(word)) as usize + c(word);
+            if at + size_of::<M>() > len {
+                return outside(ip, fp, word, mem, len, ctx);
+            }
+            let value = mem.add(at).cast::<M>().read_unaligned();
+            conjure::<F>()(value).put(fp, a(word));
+            go(ip, fp, mem, len, ctx)
         }
-        let value = mem.add(at).cast::<M>().read_unaligned();
-        conjure::<F>()(value).put(fp, a(word));
-        go(ip, fp, mem, len, ctx)
     }
 }
 
-/// Writes to the first memory.
-unsafe fn run_store<M: Copy, R: Slot, F: Fn(R) -> M + Copy>(
-    ip: Ip,
-    fp: Fp,
-    word: u64,
-    mem: *mut u8,
-    len: usize,
-    ctx: *mut Context,
-) {
-    unsafe {
-        let at = u32::get(fp, a(word)) as usize + c(word);
-        if at + size_of::<M>() > len {
-            return outside(ip, fp, word, mem, len, ctx);
+handler! {
+    /// Writes to the first memory.
+    unsafe fn run_store<M: Copy, R: Slot, F: Fn(R) -> M + Copy>(
+        ip: Ip,
+        fp: Fp,
+        word: u64,
+        mem: *mut u8,
+        len: usize,
+        ctx: *mut Context,
+    ) {
+        unsafe {
+            let at = u32::get(fp, a(word)) as usize + c(word);
+            if at + size_of::<M>() > len {
+                return outside(ip, fp, word, mem, len, ctx);
+            }
+            let value = conjure::<F>()(R::get(fp, b(word)));
+            mem.add(at).cast::<M>().write_unaligned(value);
+            go(ip, fp, mem, len, ctx)
         }
-        let value = conjure::<F>()(R::get(fp, b(word)));
-        mem.add(at).cast::<M>().write_unaligned(value);
-        go(ip, fp, mem, len, ctx)
     }
 }
 
-/// Returns the address in any memory for a slot and an offset if there are
-/// enough bytes.
-#[inline]
-pub(crate) unsafe fn locate(
-    ctx: *mut Context,
-    memory: usize,
-    index: u64,
-    offset: u64,
-    size: usize,
-) -> Option<*mut u8> {
-    locate_block(unsafe { &(*ctx).memory(memory).block }, index, offset, size)
+handler! {
+    /// Returns the address in any memory for a slot and an offset if there are
+    /// enough bytes.
+    #[inline]
+    pub(crate) unsafe fn locate(
+        ctx: *mut Context,
+        memory: usize,
+        index: u64,
+        offset: u64,
+        size: usize,
+    ) -> Option<*mut u8> {
+        locate_block(unsafe { &(*ctx).memory(memory).block }, index, offset, size)
+    }
 }
 
 /// Returns an address in a block if there are enough bytes.
@@ -613,47 +667,51 @@ pub(crate) fn locate_block(block: &Block, index: u64, offset: u64, size: usize) 
     (end <= block.len() as u64).then(|| unsafe { block.start().add(at as usize) })
 }
 
-/// Reads from any memory. The offset is in the next word.
-pub(crate) unsafe fn run_wide_load<M: Copy, R: Slot, F: Fn(M) -> R + Copy>(
-    ip: Ip,
-    fp: Fp,
-    word: u64,
-    mem: *mut u8,
-    len: usize,
-    ctx: *mut Context,
-) {
-    unsafe {
-        let index = u64::get(fp, b(word));
-        let Some(place) = locate(ctx, c(word), index, ip.read(), size_of::<M>()) else {
-            return trap(ctx, Trap::MemoryBounds);
-        };
-        if const { is_large::<R>() } {
-            apply_load::<M, R, F>(place, fp, word);
-        } else {
-            let value = place.cast::<M>().read_unaligned();
-            conjure::<F>()(value).put(fp, a(word));
+handler! {
+    /// Reads from any memory. The offset is in the next word.
+    pub(crate) unsafe fn run_wide_load<M: Copy, R: Slot, F: Fn(M) -> R + Copy>(
+        ip: Ip,
+        fp: Fp,
+        word: u64,
+        mem: *mut u8,
+        len: usize,
+        ctx: *mut Context,
+    ) {
+        unsafe {
+            let index = u64::get(fp, b(word));
+            let Some(place) = locate(ctx, c(word), index, ip.read(), size_of::<M>()) else {
+                return trap(ctx, Trap::MemoryBounds);
+            };
+            if const { is_large::<R>() } {
+                apply_load::<M, R, F>(place, fp, word);
+            } else {
+                let value = place.cast::<M>().read_unaligned();
+                conjure::<F>()(value).put(fp, a(word));
+            }
+            go(ip.add(1), fp, mem, len, ctx)
         }
-        go(ip.add(1), fp, mem, len, ctx)
     }
 }
 
-/// Writes to any memory. The offset is in the next word.
-unsafe fn run_wide_store<M: Copy, R: Slot, F: Fn(R) -> M + Copy>(
-    ip: Ip,
-    fp: Fp,
-    word: u64,
-    mem: *mut u8,
-    len: usize,
-    ctx: *mut Context,
-) {
-    unsafe {
-        let index = u64::get(fp, a(word));
-        let Some(place) = locate(ctx, c(word), index, ip.read(), size_of::<M>()) else {
-            return trap(ctx, Trap::MemoryBounds);
-        };
-        let value = conjure::<F>()(R::get(fp, b(word)));
-        place.cast::<M>().write_unaligned(value);
-        go(ip.add(1), fp, mem, len, ctx)
+handler! {
+    /// Writes to any memory. The offset is in the next word.
+    unsafe fn run_wide_store<M: Copy, R: Slot, F: Fn(R) -> M + Copy>(
+        ip: Ip,
+        fp: Fp,
+        word: u64,
+        mem: *mut u8,
+        len: usize,
+        ctx: *mut Context,
+    ) {
+        unsafe {
+            let index = u64::get(fp, a(word));
+            let Some(place) = locate(ctx, c(word), index, ip.read(), size_of::<M>()) else {
+                return trap(ctx, Trap::MemoryBounds);
+            };
+            let value = conjure::<F>()(R::get(fp, b(word)));
+            place.cast::<M>().write_unaligned(value);
+            go(ip.add(1), fp, mem, len, ctx)
+        }
     }
 }
 
@@ -1218,18 +1276,23 @@ static TABLE: [Handler; base::COUNT] = {
     table
 };
 
-/// Ends a run.
-unsafe fn exit(_: Ip, _: Fp, _: u64, _: *mut u8, _: usize, _: *mut Context) {}
+handler! {
+    /// Ends a run.
+    unsafe fn exit(_: Ip, _: Fp, _: u64, _: *mut u8, _: usize, _: *mut Context) {}
+}
 
-/// Traps.
-unsafe fn unreachable(_: Ip, _: Fp, _: u64, _: *mut u8, _: usize, ctx: *mut Context) {
-    unsafe { trap(ctx, Trap::Unreachable) }
+handler! {
+    /// Traps.
+    unsafe fn unreachable(_: Ip, _: Fp, _: u64, _: *mut u8, _: usize, ctx: *mut Context) {
+        unsafe { trap(ctx, Trap::Unreachable) }
+    }
 }
 
 /// Defines the jumps with a distance of 32 bits after a test of a slot.
 macro_rules! jumps {
     ($($(#[$note:meta])* $name:ident($slot:ident: $kind:ty) $test:expr;)*) => {
-        $($(#[$note])*
+        $(handler! {
+        $(#[$note])*
         unsafe fn $name(ip: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
             unsafe {
                 let $slot = <$kind>::get(fp, a(word));
@@ -1238,6 +1301,7 @@ macro_rules! jumps {
                 }
                 go(ip, fp, mem, len, ctx)
             }
+        }
         })*
     };
 }
@@ -1253,18 +1317,22 @@ jumps! {
     jump_full(slot: u64) slot != 0;
 }
 
-/// Jumps.
-unsafe fn jump_always(ip: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
-    unsafe { jump(ip, wide(word) as i32 as isize, fp, mem, len, ctx) }
+handler! {
+    /// Jumps.
+    unsafe fn jump_always(ip: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
+        unsafe { jump(ip, wide(word) as i32 as isize, fp, mem, len, ctx) }
+    }
 }
 
-/// Jumps by a word of a table.
-unsafe fn jump_table(ip: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
-    unsafe {
-        let last = wide(word);
-        let at = (u32::get(fp, a(word)) as usize).min(last);
-        let by = ip.add(at).read() as isize;
-        jump(ip, by, fp, mem, len, ctx)
+handler! {
+    /// Jumps by a word of a table.
+    unsafe fn jump_table(ip: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
+        unsafe {
+            let last = wide(word);
+            let at = (u32::get(fp, a(word)) as usize).min(last);
+            let by = ip.add(at).read() as isize;
+            jump(ip, by, fp, mem, len, ctx)
+        }
     }
 }
 
@@ -1288,24 +1356,30 @@ unsafe fn cast_jump<const WANTED: bool>(
     }
 }
 
-/// Jumps if a reference has a type.
-unsafe fn jump_cast(ip: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
-    unsafe { cast_jump::<true>(ip, fp, word, mem, len, ctx) }
+handler! {
+    /// Jumps if a reference has a type.
+    unsafe fn jump_cast(ip: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
+        unsafe { cast_jump::<true>(ip, fp, word, mem, len, ctx) }
+    }
 }
 
-/// Jumps if a reference does not have a type.
-unsafe fn jump_not_cast(ip: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
-    unsafe { cast_jump::<false>(ip, fp, word, mem, len, ctx) }
+handler! {
+    /// Jumps if a reference does not have a type.
+    unsafe fn jump_not_cast(ip: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
+        unsafe { cast_jump::<false>(ip, fp, word, mem, len, ctx) }
+    }
 }
 
-/// Goes back to a caller that belongs to another instance, which is given
-/// instead of the word.
-#[inline(never)]
-unsafe fn leave(ip: Ip, fp: Fp, word: u64, _: *mut u8, _: usize, ctx: *mut Context) {
-    unsafe {
-        (*ctx).enter(word as *const Instance);
-        let (mem, len) = (*ctx).first_memory();
-        go(ip, fp, mem, len, ctx)
+handler! {
+    /// Goes back to a caller that belongs to another instance, which is given
+    /// instead of the word.
+    #[inline(never)]
+    unsafe fn leave(ip: Ip, fp: Fp, word: u64, _: *mut u8, _: usize, ctx: *mut Context) {
+        unsafe {
+            (*ctx).enter(word as *const Instance);
+            let (mem, len) = (*ctx).first_memory();
+            go(ip, fp, mem, len, ctx)
+        }
     }
 }
 
@@ -1323,40 +1397,46 @@ unsafe fn finish(link: Fp, mem: *mut u8, len: usize, ctx: *mut Context) {
     }
 }
 
-/// Returns nothing.
-unsafe fn return_none(_: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
-    unsafe { finish(fp.add(a(word)), mem, len, ctx) }
-}
-
-/// Returns a slot. It is written to the first one, which is never part of the
-/// link if there are parameters and otherwise is, so the link is read before.
-unsafe fn return_one(_: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
-    unsafe {
-        let link = fp.add(a(word));
-        let ip = link.read() as Ip;
-        let caller = link.add(1).read() as Fp;
-        let instance = link.add(2).read();
-        fp.write(fp.add(b(word)).read());
-        if instance != (*ctx).instance as u64 {
-            return leave(ip, caller, instance, mem, len, ctx);
-        }
-        go(ip, caller, mem, len, ctx)
+handler! {
+    /// Returns nothing.
+    unsafe fn return_none(_: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
+        unsafe { finish(fp.add(a(word)), mem, len, ctx) }
     }
 }
 
-/// Returns several slots.
-unsafe fn return_many(_: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
-    unsafe {
-        let link = link_at(fp.add(a(word)));
-        let from = fp.add(b(word));
-        for at in 0..c(word) {
-            fp.add(at).write_volatile(from.add(at).read());
+handler! {
+    /// Returns a slot. It is written to the first one, which is never part of the
+    /// link if there are parameters and otherwise is, so the link is read before.
+    unsafe fn return_one(_: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
+        unsafe {
+            let link = fp.add(a(word));
+            let ip = link.read() as Ip;
+            let caller = link.add(1).read() as Fp;
+            let instance = link.add(2).read();
+            fp.write(fp.add(b(word)).read());
+            if instance != (*ctx).instance as u64 {
+                return leave(ip, caller, instance, mem, len, ctx);
+            }
+            go(ip, caller, mem, len, ctx)
         }
-        let [ip, caller, instance] = link;
-        if instance != (*ctx).instance as u64 {
-            return leave(ip as Ip, caller as Fp, instance, mem, len, ctx);
+    }
+}
+
+handler! {
+    /// Returns several slots.
+    unsafe fn return_many(_: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
+        unsafe {
+            let link = link_at(fp.add(a(word)));
+            let from = fp.add(b(word));
+            for at in 0..c(word) {
+                fp.add(at).write_volatile(from.add(at).read());
+            }
+            let [ip, caller, instance] = link;
+            if instance != (*ctx).instance as u64 {
+                return leave(ip as Ip, caller as Fp, instance, mem, len, ctx);
+            }
+            go(ip as Ip, caller as Fp, mem, len, ctx)
         }
-        go(ip as Ip, caller as Fp, mem, len, ctx)
     }
 }
 
@@ -1389,25 +1469,29 @@ unsafe fn start(
     }
 }
 
-/// Calls a function of the module.
-unsafe fn call(ip: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
-    unsafe {
-        let code = (*(*ctx).codes.add(wide(word))).load(Ordering::Acquire);
-        if code.is_null() {
-            return first_call(ip, fp, word, mem, len, ctx);
+handler! {
+    /// Calls a function of the module.
+    unsafe fn call(ip: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
+        unsafe {
+            let code = (*(*ctx).codes.add(wide(word))).load(Ordering::Acquire);
+            if code.is_null() {
+                return first_call(ip, fp, word, mem, len, ctx);
+            }
+            let link = [ip as u64, fp as u64, (*ctx).instance as u64];
+            start(code, fp.add(a(word)), link, mem, len, ctx)
         }
-        let link = [ip as u64, fp as u64, (*ctx).instance as u64];
-        start(code, fp.add(a(word)), link, mem, len, ctx)
     }
 }
 
-/// Compiles a function of the module and calls it.
-#[cold]
-#[inline(never)]
-unsafe fn first_call(ip: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
-    unsafe {
-        compiled(&(*ctx).instance().module, wide(word));
-        go(ip.sub(1), fp, mem, len, ctx)
+handler! {
+    /// Compiles a function of the module and calls it.
+    #[cold]
+    #[inline(never)]
+    unsafe fn first_call(ip: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
+        unsafe {
+            compiled(&(*ctx).instance().module, wide(word));
+            go(ip.sub(1), fp, mem, len, ctx)
+        }
     }
 }
 
@@ -1444,70 +1528,80 @@ unsafe fn enter(
     }
 }
 
-/// Calls a function of another instance or one that never ran. The link is in
-/// the context.
-#[inline(never)]
-unsafe fn enter_other(own: &Func, instance: Gc<Instance>, fp: Fp, ctx: *mut Context) {
-    unsafe {
-        let module = &instance.module;
-        let code = compiled(module, own.index as usize - module.imported_funcs);
-        (*ctx).enter(instance.as_ptr());
-        let (mem, len) = (*ctx).first_memory();
-        start(code, fp, (*ctx).link, mem, len, ctx)
-    }
-}
-
-/// Calls a function of the host. Returns whether it returned; if not, the
-/// context has the failure.
-#[inline(never)]
-unsafe fn call_host(own: &Func, slots: Fp, ctx: *mut Context) -> bool {
-    unsafe {
-        let result = convert::call(&*(*ctx).vm, &*(*ctx).store, own, slots);
-        (*ctx).failure = result.err();
-        (*ctx).failure.is_none()
-    }
-}
-
-/// Lets the failure of a function of the host take its way.
-#[cold]
-#[inline(never)]
-unsafe fn fail_host(ip: Ip, fp: Fp, ctx: *mut Context) {
-    unsafe {
-        if let Some(failure) = (*ctx).failure.take() {
-            fail(ip, fp, ctx, failure);
+handler! {
+    /// Calls a function of another instance or one that never ran. The link is in
+    /// the context.
+    #[inline(never)]
+    unsafe fn enter_other(own: &Func, instance: Gc<Instance>, fp: Fp, ctx: *mut Context) {
+        unsafe {
+            let module = &instance.module;
+            let code = compiled(module, own.index as usize - module.imported_funcs);
+            (*ctx).enter(instance.as_ptr());
+            let (mem, len) = (*ctx).first_memory();
+            start(code, fp, (*ctx).link, mem, len, ctx)
         }
     }
 }
 
-/// Calls a function of the host. The link is in the context.
-#[inline(never)]
-unsafe fn enter_host(own: &Func, fp: Fp, ctx: *mut Context) {
-    unsafe {
-        let [ip, caller, instance] = (*ctx).link;
-        let ty = crate::module::func(&own.ty);
-        let count = FuncType::slots(&ty.params).max(FuncType::slots(&ty.results));
-        let top = fp.wrapping_add(count as usize);
-        if top > (*ctx).limit {
-            return trap(ctx, Trap::Overflow);
+handler! {
+    /// Calls a function of the host. Returns whether it returned; if not, the
+    /// context has the failure.
+    #[inline(never)]
+    unsafe fn call_host(own: &Func, slots: Fp, ctx: *mut Context) -> bool {
+        unsafe {
+            let result = convert::call(&*(*ctx).vm, &*(*ctx).store, own, slots);
+            (*ctx).failure = result.err();
+            (*ctx).failure.is_none()
         }
-        (*ctx).top = top;
-        if instance != (*ctx).instance as u64 {
-            (*ctx).enter(instance as *const Instance);
-        }
-        if !call_host(own, fp, ctx) {
-            return fail_host(ip as Ip, caller as Fp, ctx);
-        }
-        let (mem, len) = (*ctx).first_memory();
-        go(ip as Ip, caller as Fp, mem, len, ctx)
     }
 }
 
-/// Calls an imported function.
-unsafe fn call_import(ip: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
-    unsafe {
-        let own = import(ctx, wide(word));
-        let link = [ip as u64, fp as u64, (*ctx).instance as u64];
-        enter(own, fp.add(a(word)), link, mem, len, ctx)
+handler! {
+    /// Lets the failure of a function of the host take its way.
+    #[cold]
+    #[inline(never)]
+    unsafe fn fail_host(ip: Ip, fp: Fp, ctx: *mut Context) {
+        unsafe {
+            if let Some(failure) = (*ctx).failure.take() {
+                fail(ip, fp, ctx, failure);
+            }
+        }
+    }
+}
+
+handler! {
+    /// Calls a function of the host. The link is in the context.
+    #[inline(never)]
+    unsafe fn enter_host(own: &Func, fp: Fp, ctx: *mut Context) {
+        unsafe {
+            let [ip, caller, instance] = (*ctx).link;
+            let ty = crate::module::func(&own.ty);
+            let count = FuncType::slots(&ty.params).max(FuncType::slots(&ty.results));
+            let top = fp.wrapping_add(count as usize);
+            if top > (*ctx).limit {
+                return trap(ctx, Trap::Overflow);
+            }
+            (*ctx).top = top;
+            if instance != (*ctx).instance as u64 {
+                (*ctx).enter(instance as *const Instance);
+            }
+            if !call_host(own, fp, ctx) {
+                return fail_host(ip as Ip, caller as Fp, ctx);
+            }
+            let (mem, len) = (*ctx).first_memory();
+            go(ip as Ip, caller as Fp, mem, len, ctx)
+        }
+    }
+}
+
+handler! {
+    /// Calls an imported function.
+    unsafe fn call_import(ip: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
+        unsafe {
+            let own = import(ctx, wide(word));
+            let link = [ip as u64, fp as u64, (*ctx).instance as u64];
+            enter(own, fp.add(a(word)), link, mem, len, ctx)
+        }
     }
 }
 
@@ -1540,28 +1634,32 @@ unsafe fn element(fp: Fp, word: u64, wanted: u64, ctx: *mut Context) -> Result<*
     }
 }
 
-/// Calls an element of a table.
-unsafe fn call_indirect(ip: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
-    unsafe {
-        match element(fp, word, ip.read(), ctx) {
-            Ok(own) => {
-                let link = [ip.add(1) as u64, fp as u64, (*ctx).instance as u64];
-                enter(own, fp.add(a(word)), link, mem, len, ctx)
+handler! {
+    /// Calls an element of a table.
+    unsafe fn call_indirect(ip: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
+        unsafe {
+            match element(fp, word, ip.read(), ctx) {
+                Ok(own) => {
+                    let link = [ip.add(1) as u64, fp as u64, (*ctx).instance as u64];
+                    enter(own, fp.add(a(word)), link, mem, len, ctx)
+                }
+                Err(why) => trap(ctx, why),
             }
-            Err(why) => trap(ctx, why),
         }
     }
 }
 
-/// Calls the function a slot refers to.
-unsafe fn call_ref(ip: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
-    unsafe {
-        let own = u64::get(fp, b(word)) as *const Func;
-        if own.is_null() {
-            return trap(ctx, Trap::Null);
+handler! {
+    /// Calls the function a slot refers to.
+    unsafe fn call_ref(ip: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
+        unsafe {
+            let own = u64::get(fp, b(word)) as *const Func;
+            if own.is_null() {
+                return trap(ctx, Trap::Null);
+            }
+            let link = [ip as u64, fp as u64, (*ctx).instance as u64];
+            enter(own, fp.add(a(word)), link, mem, len, ctx)
         }
-        let link = [ip as u64, fp as u64, (*ctx).instance as u64];
-        enter(own, fp.add(a(word)), link, mem, len, ctx)
     }
 }
 
@@ -1571,71 +1669,81 @@ unsafe fn move_slots(from: Fp, to: Fp, count: usize) {
     unsafe { to.copy_from(from, count) };
 }
 
-/// Calls a function instead of returning: its arguments replace those of the
-/// running function.
-#[inline(never)]
-unsafe fn replace(own: *const Func, fp: Fp, base: usize, place: usize, ctx: *mut Context) {
-    unsafe {
-        if (*(*ctx).interrupt).load(Ordering::Relaxed) {
-            return trap(ctx, Trap::Interrupted);
-        }
-        let link = link_at(fp.add(place));
-        let count = FuncType::slots(&crate::module::func(&(*own).ty).params);
-        move_slots(fp.add(base), fp, count as usize);
-        let (mem, len) = (*ctx).first_memory();
-        enter(own, fp, link, mem, len, ctx)
-    }
-}
-
-/// Calls a function of the module instead of returning.
-unsafe fn tail_call(ip: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
-    unsafe {
-        if (*(*ctx).interrupt).load(Ordering::Relaxed) {
-            return trap(ctx, Trap::Interrupted);
-        }
-        let mut code = (*(*ctx).codes.add(wide(word)))
-            .load(Ordering::Acquire)
-            .cast_const();
-        if code.is_null() {
-            code = compiled(&(*ctx).instance().module, wide(word));
-        }
-        let link = link_at(fp.add(ip.read() as usize));
-        move_slots(fp.add(a(word)), fp, code.read() as u16 as usize);
-        start(code, fp, link, mem, len, ctx)
-    }
-}
-
-/// Calls an imported function instead of returning.
-unsafe fn tail_call_import(ip: Ip, fp: Fp, word: u64, _: *mut u8, _: usize, ctx: *mut Context) {
-    unsafe {
-        replace(
-            import(ctx, wide(word)),
-            fp,
-            a(word),
-            ip.read() as usize,
-            ctx,
-        )
-    }
-}
-
-/// Calls an element of a table instead of returning.
-unsafe fn tail_call_indirect(ip: Ip, fp: Fp, word: u64, _: *mut u8, _: usize, ctx: *mut Context) {
-    unsafe {
-        match element(fp, word, ip.read(), ctx) {
-            Ok(own) => replace(own, fp, a(word), ip.add(1).read() as usize, ctx),
-            Err(why) => trap(ctx, why),
+handler! {
+    /// Calls a function instead of returning: its arguments replace those of the
+    /// running function.
+    #[inline(never)]
+    unsafe fn replace(own: *const Func, fp: Fp, base: usize, place: usize, ctx: *mut Context) {
+        unsafe {
+            if (*(*ctx).interrupt).load(Ordering::Relaxed) {
+                return trap(ctx, Trap::Interrupted);
+            }
+            let link = link_at(fp.add(place));
+            let count = FuncType::slots(&crate::module::func(&(*own).ty).params);
+            move_slots(fp.add(base), fp, count as usize);
+            let (mem, len) = (*ctx).first_memory();
+            enter(own, fp, link, mem, len, ctx)
         }
     }
 }
 
-/// Calls the function a slot refers to instead of returning.
-unsafe fn tail_call_ref(ip: Ip, fp: Fp, word: u64, _: *mut u8, _: usize, ctx: *mut Context) {
-    unsafe {
-        let own = u64::get(fp, b(word)) as *const Func;
-        if own.is_null() {
-            return trap(ctx, Trap::Null);
+handler! {
+    /// Calls a function of the module instead of returning.
+    unsafe fn tail_call(ip: Ip, fp: Fp, word: u64, mem: *mut u8, len: usize, ctx: *mut Context) {
+        unsafe {
+            if (*(*ctx).interrupt).load(Ordering::Relaxed) {
+                return trap(ctx, Trap::Interrupted);
+            }
+            let mut code = (*(*ctx).codes.add(wide(word)))
+                .load(Ordering::Acquire)
+                .cast_const();
+            if code.is_null() {
+                code = compiled(&(*ctx).instance().module, wide(word));
+            }
+            let link = link_at(fp.add(ip.read() as usize));
+            move_slots(fp.add(a(word)), fp, code.read() as u16 as usize);
+            start(code, fp, link, mem, len, ctx)
         }
-        replace(own, fp, a(word), ip.read() as usize, ctx)
+    }
+}
+
+handler! {
+    /// Calls an imported function instead of returning.
+    unsafe fn tail_call_import(ip: Ip, fp: Fp, word: u64, _: *mut u8, _: usize, ctx: *mut Context) {
+        unsafe {
+            replace(
+                import(ctx, wide(word)),
+                fp,
+                a(word),
+                ip.read() as usize,
+                ctx,
+            )
+        }
+    }
+}
+
+handler! {
+    /// Calls an element of a table instead of returning.
+    unsafe fn tail_call_indirect(ip: Ip, fp: Fp, word: u64, _: *mut u8, _: usize, ctx: *mut Context) {
+        unsafe {
+            match element(fp, word, ip.read(), ctx) {
+                Ok(own) => replace(own, fp, a(word), ip.add(1).read() as usize, ctx),
+                Err(why) => trap(ctx, why),
+            }
+        }
+    }
+}
+
+handler! {
+    /// Calls the function a slot refers to instead of returning.
+    unsafe fn tail_call_ref(ip: Ip, fp: Fp, word: u64, _: *mut u8, _: usize, ctx: *mut Context) {
+        unsafe {
+            let own = u64::get(fp, b(word)) as *const Func;
+            if own.is_null() {
+                return trap(ctx, Trap::Null);
+            }
+            replace(own, fp, a(word), ip.read() as usize, ctx)
+        }
     }
 }
 
@@ -1766,49 +1874,55 @@ handlers! {
     }
 }
 
-/// Returns bytes of a data segment. One that was dropped has none.
-pub(crate) unsafe fn data<'i>(
-    ctx: *mut Context,
-    segment: usize,
-    from: usize,
-    count: usize,
-) -> Option<&'i [u8]> {
-    let instance = unsafe { &*(*ctx).instance };
-    let module = &instance.module;
-    let is_there = instance.datas.borrow()[segment];
-    let bytes: &[u8] = if is_there {
-        &module.bytes[module.datas[segment].range.clone()]
-    } else {
-        &[]
-    };
-    bytes.get(from..from.checked_add(count)?)
-}
-
-/// Throws a new exception.
-unsafe fn throw_new(ip: Ip, fp: Fp, word: u64, _: *mut u8, _: usize, ctx: *mut Context) {
-    unsafe {
-        let tag = (*ctx).instance().tags[wide(word)];
-        let count = FuncType::slots(&crate::module::func(&tag.ty).params) as usize;
-        let from = fp.add(a(word));
-        (*ctx).top = from.add(count);
-        let slots = std::slice::from_raw_parts(from, count).into();
-        let exn = (*(*ctx).vm).heap.alloc(Exn {
-            tag,
-            slots,
-            object: Default::default(),
-        });
-        throw(ip, fp, ctx, exn)
+handler! {
+    /// Returns bytes of a data segment. One that was dropped has none.
+    pub(crate) unsafe fn data<'i>(
+        ctx: *mut Context,
+        segment: usize,
+        from: usize,
+        count: usize,
+    ) -> Option<&'i [u8]> {
+        let instance = unsafe { &*(*ctx).instance };
+        let module = &instance.module;
+        let is_there = instance.datas.borrow()[segment];
+        let bytes: &[u8] = if is_there {
+            &module.bytes[module.datas[segment].range.clone()]
+        } else {
+            &[]
+        };
+        bytes.get(from..from.checked_add(count)?)
     }
 }
 
-/// Throws the exception a slot refers to.
-unsafe fn throw_ref(ip: Ip, fp: Fp, word: u64, _: *mut u8, _: usize, ctx: *mut Context) {
-    unsafe {
-        let bits = u64::get(fp, a(word));
-        if bits == 0 {
-            return trap(ctx, Trap::Null);
+handler! {
+    /// Throws a new exception.
+    unsafe fn throw_new(ip: Ip, fp: Fp, word: u64, _: *mut u8, _: usize, ctx: *mut Context) {
+        unsafe {
+            let tag = (*ctx).instance().tags[wide(word)];
+            let count = FuncType::slots(&crate::module::func(&tag.ty).params) as usize;
+            let from = fp.add(a(word));
+            (*ctx).top = from.add(count);
+            let slots = std::slice::from_raw_parts(from, count).into();
+            let exn = (*(*ctx).vm).heap.alloc(Exn {
+                tag,
+                slots,
+                object: Default::default(),
+            });
+            throw(ip, fp, ctx, exn)
         }
-        throw(ip, fp, ctx, Gc::from_ptr(bits as *mut Exn))
+    }
+}
+
+handler! {
+    /// Throws the exception a slot refers to.
+    unsafe fn throw_ref(ip: Ip, fp: Fp, word: u64, _: *mut u8, _: usize, ctx: *mut Context) {
+        unsafe {
+            let bits = u64::get(fp, a(word));
+            if bits == 0 {
+                return trap(ctx, Trap::Null);
+            }
+            throw(ip, fp, ctx, Gc::from_ptr(bits as *mut Exn))
+        }
     }
 }
 
@@ -1877,50 +1991,52 @@ fn find_catcher(
     None
 }
 
-/// Throws an exception: tells the run to go on where it is caught.
-#[inline(never)]
-unsafe fn throw(mut ip: Ip, mut fp: Fp, ctx: *mut Context, exn: Gc<Exn>) {
-    unsafe {
-        loop {
-            let place = ip as usize - 8;
-            let instance = (*ctx).instance();
-            let found = instance.module.with_code(place, |code| {
-                let start = code.words.as_ptr();
-                let at = (place - start as usize) / 8;
-                let catcher = find_catcher(&code.catchers, at as u32, instance, exn);
-                (start, code.words[0] as u16 as usize, catcher)
-            });
-            let Some((start, params, catcher)) = found else {
-                (*ctx).failure = Some(Failure::Exn(exn));
-                return;
-            };
-            if let Some(catcher) = catcher {
-                let mut slot = fp.add(catcher.slot as usize);
-                let bits = exn.as_ptr() as u64;
-                if matches!(catcher.how, Catch::Old(_) | Catch::OldAll) {
-                    slot.write(bits);
-                    slot = slot.add(1);
+handler! {
+    /// Throws an exception: tells the run to go on where it is caught.
+    #[inline(never)]
+    unsafe fn throw(mut ip: Ip, mut fp: Fp, ctx: *mut Context, exn: Gc<Exn>) {
+        unsafe {
+            loop {
+                let place = ip as usize - 8;
+                let instance = (*ctx).instance();
+                let found = instance.module.with_code(place, |code| {
+                    let start = code.words.as_ptr();
+                    let at = (place - start as usize) / 8;
+                    let catcher = find_catcher(&code.catchers, at as u32, instance, exn);
+                    (start, code.words[0] as u16 as usize, catcher)
+                });
+                let Some((start, params, catcher)) = found else {
+                    (*ctx).failure = Some(Failure::Exn(exn));
+                    return;
+                };
+                if let Some(catcher) = catcher {
+                    let mut slot = fp.add(catcher.slot as usize);
+                    let bits = exn.as_ptr() as u64;
+                    if matches!(catcher.how, Catch::Old(_) | Catch::OldAll) {
+                        slot.write(bits);
+                        slot = slot.add(1);
+                    }
+                    if matches!(
+                        catcher.how,
+                        Catch::Tag(_) | Catch::TagRef(_) | Catch::Old(_)
+                    ) {
+                        slot.copy_from(exn.slots.as_ptr(), exn.slots.len());
+                        slot = slot.add(exn.slots.len());
+                    }
+                    if matches!(catcher.how, Catch::TagRef(_) | Catch::AllRef) {
+                        slot.write(bits);
+                    }
+                    (*ctx).next = Some((start.add(catcher.target as usize), fp));
+                    return;
                 }
-                if matches!(
-                    catcher.how,
-                    Catch::Tag(_) | Catch::TagRef(_) | Catch::Old(_)
-                ) {
-                    slot.copy_from(exn.slots.as_ptr(), exn.slots.len());
-                    slot = slot.add(exn.slots.len());
+                let link = fp.add(params);
+                ip = link.read() as Ip;
+                fp = link.add(1).read() as Fp;
+                (*ctx).enter(link.add(2).read() as *const Instance);
+                if ip == &raw const EXIT {
+                    (*ctx).failure = Some(Failure::Exn(exn));
+                    return;
                 }
-                if matches!(catcher.how, Catch::TagRef(_) | Catch::AllRef) {
-                    slot.write(bits);
-                }
-                (*ctx).next = Some((start.add(catcher.target as usize), fp));
-                return;
-            }
-            let link = fp.add(params);
-            ip = link.read() as Ip;
-            fp = link.add(1).read() as Fp;
-            (*ctx).enter(link.add(2).read() as *const Instance);
-            if ip == &raw const EXIT {
-                (*ctx).failure = Some(Failure::Exn(exn));
-                return;
             }
         }
     }
@@ -2003,10 +2119,12 @@ pub(crate) fn evaluate(
     Ok(slots)
 }
 
-/// Returns a reference to a function of the running instance.
-pub(crate) unsafe fn reference(ctx: *mut Context, index: usize) -> u64 {
-    unsafe {
-        let instance = Gc::from_ptr((*ctx).instance.cast_mut());
-        func(&*(*ctx).vm, instance, index as u32).as_ptr() as u64
+handler! {
+    /// Returns a reference to a function of the running instance.
+    pub(crate) unsafe fn reference(ctx: *mut Context, index: usize) -> u64 {
+        unsafe {
+            let instance = Gc::from_ptr((*ctx).instance.cast_mut());
+            func(&*(*ctx).vm, instance, index as u32).as_ptr() as u64
+        }
     }
 }

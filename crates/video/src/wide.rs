@@ -8,16 +8,10 @@
 #[inline]
 pub(crate) fn wide<R>(body: impl FnOnce() -> R) -> R {
     /// Runs a function that is compiled for them.
+    #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
     fn run<R>(body: impl FnOnce() -> R) -> R {
         body()
     }
-    let has_all = is_x86_feature_detected!("avx2")
-        && is_x86_feature_detected!("bmi1")
-        && is_x86_feature_detected!("bmi2")
-        && is_x86_feature_detected!("lzcnt");
-    if has_all {
-        return unsafe { run(body) };
-    }
-    body()
+    either!(unsafe { run(body) }, body())
 }

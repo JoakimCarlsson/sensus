@@ -9,11 +9,11 @@ use std::time::Duration;
 use url::Url;
 use web::print::{Printing, inches, paper};
 
-/// What jobs call the browser unless they say otherwise.
-pub const USER_AGENT: &str = concat!(
-    "Mozilla/5.0 (X11; Linux x86_64) sensus/",
-    env!("CARGO_PKG_VERSION")
-);
+/// Returns what jobs call the browser unless they say otherwise.
+pub fn user_agent() -> String {
+    let (system, version) = (web::hints::SYSTEM, env!("CARGO_PKG_VERSION"));
+    format!("Mozilla/5.0 ({system}) sensus/{version}")
+}
 
 /// Creates a failure about a job.
 fn bad(message: impl Into<String>) -> Failure {
@@ -203,7 +203,7 @@ impl Job {
             true => web::document::blank(),
             false => parse_address(&Field("url", url).text()?)?,
         };
-        let mut job = Job::new(url, USER_AGENT);
+        let mut job = Job::new(url, &user_agent());
         let mut wrap = Wrap::default();
         let mut is_jpeg = false;
         let mut quality = 80;
