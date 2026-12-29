@@ -15,6 +15,7 @@ pub use suffix::{public_suffix, registrable_domain};
 
 use encoding::Encoding;
 use std::fmt::{self, Write};
+use std::path::PathBuf;
 
 /// The path of an address.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -44,6 +45,17 @@ pub struct Url {
     query: Option<String>,
     /// The fragment without its number sign.
     fragment: Option<String>,
+}
+
+/// Turns the decoded path of an address into a place in the file system. On
+/// Windows the slash before the letter of a drive is left out.
+fn to_file_path(path: &str) -> PathBuf {
+    if cfg!(windows) {
+        let bytes = path.as_bytes();
+        let has_drive = bytes.len() > 2 && bytes[1].is_ascii_alphabetic() && bytes[2] == b':';
+        return path[usize::from(has_drive)..].replace('/', "\\").into();
+    }
+    path.into()
 }
 
 /// Returns the usual port of a special scheme, with `None` inside for `file`.
@@ -117,6 +129,12 @@ impl Url {
         let mut out = String::new();
         self.write_path(&mut out);
         out
+    }
+
+    /// Returns the place in the file system the path stands for.
+    pub fn file_path(&self) -> PathBuf {
+        let bytes = percent_decode(self.path().as_bytes());
+        to_file_path(&String::from_utf8_lossy(&bytes))
     }
 
     /// Returns the query without its question mark.

@@ -1,27 +1,15 @@
 //! Randomness nobody can guess.
 
-unsafe extern "C" {
-    /// Fills memory with random bytes of the kernel.
-    fn getrandom(start: *mut u8, count: usize, flags: u32) -> isize;
-}
+use ring::rand::{SecureRandom, SystemRandom};
 
 /// Fills a slice with random bytes.
 ///
 /// # Panics
 ///
-/// Panics when the kernel has none, which would make every secret known.
+/// Panics when the system has none, which would make every secret known.
 pub fn fill(bytes: &mut [u8]) {
-    let mut done = 0;
-    while done < bytes.len() {
-        let rest = &mut bytes[done..];
-        let count = unsafe { getrandom(rest.as_mut_ptr(), rest.len(), 0) };
-        if count < 0 {
-            let error = std::io::Error::last_os_error();
-            assert_eq!(error.kind(), std::io::ErrorKind::Interrupted, "{error}");
-            continue;
-        }
-        done += count.unsigned_abs();
-    }
+    let done = SystemRandom::new().fill(bytes);
+    done.expect("the system gives random bytes");
 }
 
 /// Returns a random identifier such as `crypto.randomUUID` gives.

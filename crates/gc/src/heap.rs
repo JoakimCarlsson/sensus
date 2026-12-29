@@ -378,12 +378,26 @@ impl Heap {
         }
     }
 
+    /// Finds `count` neighbouring free blocks, asks for their memory and returns
+    /// the first.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the reservation or the memory is used up.
+    fn take_blocks(&self, count: usize) -> u32 {
+        let first = self.find_blocks(count);
+        let start = self.address(first) as *mut u8;
+        let is_there = unsafe { sys::commit(start, count * BLOCK) };
+        assert!(is_there, "heap is out of memory");
+        first
+    }
+
     /// Finds `count` neighbouring free blocks and returns the first.
     ///
     /// # Panics
     ///
     /// Panics when the reservation is used up.
-    fn take_blocks(&self, count: usize) -> u32 {
+    fn find_blocks(&self, count: usize) -> u32 {
         if count == 1
             && let Some(number) = self.spare.borrow_mut().pop()
         {

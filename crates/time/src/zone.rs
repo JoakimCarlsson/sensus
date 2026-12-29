@@ -94,6 +94,52 @@ pub struct Zone {
     rule: Option<Rule>,
 }
 
+/// Returns the name of the zone of the system, which a link leads to.
+#[cfg(unix)]
+fn system_name() -> Option<String> {
+    let path = std::fs::canonicalize("/etc/localtime").ok()?;
+    let (_, name) = path.to_str()?.split_once("zoneinfo/")?;
+    Some(name.to_owned())
+}
+
+/// What Windows calls zones, see `tools/windows_zones.py`.
+#[cfg(any(windows, test))]
+static WINDOWS: &str = include_str!("windows.txt");
+
+/// Returns the name of a zone Windows has a name of its own for.
+#[cfg(any(windows, test))]
+fn from_windows(name: &str) -> Option<&'static str> {
+    let mut pairs = WINDOWS.lines().filter_map(|line| line.split_once('\t'));
+    pairs.find(|(own, _)| *own == name).map(|(_, zone)| zone)
+}
+
+/// Returns the name of the zone of the system.
+#[cfg(windows)]
+fn system_name() -> Option<String> {
+    /// What the system tells of its zone. Only the key is looked at.
+    #[repr(C)]
+    struct Information {
+        /// The offset, both names, when they change and by how much.
+        rest: [u32; 43],
+        /// The name that is the same in all languages.
+        key: [u16; 128],
+        /// Whether clocks are not changed.
+        is_fixed: u8,
+    }
+    unsafe extern "system" {
+        fn GetDynamicTimeZoneInformation(out: *mut Information) -> u32;
+    }
+    let mut own = Information {
+        rest: [0; 43],
+        key: [0; 128],
+        is_fixed: 0,
+    };
+    unsafe { GetDynamicTimeZoneInformation(&mut own) };
+    let end = own.key.iter().position(|unit| *unit == 0)?;
+    let key = String::from_utf16_lossy(&own.key[..end]);
+    from_windows(&key).map(str::to_owned)
+}
+
 /// Returns the lines of the index and the data behind it.
 fn database() -> (&'static str, &'static [u8]) {
     let (length, rest) = DATABASE.split_at(4);
@@ -374,12 +420,7 @@ impl Zone {
         let from_name = std::env::var("TZ")
             .ok()
             .and_then(|name| Zone::find(name.trim_start_matches(':')));
-        let from_system = || {
-            let path = std::fs::canonicalize("/etc/localtime").ok()?;
-            let path = path.to_str()?;
-            let (_, name) = path.split_once("zoneinfo/")?;
-            Zone::find(name)
-        };
+        let from_system = || Zone::find(&system_name()?);
         from_name
             .or_else(from_system)
             .or_else(|| Zone::find("UTC"))
@@ -491,11 +532,22 @@ impl Zone {
 #[cfg(test)]
 mod tests {
     use super::Zone;
+    use super::{WINDOWS, from_windows};
     use crate::{DAY, days_from_civil};
 
     /// Returns the second of a date at an hour.
     fn second(year: i64, month: u32, day: i64, hour: i64) -> i64 {
         days_from_civil(year, month, day) * DAY + hour * 3600
+    }
+
+    /// All zones of Windows are known.
+    #[test]
+    fn finds_zones_of_windows() {
+        for line in WINDOWS.lines() {
+            let (name, zone) = line.split_once('\t').unwrap();
+            assert_eq!(from_windows(name), Some(zone));
+            assert!(Zone::find(zone).is_some(), "{zone}");
+        }
     }
 
     #[test]

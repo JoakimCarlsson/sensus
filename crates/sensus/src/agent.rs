@@ -5,6 +5,8 @@ mod line;
 mod model;
 mod parse;
 mod talk;
+#[cfg_attr(windows, path = "agent/terminal_windows.rs")]
+mod terminal;
 
 use crate::run::{execute, perform, read_source, save_new};
 use crate::signals;
@@ -12,7 +14,6 @@ use json::{Json, object};
 use net::{Client, Config, Request};
 use parse::Line;
 use std::io::{BufRead, IsTerminal, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -185,15 +186,14 @@ pub struct Agent {
 
 /// Returns the folder the agent keeps things in and a name for the current one.
 fn kept_at(end: &str) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
+    let home = std::env::home_dir()?;
     let here = std::env::current_dir().ok()?;
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in here.as_os_str().as_encoded_bytes() {
         hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
     }
     Some(
-        PathBuf::from(home)
-            .join(".sensus-agent")
+        home.join(".sensus-agent")
             .join(format!("{hash:016x}.{end}")),
     )
 }
@@ -203,12 +203,7 @@ fn keep(path: &PathBuf, text: &str) {
     if let Some(folder) = path.parent() {
         let _ = std::fs::create_dir_all(folder);
     }
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path);
+    let file = crate::kept::private().open(path);
     if let Ok(mut file) = file {
         let _ = file.write_all(text.as_bytes());
     }

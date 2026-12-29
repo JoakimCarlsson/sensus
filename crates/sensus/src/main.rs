@@ -9,6 +9,7 @@ mod mcp;
 mod read;
 mod run;
 mod serve;
+#[cfg_attr(windows, path = "signals_windows.rs")]
 mod signals;
 mod wrap;
 

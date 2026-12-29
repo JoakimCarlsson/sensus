@@ -1,8 +1,8 @@
 //! Instructions for vectors of 128 bits, which take two slots.
 
 use crate::run::{
-    Context, Fp, Handler, Ip, Slot, Trap, a, b, binary, c, go, handlers, locate, max32, max64,
-    min32, min64, pause, quiet32, quiet64, run_wide_load, trap, unary,
+    Context, Fp, Handler, Ip, Slot, Trap, a, b, binary, c, go, handler, handlers, locate, max32,
+    max64, min32, min64, pause, quiet32, quiet64, run_wide_load, trap, unary,
 };
 use crate::types::Val;
 use std::array::from_fn;
@@ -221,82 +221,90 @@ const fn load<M: Copy, R: Slot, F: Fn(M) -> R + Copy>(size: u8, _: F) -> Entry {
     Entry(Form::Load(size), Some(run_wide_load::<M, R, F>))
 }
 
-/// Returns a lane.
-unsafe fn extract<M: Copy + 'static, R: Slot + From<M>, const N: usize>(
-    ip: Ip,
-    fp: Fp,
-    word: u64,
-    mem: *mut u8,
-    len: usize,
-    ctx: *mut Context,
-) {
-    unsafe {
-        let lane = fp.add(b(word)).cast::<M>().add(c(word) & (N - 1)).read();
-        R::from(lane).put(fp, a(word));
-        go(ip, fp, mem, len, ctx)
+handler! {
+    /// Returns a lane.
+    unsafe fn extract<M: Copy + 'static, R: Slot + From<M>, const N: usize>(
+        ip: Ip,
+        fp: Fp,
+        word: u64,
+        mem: *mut u8,
+        len: usize,
+        ctx: *mut Context,
+    ) {
+        unsafe {
+            let lane = fp.add(b(word)).cast::<M>().add(c(word) & (N - 1)).read();
+            R::from(lane).put(fp, a(word));
+            go(ip, fp, mem, len, ctx)
+        }
     }
 }
 
-/// Changes a lane.
-unsafe fn replace<M: Copy, const N: usize>(
-    ip: Ip,
-    fp: Fp,
-    word: u64,
-    mem: *mut u8,
-    len: usize,
-    ctx: *mut Context,
-) {
-    unsafe {
-        let lane = fp.add(c(word)).cast::<M>().read();
-        <[u64; 2]>::get(fp, b(word)).put(fp, a(word));
-        let place = fp.add(a(word)).cast::<M>();
-        place.add(ip.read() as usize & (N - 1)).write(lane);
-        go(ip.add(1), fp, mem, len, ctx)
+handler! {
+    /// Changes a lane.
+    unsafe fn replace<M: Copy, const N: usize>(
+        ip: Ip,
+        fp: Fp,
+        word: u64,
+        mem: *mut u8,
+        len: usize,
+        ctx: *mut Context,
+    ) {
+        unsafe {
+            let lane = fp.add(c(word)).cast::<M>().read();
+            <[u64; 2]>::get(fp, b(word)).put(fp, a(word));
+            let place = fp.add(a(word)).cast::<M>();
+            place.add(ip.read() as usize & (N - 1)).write(lane);
+            go(ip.add(1), fp, mem, len, ctx)
+        }
     }
 }
 
-/// Reads a lane from memory.
-unsafe fn load_lane<M: Copy, const N: usize>(
-    ip: Ip,
-    fp: Fp,
-    word: u64,
-    mem: *mut u8,
-    len: usize,
-    ctx: *mut Context,
-) {
-    unsafe {
-        let index = u64::get(fp, b(word));
-        let Some(place) = locate(ctx, c(word), index, ip.read(), size_of::<M>()) else {
-            return trap(ctx, Trap::MemoryBounds);
-        };
-        let which = ip.add(1).read();
-        let lane = place.cast::<M>().read_unaligned();
-        <[u64; 2]>::get(fp, which as u16 as usize).put(fp, a(word));
-        let place = fp.add(a(word)).cast::<M>();
-        place.add((which >> 16) as usize & (N - 1)).write(lane);
-        go(ip.add(2), fp, mem, len, ctx)
+handler! {
+    /// Reads a lane from memory.
+    unsafe fn load_lane<M: Copy, const N: usize>(
+        ip: Ip,
+        fp: Fp,
+        word: u64,
+        mem: *mut u8,
+        len: usize,
+        ctx: *mut Context,
+    ) {
+        unsafe {
+            let index = u64::get(fp, b(word));
+            let Some(place) = locate(ctx, c(word), index, ip.read(), size_of::<M>()) else {
+                return trap(ctx, Trap::MemoryBounds);
+            };
+            let which = ip.add(1).read();
+            let lane = place.cast::<M>().read_unaligned();
+            <[u64; 2]>::get(fp, which as u16 as usize).put(fp, a(word));
+            let place = fp.add(a(word)).cast::<M>();
+            place.add((which >> 16) as usize & (N - 1)).write(lane);
+            go(ip.add(2), fp, mem, len, ctx)
+        }
     }
 }
 
-/// Writes a lane to memory.
-unsafe fn store_lane<M: Copy, const N: usize>(
-    ip: Ip,
-    fp: Fp,
-    word: u64,
-    mem: *mut u8,
-    len: usize,
-    ctx: *mut Context,
-) {
-    unsafe {
-        let index = u64::get(fp, b(word));
-        let Some(place) = locate(ctx, c(word), index, ip.read(), size_of::<M>()) else {
-            return trap(ctx, Trap::MemoryBounds);
-        };
-        let which = ip.add(1).read();
-        let from = fp.add(which as u16 as usize).cast::<M>();
-        let lane = from.add((which >> 16) as usize & (N - 1)).read();
-        place.cast::<M>().write_unaligned(lane);
-        go(ip.add(2), fp, mem, len, ctx)
+handler! {
+    /// Writes a lane to memory.
+    unsafe fn store_lane<M: Copy, const N: usize>(
+        ip: Ip,
+        fp: Fp,
+        word: u64,
+        mem: *mut u8,
+        len: usize,
+        ctx: *mut Context,
+    ) {
+        unsafe {
+            let index = u64::get(fp, b(word));
+            let Some(place) = locate(ctx, c(word), index, ip.read(), size_of::<M>()) else {
+                return trap(ctx, Trap::MemoryBounds);
+            };
+            let which = ip.add(1).read();
+            let from = fp.add(which as u16 as usize).cast::<M>();
+            let lane = from.add((which >> 16) as usize & (N - 1)).read();
+            place.cast::<M>().write_unaligned(lane);
+            go(ip.add(2), fp, mem, len, ctx)
+        }
     }
 }
 
@@ -324,18 +332,20 @@ unsafe fn apply_ternary<T: Slot, C: Slot, F: Fn(T, T, C) -> C + Copy>(ip: Ip, fp
     }
 }
 
-/// Runs an instruction with three vectors, the last one in the next word.
-unsafe fn run_ternary<T: Slot, C: Slot, F: Fn(T, T, C) -> C + Copy>(
-    ip: Ip,
-    fp: Fp,
-    word: u64,
-    mem: *mut u8,
-    len: usize,
-    ctx: *mut Context,
-) {
-    unsafe {
-        apply_ternary::<T, C, F>(ip, fp, word);
-        go(ip.add(1), fp, mem, len, ctx)
+handler! {
+    /// Runs an instruction with three vectors, the last one in the next word.
+    unsafe fn run_ternary<T: Slot, C: Slot, F: Fn(T, T, C) -> C + Copy>(
+        ip: Ip,
+        fp: Fp,
+        word: u64,
+        mem: *mut u8,
+        len: usize,
+        ctx: *mut Context,
+    ) {
+        unsafe {
+            apply_ternary::<T, C, F>(ip, fp, word);
+            go(ip.add(1), fp, mem, len, ctx)
+        }
     }
 }
 

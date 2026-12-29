@@ -3,8 +3,10 @@
 use super::edges::{self, Edges};
 use super::transform::{self, Turn};
 use crate::vp8::motion::Target;
-use crate::vp8::row::{Plain, Row, Wide};
-use crate::vp8::sample::{Sample, has_wide};
+use crate::vp8::row::Plain;
+#[cfg(target_arch = "x86_64")]
+use crate::vp8::row::{Row, Wide};
+use crate::vp8::sample::Sample;
 
 /// A sample with what VP9 does to it.
 pub(super) trait Pixel: Sample {
@@ -21,7 +23,8 @@ pub(super) trait Pixel: Sample {
     fn smooth(to: Target<'_, Self>, edges: &Edges, depth: u8);
 }
 
-/// Smooths the edges on processors that [`has_wide`] tells of.
+/// Smooths the edges on processors with wide instructions.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
 fn smooth_wide<P: Pixel, R: Row<P>>(to: Target<'_, P>, edges: &Edges, depth: u8) {
     edges::smooth::<P, R>(to, edges, depth);
@@ -40,11 +43,10 @@ impl Pixel for u8 {
     }
 
     fn smooth(to: Target<'_, u8>, edges: &Edges, depth: u8) {
-        if has_wide() {
-            unsafe { smooth_wide::<u8, Wide>(to, edges, depth) };
-        } else {
-            edges::smooth::<u8, Plain>(to, edges, depth);
-        }
+        either!(
+            unsafe { smooth_wide::<u8, Wide>(to, edges, depth) },
+            edges::smooth::<u8, Plain>(to, edges, depth)
+        );
     }
 }
 
@@ -61,10 +63,12 @@ impl Pixel for u16 {
     }
 
     fn smooth(to: Target<'_, u16>, edges: &Edges, depth: u8) {
-        match (has_wide(), depth) {
-            (true, ..=10) => unsafe { smooth_wide::<u16, Wide>(to, edges, depth) },
-            (true, _) => unsafe { smooth_wide::<u16, Plain>(to, edges, depth) },
-            (false, _) => edges::smooth::<u16, Plain>(to, edges, depth),
-        }
+        either!(
+            match depth {
+                ..=10 => unsafe { smooth_wide::<u16, Wide>(to, edges, depth) },
+                _ => unsafe { smooth_wide::<u16, Plain>(to, edges, depth) },
+            },
+            edges::smooth::<u16, Plain>(to, edges, depth)
+        );
     }
 }

@@ -1,6 +1,7 @@
 //! What reading and writing blocks of VP8 have in common.
 
 use super::tables::{FIRST_STEPS, STEPS};
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
 /// Which chances a coefficient has, by where it is.
@@ -211,6 +212,7 @@ pub(super) fn predict_small(
 }
 
 /// Turns four frequencies of four rows back, which lie in the low halves.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn turn(own: [__m128i; 4], round: __m128i) -> [__m128i; 4] {
     unsafe {
@@ -231,6 +233,7 @@ unsafe fn turn(own: [__m128i; 4], round: __m128i) -> [__m128i; 4] {
 }
 
 /// Swaps rows and columns of four by four numbers in the low halves.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn swap([a, b, c, d]: [__m128i; 4]) -> [__m128i; 4] {
     unsafe {
@@ -250,6 +253,7 @@ unsafe fn swap([a, b, c, d]: [__m128i; 4]) -> [__m128i; 4] {
 
 /// Adds what a small block differs from its prediction, which is given as its
 /// frequencies.
+#[cfg(target_arch = "x86_64")]
 #[inline]
 pub fn add(samples: &mut [u8], stride: usize, at: usize, own: &[i16; 16]) {
     unsafe {
@@ -263,6 +267,7 @@ pub fn add(samples: &mut [u8], stride: usize, at: usize, own: &[i16; 16]) {
 }
 
 /// Adds a small block that only has a mean.
+#[cfg(target_arch = "x86_64")]
 #[inline]
 pub(super) fn add_mean(samples: &mut [u8], stride: usize, at: usize, mean: i16) {
     unsafe {
@@ -274,6 +279,7 @@ pub(super) fn add_mean(samples: &mut [u8], stride: usize, at: usize, mean: i16) 
 }
 
 /// Adds four numbers to samples.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn put(samples: &mut [u8], at: usize, own: __m128i) {
     let Some(place) = samples[at..].first_chunk_mut::<4>() else {
@@ -284,6 +290,57 @@ unsafe fn put(samples: &mut [u8], at: usize, own: __m128i) {
         let old = _mm_unpacklo_epi8(old, _mm_setzero_si128());
         let new = _mm_add_epi16(old, own);
         *place = _mm_cvtsi128_si32(_mm_packus_epi16(new, new)).to_le_bytes();
+    }
+}
+
+/// Turns four frequencies.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn turn([a, b, c, d]: [i32; 4]) -> [i32; 4] {
+    let one = |own: i32| own + (own * 20091 >> 16);
+    let two = |own: i32| own * 35468 >> 16;
+    let (e, f) = (a + c, a - c);
+    let (g, h) = (two(b) - one(d), one(b) + two(d));
+    [e + h, f + g, f - g, e - h]
+}
+
+/// Adds what a small block differs from its prediction, which is given as its
+/// frequencies.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+pub fn add(samples: &mut [u8], stride: usize, at: usize, own: &[i16; 16]) {
+    let mut middle = [[0; 4]; 4];
+    for x in 0..4 {
+        let column = turn(std::array::from_fn(|y| i32::from(own[y * 4 + x])));
+        for (row, value) in middle.iter_mut().zip(column) {
+            row[x] = value;
+        }
+    }
+    for (y, [first, rest @ ..]) in middle.into_iter().enumerate() {
+        let [a, b, c] = rest;
+        let row = turn([first + 4, a, b, c]);
+        put(samples, at + y * stride, row.map(|value| value >> 3));
+    }
+}
+
+/// Adds a small block that only has a mean.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+pub(super) fn add_mean(samples: &mut [u8], stride: usize, at: usize, mean: i16) {
+    for row in 0..4 {
+        put(samples, at + row * stride, [(i32::from(mean) + 4) >> 3; 4]);
+    }
+}
+
+/// Adds four numbers to samples.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn put(samples: &mut [u8], at: usize, own: [i32; 4]) {
+    let Some(place) = samples[at..].first_chunk_mut::<4>() else {
+        return;
+    };
+    for (sample, own) in place.iter_mut().zip(own) {
+        *sample = (i32::from(*sample) + own).clamp(0, 255) as u8;
     }
 }
 

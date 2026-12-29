@@ -1,14 +1,14 @@
 //! Tests with servers on this machine.
 
 use crate::{
-    format_date, parse_date, Client, Config, Cookie, Error, Event, Head, Jar, Partition, Proxy,
-    Request, SiteContext, Version,
+    Client, Config, Cookie, Error, Event, Head, Jar, Partition, Proxy, Request, SiteContext,
+    Version, format_date, parse_date,
 };
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use url::Url;

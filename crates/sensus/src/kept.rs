@@ -3,7 +3,17 @@
 use job::Failure;
 use json::{Json, object};
 use net::{Cookie, Jar, Partition, SameSite};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::OpenOptions;
+
+/// Returns how a file is written that only its owner can read. On Windows the
+/// folder of the user sees to that.
+pub fn private() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+}
 
 /// Reads the cookies of a file; if it is not there, there are none.
 ///
@@ -75,13 +85,7 @@ pub fn write(path: &str, jar: &Jar) -> Result<(), Failure> {
     });
     let text = Json::Array(all.collect()).to_string();
     let next = format!("{path}.{}", std::process::id());
-    let mut options = std::fs::OpenOptions::new();
-    let file = options
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&next);
+    let file = private().open(&next);
     let written = file.and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()));
     written
         .and_then(|()| std::fs::rename(&next, path))

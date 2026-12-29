@@ -7,6 +7,7 @@ use crate::Samples;
 ///
 /// What a function calls that is compiled for that must be marked
 /// `#[inline(always)]` and be no closure to gain from it.
+#[cfg(target_arch = "x86_64")]
 #[inline]
 pub(crate) fn has_wide() -> bool {
     is_x86_feature_detected!("avx2")

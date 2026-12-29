@@ -9,7 +9,7 @@ mod visit;
 pub use act::Action;
 pub use failure::Failure;
 pub use look::Live;
-pub use request::{USER_AGENT, Wrap, parse_address};
+pub use request::{Wrap, parse_address, user_agent};
 pub use visit::Visit;
 
 use css::SelectorList;

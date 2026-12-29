@@ -24,14 +24,14 @@ static IS_HEARD: AtomicBool = AtomicBool::new(false);
 /// play it.
 pub fn let_hear() -> bool {
     IS_HEARD.store(true, Ordering::Relaxed);
-    audio::pulse::is_there()
+    audio::output::is_there()
 }
 
 /// Makes what plays sound: a clock that plays nothing unless the user is to hear
 /// it.
 pub fn sink(rate: u32, channels: usize) -> Box<dyn Sink> {
     match has_ears() {
-        true => audio::pulse::open(rate, channels),
+        true => audio::output::open(rate, channels),
         false => Box::new(Silent::new(rate, channels)),
     }
 }

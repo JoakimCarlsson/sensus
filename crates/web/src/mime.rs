@@ -292,7 +292,11 @@ pub fn download_name(response: &Response, suggested: &str) -> String {
             name = format!("{name}.{end}");
         }
     }
-    let name = name.replace(['/', '\\', ':', '\0'], "_");
+    let is_bad = |c: char| {
+        matches!(c, '/' | '\\' | ':' | '\0')
+            || cfg!(windows) && (c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+    };
+    let name = name.replace(is_bad, "_");
     match name.strip_prefix('.') {
         Some(rest) => format!("_{rest}"),
         None => name,

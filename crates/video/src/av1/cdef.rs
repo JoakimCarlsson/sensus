@@ -1,9 +1,10 @@
 //! Smooths pixels along the edges that go through them.
 
 use super::block::{Cell, Frame};
+#[cfg(target_arch = "x86_64")]
+use super::edge;
 use super::store::Picture;
-use super::{edge, threads};
-use crate::vp8::sample::has_wide;
+use super::threads;
 
 /// The width and height of the blocks that share strengths, with two more
 /// pixels on each side.
@@ -76,11 +77,10 @@ pub(super) fn costs(own: &Around, start: usize, shift: u32) -> [i32; 8] {
 /// Finds the direction of the edges in eight by eight pixels, given from a
 /// place on, and how clear it is.
 fn find_direction(own: &Around, start: usize, shift: u32) -> (usize, i32) {
-    let costs = if has_wide() {
-        unsafe { edge::costs(own, start, shift) }
-    } else {
+    let costs = either!(
+        unsafe { edge::costs(own, start, shift) },
         costs(own, start, shift)
-    };
+    );
     let mut best = 0;
     for at in 1..8 {
         if costs[at] > costs[best] {
@@ -300,15 +300,19 @@ fn smooth_row(
                     let to = ((y * 8) >> down) * *stride + place[0] + ((x * 8) >> across);
                     let out = &mut out[to..];
                     let (ways, rows) = (strength.ways(depth), 8 >> down);
-                    match (has_wide(), across == 0) {
-                        (true, true) => unsafe {
-                            edge::smooth::<8>(around, start, &ways, rows, out, *stride);
-                        },
-                        (true, false) => unsafe {
-                            edge::smooth::<4>(around, start, &ways, rows, out, *stride);
-                        },
-                        (false, true) => smooth::<8, 2>(around, start, &ways, rows, out, *stride),
-                        (false, false) => smooth::<4, 4>(around, start, &ways, rows, out, *stride),
+                    match across == 0 {
+                        true => either!(
+                            unsafe {
+                                edge::smooth::<8>(around, start, &ways, rows, out, *stride);
+                            },
+                            smooth::<8, 2>(around, start, &ways, rows, out, *stride)
+                        ),
+                        false => either!(
+                            unsafe {
+                                edge::smooth::<4>(around, start, &ways, rows, out, *stride);
+                            },
+                            smooth::<4, 4>(around, start, &ways, rows, out, *stride)
+                        ),
                     }
                 }
             }

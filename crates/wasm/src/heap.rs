@@ -2,8 +2,8 @@
 
 use crate::module::Items;
 use crate::run::{
-    Context, Failure, Fp, Handler, Ip, Slot, Trap, a, b, c, data, fail, go, handlers, pause,
-    reference, trap, unary, wide,
+    Context, Failure, Fp, Handler, Ip, Slot, Trap, a, b, c, data, fail, go, handler, handlers,
+    pause, reference, trap, unary, wide,
 };
 use crate::store::{Composite, Func, Instance, func, value_of};
 use crate::types::{Heap, Ref, Shape, Storage, TypeRef};
@@ -202,33 +202,35 @@ pub(crate) fn internal(bits: u64) -> u64 {
     }
 }
 
-/// Returns the references of an element segment. One that was dropped has none.
-unsafe fn elements(
-    ctx: *mut Context,
-    segment: usize,
-    from: usize,
-    count: usize,
-) -> Option<Result<Vec<u64>, Failure>> {
-    let ctx = unsafe { &*ctx };
-    let vm = unsafe { &*ctx.vm };
-    let instance = unsafe { Gc::from_ptr(ctx.instance.cast_mut()) };
-    let end = from.checked_add(count)?;
-    let dropped = instance.elements.borrow()[segment].is_dropped;
-    let items = &instance.module.elements[segment].items;
-    if dropped {
-        return (end == 0).then(|| Ok(Vec::new()));
+handler! {
+    /// Returns the references of an element segment. One that was dropped has none.
+    unsafe fn elements(
+        ctx: *mut Context,
+        segment: usize,
+        from: usize,
+        count: usize,
+    ) -> Option<Result<Vec<u64>, Failure>> {
+        let ctx = unsafe { &*ctx };
+        let vm = unsafe { &*ctx.vm };
+        let instance = unsafe { Gc::from_ptr(ctx.instance.cast_mut()) };
+        let end = from.checked_add(count)?;
+        let dropped = instance.elements.borrow()[segment].is_dropped;
+        let items = &instance.module.elements[segment].items;
+        if dropped {
+            return (end == 0).then(|| Ok(Vec::new()));
+        }
+        Some(match items {
+            Items::Funcs(list) => {
+                let list = list.get(from..end)?;
+                let own = |index: &u32| func(vm, instance, *index).as_ptr() as u64;
+                Ok(list.iter().map(own).collect())
+            }
+            Items::Constants(_) => {
+                let known = instance.elements.borrow();
+                Ok(known[segment].slots.get(from..end)?.to_vec())
+            }
+        })
     }
-    Some(match items {
-        Items::Funcs(list) => {
-            let list = list.get(from..end)?;
-            let own = |index: &u32| func(vm, instance, *index).as_ptr() as u64;
-            Ok(list.iter().map(own).collect())
-        }
-        Items::Constants(_) => {
-            let known = instance.elements.borrow();
-            Ok(known[segment].slots.get(from..end)?.to_vec())
-        }
-    })
 }
 
 /// The references of an element segment.
@@ -581,26 +583,28 @@ handlers! {
     }
 }
 
-/// Makes an array of references of an element segment.
-unsafe fn new_from_elements(
-    ctx: *mut Context,
-    ty: TypeRef,
-    segment: usize,
-    from: u32,
-    count: u32,
-) -> Result<Gc<Composite>, Failure> {
-    unsafe {
-        let vm = &*(*ctx).vm;
-        let list = elements(ctx, segment, from as usize, count as usize);
-        let list = list.ok_or(Failure::Trap(Trap::TableBounds))??;
-        let own = vm
-            .heap
-            .pause(|| (*(*ctx).store).allocate_array(vm, ty, count));
-        let own = own.ok_or(Failure::Trap(Trap::ArraySize))?;
-        let place = own.fields().cast::<u64>();
-        place.copy_from_nonoverlapping(list.as_ptr(), list.len());
-        own.finish();
-        Ok(own)
+handler! {
+    /// Makes an array of references of an element segment.
+    unsafe fn new_from_elements(
+        ctx: *mut Context,
+        ty: TypeRef,
+        segment: usize,
+        from: u32,
+        count: u32,
+    ) -> Result<Gc<Composite>, Failure> {
+        unsafe {
+            let vm = &*(*ctx).vm;
+            let list = elements(ctx, segment, from as usize, count as usize);
+            let list = list.ok_or(Failure::Trap(Trap::TableBounds))??;
+            let own = vm
+                .heap
+                .pause(|| (*(*ctx).store).allocate_array(vm, ty, count));
+            let own = own.ok_or(Failure::Trap(Trap::ArraySize))?;
+            let place = own.fields().cast::<u64>();
+            place.copy_from_nonoverlapping(list.as_ptr(), list.len());
+            own.finish();
+            Ok(own)
+        }
     }
 }
 
@@ -649,70 +653,76 @@ unsafe fn fill_array(place: *mut u8, storage: Storage, from: Fp, count: usize) {
     }
 }
 
-/// Reads the number a reference points to.
-unsafe fn get_small<const UNSIGNED: bool>(
-    ip: Ip,
-    fp: Fp,
-    word: u64,
-    mem: *mut u8,
-    len: usize,
-    ctx: *mut Context,
-) {
-    unsafe {
-        let bits = u64::get(fp, b(word));
-        if bits == 0 {
-            return trap(ctx, Trap::Null);
+handler! {
+    /// Reads the number a reference points to.
+    unsafe fn get_small<const UNSIGNED: bool>(
+        ip: Ip,
+        fp: Fp,
+        word: u64,
+        mem: *mut u8,
+        len: usize,
+        ctx: *mut Context,
+    ) {
+        unsafe {
+            let bits = u64::get(fp, b(word));
+            if bits == 0 {
+                return trap(ctx, Trap::Null);
+            }
+            let own = bits as u32;
+            let own = if UNSIGNED { own & 0x7fff_ffff } else { own };
+            own.put(fp, a(word));
+            go(ip, fp, mem, len, ctx)
         }
-        let own = bits as u32;
-        let own = if UNSIGNED { own & 0x7fff_ffff } else { own };
-        own.put(fp, a(word));
-        go(ip, fp, mem, len, ctx)
     }
 }
 
-/// Reads a field of a structure.
-unsafe fn struct_get<M: Slot, R: Slot, const HOW: u8>(
-    ip: Ip,
-    fp: Fp,
-    word: u64,
-    mem: *mut u8,
-    len: usize,
-    ctx: *mut Context,
-) {
-    unsafe {
-        let own = u64::get(fp, b(word)) as *const Composite;
-        if own.is_null() {
-            return trap(ctx, Trap::Null);
+handler! {
+    /// Reads a field of a structure.
+    unsafe fn struct_get<M: Slot, R: Slot, const HOW: u8>(
+        ip: Ip,
+        fp: Fp,
+        word: u64,
+        mem: *mut u8,
+        len: usize,
+        ctx: *mut Context,
+    ) {
+        unsafe {
+            let own = u64::get(fp, b(word)) as *const Composite;
+            if own.is_null() {
+                return trap(ctx, Trap::Null);
+            }
+            let place = (*own).fields().add(c(word) * 4);
+            match HOW {
+                0 => i32::from(place.cast::<i8>().read()).put(fp, a(word)),
+                1 => u32::from(place.read()).put(fp, a(word)),
+                2 => i32::from(place.cast::<i16>().read()).put(fp, a(word)),
+                3 => u32::from(place.cast::<u16>().read()).put(fp, a(word)),
+                _ => place.cast::<M>().read_unaligned().put(fp, a(word)),
+            }
+            go(ip, fp, mem, len, ctx)
         }
-        let place = (*own).fields().add(c(word) * 4);
-        match HOW {
-            0 => i32::from(place.cast::<i8>().read()).put(fp, a(word)),
-            1 => u32::from(place.read()).put(fp, a(word)),
-            2 => i32::from(place.cast::<i16>().read()).put(fp, a(word)),
-            3 => u32::from(place.cast::<u16>().read()).put(fp, a(word)),
-            _ => place.cast::<M>().read_unaligned().put(fp, a(word)),
-        }
-        go(ip, fp, mem, len, ctx)
     }
 }
 
-/// Writes a field of a structure.
-unsafe fn struct_set<M: Slot>(
-    ip: Ip,
-    fp: Fp,
-    word: u64,
-    mem: *mut u8,
-    len: usize,
-    ctx: *mut Context,
-) {
-    unsafe {
-        let own = u64::get(fp, a(word)) as *const Composite;
-        if own.is_null() {
-            return trap(ctx, Trap::Null);
+handler! {
+    /// Writes a field of a structure.
+    unsafe fn struct_set<M: Slot>(
+        ip: Ip,
+        fp: Fp,
+        word: u64,
+        mem: *mut u8,
+        len: usize,
+        ctx: *mut Context,
+    ) {
+        unsafe {
+            let own = u64::get(fp, a(word)) as *const Composite;
+            if own.is_null() {
+                return trap(ctx, Trap::Null);
+            }
+            let place = (*own).fields().add(c(word) * 4).cast::<M>();
+            place.write_unaligned(M::get(fp, b(word)));
+            go(ip, fp, mem, len, ctx)
         }
-        let place = (*own).fields().add(c(word) * 4).cast::<M>();
-        place.write_unaligned(M::get(fp, b(word)));
-        go(ip, fp, mem, len, ctx)
     }
 }
 
@@ -771,51 +781,55 @@ impl Narrow for [u64; 2] {
     }
 }
 
-/// Reads an element of an array.
-unsafe fn array_get<M: Widen<R>, R: Slot>(
-    ip: Ip,
-    fp: Fp,
-    word: u64,
-    mem: *mut u8,
-    len: usize,
-    ctx: *mut Context,
-) {
-    unsafe {
-        let own = u64::get(fp, b(word)) as *const Composite;
-        if own.is_null() {
-            return trap(ctx, Trap::Null);
+handler! {
+    /// Reads an element of an array.
+    unsafe fn array_get<M: Widen<R>, R: Slot>(
+        ip: Ip,
+        fp: Fp,
+        word: u64,
+        mem: *mut u8,
+        len: usize,
+        ctx: *mut Context,
+    ) {
+        unsafe {
+            let own = u64::get(fp, b(word)) as *const Composite;
+            if own.is_null() {
+                return trap(ctx, Trap::Null);
+            }
+            let at = u32::get(fp, c(word));
+            if at >= (*own).length {
+                return trap(ctx, Trap::ArrayBounds);
+            }
+            let place = (*own).fields().cast::<M>().add(at as usize);
+            place.read_unaligned().widen().put(fp, a(word));
+            go(ip, fp, mem, len, ctx)
         }
-        let at = u32::get(fp, c(word));
-        if at >= (*own).length {
-            return trap(ctx, Trap::ArrayBounds);
-        }
-        let place = (*own).fields().cast::<M>().add(at as usize);
-        place.read_unaligned().widen().put(fp, a(word));
-        go(ip, fp, mem, len, ctx)
     }
 }
 
-/// Writes an element of an array.
-unsafe fn array_set<M: Narrow>(
-    ip: Ip,
-    fp: Fp,
-    word: u64,
-    mem: *mut u8,
-    len: usize,
-    ctx: *mut Context,
-) {
-    unsafe {
-        let own = u64::get(fp, a(word)) as *const Composite;
-        if own.is_null() {
-            return trap(ctx, Trap::Null);
+handler! {
+    /// Writes an element of an array.
+    unsafe fn array_set<M: Narrow>(
+        ip: Ip,
+        fp: Fp,
+        word: u64,
+        mem: *mut u8,
+        len: usize,
+        ctx: *mut Context,
+    ) {
+        unsafe {
+            let own = u64::get(fp, a(word)) as *const Composite;
+            if own.is_null() {
+                return trap(ctx, Trap::Null);
+            }
+            let at = u32::get(fp, b(word));
+            if at >= (*own).length {
+                return trap(ctx, Trap::ArrayBounds);
+            }
+            let place = (*own).fields().cast::<M>().add(at as usize);
+            place.write_unaligned(M::narrow(fp, c(word)));
+            go(ip, fp, mem, len, ctx)
         }
-        let at = u32::get(fp, b(word));
-        if at >= (*own).length {
-            return trap(ctx, Trap::ArrayBounds);
-        }
-        let place = (*own).fields().cast::<M>().add(at as usize);
-        place.write_unaligned(M::narrow(fp, c(word)));
-        go(ip, fp, mem, len, ctx)
     }
 }
 

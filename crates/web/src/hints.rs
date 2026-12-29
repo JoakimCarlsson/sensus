@@ -7,6 +7,42 @@ use crate::web::Web;
 use js::value::{Result, Value};
 use json::{Json, object};
 
+/// What the browser says of the system in its name, as Chrome does, which does
+/// not tell what the processor is.
+pub const SYSTEM: &str = if cfg!(windows) {
+    "Windows NT 10.0; Win64; x64"
+} else if cfg!(target_os = "macos") {
+    "Macintosh; Intel Mac OS X 10_15_7"
+} else {
+    "X11; Linux x86_64"
+};
+
+/// What `navigator.platform` tells.
+pub const PLATFORM: &str = if cfg!(windows) {
+    "Win32"
+} else if cfg!(target_os = "macos") {
+    "MacIntel"
+} else {
+    "Linux x86_64"
+};
+
+/// What the system is called.
+const NAME: &str = if cfg!(windows) {
+    "Windows"
+} else if cfg!(target_os = "macos") {
+    "macOS"
+} else {
+    "Linux"
+};
+
+/// Returns what a browser with a major version calls itself.
+pub fn user_agent(major: &str) -> String {
+    format!(
+        "Mozilla/5.0 ({SYSTEM}) AppleWebKit/537.36 (KHTML, like Gecko) \
+         HeadlessChrome/{major}.0.0.0 Safari/537.36"
+    )
+}
+
 /// What the browser says about itself besides its name.
 #[derive(Clone, Default)]
 pub struct Hints {
@@ -41,7 +77,7 @@ fn list(brands: &[(String, String)]) -> Json {
 }
 
 impl Hints {
-    /// Returns the hints of a browser with a version, on Linux.
+    /// Returns the hints of a browser with a version.
     pub fn new(version: &str) -> Hints {
         let names = |chrome: &str, other: &str| {
             let all = [
@@ -55,8 +91,13 @@ impl Hints {
         Hints {
             brands: names(version.split('.').next().unwrap_or(""), "99"),
             versions: names(version, "99.0.0.0"),
-            platform: "Linux".to_owned(),
-            architecture: "x86".to_owned(),
+            platform: NAME.to_owned(),
+            architecture: if cfg!(target_arch = "aarch64") {
+                "arm"
+            } else {
+                "x86"
+            }
+            .to_owned(),
             bitness: "64".to_owned(),
             forms: vec!["Desktop".to_owned()],
             ..Hints::default()

@@ -7,7 +7,6 @@ use net::websocket::{Frame, Reader, accept_key};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::os::fd::FromRawFd;
 use std::sync::{Arc, Mutex};
 use web::shared::lock;
 
@@ -257,10 +256,26 @@ fn talk(browser: &Browser, mut socket: Socket, path: &str, pending: &[u8]) {
     socket.close();
 }
 
+/// Returns a file this program was started with, given its number.
+#[cfg(unix)]
+fn given(number: i32) -> File {
+    unsafe { std::os::fd::FromRawFd::from_raw_fd(number) }
+}
+
+/// Returns a file this program was started with, given its number. The library
+/// of C keeps those numbers on Windows, where the system does not know them.
+#[cfg(windows)]
+fn given(number: i32) -> File {
+    unsafe extern "C" {
+        fn _get_osfhandle(number: i32) -> isize;
+    }
+    unsafe { std::os::windows::io::FromRawHandle::from_raw_handle(_get_osfhandle(number) as _) }
+}
+
 /// Talks to the program that started this one over its files 3 and 4 until it
 /// closes them.
 pub fn pipe(browser: &Browser) {
-    let (mut input, output) = unsafe { (File::from_raw_fd(3), File::from_raw_fd(4)) };
+    let (mut input, output) = (given(3), given(4));
     let output = Mutex::new(output);
     let connection = browser.connect(Arc::new(move |text: String| {
         let mut bytes = text.into_bytes();

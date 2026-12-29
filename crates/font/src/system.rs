@@ -5,9 +5,9 @@ use crate::data::Data;
 use crate::face::{Face, count};
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 use unicode::Script;
 
 /// What starts the file that keeps what is known of fonts.
@@ -135,6 +135,82 @@ const ALIKE: &[(&str, &[&str])] = &[
     ("georgia", &["gelasio"]),
 ];
 
+/// Families every system of a kind has, tried before those above.
+#[cfg(windows)]
+const OWN: &[(&str, &[&str])] = &[
+    ("system-ui", &["segoe ui"]),
+    ("ui-serif", &["times new roman"]),
+    ("ui-sans-serif", &["segoe ui"]),
+    ("ui-monospace", &["consolas"]),
+    ("ui-rounded", &["segoe ui"]),
+    ("monospace", &["consolas"]),
+    ("cursive", &["comic sans ms"]),
+    ("math", &["cambria math"]),
+    ("emoji", &["segoe ui emoji"]),
+    ("fangsong", &["fangsong", "simsun"]),
+    ("helvetica", &["arial"]),
+    ("times", &["times new roman"]),
+    ("courier", &["courier new"]),
+];
+/// Families every system of a kind has, tried before those above.
+#[cfg(target_os = "macos")]
+const OWN: &[(&str, &[&str])] = &[
+    ("serif", &["times"]),
+    ("sans-serif", &["helvetica"]),
+    ("system-ui", &[".sf ns", "system font", "helvetica neue"]),
+    ("ui-serif", &[".new york", "new york", "times"]),
+    (
+        "ui-sans-serif",
+        &[".sf ns", "system font", "helvetica neue"],
+    ),
+    ("ui-monospace", &[".sf ns mono", "menlo"]),
+    ("ui-rounded", &[".sf ns rounded", "helvetica neue"]),
+    (
+        "-apple-system",
+        &[".sf ns", "system font", "helvetica neue"],
+    ),
+    (
+        "blinkmacsystemfont",
+        &[".sf ns", "system font", "helvetica neue"],
+    ),
+    ("monospace", &["menlo"]),
+    ("cursive", &["apple chancery"]),
+    ("fantasy", &["papyrus"]),
+    ("emoji", &["apple color emoji"]),
+    ("fangsong", &["stfangsong"]),
+];
+/// Families every system of a kind has, of which there are none here.
+#[cfg(not(any(windows, target_os = "macos")))]
+const OWN: &[(&str, &[&str])] = &[];
+
+/// Families with ideographs every system of a kind has, for Korean, Japanese,
+/// Chinese in Hong Kong and Taiwan, and other Chinese.
+const EAST_ASIAN: [&str; 5] = if cfg!(windows) {
+    [
+        "malgun gothic",
+        "yu gothic",
+        "microsoft jhenghei",
+        "microsoft jhenghei",
+        "microsoft yahei",
+    ]
+} else if cfg!(target_os = "macos") {
+    [
+        "apple sd gothic neo",
+        "hiragino sans",
+        "pingfang hk",
+        "pingfang tc",
+        "pingfang sc",
+    ]
+} else {
+    [
+        "noto sans cjk kr",
+        "noto sans cjk jp",
+        "noto sans cjk hk",
+        "noto sans cjk tc",
+        "noto sans cjk sc",
+    ]
+};
+
 /// Families that are tried first for characters of a script.
 const FOR_SCRIPTS: &[(&str, &str)] = &[
     ("Arab", "noto sans arabic"),
@@ -209,9 +285,10 @@ impl System {
     pub fn choose(&self, family: &str, wish: &Wish) -> Option<u32> {
         let family = family.to_lowercase();
         self.choose_exact(&family, wish).or_else(|| {
-            let (_, others) = ALIKE.iter().find(|(name, _)| *name == family)?;
-            others
-                .iter()
+            let known = OWN.iter().chain(ALIKE);
+            known
+                .filter(|(name, _)| *name == family)
+                .flat_map(|(_, others)| *others)
                 .find_map(|other| self.choose_exact(other, wish))
         })
     }
@@ -261,7 +338,7 @@ impl System {
         let own = FOR_SCRIPTS.iter().find(|(code, _)| *code == script.code());
         let mut wanted: Vec<&str> = Vec::new();
         if is_picture {
-            wanted.push("noto color emoji");
+            wanted.extend(["noto color emoji", "apple color emoji", "segoe ui emoji"]);
         }
         wanted.extend(own.map(|(_, family)| *family));
         if is_ideographic(script) || unicode::is_east_asian(c) {
@@ -269,6 +346,7 @@ impl System {
         }
         wanted.extend(["noto sans", "dejavu sans", "liberation sans"]);
         wanted.extend(["noto sans symbols", "noto sans symbols 2", "noto sans math"]);
+        wanted.extend(["segoe ui", "segoe ui symbol", "helvetica", "apple symbols"]);
         for family in wanted {
             if let Some(number) = self.choose_exact(family, wish)
                 && self.has(number, c)
@@ -307,17 +385,18 @@ fn is_ideographic(script: Script) -> bool {
 /// Returns the families for ideographs, which differ between languages.
 fn east_asian(language: &str, script: Script) -> [&'static str; 2] {
     let language = language.to_ascii_lowercase();
+    let [korean, japanese, hong_kong, taiwan, chinese] = EAST_ASIAN;
     let own = match script.code() {
-        "Hang" => "noto sans cjk kr",
-        "Hira" | "Kana" => "noto sans cjk jp",
-        "Bopo" => "noto sans cjk tc",
-        _ if language.starts_with("ko") => "noto sans cjk kr",
-        _ if language.starts_with("zh-hk") => "noto sans cjk hk",
-        _ if language.starts_with("zh-tw") || language.starts_with("zh-hant") => "noto sans cjk tc",
-        _ if language.starts_with("zh") => "noto sans cjk sc",
-        _ => "noto sans cjk jp",
+        "Hang" => korean,
+        "Hira" | "Kana" => japanese,
+        "Bopo" => taiwan,
+        _ if language.starts_with("ko") => korean,
+        _ if language.starts_with("zh-hk") => hong_kong,
+        _ if language.starts_with("zh-tw") || language.starts_with("zh-hant") => taiwan,
+        _ if language.starts_with("zh") => chinese,
+        _ => japanese,
     };
-    [own, "noto sans cjk sc"]
+    [own, chinese]
 }
 
 impl Entry {
@@ -391,6 +470,7 @@ impl Face {
 }
 
 /// Returns the folders fonts are in.
+#[cfg(not(any(windows, target_os = "macos")))]
 fn roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(home) = std::env::home_dir() {
@@ -402,20 +482,43 @@ fn roots() -> Vec<PathBuf> {
     roots
 }
 
-/// Returns where what is known of fonts is kept.
-fn cache_path() -> Option<PathBuf> {
-    let base = match std::env::var_os("XDG_CACHE_HOME") {
-        Some(path) => PathBuf::from(path),
-        None => std::env::home_dir()?.join(".cache"),
-    };
-    Some(base.join("sensus/fonts"))
+/// Returns the folders fonts are in.
+#[cfg(target_os = "macos")]
+fn roots() -> Vec<PathBuf> {
+    let own = std::env::home_dir().map(|home| home.join("Library/Fonts"));
+    let shared = ["/Library/Fonts", "/System/Library/Fonts"];
+    own.into_iter().chain(shared.map(PathBuf::from)).collect()
 }
 
-/// Returns when a folder was last changed, 0 if it is not there.
+/// Returns the folders fonts are in.
+#[cfg(windows)]
+fn roots() -> Vec<PathBuf> {
+    let read = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    let own = read("LOCALAPPDATA").map(|data| data.join(r"Microsoft\Windows\Fonts"));
+    let system = read("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    own.into_iter().chain([system.join("Fonts")]).collect()
+}
+
+/// Returns where what is known of fonts is kept.
+fn cache_path() -> Option<PathBuf> {
+    let base = if let Some(path) = std::env::var_os("XDG_CACHE_HOME") {
+        PathBuf::from(path)
+    } else if cfg!(windows) {
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+    } else if cfg!(target_os = "macos") {
+        std::env::home_dir()?.join("Library/Caches")
+    } else {
+        std::env::home_dir()?.join(".cache")
+    };
+    Some(base.join("sensus").join("fonts"))
+}
+
+/// Returns when a folder was last changed in microseconds, 0 if it is not
+/// there.
 fn changed(path: &Path) -> i64 {
-    fs::metadata(path).map_or(0, |data| {
-        data.mtime() * 1_000_000 + data.mtime_nsec() / 1000
-    })
+    let time = fs::metadata(path).and_then(|data| data.modified()).ok();
+    let since = time.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+    since.map_or(0, |since| since.as_micros() as i64)
 }
 
 /// Looks for fonts. Returns the folders with their times and the fonts.

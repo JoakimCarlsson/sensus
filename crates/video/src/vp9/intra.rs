@@ -1,7 +1,7 @@
 //! Predicts blocks from the samples around them.
 
 use crate::vp8::motion::Target;
-use crate::vp8::sample::{Sample, has_wide};
+use crate::vp8::sample::Sample;
 
 /// Predicts the mean.
 pub(super) const MEAN: u8 = 0;
@@ -61,14 +61,14 @@ pub(super) fn predict<P: Sample>(
     around: &Around<P>,
     most: i32,
 ) {
-    if has_wide() {
-        unsafe { predict_wide(to, size, mode, around, most) };
-    } else {
-        predict_any(to, size, mode, around, most);
-    }
+    either!(
+        unsafe { predict_wide(to, size, mode, around, most) },
+        predict_any(to, size, mode, around, most)
+    );
 }
 
-/// The same for processors that [`has_wide`] tells of.
+/// The same for processors with wide instructions.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
 fn predict_wide<P: Sample>(
     to: Target<'_, P>,

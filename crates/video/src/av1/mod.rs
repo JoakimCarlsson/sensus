@@ -9,6 +9,7 @@ mod choose;
 mod coef;
 mod compose;
 mod deblock;
+#[cfg(target_arch = "x86_64")]
 mod edge;
 mod encoder;
 mod grain;
