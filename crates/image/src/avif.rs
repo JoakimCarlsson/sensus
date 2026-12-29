@@ -382,6 +382,19 @@ fn is_as_told(frame: &video::Frame, setup: &[u8]) -> bool {
     (frame.depth, frame.layout) == (depth, layout)
 }
 
+/// Decodes a sample of AV1 and returns the last whole frame it shows. What is
+/// wrong behind that does not count; `nothing` says that there is none.
+fn decode_last(
+    decoder: &mut av1::Decoder,
+    data: &[u8],
+    nothing: Broken,
+) -> Result<video::Frame, Broken> {
+    let mut frames = Vec::new();
+    let result = decoder.decode(data, 0, &mut frames);
+    let frame = frames.pop().and_then(Arc::into_inner);
+    frame.ok_or_else(|| result.map_or_else(broken, |()| nothing))
+}
+
 /// Decodes an item of AV1.
 fn decode_item(item: &Item) -> Result<video::Frame, Broken> {
     let setup = property(&item.properties, b"av1C").unwrap_or_default();
@@ -390,10 +403,8 @@ fn decode_item(item: &Item) -> Result<video::Frame, Broken> {
     let layer = layer.and_then(|own| u8::try_from(u16::from_be_bytes(*own)).ok());
     let mut decoder = av1::Decoder::with_layer(setup, point.copied().unwrap_or_default(), layer)
         .map_err(broken)?;
-    let mut frames = Vec::new();
-    decoder.decode(&item.data, 0, &mut frames).map_err(broken)?;
-    let frame = frames.pop().and_then(Arc::into_inner);
-    let frame = frame.ok_or(Broken("an item shows nothing"))?;
+    let nothing = Broken("an item shows nothing");
+    let frame = decode_last(&mut decoder, &item.data, nothing)?;
     if property(&item.properties, b"auxC").is_none() && !is_as_told(&frame, setup) {
         return Err(Broken("an item is not what its setup tells"));
     }
@@ -1013,10 +1024,7 @@ impl Lane {
             Some(decoder) => decoder,
             none => none.insert(av1::Decoder::new(&self.setup).map_err(broken)?),
         };
-        let mut frames = Vec::new();
-        decoder.decode(data, 0, &mut frames).map_err(broken)?;
-        let frame = frames.pop().and_then(Arc::into_inner);
-        frame.ok_or(Broken("a sample shows nothing"))
+        decode_last(decoder, data, Broken("a sample shows nothing"))
     }
 }
 
