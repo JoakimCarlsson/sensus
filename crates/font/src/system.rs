@@ -211,6 +211,43 @@ const EAST_ASIAN: [&str; 5] = if cfg!(windows) {
     ]
 };
 
+/// Families every system of a kind has for characters of a script, tried before
+/// those below.
+const OWN_FOR_SCRIPTS: &[(&str, &str)] = if cfg!(windows) {
+    &[
+        ("Arab", "segoe ui"),
+        ("Hebr", "segoe ui"),
+        ("Deva", "nirmala ui"),
+        ("Beng", "nirmala ui"),
+        ("Guru", "nirmala ui"),
+        ("Gujr", "nirmala ui"),
+        ("Orya", "nirmala ui"),
+        ("Taml", "nirmala ui"),
+        ("Telu", "nirmala ui"),
+        ("Knda", "nirmala ui"),
+        ("Mlym", "nirmala ui"),
+        ("Sinh", "nirmala ui"),
+        ("Thai", "leelawadee ui"),
+        ("Laoo", "leelawadee ui"),
+        ("Khmr", "leelawadee ui"),
+        ("Tibt", "microsoft himalaya"),
+        ("Mymr", "myanmar text"),
+        ("Ethi", "ebrima"),
+        ("Mong", "mongolian baiti"),
+    ]
+} else if cfg!(target_os = "macos") {
+    &[
+        ("Arab", "arial"),
+        ("Hebr", "arial"),
+        ("Deva", "kohinoor devanagari"),
+        ("Beng", "kohinoor bangla"),
+        ("Gujr", "kohinoor gujarati"),
+        ("Telu", "kohinoor telugu"),
+    ]
+} else {
+    &[]
+};
+
 /// Families that are tried first for characters of a script.
 const FOR_SCRIPTS: &[(&str, &str)] = &[
     ("Arab", "noto sans arabic"),
@@ -335,7 +372,8 @@ impl System {
     /// Looks for a font that has a character.
     fn look_for(&self, c: char, language: &str, wish: &Wish, is_picture: bool) -> Option<u32> {
         let script = unicode::script(c);
-        let own = FOR_SCRIPTS.iter().find(|(code, _)| *code == script.code());
+        let known = OWN_FOR_SCRIPTS.iter().chain(FOR_SCRIPTS);
+        let own = known.filter(|(code, _)| *code == script.code());
         let mut wanted: Vec<&str> = Vec::new();
         if is_picture {
             wanted.extend(["noto color emoji", "apple color emoji", "segoe ui emoji"]);

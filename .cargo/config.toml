@@ -1,8 +1,9 @@
 [build]
 target-dir = "build"
 
-# One file without libraries starts faster and runs on every distribution.
-[target.x86_64-unknown-linux-gnu]
+# One file without libraries starts faster and runs on every distribution. The
+# C library that is built in must be glibc 2.36 or newer to start such files.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))']
 rustflags = [
   "-C",
   "target-feature=+crt-static",
