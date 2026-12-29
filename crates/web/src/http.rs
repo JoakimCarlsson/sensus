@@ -941,7 +941,7 @@ fn take_piece(
             }
         }
         (Piece::End, Some(controller)) => {
-            if streams::bytes::close_from_source(web, controller).is_err() {
+            if streams::bytes::end(web, controller).is_err() {
                 web.take_exception();
             }
         }

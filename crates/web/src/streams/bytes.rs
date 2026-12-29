@@ -804,16 +804,28 @@ pub fn of_bytes(web: &Web, bytes: &[u8]) -> Obj {
     made
 }
 
+/// Ends the stream of a source of the browser once everything was read, and
+/// gives memory back to readers that wait for it to be filled.
+///
+/// # Errors
+///
+/// Fails if a reader has only a part of an element.
+pub fn end(web: &Web, object: Obj) -> Result<()> {
+    close_from_source(web, object)?;
+    let is_over = stream(&controller(&object).stream).state.get() == State::Closed;
+    if is_over && !request_of(web, object).is_null() {
+        respond_checked(web, object, 0)?;
+    }
+    Ok(())
+}
+
 /// Hands bytes that are all there are to a stream that asks for some.
 pub fn give_all(web: &Web, object: Obj, bytes: &[u8]) -> Obj {
     let give = || {
         if !bytes.is_empty() {
             enqueue(web, object, web.new_byte_array(bytes)?)?;
         }
-        close_from_source(web, object)?;
-        if !request_of(web, object).is_null() {
-            respond_checked(web, object, 0)?;
-        }
+        end(web, object)?;
         Ok(Value::UNDEFINED)
     };
     web.settled(give())
