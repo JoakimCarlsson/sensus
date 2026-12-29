@@ -563,7 +563,7 @@ impl<'a> Painter<'a> {
                     natural.width.unwrap_or(f64::from(area.width)),
                     natural.height.unwrap_or(f64::from(area.height)),
                 );
-                match self.vector(*document, size) {
+                match self.vector(*document, size, self.style(spot)) {
                     Some(surface) => surface,
                     None => return true,
                 }

@@ -304,7 +304,8 @@ pub struct Pixels {
 impl Pixels {
     /// Returns those an argument stands for, or nothing if it has none. The
     /// colors of pictures with more than 8 bits keep them if `space` tells
-    /// which ones they are to be.
+    /// which ones they are to be. `is_plain` tells whether what files say about
+    /// their colors does not count.
     ///
     /// # Errors
     ///
@@ -314,6 +315,7 @@ impl Pixels {
         args: &[Value],
         at: usize,
         space: Option<Space>,
+        is_plain: bool,
     ) -> Result<Option<Pixels>> {
         let source = args.get(at).copied().unwrap_or(Value::UNDEFINED);
         let object: Option<Obj> = source.as_object();
@@ -347,6 +349,21 @@ impl Pixels {
                 surface: Arc::default(),
                 raw: None,
                 deep: Some(deep),
+                is_fixed: None,
+            }));
+        }
+        if is_plain
+            && let Some(node) = web.as_node(source).filter(|node| node.is_html(name::img))
+            && let Some(loaded) = with_picture(node, |shown| shown.loaded.clone()).flatten()
+            && loaded.is_clean
+            && let Some(bitmap) = loaded.plain()
+        {
+            return Ok(Some(Pixels {
+                width: bitmap.width,
+                height: bitmap.height,
+                surface: Arc::default(),
+                raw: Some(bitmap.pixels),
+                deep: None,
                 is_fixed: None,
             }));
         }

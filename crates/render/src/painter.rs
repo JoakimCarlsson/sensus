@@ -159,11 +159,17 @@ impl<'a> Painter<'a> {
 
     /// Returns the pixels of a document made of shapes that is shown with some
     /// size.
-    pub fn vector(&self, document: NodeRef, size: (f64, f64)) -> Option<Arc<Surface>> {
+    pub fn vector(
+        &self,
+        document: NodeRef,
+        size: (f64, f64),
+        style: &Style,
+    ) -> Option<Arc<Surface>> {
         let side = |own: f64| (own * self.scale).round().clamp(1.0, 4096.0) as u32;
         (size.0 > 0.0 && size.1 > 0.0).then(|| {
-            self.stage
-                .drawn(document, size, (side(size.0), side(size.1)))
+            let pixels = (side(size.0), side(size.1));
+            let is_dark = style.shows_dark(&self.stage.device());
+            self.stage.drawn(document, size, pixels, is_dark)
         })
     }
 

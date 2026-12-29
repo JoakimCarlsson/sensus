@@ -23,7 +23,7 @@ impl Stage for Scene<'_> {
         let draw = |document: NodeRef| {
             let ratio = self.device().ratio.max(0.1);
             let own = (f64::from(size.0) / ratio, f64::from(size.1) / ratio);
-            self.drawn(document, own, size)
+            self.drawn(document, own, size, self.style(node).shows_dark(&self.device()))
         };
         if node.is_html(name::video) {
             return self.web.shown_video(node, size, draw);
@@ -57,7 +57,16 @@ impl Stage for Scene<'_> {
             .shown_pixels(&loaded, (loaded.width, loaded.height))
     }
 
-    fn drawn(&self, document: NodeRef, size: (f64, f64), pixels: (u32, u32)) -> Arc<Surface> {
+    fn drawn(
+        &self,
+        document: NodeRef,
+        size: (f64, f64),
+        pixels: (u32, u32),
+        is_dark: bool,
+    ) -> Arc<Surface> {
+        if let Some(info) = crate::document::info(document) {
+            info.is_dark.set(Some(is_dark));
+        }
         let moment = self.web.frames_in(document);
         let make = || {
             let Some(root) = crate::document::root_element(document) else {
@@ -66,7 +75,7 @@ impl Stage for Scene<'_> {
             let scene = self.web.bare_scene(document, self.book());
             render::draw(&scene, root, size, pixels)
         };
-        drawn(document, size, pixels, moment, || {
+        drawn(document, size, pixels, (moment, is_dark), || {
             self.web.with_pixels(make)
         })
     }
@@ -109,7 +118,7 @@ impl Web {
     ) -> Arc<Surface> {
         self.with_still(|| {
             self.bare_scene(document, self.book())
-                .drawn(document, size, pixels)
+                .drawn(document, size, pixels, self.device.get().is_dark)
         })
     }
 

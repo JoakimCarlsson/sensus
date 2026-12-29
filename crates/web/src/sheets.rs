@@ -303,6 +303,7 @@ impl Web {
         let states = crate::info::version();
         let mut device = self.device_for(info.global.get());
         device.scheme = self.page_scheme(document);
+        device.is_dark = info.is_dark.get().unwrap_or(device.is_dark);
         let has_new_device = looks.styles.device.get() != device;
         if has_new_device {
             looks.styles.device.set(device);

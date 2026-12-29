@@ -530,6 +530,22 @@ pub fn read_deep(data: &[u8], space: Space) -> Option<Deep> {
     Some(made)
 }
 
+/// Returns a file without what it says about its colours, or nothing if it says
+/// nothing.
+pub fn without_colours(data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = data.get(..MARK.len())?.to_vec();
+    let mut at = MARK.len();
+    while at + 8 <= data.len() {
+        let next = (at + 12).saturating_add(long(data, at) as usize);
+        let part = &data[at..next.min(data.len())];
+        if !matches!(&part[4..8], b"gAMA" | b"cHRM" | b"iCCP" | b"cICP") {
+            out.extend_from_slice(part);
+        }
+        at = next;
+    }
+    (out.len() < data.len()).then_some(out)
+}
+
 /// Reads the pixels of frames.
 struct Frames {
     /// What the start of the file says.

@@ -771,7 +771,7 @@ impl<'a> Painter<'a> {
             }
             Image::Vector(document, natural) => {
                 let size = (f64::from(tile.width), f64::from(tile.height));
-                let Some(surface) = self.vector(*document, size) else {
+                let Some(surface) = self.vector(*document, size, style) else {
                     return;
                 };
                 let own = Image::Pixels(surface, *natural);
@@ -857,7 +857,7 @@ impl<'a> Painter<'a> {
         let own = match image {
             _ if !self.reaches(rect, matrix) => return,
             Image::Vector(document, natural) => self
-                .vector(*document, (width, height))
+                .vector(*document, (width, height), self.style(spot))
                 .map(|surface| Image::Pixels(surface, *natural)),
             Image::File(address, natural) => {
                 let surface = self.stage.pixels(address, self.style(spot));

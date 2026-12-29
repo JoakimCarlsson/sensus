@@ -64,8 +64,8 @@ pub struct Drawing {
     /// How many pixels it was drawn onto.
     pixels: (u32, u32),
     /// Which frames the pictures in it showed.
-    moment: u64,
-    /// The pixels.
+    /// Which frames the pictures in it showed, and whether it was dark.
+    moment: (u64, bool),
     surface: Arc<Surface>,
 }
 
@@ -75,7 +75,7 @@ pub fn drawn(
     document: NodeRef,
     size: (f64, f64),
     pixels: (u32, u32),
-    moment: u64,
+    moment: (u64, bool),
     make: impl FnOnce() -> Surface,
 ) -> Arc<Surface> {
     let Some(info) = crate::document::info(document) else {
@@ -182,6 +182,16 @@ impl Loaded {
     /// keeps them too. They are not kept here.
     pub fn deep(&self, space: Space) -> Option<Deep> {
         image::read_deep(&self.bytes, space)
+    }
+
+    /// Reads the pixels as they are in the file, if it says something about their
+    /// colours. They are not kept here.
+    pub fn plain(&self) -> Option<image::Bitmap> {
+        let mut picture = image::read_plain(&self.bytes)?;
+        if !self.is_plain {
+            picture.turn();
+        }
+        Some(picture.bitmap)
     }
 
     /// Returns the pixels.

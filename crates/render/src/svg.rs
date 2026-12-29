@@ -960,7 +960,7 @@ impl Painter<'_> {
             let surface = match own.vector {
                 Some(vector) => {
                     let size = (own.natural.width?, own.natural.height?);
-                    self.vector(vector, size)?
+                    self.vector(vector, size, style)?
                 }
                 None => self.stage.pixels(&address, style)?,
             };

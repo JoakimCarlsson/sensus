@@ -375,12 +375,13 @@ impl Origin {
             return Ok(Origin::Closed);
         }
         let is_wide = context(this).spaces[1].get() == "display-p3";
-        let space = is_deep(kind).then(|| match drawing(this).gl.borrow().unpacking.conversion {
-            NONE => Space::Own,
-            _ if is_wide => Space::DisplayP3,
+        let is_plain = drawing(this).gl.borrow().unpacking.conversion == NONE;
+        let space = is_deep(kind).then_some(match (is_plain, is_wide) {
+            (true, _) => Space::Own,
+            (_, true) => Space::DisplayP3,
             _ => Space::Srgb,
         });
-        let Some(mut pixels) = Pixels::of(web, args, at, space)? else {
+        let Some(mut pixels) = Pixels::of(web, args, at, space, is_plain)? else {
             return Ok(Origin::Empty);
         };
         if pixels.width == 0 {
@@ -890,8 +891,7 @@ pub const CLASSES: &[Class] = &[
             call("drawingBufferWidth", |_, this, _| side(this, 0)),
             call("drawingBufferHeight", |_, this, _| side(this, 1)),
             call("drawingBufferFormat", |_, this, _| {
-                let has_alpha = drawing(&this).wishes.settings.alpha;
-                Ok(if has_alpha { RGBA8 } else { RGB8 }.into())
+                Ok(drawing(&this).gl.borrow().format().into())
             }),
             call("drawingBufferStorage", |web, this, args| {
                 let [format, width, height] =

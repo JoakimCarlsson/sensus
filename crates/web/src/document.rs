@@ -119,6 +119,8 @@ pub struct DocumentInfo {
     /// The colour schemes of its `meta` elements and the version of the
     /// document they were read for.
     pub scheme: Cell<Option<(u64, u8)>>,
+    /// Whether what shows it as a picture is dark, if something does.
+    pub is_dark: Cell<Option<bool>>,
     /// The styles of its elements.
     pub looks: RefCell<Option<Rc<Looks>>>,
     /// The boxes of its elements.
@@ -272,6 +274,7 @@ impl Web {
             status: Cell::new(200),
             fallback: RefCell::default(),
             scheme: Cell::new(None),
+            is_dark: Cell::new(None),
             looks: RefCell::default(),
             album: crate::picture::Album::default(),
             sheets_waiting: Cell::new(0),

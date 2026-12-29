@@ -651,6 +651,7 @@ impl Engine<'_> {
     /// Lays out what is in a block.
     pub fn fill(&self, id: BoxId, room: &Room, flow: &mut Flow, filling: &mut Filling) {
         let own = &self.tree[id];
+        let before = flow.floats.len();
         if own.is(flag::LINES) {
             self.fill_lines(id, room, flow, filling);
         } else {
@@ -659,7 +660,7 @@ impl Engine<'_> {
         if let Some(marker) = own.marker
             && !own.is(flag::FIELDSET)
         {
-            self.fill_marker(id, marker, room, flow, filling);
+            self.fill_marker(id, marker, room, before, flow, filling);
         }
     }
 
@@ -729,12 +730,14 @@ impl Engine<'_> {
             .is_some_and(|(earlier, later)| page(later) > page(earlier))
     }
 
-    /// Puts a marker beside the first line of an item.
+    /// Puts a marker beside the first line of an item, and beside what floated
+    /// `before` its content.
     fn fill_marker(
         &self,
         id: BoxId,
         marker: BoxId,
         room: &Room,
+        before: usize,
         flow: &mut Flow,
         filling: &mut Filling,
     ) {
@@ -765,10 +768,14 @@ impl Engine<'_> {
             start
         };
         let gap = self.marker_gap(id, marker);
+        let far = room.left + room.width;
+        let inner = flow.floats.split_off(before);
+        let (from, to) = flow.room(start, start + size.block, room.left, far);
+        flow.floats.extend(inner);
         let left = if axes.is_reversed {
-            room.left + room.width + gap
+            to + gap
         } else {
-            room.left - size.inline - gap
+            from - size.inline - gap
         };
         filling.add(left, start, fragment, first.is_none());
     }

@@ -235,6 +235,8 @@ pub struct Context {
     id: u64,
     /// What it was asked for with.
     pub settings: Settings,
+    /// The format of the colors of the drawing buffer.
+    pub(crate) format: u32,
     /// Whether it is one of WebGL 2.
     pub(crate) is_modern: bool,
     /// The extensions programs asked for, as bits.
@@ -402,6 +404,7 @@ impl Context {
             draws_on: None,
             reads_from: None,
             own: Rc::default(),
+            format: if settings.alpha { RGBA8 } else { RGB8 },
             size: [0; 2],
             renderbuffer: None,
             queries: HashMap::new(),
@@ -448,16 +451,30 @@ impl Context {
     }
 
     /// Gives the drawing buffer another size and format, as a program asks for.
-    /// There is only the usual format of 8 bits.
     pub fn store(&mut self, size: [u32; 2], format: u32) {
-        if format != RGBA8 {
+        let is_known = match format {
+            RGBA8 => true,
+            SRGB8_ALPHA8 => self.is_modern || self.has(Extension::Srgb),
+            RGBA16F if self.is_modern => self.has(Extension::ColorBufferFloat),
+            RGBA16F => self.has(Extension::ColorBufferHalfFloat),
+            _ => false,
+        };
+        if !self.settings.alpha {
+            self.fail(INVALID_OPERATION, "drawingBufferStorage: there is no alpha");
+        } else if !is_known {
             self.fail(INVALID_ENUM, "drawingBufferStorage: invalid sizedFormat");
         } else if size.iter().any(|side| *side > MOST_SIDE) {
             self.fail(INVALID_VALUE, "drawingBufferStorage: size too large");
         } else {
+            self.format = format;
             self.size = [0; 2];
             self.resize(size);
         }
+    }
+
+    /// Returns the format of the colors of the drawing buffer.
+    pub fn format(&self) -> u32 {
+        self.format
     }
 
     /// Returns the size of the drawing buffer.
@@ -528,8 +545,7 @@ impl Context {
         };
         let images = self.own.images.borrow();
         if let Some(Attachment::Renderbuffer(color)) = &images.colors[0] {
-            let name = if self.settings.alpha { RGBA8 } else { RGB8 };
-            *color.image.borrow_mut() = make(name);
+            *color.image.borrow_mut() = make(self.format);
         }
         let deep = images.depth.as_ref().or(images.stencil.as_ref());
         if let Some(Attachment::Renderbuffer(deep)) = deep {
@@ -585,7 +601,10 @@ impl Context {
             return Arc::new(vec![[0, 0, 0, alpha]; count]);
         };
         let crate::image::Texels::Bytes(grid) = &image.texels else {
-            return Arc::default();
+            let byte = |part: u32| (f32::from_bits(part).clamp(0.0, 1.0) * 255.0).round() as u8;
+            let rows = (0..self.size[1] as usize).rev();
+            let places = rows.flat_map(|y| y * width..(y + 1) * width);
+            return Arc::new(places.map(|at| image.resolve(at).map(byte)).collect());
         };
         let mut pixels = Vec::with_capacity(grid.first.len());
         for y in (0..self.size[1] as usize).rev() {

@@ -308,6 +308,16 @@ pub fn read_deep(data: &[u8], space: Space) -> Option<Deep> {
     }
 }
 
+/// Reads the first picture of a PNG file with its numbers as they are, whatever
+/// the file says about its colours. Returns nothing if it says nothing or is
+/// damaged.
+pub fn read_plain(data: &[u8]) -> Option<Picture> {
+    match Kind::of(data)? {
+        Kind::Png => png::read(&png::without_colours(data)?).ok(),
+        _ => None,
+    }
+}
+
 /// Reads a picture that is going to be shown at least `1 << shift` times
 /// smaller than it is. It may come out that much smaller, each pixel an average, but only by
 /// powers of two and only if that saves work.

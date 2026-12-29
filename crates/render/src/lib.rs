@@ -34,8 +34,14 @@ pub trait Stage: Page {
     fn pixels(&self, address: &str, style: &Rc<Style>) -> Option<Arc<Surface>>;
 
     /// Draws a document made of shapes with a size in pixels of the page, onto
-    /// some number of pixels.
-    fn drawn(&self, document: NodeRef, size: (f64, f64), pixels: (u32, u32)) -> Arc<Surface>;
+    /// some number of pixels. `is_dark` says whether what shows it is dark.
+    fn drawn(
+        &self,
+        document: NodeRef,
+        size: (f64, f64),
+        pixels: (u32, u32),
+        is_dark: bool,
+    ) -> Arc<Surface>;
 
     /// Returns the whole address for one that is written in an element.
     fn address(&self, near: NodeRef, address: &str) -> Option<String>;

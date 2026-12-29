@@ -1129,7 +1129,7 @@ fn root_of(node: NodeRef) -> NodeRef {
 
 /// Reports whether the page names dark colours for its root, where the root
 /// asks for none itself.
-fn has_page_scheme(device: &Device) -> bool {
+pub(crate) fn has_page_scheme(device: &Device) -> bool {
     device.scheme & 2 != 0 && (device.is_dark || device.scheme & 1 == 0)
 }
 

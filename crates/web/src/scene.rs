@@ -409,7 +409,8 @@ impl Page for Scene<'_> {
                 match loaded.vector {
                     Some(document) => {
                         let drawn = (f64::from(size.0), f64::from(size.1));
-                        Some(Stage::drawn(self, document, drawn, size))
+                        let is_dark = style.shows_dark(&self.device());
+                        Some(Stage::drawn(self, document, drawn, size, is_dark))
                     }
                     None => loaded.surface(),
                 }

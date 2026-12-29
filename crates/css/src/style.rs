@@ -296,6 +296,13 @@ impl Style {
         has(Word::DARK) && (device.is_dark || !has(Word::LIGHT))
     }
 
+    /// Reports whether the element is shown dark, by its own style or because
+    /// the page is and it asks for nothing else.
+    pub fn shows_dark(&self, device: &Device) -> bool {
+        self.is_dark(device)
+            || !self.has_color_scheme() && crate::cascade::has_page_scheme(device)
+    }
+
     /// Returns the colour of the text.
     pub fn color(&self) -> Exact {
         match self.get(Property::COLOR) {
