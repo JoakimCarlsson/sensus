@@ -415,7 +415,7 @@ impl Zone {
     }
 
     /// Returns the zone of the machine, as the variable `TZ` or the system has
-    /// it.
+    /// it. Other names of universal time become `UTC`.
     pub fn local() -> Arc<Zone> {
         let from_name = std::env::var("TZ")
             .ok()
@@ -423,6 +423,7 @@ impl Zone {
         let from_system = || Zone::find(&system_name()?);
         from_name
             .or_else(from_system)
+            .filter(|zone| zone.primary != "UTC")
             .or_else(|| Zone::find("UTC"))
             .unwrap_or_else(|| Arc::new(Zone::fixed("UTC", 0)))
     }
