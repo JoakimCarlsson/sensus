@@ -164,12 +164,11 @@ impl Web {
         let is_early = media.has_poster.get() || media.ready.get() < HAVE_CURRENT_DATA;
         let poster = is_early.then(|| self.poster(node)).flatten();
         let (width, height) = media.size.get();
-        if media.ready.get() < HAVE_METADATA || width == 0 || height == 0 {
+        let is_small = media.ready.get() < HAVE_METADATA || width == 0 || height == 0;
+        if is_small || poster.is_some() {
             return Some(poster?.natural);
         }
-        let natural = Natural::sized(width.into(), height.into());
-        let instead = poster.and_then(|own| own.natural.width.zip(own.natural.height));
-        Some(Natural { instead, ..natural })
+        Some(Natural::sized(width.into(), height.into()))
     }
 
     /// Returns what a video shows in a page, where it covers some pixels.
@@ -189,7 +188,7 @@ impl Web {
         };
         match poster.vector {
             Some(document) => Some(draw(document)),
-            None => poster.surface_for(size),
+            None => self.shown_pixels(&poster, size),
         }
     }
 

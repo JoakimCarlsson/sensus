@@ -1204,7 +1204,14 @@ impl Web {
             None => Encoding::for_label("windows-1252"),
         };
         let fallback = fallback.unwrap_or(Encoding::UTF_8);
-        let (text, encoding) = read_text(&response, kind, fallback);
+        let (text, encoding) = match kind.split(';').next() {
+            Some(name) if name.starts_with("image/") && !name.ends_with("+xml") => {
+                let is_framed = self.parent_of(global).is_some();
+                let body = response.body.clone();
+                (self.picture_page(document, body, is_framed), "UTF-8")
+            }
+            _ => read_text(&response, kind, fallback),
+        };
         own.encoding.set(encoding);
         if let Some(refresh) = response.header("refresh") {
             self.declare_refresh(document, refresh);

@@ -39,6 +39,8 @@ pub struct Lookers {
     is_telling: Cell<bool>,
     /// Elements with `loading=lazy` that wait to come near the view.
     lazy: RefCell<Vec<NodeRef>>,
+    /// Images that are chosen by the size they are laid out with.
+    fitted: RefCell<Vec<NodeRef>>,
 }
 
 unsafe impl Trace for Lookers {
@@ -46,6 +48,7 @@ unsafe impl Trace for Lookers {
         self.seers.borrow().trace(marker);
         self.sizers.borrow().trace(marker);
         self.lazy.borrow().trace(marker);
+        self.fitted.borrow().trace(marker);
     }
 }
 
@@ -439,6 +442,24 @@ impl Web {
         self.want_frame();
     }
 
+    /// Has an image chosen anew before a picture is made, as long as it asks for
+    /// one by the size it is laid out with.
+    pub fn follow_fit(&self, node: NodeRef) {
+        let sizes = crate::form::attribute(node, dom::name::sizes).unwrap_or_default();
+        let is_asked = sizes.trim_start().get(..4);
+        if is_asked.is_some_and(|own| own.eq_ignore_ascii_case("auto")) {
+            self.follow_look(node);
+        }
+    }
+
+    /// Has the picture of an element chosen before a picture is made.
+    pub fn follow_look(&self, node: NodeRef) {
+        let mut fitted = self.roots.lookers.fitted.borrow_mut();
+        if !fitted.contains(&node) {
+            fitted.push(node);
+        }
+    }
+
     /// Reports whether an element is in view or near enough to load.
     pub fn is_near_view(&self, node: NodeRef) -> bool {
         self.is_around_view(node, LAZY_MARGIN)
@@ -548,7 +569,7 @@ impl Web {
 
     /// Returns a number that changes with the pages and all that can move what
     /// is on them.
-    fn stamp(&self) -> u64 {
+    pub fn sight_stamp(&self) -> u64 {
         let mut stamp = crate::info::version()
             .wrapping_mul(31)
             .wrapping_add(crate::motion::version());
@@ -576,8 +597,9 @@ impl Web {
         let lookers = &self.roots.lookers;
         let is_idle = lookers.seers.borrow().is_empty()
             && lookers.sizers.borrow().is_empty()
-            && lookers.lazy.borrow().is_empty();
-        if !is_idle && !self.is_frame_due.get() && lookers.stamp.get() != self.stamp() {
+            && lookers.lazy.borrow().is_empty()
+            && lookers.fitted.borrow().is_empty();
+        if !is_idle && !self.is_frame_due.get() && lookers.stamp.get() != self.sight_stamp() {
             self.want_frame();
         }
     }
@@ -596,6 +618,12 @@ impl Web {
             .retain(|object| globals.contains(&sizer(object).home));
         self.tell_sizes();
         self.wake_lazy();
+        for node in List::from_vec(&self.heap, lookers.fitted.take()).iter() {
+            if crate::node::is_connected(*node) {
+                self.look_again(*node);
+                self.follow_fit(*node);
+            }
+        }
         let seers = lookers.seers.borrow().clone();
         for object in seers {
             let own = seer(&object);
@@ -605,7 +633,7 @@ impl Web {
                 self.tell_seers_soon();
             }
         }
-        lookers.stamp.set(self.stamp());
+        lookers.stamp.set(self.sight_stamp());
     }
 
     /// Looks at all elements of an observer.

@@ -4,7 +4,7 @@
 use crate::document::{DocumentInfo, info};
 use crate::form::{attribute, control_type, is_checked, is_selected, value_of};
 use crate::info::info as element_info;
-use crate::picture::{Progress, with_picture};
+use crate::picture::{Loaded, Progress, with_picture};
 use crate::sheets::{Looks, each_rule, is_quirky};
 use crate::state::Live;
 use crate::web::Web;
@@ -71,6 +71,11 @@ impl Scene<'_> {
     }
 }
 
+/// Reports whether an element has an attribute.
+fn has(node: NodeRef, local: Atom) -> bool {
+    attribute(node, local).is_some()
+}
+
 /// Reads an attribute that is a size in pixels.
 fn size_attribute(node: NodeRef, local: Atom) -> Option<f64> {
     let text = attribute(node, local)?;
@@ -113,17 +118,24 @@ pub fn drawing_size(node: NodeRef) -> Natural {
         width,
         height,
         ratio,
-        instead: None,
     }
 }
 
+/// Returns the picture of an element as its style wants it, and its size.
+fn styled_picture(node: NodeRef, style: &Rc<Style>) -> Option<(Rc<Loaded>, Natural)> {
+    let found = with_picture(node, |shown| {
+        let loaded = shown.loaded.as_ref()?.styled(|| style.clone());
+        let natural = shown.natural_of(&loaded)?;
+        Some((loaded, natural))
+    });
+    found.flatten()
+}
+
 /// Returns what an `img` element or a button with a picture shows.
-fn image_content(node: NodeRef) -> Content {
-    let (size, is_open) = with_picture(node, |shown| {
-        (
-            shown.natural(),
-            shown.is_pending && shown.progress != Progress::Broken,
-        )
+fn image_content(node: NodeRef, style: &Rc<Style>) -> Content {
+    let size = styled_picture(node, style).map(|own| own.1);
+    let is_open = with_picture(node, |shown| {
+        shown.is_pending && shown.progress != Progress::Broken
     })
     .unwrap_or_default();
     if let Some(size) = size {
@@ -172,7 +184,7 @@ fn field_text(node: NodeRef, value: String) -> (String, bool) {
 }
 
 /// Returns what an `input` element shows.
-fn input_content(node: NodeRef) -> Content {
+fn input_content(node: NodeRef, style: &Rc<Style>) -> Content {
     let kind = control_type(node);
     let given = || attribute(node, name::value);
     let control = match kind.as_str() {
@@ -182,7 +194,7 @@ fn input_content(node: NodeRef) -> Content {
             let is_plain = attribute(node, name::src).is_none();
             return match is_plain && !has_text {
                 true => Content::Text("Submit".to_owned()),
-                false => image_content(node),
+                false => image_content(node, style),
             };
         }
         "checkbox" => {
@@ -283,19 +295,28 @@ impl Page for Scene<'_> {
         if element.namespace != Namespace::Html {
             return Content::Children;
         }
+        let style = self.style(node);
+        if let Value::Url(address) = style.get(Property::CONTENT)
+            && let Some(loaded) = self.web.style_picture(self.document, &address.full)
+        {
+            return Content::Replaced(loaded.styled(|| style.clone()).natural);
+        }
         let framed = Natural {
             width: Some(USUAL_SIZE.0),
             height: Some(USUAL_SIZE.1),
             ratio: None,
-            instead: None,
         };
         let content = match element.local.as_str() {
             "br" => Content::Break,
             "wbr" => Content::WordBreak,
-            "img" => image_content(node),
+            "img" => image_content(node, &style),
             "canvas" => Content::Replaced(canvas_size(node)),
             "video" => Content::Replaced(self.web.video_natural(node).unwrap_or(framed)),
             "audio" => Content::Replaced(Natural::sized(SOUND_SIZE.0, SOUND_SIZE.1)),
+            "object" | "embed" if styled_picture(node, &style).is_some() => {
+                image_content(node, &style)
+            }
+            "embed" if !has(node, name::src) && !has(node, name::type_) => Content::Nothing,
             "iframe" | "embed" | "frame" => Content::Replaced(framed),
             "object" if element_info(node).is_some_and(|info| info.window.get().is_some()) => {
                 Content::Replaced(framed)
@@ -305,7 +326,7 @@ impl Page for Scene<'_> {
                 "button" => Content::Control(Rc::new(Control::Button)),
                 _ => Content::Children,
             },
-            "input" => input_content(node),
+            "input" => input_content(node, &style),
             "button" => Content::Control(Rc::new(Control::Button)),
             "select" => Content::Control(Rc::new(select_content(node))),
             "textarea" => {
@@ -366,34 +387,31 @@ impl Page for Scene<'_> {
         content
     }
 
-    fn picture(&self, _: Option<NodeRef>, address: &str) -> Option<Picture> {
+    fn picture(&self, address: &str, style: &Rc<Style>) -> Option<Picture> {
         let loaded = self.web.style_picture(self.document, address)?;
+        let loaded = loaded.styled(|| style.clone());
         Some(Picture {
             natural: loaded.natural,
-            surface: match loaded.vector {
-                Some(_) => None,
-                None => loaded.surface(),
-            },
             vector: loaded.vector,
         })
     }
 
     fn drawn_picture(
         &self,
-        node: Option<NodeRef>,
+        _: Option<NodeRef>,
         value: &Value,
         style: &Style,
         size: (u32, u32),
     ) -> Option<Arc<Surface>> {
         match value {
             Value::Url(address) => {
-                let picture = self.picture(node, &address.full)?;
-                match picture.vector {
+                let loaded = self.web.style_picture(self.document, &address.full)?;
+                match loaded.vector {
                     Some(document) => {
                         let drawn = (f64::from(size.0), f64::from(size.1));
                         Some(Stage::drawn(self, document, drawn, size))
                     }
-                    None => picture.surface,
+                    None => loaded.surface(),
                 }
             }
             Value::Function(function) => {
@@ -640,6 +658,12 @@ impl Web {
             .borrow()
             .as_ref()
             .map(|kept| kept.view.clone());
+        let had_other = scene.info.view.borrow().as_ref().is_none_or(|kept| {
+            (kept.device.width, kept.device.height) != (device.width, device.height)
+        });
+        if had_other {
+            self.choose_all_again(document);
+        }
         *scene.info.view.borrow_mut() = Some(Kept {
             version,
             states,

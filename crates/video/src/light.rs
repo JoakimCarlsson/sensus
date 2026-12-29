@@ -464,7 +464,27 @@ impl Shades {
     /// Reads the shades of an ICC profile made of a matrix and curves.
     /// Returns nothing for others and those that are broken.
     pub fn of_profile(profile: &[u8]) -> Option<Shades> {
-        Shades::new(Colours::Profile(profile), BRIGHTEST)
+        Shades::of_samples(Colours::Profile(profile), 255)
+    }
+
+    /// Makes the shades of samples from 0 to `most`. Returns nothing if a profile
+    /// is broken or not made of a matrix and curves.
+    pub fn of_samples(colours: Colours, most: u16) -> Option<Shades> {
+        let mut made = Shades::new(colours, BRIGHTEST)?;
+        if most != 255 {
+            made.lights = colours.lights(&numbers_to(most.into()))?;
+        }
+        if made.glow != Glow::None {
+            made.wide = colours.matrix(9)?;
+        }
+        Some(made)
+    }
+
+    /// Returns red, green and blue of sRGB for three samples.
+    pub fn shown_samples(&self, samples: [u16; 3]) -> [u8; 3] {
+        let light = |at: usize| self.lights[at][usize::from(samples[at])];
+        let [red, green, blue, _] = self.shown(std::array::from_fn(light));
+        [red, green, blue]
     }
 
     /// Makes the shades of colours that are only looked at as bytes.

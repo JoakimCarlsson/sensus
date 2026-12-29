@@ -33,6 +33,12 @@ fn is_defined(node: NodeRef) -> bool {
 }
 
 impl Environment for Live<'_> {
+    fn source_sides(&self, node: NodeRef) -> Option<[Option<String>; 2]> {
+        let source = crate::picture::with_picture(node, |shown| shown.source).flatten()?;
+        let sides = [name::width, name::height].map(|own| crate::form::attribute(source, own));
+        sides.iter().any(Option::is_some).then_some(sides)
+    }
+
     fn state(&self, node: NodeRef, state: State) -> Option<bool> {
         if self.web.is_browsers_part(node) {
             match state.name() {

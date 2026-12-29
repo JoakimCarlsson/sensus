@@ -1,7 +1,7 @@
 //! Reads small AVIF files. The sums are those of pixels that were compared
 //! with what Chrome shows.
 
-use image::{Kind, Picture, Space, measure, read, read_deep};
+use image::{Bitmap, Kind, Reel, Space, measure, read, read_deep, read_item};
 
 /// A picture that lets light through, is cut to 40 by 30 pixels, turned and
 /// mirrored.
@@ -11,10 +11,9 @@ const GRID: &[u8] = include_bytes!("grid.avif");
 /// Two frames that are shown three times.
 const MOVING: &[u8] = include_bytes!("moving.avif");
 
-/// Returns the FNV-1a sum of the pixels of all frames.
-fn sum(picture: &Picture) -> u64 {
-    let frames = picture.frames.iter();
-    let bytes = frames.flat_map(|frame| frame.bitmap.pixels.as_flattened());
+/// Returns the FNV-1a sum of the pixels of some bitmaps.
+fn sum(bitmaps: &[Bitmap]) -> u64 {
+    let bytes = bitmaps.iter().flat_map(|own| own.pixels.as_flattened());
     bytes.fold(0xcbf2_9ce4_8422_2325, |sum, byte| {
         (sum ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
     })
@@ -25,10 +24,10 @@ fn sum(picture: &Picture) -> u64 {
 fn reads_stills() {
     let picture = read(TURNED).unwrap();
     assert_eq!((picture.size(), picture.orientation), ((40, 30), 5));
-    assert_eq!(sum(&picture), 0x5bed_87cd_188a_66ad);
+    assert_eq!(sum(&[picture.bitmap]), 0x5bed_87cd_188a_66ad);
     let picture = read(GRID).unwrap();
     assert_eq!((picture.size(), picture.orientation), ((128, 128), 1));
-    assert_eq!(sum(&picture), 0xa002_3694_f4bb_394a);
+    assert_eq!(sum(&[picture.bitmap]), 0xa002_3694_f4bb_394a);
 }
 
 /// Pictures of 10 bits keep them, with the numbers Chrome gives to textures.
@@ -52,22 +51,27 @@ fn reads_all_bits() {
     assert_eq!(read_deep(MOVING, Space::Srgb), None);
 }
 
-/// Frames come with their times.
+/// Frames come with their times, in any order.
 #[test]
 fn reads_frames() {
-    let picture = read(MOVING).unwrap();
-    let times: Vec<u32> = picture.frames.iter().map(|frame| frame.duration).collect();
-    assert_eq!((picture.loops, &times[..]), (3, &[80, 300][..]));
-    assert_eq!(sum(&picture), 0xcd0_74f6_c40f_80a9);
+    let mut reel = Reel::read(MOVING).unwrap();
+    let times: Vec<u32> = reel.durations().collect();
+    assert_eq!((reel.loops(), &times[..]), (3, &[80, 300][..]));
+    let mut frame = |at| reel.frame(MOVING, at).unwrap().bitmap;
+    let both = [frame(0), frame(1)];
+    assert_eq!(sum(&both), 0xcd0_74f6_c40f_80a9);
+    assert_eq!(frame(1), both[1]);
+    assert_eq!(read(MOVING).unwrap().bitmap, both[0]);
+    assert!(Reel::read(GRID).is_none() && Reel::read_beside(GRID).is_none());
 }
 
 /// The format and the size are known without decoding.
 #[test]
 fn measures() {
     assert_eq!(Kind::of(TURNED), Some(Kind::Avif));
-    assert_eq!(measure(TURNED), Ok((30, 40)));
-    assert_eq!(measure(GRID), Ok((128, 128)));
-    assert_eq!(measure(MOVING), Ok((48, 32)));
+    assert_eq!(measure(TURNED), Ok(((30, 40), 1)));
+    assert_eq!(measure(GRID), Ok(((128, 128), 1)));
+    assert_eq!(measure(MOVING), Ok(((48, 32), 1)));
 }
 
 /// Damaged files may fail, but nothing else.
@@ -80,6 +84,10 @@ fn survives_damage() {
             let _ = (measure(&own), read(&own), read(&file[..at]));
             let _ = read_deep(&own, Space::DisplayP3);
             let _ = read_deep(&file[..at], Space::Srgb);
+            let _ = read_item(&own);
+            if let Some(mut reel) = Reel::read_beside(&own) {
+                let _ = (reel.frame(&own, 1), reel.frame(&own, 0));
+            }
         }
     }
 }

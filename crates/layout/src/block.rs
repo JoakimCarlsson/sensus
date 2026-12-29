@@ -289,6 +289,11 @@ impl Filling {
         });
     }
 
+    /// Moves everything down.
+    fn move_down(&mut self, by: Len) {
+        self.placed.iter_mut().for_each(|placed| placed.start += by);
+    }
+
     /// Adds something placed further out.
     pub fn add_out(&mut self, left: Len, start: Len, id: BoxId, edges: Logical<Edge>) {
         self.placed.push(Placed {
@@ -751,6 +756,14 @@ impl Engine<'_> {
                 start
             }
         };
+        let top = filling.placed.first().map_or(start, |placed| placed.start);
+        let start = if start < top && self.shows_picture(marker) {
+            filling.move_down(top - start);
+            flow.cursor += top - start;
+            top
+        } else {
+            start
+        };
         let gap = self.marker_gap(id, marker);
         let left = if axes.is_reversed {
             room.left + room.width + gap
@@ -760,12 +773,15 @@ impl Engine<'_> {
         filling.add(left, start, fragment, first.is_none());
     }
 
+    /// Reports whether a marker is a picture.
+    fn shows_picture(&self, marker: BoxId) -> bool {
+        let mut children = self.tree[marker].children.iter();
+        children.any(|child| self.tree[*child].is_replaced())
+    }
+
     /// Returns the space between a marker and its item.
     fn marker_gap(&self, id: BoxId, marker: BoxId) -> Len {
-        let is_picture = self.tree[marker]
-            .children
-            .iter()
-            .any(|child| self.tree[*child].is_replaced());
+        let is_picture = self.shows_picture(marker);
         let kind = self.style(id).get(Property::LIST_STYLE_TYPE);
         let is_symbol = matches!(
             kind,

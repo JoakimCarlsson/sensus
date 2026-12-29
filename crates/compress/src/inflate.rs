@@ -35,29 +35,40 @@ pub(crate) fn distance_bits(symbol: usize) -> u32 {
 ///
 /// Fails when the data is broken or the result larger than `limit`.
 pub fn inflate(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize), Error> {
-    let mut reader = Reader::new(data);
     let mut out = Vec::with_capacity(data.len().saturating_mul(3).min(limit));
+    let read = inflate_onto(data, &mut out, limit)?;
+    Ok((out, read))
+}
+
+/// Decompresses raw deflate data behind what is there, up to where it is broken.
+/// Returns the number of bytes read.
+///
+/// # Errors
+///
+/// Fails when the data is broken or the result larger than `limit`.
+pub(crate) fn inflate_onto(data: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<usize, Error> {
+    let mut reader = Reader::new(data);
     loop {
         let last = reader.take(1)? == 1;
         match reader.take(2)? {
-            0 => stored(&mut reader, &mut out, limit)?,
+            0 => stored(&mut reader, out, limit)?,
             1 => {
                 let mut lengths = [8; 288];
                 lengths[144..256].fill(9);
                 lengths[256..280].fill(7);
                 let literals = Decoder::new(&lengths, false)?;
                 let distances = Decoder::new(&[5; 32], false)?;
-                block(&mut reader, &mut out, &literals, &distances, limit)?;
+                block(&mut reader, out, &literals, &distances, limit)?;
             }
             2 => {
                 let (literals, distances) = read_codes(&mut reader)?;
-                block(&mut reader, &mut out, &literals, &distances, limit)?;
+                block(&mut reader, out, &literals, &distances, limit)?;
             }
             _ => return Err(Error::Invalid),
         }
         if last {
             reader.align();
-            return Ok((out, reader.position()));
+            return Ok(reader.position());
         }
     }
 }
@@ -69,12 +80,16 @@ fn stored(reader: &mut Reader, out: &mut Vec<u8>, limit: usize) -> Result<(), Er
     if reader.take(16)? != length ^ 0xffff {
         return Err(Error::Invalid);
     }
-    let bytes = reader.bytes(length as usize)?;
+    let (bytes, is_whole) = reader.most_bytes(length as usize);
     if out.len() + bytes.len() > limit {
         return Err(Error::TooLarge);
     }
     out.extend_from_slice(bytes);
-    Ok(())
+    if is_whole {
+        Ok(())
+    } else {
+        Err(Error::Truncated)
+    }
 }
 
 /// Reads the codes of a block.

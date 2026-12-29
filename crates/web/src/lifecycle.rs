@@ -226,6 +226,14 @@ impl Web {
             name::href | name::crossorigin if crate::picture::is_svg_image(node) => {
                 self.update_picture(node);
             }
+            name::src | name::type_
+                if crate::picture::is_picture(node) && !node.is_html(name::img) =>
+            {
+                self.update_picture(node);
+            }
+            _ if local.as_str() == "data" && node.is_html(name::object) => {
+                self.update_picture(node);
+            }
             name::src
             | name::srcset
             | name::sizes

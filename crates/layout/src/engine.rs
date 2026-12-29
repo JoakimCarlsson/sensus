@@ -1208,10 +1208,6 @@ impl<'a> Engine<'a> {
         let content = fragment.content_box();
         let style = self.style(id);
         let natural = self.tree[id].natural().unwrap_or_default();
-        let natural = match natural.instead {
-            Some((width, height)) => Natural::sized(width, height),
-            None => natural,
-        };
         let fit = style.word(Property::OBJECT_FIT);
         let ratio = natural.ratio;
         let (width, height) = (content.size.width.to_f64(), content.size.height.to_f64());

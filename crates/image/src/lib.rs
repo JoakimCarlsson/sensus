@@ -7,6 +7,7 @@ mod jpeg;
 mod jpeg_write;
 mod measure;
 mod png;
+mod reel;
 mod vp8;
 mod vp8_write;
 mod vp8l;
@@ -19,15 +20,13 @@ pub use wide::wide;
 pub use jpeg_write::write_jpeg;
 pub use measure::measure;
 pub use png::write_png;
+pub use reel::Reel;
 pub use webp::write_webp;
 
-use std::sync::Arc;
 use video::{Colours, Depths, finish_deep};
 
 /// The most pixels a picture may have.
 const MOST_PIXELS: u64 = 1 << 28;
-/// The most pixels all frames of a picture may have together.
-const MOST_FRAMES_PIXELS: u64 = 1 << 29;
 /// The most pixels a picture with more than 8 bits may have.
 const MOST_DEEP_PIXELS: u64 = MOST_PIXELS / 4;
 
@@ -87,64 +86,35 @@ pub fn are_opaque(pixels: &[[u8; 4]]) -> bool {
     })
 }
 
-/// A frame of a picture, as it is shown.
-#[derive(Clone, Debug)]
-pub struct Frame {
-    /// The whole picture at that time.
-    pub bitmap: Arc<Bitmap>,
-    /// How long it is shown, in milliseconds.
-    pub duration: u32,
-}
-
-/// A picture.
+/// A picture, or the first frame of one that moves.
 #[derive(Clone, Debug)]
 pub struct Picture {
-    /// The frames. There is at least one.
-    pub frames: Vec<Frame>,
-    /// How often the frames are shown; 0 stands for forever.
-    pub loops: u32,
+    /// The pixels.
+    pub bitmap: Bitmap,
     /// How the picture is turned, as EXIF numbers it from 1 to 8.
     pub orientation: u8,
 }
 
 impl Picture {
-    /// Makes a picture that does not move.
+    /// Makes a picture that is not turned.
     fn still(bitmap: Bitmap) -> Picture {
         Picture {
-            frames: vec![Frame {
-                bitmap: Arc::new(bitmap),
-                duration: 0,
-            }],
-            loops: 1,
+            bitmap,
             orientation: 1,
         }
     }
 
-    /// Returns the first frame.
-    pub fn first(&self) -> &Arc<Bitmap> {
-        &self.frames[0].bitmap
-    }
-
-    /// Takes the first frame.
-    pub fn into_first(mut self) -> Bitmap {
-        let first = self.frames.swap_remove(0).bitmap;
-        Arc::try_unwrap(first).unwrap_or_else(|shared| (*shared).clone())
-    }
-
     /// Returns the size.
     pub fn size(&self) -> (u32, u32) {
-        (self.first().width, self.first().height)
+        (self.bitmap.width, self.bitmap.height)
     }
 
-    /// Turns all frames the way the picture says, so that none is turned
+    /// Turns the pixels the way the picture says, so that it is not turned
     /// anymore.
     pub fn turn(&mut self) {
         let how = std::mem::replace(&mut self.orientation, 1);
-        if !(2..=8).contains(&how) {
-            return;
-        }
-        for frame in &mut self.frames {
-            frame.bitmap = Arc::new(turned(&frame.bitmap, how));
+        if (2..=8).contains(&how) {
+            self.bitmap = turned(&self.bitmap, how);
         }
     }
 }
@@ -245,7 +215,7 @@ impl Kind {
     }
 }
 
-/// Reads a picture.
+/// Reads a picture, of one that moves the first frame.
 ///
 /// # Errors
 ///
@@ -254,7 +224,31 @@ pub fn read(data: &[u8]) -> Result<Picture, Broken> {
     read_small(data, 0)
 }
 
-/// Returns the samples of a file with a single picture of brightness and colour,
+/// Reads the single picture of an AVIF file that may have frames beside it.
+///
+/// # Errors
+///
+/// Fails when there is none or it cannot be shown.
+pub fn read_item(data: &[u8]) -> Result<Picture, Broken> {
+    avif::read_item(data)
+}
+
+/// Reports whether nothing is missing at the end of a file with a single
+/// picture, as far as its format says.
+pub fn is_whole(data: &[u8]) -> bool {
+    match Kind::of(data) {
+        Some(Kind::Png) => png::is_whole(data),
+        Some(Kind::Webp) => !webp::is_cut(data),
+        _ => true,
+    }
+}
+
+/// Reports whether an AVIF file has a single picture, maybe beside frames.
+pub fn has_item(data: &[u8]) -> bool {
+    avif::is_avif(data) && avif::has_item(data)
+}
+
+/// Returns the samples of the single picture of brightness and colour of a file,
 /// as they were stored, unless parts of it can be seen through. It is not turned.
 pub fn samples(data: &[u8]) -> Option<video::Frame> {
     match Kind::of(data)? {
@@ -350,22 +344,4 @@ fn over(top: Pixel, below: Pixel) -> Pixel {
         ((sum + alpha / 2) / alpha) as u8
     };
     [mix(0), mix(1), mix(2), ((alpha + 127) / 255) as u8]
-}
-
-/// Counts the pixels of all frames.
-struct Budget(u64);
-
-impl Budget {
-    /// Takes the pixels of another frame.
-    ///
-    /// # Errors
-    ///
-    /// Fails when there are too many.
-    fn take(&mut self, width: u32, height: u32) -> Result<(), Broken> {
-        self.0 += u64::from(width) * u64::from(height);
-        if self.0 > MOST_FRAMES_PIXELS {
-            return Err(Broken("there are too many frames"));
-        }
-        Ok(())
-    }
 }

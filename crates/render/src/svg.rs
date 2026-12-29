@@ -954,15 +954,15 @@ impl Painter<'_> {
     fn svg_image(&mut self, node: NodeRef, style: &Rc<Style>, matrix: &Matrix, scope: &Scope) {
         let picture = link(node).and_then(|own| {
             let address = self.stage.address(node, &own)?;
-            self.stage.picture(Some(node), &address)
+            Some((self.stage.picture(&address, style)?, address))
         });
-        let Some((picture, surface)) = picture.and_then(|own| {
+        let Some((picture, surface)) = picture.and_then(|(own, address)| {
             let surface = match own.vector {
                 Some(vector) => {
                     let size = (own.natural.width?, own.natural.height?);
                     self.vector(vector, size)?
                 }
-                None => own.surface?,
+                None => self.stage.pixels(&address, style)?,
             };
             Some((own.natural, surface))
         }) else {

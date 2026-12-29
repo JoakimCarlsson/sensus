@@ -12,13 +12,12 @@ use crate::streams::readable::{self, Outcome, Request};
 use crate::streams::{self, mark_handled};
 use crate::web::Web;
 use gc::{Marker, Trace};
-use image::Picture;
+use image::{Broken, Reel};
 use js::object::Obj;
 use js::value::{Result, Value};
 use js::vm::ErrorKind;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
-use std::rc::Rc;
 use std::sync::Arc;
 
 /// Says that a file cannot be read at all.
@@ -51,12 +50,16 @@ struct Decoder {
     is_complete: Cell<bool>,
     /// The stream the rest comes from.
     stream: Cell<Option<Obj>>,
-    /// The frames that are known.
-    picture: RefCell<Option<Rc<Picture>>>,
+    /// The frames that are known, if it has a track with some.
+    reel: RefCell<Option<Reel>>,
+    /// Whether it has a track with a single picture.
+    has_still: Cell<bool>,
+    /// Whether the program would rather have frames than a single picture.
+    prefers: Option<bool>,
     /// How far it is.
     stage: Cell<Stage>,
-    /// Whether a frame is picked.
-    is_selected: Cell<bool>,
+    /// The number of the track that is picked, once they are known.
+    selected: Cell<Option<u32>>,
     /// The samples of a file with a single picture of brightness and colour,
     /// once they were looked for.
     samples: OnceCell<Option<(Arc<Store>, ColorSpace)>>,
@@ -96,8 +99,8 @@ unsafe impl Trace for Tracks {
     }
 }
 
-/// The data of an `ImageTrack`: its decoder.
-struct Track(Obj);
+/// The data of an `ImageTrack`: its decoder and its number.
+struct Track(Obj, u32);
 
 unsafe impl Trace for Track {
     fn trace(&self, marker: &mut Marker) {
@@ -109,7 +112,7 @@ unsafe impl Trace for Track {
 static LIST: Rules = Rules {
     item: Some(|web, object, index| {
         let of = data::<Tracks>(&object)?.0;
-        (index < track_count(&of)).then(|| track_of(web, of))
+        (index < track_count(&of)).then(|| track_of(web, of, index))
     }),
     count: Some(|_, object| data::<Tracks>(&object).map_or(0, |own| track_count(&own.0))),
     ..Rules::NONE
@@ -125,20 +128,32 @@ fn of_tracks(object: &Obj) -> Obj {
     data::<Tracks>(object).expect("the interface was checked").0
 }
 
-/// Returns the decoder of an `ImageTrack`.
-fn of_track(object: &Obj) -> Obj {
-    data::<Track>(object).expect("the interface was checked").0
+/// Returns the decoder of an `ImageTrack` and its number.
+fn of_track(object: &Obj) -> (Obj, u32) {
+    let own = data::<Track>(object).expect("the interface was checked");
+    (own.0, own.1)
 }
 
 /// Returns how many tracks a decoder has now.
 fn track_count(of: &Obj) -> u32 {
-    u32::from(decoder(of).stage.get() == Stage::Ready)
+    let own = decoder(of);
+    match own.stage.get() {
+        Stage::Ready => own.tracks_known(),
+        _ => 0,
+    }
 }
 
-/// Returns the track of a decoder.
-fn track_of(web: &Web, of: Obj) -> Value {
-    let make = || Ok(web.new_platform(Interface::named("ImageTrack"), Track(of)));
-    web.kept(of, "track", make).unwrap_or(Value::UNDEFINED)
+/// Returns a track of a decoder.
+fn track_of(web: &Web, of: Obj, index: u32) -> Value {
+    let make = || Ok(web.new_platform(Interface::named("ImageTrack"), Track(of, index)));
+    let name = if index == 0 { "track" } else { "track 1" };
+    web.kept(of, name, make).unwrap_or(Value::UNDEFINED)
+}
+
+/// Returns the number of the track of a decoder that is picked.
+fn picked(of: &Obj) -> Option<u32> {
+    let selected = decoder(of).selected.get();
+    selected.filter(|own| *own < track_count(of))
 }
 
 /// Finds the format of a type, if it is decoded.
@@ -155,29 +170,32 @@ fn kind_of(name: &str) -> Option<image::Kind> {
 }
 
 impl Decoder {
-    /// Reports whether it is one of a file that may move.
-    fn is_animated(&self) -> bool {
-        let count = self
-            .picture
-            .borrow()
-            .as_ref()
-            .map_or(1, |own| own.frames.len());
-        count > 1 || kind_of(&self.kind) == Some(image::Kind::Gif)
+    /// Returns how many tracks were found.
+    fn tracks_known(&self) -> u32 {
+        1 + u32::from(self.has_still.get() && self.reel.borrow().is_some())
     }
 
-    /// Returns how many frames are known.
-    fn count(&self) -> u32 {
-        let picture = self.picture.borrow();
-        picture.as_ref().map_or(1, |own| own.frames.len() as u32)
+    /// Reports whether a track is one with frames.
+    fn is_animated(&self, track: u32) -> bool {
+        self.reel.borrow().is_some() && track + 1 == self.tracks_known()
     }
 
-    /// Returns how often the frames are repeated.
-    fn repeats(&self) -> f64 {
-        let loops = self.picture.borrow().as_ref().map_or(1, |own| own.loops);
-        match loops {
-            _ if !self.is_animated() => 0.0,
+    /// Returns how many frames of a track are known.
+    fn count(&self, track: u32) -> u32 {
+        let reel = self.reel.borrow();
+        let reel = reel.as_ref().filter(|_| self.is_animated(track));
+        reel.map_or(1, |own| own.count() as u32)
+    }
+
+    /// Returns how often the frames of a track are repeated.
+    fn repeats(&self, track: u32) -> f64 {
+        if !self.is_animated(track) {
+            return 0.0;
+        }
+        let is_gif = kind_of(&self.kind) == Some(image::Kind::Gif);
+        match self.reel.borrow().as_ref().map_or(1, Reel::loops) {
             0 => f64::INFINITY,
-            loops if kind_of(&self.kind) == Some(image::Kind::Gif) && loops == 1 => 0.0,
+            1 if is_gif && self.count(track) < 2 => f64::INFINITY,
             loops => f64::from(loops - 1),
         }
     }
@@ -186,7 +204,10 @@ impl Decoder {
     /// still say how large they are.
     fn look(&self) {
         let bytes = self.bytes.borrow();
-        if self.seen.replace(bytes.len()) == bytes.len() && self.picture.borrow().is_some() {
+        if self.seen.replace(bytes.len()) == bytes.len() {
+            if self.is_complete.get() && self.stage.get() == Stage::New {
+                self.stage.set(Stage::Failed("InvalidStateError"));
+            }
             return;
         }
         let is_right = image::Kind::of(&bytes) == kind_of(&self.kind);
@@ -196,12 +217,18 @@ impl Decoder {
             }
             return;
         }
-        if let Ok(picture) = image::read(&bytes) {
-            *self.picture.borrow_mut() = Some(Rc::new(picture));
-        }
-        let is_known = self.picture.borrow().is_some() || image::measure(&bytes).is_ok();
+        let reel = Reel::read(&bytes);
+        let prefers = self.prefers.unwrap_or(reel.is_some());
+        let reel = reel.or_else(|| Reel::read_beside(&bytes));
+        self.has_still
+            .set(reel.is_none() || image::has_item(&bytes));
+        let is_known = reel.is_some() || image::measure(&bytes).is_ok();
+        *self.reel.borrow_mut() = reel;
         if is_known {
-            self.stage.set(Stage::Ready);
+            if self.stage.replace(Stage::Ready) == Stage::New {
+                self.selected
+                    .set(Some(u32::from(prefers && self.tracks_known() > 1)));
+            }
         } else if self.is_complete.get() {
             self.stage.set(Stage::Failed("InvalidStateError"));
         }
@@ -210,8 +237,8 @@ impl Decoder {
     /// Returns the samples of a file that is all there, and what they mean, if it
     /// has a single picture of brightness and colour that nothing shines
     /// through.
-    fn samples(&self, picture: &Picture) -> Option<(Arc<Store>, ColorSpace)> {
-        if !self.is_complete.get() || picture.frames.len() != 1 {
+    fn samples(&self) -> Option<(Arc<Store>, ColorSpace)> {
+        if self.reel.borrow().is_some() {
             return None;
         }
         let read = || {
@@ -221,23 +248,46 @@ impl Decoder {
         self.samples.get_or_init(read).clone()
     }
 
-    /// Returns a frame, unless it is not there or broken.
-    fn frame(&self, index: u32) -> Option<Shot> {
-        let picture = self.picture.borrow();
-        let picture = picture.as_ref()?;
-        let frame = picture.frames.get(index as usize)?;
-        let micros = |own: &image::Frame| u64::from(own.duration) * 1000;
-        let before = &picture.frames[..index as usize];
-        let time = before.iter().map(micros).sum::<u64>() as i64;
-        let duration = self.is_animated().then(|| micros(frame));
-        let shot = match self.samples(picture) {
-            Some((store, color)) => Shot::new(store, color, time, duration),
+    /// Returns how many frames of a track can be read now.
+    fn readable(&self, track: u32) -> u32 {
+        let reel = self.reel.borrow();
+        match reel.as_ref().filter(|_| self.is_animated(track)) {
+            Some(reel) => reel.whole() as u32,
+            None => (self.is_complete.get() && image::is_whole(&self.bytes.borrow())).into(),
+        }
+    }
+
+    /// Reads a frame of a track.
+    ///
+    /// # Errors
+    ///
+    /// Fails when it is broken.
+    fn frame(&self, track: u32, index: u32) -> std::result::Result<Shot, Broken> {
+        let bytes = self.bytes.borrow();
+        let (count, is_moving) = (self.tracks_known(), self.is_animated(track));
+        let samples = self.samples();
+        let mut reel = self.reel.borrow_mut();
+        let (picture, time, duration) = match reel.as_mut().filter(|_| is_moving) {
+            Some(reel) => {
+                let mut durations = reel.durations().map(|own| i64::from(own) * 1000);
+                let time = durations.by_ref().take(index as usize).sum::<i64>();
+                let duration = durations.next().unwrap_or(0) as u64;
+                drop(durations);
+                let picture = reel.frame(&bytes, index as usize)?;
+                (picture, time, Some(duration))
+            }
+            None if count > 1 => (image::read_item(&bytes)?, 0, None),
+            None => (image::read(&bytes)?, 0, None),
+        };
+        let (store, color) = match samples {
+            Some(own) => own,
             None => {
-                let store = Arc::new(Store::of_bitmap(&frame.bitmap));
-                Shot::new(store, ColorSpace::SCREEN, time, duration)
+                let store = Arc::new(Store::of_bitmap(&picture.bitmap));
+                (store, ColorSpace::SCREEN)
             }
         };
-        Some(shot.turned(Turn::of_exif(picture.orientation)))
+        let shot = Shot::new(store, color, time, duration);
+        Ok(shot.turned(Turn::of_exif(picture.orientation)))
     }
 }
 
@@ -289,12 +339,14 @@ fn construct(web: &Web, proto: Obj, args: &[Value]) -> Result {
         bytes: RefCell::new(bytes),
         is_complete: Cell::new(stream.is_none() && is_known),
         stream: Cell::new(stream),
-        picture: RefCell::new(None),
+        reel: RefCell::new(None),
+        has_still: Cell::new(true),
+        prefers: web.field(init, "preferAnimation").as_bool(),
         stage: Cell::new(match is_known {
             true => Stage::New,
             false => Stage::Failed("NotSupportedError"),
         }),
-        is_selected: Cell::new(true),
+        selected: Cell::new(None),
         samples: OnceCell::new(),
         is_looking: Cell::new(false),
         seen: Cell::new(usize::MAX),
@@ -397,38 +449,38 @@ fn answer(web: &Web, own: &Decoder) {
         let Some((index, promise)) = own.wishes.borrow().front().copied() else {
             return;
         };
-        let is_there = own.picture.borrow().is_some() && index < own.count();
-        if !is_there && !own.is_complete.get() {
+        let track = own.selected.get().unwrap_or(0);
+        let there = own.readable(track);
+        if index >= there && !own.is_complete.get() {
             return;
         }
         own.wishes.borrow_mut().pop_front();
-        match own.frame(index) {
-            Some(shot) => {
-                let fields = [
-                    ("image", shot.to_object(web).into()),
-                    ("complete", Value::TRUE),
-                ];
-                web.resolve_promise(promise, web.object_with(&fields).into());
-            }
-            None if own.picture.borrow().is_none() => {
-                let message = format!("Failed to decode frame at index {index}");
-                refuse(web, promise, "EncodingError", &message);
-                own.stage.set(Stage::Failed("InvalidStateError"));
-                for (index, promise) in own.wishes.take() {
-                    let message = format!("Failed to decode frame at index {index}");
-                    refuse(web, promise, "EncodingError", &message);
-                }
-                return;
-            }
-            None => {
-                let message = format!(
-                    "The frame index provided ({index}) is outside the range [0, {}).",
-                    own.count()
-                );
-                let _ = web.fail(ErrorKind::Range, &message);
-                web.reject_promise(promise, web.take_exception());
-            }
+        if index >= there && there > 0 {
+            let message = format!(
+                "The frame index provided ({index}) is outside the range [0, {}).",
+                own.count(track)
+            );
+            let _ = web.fail(ErrorKind::Range, &message);
+            web.reject_promise(promise, web.take_exception());
+            continue;
         }
+        if there > 0
+            && let Ok(shot) = own.frame(track, index)
+        {
+            let fields = [
+                ("image", shot.to_object(web).into()),
+                ("complete", Value::TRUE),
+            ];
+            web.resolve_promise(promise, web.object_with(&fields).into());
+            continue;
+        }
+        let message = |index: u32| format!("Failed to decode frame at index {index}");
+        refuse(web, promise, "EncodingError", &message(index));
+        own.stage.set(Stage::Failed("InvalidStateError"));
+        for (index, promise) in own.wishes.take() {
+            refuse(web, promise, "EncodingError", &message(index));
+        }
+        return;
     }
 }
 
@@ -439,7 +491,7 @@ fn decode(web: &Web, this: Obj, args: &[Value]) -> Result {
         let message = "The decoder has been closed.";
         return Err(web.fail_dom("InvalidStateError", message));
     }
-    if !own.is_selected.get() {
+    if own.stage.get() == Stage::Ready && own.selected.get().is_none() {
         return Err(web.fail_dom("InvalidStateError", "No selected track."));
     }
     let index = web.field(args[0], "frameIndex").as_number().unwrap_or(0.0) as u32;
@@ -470,8 +522,8 @@ fn close(web: &Web, this: Obj, _: &[Value]) -> Result {
     }
     refuse(web, own.ready, "AbortError", ENDED);
     own.bytes.take();
-    own.picture.take();
-    own.is_selected.set(false);
+    own.reel.take();
+    own.selected.set(None);
     if let Some(stream) = own.stream.take() {
         let error = crate::error::new_exception(web, "AbortError", ENDED);
         mark_handled(readable::cancel(web, stream, error.into()));
@@ -481,10 +533,15 @@ fn close(web: &Web, this: Obj, _: &[Value]) -> Result {
 
 /// Picks the track of a decoder or none.
 fn select(web: &Web, this: Obj, args: &[Value]) -> Result {
-    let of = of_track(&this);
+    let (of, index) = of_track(&this);
     let own = decoder(&of);
-    let is_selected = args[0] == Value::TRUE;
-    if own.stage.get() != Stage::Closed && own.is_selected.replace(is_selected) != is_selected {
+    let before = own.selected.get();
+    let after = match args[0] == Value::TRUE {
+        true => Some(index),
+        false => before.filter(|own| *own != index),
+    };
+    if own.stage.get() != Stage::Closed && before != after {
+        own.selected.set(after);
         abort(web, own, "Aborted by track change.");
     }
     Ok(Value::UNDEFINED)
@@ -531,18 +588,12 @@ pub const CLASSES: &[Class] = &[
                 Ok(track_count(&of_tracks(&this)).into())
             }),
             call("selectedIndex", |_, this, _| {
-                let of = of_tracks(&this);
-                let is_there = track_count(&of) > 0 && decoder(&of).is_selected.get();
-                Ok(Value::number(if is_there { 0.0 } else { -1.0 }))
+                let index = picked(&of_tracks(&this)).map_or(-1.0, f64::from);
+                Ok(Value::number(index))
             }),
             call("selectedTrack", |web, this, _| {
                 let of = of_tracks(&this);
-                let is_there = track_count(&of) > 0 && decoder(&of).is_selected.get();
-                Ok(if is_there {
-                    track_of(web, of)
-                } else {
-                    Value::NULL
-                })
+                Ok(picked(&of).map_or(Value::NULL, |index| track_of(web, of, index)))
             }),
         ],
     ),
@@ -550,17 +601,23 @@ pub const CLASSES: &[Class] = &[
         "ImageTrack",
         &[
             call("animated", |_, this, _| {
-                Ok(decoder(&of_track(&this)).is_animated().into())
+                let (of, index) = of_track(&this);
+                Ok(decoder(&of).is_animated(index).into())
             }),
             call("frameCount", |_, this, _| {
-                Ok(decoder(&of_track(&this)).count().into())
+                let (of, index) = of_track(&this);
+                Ok(decoder(&of).count(index).into())
             }),
             call("repetitionCount", |_, this, _| {
-                Ok(Value::number(decoder(&of_track(&this)).repeats()))
+                let (of, index) = of_track(&this);
+                Ok(Value::number(decoder(&of).repeats(index)))
             }),
             both(
                 "selected",
-                |_, this, _| Ok(decoder(&of_track(&this)).is_selected.get().into()),
+                |_, this, _| {
+                    let (of, index) = of_track(&this);
+                    Ok((decoder(&of).selected.get() == Some(index)).into())
+                },
                 select,
             ),
         ],

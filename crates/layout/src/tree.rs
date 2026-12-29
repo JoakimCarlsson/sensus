@@ -31,9 +31,6 @@ pub struct Natural {
     pub height: Option<f64>,
     /// Its width for a height of 1.
     pub ratio: Option<f64>,
-    /// The width and height of what is shown in its place, as the poster of a
-    /// video is.
-    pub instead: Option<(f64, f64)>,
 }
 
 impl Natural {
@@ -43,7 +40,6 @@ impl Natural {
             width: Some(width),
             height: Some(height),
             ratio: (width > 0.0 && height > 0.0).then(|| width / height),
-            instead: None,
         }
     }
 
@@ -53,7 +49,6 @@ impl Natural {
             width: self.width.map(|width| width * by),
             height: self.height.map(|height| height * by),
             ratio: self.ratio,
-            instead: self.instead.map(|own| (own.0 * by, own.1 * by)),
         }
     }
 }
@@ -116,9 +111,7 @@ pub enum Content {
 pub struct Picture {
     /// Its size.
     pub natural: Natural,
-    /// Its pixels, if it is there.
-    pub surface: Option<Arc<Surface>>,
-    /// The document of one that is made of shapes, which has no pixels.
+    /// The document of one that is made of shapes and not of pixels.
     pub vector: Option<NodeRef>,
 }
 
@@ -139,8 +132,8 @@ pub trait Page {
     /// Returns what is in an element instead of its children.
     fn content(&self, node: NodeRef) -> Content;
 
-    /// Returns the picture at an address.
-    fn picture(&self, node: Option<NodeRef>, address: &str) -> Option<Picture>;
+    /// Returns the picture at an address as a style wants it.
+    fn picture(&self, address: &str, style: &Rc<Style>) -> Option<Picture>;
 
     /// Returns the pixels of the picture or gradient a value of a style stands
     /// for, drawn for a box of a size if it has no pixels of its own.
@@ -1269,7 +1262,7 @@ impl Builder<'_> {
                 }
                 Value::Url(_) | Value::Function(_) => {
                     self.add_text(parent, &std::mem::take(&mut text));
-                    self.add_picture(parent, style, item, node);
+                    self.add_picture(parent, style, item);
                 }
                 _ => {}
             }
@@ -1278,11 +1271,11 @@ impl Builder<'_> {
     }
 
     /// Adds a picture that has no element.
-    fn add_picture(&mut self, parent: BoxId, style: &Rc<Style>, image: &Value, node: NodeRef) {
+    fn add_picture(&mut self, parent: BoxId, style: &Rc<Style>, image: &Value) {
         let natural = match image {
             Value::Url(address) => self
                 .page
-                .picture(Some(node), &address.full)
+                .picture(&address.full, style)
                 .map(|picture| picture.natural),
             _ => Some(Natural::default()),
         };
@@ -1386,8 +1379,8 @@ impl Builder<'_> {
         let has_image = match &image {
             Value::Url(address) => self
                 .page
-                .picture(Some(node), &address.full)
-                .is_some_and(|picture| picture.surface.is_some()),
+                .picture(&address.full, style)
+                .is_some_and(|picture| picture.vector.is_none()),
             Value::Word(_) => false,
             _ => true,
         };
@@ -1423,7 +1416,7 @@ impl Builder<'_> {
         if !content.is(Word::NORMAL) {
             self.generated(id, node, &marker_style, &content);
         } else if has_image {
-            self.add_picture(id, &marker_style, &image, node);
+            self.add_picture(id, &marker_style, &image);
         } else {
             let number = self.counters.number(Atom::new("list-item"));
             let text = self.styles.marker(&kind, number);

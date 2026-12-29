@@ -267,6 +267,26 @@ impl Web {
         scheme
     }
 
+    /// Reads the `style` elements of a document that no window shows. Nothing is
+    /// loaded for them.
+    pub fn style_quietly(&self, document: NodeRef) {
+        for node in document.descendants().filter(|node| is_style(*node)) {
+            let sheet = Sheet::parse(Source {
+                text: css::preprocess(&crate::form::own_text(node)).into_owned(),
+                base: self.base_url(document).to_string(),
+                is_quirky: false,
+            });
+            let media = attribute(node, name::media).unwrap_or_default();
+            *sheet.media.borrow_mut() = MediaList::parse(&media);
+            *self.info(node).sheet.borrow_mut() = Some(Rc::new(Owned {
+                sheet,
+                href: None,
+                title: String::new(),
+                is_clean: true,
+            }));
+        }
+    }
+
     /// Returns the styles of a document, with its rules as they are now.
     pub fn looks(&self, document: NodeRef) -> Rc<Looks> {
         let info = info(document).expect("the document has data");

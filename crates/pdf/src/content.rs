@@ -815,7 +815,7 @@ impl<'a> Content<'a> {
                 self.fill(&outline, &moved, Rule::NonZero, paint, clip);
                 continue;
             };
-            let surface = Arc::new(Surface::from_bitmap(image::Bitmap::clone(read.first())));
+            let surface = Arc::new(Surface::from_bitmap(read.bitmap));
             let scale = run.size / picture.size;
             let height = surface.height as f32;
             let top = if picture.is_from_bottom {

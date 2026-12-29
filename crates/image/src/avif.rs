@@ -1,10 +1,10 @@
 //! AVIF: pictures of AV1 in the boxes of ISO/IEC 23008-12, also with several
 //! frames.
 
-use crate::{
-    Bitmap, Broken, Budget, Deep, Frame, MOST_DEEP_PIXELS, MOST_PIXELS, Picture, Pixel, Space,
-};
+use crate::reel::{Cell, Film, Leaves};
+use crate::{Bitmap, Broken, Deep, MOST_DEEP_PIXELS, MOST_PIXELS, Picture, Pixel, Reel, Space};
 use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::Arc;
 use video::{Colours, Decode, Layout, Meaning, Plane, Samples, Shades, av1};
 
@@ -526,7 +526,7 @@ struct Look<'d> {
     /// What the samples mean, if the file tells.
     meaning: Option<Meaning>,
     /// The profile, even if it cannot be read, which leaves it out.
-    profile: Option<&'d [u8]>,
+    profile: Option<Cow<'d, [u8]>>,
     /// The light of the brightest pixel, in candela per square metre.
     brightest: Option<f32>,
     /// The width and height of what is shown.
@@ -559,16 +559,27 @@ impl<'d> Look<'d> {
         let crop = property(properties, b"clap").zip(size);
         Look {
             meaning,
-            profile,
+            profile: profile.map(Cow::Borrowed),
             brightest: light.filter(|own| *own > 0.0),
             crop: crop.and_then(|(clap, size)| read_crop(clap, size)),
             is_multiplied,
         }
     }
 
+    /// Keeps the profile apart from the file.
+    fn into_owned(self) -> Look<'static> {
+        Look {
+            profile: self.profile.map(|own| Cow::Owned(own.into_owned())),
+            meaning: self.meaning,
+            brightest: self.brightest,
+            crop: self.crop,
+            is_multiplied: self.is_multiplied,
+        }
+    }
+
     /// Returns how the colours of a profile are shown.
     fn shades(&self) -> Option<Shades> {
-        self.profile.and_then(Shades::of_profile)
+        self.profile.as_deref().and_then(Shades::of_profile)
     }
 
     /// Cuts a frame and gives it its meaning. Fails if the colours are not known
@@ -629,7 +640,7 @@ impl<'d> Look<'d> {
         if let Some(alpha) = alpha {
             add_deep_alpha(&mut made, alpha, self.is_multiplied);
         }
-        let colours = match self.profile {
+        let colours = match self.profile.as_deref() {
             Some(profile) => Some(Colours::Profile(profile)),
             None => Colours::of(frame.meaning),
         };
@@ -746,6 +757,16 @@ fn size_of(properties: &Properties) -> Option<[u32; 2]> {
     Some([reader.small(4).ok()?, reader.small(4).ok()?])
 }
 
+/// The data of a frame of a track.
+struct Sample {
+    /// Where it is in the file.
+    place: Range<usize>,
+    /// How many units of time it is shown.
+    duration: u32,
+    /// Whether it needs none of those before it.
+    is_key: bool,
+}
+
 /// A track of frames.
 struct Track<'d> {
     /// The number.
@@ -760,8 +781,8 @@ struct Track<'d> {
     loops: u32,
     /// How many units of time a second has.
     scale: u32,
-    /// The data of samples and how long they are shown.
-    samples: Vec<(&'d [u8], u32)>,
+    /// The frames.
+    samples: Vec<Sample>,
 }
 
 /// Reads how often a track is shown.
@@ -782,7 +803,7 @@ fn read_loops(track: &[u8], duration: u64) -> Option<u32> {
 }
 
 /// Finds the samples of a track.
-fn read_samples<'d>(table: &'d [u8], file: &'d [u8]) -> Result<Vec<(&'d [u8], u32)>, Broken> {
+fn read_samples(table: &[u8], file: &[u8]) -> Result<Vec<Sample>, Broken> {
     let part = |name: &Name| find(table, name).and_then(|own| own.get(4..));
     let mut sizes = Reader(part(b"stsz").ok_or(ENDS)?);
     let same = sizes.small(4)?;
@@ -803,6 +824,8 @@ fn read_samples<'d>(table: &'d [u8], file: &'d [u8]) -> Result<Vec<(&'d [u8], u3
     };
     let mut times = Reader(part(b"stts").ok_or(ENDS)?);
     times.take(4)?;
+    let keys = part(b"stss").map(|own| own.get(4..).unwrap_or_default().as_chunks::<4>().0);
+    let mut keys = keys.map(|own| own.iter().map(|own| u32::from_be_bytes(*own)).peekable());
     let mut same_time = (0, 0);
     let mut samples = Vec::new();
     let mut group = 0;
@@ -816,13 +839,23 @@ fn read_samples<'d>(table: &'d [u8], file: &'d [u8]) -> Result<Vec<(&'d [u8], u3
                 return Ok(samples);
             }
             let size = if same > 0 { same } else { sizes.small(4)? } as usize;
-            let data = file.get(at..).and_then(|own| own.get(..size)).ok_or(ENDS)?;
+            file.get(at..).and_then(|own| own.get(..size)).ok_or(ENDS)?;
+            let place = at..at + size;
             at += size;
             while same_time.0 == 0 {
                 same_time = (times.small(4)?, times.small(4)?);
             }
             same_time.0 -= 1;
-            samples.push((data, same_time.1));
+            let number = samples.len() as u32 + 1;
+            let is_key = keys.as_mut().is_none_or(|keys| {
+                while keys.next_if(|own| *own < number).is_some() {}
+                keys.peek() == Some(&number)
+            });
+            samples.push(Sample {
+                place,
+                duration: same_time.1,
+                is_key,
+            });
         }
     }
     Ok(samples)
@@ -870,10 +903,14 @@ impl<'d> Track<'d> {
         self.links.contains(&(*kind, other))
     }
 
-    /// Starts a decoder.
-    fn decoder(&self) -> Result<av1::Decoder, Broken> {
+    /// Returns what decodes its frames.
+    fn lane(&self) -> Lane {
         let setup = property(&self.properties, b"av1C").unwrap_or_default();
-        av1::Decoder::new(setup).map_err(broken)
+        Lane {
+            setup: setup.to_vec(),
+            places: self.samples.iter().map(|own| own.place.clone()).collect(),
+            decoder: None,
+        }
     }
 }
 
@@ -886,11 +923,8 @@ struct Tracks<'d> {
 }
 
 impl<'d> Tracks<'d> {
-    /// Reads the tracks of a file, if they are what is shown.
+    /// Reads the tracks of a file, if it has frames.
     fn read(file: &'d [u8]) -> Option<Tracks<'d>> {
-        if file.get(8..12)? != b"avis" {
-            return None;
-        }
         let movie = find(file, b"moov")?;
         let tracks = Boxes(movie).filter(|own| own.0 == *b"trak");
         let mut tracks: Vec<Track> = tracks
@@ -915,85 +949,114 @@ impl<'d> Tracks<'d> {
         Look::read(&color.properties, Some(color.size), is_multiplied)
     }
 
-    /// Starts to decode the frames.
-    fn reel(&self) -> Result<Reel<'_, 'd>, Broken> {
-        Ok(Reel {
-            tracks: self,
-            color: self.color.decoder()?,
-            alpha: self.alpha.as_ref().map(Track::decoder).transpose()?,
-        })
+    /// Returns what decodes the frames.
+    fn frames(&self) -> Frames {
+        let look = self.look().into_owned();
+        Frames {
+            shades: look.shades(),
+            look,
+            color: self.color.lane(),
+            alpha: self.alpha.as_ref().map(Track::lane),
+            next: 0,
+        }
     }
 
-    /// Decodes the first frame with all its bits.
-    fn decode_deep(&self, space: Space) -> Option<Deep> {
-        let data = self.color.samples[0].0;
+    /// Decodes the first frame of a file with all its bits.
+    fn decode_deep(&self, file: &[u8], space: Space) -> Option<Deep> {
+        let data = &file[self.color.samples[0].place.clone()];
         if orientation(&self.color.properties) != 1 || !is_deep(data) {
             return None;
         }
-        let (own, alpha) = self.reel().ok()?.next(0, data).ok()?;
+        let (own, alpha) = self.frames().decode(file, 0).ok()?;
         self.look().show_deep(own, alpha.as_ref(), space).ok()
     }
 
-    /// Decodes all frames up to the first that is broken.
-    fn decode(&self) -> Result<Picture, Broken> {
+    /// Returns the frames.
+    fn reel(&self) -> Reel {
         let color = &self.color;
         let look = self.look();
-        let shades = look.shades();
-        let mut reel = self.reel()?;
-        let mut budget = Budget(0);
-        let mut show = |at: usize, data: &[u8]| -> Result<Bitmap, Broken> {
-            let (own, alpha) = reel.next(at, data)?;
-            budget.take(own.width, own.height)?;
-            look.show(own, alpha.as_ref(), shades.as_ref())
-        };
-        let mut frames = Vec::new();
-        for (at, (data, duration)) in color.samples.iter().enumerate() {
-            let bitmap = match show(at, data) {
-                Ok(bitmap) => Arc::new(bitmap),
-                Err(broken) if frames.is_empty() => return Err(broken),
-                Err(_) => break,
-            };
-            let duration = u64::from(*duration) * 1000 + u64::from(color.scale) / 2;
-            let duration = duration / u64::from(color.scale);
-            frames.push(Frame {
-                bitmap,
+        let [width, height] = look.crop.unwrap_or(color.size);
+        let scale = u64::from(color.scale);
+        let cells = color.samples.iter().map(|own| {
+            let duration = (u64::from(own.duration) * 1000 + scale / 2) / scale;
+            Cell {
+                area: [0, 0, width, height],
                 duration: u32::try_from(duration).unwrap_or(u32::MAX),
-            });
-        }
-        Ok(Picture {
-            frames,
-            loops: color.loops,
-            orientation: orientation(&color.properties),
-        })
+                leaves: Leaves::All,
+                blends: false,
+                is_solid: own.is_key,
+            }
+        });
+        let how = orientation(&color.properties);
+        let film = Box::new(self.frames());
+        Reel::new(film, cells.collect(), (width, height), color.loops, how).apart()
     }
 }
 
-/// Decodes the frames of tracks one after the other.
-struct Reel<'t, 'd> {
-    /// The tracks.
-    tracks: &'t Tracks<'d>,
-    /// Decodes the colours.
-    color: av1::Decoder,
-    /// Decodes how opaque they are.
-    alpha: Option<av1::Decoder>,
+/// Decodes the frames of a track one after the other.
+struct Lane {
+    /// What the file says about how it is coded.
+    setup: Vec<u8>,
+    /// Where the data of the frames is.
+    places: Vec<Range<usize>>,
+    /// The decoder, once it was started.
+    decoder: Option<av1::Decoder>,
 }
 
-impl Reel<'_, '_> {
-    /// Decodes the colours of the next frame, given its number and data, and how
-    /// opaque they are.
-    fn next(
-        &mut self,
-        at: usize,
-        data: &[u8],
-    ) -> Result<(video::Frame, Option<video::Frame>), Broken> {
-        let own = next(&mut self.color, data)?;
-        let track = self.tracks.alpha.as_ref();
-        let sample = track.and_then(|track| track.samples.get(at));
-        let alpha = match (&mut self.alpha, sample) {
-            (Some(decoder), Some(sample)) => Some(next(decoder, sample.0)?),
-            _ => None,
+impl Lane {
+    /// Decodes the next frame of a file, given its number.
+    fn next(&mut self, file: &[u8], at: usize) -> Result<video::Frame, Broken> {
+        const GONE: Broken = Broken("a sample is missing");
+        let place = self.places.get(at).ok_or(GONE)?;
+        let data = file.get(place.clone()).ok_or(GONE)?;
+        let decoder = match &mut self.decoder {
+            Some(decoder) => decoder,
+            none => none.insert(av1::Decoder::new(&self.setup).map_err(broken)?),
         };
+        let mut frames = Vec::new();
+        decoder.decode(data, 0, &mut frames).map_err(broken)?;
+        let frame = frames.pop().and_then(Arc::into_inner);
+        frame.ok_or(Broken("a sample shows nothing"))
+    }
+}
+
+/// Decodes the frames of tracks.
+struct Frames {
+    /// How they are shown.
+    look: Look<'static>,
+    /// The shades of the profile.
+    shades: Option<Shades>,
+    /// Decodes the colours.
+    color: Lane,
+    /// Decodes how opaque they are.
+    alpha: Option<Lane>,
+    /// The number of the frame the decoders are ready for.
+    next: usize,
+}
+
+impl Frames {
+    /// Decodes the colours of a frame of a file and how opaque they are.
+    fn decode(
+        &mut self,
+        file: &[u8],
+        at: usize,
+    ) -> Result<(video::Frame, Option<video::Frame>), Broken> {
+        if at != self.next {
+            self.color.decoder = None;
+            self.alpha.iter_mut().for_each(|own| own.decoder = None);
+        }
+        self.next = at + 1;
+        let own = self.color.next(file, at)?;
+        let alpha = self.alpha.as_mut().filter(|own| at < own.places.len());
+        let alpha = alpha.map(|own| own.next(file, at)).transpose()?;
         Ok((own, alpha))
+    }
+}
+
+impl Film for Frames {
+    fn part(&mut self, data: &[u8], at: usize) -> Result<Bitmap, Broken> {
+        let (own, alpha) = self.decode(data, at)?;
+        self.look.show(own, alpha.as_ref(), self.shades.as_ref())
     }
 }
 
@@ -1005,32 +1068,45 @@ fn is_deep(data: &[u8]) -> bool {
     })
 }
 
-/// Decodes the next frame of a track.
-fn next(decoder: &mut av1::Decoder, data: &[u8]) -> Result<video::Frame, Broken> {
-    let mut frames = Vec::new();
-    decoder.decode(data, 0, &mut frames).map_err(broken)?;
-    let frame = frames.pop().and_then(Arc::into_inner);
-    frame.ok_or(Broken("a sample shows nothing"))
+/// Reports whether a file shows its frames, not a single picture.
+pub fn is_sequence(data: &[u8]) -> bool {
+    data.get(8..12) == Some(b"avis")
 }
 
-/// Reads a file.
+/// Finds the frames of a file, if there are any.
+pub fn reel(data: &[u8]) -> Option<Reel> {
+    Some(Tracks::read(data)?.reel())
+}
+
+/// Reads a file, of one that shows its frames the first.
 pub fn read(data: &[u8]) -> Result<Picture, Broken> {
-    if let Some(tracks) = Tracks::read(data) {
-        return tracks.decode();
+    match reel(data).filter(|_| is_sequence(data)) {
+        Some(mut reel) => reel.frame(data, 0),
+        None => read_item(data),
     }
+}
+
+/// Reports whether a file has a single picture.
+pub fn has_item(data: &[u8]) -> bool {
+    Still::read(data).is_ok()
+}
+
+/// Reads the single picture of a file.
+pub fn read_item(data: &[u8]) -> Result<Picture, Broken> {
     let still = Still::read(data)?;
     let (frame, alpha) = still.decode()?;
     let look = still.look(&frame);
     let shades = look.shades();
-    let mut picture = Picture::still(look.show(frame, alpha.as_ref(), shades.as_ref())?);
-    picture.orientation = orientation(&still.item().properties);
-    Ok(picture)
+    Ok(Picture {
+        bitmap: look.show(frame, alpha.as_ref(), shades.as_ref())?,
+        orientation: orientation(&still.item().properties),
+    })
 }
 
 /// Reads the first picture of a file with more than 8 bits.
 pub fn read_deep(data: &[u8], space: Space) -> Option<Deep> {
-    if let Some(tracks) = Tracks::read(data) {
-        return tracks.decode_deep(space);
+    if let Some(tracks) = Tracks::read(data).filter(|_| is_sequence(data)) {
+        return tracks.decode_deep(data, space);
     }
     let still = Still::read(data).ok()?;
     if orientation(&still.item().properties) != 1 || !still.is_deep() {
@@ -1100,12 +1176,9 @@ impl<'d> Still<'d> {
     }
 }
 
-/// Returns the samples of a file with a single picture that has colours and
+/// Returns the samples of the single picture of a file that has colours and
 /// through which nothing is seen.
 pub fn samples(data: &[u8]) -> Option<video::Frame> {
-    if Tracks::read(data).is_some() {
-        return None;
-    }
     let items = Items::read(data).ok()?;
     let item = items.item(items.primary).ok()?;
     if items.decode_alpha(item).ok()?.is_some() {
@@ -1125,7 +1198,7 @@ pub fn samples(data: &[u8]) -> Option<video::Frame> {
 
 /// Returns the size of the picture after it was turned.
 pub fn measure(data: &[u8]) -> Option<(u32, u32)> {
-    let (properties, size) = match Tracks::read(data) {
+    let (properties, size) = match Tracks::read(data).filter(|_| is_sequence(data)) {
         Some(tracks) => (tracks.color.properties, tracks.color.size),
         None => {
             let mut items = Items::read(data).ok()?;

@@ -230,7 +230,8 @@ impl Web {
         let options = html::Options {
             scripting: self.device.get().has_scripts,
             shadow_roots: true,
-            srcdoc: info.url.borrow().to_string() == "about:srcdoc",
+            srcdoc: info.url.borrow().to_string() == "about:srcdoc"
+                || info.content_type.borrow().starts_with("image/"),
         };
         *info.parser.borrow_mut() = Some(Parser::new(document, options));
     }

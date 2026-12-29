@@ -1,5 +1,6 @@
 //! The gzip and zlib wrappers around deflate data.
 
+use crate::inflate::inflate_onto;
 use crate::{Error, deflate, inflate};
 
 /// Decompresses gzip data, which may have several members.
@@ -69,8 +70,20 @@ pub fn gzip(data: &[u8]) -> Vec<u8> {
 ///
 /// Fails when the data is broken or the result larger than `limit`.
 pub fn unzlib(data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
-    let wrapped = matches!(data, [first, second, ..]
+    inflate(&data[header_of(data)..], limit).map(|(out, _)| out)
+}
+
+/// Decompresses as much of zlib or raw deflate data as is there and not broken,
+/// up to about `limit` bytes.
+pub fn unzlib_some(data: &[u8], limit: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len().saturating_mul(3).min(limit));
+    let _ = inflate_onto(&data[header_of(data)..], &mut out, limit);
+    out
+}
+
+/// Returns how long the header of zlib data is, which raw deflate data lacks.
+fn header_of(data: &[u8]) -> usize {
+    let is_wrapped = matches!(data, [first, second, ..]
         if first & 15 == 8 && (u16::from(*first) << 8 | u16::from(*second)) % 31 == 0);
-    let start = if wrapped { 2 } else { 0 };
-    inflate(&data[start..], limit).map(|(out, _)| out)
+    if is_wrapped { 2 } else { 0 }
 }

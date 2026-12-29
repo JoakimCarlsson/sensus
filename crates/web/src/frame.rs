@@ -56,18 +56,27 @@ impl Web {
         scopes.any(|scope| !scope.callbacks.waiting.borrow().is_empty())
     }
 
+    /// Returns how long it is until the next picture could be made.
+    pub fn until_frame(&self) -> Duration {
+        let step = 1_000_000_000 / RATE;
+        let passed = clock::since(self.started).as_nanos() as u64;
+        Duration::from_nanos(step - passed % step)
+    }
+
     /// Makes sure that there is a next picture.
     pub fn want_frame(&self) {
         if self.is_frame_due.replace(true) {
             return;
         }
-        let step = 1_000_000_000 / RATE;
-        let passed = clock::since(self.started).as_nanos() as u64;
-        let wait = Duration::from_nanos(step - passed % step);
-        self.queue_timer(wait, crate::task::FRAME, Vec::new(), |web, _| {
-            web.is_frame_due.set(false);
-            web.run_frame();
-        });
+        self.queue_timer(
+            self.until_frame(),
+            crate::task::FRAME,
+            Vec::new(),
+            |web, _| {
+                web.is_frame_due.set(false);
+                web.run_frame();
+            },
+        );
     }
 
     /// Does what happens before each picture.

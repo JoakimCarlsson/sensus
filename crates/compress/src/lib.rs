@@ -12,7 +12,7 @@ mod zstd;
 pub use brotli::decompress as brotli;
 pub use checksum::{adler32, crc32};
 pub use deflate::{Packer, deflate, zlib};
-pub use gzip::{gunzip, gzip, unzlib};
+pub use gzip::{gunzip, gzip, unzlib, unzlib_some};
 pub use huffman::{codes as prefix_codes, lengths as prefix_lengths};
 pub use inflate::inflate;
 pub use zstd::decompress as zstd;

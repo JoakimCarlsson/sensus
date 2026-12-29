@@ -252,6 +252,16 @@ impl Web {
     ///
     /// Fails if it can never be drawn.
     pub fn drawable(&self, value: Value) -> Result<Option<Drawable>> {
+        self.drawable_as(value, true)
+    }
+
+    /// Returns the pixels of what programs may draw, turned as its style says if
+    /// that counts.
+    ///
+    /// # Errors
+    ///
+    /// Fails if it can never be drawn.
+    fn drawable_as(&self, value: Value, is_styled: bool) -> Result<Option<Drawable>> {
         let fail = |message: &str| Err(self.fail_dom("InvalidStateError", message));
         let Some(object) = value.as_object() else {
             return Ok(None);
@@ -294,8 +304,17 @@ impl Web {
             return Ok(self.drawable_video(node));
         }
         let shown = with_picture(node, |shown| {
-            let loaded = shown.loaded.clone();
-            (shown.progress, loaded, shown.size())
+            let loaded = shown.loaded.clone().map(|own| match is_styled {
+                true => own.styled(|| self.style_of(node)),
+                false => own,
+            });
+            let natural = loaded.as_ref().and_then(|own| shown.natural_of(own));
+            let turned = natural.and_then(|own| own.width.zip(own.height));
+            let size = match loaded.as_ref().is_some_and(|own| own.vector.is_none()) {
+                true => turned,
+                false => shown.size(),
+            };
+            (shown.progress, loaded, size)
         });
         let Some((progress, loaded, size)) = shown else {
             return Ok(None);
@@ -312,7 +331,7 @@ impl Web {
         if let Some(document) = loaded.vector {
             let side = |side: f64| side.round().clamp(1.0, 16384.0) as u32;
             return Ok(Some(Drawable {
-                surface: self.draw_vector(document, size, (side(size.0), side(size.1))),
+                surface: self.draw_still(document, size, (side(size.0), side(size.1))),
                 size,
                 is_clean: loaded.is_clean,
             }));
@@ -591,7 +610,7 @@ fn create_bitmap(web: &Web, _: Obj, args: &[Value]) -> Result {
         );
         return Ok(promise.into());
     }
-    let Some(found) = web.drawable(args[0])? else {
+    let Some(found) = web.drawable_as(args[0], false)? else {
         let message = "The provided element has not loaded data yet.";
         return Err(web.fail_dom("InvalidStateError", message));
     };

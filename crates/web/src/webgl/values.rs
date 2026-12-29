@@ -399,7 +399,7 @@ impl Pixels {
             .and_then(|own| own.width.zip(own.height))
             .unwrap_or(size);
         let side = |side: f64| side.round().clamp(1.0, 8192.0) as u32;
-        let surface = web.draw_vector(document, own, (side(size.0), side(size.1)));
+        let surface = web.draw_still(document, own, (side(size.0), side(size.1)));
         Some(Pixels {
             width: surface.width,
             height: surface.height,

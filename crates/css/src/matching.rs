@@ -45,6 +45,12 @@ pub trait Environment {
         text.trim().to_owned()
     }
 
+    /// Returns the `width` and `height` attributes of the `source` element an
+    /// image shows a picture of, if that has one of them.
+    fn source_sides(&self, _node: NodeRef) -> Option<[Option<String>; 2]> {
+        None
+    }
+
     /// Returns the slot that shows a node.
     fn slot(&self, _node: NodeRef) -> Option<NodeRef> {
         None

@@ -13,6 +13,7 @@ use layout::shape::{self, Corners, border_box};
 use layout::tree::{Natural, flag};
 use paint::{Area, Blend, Filter, Matrix, Outline, Paint, Projection, Rect, Rule, Smoothing};
 use paint::{Source, Surface, Tile};
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// The most tiles that are painted one by one.
@@ -95,6 +96,8 @@ impl Boxes {
 pub(crate) enum Image<'v> {
     /// Pixels.
     Pixels(Arc<Surface>, Natural),
+    /// The pixels of the picture at an address, which nobody asked for yet.
+    File(&'v str, Natural),
     /// A document made of shapes.
     Vector(NodeRef, Natural),
     /// A gradient.
@@ -107,7 +110,9 @@ impl Image<'_> {
     /// Returns the size it has by itself.
     fn natural(&self) -> Natural {
         match self {
-            Image::Pixels(_, natural) | Image::Vector(_, natural) => *natural,
+            Image::Pixels(_, natural) | Image::File(_, natural) | Image::Vector(_, natural) => {
+                *natural
+            }
             _ => Natural::default(),
         }
     }
@@ -688,10 +693,9 @@ impl<'a> Painter<'a> {
 
     /// Returns the picture a value stands for.
     pub(crate) fn image(&self, spot: u32, value: &'a Value) -> Option<Image<'a>> {
-        let node = self.view.tree[self.spot(spot).fragment.id].node;
         let style = self.style(spot);
         match value {
-            Value::Url(address) => self.pixels(node, &address.full),
+            Value::Url(address) => self.pixels(&address.full, style),
             Value::Function(function) if gradient::is_gradient(function) => {
                 Some(Image::Gradient(function))
             }
@@ -704,24 +708,24 @@ impl<'a> Painter<'a> {
                     let color = color::resolve(color, &self.around(style))?;
                     Some(Image::Plain(color.to_rgba().0))
                 }
-                "cross-fade" => {
+                "cross-fade" | "-webkit-cross-fade" => {
                     let mut own = function.items.iter();
                     own.find_map(|item| self.image(spot, item))
                 }
                 _ => None,
             },
-            Value::Text(address) => self.pixels(node, address),
+            Value::Text(address) => self.pixels(address, style),
             _ => None,
         }
     }
 
     /// Returns the picture at an address.
-    fn pixels(&self, node: Option<NodeRef>, address: &str) -> Option<Image<'a>> {
-        let own = self.stage.picture(node, address)?;
-        if let Some(vector) = own.vector {
-            return Some(Image::Vector(vector, own.natural));
-        }
-        Some(Image::Pixels(own.surface?, own.natural))
+    fn pixels(&self, address: &'a str, style: &Rc<Style>) -> Option<Image<'a>> {
+        let own = self.stage.picture(address, style)?;
+        Some(match own.vector {
+            Some(vector) => Image::Vector(vector, own.natural),
+            None => Image::File(address, own.natural),
+        })
     }
 
     /// Returns how pictures of a style are made larger.
@@ -754,6 +758,17 @@ impl<'a> Painter<'a> {
         });
         let source = match image {
             Image::Plain(color) => Source::Color(paint::premultiply(*color)),
+            Image::File(address, natural) => {
+                let is_seen = self.reaches(&tile.shared(rect), matrix);
+                let surface = is_seen
+                    .then(|| self.stage.pixels(address, self.style(spot)))
+                    .flatten();
+                let Some(surface) = surface else {
+                    return;
+                };
+                let own = Image::Pixels(surface, *natural);
+                return self.picture(spot, &own, tile, (outline, rect), matrix, blend);
+            }
             Image::Vector(document, natural) => {
                 let size = (f64::from(tile.width), f64::from(tile.height));
                 let Some(surface) = self.vector(*document, size) else {
@@ -839,12 +854,22 @@ impl<'a> Painter<'a> {
         }
         let made;
         let mut image = image;
-        if let Image::Vector(document, natural) = image {
-            let Some(surface) = self.vector(*document, (width, height)) else {
-                return;
-            };
-            made = Image::Pixels(surface, *natural);
+        let own = match image {
+            _ if !self.reaches(rect, matrix) => return,
+            Image::Vector(document, natural) => self
+                .vector(*document, (width, height))
+                .map(|surface| Image::Pixels(surface, *natural)),
+            Image::File(address, natural) => {
+                let surface = self.stage.pixels(address, self.style(spot));
+                surface.map(|surface| Image::Pixels(surface, *natural))
+            }
+            _ => None,
+        };
+        if let Some(own) = own {
+            made = own;
             image = &made;
+        } else if matches!(image, Image::Vector(..) | Image::File(..)) {
+            return;
         }
         let across = Row::new(
             area.x.into(),

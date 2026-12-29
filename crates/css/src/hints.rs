@@ -13,7 +13,7 @@ use std::rc::Rc;
 /// Returns the declarations that the attributes of an element stand for.
 pub fn of(node: NodeRef, environment: &dyn Environment) -> Option<Rc<LazyBlock>> {
     let element = node.as_element()?;
-    let is_cell = matches!(element.local, name::td | name::th);
+    let is_cell = matches!(element.local, name::td | name::th | name::img);
     if element.attributes().is_empty() && !is_cell && element.local != name::a {
         return None;
     }
@@ -21,6 +21,7 @@ pub fn of(node: NodeRef, environment: &dyn Environment) -> Option<Rc<LazyBlock>>
         node,
         environment,
         element,
+        sides: None,
         block: Block::default(),
     };
     match element.namespace {
@@ -40,6 +41,8 @@ struct Hints<'a> {
     environment: &'a dyn Environment,
     /// What it is.
     element: &'a Element,
+    /// The width and height that count instead of its own attributes.
+    sides: Option<[Option<String>; 2]>,
     /// What was found.
     block: Block,
 }
@@ -156,6 +159,9 @@ impl Hints<'_> {
 
     /// Returns an attribute.
     fn get(&self, name: &str) -> Option<String> {
+        if let (Some([width, height]), "width" | "height") = (&self.sides, name) {
+            return if name == "width" { width } else { height }.clone();
+        }
         self.element
             .attribute(Atom::new(name))
             .map(|value| value.to_string())
@@ -635,7 +641,11 @@ impl Hints<'_> {
                 "bottom" => self.set(Property::CAPTION_SIDE, Word::BOTTOM),
                 _ => self.align(),
             },
-            "img" | "video" => self.embedded(true),
+            "img" => {
+                self.sides = self.environment.source_sides(self.node);
+                self.embedded(true);
+            }
+            "video" => self.embedded(true),
             "canvas" => self.ratio(),
             "embed" | "iframe" | "object" => self.embedded(false),
             "frameset" => self.frames(),

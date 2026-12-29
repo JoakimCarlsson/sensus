@@ -436,6 +436,8 @@ pub struct Web {
     pub authenticators: RefCell<Vec<crate::passkeys::Authenticator>>,
     /// Is told what happens.
     pub watcher: RefCell<Option<Rc<dyn Watcher>>>,
+    /// The pictures that move.
+    pub plays: crate::play::Plays,
     /// What instances of WebAssembly share, once there are any.
     pub instances: crate::wasm::Place,
 }
@@ -498,6 +500,7 @@ impl Web {
             spot: Cell::default(),
             authenticators: RefCell::default(),
             watcher: RefCell::default(),
+            plays: crate::play::Plays::default(),
             instances: crate::wasm::Place::new(),
         });
         let this: *const Web = &*web;

@@ -1,11 +1,11 @@
 //! Pictures, drawings and controls.
 
 use crate::painter::Painter;
-use css::{Property, Word};
+use css::{Property, Value, Word};
 use layout::fragment::{Extra, Shape};
 use layout::shape;
 use layout::tree::{Control, Kind, flag};
-use paint::{Cap, Join, Smoothing, Stroke, Tile};
+use paint::{Blend, Cap, Join, Smoothing, Stroke, Tile};
 use paint::{Matrix, Outline, Paint, Point, Projection, Rect, Rule, Segment, Source};
 
 /// The color of controls that are on.
@@ -29,6 +29,13 @@ fn whole(place: &Rect, part: &Rect) -> Rect {
     )
 }
 
+/// Returns the outline of a rectangle.
+fn rect_outline(rect: &Rect) -> Outline {
+    let mut outline = Outline::default();
+    paint::add_rect(&mut outline, rect);
+    outline
+}
+
 impl Painter<'_> {
     /// Paints what is in a spot that is no box: text, a picture or a control.
     pub(crate) fn content(&mut self, spot: u32) {
@@ -49,7 +56,7 @@ impl Painter<'_> {
     fn replaced(&mut self, spot: u32) {
         let fragment = &self.spot(spot).fragment;
         let own = &self.view.tree[fragment.id];
-        let (Some(matrix), Some(node)) = (self.matrix(spot), own.node) else {
+        let Some(matrix) = self.matrix(spot) else {
             return;
         };
         let content = fragment.content_box().to_rect();
@@ -62,6 +69,14 @@ impl Painter<'_> {
         }
         let (content, place) = (self.snap(&content, &matrix), self.snap(&place, &matrix));
         let style = self.style(spot);
+        let generated = style.get(Property::CONTENT);
+        let Some(node) = own.node.filter(|_| !matches!(generated, Value::Url(_))) else {
+            if let Some(image) = self.image(spot, generated) {
+                let to = (&rect_outline(&content), &content);
+                self.picture(spot, &image, &place, to, &matrix, Blend::Over);
+            }
+            return;
+        };
         if matches!(own.kind, Kind::Shapes(_)) {
             let size = (f64::from(content.width), f64::from(content.height));
             let moved = matrix.after(&Matrix {
@@ -85,6 +100,9 @@ impl Painter<'_> {
         } else {
             place.shared(&content)
         };
+        if !self.reaches(&seen, &matrix) {
+            return;
+        }
         let most = part.map_or(f32::MAX, |_| MOST_PIXELS);
         let across = (place.width * matrix.xx.hypot(matrix.yx)).min(most);
         let down = (place.height * matrix.xy.hypot(matrix.yy)).min(most);

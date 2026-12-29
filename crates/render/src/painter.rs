@@ -329,6 +329,12 @@ impl<'a> Painter<'a> {
         clip.area.shared(&layer.surface.area())
     }
 
+    /// Reports whether anything in a rectangle can be seen.
+    pub fn reaches(&self, rect: &Rect, matrix: &Matrix) -> bool {
+        let area = Area::around(&rect.mapped(matrix));
+        !area.shared(&self.clip_area()).is_empty()
+    }
+
     /// Moves the sides of a rectangle to whole pixels, if they are straight.
     pub fn snap(&self, rect: &Rect, matrix: &Matrix) -> Rect {
         if matrix.xy != 0.0 || matrix.yx != 0.0 || matrix.xx <= 0.0 || matrix.yy <= 0.0 {
