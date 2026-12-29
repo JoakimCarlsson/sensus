@@ -554,12 +554,16 @@ impl<'a> Painter<'a> {
         );
         let surface = match &image {
             Image::Pixels(surface, _) => surface.clone(),
+            Image::File(address, _) => match self.stage.pixels(address, style) {
+                Some(surface) => surface,
+                None => return false,
+            },
             Image::Vector(document, natural) => {
                 let size = (
                     natural.width.unwrap_or(f64::from(area.width)),
                     natural.height.unwrap_or(f64::from(area.height)),
                 );
-                match self.vector(*document, size) {
+                match self.vector(*document, size, self.style(spot)) {
                     Some(surface) => surface,
                     None => return true,
                 }
@@ -585,7 +589,7 @@ impl<'a> Painter<'a> {
         };
         let (width, height) = (surface.width as f32, surface.height as f32);
         let by = match &image {
-            Image::Pixels(_, natural) | Image::Vector(_, natural) => {
+            Image::Pixels(_, natural) | Image::File(_, natural) | Image::Vector(_, natural) => {
                 let own = natural.width.unwrap_or(f64::from(width)) as f32;
                 if own > 0.0 { width / own } else { 1.0 }
             }

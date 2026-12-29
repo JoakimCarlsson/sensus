@@ -239,7 +239,7 @@ pub fn new_event(
     let given = web.object_with(fields);
     let members = match dictionary_of(interface) {
         Some(number) if !fields.is_empty() || interface != EVENT => web
-            .convert_dictionary(number, given.into(), "event")
+            .convert_dictionary(number, given.into())
             .unwrap_or_else(|_| {
                 web.take_exception();
                 given.into()
@@ -282,6 +282,19 @@ fn construct(web: &Web, proto: Obj, args: &[Value]) -> Result {
     ] {
         if web.flag(fields, name) {
             flags |= flag;
+        }
+    }
+    if ["ToggleEvent", "CommandEvent"]
+        .iter()
+        .any(|name| interface == Interface::named(name))
+    {
+        let source = web.field(fields, "source");
+        let is_element = web
+            .as_node(source)
+            .is_some_and(|node| node.as_element().is_some());
+        if !source.is_nullish() && !is_element {
+            let message = "The source is not an Element.";
+            return Err(web.fail(js::vm::ErrorKind::Type, message));
         }
     }
     let kind = web.to_key(args[0])?;
@@ -472,6 +485,17 @@ pub fn forget_listeners(object: Obj) {
     }
 }
 
+/// Hands all listeners of one object to another.
+pub fn move_listeners(from: Obj, to: Obj) {
+    let (Some(from), Some(to)) = (head(&from), head(&to)) else {
+        return;
+    };
+    if from.listeners().is_some() {
+        let moved = std::mem::take(&mut from.extras_mut().listeners);
+        to.extras_mut().listeners.extend(moved);
+    }
+}
+
 /// Hands the handlers in attributes of a `body` to its window.
 pub fn note_body(web: &Web, node: NodeRef) {
     let has_any = node.as_element().is_some_and(|element| {
@@ -554,6 +578,9 @@ fn compile_handler(web: &Web, owner: Obj, listener: &Listener) -> Value {
     let Some(node) = web.as_node(owner.into()) else {
         return Value::NULL;
     };
+    if !web.device.get().has_scripts {
+        return Value::NULL;
+    }
     let name = format!("on{}", listener.kind.display());
     let source = node.as_element().and_then(|element| {
         let value = element.attribute(Atom::new(&name))?;
@@ -762,9 +789,8 @@ fn find_path(web: &Web, target: Target, data: &EventData) -> Vec<Stop> {
     let Some(first) = target.node() else {
         return path;
     };
-    let mut current = target;
+    let mut tree = node::root(first);
     let mut place = target;
-    let mut from_slot = false;
     while let Target::Node(node) = place {
         let Some(next) = next_place(web, node, data, first) else {
             break;
@@ -778,12 +804,8 @@ fn find_path(web: &Web, target: Target, data: &EventData) -> Vec<Stop> {
             is_closed_slot = is_closed(Target::Node(node::root(slot)));
         }
         seen = retarget_related(web, related, next);
-        let is_inside = match (next, current) {
-            (Target::Object(_), _) | (_, Target::Object(_)) => true,
-            (Target::Node(next), Target::Node(current)) => {
-                !web.has_shadows.get() || node::contains_with_shadows(node::root(current), next)
-            }
-        };
+        let leaves_tree = node.as_shadow().is_some() && node == tree;
+        let is_inside = !leaves_tree || next.node().is_none();
         let stop = |target| Stop {
             place: next,
             target,
@@ -796,13 +818,11 @@ fn find_path(web: &Web, target: Target, data: &EventData) -> Vec<Stop> {
         } else if Some(next) == seen {
             break;
         } else {
-            current = next;
+            tree = next.node().map_or(tree, node::root);
             path.push(stop(Some(next)));
         }
-        from_slot = is_assigned;
         place = next;
     }
-    let _ = from_slot;
     path
 }
 
@@ -1016,6 +1036,10 @@ fn call_listener(web: &Web, object: Obj, owner: Obj, listener: &Listener, place:
         return;
     };
     let realm = web.realm_of(function).unwrap_or_else(|_| web.realm());
+    let is_main = crate::watch::main_of(realm.global) == realm.global;
+    if is_main && !web.device.get().has_scripts {
+        return;
+    }
     let scope = web.scope_of(realm.global);
     let in_shadow = place
         .node()
@@ -1298,8 +1322,23 @@ pub const CLASSES: &[Class] = &[
          DeviceOrientationEvent TextEvent NavigateEvent NavigationCurrentEntryChangeEvent \
          ContentVisibilityAutoStateChangeEvent PictureInPictureEvent MediaStreamTrackEvent \
          WebGLContextEvent SnapEvent ExtendableEvent InstallEvent FetchEvent \
-         ExtendableMessageEvent",
+         ExtendableMessageEvent AudioProcessingEvent OfflineAudioCompletionEvent",
         &[call(NEW, construct)],
+    ),
+    (
+        "ToggleEvent CommandEvent",
+        &[call("source", |web, this, _| {
+            let data = event(&this);
+            let source = web.as_node(web.field(data.fields.get(), "source"));
+            let Some(source) = source else {
+                return Ok(Value::NULL);
+            };
+            let seen_from = data
+                .current
+                .get()
+                .unwrap_or_else(|| Target::Node(web.document()));
+            Ok(retarget(web, Target::Node(source), seen_from).value(web))
+        })],
     ),
     (
         "Event",
@@ -1503,6 +1542,16 @@ pub const CLASSES: &[Class] = &[
         "HashChangeEvent",
         &[call("initHashChangeEvent", |web, this, args| {
             init(web, this, args, &["oldURL", "newURL"])
+        })],
+    ),
+    (
+        "NavigateEvent",
+        &[call("intercept", |web, this, args| {
+            if let Some(head) = head(&this) {
+                let handler = web.field(args[0], "handler");
+                head.keep("intercept", handler);
+            }
+            Ok(Value::UNDEFINED)
         })],
     ),
 ];

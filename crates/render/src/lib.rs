@@ -13,21 +13,35 @@ pub mod svg;
 mod text;
 pub mod trace;
 
+use css::Property;
+use css::style::Style;
 use dom::NodeRef;
 use layout::View;
 use layout::tree::Page;
-use paint::{Matrix, Surface};
+use paint::{Matrix, Paint, Rect, Surface};
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// What painting asks about a page.
 pub trait Stage: Page {
     /// Returns what an element such as a picture, drawing or frame shows.
-    /// `size` is how many pixels it takes.
-    fn shown(&self, node: NodeRef, size: (u32, u32)) -> Option<Arc<Surface>>;
+    /// `size` is how many pixels it takes. If `is_smooth` is set, it may have
+    /// fewer pixels than it could, but not fewer than that.
+    fn shown(&self, node: NodeRef, size: (u32, u32), is_smooth: bool) -> Option<Arc<Surface>>;
+
+    /// Returns the pixels of the picture at an address a style or a drawing
+    /// names, as they are shown now. That is asked only where they are seen.
+    fn pixels(&self, address: &str, style: &Rc<Style>) -> Option<Arc<Surface>>;
 
     /// Draws a document made of shapes with a size in pixels of the page, onto
-    /// some number of pixels.
-    fn drawn(&self, document: NodeRef, size: (f64, f64), pixels: (u32, u32)) -> Arc<Surface>;
+    /// some number of pixels. `is_dark` says whether what shows it is dark.
+    fn drawn(
+        &self,
+        document: NodeRef,
+        size: (f64, f64),
+        pixels: (u32, u32),
+        is_dark: bool,
+    ) -> Arc<Surface>;
 
     /// Returns the whole address for one that is written in an element.
     fn address(&self, near: NodeRef, address: &str) -> Option<String>;
@@ -64,6 +78,9 @@ pub fn draw(stage: &dyn Stage, root: NodeRef, size: (f64, f64), pixels: (u32, u3
         yy: (f64::from(pixels.1) / size.1.max(1e-6)) as f32,
         ..Matrix::IDENTITY
     };
+    let ground = stage.style(root).rgba(Property::BACKGROUND_COLOR).0;
+    let whole = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
+    painter.fill_rect(&whole, &matrix, &Paint::color(ground));
     painter.drawing(root, size, &matrix);
     painter.end()
 }

@@ -1,7 +1,7 @@
 //! Modules: loading their graph, linking and evaluating them.
 
 use super::namespace::{Export, NamespaceData};
-use super::{Args, ErrorKind, Resume, Vm};
+use super::{Args, ErrorKind, Proto, Resume, Vm};
 use crate::builtins::promise::{Capability, PromiseState, Reaction};
 use crate::code::{Env, Script, Surroundings};
 use crate::compiler::{Goal, compile_program};
@@ -21,6 +21,23 @@ use std::rc::Rc;
 
 /// What the program around the engine does for modules.
 pub trait Host {
+    /// Returns the source an object vouches for, which `eval` and the
+    /// constructors of functions use in place of the object.
+    fn code_of(&self, _vm: &Vm, _value: Value) -> Option<Value> {
+        None
+    }
+
+    /// Decides whether text given to `eval` or a constructor of functions may
+    /// become a program. `is_trusted` says that all of it came from objects
+    /// [`Host::code_of`] knows, and `sink` is `eval` or `Function`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when it may not.
+    fn check_compile(&self, _vm: &Vm, _text: Value, _is_trusted: bool, _sink: &str) -> Result<()> {
+        Ok(())
+    }
+
     /// Finds the module a script asks for and calls [`Vm::finish_load`] with
     /// the ticket, now or later.
     fn load(
@@ -199,6 +216,9 @@ pub struct Loading {
     is_active: Cell<bool>,
     /// Number of modules still missing.
     pending: Cell<u32>,
+    /// Why one of them cannot run. Those that cannot be had at all matter
+    /// more, so this one waits for the others.
+    failure: Cell<Option<Value>>,
     /// Modules that were seen.
     visited: RefCell<Vec<Gc<Module>>>,
 }
@@ -207,6 +227,7 @@ unsafe impl Trace for Loading {
     fn trace(&self, marker: &mut Marker) {
         self.promise.trace(marker);
         self.visited.borrow().trace(marker);
+        self.failure.trace(marker);
     }
 }
 
@@ -655,6 +676,11 @@ impl Vm {
                         module.requests[request].module.set(Some(found));
                         self.load_graph(loading, found);
                     }
+                    Err(error) if self.is_syntax_error(error) => {
+                        let first = loading.failure.get().unwrap_or(error);
+                        loading.failure.set(Some(first));
+                        self.count_loaded(loading);
+                    }
                     Err(error) => {
                         loading.is_active.set(false);
                         self.reject_promise(loading.promise, error);
@@ -779,6 +805,7 @@ impl Vm {
             promise,
             is_active: Cell::new(true),
             pending: Cell::new(1),
+            failure: Cell::new(None),
             visited: RefCell::default(),
         });
         self.load_graph(loading, module);
@@ -805,11 +832,26 @@ impl Vm {
                 }
             }
         }
+        self.count_loaded(loading);
+    }
+
+    /// Reports whether a value is an error of a source that is not valid.
+    fn is_syntax_error(&self, error: Value) -> bool {
+        let proto = error.as_object().and_then(|error| error.proto());
+        proto == Some(self.proto(Proto::SyntaxError))
+    }
+
+    /// Counts a module of a graph that needs nothing more, and settles the
+    /// promise after the last one.
+    fn count_loaded(&self, loading: Gc<Loading>) {
         loading.pending.set(loading.pending.get() - 1);
         if loading.pending.get() > 0 {
             return;
         }
         loading.is_active.set(false);
+        if let Some(error) = loading.failure.get() {
+            return self.reject_promise(loading.promise, error);
+        }
         for module in &*loading.visited.borrow() {
             if module.status.get() == Status::New {
                 module.status.set(Status::Unlinked);

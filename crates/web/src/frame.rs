@@ -56,18 +56,27 @@ impl Web {
         scopes.any(|scope| !scope.callbacks.waiting.borrow().is_empty())
     }
 
+    /// Returns how long it is until the next picture could be made.
+    pub fn until_frame(&self) -> Duration {
+        let step = 1_000_000_000 / RATE;
+        let passed = clock::since(self.started).as_nanos() as u64;
+        Duration::from_nanos(step - passed % step)
+    }
+
     /// Makes sure that there is a next picture.
     pub fn want_frame(&self) {
         if self.is_frame_due.replace(true) {
             return;
         }
-        let step = 1_000_000_000 / RATE;
-        let passed = clock::since(self.started).as_nanos() as u64;
-        let wait = Duration::from_nanos(step - passed % step);
-        self.queue_timer(wait, crate::task::FRAME, Vec::new(), |web, _| {
-            web.is_frame_due.set(false);
-            web.run_frame();
-        });
+        self.queue_timer(
+            self.until_frame(),
+            crate::task::FRAME,
+            Vec::new(),
+            |web, _| {
+                web.is_frame_due.set(false);
+                web.run_frame();
+            },
+        );
     }
 
     /// Does what happens before each picture.
@@ -80,10 +89,16 @@ impl Web {
             if scope.window.is_some() {
                 self.enter(scope.realm(), || {
                     self.tell_scrolls(scope.document());
+                    if crate::document::info(scope.document())
+                        .is_some_and(|info| info.ready.get() == crate::document::Ready::Complete)
+                    {
+                        crate::timing::note_paint(self);
+                    }
                     Ok(())
                 });
                 self.tell_queries(global);
                 self.run_motion(scope.document());
+                self.tell_videos(scope.document());
             }
             let calls = &scope.callbacks;
             let waiting = std::mem::take(&mut *calls.waiting.borrow_mut());
@@ -100,16 +115,23 @@ impl Web {
                     }
                     running.remove(0).1
                 };
-                self.enter(scope.realm(), || {
+                let own = next.as_object().and_then(|it| self.realm_of(it).ok());
+                self.enter(own.unwrap_or_else(|| scope.realm()), || {
                     self.call_object(next, "", Value::UNDEFINED, &[now.into()])
                 });
             }
             if scope.window.is_some() {
+                self.enter(scope.realm(), || {
+                    self.run_transitions(scope.document());
+                    Ok(())
+                });
                 self.flush_motion(scope.document());
                 self.plan_motion(scope.document());
             }
         }
+        self.follow_processors();
         self.tell_sights();
+        self.present_drawings();
     }
 }
 

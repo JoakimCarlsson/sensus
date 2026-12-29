@@ -3,7 +3,7 @@
 
 use crate::http1::parse_head;
 use crate::tls::Session;
-use crate::{Error, Proxy, TlsInfo};
+use crate::{Error, Head, KeyHash, Proxy, TlsInfo};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -19,9 +19,11 @@ pub(crate) enum Step {
         http2: bool,
         /// Whether to accept any certificate.
         insecure: bool,
+        /// The hashes of public keys whose certificates are accepted.
+        keys: Arc<[KeyHash]>,
     },
     /// Ask an HTTP proxy for a tunnel to `host:port`.
-    Tunnel(String, Arc<Proxy>),
+    Tunnel(String, Arc<Proxy>, Option<String>),
     /// Offer a SOCKS5 proxy ways to sign in.
     SocksHello(Arc<Proxy>),
     /// Sign in at a SOCKS5 proxy.
@@ -46,6 +48,8 @@ pub(crate) struct Wire {
     begun: bool,
     /// Whether the other side will send nothing more.
     pub(crate) ended: bool,
+    /// The answer of a proxy that wants to know who asks for a tunnel.
+    pub(crate) challenge: Option<Box<Head>>,
 }
 
 impl Wire {
@@ -59,6 +63,7 @@ impl Wire {
             steps: steps.into(),
             begun: false,
             ended: false,
+            challenge: None,
         }
     }
 
@@ -185,14 +190,16 @@ impl Wire {
                 host,
                 http2,
                 insecure,
+                keys,
             } => {
-                self.sessions.push(Session::new(host, *insecure, *http2)?);
+                let session = Session::new(host, *insecure, *http2, keys)?;
+                self.sessions.push(session);
             }
-            Step::Tunnel(target, proxy) => {
+            Step::Tunnel(target, proxy, login) => {
                 bytes.extend_from_slice(
                     format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n").as_bytes(),
                 );
-                if let Some(value) = proxy.authorization() {
+                if let Some(value) = login.clone().or_else(|| proxy.authorization()) {
                     bytes.extend_from_slice(format!("Proxy-Authorization: {value}\r\n").as_bytes());
                 }
                 bytes.extend_from_slice(b"\r\n");
@@ -248,6 +255,10 @@ impl Wire {
                     return Ok(false);
                 };
                 let head = parse_head(&self.input[..end + 4])?;
+                if head.status == 407 {
+                    self.challenge = Some(Box::new(head));
+                    return refused("status 407");
+                }
                 if !(200..300).contains(&head.status) {
                     return refused(&format!("status {}", head.status));
                 }

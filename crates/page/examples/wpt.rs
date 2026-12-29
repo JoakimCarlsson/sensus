@@ -1,10 +1,12 @@
 //! Runs tests of the web platform against the server of the suite, which must
 //! run already: `wpt serve --config <file>`.
 //!
-//! Usage: `wpt <suite> [filter]...`. Results go to `build/wpt.txt`, one test
-//! to a line. With `--one <path>` a single test runs in this process and prints
-//! what it reports. With `PICTURES` in the environment pages are compared with
-//! those they should look like instead.
+//! Usage: `wpt <suite> [filter]...`. A filter is a folder, a test or a file
+//! `x.list` with a test to a line, as `tools/wpt.mjs` writes them. Results go to
+//! `build/wpt.txt`, one test to a line. With `--one <path>` a single test runs in
+//! this process and prints what it reports. With `PICTURES` in the environment
+//! pages are compared with those they should look like instead; one that names
+//! none has only to be shown.
 
 use dom::{NodeRef, Tree};
 use page::{Page, Settings};
@@ -30,6 +32,7 @@ const HTTP2_HOST: &str = "https://web-platform.test:9000";
 /// Replaces the script that shows results.
 const REPORT: &str = "
 setup({ output: false });
+add_result_callback(function (test) { console.log('TRACE ' + test.status + ' ' + test.name); });
 add_completion_callback(function (tests, status) {
     var bad = tests.filter(function (test) { return test.status !== 0; });
     console.log('WPT ' + status.status + ' ' + (tests.length - bad.length) + ' ' + tests.length
@@ -51,7 +54,10 @@ fn settings(is_done: Arc<AtomicBool>) -> Settings {
     ];
     let hosts = names.map(|name| (name.to_owned(), local)).to_vec();
     Settings {
-        config: net::Config { hosts },
+        config: net::Config {
+            hosts,
+            ..net::Config::default()
+        },
         user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36".to_owned(),
         language: "en-US,en;q=0.9".to_owned(),
         headers: Vec::new(),
@@ -62,7 +68,7 @@ fn settings(is_done: Arc<AtomicBool>) -> Settings {
         console: Arc::new(move |_, text| {
             if text == "END" {
                 is_done.store(true, Ordering::Relaxed);
-            } else {
+            } else if !text.starts_with("TRACE ") || std::env::var_os("WPT_TRACE").is_some() {
                 println!("{text}");
             }
         }),
@@ -77,12 +83,46 @@ fn settings(is_done: Arc<AtomicBool>) -> Settings {
     }
 }
 
+/// Returns how long a test may take: the suite marks those that need much
+/// longer than others.
+fn limit() -> Duration {
+    if std::env::var_os("WPT_LONG").is_some() {
+        LIMIT * 6
+    } else {
+        LIMIT
+    }
+}
+
+/// Reports whether a test below a folder says that it takes long.
+fn is_long(root: &Path, test: &str) -> bool {
+    let file = test
+        .split('?')
+        .next()
+        .unwrap_or(test)
+        .trim_start_matches('/');
+    let is_made = file.ends_with(".any.html") || file.ends_with(".window.html");
+    let file = match file.strip_suffix(".html").filter(|_| is_made) {
+        Some(start) => format!("{start}.js"),
+        None => file.to_owned(),
+    };
+    let source = std::fs::read(root.join(file)).unwrap_or_default();
+    let source = String::from_utf8_lossy(&source);
+    [
+        "name=\"timeout\" content=\"long\"",
+        "name=timeout content=long",
+        "META: timeout=long",
+    ]
+    .iter()
+    .any(|mark| source.contains(mark))
+}
+
 /// Runs one test in this process.
 fn run_one(path: &str) {
     let is_done = Arc::new(AtomicBool::new(false));
     let page = Page::new(settings(is_done.clone()));
+    web::audio::IS_FREE.store(true, Ordering::Relaxed);
     page.navigate(address(path));
-    page.run(LIMIT, |_| is_done.load(Ordering::Relaxed));
+    page.run(limit(), |_| is_done.load(Ordering::Relaxed));
     let _ = std::io::stdout().flush();
     std::process::exit(0);
 }
@@ -109,6 +149,11 @@ fn has_class(node: NodeRef, wanted: &str) -> bool {
     let element = node.as_element();
     let classes = element.and_then(|own| own.attribute(dom::name::class));
     classes.is_some_and(|own| own.split_ascii_whitespace().any(|own| own == wanted))
+}
+
+/// Reports whether a test only asks that nothing breaks, which its name says.
+fn is_crash_test(path: &str) -> bool {
+    path.contains("-crash.") || path.contains("/crashtests/")
 }
 
 /// Shows a page and takes a picture of it once it says it is ready. Returns
@@ -144,7 +189,12 @@ fn picture(url: Url) -> Option<(Surface, Vec<Reference>)> {
         Some(())
     };
     page.run(LIMIT, |_| is_there().is_some());
-    let root = web::document::root_element(is_there()?)?;
+    let shown = if is_crash_test(&url.path()) {
+        is_there().or_else(document)
+    } else {
+        is_there()
+    };
+    let root = web::document::root_element(shown?);
     let is_waiting = || {
         document()
             .and_then(web::document::root_element)
@@ -155,7 +205,9 @@ fn picture(url: Url) -> Option<(Surface, Vec<Reference>)> {
         let window = page.web.main_window()?;
         let scope = page.web.scope_of(window)?;
         page.web.enter(scope.realm(), || {
-            web::event::fire_at(&page.web, root, "TestRendered", web::event::flag::BUBBLES);
+            if let Some(root) = root {
+                web::event::fire_at(&page.web, root, "TestRendered", web::event::flag::BUBBLES);
+            }
             Ok(())
         });
         page.run(LIMIT, |_| !is_waiting());
@@ -247,6 +299,10 @@ fn run_picture(path: &str) {
         return finish("WPT 1 0 1 no picture".to_owned());
     };
     keep(&own, "own.png");
+    let is_known = !references.is_empty() || is_crash_test(path);
+    if !is_known {
+        return finish("WPT 1 0 1 no references".to_owned());
+    }
     let mut is_good = !references.iter().any(|reference| reference.is_match);
     let mut why = String::new();
     for (number, reference) in references.iter().enumerate() {
@@ -376,14 +432,19 @@ fn collect(root: &Path, folder: &Path, tests: &mut Vec<String>) {
     }
 }
 
-/// Runs a test in a process of its own. Returns its line of the result.
-fn run_apart(test: &str) -> (bool, String) {
+/// Runs a test in a process of its own, which has more time if it is long.
+/// Returns its line of the result.
+fn run_apart(test: &str, is_long: bool) -> (bool, String) {
     let program = std::env::current_exe().expect("the program has a path");
-    let child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args([if has_pictures() { "--picture" } else { "--one" }, test])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
+        .stderr(Stdio::piped());
+    if is_long {
+        command.env("WPT_LONG", "1");
+    }
+    let child = command.spawn();
     let Ok(mut child) = child else {
         return (false, format!("ERROR {test}"));
     };
@@ -404,7 +465,11 @@ fn run_apart(test: &str) -> (bool, String) {
         if let Ok(Some(status)) = child.try_wait() {
             break Some(status);
         }
-        let longest = LIMIT * if has_pictures() { 5 } else { 2 };
+        let longest = match (has_pictures(), is_long) {
+            (true, _) => LIMIT * 5,
+            (false, true) => LIMIT * 7,
+            (false, false) => LIMIT * 2,
+        };
         if start.elapsed() > longest {
             let _ = child.kill();
             let _ = child.wait();
@@ -414,7 +479,7 @@ fn run_apart(test: &str) -> (bool, String) {
     };
     let out = reader.join().unwrap_or_default();
     let errors = failed.join().unwrap_or_default();
-    let line = out.lines().find(|line| line.starts_with("WPT "));
+    let line = out.lines().rfind(|line| line.starts_with("WPT "));
     let Some(line) = line else {
         let what = match status {
             None => "HANG",
@@ -472,7 +537,10 @@ fn main() {
     let mut tests = Vec::new();
     for filter in &args[1..] {
         let path = root.join(filter);
-        if path.is_dir() {
+        if filter.ends_with(".list") {
+            let list = std::fs::read_to_string(filter).expect("the list is there");
+            tests.extend(list.lines().map(str::to_owned));
+        } else if path.is_dir() {
             collect(&root, &path, &mut tests);
         } else {
             tests.push(format!("/{filter}"));
@@ -488,7 +556,7 @@ fn main() {
                 loop {
                     let at = next.fetch_add(1, Ordering::Relaxed);
                     let Some(test) = tests.get(at) else { break };
-                    let (is_good, line) = run_apart(test);
+                    let (is_good, line) = run_apart(test, is_long(&root, test));
                     passed.fetch_add(usize::from(is_good), Ordering::Relaxed);
                     lines.lock().expect("nobody panics")[at] = line;
                 }

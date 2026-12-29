@@ -28,7 +28,7 @@ pub(crate) fn write_request(out: &mut Vec<u8>, request: &Request, absolute: bool
     if !request.headers.contains("host") {
         field("Host", &request.url.host_and_port());
     }
-    if !request.upgrade {
+    if !request.upgrade && !request.headers.contains("connection") {
         field("Connection", "keep-alive");
     }
     if needs_length(request) {
@@ -77,6 +77,8 @@ enum State {
 
 /// What a reader found.
 pub(crate) enum Item<'a> {
+    /// A response came that is not the last.
+    Interim,
     /// The headers.
     Head(Box<Head>),
     /// Bytes of the body.
@@ -115,6 +117,18 @@ fn trim(mut text: &[u8]) -> &[u8] {
     text
 }
 
+/// Removes the spaces and tabs around a header value. A carriage return that
+/// ends no line stays, so that what reads the value can refuse it.
+fn unpadded(mut text: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = text {
+        text = rest;
+    }
+    while let [rest @ .., b' ' | b'\t'] = text {
+        text = rest;
+    }
+    text
+}
+
 impl Reader {
     /// Creates a reader for the response to a request with this method.
     pub(crate) fn new(method: &str) -> Self {
@@ -144,7 +158,7 @@ impl Reader {
                     used += length;
                     let head = parse_head(&rest[..length])?;
                     if (100..200).contains(&head.status) && head.status != 101 {
-                        continue;
+                        return Ok((used, Some(Item::Interim)));
                     }
                     self.start_body(&head)?;
                     return Ok((used, Some(Item::Head(Box::new(head)))));
@@ -230,6 +244,11 @@ impl Reader {
             State::Rest
         };
         Ok(())
+    }
+
+    /// Reports whether the headers have not ended yet.
+    pub(crate) fn awaits_head(&self) -> bool {
+        matches!(self.state, State::Head)
     }
 
     /// Reports whether the end of the connection ends the response properly.
@@ -334,7 +353,7 @@ pub(crate) fn parse_head(input: &[u8]) -> Result<Head, Error> {
         };
         let name = trim(&text[..colon]);
         if !name.is_empty() {
-            fields.push((widen(name), widen(trim(&text[colon + 1..]))));
+            fields.push((widen(name), widen(unpadded(&text[colon + 1..]))));
         }
     }
     Ok(Head {

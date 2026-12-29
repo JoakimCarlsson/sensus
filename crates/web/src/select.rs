@@ -179,6 +179,21 @@ fn choose(web: &Web, select: NodeRef, wanted: Option<NodeRef>) {
     select.touch();
 }
 
+/// Follows an option of a list of one choice that got the `selected`
+/// attribute: the others are not chosen anymore.
+pub fn follow_selected(web: &Web, option: NodeRef) {
+    let select = option.ancestors().find(|node| node.is_html(name::select));
+    let Some(select) = select.filter(|node| attribute(*node, name::multiple).is_none()) else {
+        return;
+    };
+    let others = select
+        .descendants()
+        .filter(|node| node.is_html(name::option) && *node != option);
+    for other in others {
+        web.info(other).checked.set(Some(false));
+    }
+}
+
 /// Selects an option or not, and no other if only one can be.
 pub fn set_selected(web: &Web, option: NodeRef, selected: bool) {
     let select = select_of(option);
@@ -358,7 +373,7 @@ pub const CLASSES: &[Class] = &[
             }),
             call("label", |web, this, _| {
                 let node = web.node(this);
-                let label = attribute(node, name::label).filter(|label| !label.is_empty());
+                let label = attribute(node, name::label);
                 Ok(web.text(&label.unwrap_or_else(|| option_text(node))))
             }),
             both(

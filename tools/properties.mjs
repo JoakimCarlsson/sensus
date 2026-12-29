@@ -16,30 +16,27 @@ const { properties, types, functions } = JSON.parse(readFileSync(input, "utf8"))
 
 /** Properties no browser has, by the start of their name. */
 const UNKNOWN = `background-position-block background-position-inline background-repeat-block background-repeat-inline
-block-ellipsis block-step bookmark- border-block-clip border-block-end-clip border-block-start-clip border-block-end-radius
-border-block-start-radius border-bottom-clip border-bottom-radius border-boundary border-clip border-inline-clip
-border-inline-end-clip border-inline-start-clip border-inline-end-radius border-inline-start-radius border-left-clip
-border-left-radius border-limit border-right-clip border-right-radius border-top-clip border-top-radius border-shape box-shadow-
-box-snap caret-animation caret-shape$ caret$ column-wrap continue copy-into corner$ corner-block-end$ corner-block-start$
-corner-bottom$ corner-bottom-left$ corner-bottom-right$ corner-end-end$ corner-end-start$ corner-inline-end$
-corner-inline-start$ corner-left$ corner-right$ corner-start-end$ corner-start-start$ corner-top$ corner-top-left$
-corner-top-right$ cue environment fill-break fill-color fill-image fill-origin fill-position fill-repeat fill-size
-fit-tolerance flex-line-count float-defer float-offset float-reference flow- footnote- frame-sizing front-limit
-image-animation image-resolution initial-letter-align initial-letter-wrap inline-sizing input-security interactivity
+block-step bookmark- border-block-clip border-block-end-clip border-block-start-clip border-bottom-clip
+border-boundary border-clip border-inline-clip border-inline-end-clip border-inline-start-clip border-left-clip
+border-limit border-right-clip border-top-clip border-shape box-shadow-
+box-snap caret-animation caret-shape$ caret$ column-wrap copy-into
+cue environment fill-break fill-color fill-image fill-origin fill-position fill-repeat fill-size
+float-defer float-offset float-reference flow- footnote- front-limit
+image-animation initial-letter-align initial-letter-wrap inline-sizing input-security interactivity
 interest-delay line-fit-edge line-grid line-height-step line-padding line-snap link-parameters margin-break
-marker-side max-lines max-size min-intrinsic-sizing min-size nav- pause portal- position-context region-fragment rest
-scroll-axis-lock scroll-group shape-inside shape-padding slider-orientation spatial speak string-set stroke-align
+marker-side max-size min-intrinsic-sizing min-size nav- pause portal- position-context region-fragment rest
+scroll-group shape-inside shape-padding slider-orientation spatial speak string-set stroke-align
 stroke-break stroke-color stroke-dash-corner stroke-dash-justify stroke-dashadjust stroke-dashcorner stroke-image
 stroke-origin stroke-position stroke-repeat stroke-size text-align-all text-autospace-size text-decoration-skip$
 text-decoration-skip-box text-decoration-skip-self text-decoration-skip-spaces text-emphasis-skip text-fit
 text-group-align text-spacing$ voice- white-space-trim window-drag word-space-transform wrap- z-align-
 size$ hyphenate-limit-last hyphenate-limit-lines
-hyphenate-limit-zone font-language-override$ inset-front inset-back scroll-marker-group scroll-target-group
+hyphenate-limit-zone inset-front inset-back
 display-visibility overscroll-container-type animation-delay- animation-range-center animation-trigger
-event-trigger pointer-timeline timeline-trigger trigger-scope color-adjust column-height inset-top inset-right inset-bottom$
-inset-left overflow-clip-margin- path-length text-decoration-inset reading- ruby-merge math-shift$ view-transition-scope
-font-synthesis-position object-view-box$ glyph-orientation hanging-punctuation hyphenate-limit-chars line-clamp
-position-visibility scroll-initial-target box-decoration-break baseline-source -webkit-user-select`.split(/\s+/);
+event-trigger pointer-timeline timeline-trigger trigger-scope column-height inset-top inset-right inset-bottom$
+inset-left overflow-clip-margin- path-length text-decoration-inset reading- math-shift$ view-transition-scope
+glyph-orientation hanging-punctuation hyphenate-limit-chars line-clamp
+scroll-initial-target baseline-source -webkit-user-select`.split(/\s+/);
 
 /** Definitions that differ from the collected ones. */
 const OVERRIDES = JSON.parse(readFileSync(new URL("properties.json", import.meta.url), "utf8"));

@@ -194,7 +194,9 @@ fn open(web: &Web, this: Obj, args: &[Value]) -> Result {
     web.stop_timer(own.timer.get());
     own.turn.set(own.turn.get() + 1);
     let mut request = web.request(document, url, "");
+    web.guard(&mut request, document, None);
     request.api = "XHR";
+    request.initiator = "xmlhttprequest";
     request.method = method;
     request.mode = Mode::Cors;
     *own.request.borrow_mut() = Some(request);
@@ -536,160 +538,164 @@ fn fail_kind(web: &Web, name: &str, wanted: &str) -> js::value::Thrown {
 }
 
 /// The members.
-pub const CLASSES: &[Class] = &[(
-    "XMLHttpRequest",
-    &[
-        call(NEW, |web, proto, _| {
-            let upload = web.new_platform(Interface::named("XMLHttpRequestUpload"), ());
-            let made = XhrData {
-                state: Cell::new(State::Unsent),
-                request: RefCell::default(),
-                is_sent: Cell::new(false),
-                is_blocking: Cell::new(false),
-                with_cookies: Cell::new(false),
-                timeout: Cell::new(0),
-                timer: Cell::new(0),
-                ticket: Cell::new(0),
-                turn: Cell::new(0),
-                response: RefCell::default(),
-                kind: RefCell::default(),
-                wanted: RefCell::default(),
-                object: Cell::new(None),
-                size: Cell::new(0),
-                is_watched: Cell::new(false),
-                upload,
-            };
-            let interface = Interface::named("XMLHttpRequest");
-            Ok(web.new_platform_with(proto, interface, made).into())
-        }),
-        call("open", open),
-        call("setRequestHeader", set_header),
-        call("send", send),
-        call("abort", abort),
-        call("readyState", |_, this, _| {
-            Ok((xhr(&this).state.get() as u32).into())
-        }),
-        call("upload", |_, this, _| Ok(xhr(&this).upload.into())),
-        both(
-            "timeout",
-            |_, this, _| Ok(xhr(&this).timeout.get().into()),
-            |web, this, args| {
-                let own = xhr(&this);
-                if own.is_blocking.get() && own.state.get() != State::Unsent {
-                    let message = "Timeouts cannot be set for synchronous requests.";
-                    return Err(web.fail_dom("InvalidAccessError", message));
-                }
-                own.timeout.set(args[0].as_number().unwrap_or(0.0) as u32);
-                start_timer(web, this);
-                Ok(Value::UNDEFINED)
-            },
-        ),
-        both(
-            "withCredentials",
-            |_, this, _| Ok(xhr(&this).with_cookies.get().into()),
-            |web, this, args| {
-                let own = xhr(&this);
-                if own.is_sent.get() || own.state.get() > State::Opened {
-                    let message =
-                        "The value may only be set if the object's state is UNSENT or OPENED.";
-                    return Err(web.fail_dom("InvalidStateError", message));
-                }
-                own.with_cookies.set(args[0] == Value::TRUE);
-                Ok(Value::UNDEFINED)
-            },
-        ),
-        call("responseURL", |web, this, _| {
-            let response = xhr(&this).response.borrow();
-            let url = response
-                .as_ref()
-                .map(|it| it.url.without_fragment().to_string());
-            Ok(web.text(&url.unwrap_or_default()))
-        }),
-        call("status", |_, this, _| {
-            let response = xhr(&this).response.borrow();
-            Ok(response
-                .as_ref()
-                .map_or(0, |it| u32::from(it.status))
-                .into())
-        }),
-        call("statusText", |web, this, _| {
-            let response = xhr(&this).response.borrow();
-            Ok(web.text(response.as_ref().map_or("", |it| &it.status_text)))
-        }),
-        call("getResponseHeader", |web, this, args| {
-            let name = web.string(args[0]);
-            let response = xhr(&this).response.borrow();
-            let found = response
-                .as_ref()
-                .and_then(|it| crate::http::joined(&it.headers, &name));
-            Ok(web.optional(found.as_deref()))
-        }),
-        call("getAllResponseHeaders", |web, this, _| {
-            let response = xhr(&this).response.borrow();
-            let mut list = response
-                .as_ref()
-                .map(|it| sorted(&it.headers))
-                .unwrap_or_default();
-            list.sort_by_key(|(name, _)| name.to_ascii_uppercase());
-            let lines = list
-                .iter()
-                .map(|(name, value)| format!("{name}: {value}\r\n"));
-            Ok(web.text(&lines.collect::<String>()))
-        }),
-        call("overrideMimeType", |web, this, args| {
-            let own = xhr(&this);
-            if own.state.get() >= State::Loading {
-                let message = "MimeType cannot be overridden when the state is LOADING or DONE.";
-                return Err(web.fail_dom("InvalidStateError", message));
-            }
-            let kind = Mime::parse(&web.string(args[0])).map(|kind| kind.to_string());
-            let kind = kind.unwrap_or_else(|| "application/octet-stream".to_owned());
-            *own.kind.borrow_mut() = Some(kind);
-            Ok(Value::UNDEFINED)
-        }),
-        both(
-            "responseType",
-            |web, this, _| Ok(web.text(&xhr(&this).wanted.borrow())),
-            |web, this, args| {
+pub const CLASSES: &[Class] = &[
+    (
+        "XMLHttpRequest",
+        &[
+            call(NEW, |web, proto, _| {
+                let upload = web.new_platform(Interface::named("XMLHttpRequestUpload"), ());
+                let made = XhrData {
+                    state: Cell::new(State::Unsent),
+                    request: RefCell::default(),
+                    is_sent: Cell::new(false),
+                    is_blocking: Cell::new(false),
+                    with_cookies: Cell::new(false),
+                    timeout: Cell::new(0),
+                    timer: Cell::new(0),
+                    ticket: Cell::new(0),
+                    turn: Cell::new(0),
+                    response: RefCell::default(),
+                    kind: RefCell::default(),
+                    wanted: RefCell::default(),
+                    object: Cell::new(None),
+                    size: Cell::new(0),
+                    is_watched: Cell::new(false),
+                    upload,
+                };
+                let interface = Interface::named("XMLHttpRequest");
+                Ok(web.new_platform_with(proto, interface, made).into())
+            }),
+            call("open", open),
+            call("setRequestHeader", set_header),
+            call("send", send),
+            call("abort", abort),
+            call("readyState", |_, this, _| {
+                Ok((xhr(&this).state.get() as u32).into())
+            }),
+            call("upload", |_, this, _| Ok(xhr(&this).upload.into())),
+            both(
+                "timeout",
+                |_, this, _| Ok(xhr(&this).timeout.get().into()),
+                |web, this, args| {
+                    let own = xhr(&this);
+                    if own.is_blocking.get() && own.state.get() != State::Unsent {
+                        let message = "Timeouts cannot be set for synchronous requests.";
+                        return Err(web.fail_dom("InvalidAccessError", message));
+                    }
+                    own.timeout.set(args[0].as_number().unwrap_or(0.0) as u32);
+                    start_timer(web, this);
+                    Ok(Value::UNDEFINED)
+                },
+            ),
+            both(
+                "withCredentials",
+                |_, this, _| Ok(xhr(&this).with_cookies.get().into()),
+                |web, this, args| {
+                    let own = xhr(&this);
+                    if own.is_sent.get() || own.state.get() > State::Opened {
+                        let message =
+                            "The value may only be set if the object's state is UNSENT or OPENED.";
+                        return Err(web.fail_dom("InvalidStateError", message));
+                    }
+                    own.with_cookies.set(args[0] == Value::TRUE);
+                    Ok(Value::UNDEFINED)
+                },
+            ),
+            call("responseURL", |web, this, _| {
+                let response = xhr(&this).response.borrow();
+                let url = response
+                    .as_ref()
+                    .map(|it| it.url.without_fragment().to_string());
+                Ok(web.text(&url.unwrap_or_default()))
+            }),
+            call("status", |_, this, _| {
+                let response = xhr(&this).response.borrow();
+                Ok(response
+                    .as_ref()
+                    .map_or(0, |it| u32::from(it.status))
+                    .into())
+            }),
+            call("statusText", |web, this, _| {
+                let response = xhr(&this).response.borrow();
+                Ok(web.text(response.as_ref().map_or("", |it| &it.status_text)))
+            }),
+            call("getResponseHeader", |web, this, args| {
+                let name = web.string(args[0]);
+                let response = xhr(&this).response.borrow();
+                let found = response
+                    .as_ref()
+                    .and_then(|it| crate::http::joined(&it.headers, &name));
+                Ok(web.optional(found.as_deref()))
+            }),
+            call("getAllResponseHeaders", |web, this, _| {
+                let response = xhr(&this).response.borrow();
+                let mut list = response
+                    .as_ref()
+                    .map(|it| sorted(&it.headers))
+                    .unwrap_or_default();
+                list.sort_by_key(|(name, _)| name.to_ascii_uppercase());
+                let lines = list
+                    .iter()
+                    .map(|(name, value)| format!("{name}: {value}\r\n"));
+                Ok(web.text(&lines.collect::<String>()))
+            }),
+            call("overrideMimeType", |web, this, args| {
                 let own = xhr(&this);
                 if own.state.get() >= State::Loading {
                     let message =
-                        "The response type cannot be set if the object's state is LOADING or DONE.";
+                        "MimeType cannot be overridden when the state is LOADING or DONE.";
                     return Err(web.fail_dom("InvalidStateError", message));
                 }
-                if own.is_blocking.get() && own.state.get() != State::Unsent {
-                    let message = "The response type cannot be changed for synchronous requests.";
-                    return Err(web.fail_dom("InvalidAccessError", message));
-                }
-                *own.wanted.borrow_mut() = web.string(args[0]);
+                let kind = Mime::parse(&web.string(args[0])).map(|kind| kind.to_string());
+                let kind = kind.unwrap_or_else(|| "application/octet-stream".to_owned());
+                *own.kind.borrow_mut() = Some(kind);
                 Ok(Value::UNDEFINED)
-            },
-        ),
-        call("response", get_response),
-        call("responseText", |web, this, _| {
-            let own = xhr(&this);
-            let wanted = own.wanted.borrow().clone();
-            if !["", "text"].contains(&&*wanted) {
-                return Err(fail_kind(web, "text", &wanted));
-            }
-            let is_there = own.state.get() >= State::Loading;
-            Ok(web.text(&if is_there { own.text() } else { String::new() }))
-        }),
-        call("responseXML", |web, this, _| {
-            let own = xhr(&this);
-            let wanted = own.wanted.borrow().clone();
-            if !["", "document"].contains(&&*wanted) {
-                return Err(fail_kind(web, "document", &wanted));
-            }
-            if own.state.get() != State::Done {
-                return Ok(Value::NULL);
-            }
-            if let Some(known) = own.object.get() {
-                return Ok(known);
-            }
-            let made = web.wrap_or_null(read_document(web, own));
-            own.object.set(Some(made));
-            Ok(made)
-        }),
-    ],
-)];
+            }),
+            both(
+                "responseType",
+                |web, this, _| Ok(web.text(&xhr(&this).wanted.borrow())),
+                |web, this, args| {
+                    let own = xhr(&this);
+                    if own.state.get() >= State::Loading {
+                        let message = "The response type cannot be set if the object's state is LOADING or DONE.";
+                        return Err(web.fail_dom("InvalidStateError", message));
+                    }
+                    if own.is_blocking.get() && own.state.get() != State::Unsent {
+                        let message =
+                            "The response type cannot be changed for synchronous requests.";
+                        return Err(web.fail_dom("InvalidAccessError", message));
+                    }
+                    *own.wanted.borrow_mut() = web.string(args[0]);
+                    Ok(Value::UNDEFINED)
+                },
+            ),
+            call("response", get_response),
+            call("responseText", |web, this, _| {
+                let own = xhr(&this);
+                let wanted = own.wanted.borrow().clone();
+                if !["", "text"].contains(&&*wanted) {
+                    return Err(fail_kind(web, "text", &wanted));
+                }
+                let is_there = own.state.get() >= State::Loading;
+                Ok(web.text(&if is_there { own.text() } else { String::new() }))
+            }),
+            call("responseXML", |web, this, _| {
+                let own = xhr(&this);
+                let wanted = own.wanted.borrow().clone();
+                if !["", "document"].contains(&&*wanted) {
+                    return Err(fail_kind(web, "document", &wanted));
+                }
+                if own.state.get() != State::Done {
+                    return Ok(Value::NULL);
+                }
+                if let Some(known) = own.object.get() {
+                    return Ok(known);
+                }
+                let made = web.wrap_or_null(read_document(web, own));
+                own.object.set(Some(made));
+                Ok(made)
+            }),
+        ],
+    ),
+    ("XMLHttpRequestEventTarget XMLHttpRequestUpload", &[]),
+];

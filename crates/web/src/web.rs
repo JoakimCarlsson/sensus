@@ -1,7 +1,7 @@
 //! The state all windows of a page share, and running programs in them.
 
 use crate::bind::{Classes, HOOKS};
-use crate::fetching::{Request, Waiting};
+use crate::fetching::{Request, Response, Waiting};
 use crate::idl::Interface;
 use crate::object::{data, is_a};
 use crate::range::WeakList;
@@ -21,7 +21,7 @@ use std::cell::{Cell, RefCell};
 use std::ops::Deref;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use time::clock;
 use url::Url;
 
@@ -38,14 +38,17 @@ pub struct Scope {
     pub is_secure: Cell<bool>,
     /// Whether it shares no process with others, so that it can share memory.
     pub is_isolated: Cell<bool>,
+    /// What its document demands of what it embeds, if the server of that one
+    /// could say. Otherwise the window around it decides.
+    pub embedding: Cell<Option<crate::isolation::Embedding>>,
     /// The prototypes and constructors.
     pub classes: Classes,
     /// The realm.
     realm: Cell<Option<Gc<Realm>>>,
     /// When the global was made.
-    pub started: Instant,
+    pub started: Cell<Instant>,
     /// The milliseconds from 1970 to then.
-    pub origin_time: f64,
+    pub origin_time: Cell<f64>,
     /// What only windows have.
     pub window: Option<Window>,
     /// What only workers have.
@@ -70,6 +73,8 @@ pub struct Scope {
     pub book: Rc<layout::Book>,
     /// What it counts with the console.
     pub counters: crate::console::Counters,
+    /// What it knows about trusted types.
+    pub trusted: crate::trusted::State,
 }
 
 unsafe impl Trace for Scope {
@@ -83,10 +88,74 @@ unsafe impl Trace for Scope {
         self.callbacks.trace(marker);
         self.timeline.trace(marker);
         self.queries.borrow().trace(marker);
+        self.trusted.trace(marker);
     }
 }
 
 impl Scope {
+    /// Returns the milliseconds since it was made, as programs are told: more
+    /// exact for those that share no process with others.
+    pub fn now(&self) -> f64 {
+        let passed = clock::since(self.started.get()).as_nanos();
+        match self.is_isolated.get() {
+            true => (passed / 5_000) as f64 / 200.0,
+            false => (passed / 100_000) as f64 / 10.0,
+        }
+    }
+
+    /// Lets its time begin with the visit that led to it, or up to a tenth of a
+    /// millisecond before: at a moment the clocks of all windows show alike, so
+    /// that none is ahead of another.
+    pub fn begin_at(&self, start: Instant) {
+        let date = clock::date().saturating_sub(clock::since(start));
+        let over = Duration::from_nanos((date.as_nanos() % 100_000) as u64);
+        self.started.set(start.checked_sub(over).unwrap_or(start));
+        self.origin_time.set(date_of(date));
+    }
+
+    /// Reports whether something is there for globals as bits say. No bits stand
+    /// for worklets.
+    pub fn is_exposed(&self, bits: u8) -> bool {
+        bits & self.exposure != 0 || bits == 0 && self.is_worklet()
+    }
+
+    /// Reports whether it is that of a worklet.
+    fn is_worklet(&self) -> bool {
+        let worker = self.worker.as_ref();
+        worker.is_some_and(|worker| worker.audio.is_some())
+    }
+
+    /// Reports whether an interface that workers have is there, of which
+    /// worklets have few.
+    pub fn allows(&self, interface: Interface) -> bool {
+        const FEW: [&str; 23] = [
+            "console",
+            "ByteLengthQueuingStrategy",
+            "CountQueuingStrategy",
+            "Event",
+            "EventTarget",
+            "MessageEvent",
+            "MessagePort",
+            "QuotaExceededError",
+            "ReadableByteStreamController",
+            "ReadableStream",
+            "ReadableStreamBYOBReader",
+            "ReadableStreamBYOBRequest",
+            "ReadableStreamDefaultController",
+            "ReadableStreamDefaultReader",
+            "TransformStream",
+            "TransformStreamDefaultController",
+            "WebAssembly",
+            "WritableStream",
+            "WritableStreamDefaultController",
+            "WritableStreamDefaultWriter",
+            "WorkletGlobalScope",
+            "AudioWorkletGlobalScope",
+            "AudioWorkletProcessor",
+        ];
+        !self.is_worklet() || FEW.contains(&interface.name())
+    }
+
     /// Returns the realm.
     pub fn realm(&self) -> Gc<Realm> {
         self.realm.get().expect("a scope belongs to a realm")
@@ -130,6 +199,11 @@ impl Scope {
     }
 }
 
+/// Returns the milliseconds of a time since 1970, as exact as programs are told.
+fn date_of(date: std::time::Duration) -> f64 {
+    (date.as_micros() / 100) as f64 / 10.0
+}
+
 /// What a page tells the program that shows it.
 pub trait Client {
     /// Something was written to the console.
@@ -138,6 +212,9 @@ pub trait Client {
     fn fetch(&self, ticket: u32, request: Request);
     /// Something is not needed anymore.
     fn stop(&self, ticket: u32);
+    /// All that came of a response to a request with [`Request::is_paced`] was
+    /// of use, so that more may come.
+    fn took(&self, ticket: u32);
     /// Opens a web socket; [`Web::socket_event`] is told what happens to it.
     fn open_socket(&self, ticket: u32, opening: crate::websocket::Opening);
     /// Sends a message over a socket.
@@ -149,15 +226,19 @@ pub trait Client {
     /// Waits for what a request returns, which [`Client::fetch`] was told
     /// about. Returns nothing if it was woken up before.
     fn wait(&self, ticket: u32) -> Option<crate::fetching::Outcome>;
-    /// Returns the cookies programs of an address see.
-    fn cookies(&self, url: &Url) -> String;
+    /// Returns the cookies programs of an address see among the pages `site`
+    /// names.
+    fn cookies(&self, url: &Url, site: Option<&crate::fetching::Site>) -> String;
     /// Changes a cookie the way a program of an address says.
-    fn set_cookie(&self, url: &Url, text: &str);
+    fn set_cookie(&self, url: &Url, text: &str, site: Option<&crate::fetching::Site>);
     /// Asks the user something. Returns the answer, or nothing for no.
     fn ask(&self, kind: crate::dialog::Question, text: &str, given: &str) -> Option<String>;
     /// Returns what the browser calls itself.
     fn user_agent(&self) -> String;
-
+    /// Returns the system pages are told it runs on.
+    fn platform(&self) -> String;
+    /// Returns what else pages are told about the browser.
+    fn hints(&self) -> crate::hints::Hints;
     /// Returns the languages the user reads as servers are told.
     fn language(&self) -> String;
     /// Returns a function that ends the wait for something new.
@@ -167,6 +248,8 @@ pub trait Client {
     fn spawn(&self, start: crate::worker::Start);
     /// A service worker is asked for something instead of the network.
     fn passes(&self, ticket: u32, request: &Request);
+    /// The browser itself answered a request.
+    fn made(&self, ticket: u32, request: &Request, response: &Response);
     /// The service worker answered, or failed to.
     fn served(&self, ticket: u32, request: &Request, outcome: &crate::fetching::Outcome);
 }
@@ -183,6 +266,8 @@ pub struct Roots {
     pub reactions: RefCell<Vec<Vec<NodeRef>>>,
     /// Elements whose reactions run in a microtask.
     pub late_reactions: RefCell<Vec<NodeRef>>,
+    /// The constructors that run for definitions, with their registries.
+    pub constructing: RefCell<Vec<(Value, Gc<crate::custom::Registry>)>>,
     /// Observers of mutations.
     pub observers: RefCell<Vec<Obj>>,
     /// Observers of places and sizes.
@@ -201,10 +286,14 @@ pub struct Roots {
     pub flows: RefCell<FastMap<u32, crate::fetching::Flow>>,
     /// Web sockets by number.
     pub sockets: RefCell<FastMap<u32, Obj>>,
+    /// Requests of `fetchLater` that were not sent yet.
+    pub deferred: RefCell<Vec<crate::fetch_later::Pending>>,
     /// Open databases and requests to open some, by number.
     pub databases: RefCell<FastMap<u32, Obj>>,
     /// Transactions made by the program that runs.
     pub new_transactions: RefCell<Vec<Obj>>,
+    /// The contexts that drew with WebGL since the last picture.
+    pub drawings: RefCell<Vec<Obj>>,
     /// Sources of events that are not closed.
     pub sources: RefCell<Vec<Obj>>,
     /// Modules by window, kind and address.
@@ -213,6 +302,14 @@ pub struct Roots {
     pub ports: RefCell<FastMap<u32, Obj>>,
     /// Workers by number.
     pub workers: RefCell<FastMap<u32, Obj>>,
+    /// Media elements and sources by number.
+    pub players: crate::media::Known,
+    /// The video in the small window.
+    pub inset: crate::media::inset::Inset,
+    /// Contexts of sound that something may happen to, by number.
+    pub sounds: RefCell<FastMap<u32, Obj>>,
+    /// Decoders of programs that have something to do, by number.
+    pub codecs: RefCell<FastMap<u32, Obj>>,
     /// What is to be done later.
     pub tasks: Tasks,
     /// What the user does with the mouse.
@@ -221,6 +318,8 @@ pub struct Roots {
     pub fingers: crate::touch::Fingers,
     /// What is known of service workers.
     pub services: crate::service::container::Services,
+    /// What the user is asked about accounts.
+    pub dialog: RefCell<Option<crate::identity::Dialog>>,
 }
 
 unsafe impl Trace for Roots {
@@ -231,13 +330,21 @@ unsafe impl Trace for Roots {
             list.trace(marker);
         }
         self.late_reactions.borrow().trace(marker);
+        for (class, registry) in &*self.constructing.borrow() {
+            class.trace(marker);
+            registry.trace(marker);
+        }
         self.observers.borrow().trace(marker);
+        self.drawings.borrow().trace(marker);
         self.lookers.trace(marker);
         self.slots.borrow().trace(marker);
         self.ranges.trace(marker);
         self.iterators.trace(marker);
         for waiting in self.fetches.borrow().values() {
             waiting.held.trace(marker);
+            for (held, _) in &waiting.others {
+                held.trace(marker);
+            }
         }
         for flow in self.flows.borrow().values() {
             flow.held.trace(marker);
@@ -249,6 +356,9 @@ unsafe impl Trace for Roots {
             database.trace(marker);
         }
         self.new_transactions.borrow().trace(marker);
+        if let Some(dialog) = &*self.dialog.borrow() {
+            dialog.trace(marker);
+        }
         self.sources.borrow().trace(marker);
         for module in self.modules.borrow().values() {
             module.trace(marker);
@@ -256,6 +366,14 @@ unsafe impl Trace for Roots {
         self.others.borrow().trace(marker);
         for worker in self.workers.borrow().values() {
             worker.trace(marker);
+        }
+        self.players.trace(marker);
+        self.inset.trace(marker);
+        for sound in self.sounds.borrow().values() {
+            sound.trace(marker);
+        }
+        for codec in self.codecs.borrow().values() {
+            codec.trace(marker);
         }
         for port in self.ports.borrow().values() {
             port.trace(marker);
@@ -281,6 +399,8 @@ pub struct Web {
     is_flushing: Cell<bool>,
     /// Whether a program uses the browser instead of a user.
     pub is_controlled: Cell<bool>,
+    /// Whether pages are to believe that they are looked at.
+    pub is_watched: Cell<bool>,
     /// Whether observers are to be told about mutations.
     pub notifies: Cell<bool>,
     /// Whether nobody will see the page, so that style sheets need not move
@@ -314,20 +434,32 @@ pub struct Web {
     pub is_frame_due: Cell<bool>,
     /// Whether there is a network as far as programs know.
     pub is_online: Cell<bool>,
+    /// How fast programs are told the network is.
+    pub speed: Cell<crate::hints::Speed>,
     /// When the engine was made.
     pub started: Instant,
+    /// Whether requests go past service workers.
+    pub bypasses_workers: Cell<bool>,
     /// What pages are shown on.
     pub device: Cell<css::media::Device>,
     /// Whether a `style` attribute is written from its declarations.
     pub is_writing_style: Cell<bool>,
+    /// Whether a tool told the page to ignore its content security policies.
+    pub bypasses_csp: Cell<bool>,
+    /// How many programs of tools run, which may evaluate texts.
+    pub inspecting: Cell<u32>,
     /// The number of the task that runs.
     pub turn: Cell<u64>,
     /// What was copied, as texts by type.
     pub clipboard: RefCell<Vec<(String, String)>>,
     /// Where the device is said to be.
     pub spot: Cell<Option<crate::grants::Spot>>,
+    /// The authenticators a tool pretends to have.
+    pub authenticators: RefCell<Vec<crate::passkeys::Authenticator>>,
     /// Is told what happens.
     pub watcher: RefCell<Option<Rc<dyn Watcher>>>,
+    /// The pictures that move.
+    pub plays: crate::play::Plays,
     /// What instances of WebAssembly share, once there are any.
     pub instances: crate::wasm::Place,
 }
@@ -361,6 +493,7 @@ impl Web {
             depth: Cell::new(0),
             is_flushing: Cell::new(false),
             is_controlled: Cell::new(false),
+            is_watched: Cell::new(false),
             notifies: Cell::new(false),
             is_unseen: Cell::new(false),
             hears_motion: Cell::new(false),
@@ -377,13 +510,19 @@ impl Web {
             import_maps: RefCell::default(),
             is_frame_due: Cell::new(false),
             is_online: Cell::new(true),
+            speed: Cell::default(),
             started: clock::now(),
             device: Cell::default(),
+            bypasses_workers: Cell::new(false),
             is_writing_style: Cell::new(false),
+            bypasses_csp: Cell::new(false),
+            inspecting: Cell::new(0),
             turn: Cell::new(1),
             clipboard: RefCell::default(),
             spot: Cell::default(),
+            authenticators: RefCell::default(),
             watcher: RefCell::default(),
+            plays: crate::play::Plays::default(),
             instances: crate::wasm::Place::new(),
         });
         let this: *const Web = &*web;
@@ -422,10 +561,11 @@ impl Web {
                     exposure,
                     is_secure: Cell::new(true),
                     is_isolated: Cell::new(false),
+                    embedding: Cell::new(None),
                     classes: Classes::default(),
                     realm: Cell::new(None),
-                    started: clock::now(),
-                    origin_time: crate::files::wall_time(),
+                    started: Cell::new(clock::now()),
+                    origin_time: Cell::new(date_of(clock::date())),
                     window,
                     worker,
                     origin: RefCell::default(),
@@ -438,6 +578,7 @@ impl Web {
                     queries: RefCell::default(),
                     book: Rc::default(),
                     counters: crate::console::Counters::default(),
+                    trusted: crate::trusted::State::default(),
                 },
             };
             js::object::Object::with(self, Kind::Host, shape, platform)
@@ -445,6 +586,7 @@ impl Web {
         let global = realm.global;
         self.roots.globals.borrow_mut().push(global);
         let scope = self.scope_of(global).expect("just made");
+        scope.begin_at(scope.started.get());
         scope.realm.set(Some(realm));
         self.state.realm.set(Some(realm));
         let proto = self.proto_in(scope, interface);
@@ -501,6 +643,14 @@ impl Web {
         self.scope().book.clone()
     }
 
+    /// Returns what the document of a global object demands of what it embeds.
+    pub fn embedding_of(&self, global: Obj) -> crate::isolation::Embedding {
+        let up = |at: &Obj| self.parent_of(*at);
+        let mut around = std::iter::successors(Some(global), up);
+        let said = around.find_map(|at| self.scope_of(at)?.embedding.get());
+        said.unwrap_or_default()
+    }
+
     /// Reports whether the current program can share memory with others.
     pub fn is_isolated(&self) -> bool {
         self.scope().is_isolated.get()
@@ -522,6 +672,18 @@ impl Web {
         self.depth.set(self.depth.get() - 1);
         self.checkpoint();
         result
+    }
+
+    /// Does something with an object in a task and in the realm of a window or
+    /// worker, unless that is gone by then.
+    pub fn queue_in(&self, global: Obj, object: Obj, work: impl FnOnce(&Web, Obj) + 'static) {
+        self.queue_task(vec![global.erase(), object.erase()], move |web, held| {
+            let global: Obj = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
+            let object: Obj = unsafe { Gc::from_ptr(held[1].as_ptr().cast()) };
+            if let Some(scope) = web.scope_of(global).filter(|_| !web.is_gone(global)) {
+                web.in_realm(scope.realm(), || work(web, object));
+            }
+        });
     }
 
     /// Runs a function during which no microtasks run.
@@ -580,6 +742,7 @@ impl Web {
             return;
         }
         self.depth.set(1);
+        let realm = self.state.realm.get();
         loop {
             self.run_jobs();
             let errors = self.state.errors.take();
@@ -590,6 +753,7 @@ impl Web {
                 crate::error::report(self, error);
             }
         }
+        self.state.realm.set(realm);
         self.depth.set(0);
         self.is_flushing.set(false);
         self.state.kept.borrow_mut().clear();
@@ -605,8 +769,7 @@ impl Web {
 
     /// Returns milliseconds since the current global was made.
     pub fn now(&self) -> f64 {
-        let passed = clock::since(self.scope().started);
-        (passed.as_nanos() / 5_000) as f64 / 200.0
+        self.scope().now()
     }
 
     /// Returns a string of the page as text.
@@ -624,8 +787,7 @@ impl Web {
 
     /// Throws an exception of the platform.
     pub fn fail_dom(&self, name: &str, message: &str) -> Thrown {
-        let error = crate::error::new_exception(self, name, message);
-        self.throw(error.into())
+        self.fail_with(crate::error::new_exception(self, name, message), None)
     }
 
     /// Returns the current document.

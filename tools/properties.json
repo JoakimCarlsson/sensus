@@ -208,6 +208,128 @@
       "border-bottom-right-radius",
       "border-bottom-left-radius"
     ],
+    "corner": [
+      "corner-top-left-shape",
+      "corner-top-right-shape",
+      "corner-bottom-right-shape",
+      "corner-bottom-left-shape",
+      "border-top-left-radius",
+      "border-top-right-radius",
+      "border-bottom-right-radius",
+      "border-bottom-left-radius"
+    ],
+    "corner-top-left": [
+      "corner-top-left-shape",
+      "border-top-left-radius"
+    ],
+    "corner-top-right": [
+      "corner-top-right-shape",
+      "border-top-right-radius"
+    ],
+    "corner-bottom-right": [
+      "corner-bottom-right-shape",
+      "border-bottom-right-radius"
+    ],
+    "corner-bottom-left": [
+      "corner-bottom-left-shape",
+      "border-bottom-left-radius"
+    ],
+    "corner-start-start": [
+      "corner-start-start-shape",
+      "border-start-start-radius"
+    ],
+    "corner-start-end": [
+      "corner-start-end-shape",
+      "border-start-end-radius"
+    ],
+    "corner-end-start": [
+      "corner-end-start-shape",
+      "border-end-start-radius"
+    ],
+    "corner-end-end": [
+      "corner-end-end-shape",
+      "border-end-end-radius"
+    ],
+    "corner-top": [
+      "corner-top-left-shape",
+      "corner-top-right-shape",
+      "border-top-left-radius",
+      "border-top-right-radius"
+    ],
+    "corner-bottom": [
+      "corner-bottom-left-shape",
+      "corner-bottom-right-shape",
+      "border-bottom-left-radius",
+      "border-bottom-right-radius"
+    ],
+    "corner-left": [
+      "corner-top-left-shape",
+      "corner-bottom-left-shape",
+      "border-top-left-radius",
+      "border-bottom-left-radius"
+    ],
+    "corner-right": [
+      "corner-top-right-shape",
+      "corner-bottom-right-shape",
+      "border-top-right-radius",
+      "border-bottom-right-radius"
+    ],
+    "corner-block-start": [
+      "corner-start-start-shape",
+      "corner-start-end-shape",
+      "border-start-start-radius",
+      "border-start-end-radius"
+    ],
+    "corner-block-end": [
+      "corner-end-start-shape",
+      "corner-end-end-shape",
+      "border-end-start-radius",
+      "border-end-end-radius"
+    ],
+    "corner-inline-start": [
+      "corner-start-start-shape",
+      "corner-end-start-shape",
+      "border-start-start-radius",
+      "border-end-start-radius"
+    ],
+    "corner-inline-end": [
+      "corner-start-end-shape",
+      "corner-end-end-shape",
+      "border-start-end-radius",
+      "border-end-end-radius"
+    ],
+    "border-top-radius": [
+      "border-top-left-radius",
+      "border-top-right-radius"
+    ],
+    "border-right-radius": [
+      "border-top-right-radius",
+      "border-bottom-right-radius"
+    ],
+    "border-bottom-radius": [
+      "border-bottom-left-radius",
+      "border-bottom-right-radius"
+    ],
+    "border-left-radius": [
+      "border-top-left-radius",
+      "border-bottom-left-radius"
+    ],
+    "border-block-start-radius": [
+      "border-start-start-radius",
+      "border-start-end-radius"
+    ],
+    "border-block-end-radius": [
+      "border-end-start-radius",
+      "border-end-end-radius"
+    ],
+    "border-inline-start-radius": [
+      "border-start-start-radius",
+      "border-end-start-radius"
+    ],
+    "border-inline-end-radius": [
+      "border-start-end-radius",
+      "border-end-end-radius"
+    ],
     "corner-shape": [
       "corner-top-left-shape",
       "corner-top-right-shape",
@@ -294,7 +416,8 @@
       "font-kerning",
       "font-optical-sizing",
       "font-size-adjust",
-      "font-variation-settings"
+      "font-variation-settings",
+      "font-language-override"
     ],
     "font-variant": [
       "font-variant-ligatures",
@@ -435,6 +558,38 @@
       "column-rule-visibility-items",
       "row-rule-visibility-items"
     ],
+    "column-rule-inset-cap": [
+      "column-rule-inset-cap-start",
+      "column-rule-inset-cap-end"
+    ],
+    "column-rule-inset-junction": [
+      "column-rule-inset-junction-start",
+      "column-rule-inset-junction-end"
+    ],
+    "row-rule-inset-cap": [
+      "row-rule-inset-cap-start",
+      "row-rule-inset-cap-end"
+    ],
+    "row-rule-inset-junction": [
+      "row-rule-inset-junction-start",
+      "row-rule-inset-junction-end"
+    ],
+    "column-rule-inset-start": [
+      "column-rule-inset-cap-start",
+      "column-rule-inset-junction-start"
+    ],
+    "column-rule-inset-end": [
+      "column-rule-inset-cap-end",
+      "column-rule-inset-junction-end"
+    ],
+    "row-rule-inset-start": [
+      "row-rule-inset-cap-start",
+      "row-rule-inset-junction-start"
+    ],
+    "row-rule-inset-end": [
+      "row-rule-inset-cap-end",
+      "row-rule-inset-junction-end"
+    ],
     "column-rule-inset": [
       "column-rule-inset-cap-start",
       "column-rule-inset-cap-end",
@@ -457,22 +612,6 @@
       "row-rule-inset-junction-start",
       "row-rule-inset-junction-end"
     ],
-    "column-rule-inset-cap": [
-      "column-rule-inset-cap-start",
-      "column-rule-inset-cap-end"
-    ],
-    "column-rule-inset-junction": [
-      "column-rule-inset-junction-start",
-      "column-rule-inset-junction-end"
-    ],
-    "row-rule-inset-cap": [
-      "row-rule-inset-cap-start",
-      "row-rule-inset-cap-end"
-    ],
-    "row-rule-inset-junction": [
-      "row-rule-inset-junction-start",
-      "row-rule-inset-junction-end"
-    ],
     "rule-inset-cap": [
       "column-rule-inset-cap-start",
       "column-rule-inset-cap-end",
@@ -483,22 +622,6 @@
       "column-rule-inset-junction-start",
       "column-rule-inset-junction-end",
       "row-rule-inset-junction-start",
-      "row-rule-inset-junction-end"
-    ],
-    "column-rule-inset-start": [
-      "column-rule-inset-cap-start",
-      "column-rule-inset-junction-start"
-    ],
-    "column-rule-inset-end": [
-      "column-rule-inset-cap-end",
-      "column-rule-inset-junction-end"
-    ],
-    "row-rule-inset-start": [
-      "row-rule-inset-cap-start",
-      "row-rule-inset-junction-start"
-    ],
-    "row-rule-inset-end": [
-      "row-rule-inset-cap-end",
       "row-rule-inset-junction-end"
     ],
     "rule-inset-start": [
@@ -587,9 +710,22 @@
     "page-break-inside": [
       "break-inside"
     ],
+    "-webkit-line-clamp": [
+      "max-lines",
+      "block-ellipsis",
+      "continue"
+    ],
+    "color-adjust": [
+      "print-color-adjust"
+    ],
     "all": []
   },
   "properties": {
+    "cursor": [
+      true,
+      "auto",
+      "<cursor-image>#? , <cursor-predefined>"
+    ],
     "clip": [
       false,
       "auto",
@@ -715,10 +851,20 @@
       "medium",
       "[ <line-width> | repeat( [ <integer [1,∞]> | auto ] , <line-width># ) ]#"
     ],
-    "column-rule": [
-      false,
-      "",
-      "<line-width> || <line-style> || <color>"
+    "font-language-override": [
+      true,
+      "normal",
+      "normal | <string [1,4]>"
+    ],
+    "image-resolution": [
+      true,
+      "1dppx",
+      "[ from-image || <resolution [0,∞]> ] && snap?"
+    ],
+    "quotes": [
+      true,
+      "auto",
+      "auto | none | match-parent | [ <string> <string> ]+"
     ],
     "row-rule": [
       false,
@@ -733,7 +879,7 @@
     "column-span": [
       false,
       "none",
-      "none | all"
+      "none | all | auto"
     ],
     "column-gap": [
       false,
@@ -748,7 +894,7 @@
     "column-fill": [
       false,
       "balance",
-      "auto | balance"
+      "auto | balance | balance-all"
     ],
     "position": [
       false,
@@ -853,7 +999,7 @@
     "font-synthesis-style": [
       true,
       "auto",
-      "auto | none"
+      "auto | none | oblique-only"
     ],
     "text-overflow": [
       false,
@@ -918,7 +1064,7 @@
     "ruby-position": [
       true,
       "over",
-      "over | under | alternate"
+      "over | under | alternate | inter-character"
     ],
     "initial-letter": [
       false,
@@ -968,7 +1114,7 @@
     "object-fit": [
       false,
       "fill",
-      "fill | contain | cover | none | scale-down"
+      "fill | none | [ contain | cover ] || scale-down"
     ],
     "outline-color": [
       false,
@@ -1028,7 +1174,7 @@
     "break-before": [
       false,
       "auto",
-      "auto | avoid | avoid-page | page | left | right | recto | verso | avoid-column | column | always"
+      "auto | avoid | avoid-page | page | left | right | recto | verso | avoid-column | column | always | avoid-region | region"
     ],
     "page-break-before": [
       false,
@@ -1038,7 +1184,7 @@
     "break-after": [
       false,
       "auto",
-      "auto | avoid | avoid-page | page | left | right | recto | verso | avoid-column | column | always"
+      "auto | avoid | avoid-page | page | left | right | recto | verso | avoid-column | column | always | avoid-region | region"
     ],
     "page-break-after": [
       false,
@@ -1048,7 +1194,7 @@
     "break-inside": [
       false,
       "auto",
-      "auto | avoid | avoid-page | avoid-column"
+      "auto | avoid | avoid-page | avoid-column | avoid-region"
     ],
     "page-break-inside": [
       false,
@@ -1097,8 +1243,8 @@
     ],
     "position-anchor": [
       false,
-      "auto",
-      "auto | <anchor-name>"
+      "normal",
+      "normal | none | auto | <anchor-name> | match-parent"
     ],
     "math-depth": [
       true,
@@ -1138,12 +1284,12 @@
     "container-type": [
       false,
       "normal",
-      "normal | [ [ size | inline-size ] || scroll-state ]"
+      "normal | [ [ size | inline-size ] || scroll-state || anchored ]"
     ],
     "overflow-clip-margin": [
       false,
       "0px",
-      "<visual-box> || <length [0,∞]>"
+      "<visual-box> || <length>"
     ],
     "translate": [
       false,
@@ -1253,12 +1399,12 @@
     "baseline-shift": [
       false,
       "0px",
-      "<length-percentage> | sub | super | baseline"
+      "<length-percentage> | sub | super | baseline | top | center | bottom"
     ],
     "content": [
       false,
       "normal",
-      "normal | none | [ <image> | <content-item>+ ] [ / <alt-text> ]?"
+      "normal | none | [ <image> | <content-item> ]+ [ / <alt-text> ]?"
     ],
     "buffered-rendering": [
       false,
@@ -1312,8 +1458,8 @@
     ],
     "alignment-baseline": [
       false,
-      "auto",
-      "auto | baseline | before-edge | text-before-edge | middle | central | after-edge | text-after-edge | ideographic | alphabetic | hanging | mathematical"
+      "baseline",
+      "baseline | text-bottom | alphabetic | ideographic | middle | central | mathematical | hanging | text-top | before-edge | text-before-edge | after-edge | text-after-edge"
     ],
     "mask-type": [
       false,
@@ -1343,7 +1489,7 @@
     "background-clip": [
       false,
       "border-box",
-      "[ <visual-box> | text | border-area ]#"
+      "[ <visual-box> | border-area || text ]#"
     ],
     "print-color-adjust": [
       true,
@@ -1388,7 +1534,8 @@
     "attr()": "attr( <declaration-value> )",
     "symbols()": "symbols( <symbols-type>? <string>+ )",
     "animateable-feature": "scroll-position | contents | <custom-ident>",
-    "radial-size": "<radial-extent> | <length-percentage [0,∞]>{1,2}",
+    "radial-size": "<radial-extent> | <length-percentage [0,∞]> | [ <radial-extent> | <length-percentage [0,∞]> ]{2}",
+    "circle()": "circle( [ <radial-extent> | <length-percentage [0,∞]> ]? [ at <position> ]? )",
     "ellipse()": "ellipse( [ <radial-extent> | <length-percentage [0,∞]> ]{0,2} [ at <position> ]? )",
     "xywh()": "xywh( <length-percentage>{2} <length-percentage [0,∞]>{2} [ round <'border-radius'> ]? )",
     "custom-params": "<dashed-ident> [ <number> | <percentage> | none ]+"

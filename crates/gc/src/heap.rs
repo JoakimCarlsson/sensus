@@ -423,10 +423,12 @@ impl Heap {
     }
 
     /// Collects if at least so many bytes were allocated since the last time,
-    /// for when much of them is likely to be dead.
+    /// for when much of them is likely to be dead. What is dead is freed at
+    /// once, as it may own much more than its cells.
     pub fn collect_grown(&self, least: usize) {
         if self.bytes.get() >= self.live.get() + least {
             self.collect_if_allowed();
+            self.finish_sweep();
         }
     }
 

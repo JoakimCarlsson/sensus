@@ -1,6 +1,7 @@
 //! The part of the protocol that runs next to a page: it takes commands of
 //! clients between the tasks of the page and tells them what happens.
 
+use crate::extensions::Program;
 use crate::message::{self, Answer, Sink, fail, frame_name, invalid, loader_name, unknown};
 use crate::remote::Handles;
 use dom::NodeRef;
@@ -13,15 +14,20 @@ use page::{Loader, Page};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 use web::Web;
 use web::shared::{Waker, lock};
 
 /// How long to wait for something that may never come.
 const LONGEST: Duration = Duration::from_secs(3600);
+/// How long a document may take to come before those who asked for it are told
+/// that it does.
+const SLOW: Duration = Duration::from_millis(200);
 /// How long nothing is loaded before the network counts as idle.
 const IDLE: Duration = Duration::from_millis(500);
+/// How long a picture of a page waits for those its styles name.
+const LOOKS_WAIT: Duration = Duration::from_secs(1);
 
 /// A command of a client.
 #[derive(Clone, Debug)]
@@ -34,6 +40,21 @@ pub struct Command {
     pub method: String,
     /// More about it.
     pub params: Json,
+}
+
+/// The size, place and state of a window on the desktop.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Shape {
+    /// How far it is from the left.
+    pub left: f64,
+    /// How far it is from the top.
+    pub top: f64,
+    /// The width.
+    pub width: f64,
+    /// The height.
+    pub height: f64,
+    /// The word for its state.
+    pub state: &'static str,
 }
 
 /// Something for a page to take care of.
@@ -60,6 +81,29 @@ pub enum Note {
     Close(u32),
     /// What pages may do changed.
     Granted,
+    /// Whether any certificate is accepted.
+    Trust(bool),
+    /// The page is shown in a window of an installed web app's own.
+    Standalone,
+    /// The time zone and language of the page that began a worker.
+    Settle(String, String),
+    /// The window of the page got another size or place, and its content
+    /// another size if a client chose that.
+    Resize {
+        /// Where the window is and how it is shown.
+        shape: Shape,
+        /// The size of the content.
+        content: Option<(f64, f64)>,
+    },
+    /// A page came to the front of its window or is not there anymore.
+    Shown {
+        /// The place of the page.
+        place: u32,
+        /// Whether it is in front.
+        is_shown: bool,
+        /// Whether its window is the one that is used.
+        is_used: bool,
+    },
     /// The page is to end.
     Quit,
 }
@@ -131,14 +175,48 @@ pub trait Host: Send + Sync {
     fn opened(&self, engine: u32, place: u32, opener: Option<u32>, url: &str) -> bool;
     /// A window shows something else.
     fn changed(&self, engine: u32, place: u32, title: &str, url: &str);
+    /// A response a window is to store began to come.
+    fn download_begins(&self, engine: u32, place: u32, url: &str, name: &str);
+    /// What a window was to store could not be loaded.
+    fn download_failed(&self, engine: u32, place: u32, url: &str, name: &str);
     /// A window got something to be stored under a name.
     fn downloaded(&self, engine: u32, place: u32, url: &str, name: &str, body: &[u8]);
     /// A page or worker starts a worker.
     fn spawned(&self, agent: &Agent, start: web::worker::Start);
+    /// A frame is shown apart from the one around it from now on, as sites
+    /// that are isolated are. `parent` is the place of the frame around it and
+    /// `around` that of the frame clients follow which that is in. Returns
+    /// whether it has to wait until clients are ready.
+    fn isolated(&self, engine: u32, place: u32, parent: u32, around: u32, url: &str) -> bool;
+    /// Reports whether frames of other sites than what is around them are
+    /// targets of their own.
+    fn splits_frames(&self) -> bool;
+    /// A frame that was shown apart is not anymore, or is gone.
+    fn joined(&self, engine: u32, place: u32);
     /// A window was closed.
     fn closed(&self, engine: u32, place: u32);
+    /// Returns what extensions add to a document of a page.
+    fn programs(&self, engine: u32, address: &url::Url, is_top: bool) -> Vec<Program>;
+    /// A window crashed. It stays, but is not offered to new clients.
+    fn crashed(&self, engine: u32, place: u32);
     /// The page ended.
     fn ended(&self, engine: u32);
+    /// A client brought a window to the front.
+    fn activated(&self, engine: u32, place: u32);
+}
+
+/// A command that asked for a document and waits for it.
+pub struct Visit {
+    /// The number of the request.
+    pub ticket: u32,
+    /// The number of the command.
+    pub command: i64,
+    /// Who sent it.
+    pub session: Rc<Session>,
+    /// The place of the window.
+    pub place: u32,
+    /// When a server began to answer.
+    pub since: Option<Instant>,
 }
 
 /// What a session wants to be told about.
@@ -156,6 +234,16 @@ pub enum Topic {
     Log,
     /// Nodes.
     Dom,
+    /// Questions about accounts of other sites.
+    Accounts,
+    /// Measurements.
+    Performance,
+    /// What the browser finds wrong.
+    Audits,
+    /// The tools documents offer to agents.
+    WebMcp,
+    /// The choices of devices pages wait for.
+    DeviceAccess,
 }
 
 /// A client that follows a window.
@@ -173,13 +261,25 @@ pub struct Session {
     /// Functions of the client by name, with the world they are for.
     pub bindings: RefCell<Vec<(String, Option<String>)>>,
     /// Programs for new documents.
-    pub scripts: RefCell<Vec<Preload>>,
+    pub scripts: RefCell<Vec<Rc<Preload>>>,
     /// Whether it takes care of elements that are dragged.
     pub intercepts_drags: Cell<bool>,
     /// Whether it takes care of controls that want files.
     pub intercepts_files: Cell<bool>,
+    /// Whether it turns down controls that want files.
+    pub cancels_files: Cell<bool>,
+    /// Whether it is told about them in any case.
+    pub follows_files: Cell<bool>,
+    /// Whether what programs log comes with copies for WebDriver.
+    pub copies: Cell<bool>,
+    /// The stream of pictures it asked for.
+    pub cast: RefCell<Option<crate::capture::Cast>>,
     /// Whether it follows the page around this worker.
     pub is_shadow: bool,
+    /// The numbers of the nodes whose children it was sent.
+    pub listed: RefCell<HashSet<u32>>,
+    /// What its searches of the DOM found.
+    pub searches: RefCell<Vec<Vec<u32>>>,
 }
 
 impl Session {
@@ -210,6 +310,8 @@ pub struct Preload {
     pub source: String,
     /// The world it runs in, if not that of the page.
     pub world: Option<String>,
+    /// The channels the function in the source gets, if it is one.
+    pub channels: Option<Json>,
 }
 
 /// Where programs of clients run: a window or a world in it.
@@ -246,6 +348,12 @@ pub struct Frame {
     pub mime: String,
     /// Whether it shows nothing yet, not even an empty page.
     pub is_blank: bool,
+    /// The site its document belongs to.
+    pub site: String,
+    /// Whether it is kept apart from that site by a sandbox.
+    pub is_apart: bool,
+    /// Whether clients follow it apart from the frame around it.
+    pub is_remote: bool,
 }
 
 /// An answer that comes once a promise is settled.
@@ -264,6 +372,8 @@ pub struct Awaited {
     pub has_preview: bool,
     /// The group of the value.
     pub group: String,
+    /// How it is copied for WebDriver.
+    pub copied: Json,
 }
 
 /// Something a program wrote to the console.
@@ -294,7 +404,7 @@ pub struct Kept {
     /// What programs wrote, for clients that come later.
     pub logs: RefCell<VecDeque<Logged>>,
     /// Nodes by number.
-    pub nodes: RefCell<Vec<NodeRef>>,
+    pub nodes: RefCell<Vec<Option<NodeRef>>>,
     /// The numbers of nodes by address.
     pub numbers: RefCell<HashMap<usize, u32>>,
 }
@@ -341,8 +451,12 @@ pub struct Agent {
     last: Cell<u32>,
     /// Where the first window goes once clients are ready.
     pub start: RefCell<Option<url::Url>>,
+    /// Commands for a worker whose script did not come yet.
+    late: RefCell<Vec<Command>>,
+    /// Pictures to take once what styles name is there, or some time passed.
+    shots: RefCell<Vec<(Command, Instant)>>,
     /// Commands to go to an address, by the number of the request.
-    pub visits: RefCell<Vec<(u32, i64, Rc<Session>)>>,
+    pub visits: RefCell<Vec<Visit>>,
     /// What is known about requests.
     pub traffic: crate::traffic::Traffic,
     /// What clients have not read yet.
@@ -351,26 +465,36 @@ pub struct Agent {
     pub coverage: crate::coverage::Coverage,
     /// The trace that records.
     pub tracing: crate::tracing::Tracing,
+    /// What clients know about the tools of documents.
+    pub tools: crate::webmcp::Tools,
     /// Whether a window got something to be stored just now.
     pub is_download: Cell<bool>,
     /// Whether a client goes to an address right now.
     pub is_going: Cell<bool>,
     /// What clients pretend.
     pub pretence: RefCell<crate::emulation::Pretence>,
+    /// The files clients chose last, by the number of the control.
+    pub chosen: RefCell<HashMap<u32, Vec<String>>>,
     /// Whether the page is to end.
     is_over: Cell<bool>,
     /// The name of the frame a worker was made in; none for pages.
     pub owner: Option<String>,
+    /// Whether it is a worker several pages use.
+    pub is_apart: bool,
+    /// The workers it began.
+    pub workers: RefCell<Vec<Weak<Link>>>,
 }
 
 impl Agent {
-    /// Makes an agent for a page, or for a worker if it has an owner.
+    /// Makes an agent for a page, or for a worker if it has an owner. The flag
+    /// tells whether several pages use that.
     pub fn new(
         page: Page,
         engine: u32,
         link: Arc<Link>,
         host: Arc<dyn Host>,
         owner: Option<String>,
+        is_apart: bool,
     ) -> Rc<Agent> {
         let kept = Rc::new(Kept::default());
         let roots = Rc::clone(&kept);
@@ -387,15 +511,21 @@ impl Agent {
             last: Cell::new(0),
             start: RefCell::default(),
             visits: RefCell::default(),
+            late: RefCell::default(),
+            shots: RefCell::default(),
             traffic: crate::traffic::Traffic::default(),
             streams: crate::print::Streams::default(),
             coverage: crate::coverage::Coverage::default(),
             tracing: crate::tracing::Tracing::default(),
+            tools: crate::webmcp::Tools::default(),
             is_download: Cell::new(false),
             is_going: Cell::new(false),
             pretence: RefCell::default(),
+            chosen: RefCell::default(),
             is_over: Cell::new(false),
             owner,
+            is_apart,
+            workers: RefCell::default(),
         });
         agent.web().is_controlled.set(true);
         let main = match agent.owner {
@@ -417,6 +547,29 @@ impl Agent {
         if was_offline != is_offline {
             self.web().tell_online(!is_offline);
         }
+    }
+
+    /// Changes the time zone and language programs see, also in the workers it
+    /// began. Returns whether there is such a time zone, and changes nothing
+    /// otherwise.
+    pub fn relocate(&self, zone: String, locale: String) -> bool {
+        let mut overrides = self.loader().overrides.borrow_mut();
+        let old_zone = std::mem::replace(&mut overrides.zone, zone.clone());
+        let old_locale = std::mem::replace(&mut overrides.locale, locale.clone());
+        drop(overrides);
+        if !self.page.settle() {
+            let mut overrides = self.loader().overrides.borrow_mut();
+            (overrides.zone, overrides.locale) = (old_zone, old_locale);
+            return false;
+        }
+        self.workers.borrow_mut().retain(|link| {
+            let link = link.upgrade();
+            if let Some(link) = &link {
+                link.put(Note::Settle(zone.clone(), locale.clone()));
+            }
+            link.is_some()
+        });
+        true
     }
 
     /// Returns the engine.
@@ -462,6 +615,22 @@ impl Agent {
         at
     }
 
+    /// Returns the place of the nearest frame around a place, or the place
+    /// itself, that clients follow on its own.
+    pub fn root_of(&self, place: u32) -> u32 {
+        let frames = self.kept.frames.borrow();
+        let mut at = place;
+        while let Some(parent) = frames
+            .iter()
+            .find(|frame| frame.place == at)
+            .filter(|frame| !frame.is_remote)
+            .and_then(|frame| frame.parent)
+        {
+            at = parent;
+        }
+        at
+    }
+
     /// Looks at a frame.
     pub fn frame<R>(&self, place: u32, look: impl FnOnce(&mut Frame) -> R) -> Option<R> {
         let mut frames = self.kept.frames.borrow_mut();
@@ -476,15 +645,15 @@ impl Agent {
         self.frame(place, |frame| frame.window)
     }
 
-    /// Returns the sessions that follow the window around a place and want to
-    /// be told about something.
+    /// Returns the sessions that follow the frame tree a place is in and want
+    /// to be told about something.
     pub fn listeners(&self, place: u32, topic: Topic) -> Vec<Rc<Session>> {
         let sessions = self.sessions.borrow();
         if sessions.is_empty() {
             return Vec::new();
         }
-        let top = self.top_of(place);
-        let fits = |session: &&Rc<Session>| session.place == top && session.wants(topic);
+        let root = self.root_of(place);
+        let fits = |session: &&Rc<Session>| session.place == root && session.wants(topic);
         sessions.iter().filter(fits).cloned().collect()
     }
 
@@ -520,6 +689,32 @@ impl Agent {
         sessions.iter().find(|known| known.name == name).cloned()
     }
 
+    /// Reports whether a page waits for pictures its styles name.
+    fn lacks_looks(&self, command: &Command) -> bool {
+        let session = self.session(&command.session);
+        let document = session.and_then(|session| self.document_of(&session).ok());
+        document.is_some_and(|document| {
+            let _ = self.web().view_of(document);
+            web::document::info(document).is_some_and(|info| info.album.is_waiting())
+        })
+    }
+
+    /// Takes the pictures of pages that waited long enough. Returns how long to
+    /// wait until the next look, at most `wait`.
+    fn settle_shots(self: &Rc<Self>, wait: Duration) -> Duration {
+        let mut wait = wait;
+        for (command, until) in self.shots.take() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() || !self.lacks_looks(&command) {
+                self.command(&command);
+            } else {
+                wait = wait.min(left);
+                self.shots.borrow_mut().push((command, until));
+            }
+        }
+        wait
+    }
+
     /// Runs the page and commands until it is to end.
     pub fn run(self: &Rc<Self>) {
         while !self.is_over.get() {
@@ -530,7 +725,16 @@ impl Agent {
             if self.is_over.get() {
                 break;
             }
+            if !self.late.borrow().is_empty() && !self.web().is_worker_loading() {
+                for command in self.late.take() {
+                    self.command(&command);
+                }
+            }
             let wait = self.settle_network();
+            let wait = crate::capture::cast(self, wait);
+            let wait = self.settle_tools(wait);
+            let wait = self.settle_shots(wait);
+            self.settle_prompts();
             if !self.page.step(wait) {
                 if self.owner.is_some() {
                     self.web().rest();
@@ -565,7 +769,13 @@ impl Agent {
                     scripts: RefCell::default(),
                     intercepts_drags: Cell::new(false),
                     intercepts_files: Cell::new(false),
+                    cancels_files: Cell::new(false),
+                    follows_files: Cell::new(false),
+                    copies: Cell::new(false),
+                    cast: RefCell::default(),
                     is_shadow,
+                    listed: RefCell::default(),
+                    searches: RefCell::default(),
                 });
                 if self.owner.is_some() && !is_shadow && self.web().is_worker_ready() {
                     session.send("Inspector.workerScriptLoaded", message::nothing());
@@ -585,7 +795,20 @@ impl Agent {
                     }
                 }
             }
-            Note::Command(command) => self.command(&command),
+            Note::Command(command) => {
+                let is_run = matches!(
+                    command.method.as_str(),
+                    "Runtime.evaluate" | "Runtime.callFunctionOn"
+                );
+                if is_run && self.owner.is_some() && self.web().is_worker_loading() {
+                    self.late.borrow_mut().push(command);
+                } else if command.method == "Page.captureScreenshot" && self.lacks_looks(&command) {
+                    let until = Instant::now() + LOOKS_WAIT;
+                    self.shots.borrow_mut().push((command, until));
+                } else {
+                    self.command(&command);
+                }
+            }
             Note::Release(place) => self.release(place),
             Note::Close(_) if self.owner.is_some() => self.web().stop_worker(),
             Note::Close(place) => {
@@ -595,6 +818,40 @@ impl Agent {
                 }
             }
             Note::Granted => self.web().grants_changed(),
+            Note::Standalone => {
+                let mut device = self.web().device.get();
+                device.is_standalone = true;
+                self.web().set_device(device);
+            }
+            Note::Resize { shape, content } => {
+                let mut device = self.web().device.get();
+                (device.left, device.top) = (shape.left, shape.top);
+                device.outer = Some((shape.width, shape.height));
+                device.is_hidden = shape.state == "minimized";
+                let is_emulated = self.pretence.borrow().is_emulated;
+                if let Some((width, height)) = content.filter(|_| !is_emulated) {
+                    (device.width, device.height) = (width, height);
+                    device.screen_width = device.screen_width.max(shape.width);
+                    device.screen_height = device.screen_height.max(shape.height);
+                    self.pretence.borrow_mut().size = content;
+                }
+                self.web().set_device(device);
+            }
+            Note::Shown {
+                place,
+                is_shown,
+                is_used,
+            } => {
+                if let Some(window) = self.window_at(place) {
+                    self.web().set_front(window, is_shown, is_used);
+                }
+            }
+            Note::Trust(is_insecure) => {
+                self.loader().overrides.borrow_mut().is_insecure = is_insecure;
+            }
+            Note::Settle(zone, locale) => {
+                self.relocate(zone, locale);
+            }
             Note::Quit => self.is_over.set(true),
         }
     }
@@ -611,8 +868,11 @@ impl Agent {
             self.web().release_window(window);
         } else if let Some(url) = self.start.borrow_mut().take() {
             self.page.navigate(url);
-        } else if self.frame(place, |frame| frame.is_blank) == Some(true) {
-            self.show_blank(window, true);
+        } else if self.top_of(place) == place
+            && self.frame(place, |f| f.is_blank) == Some(true)
+            && !self.web().is_heading(window)
+        {
+            self.show_blank(window, true, true);
         }
     }
 
@@ -629,6 +889,7 @@ impl Agent {
     /// Runs a command. Returns nothing if the answer comes later.
     fn dispatch(self: &Rc<Self>, session: &Rc<Session>, command: &Command) -> Option<Answer> {
         let (domain, name) = command.method.split_once('.').unwrap_or_default();
+        self.flush_tools();
         match domain {
             "Sensus" => Some(crate::read::run(self, session, name, &command.params)),
             "Runtime" => crate::runtime::run(self, session, name, command),
@@ -648,8 +909,22 @@ impl Agent {
                 name,
                 &command.params,
             )),
+            "Autofill" if name == "trigger" => Some(crate::nodes::autofill(self, &command.params)),
+            "Autofill" if matches!(name, "enable" | "disable") => Some(Ok(message::nothing())),
+            "DeviceAccess" => Some(crate::devices::run(self, session, name, &command.params)),
+            "BluetoothEmulation" if web::devices::emulate(name, &command.params) => {
+                Some(Ok(message::nothing()))
+            }
+            "HeapProfiler" if name == "takeHeapSnapshot" => Some(crate::heap::take(self, session)),
             "HeapProfiler" if name == "collectGarbage" => {
+                self.forget_gone_nodes();
                 self.web().heap.collect();
+                Some(Ok(message::nothing()))
+            }
+            "WebMCP" => Some(crate::webmcp::run(self, session, name, &command.params)),
+            "Performance" => Some(crate::measure::run(self, session, name)),
+            "Audits" if matches!(name, "enable" | "disable") => {
+                session.follow(Topic::Audits, name == "enable");
                 Some(Ok(message::nothing()))
             }
             "Security" if name == "setIgnoreCertificateErrors" => {
@@ -671,11 +946,17 @@ impl Agent {
             )),
             "Profiler" => Some(crate::coverage::run_profiler(self, name)),
             "Tracing" => Some(crate::tracing::run(self, session, name, &command.params)),
-            "Security" | "Performance" | "Audits" | "HeapProfiler" | "Inspector"
-            | "ServiceWorker" | "WebAuthn" | "Overlay"
+            "Security" | "HeapProfiler" | "Inspector" | "ServiceWorker" | "Overlay"
                 if matches!(name, "enable" | "disable") =>
             {
                 Some(Ok(message::nothing()))
+            }
+            "WebAuthn" => Some(crate::passkeys::run(self, name, &command.params)),
+            "FedCm" => {
+                if matches!(name, "enable" | "disable") {
+                    session.follow(Topic::Accounts, name == "enable");
+                }
+                Some(crate::passkeys::run_accounts(self, name, &command.params))
             }
             "Log" => Some(match name {
                 "enable" | "disable" => {
@@ -719,6 +1000,30 @@ impl Agent {
                 _ => false,
             });
             let Some(note) = note else { return };
+            self.take(note);
+        }
+    }
+
+    /// Takes care of clients of a frame that is now shown apart, until they
+    /// let it go on.
+    pub fn hold_apart(self: &Rc<Self>, place: u32) {
+        let is_about = |note: &Note| match note {
+            Note::Attach { place: other, .. } => *other == place,
+            Note::Detach(_) => true,
+            Note::Command(command) => self
+                .session(&command.session)
+                .is_some_and(|session| session.place == place),
+            _ => false,
+        };
+        while let Some(note) = self.link.wait_briefly(PATIENCE, is_about) {
+            if let Note::Command(command) = &note
+                && command.method == "Runtime.runIfWaitingForDebugger"
+            {
+                if let Some(session) = self.session(&command.session) {
+                    self.answer(&session, command.id, Ok(message::nothing()));
+                }
+                return;
+            }
             self.take(note);
         }
     }
@@ -787,6 +1092,19 @@ impl Agent {
             } else {
                 wait = wait.min(left);
             }
+        }
+        let mut slow = Vec::new();
+        for visit in &*self.visits.borrow() {
+            let Some(since) = visit.since else { continue };
+            let left = (since + SLOW).saturating_duration_since(now);
+            if left.is_zero() {
+                slow.push((visit.place, visit.ticket));
+            } else {
+                wait = wait.min(left);
+            }
+        }
+        for (place, ticket) in slow {
+            self.visited(place, ticket, None);
         }
         for place in quiet {
             self.reach(place, "networkAlmostIdle");
@@ -875,6 +1193,7 @@ impl Agent {
             group: "console",
             context,
             session: session.number,
+            copied: None,
         };
         crate::remote::show(self.web(), &self.handles, value, look)
             .unwrap_or_else(|_| object! { "type": "undefined" })

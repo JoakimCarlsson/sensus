@@ -55,6 +55,10 @@ body {
   display: block
 }
 
+:root {
+  view-transition-name: root
+}
+
 body {
   margin: 8px
 }
@@ -907,6 +911,10 @@ noscript {
 img:is([sizes="auto" i], [sizes^="auto," i]) {
   contain: size !important;
   contain-intrinsic-size: 300px 150px
+}
+
+:not(:root):fullscreen::backdrop {
+  background: #000
 }
 
 :fullscreen {

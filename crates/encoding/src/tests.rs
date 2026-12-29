@@ -81,3 +81,22 @@ fn pages_declare_their_encoding() {
         Encoding::UTF_16BE
     );
 }
+
+/// Checks that a declaration after the first kilobyte of a head counts.
+#[test]
+fn heads_declare_late() {
+    let fallback = named("windows-1252");
+    let pad = "\n".repeat(1100);
+    let head = format!(
+        "<!DOCTYPE html>\n<head>\n<link rel=match href=x>{pad}<meta charset=\"windows-1251\">\n</head>"
+    );
+    assert_eq!(
+        sniff(head.as_bytes(), None, fallback).name(),
+        "windows-1251"
+    );
+    let after = format!("<head>{pad}</head><meta charset=\"windows-1251\">");
+    assert_eq!(
+        sniff(after.as_bytes(), None, fallback).name(),
+        "windows-1252"
+    );
+}

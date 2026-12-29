@@ -163,7 +163,13 @@ impl Style {
             let numbers = BOUNDS[group]..BOUNDS[group + 1];
             let values = numbers.map(|number| {
                 let property = Property(number as u16);
-                if is_line_width(property) && property != Property::WEBKIT_TEXT_STROKE_WIDTH {
+                let keeps_width = matches!(
+                    property,
+                    Property::WEBKIT_TEXT_STROKE_WIDTH
+                        | Property::COLUMN_RULE_WIDTH
+                        | Property::ROW_RULE_WIDTH
+                );
+                if is_line_width(property) && !keeps_width {
                     return Value::ZERO;
                 }
                 match property {
@@ -277,11 +283,24 @@ impl Style {
         }
     }
 
+    /// Reports whether the element names a colour scheme other than `normal`.
+    pub fn has_color_scheme(&self) -> bool {
+        let items = self.get(Property::COLOR_SCHEME).items();
+        !items.iter().all(|item| item.is(Word::NORMAL))
+    }
+
     /// Reports whether the element asks for colours for dark pages.
     pub fn is_dark(&self, device: &Device) -> bool {
         let items = self.get(Property::COLOR_SCHEME).items();
         let has = |word: Word| items.iter().any(|item| item.is(word));
         has(Word::DARK) && (device.is_dark || !has(Word::LIGHT))
+    }
+
+    /// Reports whether the element is shown dark, by its own style or because
+    /// the page is and it asks for nothing else.
+    pub fn shows_dark(&self, device: &Device) -> bool {
+        self.is_dark(device)
+            || !self.has_color_scheme() && crate::cascade::has_page_scheme(device)
     }
 
     /// Returns the colour of the text.
@@ -465,11 +484,17 @@ fn generic(value: &Value, basis: &Basis) -> Value {
             ))
         }
         Value::Function(function) => {
-            if function.items.iter().all(is_settled) && basis.zoom == 1.0 {
+            let is_gradient = function.name.name().ends_with("gradient");
+            let is_plain = function.items.iter().all(is_settled);
+            if !is_gradient && is_plain && basis.zoom == 1.0 {
                 return value.clone();
             }
-            let items = function.items.iter().map(|item| generic(item, basis));
-            let mut items: Vec<Value> = items.collect();
+            let mut items = if is_gradient {
+                compute_gradient(&function.items, basis)
+            } else {
+                let items = function.items.iter();
+                items.map(|item| generic(item, basis)).collect()
+            };
             if basis.zoom != 1.0 {
                 items = zoom_matrix(function.name, items, basis.zoom);
             }
@@ -623,6 +648,42 @@ fn side_percent(word: Word) -> Option<f64> {
     }
 }
 
+/// Returns the items of what a gradient starts with, with the position after
+/// `at` as computed and left out if it is the middle.
+fn compute_gradient(items: &[Value], basis: &Basis) -> Vec<Value> {
+    let first = items
+        .iter()
+        .position(|item| *item == Value::Mark(','))
+        .unwrap_or(items.len());
+    let worked =
+        |items: &[Value]| -> Vec<Value> { items.iter().map(|item| generic(item, basis)).collect() };
+    let Some(at) = items[..first].iter().position(|item| item.is(Word::AT)) else {
+        return worked(items);
+    };
+    let end = items[at..first]
+        .iter()
+        .position(|item| item.is(Word::IN))
+        .map_or(first, |found| at + found);
+    let position = &items[at + 1..end];
+    let made = match position.len() {
+        2 => position
+            .iter()
+            .flat_map(|item| compute_position(std::slice::from_ref(item), basis))
+            .collect(),
+        _ => compute_position(position, basis),
+    };
+    let mut out = worked(&items[..at]);
+    if made != [Value::Percent(50.0), Value::Percent(50.0)] {
+        out.push(items[at].clone());
+        out.extend(made);
+    }
+    out.extend(worked(&items[end..]));
+    if out.first() == Some(&Value::Mark(',')) {
+        out.remove(0);
+    }
+    out
+}
+
 /// Turns the sides of positions into percentages.
 pub fn compute_position(items: &[Value], basis: &Basis) -> Vec<Value> {
     let mut out = Vec::with_capacity(items.len());
@@ -665,6 +726,99 @@ pub fn compute_position(items: &[Value], basis: &Basis) -> Vec<Value> {
 /// it, as in `background-position-x`.
 fn is_single_axis(items: &[Value]) -> bool {
     items[0].word().is_some() && items[1].word().is_none()
+}
+
+/// Works out a basic shape, alone or with the box it is measured from:
+/// `rect()` and `xywh()` become `inset()`, the position of a circle or ellipse
+/// is given in lengths and percentages, and their radii are never negative.
+fn compute_shape(value: &Value, basis: &Basis) -> Value {
+    match value {
+        Value::List(items) => Value::list(
+            items
+                .iter()
+                .map(|item| compute_shape(item, basis))
+                .collect(),
+        ),
+        Value::Function(shape) if matches!(shape.name, Word::CIRCLE | Word::ELLIPSE) => {
+            let at = shape.items.iter().position(|item| item.is(Word::AT));
+            let (radii, place) = shape.items.split_at(at.unwrap_or(shape.items.len()));
+            let mut items: Vec<Value> = radii
+                .iter()
+                .map(|radius| match generic(radius, basis) {
+                    Value::Size(length, unit) => Value::Size(length.max(0.0), unit),
+                    other => other,
+                })
+                .collect();
+            if let [at, position @ ..] = place {
+                items.push(at.clone());
+                items.extend(compute_position(position, basis));
+            }
+            Value::function(shape.name, items)
+        }
+        Value::Function(shape) if matches!(shape.name, Word::RECT | Word::XYWH) => {
+            inset_of(shape, basis).unwrap_or_else(|| generic(value, basis))
+        }
+        other => generic(other, basis),
+    }
+}
+
+/// Returns the `inset()` that covers what `rect()` or `xywh()` cover.
+fn inset_of(shape: &Function, basis: &Basis) -> Option<Value> {
+    let sides: Vec<Value> = shape
+        .items
+        .get(..4)?
+        .iter()
+        .map(|side| generic(side, basis))
+        .collect();
+    let rest = shape.items[4..].iter().map(|item| generic(item, basis));
+    let from_whole = |parts: &[&Value]| {
+        let mut sum = vec![Calc::Leaf(Value::Percent(100.0))];
+        sum.extend(parts.iter().map(|part| {
+            let part = match part {
+                Value::Calc(calc) => (**calc).clone(),
+                other => Calc::Leaf((*other).clone()),
+            };
+            Calc::Negate(Box::new(part))
+        }));
+        match from_calc(Calc::Sum(sum).simplify()) {
+            Value::Calc(calc) if matches!(&*calc, Calc::Sum(parts) if parts.iter().any(|part| *part == Calc::Leaf(Value::ZERO))) => {
+                Value::Percent(100.0)
+            }
+            other => other,
+        }
+    };
+    let or = |side: &Value, usual: Value| {
+        if side.is(Word::AUTO) {
+            usual
+        } else {
+            side.clone()
+        }
+    };
+    let mut items = if shape.name == Word::RECT {
+        let far = |side: &Value| {
+            if side.is(Word::AUTO) {
+                Value::Percent(0.0)
+            } else {
+                from_whole(&[side])
+            }
+        };
+        vec![
+            or(&sides[0], Value::Percent(0.0)),
+            far(&sides[1]),
+            far(&sides[2]),
+            or(&sides[3], Value::Percent(0.0)),
+        ]
+    } else {
+        vec![
+            sides[1].clone(),
+            from_whole(&[&sides[0], &sides[2]]),
+            from_whole(&[&sides[1], &sides[3]]),
+            sides[0].clone(),
+        ]
+    };
+    crate::parse::shorten_sides(&mut items);
+    items.extend(rest);
+    Some(Value::function(Word::INSET, items))
 }
 
 /// Works out the width of a line in whole device pixels.
@@ -777,6 +931,26 @@ pub fn compute(property: Property, value: &Value, basis: &Basis) -> Value {
                 Value::List(items) => Value::list(items.iter().map(each).collect()),
                 value => each(value),
             }
+        }
+        Property::CLIP_PATH | Property::SHAPE_OUTSIDE | Property::OBJECT_VIEW_BOX => {
+            compute_shape(value, basis)
+        }
+        Property::CONTAIN => {
+            let items = value.items();
+            let has = |word: Word| items.iter().any(|item| item.is(word));
+            let is_content = has(Word::LAYOUT) && has(Word::STYLE) && has(Word::PAINT);
+            if items.len() == 4 && is_content && has(Word::SIZE) {
+                Word::STRICT.into()
+            } else if items.len() == 3 && is_content {
+                Word::CONTENT.into()
+            } else {
+                value.clone()
+            }
+        }
+        Property::POSITION_AREA => {
+            let words: Vec<Word> = value.items().iter().filter_map(Value::word).collect();
+            let words = crate::position_area::computed(&words);
+            Value::list(words.into_iter().map(Value::Word).collect())
         }
         Property::ANIMATION_TIMING_FUNCTION | Property::TRANSITION_TIMING_FUNCTION => {
             crate::easing::settle(&generic(value, basis))

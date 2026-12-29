@@ -206,6 +206,49 @@ fn rounding(items: &[Value], rect: &Rect) -> Corners {
     paint::round_corners(rect, own)
 }
 
+/// Returns the rectangle `inset()`, `rect()` or `xywh()` stand for in a box of
+/// some size, from its corner.
+pub fn rectangle(function: &Function, (width, height): (f64, f64)) -> Option<Rect> {
+    let items = function.items.split(|item| item.is(Word::ROUND)).next()?;
+    let sizes: Vec<&Value> = items.iter().collect();
+    let (left, top, right, bottom) = if function.name == Word::XYWH {
+        let read = |at: usize, whole: f64| sizes.get(at)?.resolve(whole);
+        let (x, y) = (read(0, width)?, read(1, height)?);
+        (x, y, x + read(2, width)?, y + read(3, height)?)
+    } else {
+        let own = four(&sizes)?;
+        let read = |at: usize, usual: f64| {
+            let whole = if at % 2 == 1 { width } else { height };
+            own[at].resolve(whole).unwrap_or(usual)
+        };
+        if function.name == Word::INSET {
+            let (top, right, bottom, left) =
+                (read(0, 0.0), read(1, 0.0), read(2, 0.0), read(3, 0.0));
+            let share = |one: f64, other: f64, whole: f64| {
+                if one + other > whole && one + other > 0.0 {
+                    let by = whole / (one + other);
+                    (one * by, other * by)
+                } else {
+                    (one, other)
+                }
+            };
+            let (left, right) = share(left, right, width);
+            let (top, bottom) = share(top, bottom, height);
+            (left, top, width - right, height - bottom)
+        } else {
+            let (top, right) = (read(0, 0.0), read(1, width));
+            let (bottom, left) = (read(2, height), read(3, 0.0));
+            (left, top, right.max(left), bottom.max(top))
+        }
+    };
+    Some(Rect::new(
+        left as f32,
+        top as f32,
+        (right - left).max(0.0) as f32,
+        (bottom - top).max(0.0) as f32,
+    ))
+}
+
 /// Returns the outline a function such as `circle()` stands for in a box.
 /// `middle` is the center of a circle or ellipse that is not told where it is,
 /// from the corner of the box; without one it is the middle of the box.
@@ -219,9 +262,7 @@ pub fn basic(
     let mut outline = Outline::default();
     let mut rule = Rule::NonZero;
     let round = items.iter().position(|item| item.is(Word::ROUND));
-    let (sizes, rounds) = items.split_at(round.unwrap_or(items.len()));
-    let sizes: Vec<&Value> = sizes.iter().collect();
-    let rounds = rounds.get(1..).unwrap_or(&[]);
+    let rounds = round.map_or(&[][..], |round| &items[round + 1..]);
     let at = items.iter().position(|item| item.is(Word::AT));
     let center = || match (at, middle) {
         (Some(at), _) => place(&items[at + 1..], (width, height)),
@@ -230,42 +271,8 @@ pub fn basic(
     };
     match function.name {
         Word::INSET | Word::RECT | Word::XYWH => {
-            let (left, top, right, bottom) = if function.name == Word::XYWH {
-                let read = |at: usize, whole: f64| sizes.get(at)?.resolve(whole);
-                let (x, y) = (read(0, width)?, read(1, height)?);
-                (x, y, x + read(2, width)?, y + read(3, height)?)
-            } else {
-                let own = four(&sizes)?;
-                let read = |at: usize, usual: f64| {
-                    let whole = if at % 2 == 1 { width } else { height };
-                    own[at].resolve(whole).unwrap_or(usual)
-                };
-                if function.name == Word::INSET {
-                    let (top, right, bottom, left) =
-                        (read(0, 0.0), read(1, 0.0), read(2, 0.0), read(3, 0.0));
-                    let share = |one: f64, other: f64, whole: f64| {
-                        if one + other > whole && one + other > 0.0 {
-                            let by = whole / (one + other);
-                            (one * by, other * by)
-                        } else {
-                            (one, other)
-                        }
-                    };
-                    let (left, right) = share(left, right, width);
-                    let (top, bottom) = share(top, bottom, height);
-                    (left, top, width - right, height - bottom)
-                } else {
-                    let (top, right) = (read(0, 0.0), read(1, width));
-                    let (bottom, left) = (read(2, height), read(3, 0.0));
-                    (left, top, right.max(left), bottom.max(top))
-                }
-            };
-            let rect = Rect::new(
-                around.x + left as f32,
-                around.y + top as f32,
-                (right - left).max(0.0) as f32,
-                (bottom - top).max(0.0) as f32,
-            );
+            let own = rectangle(function, (width, height))?;
+            let rect = Rect::new(around.x + own.x, around.y + own.y, own.width, own.height);
             add(&mut outline, &rect, &rounding(rounds, &rect));
         }
         Word::CIRCLE | Word::ELLIPSE => {

@@ -2,6 +2,7 @@
 
 use crate::bind::{Class, NEW, call};
 use crate::canvas::Canvas;
+use crate::codecs::frame::FrameData;
 use crate::files::blob_of;
 use crate::idl::Interface;
 use crate::object::data;
@@ -120,6 +121,10 @@ pub struct BitmapData {
     pub surface: RefCell<Option<Arc<Surface>>>,
     /// Whether programs may look at them.
     pub is_clean: Cell<bool>,
+    /// Whether a texture gets them multiplied by alpha.
+    pub is_multiplied: bool,
+    /// The pixels without alpha in the colors, if that was asked for.
+    pub raw: RefCell<Option<Vec<[u8; 4]>>>,
 }
 
 unsafe impl Trace for BitmapData {
@@ -149,7 +154,7 @@ impl Web {
         is_wide: bool,
         is_deep: bool,
     ) -> Result<Obj> {
-        let count = u64::from(width) * u64::from(height) * 4;
+        let count = (u64::from(width) * u64::from(height)).saturating_mul(4);
         if count > 1 << 32 {
             let message = "Out of memory at ImageData creation";
             return Err(self.fail(ErrorKind::Range, message));
@@ -204,11 +209,40 @@ impl Web {
 
     /// Makes an `ImageBitmap`.
     pub fn new_image_bitmap(&self, surface: Arc<Surface>, is_clean: bool) -> Obj {
+        self.new_bitmap(surface, is_clean, true)
+    }
+
+    /// Makes an `ImageBitmap` that textures get multiplied by alpha or not.
+    pub fn new_bitmap(&self, surface: Arc<Surface>, is_clean: bool, is_multiplied: bool) -> Obj {
         let made = BitmapData {
             surface: RefCell::new(Some(surface)),
             is_clean: Cell::new(is_clean),
+            is_multiplied,
+            raw: RefCell::default(),
         };
         self.new_platform(Interface::named("ImageBitmap"), made)
+    }
+
+    /// Returns pixels whose colors never were multiplied by alpha, for a canvas
+    /// or a picture that has them and where that matters.
+    pub fn plain_pixels(&self, object: Obj, surface: &Surface) -> Option<Vec<[u8; 4]>> {
+        if let Some(bitmap) = data::<BitmapData>(&object) {
+            return bitmap.raw.borrow().clone();
+        }
+        if let Some(frame) = data::<FrameData>(&object) {
+            return frame.plain();
+        }
+        if let Some(canvas) = self.canvas_of(object) {
+            return canvas.plain().map(|pixels| pixels.to_vec());
+        }
+        if image::are_opaque(&surface.pixels) {
+            return None;
+        }
+        let node = self.as_node(object.into())?;
+        let loaded = with_picture(node, |shown| shown.loaded.clone())??;
+        let bitmap = loaded.bitmap()?;
+        let fits = (bitmap.width, bitmap.height) == (surface.width, surface.height);
+        fits.then_some(bitmap.pixels)
     }
 
     /// Returns the pixels of what programs may draw. Nothing is returned for
@@ -218,6 +252,16 @@ impl Web {
     ///
     /// Fails if it can never be drawn.
     pub fn drawable(&self, value: Value) -> Result<Option<Drawable>> {
+        self.drawable_as(value, true)
+    }
+
+    /// Returns the pixels of what programs may draw, turned as its style says if
+    /// that counts.
+    ///
+    /// # Errors
+    ///
+    /// Fails if it can never be drawn.
+    fn drawable_as(&self, value: Value, is_styled: bool) -> Result<Option<Drawable>> {
         let fail = |message: &str| Err(self.fail_dom("InvalidStateError", message));
         let Some(object) = value.as_object() else {
             return Ok(None);
@@ -232,6 +276,12 @@ impl Web {
                 is_clean: bitmap.is_clean.get(),
             }));
         }
+        if let Some(frame) = data::<FrameData>(&object) {
+            return match frame.drawable() {
+                None => fail("The VideoFrame has been closed"),
+                found => Ok(found),
+            };
+        }
         if let Some(canvas) = self.canvas_of(object) {
             let (width, height) = canvas.size();
             if width == 0 || height == 0 {
@@ -240,6 +290,7 @@ impl Web {
             if canvas.is_given.get() {
                 return fail("The image source is detached.");
             }
+            crate::canvas::check_layers(self, &canvas)?;
             return Ok(Some(Drawable {
                 surface: canvas.snapshot(),
                 size: (width.into(), height.into()),
@@ -249,9 +300,21 @@ impl Web {
         let Some(node) = self.as_node(value) else {
             return Ok(None);
         };
+        if node.is_html(dom::name::video) {
+            return Ok(self.drawable_video(node));
+        }
         let shown = with_picture(node, |shown| {
-            let loaded = shown.loaded.clone();
-            (shown.progress, loaded, shown.size())
+            let loaded = shown.loaded.clone().map(|own| match is_styled {
+                true => own.styled(|| self.style_of(node)),
+                false => own,
+            });
+            let natural = loaded.as_ref().and_then(|own| shown.natural_of(own));
+            let turned = natural.and_then(|own| own.width.zip(own.height));
+            let size = match loaded.as_ref().is_some_and(|own| own.vector.is_none()) {
+                true => turned,
+                false => shown.size(),
+            };
+            (shown.progress, loaded, size)
         });
         let Some((progress, loaded, size)) = shown else {
             return Ok(None);
@@ -262,6 +325,17 @@ impl Web {
         let (Some(loaded), Some(size)) = (loaded, size) else {
             return Ok(None);
         };
+        if size.0 <= 0.0 || size.1 <= 0.0 {
+            return Ok(None);
+        }
+        if let Some(document) = loaded.vector {
+            let side = |side: f64| side.round().clamp(1.0, 16384.0) as u32;
+            return Ok(Some(Drawable {
+                surface: self.draw_still(document, size, (side(size.0), side(size.1))),
+                size,
+                is_clean: loaded.is_clean,
+            }));
+        }
         Ok(loaded.surface().map(|surface| Drawable {
             surface,
             size,
@@ -313,6 +387,11 @@ fn new_image_data(web: &Web, proto: Obj, args: &[Value]) -> Result {
             let message = "The input data length is not a multiple of 4.";
             return Err(web.fail_dom("InvalidStateError", message));
         }
+        let (is_wide, is_deep) = settings(web, args[3], false);
+        if is_deep != (view.element == Element::Float16) {
+            let message = "The pixel format does not fit the type of the array.";
+            return Err(web.fail_dom("InvalidStateError", message));
+        }
         let width = number(1).unwrap_or(0);
         if width == 0 || !(length / 4).is_multiple_of(width as usize) {
             let message = "The input data length is not a multiple of (4 * width).";
@@ -322,11 +401,6 @@ fn new_image_data(web: &Web, proto: Obj, args: &[Value]) -> Result {
         if number(2).is_some_and(|given| given != height) {
             let message = "The input data length is not equal to (4 * width * height).";
             return Err(fail_size(web, message));
-        }
-        let (is_wide, is_deep) = settings(web, args[3], false);
-        if is_deep != (view.element == Element::Float16) {
-            let message = "The pixel format does not fit the type of the array.";
-            return Err(web.fail_dom("InvalidStateError", message));
         }
         PixelData {
             width,
@@ -349,9 +423,40 @@ struct Making {
     is_flipped: bool,
     /// Whether pixels are mixed when the size changes.
     is_smooth: bool,
+    /// Whether its pixels are multiplied by alpha.
+    is_multiplied: bool,
 }
 
 impl Making {
+    /// Makes the pixels of a bitmap without alpha in the colors, given those of
+    /// the source, its size and the bitmap. Returns nothing if textures get
+    /// colors that are multiplied, or if nothing would differ.
+    fn apply_plain(
+        &self,
+        raw: Vec<[u8; 4]>,
+        [width, height]: [u32; 2],
+        made: &Surface,
+    ) -> Option<Vec<[u8; 4]>> {
+        if self.is_multiplied || image::are_opaque(&made.pixels) {
+            return None;
+        }
+        let solid = |[red, green, blue, _]: [u8; 4]| [red, green, blue, 255];
+        let colors = Surface {
+            width,
+            height,
+            pixels: raw.into_iter().map(solid).collect(),
+            record: None,
+        };
+        let fits = colors.pixels.len() == width as usize * height as usize;
+        let colors = self.apply(fits.then(|| Arc::new(colors))?)?;
+        let pairs = colors.pixels.iter().zip(&made.pixels);
+        Some(
+            pairs
+                .map(|(own, other)| [own[0], own[1], own[2], other[3]])
+                .collect(),
+        )
+    }
+
     /// Makes the pixels of a bitmap.
     fn apply(&self, surface: Arc<Surface>) -> Option<Arc<Surface>> {
         let whole = [0, 0, surface.width as i32, surface.height as i32];
@@ -466,6 +571,7 @@ fn create_bitmap(web: &Web, _: Obj, args: &[Value]) -> Result {
         size,
         is_flipped: web.string_field(options, "imageOrientation").as_deref() == Some("flipY"),
         is_smooth: web.string_field(options, "resizeQuality").as_deref() != Some("pixelated"),
+        is_multiplied: web.string_field(options, "premultiplyAlpha").as_deref() != Some("none"),
     };
     let promise = web.new_promise();
     let source = args[0].as_object().expect("it was converted");
@@ -476,7 +582,9 @@ fn create_bitmap(web: &Web, _: Obj, args: &[Value]) -> Result {
             promise,
             move || {
                 let loaded = Loaded::new(bytes, true)?;
-                Some((loaded.surface()?, true))
+                let surface = loaded.surface()?;
+                let raw = loaded.bitmap().map(|bitmap| bitmap.pixels);
+                Some((surface, raw, true))
             },
             making,
         );
@@ -487,6 +595,7 @@ fn create_bitmap(web: &Web, _: Obj, args: &[Value]) -> Result {
             let message = "The source data has been detached.";
             return Err(web.fail_dom("InvalidStateError", message));
         };
+        let raw = (!making.is_multiplied).then(|| list.clone());
         let surface = Surface {
             width: pixels.width,
             height: pixels.height,
@@ -496,29 +605,38 @@ fn create_bitmap(web: &Web, _: Obj, args: &[Value]) -> Result {
         finish_bitmap(
             web,
             promise,
-            move || Some((Arc::new(surface), true)),
+            move || Some((Arc::new(surface), raw, true)),
             making,
         );
         return Ok(promise.into());
     }
-    let Some(found) = web.drawable(args[0])? else {
+    let Some(found) = web.drawable_as(args[0], false)? else {
         let message = "The provided element has not loaded data yet.";
         return Err(web.fail_dom("InvalidStateError", message));
+    };
+    let raw = if making.is_multiplied {
+        None
+    } else {
+        web.plain_pixels(source, &found.surface)
     };
     finish_bitmap(
         web,
         promise,
-        move || Some((found.surface, found.is_clean)),
+        move || Some((found.surface, raw, found.is_clean)),
         making,
     );
     Ok(promise.into())
 }
 
+/// Pixels of a bitmap: the same without alpha in the colors, if they are known,
+/// and whether programs may look at them.
+type Read = (Arc<Surface>, Option<Vec<[u8; 4]>>, bool);
+
 /// Reads pixels in a task and answers a promise with a bitmap of them.
 fn finish_bitmap(
     web: &Web,
     promise: Obj,
-    read: impl FnOnce() -> Option<(Arc<Surface>, bool)> + 'static,
+    read: impl FnOnce() -> Option<Read> + 'static,
     making: Making,
 ) {
     let global = web.realm().global;
@@ -530,8 +648,15 @@ fn finish_bitmap(
             return;
         };
         web.enter(scope.realm(), || {
-            let made = read().and_then(|(surface, is_clean)| {
-                Some(web.new_image_bitmap(making.apply(surface)?, is_clean))
+            let made = read().and_then(|(surface, raw, is_clean)| {
+                let size = [surface.width, surface.height];
+                let surface = making.apply(surface)?;
+                let raw = raw.and_then(|raw| making.apply_plain(raw, size, &surface));
+                let bitmap = web.new_bitmap(surface, is_clean, making.is_multiplied);
+                if let Some(own) = data::<BitmapData>(&bitmap) {
+                    *own.raw.borrow_mut() = raw;
+                }
+                Some(bitmap)
             });
             match made {
                 Some(bitmap) => web.resolve_promise(promise, bitmap.into()),

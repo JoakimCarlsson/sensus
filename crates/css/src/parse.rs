@@ -1,8 +1,10 @@
 //! Reading the values of properties.
 
 use crate::calc::{self, Calc, Shape};
-use crate::color;
+use crate::color::{self, Color};
+use crate::generated::TYPES;
 use crate::grammar::{Kind, Node, Range, type_node};
+use crate::position_area;
 use crate::property::Property;
 use crate::shorthand;
 use crate::token::{Token, Tokenizer};
@@ -252,6 +254,23 @@ pub fn address(text: &str, base: &str) -> Value {
     }))
 }
 
+/// Returns which functions for anchors the lengths of a property can use:
+/// insets take both, sizes and margins only `anchor-size()`.
+fn anchors_of(property: Property) -> u8 {
+    let name = property.name();
+    if matches!(name, "top" | "left" | "right" | "bottom") || name.starts_with("inset-") {
+        calc::ANCHOR | calc::ANCHOR_SIZE
+    } else if name.starts_with("margin-")
+        || name.starts_with("min-")
+        || name.starts_with("max-")
+        || matches!(name, "width" | "height" | "block-size" | "inline-size")
+    {
+        calc::ANCHOR_SIZE
+    } else {
+        0
+    }
+}
+
 /// Properties that take lengths without units in old pages.
 fn takes_bare_lengths(property: Property) -> bool {
     const NAMES: [Property; 25] = [
@@ -346,6 +365,7 @@ impl Reader<'_, '_> {
                 found
             }
             Node::Value(kind, range) => self.kind(*kind, *range, out),
+            Node::Type(number) if TYPES[*number].0 == "position-area" => self.position_area(out),
             Node::Type(number) => self.node_inner(type_node(*number), out),
             Node::Property(property) => self.node_inner(property.grammar(), out),
             Node::Function(word, inner) => {
@@ -363,6 +383,18 @@ impl Reader<'_, '_> {
                 self.input.skip_space();
                 if !self.input.is_done() && !self.input.eat(&Token::ParenClose) {
                     return false;
+                }
+                if !tidy_symbols(*word, &mut items) {
+                    return false;
+                }
+                drop_decimal_style(*word, &mut items);
+                drop_default_radii(*word, &mut items);
+                if is_gradient(*word) {
+                    drop_shape(&mut items);
+                    tidy_gradient(&mut items);
+                }
+                if *word == Word::PALETTE_MIX {
+                    tidy_palette_mix(&mut items);
                 }
                 out.push(Value::function(*word, items));
                 true
@@ -427,10 +459,10 @@ impl Reader<'_, '_> {
     /// Reads parts in any order: all of them, or at least one.
     fn any_order(&mut self, parts: &[Node], needs_all: bool, out: &mut Vec<Value>) -> bool {
         let mut found: Vec<Option<Vec<Value>>> = parts.iter().map(|_| None).collect();
-        let mut count = 0;
+        let mut order = Vec::new();
         loop {
             let mut has_progress = false;
-            for (part, place) in parts.iter().zip(&mut found) {
+            for (number, (part, place)) in parts.iter().zip(&mut found).enumerate() {
                 if place.is_some() {
                     continue;
                 }
@@ -440,7 +472,7 @@ impl Reader<'_, '_> {
                 {
                     *place = Some(values);
                     has_progress = true;
-                    count += 1;
+                    order.push(number);
                     break;
                 }
                 self.input.back(before);
@@ -453,14 +485,46 @@ impl Reader<'_, '_> {
             let mut all = parts.iter().zip(&found);
             all.all(|(part, place)| place.is_some() || can_be_empty(part))
         } else {
-            count > 0
+            !order.is_empty()
         };
         if is_complete {
-            out.extend(found.into_iter().flatten().flatten());
+            let keeps_order = self.property == Property::POSITION_TRY_FALLBACKS
+                && parts.iter().all(|part| matches!(part, Node::Word(_)));
+            if !keeps_order {
+                order.sort_unstable();
+            }
+            for number in order {
+                out.extend(found[number].take().into_iter().flatten());
+            }
         }
         is_complete
     }
 
+    /// Reads one or two keywords of `position-area` and adds them in the
+    /// order they are written in.
+    fn position_area(&mut self, out: &mut Vec<Value>) -> bool {
+        let mut words = Vec::with_capacity(2);
+        while words.len() < 2 {
+            let mark = self.input.mark();
+            self.input.skip_space();
+            match self
+                .input
+                .word()
+                .filter(|word| position_area::is_keyword(*word))
+            {
+                Some(word) => words.push(word),
+                None => {
+                    self.input.back(mark);
+                    break;
+                }
+            }
+        }
+        let Some(words) = position_area::canonical(&words) else {
+            return false;
+        };
+        out.extend(words.into_iter().map(Value::Word));
+        true
+    }
     /// Reads the alternative that takes the most.
     fn one(&mut self, parts: &[Node], out: &mut Vec<Value>) -> bool {
         self.input.skip_space();
@@ -514,6 +578,13 @@ impl Reader<'_, '_> {
             | Kind::Frequency
             | Kind::Zero => self.numeric(kind, range),
             Kind::Text => match self.input.next() {
+                Some(Token::String(text)) if range.1.is_finite() => {
+                    let tag = text.trim_end_matches(' ');
+                    let is_tag = text.is_ascii()
+                        && range.0 <= tag.len() as f64
+                        && text.len() as f64 <= range.1;
+                    is_tag.then(|| Value::text(tag))
+                }
                 Some(Token::String(text)) => Some(Value::text(text.as_ref())),
                 _ => None,
             },
@@ -566,6 +637,12 @@ impl Reader<'_, '_> {
 
     /// Returns a name of the page, unless it is a keyword that cannot be one.
     fn custom_name(&self, name: &str) -> Option<Value> {
+        let is_joining = ["and", "or", "not"]
+            .iter()
+            .any(|word| name.eq_ignore_ascii_case(word));
+        if is_joining && self.property == Property::CONTAINER_NAME {
+            return None;
+        }
         let word = Word::find(name);
         if let Some(word) = word {
             let is_line = matches!(
@@ -586,7 +663,14 @@ impl Reader<'_, '_> {
                             Property::PAGE | Property::WILL_CHANGE | Property::VIEW_TRANSITION_NAME
                         )
                 }
-                Word::NONE => !is_line && self.property != Property::FONT_FAMILY,
+                Word::NONE => {
+                    !is_line
+                        && !matches!(
+                            self.property,
+                            Property::FONT_FAMILY | Property::COLOR_SCHEME
+                        )
+                }
+                _ if self.property == Property::FONT_FAMILY => false,
                 Word::DEFAULT => true,
                 Word::NORMAL | Word::ONLY => self.property == Property::COLOR_SCHEME,
                 Word::ALL => self.property == Property::WILL_CHANGE,
@@ -665,6 +749,17 @@ impl Reader<'_, '_> {
                     Kind::Length | Kind::LengthPercentage => {
                         let is_bare = self.context.is_quirky && takes_bare_lengths(self.property);
                         let is_fine = number == 0.0 || is_bare && range.has(number);
+                        let keeps_number = number == 0.0
+                            && matches!(
+                                self.property,
+                                Property::BORDER_IMAGE_OUTSET
+                                    | Property::BORDER_IMAGE_WIDTH
+                                    | Property::STROKE_WIDTH
+                                    | Property::STROKE_DASHOFFSET
+                            );
+                        if keeps_number {
+                            return Some(Value::Number(0.0));
+                        }
                         is_fine.then_some(Value::Size(number, Unit::Px))
                     }
                     Kind::Zero => (number == 0.0).then_some(Value::Size(0.0, Unit::Deg)),
@@ -692,9 +787,17 @@ impl Reader<'_, '_> {
             Token::Function(name) => {
                 let name = Word::find(name).filter(|name| calc::is_math(*name))?;
                 let mixes = kind == Kind::LengthPercentage;
-                let (calc, shape) = calc::read(&mut self.input, name, mixes, &[])?;
+                let anchors = anchors_of(self.property);
+                let (calc, shape) = if anchors == 0 || measure != Some(Measure::Length) {
+                    calc::read(&mut self.input, name, mixes, &[])?
+                } else {
+                    calc::read_anchored(&mut self.input, name, mixes, anchors)?
+                };
                 let is_fine = is_of_kind(shape, kind, measure);
-                is_fine.then(|| Value::Calc(Rc::new(calc)))
+                is_fine.then(|| match calc {
+                    Calc::Leaf(value @ Value::Function(_)) => value,
+                    other => Value::Calc(Rc::new(other)),
+                })
             }
             _ => None,
         }
@@ -930,6 +1033,13 @@ impl Reader<'_, '_> {
                 let is_empty = |item: &Value| matches!(item, Value::Text(text) if text.is_empty());
                 items.iter().any(is_empty)
             }
+            Property::FONT_FAMILY => items.split(|item| *item == Value::Mark(',')).any(|layer| {
+                let [Value::Name(name)] = layer else {
+                    return false;
+                };
+                Word::find(name.as_str())
+                    .is_some_and(|word| word.is_global() || word == Word::DEFAULT)
+            }),
             _ => false,
         };
         (found && !items.is_empty() && !is_broken).then(|| tidy(property, items))
@@ -1054,6 +1164,15 @@ fn tidy_family(items: &[Value]) -> Vec<Value> {
                 if is_name && Word::find(text).is_none() {
                     return vec![Value::Name(Atom::new(text))];
                 }
+                let is_phrase = text.contains(' ')
+                    && text.split(' ').all(|word| {
+                        let mut tokenizer = Tokenizer::new(word);
+                        matches!(tokenizer.next(), Some(Token::Ident(name)) if name == word)
+                            && tokenizer.next().is_none()
+                    });
+                if is_phrase {
+                    return vec![Value::Phrase(Atom::new(text))];
+                }
                 return layer.to_vec();
             }
             [_] => return layer.to_vec(),
@@ -1062,9 +1181,194 @@ fn tidy_family(items: &[Value]) -> Vec<Value> {
                 other => other.word().map_or("", Word::name),
             }),
         };
-        vec![Value::text(text.collect::<Vec<_>>().join(" "))]
+        let text = text.collect::<Vec<_>>().join(" ");
+        let is_plain = text.split(' ').all(|word| {
+            let mut tokenizer = Tokenizer::new(word);
+            matches!(tokenizer.next(), Some(Token::Ident(name)) if name == word)
+                && tokenizer.next().is_none()
+        });
+        match is_plain {
+            true => vec![Value::Phrase(Atom::new(&text))],
+            false => vec![Value::text(text)],
+        }
     });
     join_layers(layers.collect())
+}
+
+/// Brings `palette-mix()` into its form: the way of mixing is left out if it
+/// is the usual one, shares follow their palettes, missing shares are worked
+/// out where all others are plain percentages, and shares that are all even
+/// are left out.
+fn tidy_palette_mix(items: &mut Vec<Value>) {
+    let mut groups: Vec<Vec<Value>> = items
+        .split(|item| *item == Value::Mark(','))
+        .map(<[Value]>::to_vec)
+        .collect();
+    let mut method = None;
+    if groups
+        .first()
+        .and_then(|first| first.first())
+        .is_some_and(|item| item.is(Word::IN))
+    {
+        let mut way = groups.remove(0);
+        if way.get(1).is_some_and(|item| item.is(Word::XYZ)) {
+            way[1] = Word::XYZ_D65.into();
+        }
+        if way.get(2).is_some_and(|item| item.is(Word::SHORTER)) {
+            way.truncate(2);
+        }
+        let is_usual = way.len() == 2 && way[1].is(Word::OKLAB);
+        method = (!is_usual).then_some(way);
+    }
+    for group in &mut groups {
+        if group.len() == 2 && matches!(group[0], Value::Percent(_) | Value::Calc(_)) {
+            group.swap(0, 1);
+        }
+    }
+    let plain = |group: &Vec<Value>| match group.get(1) {
+        Some(Value::Percent(share)) => Some(Some(*share)),
+        None => Some(None),
+        Some(_) => None,
+    };
+    let shares: Option<Vec<Option<f64>>> = groups.iter().map(plain).collect();
+    if let Some(shares) = shares {
+        let given: f64 = shares.iter().flatten().sum();
+        let missing = shares.iter().filter(|share| share.is_none()).count();
+        let is_filled = missing > 0 && missing < shares.len() && given <= 100.0;
+        let rest = (100.0 - given) / missing.max(1) as f64;
+        let filled: Vec<Option<f64>> = shares
+            .iter()
+            .map(|share| share.or(is_filled.then_some(rest)))
+            .collect();
+        let even = 100.0 / filled.len() as f64;
+        let is_even = filled.iter().all(|share| *share == Some(even));
+        for (group, share) in groups.iter_mut().zip(filled) {
+            group.truncate(1);
+            if !is_even {
+                group.extend(share.map(Value::Percent));
+            }
+        }
+    }
+    *items = method
+        .into_iter()
+        .chain(groups)
+        .collect::<Vec<_>>()
+        .join(&Value::Mark(','));
+}
+
+/// Reports whether a function makes a gradient.
+fn is_gradient(word: Word) -> bool {
+    word.name().ends_with("gradient")
+}
+
+/// Leaves out the shape and size of a radial gradient where its other words
+/// or the defaults say it.
+fn drop_shape(items: &mut Vec<Value>) {
+    let end_of = |items: &[Value]| {
+        items
+            .iter()
+            .position(|item| *item == Value::Mark(',') || item.is(Word::AT) || item.is(Word::IN))
+            .unwrap_or(items.len())
+    };
+    let end = end_of(items);
+    if let Some(at) = items[..end]
+        .iter()
+        .position(|item| item.is(Word::FARTHEST_CORNER))
+    {
+        items.remove(at);
+    }
+    let end = end_of(items);
+    let sizes = items[..end]
+        .iter()
+        .filter(|item| matches!(item, Value::Size(..) | Value::Percent(_) | Value::Calc(_)))
+        .count();
+    let is_circle = items[..end].iter().any(|item| item.is(Word::CIRCLE));
+    let said = match sizes {
+        0 if !is_circle => Word::ELLIPSE,
+        1 => Word::CIRCLE,
+        2 => Word::ELLIPSE,
+        _ => return,
+    };
+    if let Some(at) = items[..end].iter().position(|item| item.is(said)) {
+        items.remove(at);
+    }
+    if items.first() == Some(&Value::Mark(',')) {
+        items.remove(0);
+    }
+}
+
+/// Puts the way colours are mixed last in what a gradient starts with, and
+/// leaves it out if it is the usual one: `oklab` if a colour is not of the
+/// old kind and `srgb` otherwise.
+fn tidy_gradient(items: &mut Vec<Value>) {
+    let end = items
+        .iter()
+        .position(|item| *item == Value::Mark(','))
+        .unwrap_or(items.len());
+    let Some(at) = items[..end].iter().position(|item| item.is(Word::IN)) else {
+        return;
+    };
+    let is_way = |item: &Value| {
+        item.word().is_some_and(|word| {
+            matches!(
+                word,
+                Word::SHORTER | Word::LONGER | Word::INCREASING | Word::DECREASING
+            )
+        })
+    };
+    let length = match items.get(at + 2) {
+        Some(next) if is_way(next) => 4,
+        _ => 2,
+    };
+    if at + length > end {
+        return;
+    }
+    let mut way: Vec<Value> = items.drain(at..at + length).collect();
+    let mut end = end - length;
+    if way[1].is(Word::XYZ) {
+        way[1] = Word::XYZ_D65.into();
+    }
+    if way.get(2).is_some_and(|item| item.is(Word::SHORTER)) {
+        way.truncate(2);
+    }
+    let is_new = items.iter().any(|item| {
+        matches!(item, Value::Color(color) if !matches!(**color, Color::Legacy(_) | Color::System(_)))
+    });
+    let usual = if is_new { Word::OKLAB } else { Word::SRGB };
+    if way.len() > 2 || !way[1].is(usual) {
+        let added = way.len();
+        items.splice(end..end, way);
+        end += added;
+    }
+    if end == 0 && !items.is_empty() {
+        items.remove(0);
+    }
+}
+
+/// Gives every counter name of a counter property the number it takes when none
+/// is written, except the name of list items, which is told apart by that.
+fn with_counter_numbers(items: Vec<Value>, usual: f64) -> Vec<Value> {
+    let mut made = Vec::with_capacity(items.len() * 2);
+    let mut iter = items.into_iter().peekable();
+    while let Some(item) = iter.next() {
+        let is_name = match &item {
+            Value::Name(name) => name.as_str() != "list-item",
+            Value::Word(word) => {
+                *word != Word::NONE && !word.is_global() && *word != Word::LIST_ITEM
+            }
+            _ => false,
+        };
+        let has_number = match iter.peek() {
+            Some(Value::Number(_) | Value::Calc(_)) => true,
+            Some(Value::Function(function)) => function.name.name() != "reversed",
+            _ => false,
+        };
+        made.push(item);
+        if is_name && !has_number {
+            made.push(Value::Number(usual));
+        }
+    }
+    made
 }
 
 /// Brings a value into the shortest form.
@@ -1080,6 +1384,31 @@ fn tidy(property: Property, mut items: Vec<Value>) -> Value {
                 items[0] = Value::Number(share / 100.0);
             }
         }
+        Property::COUNTER_RESET | Property::COUNTER_SET | Property::COUNTER_INCREMENT => {
+            items = with_counter_numbers(
+                items,
+                if property == Property::COUNTER_INCREMENT {
+                    1.0
+                } else {
+                    0.0
+                },
+            );
+        }
+        Property::FONT_FEATURE_SETTINGS => {
+            let layers = items
+                .split(|item| *item == Value::Mark(','))
+                .map(|layer| match layer {
+                    [tag, Value::Word(Word::ON)] => vec![tag.clone()],
+                    [tag, Value::Word(Word::OFF)] => vec![tag.clone(), Value::Number(0.0)],
+                    [tag, Value::Number(number)] if *number == 1.0 => vec![tag.clone()],
+                    other => other.to_vec(),
+                })
+                .collect();
+            items = join_layers(layers);
+        }
+        Property::FONT_SIZE_ADJUST if items.len() == 2 && items[0].is(Word::EX_HEIGHT) => {
+            items.remove(0);
+        }
         Property::FONT_FAMILY => items = tidy_family(&items),
         Property::ANIMATION_NAME => {
             for item in &mut items {
@@ -1092,6 +1421,10 @@ fn tidy(property: Property, mut items: Vec<Value>) -> Value {
                     }
                 }
             }
+        }
+        Property::FONT_STYLE if matches!(&items[..], [word, Value::Size(angle, _)] if word.is(Word::OBLIQUE) && *angle == 0.0) =>
+        {
+            items = vec![Word::NORMAL.into()];
         }
         Property::ANIMATION_RANGE_START | Property::ANIMATION_RANGE_END => {
             let usual = match property {
@@ -1193,14 +1526,15 @@ fn tidy(property: Property, mut items: Vec<Value>) -> Value {
         Property::OFFSET_PATH if items.len() == 2 => {
             items.retain(|item| !item.is(Word::BORDER_BOX));
         }
-        Property::CONTAIN => {
-            let has = |word: Word| items.iter().any(|item| item.is(word));
-            let is_content = has(Word::LAYOUT) && has(Word::STYLE) && has(Word::PAINT);
-            if items.len() == 4 && is_content && has(Word::SIZE) {
-                items = vec![Word::STRICT.into()];
-            } else if items.len() == 3 && is_content {
-                items = vec![Word::CONTENT.into()];
-            }
+        Property::GRID_TEMPLATE_ROWS | Property::GRID_TEMPLATE_COLUMNS
+            if !items.iter().any(|item| item.is(Word::SUBGRID)) =>
+        {
+            drop_empty_names(&mut items);
+        }
+        Property::FLEX_WRAP
+            if items.len() == 2 && items.iter().any(|item| item.is(Word::BALANCE)) =>
+        {
+            items.retain(|item| !item.is(Word::WRAP));
         }
         Property::OVERFLOW_X | Property::OVERFLOW_Y => {
             if items[0].is(Word::OVERLAY) {
@@ -1217,6 +1551,74 @@ fn tidy(property: Property, mut items: Vec<Value>) -> Value {
         _ => {}
     }
     Value::list(items)
+}
+
+/// Removes the brackets of lines without names, also inside `repeat()`.
+fn drop_empty_names(items: &mut Vec<Value>) {
+    let mut at = 0;
+    while at < items.len() {
+        if items[at] == Value::Mark('[') && items.get(at + 1) == Some(&Value::Mark(']')) {
+            items.drain(at..at + 2);
+            continue;
+        }
+        if let Value::Function(function) = &mut items[at] {
+            drop_empty_names(&mut Rc::make_mut(function).items);
+        }
+        at += 1;
+    }
+}
+
+/// Brings `symbols()` into its form: `symbolic` is left out as it is the usual
+/// system. Fails when `numeric` or `alphabetic` has fewer than two symbols.
+fn tidy_symbols(name: Word, items: &mut Vec<Value>) -> bool {
+    if name != Word::SYMBOLS {
+        return true;
+    }
+    let count = items
+        .iter()
+        .filter(|item| matches!(item, Value::Text(_)))
+        .count();
+    let needs_two = items
+        .first()
+        .is_some_and(|first| first.is(Word::NUMERIC) || first.is(Word::ALPHABETIC));
+    if needs_two && count < 2 {
+        return false;
+    }
+    if items.first().is_some_and(|first| first.is(Word::SYMBOLIC)) {
+        items.remove(0);
+    }
+    true
+}
+
+/// Removes the counter style of `counter()` and `counters()` when it is
+/// `decimal`, which is what they use without one.
+fn drop_decimal_style(name: Word, items: &mut Vec<Value>) {
+    if !matches!(name, Word::COUNTER | Word::COUNTERS) || items.len() < 3 {
+        return;
+    }
+    let is_decimal = match items.last() {
+        Some(Value::Name(style)) => style.as_str().eq_ignore_ascii_case("decimal"),
+        Some(Value::Word(style)) => style.name().eq_ignore_ascii_case("decimal"),
+        _ => false,
+    };
+    if is_decimal && items[items.len() - 2] == Value::Mark(',') {
+        items.truncate(items.len() - 2);
+    }
+}
+
+/// Removes the radii of a `circle()` or `ellipse()` that are all
+/// `closest-side`, which is what they are without being written.
+fn drop_default_radii(name: Word, items: &mut Vec<Value>) {
+    if !matches!(name, Word::CIRCLE | Word::ELLIPSE) {
+        return;
+    }
+    let count = items.iter().take_while(|item| !item.is(Word::AT)).count();
+    if items[..count]
+        .iter()
+        .all(|item| item.is(Word::CLOSEST_SIDE))
+    {
+        items.drain(..count);
+    }
 }
 
 /// Puts layers together with commas between them.
@@ -1335,9 +1737,10 @@ pub fn is_sibling_function(name: &str) -> bool {
 /// valid with any count.
 fn is_valid_count(property: Property, text: &str, pieces: &[Piece], context: Context) -> bool {
     let is_only = pieces.iter().all(|piece| match &piece.token {
+        Token::Function(name) if crate::function::is_dashed_name(name) => false,
         Token::Function(name) => {
             is_sibling_function(name)
-                || !["var", "env", "attr", "if"]
+                || !["var", "env", "attr", "if", "inherit", "random-item"]
                     .iter()
                     .any(|known| name.eq_ignore_ascii_case(known))
         }
@@ -1350,6 +1753,45 @@ fn is_valid_count(property: Property, text: &str, pieces: &[Piece], context: Con
     made.is_some_and(|text| parse(property, &text, context, &mut Vec::new()))
 }
 
+/// Reports whether the pieces after the opening parenthesis of
+/// `random-item()` are a key and after a comma items: brackets match, an item
+/// in curly brackets is nothing else, and none has `!` or `;` of its own.
+fn has_key_and_items(pieces: &[Piece]) -> bool {
+    let mut open = Vec::new();
+    let (mut commas, mut held, mut is_closed) = (0_u32, 0_u32, false);
+    for piece in pieces {
+        let token = &piece.token;
+        match token {
+            Token::Whitespace => continue,
+            Token::BadString | Token::BadUrl => return false,
+            Token::Semicolon | Token::Delim('!') if open.is_empty() => return false,
+            Token::Comma if open.is_empty() => {
+                if commas == 0 && held == 0 {
+                    return false;
+                }
+                commas += 1;
+                (held, is_closed) = (0, false);
+                continue;
+            }
+            Token::ParenClose if open.is_empty() => return commas > 0,
+            _ if is_closed => return false,
+            Token::CurlyOpen if open.is_empty() && held > 0 => return false,
+            Token::Function(_) | Token::ParenOpen => open.push(Token::ParenClose),
+            Token::SquareOpen => open.push(Token::SquareClose),
+            Token::CurlyOpen => open.push(Token::CurlyClose),
+            Token::ParenClose | Token::SquareClose | Token::CurlyClose => {
+                if open.pop().as_ref() != Some(token) {
+                    return false;
+                }
+                is_closed = open.is_empty() && *token == Token::CurlyClose;
+            }
+            _ => {}
+        }
+        held += 1;
+    }
+    commas > 0 && open.iter().all(|closer| *closer != Token::CurlyClose)
+}
+
 /// Reports whether a value has parts that are only known for an element.
 /// Returns nothing if those are not valid.
 pub fn needs_element(pieces: &[Piece]) -> Option<bool> {
@@ -1358,12 +1800,26 @@ pub fn needs_element(pieces: &[Piece]) -> Option<bool> {
         let Token::Function(name) = &piece.token else {
             continue;
         };
-        let is_var = name.eq_ignore_ascii_case("var");
+        let is_var = name.eq_ignore_ascii_case("var") || name.eq_ignore_ascii_case("inherit");
         let is_sibling = is_sibling_function(name);
         let is_other = is_sibling
             || ["env", "attr", "if"]
                 .iter()
                 .any(|known| name.eq_ignore_ascii_case(known));
+        if crate::function::is_dashed_name(name) {
+            if !are_arguments(&pieces[at + 1..]) {
+                return None;
+            }
+            found = true;
+            continue;
+        }
+        if name.eq_ignore_ascii_case("random-item") {
+            if !has_key_and_items(&pieces[at + 1..]) {
+                return None;
+            }
+            found = true;
+            continue;
+        }
         if !is_var && !is_other {
             continue;
         }
@@ -1389,8 +1845,81 @@ pub fn needs_element(pieces: &[Piece]) -> Option<bool> {
         {
             return None;
         }
+        let has_block = || {
+            pieces[at..]
+                .iter()
+                .any(|piece| piece.token == Token::CurlyOpen)
+        };
+        if name.eq_ignore_ascii_case("inherit") && has_block() && !are_arguments(&pieces[at + 1..])
+        {
+            return None;
+        }
     }
     Some(found)
+}
+
+/// Reports whether the pieces after the opening parenthesis of a call of a
+/// function of the page start with a valid list of arguments: none is empty,
+/// one with curly brackets is nothing but the brackets and what they hold, and
+/// none has `!` or `;` of its own.
+fn are_arguments(pieces: &[Piece]) -> bool {
+    let mut depth = 0_u32;
+    let mut count = 0_u32;
+    let mut held = 0_u32;
+    let mut is_block = false;
+    let mut is_closed = false;
+    for piece in pieces {
+        let token = &piece.token;
+        if matches!(token, Token::Whitespace) {
+            continue;
+        }
+        if matches!(token, Token::BadString | Token::BadUrl) {
+            return false;
+        }
+        let ends_argument = depth == 0 && matches!(token, Token::Comma | Token::ParenClose);
+        if ends_argument {
+            let is_empty_call = *token == Token::ParenClose && count == 0 && !is_block;
+            if held == 0 && !is_empty_call {
+                return false;
+            }
+            if *token == Token::ParenClose {
+                return true;
+            }
+            count += 1;
+            (held, is_block, is_closed) = (0, false, false);
+            continue;
+        }
+        let own_level = depth == u32::from(is_block);
+        if is_closed || own_level && matches!(token, Token::Semicolon | Token::Delim('!')) {
+            return false;
+        }
+        if depth == 0 && *token == Token::CurlyOpen {
+            if held > 0 {
+                return false;
+            }
+            is_block = true;
+            depth = 1;
+            continue;
+        }
+        match token {
+            Token::Function(_) | Token::ParenOpen | Token::SquareOpen | Token::CurlyOpen => {
+                depth += 1;
+            }
+            Token::ParenClose | Token::SquareClose | Token::CurlyClose => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+                if depth == 0 && is_block {
+                    is_closed = true;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        held += 1;
+    }
+    held > 0 || count == 0
 }
 
 /// Reads a value of a property that is no shorthand.

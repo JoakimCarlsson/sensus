@@ -1,12 +1,12 @@
 //! Changes of the tree with everything that follows from them.
 
-use crate::custom::Callback;
+use crate::custom::{Callback, Registry};
 use crate::info::info;
 use crate::node::{index_of, is_connected, root, with_shadows};
 use crate::observer::Change;
 use crate::web::Web;
 use dom::{Attribute, Kind, Node, NodeRef, Tree};
-use gc::List;
+use gc::{Gc, List};
 use js::value::{Result, Value};
 
 /// Fails because a node cannot go where it should.
@@ -44,7 +44,9 @@ impl Web {
         }
         let in_document = parent.kind() == Kind::Document;
         let fits = match node.kind() {
-            Kind::Fragment | Kind::Element | Kind::Comment | Kind::Instruction => true,
+            Kind::Fragment | Kind::Shadow | Kind::Element | Kind::Comment | Kind::Instruction => {
+                true
+            }
             Kind::Text | Kind::CData => !in_document,
             Kind::Doctype => in_document,
             _ => false,
@@ -66,7 +68,7 @@ impl Web {
             child
         };
         let is_bad = match node.kind() {
-            Kind::Fragment => {
+            Kind::Fragment | Kind::Shadow => {
                 let count = |kind| node.children().filter(|node| node.kind() == kind).count();
                 let elements = count(Kind::Element);
                 elements > 1
@@ -139,7 +141,7 @@ impl Web {
     }
 
     /// Tells observers about children that came or went.
-    fn record_children(
+    pub(crate) fn record_children(
         &self,
         parent: NodeRef,
         added: &[NodeRef],
@@ -168,7 +170,7 @@ impl Web {
         child: Option<NodeRef>,
         records: bool,
     ) -> List<'_, NodeRef> {
-        let is_fragment = node.kind() == Kind::Fragment;
+        let is_fragment = matches!(node.kind(), Kind::Fragment | Kind::Shadow);
         let nodes = if is_fragment {
             node.children().collect()
         } else {
@@ -272,11 +274,16 @@ impl Web {
             return;
         }
         for inner in with_shadows(node) {
-            if let Some(shadow) = inner.shadow() {
+            if let Some(shadow) = inner.any_shadow() {
                 shadow.adopt(&self.heap, document);
             }
         }
         node.adopt(&self.heap, document);
+        let was_shown = self.global_for(old).is_some();
+        let moved = List::from_vec(&self.heap, with_shadows(node).collect());
+        for inner in moved.iter() {
+            self.rebind_adopted(*inner, was_shown);
+        }
         let all: Vec<NodeRef> = with_shadows(node)
             .filter(|node| info(*node).is_some())
             .collect();
@@ -292,7 +299,19 @@ impl Web {
 
     /// Copies a node the way programs do.
     pub fn clone_tree(&self, node: NodeRef, document: NodeRef, deep: bool) -> NodeRef {
-        let copy = self.clone_one(node, document);
+        self.clone_into_registry(node, document, deep, None)
+    }
+
+    /// Copies a node, giving `fallback` to the copies of elements that have no
+    /// registry of custom elements.
+    pub fn clone_into_registry(
+        &self,
+        node: NodeRef,
+        document: NodeRef,
+        deep: bool,
+        fallback: Option<Gc<Registry>>,
+    ) -> NodeRef {
+        let copy = self.clone_one(node, document, fallback);
         let owner = if copy.kind() == Kind::Document {
             copy
         } else {
@@ -300,12 +319,15 @@ impl Web {
         };
         let mut stack = List::new(&self.heap);
         stack.push((node, copy));
+        let mut fallbacks = vec![fallback];
         while let Some((from, to)) = stack.pop() {
+            let fallback = fallbacks.pop().flatten();
             if deep || from != node {
                 for child in from.children() {
-                    let made = self.clone_one(child, owner);
+                    let made = self.clone_one(child, owner, fallback);
                     to.append(made);
                     stack.push((child, made));
+                    fallbacks.push(fallback);
                 }
             }
             let inner = from.as_element().and_then(|element| element.inner.get());
@@ -313,27 +335,59 @@ impl Web {
             if let Some(shadow) = inner.as_shadow() {
                 if shadow.options.get().clonable {
                     let made = Node::attach_shadow(&self.heap, to, shadow.options.get());
+                    let registry = self.copy_shadow_registry(inner, made);
                     for child in inner.children() {
-                        let copy = self.clone_one(child, owner);
+                        let copy = self.clone_one(child, owner, registry);
                         made.append(copy);
                         stack.push((child, copy));
+                        fallbacks.push(registry);
                     }
                 }
             } else if deep
                 && let Some(target) = to.as_element().and_then(|element| element.inner.get())
             {
                 for child in inner.children() {
-                    let copy = self.clone_one(child, target.owner());
+                    let copy = self.clone_one(child, target.owner(), None);
                     target.append(copy);
                     stack.push((child, copy));
+                    fallbacks.push(None);
                 }
             }
         }
         copy
     }
 
+    /// Gives the copy of a shadow root the registry of the original, and
+    /// returns the one the copies of its content fall back to.
+    fn copy_shadow_registry(&self, from: NodeRef, to: NodeRef) -> Option<Gc<Registry>> {
+        let registry = self.registry_of(from);
+        match registry {
+            Some(registry) if registry.is_scoped() => {
+                self.bind_shadow(to, Some(Some(registry)));
+                Some(registry)
+            }
+            Some(_) => self
+                .document_registry(to.owner())
+                .filter(|registry| !registry.is_scoped()),
+            None => {
+                let is_kept = to
+                    .as_shadow()
+                    .is_some_and(|shadow| shadow.options.get().null_registry);
+                if !is_kept && self.global_for(to.owner()).is_some() {
+                    self.bind_shadow(to, Some(None));
+                }
+                None
+            }
+        }
+    }
+
     /// Copies a node without what is below it.
-    fn clone_one(&self, node: NodeRef, document: NodeRef) -> NodeRef {
+    fn clone_one(
+        &self,
+        node: NodeRef,
+        document: NodeRef,
+        fallback: Option<Gc<Registry>>,
+    ) -> NodeRef {
         let Some(element) = node.as_element() else {
             let copy = node.copy(&self.heap, document, false);
             if copy.kind() == Kind::Document {
@@ -343,10 +397,18 @@ impl Web {
         };
         let old = info(node);
         let is = old.map_or(dom::Atom::EMPTY, |info| info.is.get());
-        let copy = self.create_element(
+        let registry = match self.registry_of(node) {
+            Some(registry) if registry.is_scoped() => Some(registry),
+            Some(_) => self
+                .document_registry(document)
+                .filter(|registry| !registry.is_scoped()),
+            None => fallback,
+        };
+        let copy = self.create_element_in(
+            registry,
             document,
             element.namespace,
-            element.prefix,
+            element.prefix.get(),
             element.local,
             is,
             false,
@@ -364,6 +426,9 @@ impl Web {
         if copy.is_html(dom::name::img) {
             self.update_picture(copy);
         }
+        if crate::media::is_media(copy) {
+            self.media_connected(copy);
+        }
         copy
     }
 
@@ -376,6 +441,11 @@ impl Web {
         new: Option<&str>,
     ) {
         let (local, namespace) = (attribute.local, attribute.namespace);
+        if (local == dom::name::popovertarget || local == dom::Atom::new("commandfor"))
+            && let Some(info) = info(node)
+        {
+            info.invoked.set(None);
+        }
         let change = Change::Attribute {
             name: local,
             namespace,

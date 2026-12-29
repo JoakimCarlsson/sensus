@@ -2,7 +2,7 @@
 
 use crate::message::{Answer, Failure, fail, nothing, text};
 use json::{Json, object};
-use net::{Cookie, Jar, SameSite};
+use net::{Cookie, Jar, Partition, SameSite};
 use std::sync::Mutex;
 use url::Url;
 use web::shared::lock;
@@ -24,7 +24,11 @@ pub fn describe(cookie: &Cookie) -> Json {
         "secure": cookie.secure,
         "session": cookie.expires.is_none(),
         "priority": "Medium",
-        "sourceScheme": if cookie.secure { "Secure" } else { "NonSecure" },
+        "sourceScheme": match (cookie.is_sourceless, cookie.secure) {
+            (true, _) => "Unset",
+            (_, true) => "Secure",
+            _ => "NonSecure",
+        },
         "sourcePort": if cookie.secure { 443 } else { 80 },
     };
     let same_site = match cookie.same_site {
@@ -38,7 +42,8 @@ pub fn describe(cookie: &Cookie) -> Json {
     }
     if let Some(partition) = &cookie.partition {
         let key = object! {
-            "topLevelSite": partition.clone(), "hasCrossSiteAncestor": false,
+            "topLevelSite": partition.top.clone(),
+            "hasCrossSiteAncestor": partition.is_cross,
         };
         shown.set("partitionKey", key);
     }
@@ -60,7 +65,7 @@ pub fn read(given: &Json, other: Option<&Url>) -> Result<Cookie, Failure> {
     let host = match (domain, url) {
         (Some(domain), _) => domain.trim_start_matches('.').to_ascii_lowercase(),
         (None, Some(url)) if !url.hostname().is_empty() => url.hostname(),
-        _ => return fail("Invalid cookie fields"),
+        _ => return fail("At least one of the url and domain needs to be specified"),
     };
     let path = given.get("path").as_str().filter(|text| !text.is_empty());
     let mut cookie = Cookie::new(name, value, &host, path.unwrap_or("/"));
@@ -77,11 +82,16 @@ pub fn read(given: &Json, other: Option<&Url>) -> Result<Cookie, Failure> {
     let expires = given.get("expires").as_f64();
     cookie.expires = expires.filter(|expires| *expires >= 0.0);
     let partition = given.get("partitionKey");
-    let partition = partition
+    let top = partition
         .get("topLevelSite")
         .as_str()
         .or(partition.as_str());
-    cookie.partition = partition.map(str::to_owned);
+    cookie.partition = top.map(|top| Partition {
+        top: Url::parse(top, None)
+            .map_or_else(|| top.to_owned(), |top| Partition::new(None, &top).top),
+        is_cross: partition.get("hasCrossSiteAncestor").as_bool() == Some(true),
+    });
+    cookie.is_sourceless = given.get("sourceScheme").as_str() == Some("Unset");
     Ok(cookie)
 }
 

@@ -1,11 +1,11 @@
 //! What the host of the engine does for objects of its own.
 
-use super::{Descriptor, Property, Vm};
+use super::{Descriptor, Property, Realm, Vm};
 use crate::builtins::Waiting;
 use crate::object::{Obj, Object};
 use crate::symbol::Key;
 use crate::value::{Kind, Result, Value};
-use gc::{List, Marker, Trace};
+use gc::{Gc, List, Marker, Trace};
 use std::cell::Cell;
 
 /// Functions of the host.
@@ -16,6 +16,9 @@ pub struct Hooks {
     pub resolve_all: fn(&Vm, Obj),
     /// Returns a property of a [`Kind::Host`] object.
     pub own: fn(&Vm, Obj, Key) -> Result<Option<Property>>,
+    /// Fails if a property of a [`Kind::Host`] object that has no getter must
+    /// not be read as `undefined`.
+    pub read_blind: fn(&Vm, Obj) -> Result<()>,
     /// Assigns to a property of a [`Kind::Host`] object. Returns whether the
     /// property is one of the host's.
     pub set: fn(&Vm, Obj, Key, Value) -> Result<bool>,
@@ -27,6 +30,8 @@ pub struct Hooks {
     pub keys: fn(&Vm, Obj, &mut List<'_, Key>) -> Result<()>,
     /// Returns what the current realm may see of the global object of another.
     pub enter: fn(&Vm, Obj, Obj) -> Result<Obj>,
+    /// Fails if the current realm may not run a text as a program.
+    pub compile: fn(&Vm) -> Result<()>,
 }
 
 /// The data of an object that stands for a global object, which may change.
@@ -67,6 +72,31 @@ impl Vm {
         }
     }
 
+    /// Returns the realm of a prototype or plain global object of the library
+    /// whose properties may still have to be made.
+    fn home(&self, object: Obj) -> Option<Gc<Realm>> {
+        if let Some(waiting) = object.data::<Waiting>() {
+            return waiting.realm.get();
+        }
+        object.data::<Value>()?;
+        let homes = self.homes.0.borrow();
+        homes
+            .iter()
+            .find_map(|(proto, realm)| (*proto == object).then_some(*realm))
+    }
+
+    /// Asks the host whether the current realm may run a text as a program.
+    ///
+    /// # Errors
+    ///
+    /// Fails when it may not.
+    pub(crate) fn check_evaluation(&self) -> Result<()> {
+        match self.hooks.get() {
+            Some(hooks) => (hooks.compile)(self),
+            None => Ok(()),
+        }
+    }
+
     /// Stores a property a lazy object has, if it does.
     #[cold]
     pub(super) fn resolve(&self, object: Obj, key: Key) {
@@ -75,9 +105,9 @@ impl Vm {
             if [keys.length, keys.name, keys.prototype].contains(&key) {
                 self.complete_function(object);
             }
-        } else if let Some(waiting) = object.data::<Waiting>() {
+        } else if let Some(realm) = self.home(object) {
             if object.find(key).is_none() {
-                self.install_for(object, waiting, Some(key));
+                self.install_for(object, realm, Some(key));
             }
         } else if object.find(key).is_none()
             && let Some(hooks) = self.hooks.get()
@@ -100,8 +130,8 @@ impl Vm {
             return self.complete_function(object);
         }
         object.set_lazy(false);
-        if let Some(waiting) = object.data::<Waiting>() {
-            return self.install_for(object, waiting, None);
+        if let Some(realm) = self.home(object) {
+            return self.install_for(object, realm, None);
         }
         if let Some(hooks) = self.hooks.get() {
             (hooks.resolve_all)(self, object);

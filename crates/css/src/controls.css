@@ -1,0 +1,602 @@
+@namespace "http://www.w3.org/1999/xhtml";
+@namespace svg "http://www.w3.org/2000/svg";
+
+#controls {
+  writing-mode: horizontal-tb;
+  direction: ltr;
+  width: 100%;
+  height: 100%;
+  contain: paint !important;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: center;
+  font: 14px 'Roboto', 'Noto', sans-serif;
+  letter-spacing: normal;
+  word-spacing: normal;
+  text-transform: none;
+  text-align: start;
+  text-indent: 0;
+  text-decoration: none;
+  text-shadow: none;
+  white-space: normal;
+  color: #000;
+  cursor: default;
+  user-select: none;
+  visibility: inherit
+}
+
+#controls.use-default-poster {
+  background: #333
+}
+
+#overlay {
+  position: absolute;
+  width: 100%;
+  height: 100%
+}
+
+#enclosure {
+  box-sizing: border-box;
+  display: flex;
+  justify-content: flex-end;
+  flex: 1;
+  width: 100%
+}
+
+#panel {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  z-index: 0;
+  overflow: hidden;
+  min-width: 48px;
+  flex: 1;
+  font-size: 12px;
+  font-weight: normal;
+  font-style: normal
+}
+
+.video #panel {
+  --steps: hsla(0, 0%, 0%, 0) 0%, hsla(0, 0%, 0%, 0.013) 8.1%, hsla(0, 0%, 0%, 0.049) 15.5%, hsla(0, 0%, 0%, 0.104) 22.5%, hsla(0, 0%, 0%, 0.175) 29%, hsla(0, 0%, 0%, 0.259) 35.3%, hsla(0, 0%, 0%, 0.352) 41.2%, hsla(0, 0%, 0%, 0.45) 47.1%, hsla(0, 0%, 0%, 0.55) 52.9%, hsla(0, 0%, 0%, 0.648) 58.8%, hsla(0, 0%, 0%, 0.741) 64.7%, hsla(0, 0%, 0%, 0.825) 71%, hsla(0, 0%, 0%, 0.896) 77.5%, hsla(0, 0%, 0%, 0.951) 84.5%, hsla(0, 0%, 0%, 0.987) 91.9%, hsl(0, 0%, 0%) 100%;
+  background: linear-gradient(to bottom, var(--steps)) repeat-x bottom left;
+  background-size: auto 112px
+}
+
+.video.sizing-large #panel {
+  background-size: auto 222px
+}
+
+#row {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-end;
+  justify-content: flex-start;
+  position: relative;
+  width: 100%;
+  z-index: 0;
+  overflow: hidden;
+  text-align: right;
+  height: 48px;
+  min-width: 48px;
+  line-height: 48px;
+  padding: 0 0 0 16px;
+  box-sizing: border-box
+}
+
+.sizing-large #row {
+  height: 64px;
+  line-height: 64px;
+  padding: 0 16px 0 32px
+}
+
+#spacer {
+  flex: 1
+}
+
+input {
+  appearance: none;
+  margin: 0;
+  padding: 0;
+  border-width: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer
+}
+
+input:disabled {
+  cursor: default
+}
+
+input[type=button] {
+  display: block;
+  box-sizing: border-box;
+  position: relative;
+  flex-shrink: 1;
+  width: 48px;
+  height: 48px;
+  min-width: 48px
+}
+
+.sizing-large input[type=button] {
+  width: 64px;
+  height: 64px;
+  min-width: 64px
+}
+
+.audio input[type=button] {
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+  min-width: 32px
+}
+
+input[type=button]:disabled {
+  opacity: 0.3
+}
+
+.video #play {
+  margin-left: -16px
+}
+
+svg|svg {
+  display: block;
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 20px;
+  height: 20px;
+  overflow: visible;
+  pointer-events: none
+}
+
+.sizing-large #panel svg|svg {
+  width: 32px;
+  height: 32px
+}
+
+.video #panel svg|svg {
+  fill: #fff
+}
+
+.halo {
+  position: absolute;
+  width: 36px;
+  height: 36px;
+  left: 6px;
+  top: 6px;
+  border-radius: 18px;
+  z-index: -1;
+  pointer-events: none
+}
+
+.sizing-large .halo {
+  width: 44px;
+  height: 44px;
+  left: 10px;
+  top: 10px;
+  border-radius: 22px
+}
+
+.audio .halo {
+  width: 32px;
+  height: 32px;
+  left: 0;
+  top: 0;
+  border-radius: 16px
+}
+
+.video input:enabled:hover>.halo,
+.video input:enabled:focus>.halo {
+  background-color: rgba(32, 33, 36, 0.71)
+}
+
+.audio input:enabled:hover>.halo,
+.audio input:enabled:focus>.halo {
+  background-color: rgba(32, 33, 36, 0.06)
+}
+
+#volume {
+  display: flex;
+  justify-content: flex-end;
+  position: relative;
+  height: 48px;
+  min-width: 48px
+}
+
+.sizing-large #volume {
+  height: 64px;
+  min-width: 64px
+}
+
+.audio #volume {
+  height: 32px;
+  min-width: 32px
+}
+
+#volume-halo {
+  position: absolute;
+  z-index: -1;
+  background-color: #202124;
+  opacity: 0;
+  height: 36px;
+  width: 36px;
+  border-radius: 18px;
+  top: 6px;
+  right: 4px
+}
+
+.sizing-large #volume-halo {
+  height: 44px;
+  border-radius: 22px;
+  top: 10px;
+  right: 8px
+}
+
+.audio #volume-halo {
+  height: 32px;
+  border-radius: 16px;
+  top: 0;
+  right: 0
+}
+
+input[type=range] {
+  display: block;
+  position: static;
+  box-sizing: content-box !important;
+  width: auto;
+  height: 4px;
+  overflow: visible
+}
+
+#slider {
+  width: 0;
+  padding: 22px 0
+}
+
+.sizing-large #slider {
+  padding: 30px 0
+}
+
+.audio #slider {
+  padding: 14px 0
+}
+
+#slider.closed {
+  opacity: 0;
+  pointer-events: none
+}
+
+.video #timeline {
+  z-index: 0;
+  position: relative;
+  padding: 0 16px 20px
+}
+
+.sizing-large #timeline {
+  padding: 0 32px 20px
+}
+
+.audio #timeline {
+  flex: 1 0 0px;
+  width: 0;
+  padding: 14px 16px
+}
+
+.track {
+  position: relative;
+  height: 4px;
+  width: 100%;
+  border-radius: 2px;
+  background: rgba(0, 0, 0, 0.2)
+}
+
+.video .track {
+  background: rgba(255, 255, 255, 0.3);
+  box-shadow: 0 2px 10px 0 rgba(0, 0, 0, 0.5)
+}
+
+.fill {
+  position: absolute;
+  width: 100%;
+  top: 0;
+  height: 4px;
+  overflow: hidden
+}
+
+.before,
+.after {
+  position: absolute;
+  height: 4px;
+  left: 0
+}
+
+.before {
+  background: rgba(0, 0, 0, 0.87);
+  border-radius: 100px;
+  z-index: 1
+}
+
+.after {
+  background: rgba(0, 0, 0, 0.54);
+  border-radius: 2px
+}
+
+.video .before {
+  background: #fff
+}
+
+.video .after {
+  background: rgba(255, 255, 255, 0.54)
+}
+
+.thumb {
+  position: absolute;
+  top: -4px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.87);
+  box-shadow: 0 0 10px 0 #fff;
+  opacity: 0;
+  z-index: 1
+}
+
+.video .thumb {
+  background: #fff;
+  box-shadow: none
+}
+
+input:hover>.track>.thumb,
+input:focus>.track>.thumb {
+  opacity: 1
+}
+
+.state-no-source .thumb {
+  display: none
+}
+
+#current,
+#total {
+  font: 14px Roboto-Regular, Roboto, sans-serif;
+  line-height: inherit;
+  white-space: nowrap
+}
+
+.video #current,
+.video #total {
+  color: #fff
+}
+
+.audio #current,
+.audio #total {
+  opacity: 0.87;
+  flex: 0;
+  line-height: normal;
+  text-shadow: 0 0 10px #fff
+}
+
+.audio #current {
+  text-align: right;
+  margin-left: 5px
+}
+
+#total {
+  text-align: left;
+  margin-left: 4px
+}
+
+.audio #overlay,
+.audio #spacer {
+  display: none
+}
+
+.audio #enclosure {
+  max-height: 54px;
+  flex-direction: row;
+  background: #f1f3f4;
+  border-radius: 100px;
+  overflow: hidden
+}
+
+.audio #panel {
+  flex-direction: row;
+  padding: 0 10px;
+  align-items: center;
+  justify-content: flex-start
+}
+
+.menu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  max-height: 250px;
+  width: 200px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  white-space: nowrap;
+  font-size: 12px;
+  background: #fff;
+  color: #000;
+  box-shadow: 0 1px 9px 0 rgba(0, 0, 0, 0.4);
+  border-radius: 2px;
+  outline: none
+}
+
+.item {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  font: 12px Roboto-Regular, Roboto, sans-serif;
+  line-height: 48px;
+  background-color: #fff;
+  color: rgba(0, 0, 0, 0.87);
+  padding: 0 16px;
+  cursor: pointer;
+  outline: none
+}
+
+.item:hover,
+.item:focus {
+  background-color: #e0e0e0
+}
+
+.item:focus-visible {
+  border: 1px solid currentColor
+}
+
+.item>* {
+  pointer-events: none
+}
+
+.item>input[type=button],
+.sizing-large .item>input[type=button],
+.audio .item>input[type=button] {
+  position: relative;
+  margin: 0 16px 0 0;
+  flex: 0 1 auto;
+  width: 24px;
+  height: 24px;
+  min-width: 24px
+}
+
+.audio .item>input[type=button] {
+  margin: 0 6px 0 -9px;
+  width: 32px;
+  height: 32px;
+  min-width: 32px
+}
+
+.item>input svg|svg {
+  width: 24px;
+  height: 24px
+}
+
+.audio .item>input svg|svg {
+  width: 20px;
+  height: 20px
+}
+
+.item>div {
+  display: inline-grid;
+  margin: 16px 0;
+  overflow: hidden
+}
+
+.item>div.with-subtitle {
+  margin: 8px 0
+}
+
+.item span {
+  line-height: normal;
+  overflow: hidden;
+  text-overflow: ellipsis
+}
+
+.subtitle {
+  color: rgba(0, 0, 0, 0.54)
+}
+
+.choice {
+  position: relative;
+  padding-left: 58px;
+  justify-content: space-between
+}
+
+.choice>span {
+  max-width: 78px
+}
+
+.item.choice>input[type=button] {
+  width: 18px;
+  min-width: 18px;
+  height: 18px;
+  margin: 15px;
+  position: relative;
+  display: block
+}
+
+.item.choice>input svg|svg {
+  width: 18px;
+  height: 18px;
+  fill: #4285f4
+}
+
+.header {
+  min-height: 48px
+}
+
+.header>svg|svg {
+  left: 20px;
+  right: auto;
+  width: 18px;
+  height: 18px
+}
+
+#cues {
+  width: 100%;
+  height: 100%;
+  contain: paint !important;
+  overflow: hidden;
+  direction: ltr;
+  writing-mode: horizontal-tb;
+  font: 22px sans-serif;
+  text-align: center;
+  color: #fff;
+  letter-spacing: normal;
+  word-spacing: normal;
+  text-transform: none;
+  text-indent: 0;
+  text-decoration: none;
+  text-shadow: none;
+  pointer-events: none;
+  user-select: none;
+  word-break: break-word
+}
+
+
+.cue {
+  position: absolute;
+  unicode-bidi: plaintext;
+  overflow: hidden;
+  white-space: pre-wrap;
+  box-sizing: border-box;
+  flex: 0 0 auto
+}
+
+
+.box {
+  display: inline;
+  background-color: rgba(0, 0, 0, 0.8);
+  padding: 2px
+}
+
+.box b {
+  font-weight: bold
+}
+
+.box u {
+  text-decoration: underline
+}
+
+.box i {
+  font-style: italic
+}
+
+.box ruby {
+  display: ruby
+}
+
+.box rt {
+  display: ruby-text;
+  font-size: 50%;
+  line-height: normal;
+  text-align: start;
+  text-emphasis: none;
+  text-indent: 0
+}
+
+.box [when=future] {
+  color: gray
+}

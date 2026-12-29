@@ -264,6 +264,22 @@ fn has_point(
 /// The members.
 pub const CLASSES: &[Class] = &[
     (
+        "SVGElement",
+        &[call("ownerSVGElement", |web, this, _| {
+            let mut around = web.node(this).parent();
+            while let Some(node) = around {
+                let is_svg = node.as_element().is_some_and(|element| {
+                    element.namespace == Namespace::Svg && element.local == dom::name::svg
+                });
+                if is_svg {
+                    break;
+                }
+                around = node.parent();
+            }
+            Ok(web.wrap_or_null(around))
+        })],
+    ),
+    (
         "SVGGraphicsElement",
         &[
             call("getBBox", |web, this, _| {
@@ -276,6 +292,21 @@ pub const CLASSES: &[Class] = &[
             call("getScreenCTM", window_map),
         ],
     ),
+    (
+        "SVGElement",
+        &[call("ownerSVGElement", |web, this, _| {
+            let is_drawing = |node: &NodeRef| {
+                let element = node.as_element();
+                element.is_some_and(|own| {
+                    own.namespace == Namespace::Svg && own.local.as_str() == "svg"
+                })
+            };
+            let above = web.node(this).parent();
+            let own = std::iter::successors(above, |node| node.parent()).find(is_drawing);
+            Ok(web.wrap_or_null(own))
+        })],
+    ),
+    ("SVGSVGElement", &[]),
     (
         "SVGGeometryElement",
         &[

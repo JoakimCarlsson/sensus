@@ -1,9 +1,10 @@
 //! Properties of the page that were registered with a syntax.
 
 use crate::grammar::{Kind, Node, Range};
+use crate::media::Device;
 use crate::parse::{Context, Input, Reader, split};
 use crate::property::Property;
-use crate::style::{Basis, compute};
+use crate::style::{Basis, FontSizes, compute};
 use crate::token::Token;
 use crate::value::Value;
 use crate::word::Word;
@@ -167,19 +168,46 @@ pub fn matches(syntax: &str, text: &str) -> bool {
     syntax == "*" || read(syntax, text, "").is_some()
 }
 
-/// Reports whether a value means the same for all elements.
+/// Reports whether a value means the same for all elements: it has no length
+/// that is relative to a font or a container.
 pub fn is_independent(text: &str) -> bool {
     use crate::value::{Measure, Unit};
     split(text).iter().all(|piece| match &piece.token {
-        Token::Dimension(_, _, unit) => Unit::find(unit).is_none_or(|unit| {
-            unit.measure() != Measure::Length
-                || matches!(
-                    unit,
-                    Unit::Px | Unit::Cm | Unit::Mm | Unit::Q | Unit::In | Unit::Pt | Unit::Pc
-                )
-        }),
+        Token::Dimension(_, _, unit) => {
+            let lower = unit.to_ascii_lowercase();
+            let is_viewport = ["vw", "vh", "vi", "vb", "vmin", "vmax"]
+                .iter()
+                .any(|end| lower.ends_with(end));
+            Unit::find(unit).is_none_or(|unit| {
+                unit.measure() != Measure::Length
+                    || is_viewport
+                    || matches!(
+                        unit,
+                        Unit::Px | Unit::Cm | Unit::Mm | Unit::Q | Unit::In | Unit::Pt | Unit::Pc
+                    )
+            })
+        }
         _ => true,
     })
+}
+
+/// Returns the computed form of the initial value of a registered property
+/// on a device, or the value as written if the syntax allows anything.
+pub fn compute_initial(syntax: &str, text: &str, device: &Device) -> Rc<str> {
+    let basis = Basis {
+        font_size: 16.0,
+        font: FontSizes::guess(16.0),
+        line_height: 18.0,
+        root_size: 16.0,
+        root_font: FontSizes::guess(16.0),
+        root_line: 18.0,
+        container: (0.0, 0.0),
+        device,
+        is_dark: false,
+        is_vertical: false,
+        zoom: 1.0,
+    };
+    work_out(syntax, text, &basis).unwrap_or_else(|| text.into())
 }
 
 /// Works out the value of a registered property, or nothing if it is not

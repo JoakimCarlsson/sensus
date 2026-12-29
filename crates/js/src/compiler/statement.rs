@@ -290,7 +290,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
                             self.assignment(AssignOp::Plain, pattern, value)?;
                         }
                         _ => {
-                            let value = self.any(value)?;
+                            let value = self.source(value)?;
                             self.assign_pattern(pattern, value, None)?;
                         }
                     }
@@ -312,7 +312,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
     ) -> Result {
         let Pattern::Ident(name, _) = pattern else {
             if let Some(value) = value {
-                let value = self.any(value)?;
+                let value = self.source(value)?;
                 self.assign_pattern(pattern, value, Some(kind))?;
             }
             return Ok(());

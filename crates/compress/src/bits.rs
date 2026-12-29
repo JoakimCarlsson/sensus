@@ -111,6 +111,14 @@ impl<'a> Reader<'a> {
         Ok(bytes)
     }
 
+    /// Takes whole bytes after [`Reader::align`], or fewer at the end of the
+    /// input. Returns also whether there were enough.
+    pub(crate) fn most_bytes(&mut self, count: usize) -> (&'a [u8], bool) {
+        let rest = self.data.len() - self.position();
+        let bytes = self.bytes(count.min(rest)).unwrap_or_default();
+        (bytes, count <= rest)
+    }
+
     /// Returns the offset of the first byte that was not touched.
     pub(crate) fn position(&self) -> usize {
         self.at - (self.count / 8) as usize

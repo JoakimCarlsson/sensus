@@ -1,13 +1,15 @@
-//! Reads and writes pictures: PNG, JPEG, GIF, WebP, BMP and ICO.
+//! Reads and writes pictures: PNG, JPEG, GIF, WebP, AVIF, BMP and ICO.
 
+mod avif;
 mod bmp;
 mod gif;
 mod jpeg;
 mod jpeg_write;
 mod measure;
 mod png;
+mod reel;
 mod vp8;
-mod vp8_tables;
+mod vp8_write;
 mod vp8l;
 mod waves;
 mod webp;
@@ -18,14 +20,15 @@ pub use wide::wide;
 pub use jpeg_write::write_jpeg;
 pub use measure::measure;
 pub use png::write_png;
+pub use reel::Reel;
 pub use webp::write_webp;
 
-use std::sync::Arc;
+use video::{Colours, Depths, finish_deep};
 
 /// The most pixels a picture may have.
 const MOST_PIXELS: u64 = 1 << 28;
-/// The most pixels all frames of a picture may have together.
-const MOST_FRAMES_PIXELS: u64 = 1 << 29;
+/// The most pixels a picture with more than 8 bits may have.
+const MOST_DEEP_PIXELS: u64 = MOST_PIXELS / 4;
 
 /// A color with red, green, blue and alpha, where the others are not
 /// multiplied by alpha.
@@ -83,64 +86,35 @@ pub fn are_opaque(pixels: &[[u8; 4]]) -> bool {
     })
 }
 
-/// A frame of a picture, as it is shown.
-#[derive(Clone, Debug)]
-pub struct Frame {
-    /// The whole picture at that time.
-    pub bitmap: Arc<Bitmap>,
-    /// How long it is shown, in milliseconds.
-    pub duration: u32,
-}
-
-/// A picture.
+/// A picture, or the first frame of one that moves.
 #[derive(Clone, Debug)]
 pub struct Picture {
-    /// The frames. There is at least one.
-    pub frames: Vec<Frame>,
-    /// How often the frames are shown; 0 stands for forever.
-    pub loops: u32,
+    /// The pixels.
+    pub bitmap: Bitmap,
     /// How the picture is turned, as EXIF numbers it from 1 to 8.
     pub orientation: u8,
 }
 
 impl Picture {
-    /// Makes a picture that does not move.
+    /// Makes a picture that is not turned.
     fn still(bitmap: Bitmap) -> Picture {
         Picture {
-            frames: vec![Frame {
-                bitmap: Arc::new(bitmap),
-                duration: 0,
-            }],
-            loops: 1,
+            bitmap,
             orientation: 1,
         }
     }
 
-    /// Returns the first frame.
-    pub fn first(&self) -> &Arc<Bitmap> {
-        &self.frames[0].bitmap
-    }
-
-    /// Takes the first frame.
-    pub fn into_first(mut self) -> Bitmap {
-        let first = self.frames.swap_remove(0).bitmap;
-        Arc::try_unwrap(first).unwrap_or_else(|shared| (*shared).clone())
-    }
-
     /// Returns the size.
     pub fn size(&self) -> (u32, u32) {
-        (self.first().width, self.first().height)
+        (self.bitmap.width, self.bitmap.height)
     }
 
-    /// Turns all frames the way the picture says, so that none is turned
+    /// Turns the pixels the way the picture says, so that it is not turned
     /// anymore.
     pub fn turn(&mut self) {
         let how = std::mem::replace(&mut self.orientation, 1);
-        if !(2..=8).contains(&how) {
-            return;
-        }
-        for frame in &mut self.frames {
-            frame.bitmap = Arc::new(turned(&frame.bitmap, how));
+        if (2..=8).contains(&how) {
+            self.bitmap = turned(&self.bitmap, how);
         }
     }
 }
@@ -190,6 +164,8 @@ pub enum Kind {
     Gif,
     /// WebP.
     Webp,
+    /// AV1 Image File Format.
+    Avif,
     /// Windows bitmap.
     Bmp,
     /// Windows icon or cursor.
@@ -220,6 +196,7 @@ impl Kind {
             ] => Some(Kind::Webp),
             [b'B', b'M', ..] => Some(Kind::Bmp),
             [0, 0, 1 | 2, 0, ..] => Some(Kind::Ico),
+            data if avif::is_avif(data) => Some(Kind::Avif),
             _ => None,
         }
     }
@@ -231,23 +208,130 @@ impl Kind {
             Kind::Jpeg => "image/jpeg",
             Kind::Gif => "image/gif",
             Kind::Webp => "image/webp",
+            Kind::Avif => "image/avif",
             Kind::Bmp => "image/bmp",
             Kind::Ico => "image/x-icon",
         }
     }
 }
 
-/// Reads a picture.
+/// Reads a picture, of one that moves the first frame.
 ///
 /// # Errors
 ///
 /// Fails when the format is not known or nothing of the picture can be shown.
 pub fn read(data: &[u8]) -> Result<Picture, Broken> {
+    read_small(data, 0)
+}
+
+/// Reads the single picture of an AVIF file that may have frames beside it.
+///
+/// # Errors
+///
+/// Fails when there is none or it cannot be shown.
+pub fn read_item(data: &[u8]) -> Result<Picture, Broken> {
+    avif::read_item(data)
+}
+
+/// Reports whether nothing is missing at the end of a file with a single
+/// picture, as far as its format says.
+pub fn is_whole(data: &[u8]) -> bool {
+    match Kind::of(data) {
+        Some(Kind::Png) => png::is_whole(data),
+        Some(Kind::Webp) => !webp::is_cut(data),
+        _ => true,
+    }
+}
+
+/// Reports whether an AVIF file has a single picture, maybe beside frames.
+pub fn has_item(data: &[u8]) -> bool {
+    avif::is_avif(data) && avif::has_item(data)
+}
+
+/// Returns the samples of the single picture of brightness and colour of a file,
+/// as they were stored, unless parts of it can be seen through. It is not turned.
+pub fn samples(data: &[u8]) -> Option<video::Frame> {
+    match Kind::of(data)? {
+        Kind::Jpeg => jpeg::samples(data),
+        Kind::Webp => webp::samples(data),
+        Kind::Avif => avif::samples(data),
+        _ => None,
+    }
+}
+
+/// Which colours the numbers of a [`Deep`] picture are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Space {
+    /// Those of the file, whatever they mean.
+    Own,
+    /// Those of sRGB.
+    Srgb,
+    /// Those of Display P3.
+    DisplayP3,
+}
+
+/// A picture with more than 8 bits for each part of a pixel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Deep {
+    /// Pixels in a row.
+    pub width: u32,
+    /// Rows.
+    pub height: u32,
+    /// Red, green, blue and alpha, where the others are not multiplied by
+    /// alpha. Those from 0 to 1 are shown by common displays; brighter or
+    /// stronger colours lie outside.
+    pub pixels: Vec<[f32; 4]>,
+}
+
+impl Deep {
+    /// Turns the pixels into those of some space.
+    fn finish(&mut self, colours: Option<Colours>, space: Space) {
+        let is_wide = space == Space::DisplayP3;
+        let own = colours.filter(|_| space != Space::Own);
+        let own = own.and_then(|colours| Depths::new(colours, is_wide));
+        let depths = match own {
+            None if is_wide => Depths::new(Colours::SRGB, true),
+            own => own,
+        };
+        finish_deep(&mut self.pixels, depths.as_ref());
+    }
+}
+
+/// Reads the first picture of a file with all its bits. Returns nothing if
+/// it has no more than 8 of them, is damaged, or is of a kind that Chrome shows
+/// with 8 bits only, such as pictures that are turned or gray PNG files.
+pub fn read_deep(data: &[u8], space: Space) -> Option<Deep> {
+    match Kind::of(data)? {
+        Kind::Png => png::read_deep(data, space),
+        Kind::Avif => avif::read_deep(data, space),
+        _ => None,
+    }
+}
+
+/// Reads the first picture of a PNG file with its numbers as they are, whatever
+/// the file says about its colours. Returns nothing if it says nothing or is
+/// damaged.
+pub fn read_plain(data: &[u8]) -> Option<Picture> {
+    match Kind::of(data)? {
+        Kind::Png => png::read(&png::without_colours(data)?).ok(),
+        _ => None,
+    }
+}
+
+/// Reads a picture that is going to be shown at least `1 << shift` times
+/// smaller than it is. It may come out that much smaller, each pixel an average, but only by
+/// powers of two and only if that saves work.
+///
+/// # Errors
+///
+/// Fails when the format is not known or nothing of the picture can be shown.
+pub fn read_small(data: &[u8], shift: u32) -> Result<Picture, Broken> {
     match Kind::of(data).ok_or(Broken("the format is not known"))? {
         Kind::Png => png::read(data),
-        Kind::Jpeg => jpeg::read(data),
+        Kind::Jpeg => jpeg::read(data, shift),
         Kind::Gif => gif::read(data),
         Kind::Webp => webp::read(data),
+        Kind::Avif => avif::read(data),
         Kind::Bmp => bmp::read(data),
         Kind::Ico => bmp::read_icon(data),
     }
@@ -270,22 +354,4 @@ fn over(top: Pixel, below: Pixel) -> Pixel {
         ((sum + alpha / 2) / alpha) as u8
     };
     [mix(0), mix(1), mix(2), ((alpha + 127) / 255) as u8]
-}
-
-/// Counts the pixels of all frames.
-struct Budget(u64);
-
-impl Budget {
-    /// Takes the pixels of another frame.
-    ///
-    /// # Errors
-    ///
-    /// Fails when there are too many.
-    fn take(&mut self, width: u32, height: u32) -> Result<(), Broken> {
-        self.0 += u64::from(width) * u64::from(height);
-        if self.0 > MOST_FRAMES_PIXELS {
-            return Err(Broken("there are too many frames"));
-        }
-        Ok(())
-    }
 }

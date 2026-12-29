@@ -250,7 +250,7 @@ fn has_global_aria(node: NodeRef) -> bool {
 /// Returns the nodes that are shown inside of a node, in the order they are
 /// shown in.
 fn shown_children(node: NodeRef) -> Vec<NodeRef> {
-    if let Some(root) = node.shadow() {
+    if let Some(root) = node.any_shadow() {
         return root.children().collect();
     }
     if tag(node) == "slot" {
@@ -311,7 +311,7 @@ impl<'a> Builder<'a> {
             if tag(node) == "label" {
                 labels.push(node);
             }
-            let inner = node.shadow();
+            let inner = node.any_shadow();
             all.extend(inner);
             let children: Vec<NodeRef> = node.children().collect();
             all.extend(children.into_iter().rev());
@@ -1281,6 +1281,7 @@ pub fn run(agent: &Agent, session: &Session, name: &str, params: &Json) -> Answe
             agent.frame_id(agent.web().place_number(window))
         });
     agent.web().run_frame();
+    agent.web().settle_media();
     let mut builder = Builder::new(agent, document);
     builder.wanted = target;
     builder.build(document);

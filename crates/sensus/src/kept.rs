@@ -2,7 +2,7 @@
 
 use job::Failure;
 use json::{Json, object};
-use net::{Cookie, Jar, SameSite};
+use net::{Cookie, Jar, Partition, SameSite};
 use std::os::unix::fs::OpenOptionsExt;
 
 /// Reads the cookies of a file; if it is not there, there are none.
@@ -33,7 +33,10 @@ pub fn read(path: &str) -> Result<Jar, Failure> {
         cookie.http_only = is("httpOnly");
         cookie.same_site = SameSite::parse(&read("sameSite"));
         cookie.expires = item.get("expires").as_f64();
-        cookie.partition = item.get("partition").as_str().map(str::to_owned);
+        cookie.partition = item.get("partition").as_str().map(|top| Partition {
+            top: top.to_owned(),
+            is_cross: is("crossSite"),
+        });
         jar.store(cookie, false);
     }
     Ok(jar)
@@ -65,7 +68,8 @@ pub fn write(path: &str, jar: &Jar) -> Result<(), Failure> {
             item.set("expires", expires);
         }
         if let Some(partition) = &cookie.partition {
-            item.set("partition", partition.as_str());
+            item.set("partition", partition.top.as_str());
+            item.set("crossSite", partition.is_cross);
         }
         item
     });

@@ -10,6 +10,8 @@ use crate::idl::Interface;
 use crate::iterate::PAIR;
 use crate::mime::{Mime, is_token_text, split_list};
 use crate::object::data;
+use crate::resource::Ending;
+use crate::shared::lock;
 use crate::streams;
 use crate::streams::readable::{self, Source};
 use crate::web::Web;
@@ -20,8 +22,11 @@ use js::object::Obj;
 use js::value::{Result, Value};
 use js::vm::ErrorKind;
 use std::cell::{Cell, RefCell};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use url::Url;
+
+/// What made a request for a document that goes ahead of its service worker.
+pub const AHEAD: &str = "ahead";
 
 /// Which changes of headers are possible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,6 +223,8 @@ fn new_headers(web: &Web, list: Vec<(String, String)>, guard: Guard) -> Obj {
 struct Body {
     /// The bytes, if they are known.
     bytes: RefCell<Option<Arc<Vec<u8>>>>,
+    /// Whether a program gave the bytes as a `Blob`.
+    is_blob: bool,
     /// The stream, once somebody asked for it or if a program gave one.
     stream: Cell<Option<Obj>>,
     /// Whether somebody read it without a stream.
@@ -285,7 +292,11 @@ fn new_body(web: &Web, value: Value) -> Result<(Body, Option<String>)> {
         return Ok((body, None));
     }
     let (bytes, kind) = extract(web, value);
-    Ok((Body::new(bytes), kind))
+    let body = Body {
+        is_blob: value.as_object().as_ref().and_then(blob_of).is_some(),
+        ..Body::new(bytes)
+    };
+    Ok((body, kind))
 }
 
 /// Returns the stream of a body, or `null`.
@@ -441,7 +452,7 @@ struct ResponseData {
     /// The body.
     body: Body,
     /// The response behind it if programs may not look inside.
-    hidden: Option<Arc<fetching::Response>>,
+    hidden: Option<Arc<Mutex<fetching::Response>>>,
 }
 
 unsafe impl Trace for ResponseData {
@@ -650,6 +661,7 @@ fn new_request(web: &Web, proto: Obj, args: &[Value]) -> Result<Obj> {
         }
     } else if let Some(old) = old_body {
         old.check(web)?;
+        body.is_blob = old.is_blob;
         if let Some(bytes) = &*old.bytes.borrow() {
             *body.bytes.borrow_mut() = Some(bytes.clone());
             old.mark_used(web);
@@ -669,6 +681,52 @@ fn new_request(web: &Web, proto: Obj, args: &[Value]) -> Result<Obj> {
         keepalive,
     };
     Ok(web.new_platform_with(proto, Interface::named("Request"), made))
+}
+
+/// A request that is to be sent later.
+pub(crate) struct Later {
+    /// What is to be sent.
+    pub request: fetching::Request,
+    /// What stops it.
+    pub signal: Obj,
+    /// How many bytes it takes of the quota.
+    pub size: usize,
+}
+
+/// Reads the arguments of `fetch` as a request that is sent later.
+///
+/// # Errors
+///
+/// Fails as `new Request` does, with the reason of a signal that is aborted
+/// already, and with a `TypeError` for a body that is not there yet.
+pub(crate) fn later_request(web: &Web, args: &[Value]) -> Result<Later> {
+    let proto = web.proto_of_interface(Interface::named("Request"));
+    let object = new_request(web, proto, args)?;
+    let given = request(&object);
+    if let Some(reason) = abort::reason(given.signal) {
+        return Err(web.throw(reason));
+    }
+    let body = given.body.bytes.borrow().clone();
+    if given.body.is_some() && body.is_none() {
+        let message = "A deferred request cannot have a stream as its body.";
+        return Err(web.fail(ErrorKind::Type, message));
+    }
+    let mut asked = given.inner.clone();
+    asked.headers = headers(&given.headers).list.borrow().clone();
+    asked.body = body.map(|bytes| bytes.to_vec());
+    let referrer = match given.referrer.as_str() {
+        "about:client" => web.referrer_url(web.document()).to_string().len(),
+        shown => shown.len(),
+    };
+    let named = asked.headers.iter();
+    let named: usize = named.map(|(name, value)| name.len() + value.len()).sum();
+    let sent = asked.body.as_ref().map_or(0, Vec::len);
+    let size = asked.url.to_string().len() + referrer + named + sent;
+    Ok(Later {
+        request: asked,
+        signal: given.signal,
+        size,
+    })
 }
 
 /// Reports whether responses with a status have no body.
@@ -754,12 +812,14 @@ pub fn visible_headers(response: &fetching::Response, with_cookies: bool) -> Vec
 }
 
 /// Makes the `Response` for what a server returned.
-/// The body is empty if it comes later.
+/// The body is empty if it comes later, for the request whose number `ticket`
+/// begins with.
 fn show_response(
     web: &Web,
     mut found: fetching::Response,
     with_cookies: bool,
     is_head: bool,
+    ticket: Option<Obj>,
 ) -> (Obj, Option<Obj>) {
     let is_hidden = matches!(found.tainting, Tainting::Opaque | Tainting::Redirect);
     let list = if is_hidden {
@@ -767,15 +827,21 @@ fn show_response(
     } else {
         visible_headers(&found, with_cookies)
     };
-    let hidden = is_hidden.then(|| Arc::new(found.clone()));
+    let hidden = is_hidden.then(|| Arc::new(Mutex::new(found.clone())));
     let mut controller = None;
     let body = if is_hidden || is_bodiless(found.status) || is_head {
         Body::default()
     } else if found.is_partial {
         let source = Source::Native {
-            pull: |web, _, _| web.resolved(Value::UNDEFINED),
-            cancel: |web, _, _| web.resolved(Value::UNDEFINED),
-            held: streams::held([]),
+            pull: |web, held, _| {
+                web.client.took(number_in(held[0].as_object()));
+                web.resolved(Value::UNDEFINED)
+            },
+            cancel: |web, held, _| {
+                web.stop_fetch(number_in(held[0].as_object()));
+                web.resolved(Value::UNDEFINED)
+            },
+            held: streams::held([ticket.map_or(Value::UNDEFINED, Obj::into)]),
         };
         let (stream, own) = streams::bytes::new_native(web, source);
         controller = Some(own);
@@ -809,12 +875,17 @@ fn show_response(
     (shown, controller)
 }
 
+/// Returns the number of the request an array begins with, or 0.
+fn number_in(ticket: Option<Obj>) -> u32 {
+    let number = ticket.and_then(|holder| holder.dense().first()?.as_number());
+    number.unwrap_or(0.0) as u32
+}
+
 /// Stops a `fetch` whose signal was aborted.
 fn stop(vm: &js::vm::Vm, args: &js::vm::Args) -> Result {
     let web = Web::of(vm);
     let ticket = args.capture(0).as_object();
-    let number = ticket.and_then(|holder| holder.dense().first()?.as_number());
-    web.stop_fetch(number.unwrap_or(0.0) as u32);
+    web.stop_fetch(number_in(ticket));
     let coming = ticket.and_then(|holder| holder.dense().get(1)?.as_object());
     if let Some(controller) = coming {
         streams::bytes::fail_from_source(web, controller, args.get(0));
@@ -843,30 +914,39 @@ fn fetch(web: &Web, _: Obj, args: &[Value]) -> Result {
     send(web, object)
 }
 
-/// Lets the promise of a `fetch` fail.
-fn fail_fetch(web: &Web, promise: Obj, message: &str) {
-    let error = web.new_error(ErrorKind::Type, &format!("Failed to fetch: {message}"));
+/// Lets the promise of a `fetch` fail. Programs are not told why, as in
+/// other browsers, so what went wrong is passed by.
+fn fail_fetch(web: &Web, promise: Obj, _: &str) {
+    let error = web.new_error(ErrorKind::Type, "Failed to fetch");
     web.reject_promise(promise, error.into());
 }
 
 /// Takes a part of the response to a `fetch`. Held are its promise, realm,
 /// signal, what stops it and an array for its number and the controller of the
-/// body.
-fn take_piece(web: &Web, held: &[AnyGc], piece: Piece, with_cookies: bool, is_head: bool) {
+/// body. The slot keeps the response programs may not look inside, so that the
+/// rest of its body can be added.
+fn take_piece(
+    web: &Web,
+    held: &[AnyGc],
+    piece: Piece,
+    (with_cookies, is_head): (bool, bool),
+    slot: &RefCell<Option<Arc<Mutex<fetching::Response>>>>,
+) {
     let object = |at: usize| -> Obj { unsafe { Gc::from_ptr(held[at].as_ptr().cast()) } };
     let realm = unsafe { Gc::from_ptr(held[1].as_ptr().cast()) };
     let ticket = object(4);
     let coming = ticket.dense().get(1).and_then(|own| own.as_object());
-    if matches!(piece, Piece::End | Piece::Failed(_)) {
+    if matches!(piece, Piece::End(_) | Piece::Failed(_)) {
         abort::remove_algorithm(object(2), object(3).into());
     }
     web.in_realm(realm, || match (piece, coming) {
         (Piece::Start(mut found), _) => {
             found.is_partial = true;
-            let (shown, controller) = show_response(web, found, with_cookies, is_head);
+            let (shown, controller) = show_response(web, found, with_cookies, is_head, Some(ticket));
             if let Some(controller) = controller {
                 web.push(ticket, controller.into());
             }
+            *slot.borrow_mut() = response(&shown).hidden.clone();
             web.resolve_promise(object(0), shown.into());
         }
         (Piece::Data(bytes), Some(controller)) => {
@@ -877,8 +957,8 @@ fn take_piece(web: &Web, held: &[AnyGc], piece: Piece, with_cookies: bool, is_he
                 streams::bytes::fail_from_source(web, controller, error);
             }
         }
-        (Piece::End, Some(controller)) => {
-            if streams::bytes::close_from_source(web, controller).is_err() {
+        (Piece::End(_), Some(controller)) => {
+            if streams::bytes::end(web, controller).is_err() {
                 web.take_exception();
             }
         }
@@ -887,7 +967,17 @@ fn take_piece(web: &Web, held: &[AnyGc], piece: Piece, with_cookies: bool, is_he
             streams::bytes::fail_from_source(web, controller, error.into());
         }
         (Piece::Failed(message), None) => fail_fetch(web, object(0), &message),
-        (Piece::Data(_) | Piece::End, None) => {}
+        (Piece::Data(bytes), None) => {
+            web.client.took(number_in(Some(ticket)));
+            if let Some(hidden) = &*slot.borrow() {
+                lock(hidden).body.extend_from_slice(&bytes);
+            }
+        }
+        (Piece::End(_), None) => {
+            if let Some(hidden) = &*slot.borrow() {
+                lock(hidden).is_partial = false;
+            }
+        }
     });
 }
 
@@ -900,6 +990,7 @@ pub fn send(web: &Web, object: Obj) -> Result {
     let given = request(&object);
     let mut asked = given.inner.clone();
     asked.headers = headers(&given.headers).list.borrow().clone();
+    asked.is_blob_body = given.body.is_blob;
     asked.body = given
         .body
         .bytes
@@ -907,6 +998,12 @@ pub fn send(web: &Web, object: Obj) -> Result {
         .as_ref()
         .map(|bytes| bytes.to_vec());
     asked.is_lasting = given.keepalive;
+    asked.initiator = match asked.initiator {
+        AHEAD => "navigation",
+        _ => "fetch",
+    };
+    asked.is_blocking = false;
+    asked.is_paced = true;
     let with_cookies = asked.credentials == Credentials::Include;
     let is_head = asked.method == "HEAD";
     let integrity = given.integrity.clone();
@@ -922,9 +1019,12 @@ pub fn send(web: &Web, object: Obj) -> Result {
         ticket.erase(),
     ];
     let is_hidden = asked.mode == Mode::NoCors && asked.url.origin() != asked.origin;
-    if integrity.is_empty() && !is_hidden {
+    let mut asked = asked;
+    web.guard(&mut asked, web.document(), None);
+    if integrity.is_empty() && !(is_hidden && web.shared.has_services()) {
+        let slot = RefCell::default();
         let number = web.fetch_pieces(asked, held, move |web, held, piece| {
-            take_piece(web, held, piece, with_cookies, is_head);
+            take_piece(web, held, piece, (with_cookies, is_head), &slot);
         });
         web.push(ticket, number.into());
         return Ok(promise.into());
@@ -947,7 +1047,7 @@ pub fn send(web: &Web, object: Obj) -> Result {
             });
             match outcome {
                 Ok(found) => {
-                    let (shown, _) = show_response(web, found, with_cookies, is_head);
+                    let (shown, _) = show_response(web, found, with_cookies, is_head, None);
                     web.resolve_promise(object(0), shown.into());
                 }
                 Err(message) => fail_fetch(web, object(0), &message),
@@ -1006,6 +1106,7 @@ fn clone_body(web: &Web, body: &Body) -> Result<Body> {
         bytes: RefCell::new(bytes),
         stream: Cell::new(copy),
         is_used: Cell::new(false),
+        is_blob: body.is_blob,
     })
 }
 
@@ -1033,7 +1134,7 @@ pub struct Packed {
     /// The body, if there is one.
     body: Option<Arc<Vec<u8>>>,
     /// The response behind it if programs may not look inside.
-    hidden: Option<Arc<fetching::Response>>,
+    hidden: Option<Arc<Mutex<fetching::Response>>>,
 }
 
 impl Packed {
@@ -1048,7 +1149,7 @@ impl Packed {
             _ => Tainting::Basic,
         };
         if let Some(hidden) = self.hidden {
-            let mut response = Arc::unwrap_or_clone(hidden);
+            let mut response = lock(&hidden).clone();
             response.is_partial = false;
             response.tainting = tainting;
             return Some(response);
@@ -1094,6 +1195,8 @@ struct Pump {
     stream: Obj,
     /// What gets the parts.
     take: Take,
+    /// How many bytes it had until now.
+    size: Cell<u64>,
     /// What is kept for that.
     held: streams::Held,
 }
@@ -1119,11 +1222,17 @@ fn pump(web: &Web, object: Obj) {
                     .copy_bytes(chunk)
                     .filter(|_| view == Some(Element::Uint8))
                 {
-                    Some(bytes) => Piece::Data(bytes),
+                    Some(bytes) => {
+                        own.size.set(own.size.get() + bytes.len() as u64);
+                        Piece::Data(bytes)
+                    }
                     None => Piece::Failed("a part of the body is no Uint8Array".to_owned()),
                 }
             }
-            readable::Outcome::Close(_) => Piece::End,
+            readable::Outcome::Close(_) => Piece::End(Ending {
+                encoded: own.size.get(),
+                at: None,
+            }),
             readable::Outcome::Error(_) => Piece::Failed("the body broke off".to_owned()),
         };
         let goes_on = matches!(piece, Piece::Data(_));
@@ -1157,7 +1266,12 @@ pub fn stream_body(web: &Web, object: Obj, held: streams::Held, take: Take) -> O
         web.take_exception();
         return None;
     }
-    let made = Pump { stream, take, held };
+    let made = Pump {
+        stream,
+        take,
+        size: Cell::new(0),
+        held,
+    };
     let shape = web.bare_shape;
     let object = js::object::Object::with(web, js::value::Kind::Object, shape, made);
     pump(web, object);
@@ -1395,6 +1509,14 @@ pub const CLASSES: &[Class] = &[
                 Ok(body_of(&this).0.is_used().into())
             }),
             call("body", |web, this, _| Ok(stream_of(web, this))),
+            call("textStream", |web, this, _| {
+                body_of(&this).0.check(web)?;
+                let stream = match stream_of(web, this).as_object() {
+                    Some(stream) => stream,
+                    None => streams::bytes::of_bytes(web, &[]),
+                };
+                streams::transform::decoded(web, stream)
+            }),
             call("text", |web, this, _| {
                 consume(web, this, |web, _, bytes| Ok(web.text(&from_utf8(bytes))))
             }),

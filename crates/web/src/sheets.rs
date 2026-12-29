@@ -13,13 +13,68 @@ use css::cascade::{PseudoKey, Styles};
 use css::media::{Device, MediaList};
 use css::sheet::{Rule, RuleKind, Sheet};
 use css::style::Style;
-use dom::{FastMap, NodeRef, Quirks, Tree, name};
+use dom::{Atom, FastMap, NodeRef, Quirks, Tree, name};
 use encoding::Encoding;
 use gc::Gc;
 use js::object::Obj;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use url::Url;
+
+/// Reads the text of a `color-scheme` property: 1 for light and 2 for dark in
+/// the schemes it names, or nothing if the text is not valid.
+fn read_scheme(text: &str) -> Option<u8> {
+    let mut words = text.split_ascii_whitespace().map(str::to_ascii_lowercase);
+    let mut scheme = 0;
+    let mut count = 0;
+    let mut has_only = false;
+    let mut has_normal = false;
+    for word in &mut words {
+        count += 1;
+        match word.as_str() {
+            "normal" => has_normal = true,
+            "only" if !has_only => has_only = true,
+            "light" => scheme |= 1,
+            "dark" => scheme |= 2,
+            "only" | "none" | "initial" | "inherit" | "unset" | "revert" | "revert-layer"
+            | "default" => return None,
+            other
+                if other.chars().all(|letter| {
+                    letter.is_ascii_alphanumeric() || letter == '-' || letter == '_'
+                }) => {}
+            _ => return None,
+        }
+    }
+    if count == 0 || (has_normal && count > 1) {
+        return None;
+    }
+    Some(scheme)
+}
+
+/// The width pages that do not say how wide they are get on mobile devices.
+const WIDE_VIEWPORT: f64 = 980.0;
+
+/// Returns how wide the layout of a document is on a mobile device with a
+/// screen of `screen` pixels, going by its `viewport` meta element.
+fn mobile_width(document: NodeRef, screen: f64) -> f64 {
+    let meta = crate::document::head_of(document).and_then(|head| {
+        head.children().find(|node| {
+            let is_viewport = |value: String| value.eq_ignore_ascii_case("viewport");
+            node.is_html(name::meta) && attribute(*node, name::name).is_some_and(is_viewport)
+        })
+    });
+    let Some(meta) = meta else {
+        return WIDE_VIEWPORT.max(screen);
+    };
+    let content = attribute(meta, name::content).unwrap_or_default();
+    let mut settings = content.split([',', ';']);
+    let width = settings.find_map(|setting| {
+        let (key, value) = setting.split_once('=')?;
+        let is_width = key.trim().eq_ignore_ascii_case("width");
+        is_width.then(|| value.trim().parse::<f64>().ok()).flatten()
+    });
+    width.map_or(screen, |width| width.clamp(1.0, 10_000.0))
+}
 
 /// The style sheet of an element.
 pub struct Owned {
@@ -169,8 +224,67 @@ impl Web {
         let mut device = self.device.get();
         if let Some(size) = global.and_then(|global| self.frame_size(global)) {
             (device.width, device.height) = size;
+            return device;
+        }
+        let [width, height, ..] =
+            global.map_or_else(Default::default, |global| self.bounds_of(global));
+        if width > 0 {
+            device.width = f64::from(width);
+        }
+        if height > 0 {
+            device.height = f64::from(height);
+        }
+        if device.is_mobile
+            && let Some(scope) = global.and_then(|global| self.scope_of(global))
+        {
+            let width = mobile_width(scope.document(), device.width);
+            device.height = device.height * width / device.width;
+            device.width = width;
         }
         device
+    }
+
+    /// Returns the colour schemes the first valid `meta` element named
+    /// `color-scheme` of a document asks for: 1 for light and 2 for dark.
+    fn page_scheme(&self, document: NodeRef) -> u8 {
+        let info = info(document).expect("the document has data");
+        let version = crate::document::document_of(document).version.get();
+        if let Some((known, scheme)) = info.scheme.get()
+            && known == version
+        {
+            return scheme;
+        }
+        let scheme = document
+            .descendants()
+            .filter(|node| node.is_html(name::meta))
+            .filter(|node| {
+                attribute(*node, name::name)
+                    .is_some_and(|own| own.eq_ignore_ascii_case("color-scheme"))
+            })
+            .find_map(|node| read_scheme(&attribute(node, name::content)?))
+            .unwrap_or(0);
+        info.scheme.set(Some((version, scheme)));
+        scheme
+    }
+
+    /// Reads the `style` elements of a document that no window shows. Nothing is
+    /// loaded for them.
+    pub fn style_quietly(&self, document: NodeRef) {
+        for node in document.descendants().filter(|node| is_style(*node)) {
+            let sheet = Sheet::parse(Source {
+                text: css::preprocess(&crate::form::own_text(node)).into_owned(),
+                base: self.base_url(document).to_string(),
+                is_quirky: false,
+            });
+            let media = attribute(node, name::media).unwrap_or_default();
+            *sheet.media.borrow_mut() = MediaList::parse(&media);
+            *self.info(node).sheet.borrow_mut() = Some(Rc::new(Owned {
+                sheet,
+                href: None,
+                title: String::new(),
+                is_clean: true,
+            }));
+        }
     }
 
     /// Returns the styles of a document, with its rules as they are now.
@@ -187,7 +301,9 @@ impl Web {
         let motion = crate::motion::version();
         let version = crate::document::document_of(document).version.get();
         let states = crate::info::version();
-        let device = self.device_for(info.global.get());
+        let mut device = self.device_for(info.global.get());
+        device.scheme = self.page_scheme(document);
+        device.is_dark = info.is_dark.get().unwrap_or(device.is_dark);
         let has_new_device = looks.styles.device.get() != device;
         if has_new_device {
             looks.styles.device.set(device);
@@ -236,6 +352,9 @@ impl Web {
                 styles.set_sheets(top, &sheets);
             }
             all.extend(sheets);
+        }
+        for (tree, sheets) in self.caption_sheets(document) {
+            styles.set_sheets(tree, &sheets);
         }
         let counters = crate::scene::counter_styles(&all);
         *looks.counters.borrow_mut() = Rc::new(counters);
@@ -289,9 +408,53 @@ impl Web {
             base: &base,
             is_quirky: is_quirky(node.owner()),
         };
-        let block: Rc<LazyBlock> = Rc::new(Block::parse(&css::preprocess(&text), context).into());
+        let wanted = crate::csp::Use::Inline {
+            kind: crate::csp::Inline::StyleAttribute,
+            nonce: "",
+            text: &text,
+        };
+        let is_ours = node.browsers_host().is_some();
+        let text: &str = match is_ours || self.permits_quietly(node.owner(), wanted) {
+            true => &text,
+            false => "",
+        };
+        let block: Rc<LazyBlock> = Rc::new(Block::parse(&css::preprocess(text), context).into());
         *own.style.borrow_mut() = Some(block.clone());
         Some(block)
+    }
+
+    /// Returns the style sheet that names a picture.
+    pub fn sheet_naming(&self, document: NodeRef, address: &str) -> Option<Rc<Sheet>> {
+        let name = address.rsplit('/').next().unwrap_or(address);
+        self.find_sheet(document, &|sheet| sheet.source.borrow().text.contains(name))
+    }
+
+    /// Returns the first style sheet of a document that fits.
+    pub fn find_sheet(
+        &self,
+        document: NodeRef,
+        fits: &dyn Fn(&Sheet) -> bool,
+    ) -> Option<Rc<Sheet>> {
+        let mut owned = owners_in(document).into_iter().filter_map(owned);
+        owned.find_map(|owned| owned.sheet.find(fits))
+    }
+
+    /// Reports whether a document is not drawn before what an element asks for
+    /// is there: it says so in the head or while there is no body yet, or it is
+    /// of a kind for which that is so and comes before the body.
+    pub fn holds_picture(&self, node: NodeRef, is_usual: bool) -> bool {
+        let wishes = || {
+            let named = attribute(node, Atom::new("blocking")).unwrap_or_default();
+            let mut named = named.split_ascii_whitespace();
+            named.any(|word| word.eq_ignore_ascii_case("render"))
+        };
+        let body = crate::document::body_of(node.owner());
+        let is_in_head = || {
+            node.parent()
+                .is_some_and(|parent| parent.is_html(name::head))
+        };
+        let is_early = || !node.ancestors().any(|around| Some(around) == body);
+        is_usual && is_early() || (body.is_none() || is_in_head()) && wishes()
     }
 
     /// Follows an element that may have a style sheet: when it came, left or
@@ -302,7 +465,8 @@ impl Web {
             return;
         }
         let document = node.owner();
-        let had_sheet = crate::info::info(node).is_some_and(|own| own.sheet.borrow().is_some());
+        let had_sheet = crate::info::info(node)
+            .is_some_and(|own| own.sheet.borrow().is_some() || own.sheet_wait.get() > 0);
         if !is_connected(node) && !had_sheet {
             return;
         }
@@ -326,12 +490,25 @@ impl Web {
         if !kind.is_empty() && !kind.eq_ignore_ascii_case("text/css") {
             return;
         }
+        let text = crate::form::own_text(node);
+        let nonce = attribute(node, name::nonce).unwrap_or_default();
+        let wanted = crate::csp::Use::Inline {
+            kind: crate::csp::Inline::Style,
+            nonce: &nonce,
+            text: &text,
+        };
+        if !self.allows(document, Some(node), wanted) {
+            return;
+        }
         let source = Source {
-            text: css::preprocess(&crate::form::own_text(node)).into_owned(),
+            text: css::preprocess(&text).into_owned(),
             base: self.base_url(document).to_string(),
             is_quirky: is_quirky(document),
         };
         let sheet = Sheet::parse(source);
+        let is_followed = info(document).is_some_and(|info| info.is_following.get());
+        let is_usual = is_followed || own.is_blocking.get();
+        own.is_blocking.set(self.holds_picture(node, is_usual));
         self.hold_sheet(node, false);
         self.own_sheet(node, sheet, None, true);
         let ticket = own.ticket.get();
@@ -365,9 +542,14 @@ impl Web {
         let is_used = media.matches(&self.device_for(self.global_for(document)));
         self.hold_sheet(node, is_used && !is_alternate);
         let shared = attribute(node, name::crossorigin);
+        let is_followed = info(document).is_some_and(|info| info.is_following.get());
+        let is_blocking = is_used && !is_alternate && self.holds_picture(node, is_followed);
+        own.is_blocking.set(is_blocking);
         let mut request = self
             .request(document, url, "style")
+            .made_by("link")
             .shared_with(shared.as_deref());
+        request.is_blocking = is_blocking;
         let policy = attribute(node, name::referrerpolicy)
             .unwrap_or_default()
             .to_ascii_lowercase();
@@ -376,7 +558,8 @@ impl Web {
         }
         let integrity = attribute(node, name::integrity).unwrap_or_default();
         let fallback = attribute(node, name::charset).and_then(|label| Encoding::for_label(&label));
-        self.fetch(request, vec![node.erase()], move |web, held, outcome| {
+        self.guard(&mut request, document, Some(node));
+        self.fetch_shared(request, vec![node.erase()], move |web, held, outcome| {
             let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
             if web.info(node).ticket.get() != ticket {
                 return;
@@ -413,9 +596,7 @@ impl Web {
         let is_local = response.url.scheme() == "file" || response.url.scheme() == "data";
         let is_basic = response.tainting == Tainting::Basic;
         let has_none = response.header("content-type").is_none();
-        if !(is_css || is_quirky && is_basic || has_none && is_local)
-            || !(response.is_ok() || is_local)
-        {
+        if !(is_css || is_quirky && is_basic || has_none) || !(response.is_ok() || is_local) {
             return None;
         }
         let kind = response.header("content-type").unwrap_or("").to_owned();
@@ -431,7 +612,9 @@ impl Web {
             is_quirky,
         };
         let is_clean = response.tainting != Tainting::Opaque;
-        Some((Sheet::parse(source), response.url.to_string(), is_clean))
+        let sheet = Sheet::parse(source);
+        sheet.is_opaque.set(!is_clean);
+        Some((sheet, response.url.to_string(), is_clean))
     }
 
     /// Gives the `style` elements of a document that no window shows their
@@ -487,6 +670,8 @@ impl Web {
         let own = self.info(node);
         let ticket = own.ticket.get();
         let document = node.owner();
+        let device = self.device_for(self.global_for(document));
+        let is_used = sheet.media.borrow().matches(&device);
         let rules = sheet.rules.borrow().clone();
         for rule in rules {
             let RuleKind::Import(import) = &rule.kind else {
@@ -500,16 +685,21 @@ impl Web {
                 continue;
             };
             if own.sheet_wait.get() == 0 {
-                self.hold_sheet(node, true);
+                self.hold_sheet(node, is_used);
             } else {
                 own.sheet_wait.set(own.sheet_wait.get() + 1);
-                self.hold_scripts(node);
+                if is_used {
+                    self.hold_scripts(node);
+                }
             }
             let mut request = self.request(document, url, "style");
             if let Some(base) = Url::parse(&sheet.source.borrow().base, None) {
                 request.referrer = Some(base);
             }
-            self.fetch(request, vec![node.erase()], move |web, held, outcome| {
+            request.initiator = sheet.maker();
+            request.is_blocking = own.is_blocking.get() && is_used;
+            self.guard(&mut request, document, Some(node));
+            self.fetch_shared(request, vec![node.erase()], move |web, held, outcome| {
                 let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
                 if web.info(node).ticket.get() != ticket {
                     return;
@@ -540,14 +730,14 @@ impl Web {
         }
     }
 
-    /// Makes scripts of the parser wait for the sheet of an element.
+    /// Makes scripts of the parser wait for the sheet of an element that the
+    /// parser inserted.
     fn hold_scripts(&self, node: NodeRef) {
         let own = self.info(node);
         let Some(info) = info(node.owner()) else {
             return;
         };
-        let is_parsing = info.parser.borrow().is_some() || info.xml.borrow().is_some();
-        if is_parsing && !own.holds_scripts.replace(true) {
+        if info.is_following.get() && !own.holds_scripts.replace(true) {
             info.sheets_waiting.set(info.sheets_waiting.get() + 1);
         }
     }

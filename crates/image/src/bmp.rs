@@ -70,6 +70,12 @@ fn read_body(data: &[u8], start: Option<usize>, is_icon: bool) -> Result<Bitmap,
     } else {
         (long(data, 4), long(data, 8) as i32, short(data, 14))
     };
+    if !matches!(depth, 1 | 4 | 8 | 16 | 24 | 32) {
+        return Err(Broken("the depth is not known"));
+    }
+    if data.len() < size {
+        return Err(Broken("the header is cut"));
+    }
     let is_flipped = height > 0;
     let height = if is_icon {
         height.unsigned_abs() / 2
@@ -119,7 +125,7 @@ fn read_body(data: &[u8], start: Option<usize>, is_icon: bool) -> Result<Bitmap,
         (width as usize * usize::from(depth)).div_ceil(32) * 4
     };
     let mut has_alpha = false;
-    for (row, y) in body.chunks(stride).zip(0..height) {
+    for (row, y) in body.chunks_exact(stride).zip(0..height) {
         let y = if is_flipped { height - 1 - y } else { y };
         let to = y as usize * width as usize;
         for (x, place) in out.pixels[to..to + width as usize].iter_mut().enumerate() {

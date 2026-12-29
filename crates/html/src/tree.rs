@@ -91,6 +91,7 @@ unsafe impl Trace for Parser {
         self.builder.form.trace(marker);
         self.builder.context.trace(marker);
         self.builder.script.trace(marker);
+        self.builder.unfinished.trace(marker);
         self.builder.added.trace(marker);
         for format in self.builder.formatting.iter().flatten() {
             format.node.trace(marker);
@@ -132,6 +133,8 @@ struct Builder {
     switch: Option<State>,
     /// The script completed by the last token.
     script: Option<NodeRef>,
+    /// The script the input ended inside of.
+    unfinished: Option<NodeRef>,
     /// Elements the host was not told about yet.
     added: Vec<NodeRef>,
     /// Whether the end was reached.
@@ -160,6 +163,7 @@ impl Parser {
                 table_text: String::new(),
                 switch: None,
                 script: None,
+                unfinished: None,
                 added: Vec::new(),
                 done: false,
             },
@@ -230,6 +234,11 @@ impl Parser {
     /// Returns the tokenizer, to add input or write at the insertion point.
     pub fn tokenizer(&mut self) -> &mut Tokenizer {
         &mut self.tokenizer
+    }
+
+    /// Returns the script the input ended inside of, which does not run.
+    pub fn unfinished(&self) -> Option<NodeRef> {
+        self.builder.unfinished
     }
 
     /// Returns the elements inserted since this was asked last.
@@ -1040,6 +1049,9 @@ impl Builder {
         }
         let node = self.create(heap, tag, Namespace::Html, self.document);
         self.document.append(node);
+        if self.options.scripting {
+            self.added.push(node);
+        }
         self.stack.push(node);
         self.phase = Phase::BeforeHead;
         again
@@ -1170,6 +1182,11 @@ impl Builder {
                 .attribute(Atom::new("shadowrootslotassignment"))
                 .is_some_and(|value| value.eq_ignore_ascii_case("manual")),
             declarative: true,
+            null_registry: tag
+                .attribute(Atom::new("shadowrootcustomelementregistry"))
+                .is_some(),
+            forgets_null_registry: false,
+            is_browsers: false,
         };
         let shadow = Node::attach_shadow(heap, host, options);
         let node = self.create(heap, tag, Namespace::Html, host);
@@ -1820,7 +1837,8 @@ impl Builder {
             Token::Text(text) => self.insert_text(heap, text),
             Token::Null => self.insert_text(heap, "\u{fffd}"),
             Token::End0fInput => {
-                self.stack.pop();
+                let node = self.stack.pop();
+                self.unfinished = node.filter(|node| node.is_html(name::script));
                 self.phase = self.original;
                 return Some(token);
             }

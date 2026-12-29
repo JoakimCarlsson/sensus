@@ -370,7 +370,8 @@ pub fn follow(web: &Web, news: News) {
 fn is_read(web: &Web, global: Obj) -> bool {
     let scope = web.scope_of(global).expect("the object is a global");
     let info = crate::document::info(scope.document());
-    scope.window.is_none() || info.is_some_and(|info| info.moments.get()[2] > 0.0)
+    let read = crate::document::Moment::ReadEnd as usize;
+    scope.window.is_none() || info.is_some_and(|info| info.moments.get()[read] > 0.0)
 }
 
 /// Hands over the messages that wait.
@@ -506,7 +507,9 @@ pub fn run_jobs(web: &Web, key: &str, scope: &Url) {
 
 /// Registers a service worker.
 fn register(web: &Web, _: Obj, args: &[Value]) -> Result {
-    let text = web.string(args[0]);
+    let sink = "ServiceWorkerContainer register";
+    let given = web.compliant(args[0], crate::trusted::Trust::ScriptUrl, sink)?;
+    let text = web.string(given);
     let base = web.base_url(web.document());
     let url = read_url(web, &text, &base, "scriptURL")?;
     let scope = match web.string_field(args[1], "scope") {

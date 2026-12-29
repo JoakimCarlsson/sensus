@@ -4,7 +4,9 @@ use crate::bind::{Class, NEW, call, proto_for_new};
 use crate::idl::Interface;
 use crate::info::info;
 use crate::node::{interface_for_name, is_connected, with_shadows};
+use crate::object::data;
 use crate::web::Web;
+use crate::window::Window;
 use dom::{Atom, Mode, Namespace, Node, NodeRef};
 use gc::{Gc, List, Marker, Trace};
 use js::object::Obj;
@@ -63,6 +65,8 @@ pub enum Callback {
 
 /// What a name was defined as.
 pub struct Definition {
+    /// The registry it is in.
+    registry: Gc<Registry>,
     /// The name.
     pub name: Atom,
     /// The name of the elements it is used for.
@@ -85,6 +89,7 @@ pub struct Definition {
 
 unsafe impl Trace for Definition {
     fn trace(&self, marker: &mut Marker) {
+        self.registry.trace(marker);
         self.constructor.trace(marker);
         self.callbacks.iter().for_each(|value| value.trace(marker));
         self.stack.borrow().trace(marker);
@@ -111,7 +116,7 @@ unsafe impl Trace for Reaction {
     }
 }
 
-/// The definitions of a window.
+/// The definitions of a window, or of a registry a program made.
 #[derive(Default)]
 pub struct Registry {
     /// What was defined.
@@ -120,6 +125,12 @@ pub struct Registry {
     waiting: RefCell<Vec<(Atom, Obj)>>,
     /// Whether something is being defined.
     is_defining: Cell<bool>,
+    /// Whether a program made it, rather than a window.
+    is_scoped: bool,
+    /// The object that stands for it.
+    object: Cell<Option<Obj>>,
+    /// The documents something of a scoped one was in.
+    documents: RefCell<Vec<NodeRef>>,
 }
 
 unsafe impl Trace for Registry {
@@ -128,7 +139,64 @@ unsafe impl Trace for Registry {
         for (_, promise) in &*self.waiting.borrow() {
             promise.trace(marker);
         }
+        self.object.trace(marker);
+        self.documents.borrow().trace(marker);
     }
+}
+
+impl Registry {
+    /// Reports whether a program made it, rather than a window.
+    pub fn is_scoped(&self) -> bool {
+        self.is_scoped
+    }
+
+    /// Notes that something of a scoped registry is in a document.
+    fn note(&self, document: NodeRef) {
+        let mut documents = self.documents.borrow_mut();
+        if self.is_scoped && !documents.contains(&document) {
+            documents.push(document);
+        }
+    }
+}
+
+/// Which registry an element has.
+#[derive(Clone, Copy, Default)]
+pub enum Binding {
+    /// That of the window of its document, or none without one.
+    #[default]
+    Document,
+    /// None, though its document has a window.
+    Null,
+    /// A registry a program made, or that of another window.
+    Scoped(Gc<Registry>),
+}
+
+unsafe impl Trace for Binding {
+    fn trace(&self, marker: &mut Marker) {
+        if let Binding::Scoped(registry) = self {
+            registry.trace(marker);
+        }
+    }
+}
+
+/// The data of an object that stands for a registry.
+struct RegistryData(Gc<Registry>);
+
+unsafe impl Trace for RegistryData {
+    fn trace(&self, marker: &mut Marker) {
+        self.0.trace(marker);
+    }
+}
+
+/// Returns the registry a shadow root was given.
+fn shadow_registry(root: NodeRef) -> Option<Gc<Registry>> {
+    let registry = root.as_shadow()?.registry.get()?;
+    Some(unsafe { Gc::from_ptr(registry.as_ptr().cast()) })
+}
+
+/// Returns which registry an element was given.
+fn binding(node: NodeRef) -> Binding {
+    info(node).map_or(Binding::Document, |info| info.binding.get())
 }
 
 /// Reports whether a name can be that of a custom element.
@@ -249,6 +317,250 @@ impl Web {
         self.react_soon(node);
     }
 
+    /// Returns the registry of a window, which is made when it is first asked
+    /// for.
+    pub fn window_registry(&self, window: &Window) -> Gc<Registry> {
+        if let Some(registry) = window.registry.get() {
+            return registry;
+        }
+        let registry = self.heap.alloc(Registry::default());
+        window.registry.set(Some(registry));
+        registry
+    }
+
+    /// Returns the registry of the window a document is shown in.
+    fn shown_registry(&self, document: NodeRef) -> Option<Gc<Registry>> {
+        let scope = self.scope_of(self.global_for(document)?)?;
+        Some(self.window_registry(scope.window.as_ref()?))
+    }
+
+    /// Returns the registry of a document.
+    pub fn document_registry(&self, document: NodeRef) -> Option<Gc<Registry>> {
+        let given = crate::document::info(document).and_then(|info| info.registry.get());
+        given.or_else(|| self.shown_registry(document))
+    }
+
+    /// Returns the registry of a node, if it has one.
+    pub fn registry_of(&self, node: NodeRef) -> Option<Gc<Registry>> {
+        match node.kind() {
+            dom::Kind::Element => match binding(node) {
+                Binding::Scoped(registry) => Some(registry),
+                Binding::Null => None,
+                Binding::Document => self.shown_registry(node.owner()),
+            },
+            dom::Kind::Shadow => shadow_registry(node).or_else(|| {
+                let shadow = node.as_shadow()?;
+                let is_null = shadow.options.get().null_registry;
+                (!is_null).then(|| self.shown_registry(node.owner()))?
+            }),
+            _ => self.document_registry(node.owner()),
+        }
+    }
+
+    /// Gives an element a registry, or none.
+    pub fn bind(&self, node: NodeRef, registry: Option<Gc<Registry>>) {
+        let document = node.owner();
+        let made = match registry {
+            Some(registry)
+                if !registry.is_scoped && self.shown_registry(document) == Some(registry) =>
+            {
+                Binding::Document
+            }
+            Some(registry) => {
+                registry.note(document);
+                Binding::Scoped(registry)
+            }
+            None if self.global_for(document).is_some() => Binding::Null,
+            None => Binding::Document,
+        };
+        if !matches!(made, Binding::Document) || info(node).is_some() {
+            self.info(node).binding.set(made);
+        }
+    }
+
+    /// Gives a new shadow root the registry a program chose for it: nothing
+    /// if it did not choose, which leaves it with that of its document.
+    pub fn bind_shadow(&self, root: NodeRef, chosen: Option<Option<Gc<Registry>>>) {
+        let Some(shadow) = root.as_shadow() else {
+            return;
+        };
+        let document = root.owner();
+        let given = match chosen {
+            Some(None) => {
+                let mut options = shadow.options.get();
+                options.null_registry = true;
+                options.forgets_null_registry = true;
+                shadow.options.set(options);
+                None
+            }
+            Some(Some(registry)) => Some(registry),
+            None => crate::document::info(document).and_then(|info| info.registry.get()),
+        };
+        if let Some(registry) = given
+            && (registry.is_scoped || self.shown_registry(document) != Some(registry))
+        {
+            registry.note(document);
+            shadow.registry.set(Some(registry.erase()));
+        }
+    }
+
+    /// Returns the registry the options of a method name, or nothing if they
+    /// name none.
+    ///
+    /// # Errors
+    ///
+    /// Fails when it is that of a window other than the document's.
+    pub fn chosen_registry(
+        &self,
+        document: NodeRef,
+        options: Value,
+    ) -> Result<Option<Option<Gc<Registry>>>> {
+        if options.as_object().is_none() {
+            return Ok(None);
+        }
+        let given = self.field(options, "customElementRegistry");
+        if given.is_undefined() {
+            return Ok(None);
+        }
+        let registry = given
+            .as_object()
+            .and_then(|object| data::<RegistryData>(&object).map(|data| data.0));
+        if let Some(registry) = registry
+            && !registry.is_scoped
+            && self.document_registry(document) != Some(registry)
+        {
+            let message = "The registry is not that of the document";
+            return Err(self.fail_dom("NotSupportedError", message));
+        }
+        Ok(Some(registry))
+    }
+
+    /// Reports whether the markup of an element has to say that its registry
+    /// is not the one of the node around it: it has none or a scoped one, and
+    /// its parent, or else its document, has another.
+    pub fn marks_registry(&self, node: NodeRef) -> bool {
+        let registry = self.registry_of(node);
+        if registry.is_some_and(|registry| !registry.is_scoped) {
+            return false;
+        }
+        let around = node
+            .parent()
+            .filter(|parent| matches!(parent.kind(), dom::Kind::Element | dom::Kind::Shadow));
+        let expected = match around {
+            Some(parent) => self.registry_of(parent),
+            None => self.document_registry(node.owner()),
+        };
+        registry != expected
+    }
+
+    /// Changes the registry of an element that went to another document, which
+    /// had a window if `was_shown` is set.
+    pub fn rebind_adopted(&self, node: NodeRef, was_shown: bool) {
+        if let Some(shadow) = node.as_shadow() {
+            if shadow_registry(node).is_some_and(|registry| !registry.is_scoped) {
+                shadow.registry.set(None);
+            }
+            let mut options = shadow.options.get();
+            if options.forgets_null_registry {
+                options.null_registry = false;
+                options.forgets_null_registry = false;
+                shadow.options.set(options);
+            }
+            return;
+        }
+        if node.kind() != dom::Kind::Element {
+            return;
+        }
+        let had_none = match binding(node) {
+            Binding::Scoped(registry) if registry.is_scoped => {
+                registry.note(node.owner());
+                return;
+            }
+            Binding::Scoped(_) => false,
+            Binding::Null => true,
+            Binding::Document => !was_shown,
+        };
+        let is_under_global = node.parent().is_none_or(|parent| match parent.kind() {
+            dom::Kind::Element => match binding(parent) {
+                Binding::Document => true,
+                Binding::Null => false,
+                Binding::Scoped(registry) => !registry.is_scoped,
+            },
+            dom::Kind::Shadow => {
+                shadow_registry(parent).is_none()
+                    && !parent
+                        .as_shadow()
+                        .is_some_and(|shadow| shadow.options.get().null_registry)
+            }
+            _ => true,
+        });
+        let made = if !had_none || is_under_global {
+            Binding::Document
+        } else {
+            Binding::Null
+        };
+        if !matches!(made, Binding::Document) || info(node).is_some() {
+            self.info(node).binding.set(made);
+        }
+    }
+
+    /// Reports whether what an element or shadow root holds has no registry
+    /// because it was told so.
+    fn withholds(&self, node: NodeRef) -> bool {
+        match node.as_shadow() {
+            Some(shadow) => shadow.options.get().null_registry && shadow.registry.get().is_none(),
+            None => matches!(binding(node), Binding::Null),
+        }
+    }
+
+    /// Gives an element the parser inserted the registry its markup asks for.
+    pub fn bind_parsed(&self, node: NodeRef) {
+        let Some(element) = node.as_element() else {
+            return;
+        };
+        let is_told = element.namespace == Namespace::Html
+            && element
+                .attribute(Atom::new("customelementregistry"))
+                .is_some();
+        if is_told || node.parent().is_some_and(|parent| self.withholds(parent)) {
+            self.bind(node, None);
+        }
+    }
+
+    /// Gives the elements of markup parsed inside of a node their registries
+    /// and makes them custom ones.
+    pub fn inherit_registry(&self, around: NodeRef, fragment: NodeRef) {
+        let is_stored = around.is_html(dom::name::template);
+        let outer = self.registry_of(around).filter(|_| !is_stored);
+        let nodes = List::from_vec(&self.heap, with_shadows(fragment).collect());
+        for node in nodes.iter().copied() {
+            if node.kind() == dom::Kind::Shadow {
+                if !node
+                    .as_shadow()
+                    .is_some_and(|shadow| shadow.options.get().null_registry)
+                {
+                    self.bind_shadow(node, None);
+                }
+                continue;
+            }
+            let Some(element) = node.as_element() else {
+                continue;
+            };
+            let is_told = element.namespace == Namespace::Html
+                && element
+                    .attribute(Atom::new("customelementregistry"))
+                    .is_some();
+            let inherited = match node.parent() {
+                Some(parent) if parent != fragment => self.registry_of(parent),
+                _ => outer,
+            };
+            self.bind(node, inherited.filter(|_| !is_told));
+            if !is_stored {
+                self.try_upgrade(node);
+            }
+        }
+    }
+
     /// Makes an element a custom one soon if its name is defined.
     pub fn try_upgrade(&self, node: NodeRef) {
         let Some(element) = node.as_element() else {
@@ -264,7 +576,10 @@ impl Web {
         {
             return;
         }
-        let Some(definition) = self.find_definition(node.owner(), element.local, is) else {
+        let definition = self
+            .registry_of(node)
+            .and_then(|registry| self.find_definition(registry, element.local, is));
+        let Some(definition) = definition else {
             return;
         };
         let info = self.info(node);
@@ -281,15 +596,22 @@ impl Web {
         }
     }
 
-    /// Returns what a name is defined as in the window of a document.
+    /// Returns what a name is defined as in a registry. A definition of an
+    /// autonomous element with the local name wins over one by `is`.
     pub fn find_definition(
         &self,
-        document: NodeRef,
+        registry: Gc<Registry>,
         local: Atom,
         is: Atom,
     ) -> Option<Gc<Definition>> {
-        let scope = self.scope_of(self.global_for(document)?)?;
-        let definitions = scope.window().registry.definitions.borrow();
+        let definitions = registry.definitions.borrow();
+        let autonomous = definitions
+            .iter()
+            .find(|known| known.name == local && known.local == local)
+            .copied();
+        if autonomous.is_some() {
+            return autonomous;
+        }
         let name = if is.is_empty() { local } else { is };
         let mut fitting = definitions.iter();
         fitting
@@ -362,12 +684,22 @@ impl Web {
             return Err(self.fail_dom("NotSupportedError", message));
         }
         let class = definition.constructor;
-        let made = self.construct(class, &[], class)?;
+        let made = self.constructing(definition, || self.construct(class, &[], class))?;
         if self.as_node(made) != Some(node) {
             let message = "The custom element constructor returned another object";
             return Err(self.fail(ErrorKind::Type, message));
         }
         Ok(())
+    }
+
+    /// Runs the constructor of a definition, during which it makes elements of
+    /// the definition's registry.
+    fn constructing(&self, definition: Gc<Definition>, run: impl FnOnce() -> Result) -> Result {
+        let entry = (definition.constructor, definition.registry);
+        self.roots.constructing.borrow_mut().push(entry);
+        let result = run();
+        self.roots.constructing.borrow_mut().pop();
+        result
     }
 
     /// Makes an element the way programs do, running the constructor of custom
@@ -381,16 +713,33 @@ impl Web {
         is: Atom,
         now: bool,
     ) -> NodeRef {
+        let registry = self.document_registry(document);
+        self.create_element_in(registry, document, namespace, prefix, local, is, now)
+    }
+
+    /// Does what [`Web::create_element`] does with a registry, or none.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_element_in(
+        &self,
+        registry: Option<Gc<Registry>>,
+        document: NodeRef,
+        namespace: Namespace,
+        prefix: Atom,
+        local: Atom,
+        is: Atom,
+        now: bool,
+    ) -> NodeRef {
         let may_be_custom =
             namespace == Namespace::Html && (!is.is_empty() || local.as_str().contains('-'));
-        let definition = may_be_custom
-            .then(|| self.find_definition(document, local, is))
-            .flatten();
+        let definition = registry
+            .filter(|_| may_be_custom)
+            .and_then(|registry| self.find_definition(registry, local, is));
         let plain = || {
             let node = Node::element(&self.heap, document, namespace, prefix, local);
             if !is.is_empty() {
                 self.info(node).is.set(is);
             }
+            self.bind(node, registry);
             node
         };
         let Some(definition) = definition else {
@@ -414,7 +763,13 @@ impl Web {
             return node;
         }
         match self.construct_new(document, definition) {
-            Ok(node) => node,
+            Ok(node) => {
+                if let Some(element) = node.as_element() {
+                    element.prefix.set(prefix);
+                }
+                self.bind(node, registry);
+                node
+            }
             Err(_) => {
                 let thrown = self.take_exception();
                 crate::error::report(self, thrown);
@@ -428,7 +783,7 @@ impl Web {
     /// Runs the constructor of a custom element and checks what it made.
     fn construct_new(&self, document: NodeRef, definition: Gc<Definition>) -> Result<NodeRef> {
         let class = definition.constructor;
-        let made = self.construct(class, &[], class)?;
+        let made = self.constructing(definition, || self.construct(class, &[], class))?;
         let made = self.as_node(made).unwrap_or(document);
         let node = made;
         let Some(element) = made.as_element() else {
@@ -471,8 +826,17 @@ pub fn construct(vm: &Vm, args: &Args) -> Result {
     else {
         return Err(illegal());
     };
+    let constructing = web
+        .roots
+        .constructing
+        .borrow()
+        .iter()
+        .rev()
+        .find(|(class, _)| *class == target.into())
+        .map(|(_, registry)| *registry);
+    let registry = constructing.unwrap_or_else(|| web.window_registry(web.scope().window()));
     let found = {
-        let definitions = web.scope().window().registry.definitions.borrow();
+        let definitions = registry.definitions.borrow();
         let mut known = definitions.iter();
         known
             .find(|known| known.constructor == target.into())
@@ -505,6 +869,9 @@ pub fn construct(vm: &Vm, args: &Args) -> Result {
         None => {
             let document = web.document();
             let node = Node::html(&web.heap, document, definition.local);
+            if registry.is_scoped {
+                web.bind(node, Some(registry));
+            }
             let info = web.info(node);
             info.custom.set(CustomState::Custom);
             info.definition.set(Some(definition));
@@ -516,13 +883,73 @@ pub fn construct(vm: &Vm, args: &Args) -> Result {
     }
 }
 
-/// Returns the registry of the window.
-fn registry(web: &Web) -> &Registry {
-    &web.scope().window().registry
+/// Returns the registry an object stands for.
+fn registry(this: Obj) -> Gc<Registry> {
+    data::<RegistryData>(&this)
+        .expect("the interface was checked")
+        .0
 }
 
+impl Web {
+    /// Returns the object that stands for a registry, made in the current
+    /// realm if there is none yet.
+    pub fn registry_object(&self, registry: Gc<Registry>) -> Obj {
+        if let Some(object) = registry.object.get() {
+            return object;
+        }
+        let interface = Interface::named("CustomElementRegistry");
+        let object = self.new_platform(interface, RegistryData(registry));
+        registry.object.set(Some(object));
+        object
+    }
+}
+
+/// Gives the elements of a tree that have no registry this one, and upgrades
+/// those that have it.
+fn initialize(web: &Web, this: Obj, args: &[Value]) -> Result {
+    let registry = registry(this);
+    let Some(root) = web.as_node(args[0]) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let is_document = root.kind() == dom::Kind::Document;
+    if !registry.is_scoped && (is_document || web.document_registry(root.owner()) != Some(registry))
+    {
+        let message = "Only a scoped registry can initialize this node";
+        return Err(web.fail_dom("NotSupportedError", message));
+    }
+    if is_document && web.document_registry(root).is_none() {
+        if let Some(info) = crate::document::info(root) {
+            info.registry.set(Some(registry));
+        }
+        registry.note(root);
+    }
+    if let Some(shadow) = root.as_shadow()
+        && web.registry_of(root).is_none()
+    {
+        let mut options = shadow.options.get();
+        options.null_registry = false;
+        shadow.options.set(options);
+        web.bind_shadow(root, Some(Some(registry)));
+    }
+    let elements = std::iter::once(root)
+        .chain(dom::Tree::descendants(root))
+        .filter(|node| node.kind() == dom::Kind::Element)
+        .collect();
+    let elements = List::from_vec(&web.heap, elements);
+    for node in elements.iter().copied() {
+        if web.registry_of(node).is_none() {
+            web.bind(node, Some(registry));
+        }
+    }
+    for node in elements.iter().copied() {
+        if web.registry_of(node) == Some(registry) {
+            web.try_upgrade(node);
+        }
+    }
+    Ok(Value::UNDEFINED)
+}
 /// Defines a name.
-fn define(web: &Web, _: Obj, args: &[Value]) -> Result {
+fn define(web: &Web, this: Obj, args: &[Value]) -> Result {
     let name = web.string(args[0]);
     let class = web.to_object(args[1])?;
     if !class.is_constructor() {
@@ -534,7 +961,7 @@ fn define(web: &Web, _: Obj, args: &[Value]) -> Result {
         return Err(web.fail_dom("SyntaxError", &message));
     }
     let name = Atom::new(&name);
-    let registry = registry(web);
+    let registry = registry(this);
     let is_taken = {
         let definitions = registry.definitions.borrow();
         definitions
@@ -547,6 +974,10 @@ fn define(web: &Web, _: Obj, args: &[Value]) -> Result {
     }
     let mut local = name;
     if let Some(extended) = web.string_field(args[2], "extends") {
+        if registry.is_scoped {
+            let message = "A scoped registry cannot extend built-in elements";
+            return Err(web.fail_dom("NotSupportedError", message));
+        }
         let is_plain = !is_valid_name(&extended)
             && interface_for_name(Atom::new(&extended)) != Interface::named("HTMLUnknownElement");
         if !is_plain {
@@ -559,18 +990,29 @@ fn define(web: &Web, _: Obj, args: &[Value]) -> Result {
         let message = "Another definition is running";
         return Err(web.fail_dom("NotSupportedError", message));
     }
-    let made = read_class(web, class, name, local);
+    let made = read_class(web, registry, class, name, local);
     registry.is_defining.set(false);
     let definition = web.heap.alloc(made?);
     registry.definitions.borrow_mut().push(definition);
-    let document = web.document();
+    let documents = if registry.is_scoped {
+        registry.documents.borrow().clone()
+    } else {
+        let globals = web.roots.globals.borrow();
+        let shown = globals.iter().find_map(|global| {
+            let window = web.scope_of(*global)?.window.as_ref()?;
+            (window.registry.get() == Some(registry)).then(|| window.document())
+        });
+        vec![shown.unwrap_or_else(|| web.document())]
+    };
     let mut found = List::new(&web.heap);
-    for node in with_shadows(document) {
-        let fits = node
-            .as_element()
-            .is_some_and(|element| element.namespace == Namespace::Html && element.local == local);
-        if fits {
-            found.push(node);
+    for document in documents {
+        for node in with_shadows(document) {
+            let fits = node.as_element().is_some_and(|element| {
+                element.namespace == Namespace::Html && element.local == local
+            });
+            if fits && web.registry_of(node) == Some(registry) {
+                found.push(node);
+            }
         }
     }
     for node in found.iter() {
@@ -588,7 +1030,13 @@ fn define(web: &Web, _: Obj, args: &[Value]) -> Result {
 }
 
 /// Reads the functions and switches of a class.
-fn read_class(web: &Web, class: Obj, name: Atom, local: Atom) -> Result<Definition> {
+fn read_class(
+    web: &Web,
+    registry: Gc<Registry>,
+    class: Obj,
+    name: Atom,
+    local: Atom,
+) -> Result<Definition> {
     let proto = web.get(class, web.state.keys.prototype)?;
     let Some(proto) = proto.as_object() else {
         let message = "The prototype is not an object";
@@ -627,6 +1075,7 @@ fn read_class(web: &Web, class: Obj, name: Atom, local: Atom) -> Result<Definiti
         read(&mut callbacks, 5..CALLBACKS)?;
     }
     Ok(Definition {
+        registry,
         name,
         local,
         constructor: class.into(),
@@ -640,14 +1089,14 @@ fn read_class(web: &Web, class: Obj, name: Atom, local: Atom) -> Result<Definiti
 }
 
 /// Returns a promise for the class of a name.
-fn when_defined(web: &Web, _: Obj, args: &[Value]) -> Result {
+fn when_defined(web: &Web, this: Obj, args: &[Value]) -> Result {
     let name = web.string(args[0]);
     if !is_valid_name(&name) {
         let message = format!("\"{name}\" is not a valid custom element name");
         return Err(web.fail_dom("SyntaxError", &message));
     }
     let name = Atom::new(&name);
-    let registry = registry(web);
+    let registry = registry(this);
     let known = {
         let definitions = registry.definitions.borrow();
         let mut known = definitions.iter();
@@ -673,39 +1122,63 @@ fn when_defined(web: &Web, _: Obj, args: &[Value]) -> Result {
 pub fn is_html_document(document: NodeRef) -> bool {
     document
         .as_document()
-        .is_some_and(|document| document.mode == Mode::Html)
+        .is_some_and(|document| document.mode.get() == Mode::Html)
 }
 
 /// The members.
-pub const CLASSES: &[Class] = &[(
-    "CustomElementRegistry",
-    &[
-        call(NEW, |web, _, _| {
-            Err(web.fail(ErrorKind::Type, "Illegal constructor"))
-        }),
-        call("define", define),
-        call("get", |web, _, args| {
-            let name = web.string(args[0]);
-            let definitions = registry(web).definitions.borrow();
-            let mut known = definitions.iter();
-            let found = known.find(|known| known.name == *name.as_str());
-            Ok(found.map_or(Value::UNDEFINED, |known| known.constructor))
-        }),
-        call("getName", |web, _, args| {
-            let definitions = registry(web).definitions.borrow();
-            let mut known = definitions.iter();
-            let found = known.find(|known| known.constructor == args[0]);
-            Ok(web.optional(found.map(|known| known.name.as_str())))
-        }),
-        call("whenDefined", when_defined),
-        call("upgrade", |web, _, args| {
-            if let Some(root) = web.as_node(args[0]) {
-                let nodes = List::from_vec(&web.heap, with_shadows(root).collect());
-                for node in nodes.iter() {
-                    web.try_upgrade(*node);
+pub const CLASSES: &[Class] = &[
+    (
+        "CustomElementRegistry",
+        &[
+            call(NEW, |web, proto, _| {
+                let registry = web.heap.alloc(Registry {
+                    is_scoped: true,
+                    ..Registry::default()
+                });
+                let interface = Interface::named("CustomElementRegistry");
+                let object = web.new_platform_with(proto, interface, RegistryData(registry));
+                registry.object.set(Some(object));
+                Ok(object.into())
+            }),
+            call("define", define),
+            call("get", |web, this, args| {
+                let name = web.string(args[0]);
+                let registry = registry(this);
+                let definitions = registry.definitions.borrow();
+                let mut known = definitions.iter();
+                let found = known.find(|known| known.name == *name.as_str());
+                Ok(found.map_or(Value::UNDEFINED, |known| known.constructor))
+            }),
+            call("getName", |web, this, args| {
+                let registry = registry(this);
+                let definitions = registry.definitions.borrow();
+                let mut known = definitions.iter();
+                let found = known.find(|known| known.constructor == args[0]);
+                Ok(web.optional(found.map(|known| known.name.as_str())))
+            }),
+            call("whenDefined", when_defined),
+            call("initialize", initialize),
+            call("upgrade", |web, this, args| {
+                let registry = registry(this);
+                if let Some(root) = web.as_node(args[0]) {
+                    let nodes = List::from_vec(&web.heap, with_shadows(root).collect());
+                    for node in nodes.iter() {
+                        if web.registry_of(*node) == Some(registry) {
+                            web.try_upgrade(*node);
+                        }
+                    }
                 }
-            }
-            Ok(Value::UNDEFINED)
-        }),
-    ],
-)];
+                Ok(Value::UNDEFINED)
+            }),
+        ],
+    ),
+    (
+        "Element Document ShadowRoot",
+        &[call("customElementRegistry", |web, this, _| {
+            let Some(registry) = web.registry_of(web.node(this)) else {
+                return Ok(Value::NULL);
+            };
+            Ok(web.registry_object(registry).into())
+        })],
+    ),
+];

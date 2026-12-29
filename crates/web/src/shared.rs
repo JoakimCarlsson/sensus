@@ -28,6 +28,8 @@ pub enum Note {
     Connect(End),
     /// The script of a worker cannot run.
     Failed(u32),
+    /// The script of a worker came, and how.
+    Asked(u32, Box<crate::resource::Record>),
     /// The program of a worker did not handle an error.
     Thrown(u32, Failure),
     /// A worker ended.
@@ -36,6 +38,12 @@ pub enum Note {
     Database(u32, crate::database::base::Nudge),
     /// Something happened to a service worker.
     Service(crate::service::registry::News),
+    /// Something happened to sound.
+    Sound(crate::audio::Note),
+    /// Something happened to what a media element plays.
+    Media(crate::media::Note),
+    /// Something happened to what a decoder of a program does.
+    Codec(Box<crate::codecs::Note>),
 }
 
 /// Where other threads leave notes for an engine.
@@ -186,6 +194,8 @@ pub struct SharedWorker {
 pub struct Shared {
     /// Blobs by the address they were given.
     pub blobs: Mutex<dom::FastMap<String, Blob>>,
+    /// What programs append for elements, by the address it was given.
+    pub sources: Mutex<dom::FastMap<String, Arc<crate::media::source::Link>>>,
     /// The open channels in the order in which they were made.
     pub channels: Mutex<Vec<Listener>>,
     /// The shared workers.
@@ -232,12 +242,16 @@ impl Web {
                 }
                 Note::Connect(end) => self.connect(end),
                 Note::Failed(number) => worker::failed(self, number),
+                Note::Asked(number, record) => worker::asked(self, number, record),
                 Note::Thrown(number, failure) => worker::thrown(self, number, failure),
                 Note::Ended(number) => worker::ended(self, number),
                 Note::Database(number, nudge) => {
                     crate::database::factory::notify(self, number, nudge);
                 }
                 Note::Service(news) => crate::service::container::follow(self, news),
+                Note::Sound(note) => crate::audio::follow(self, note),
+                Note::Media(note) => crate::media::follow(self, note),
+                Note::Codec(note) => crate::codecs::follow(self, *note),
             }
         }
     }

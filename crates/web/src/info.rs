@@ -1,6 +1,6 @@
 //! What the platform knows about elements beyond their attributes.
 
-use crate::custom::{CustomState, Definition, Reaction};
+use crate::custom::{Binding, CustomState, Definition, Reaction};
 use crate::sheets::Owned;
 use crate::web::Web;
 use css::block::LazyBlock;
@@ -76,6 +76,8 @@ pub struct ElementInfo {
     pub custom: Noted<CustomState>,
     /// What defines the custom element.
     pub definition: Cell<Option<Gc<Definition>>>,
+    /// The registry of custom elements it has.
+    pub binding: Cell<Binding>,
     /// The name given with `is`.
     pub is: Cell<Atom>,
     /// Reactions of the custom element that wait.
@@ -121,6 +123,10 @@ pub struct ElementInfo {
     pub is_popover_open: Noted<bool>,
     /// The element that had the focus before a dialog or popover.
     pub focus_before: Cell<Option<NodeRef>>,
+    /// The element a program set as what a button opens or closes.
+    pub invoked: Cell<Option<NodeRef>>,
+    /// The attribute of the button it was set for.
+    pub invoked_by: Cell<Option<dom::Atom>>,
     /// How many `toggle` events wait.
     pub toggles: Cell<u32>,
     /// Whether it was open before the first of those.
@@ -139,6 +145,11 @@ pub struct ElementInfo {
     pub is_parsed: Cell<bool>,
     /// Whether a script made by a program waits for its turn.
     pub is_ordered: Cell<bool>,
+    /// The text of a script element as it was set through a trusted sink or
+    /// read by the parser.
+    pub script_text: RefCell<Option<String>>,
+    /// Whether a program changed the children of a script element.
+    pub is_tampered: Cell<bool>,
     /// The window inside of a frame.
     pub window: Cell<Option<Obj>>,
     /// How far the content is scrolled.
@@ -157,12 +168,18 @@ pub struct ElementInfo {
     pub has_failed: Cell<bool>,
     /// Whether scripts wait for it.
     pub holds_scripts: Cell<bool>,
+    /// Whether the page is not drawn before its sheet is there.
+    pub is_blocking: Cell<bool>,
     /// Whether a program chose the sheet among others.
     pub is_chosen: Cell<bool>,
     /// The picture it shows.
     pub picture: RefCell<Option<Box<crate::picture::Shown>>>,
     /// What programs draw on.
     pub canvas: RefCell<Option<Rc<crate::canvas::Canvas>>>,
+    /// The state of an element that plays sound or video.
+    pub media: Cell<Option<Gc<crate::media::Media>>>,
+    /// The text track of a `track` element.
+    pub track: Cell<Option<Obj>>,
     /// The declarations in the `style` attribute.
     pub style: RefCell<Option<Rc<LazyBlock>>>,
 }
@@ -170,6 +187,7 @@ pub struct ElementInfo {
 unsafe impl Trace for ElementInfo {
     fn trace(&self, marker: &mut Marker) {
         self.definition.trace(marker);
+        self.binding.get().trace(marker);
         for reaction in &*self.reactions.borrow() {
             reaction.trace(marker);
         }
@@ -181,9 +199,12 @@ unsafe impl Trace for ElementInfo {
         self.manual_slot.trace(marker);
         self.window.trace(marker);
         self.focus_before.trace(marker);
+        self.invoked.trace(marker);
         self.submission.trace(marker);
         self.files.trace(marker);
         self.sheet_object.trace(marker);
+        self.media.trace(marker);
+        self.track.trace(marker);
         if let Some(picture) = &*self.picture.borrow() {
             picture.trace(marker);
         }

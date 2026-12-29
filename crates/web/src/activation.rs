@@ -121,20 +121,23 @@ pub fn run(web: &Web, node: NodeRef, object: Obj) {
                 click(web, control);
             }
         }
-        name::input | name::button if !css::is_disabled(node) => run_control(web, node),
+        name::input | name::button if !css::is_disabled(node) => {
+            let clicked = data.target.get().and_then(event::Target::node);
+            run_control(web, node, clicked);
+        }
         _ => {}
     }
 }
 
-/// Does what a click on a control is for.
-fn run_control(web: &Web, node: NodeRef) {
+/// Does what a click on a control is for; `clicked` is what was clicked.
+fn run_control(web: &Web, node: NodeRef, clicked: Option<NodeRef>) {
     let kind = control_type(node);
     match kind.as_str() {
         "checkbox" | "radio" if crate::node::is_connected(node) => {
             event::fire_at(web, node, "input", flag::BUBBLES | flag::COMPOSED);
             event::fire_at(web, node, "change", flag::BUBBLES);
         }
-        "submit" | "image" => {
+        "submit" | "image" if owner_of(node).is_some() => {
             if let Some(form) = owner_of(node) {
                 form::submit(web, form, Some(node));
             }
@@ -142,12 +145,12 @@ fn run_control(web: &Web, node: NodeRef) {
         "file" if web.use_activation() => {
             web.ask_watcher(|watcher| watcher.chooses_files(web, node));
         }
-        "reset" => {
+        "reset" if owner_of(node).is_some() => {
             if let Some(form) = owner_of(node) {
                 form::reset(web, form);
             }
         }
-        _ => {}
+        _ => crate::invoker::run(web, node, clicked),
     }
 }
 
@@ -168,7 +171,7 @@ fn click_as(web: &Web, node: NodeRef, is_trusted: bool) {
         let flags = flag::BUBBLES | flag::CANCELABLE | flag::COMPOSED;
         let interface = crate::idl::Interface::named("PointerEvent");
         let window = web.realm().this();
-        let fields = [("view", window), ("detail", js::value::Value::int(1))];
+        let fields = [("view", window)];
         let made = event::new_event(web, interface, "click", flags, &fields);
         event::event(&made).put(flag::TRUSTED, is_trusted);
         event::dispatch_to(web, event::Target::Node(node), made, None);

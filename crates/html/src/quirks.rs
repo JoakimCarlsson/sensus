@@ -77,7 +77,7 @@ pub(crate) fn quirks_of(doctype: &Doctype) -> Quirks {
         || exactly("html")
         || system.as_deref() == Some("http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd")
         || QUIRKY.iter().any(|prefix| starts(prefix))
-        || (old_transitional && system.is_none())
+        || (old_transitional && system.as_deref().is_none_or(str::is_empty))
     {
         Quirks::Yes
     } else if old_transitional

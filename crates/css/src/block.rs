@@ -341,8 +341,13 @@ fn shorthands_of(property: Property) -> &'static [Property] {
     let all = ALL.get_or_init(|| {
         let mut lists = vec![Vec::new(); Property::longs().count()];
         for shorthand in Property::all().filter(|property| property.is_shorthand()) {
-            let is_old = shorthand.name().starts_with("page-break");
-            if is_old || shorthand == Property::ALL {
+            let name = shorthand.name();
+            let is_old = name.starts_with("page-break");
+            let is_unwritten = name.starts_with("corner") && !name.ends_with("-shape")
+                || name.starts_with("border-")
+                    && name.ends_with("-radius")
+                    && name != "border-radius";
+            if is_old || is_unwritten || shorthand == Property::ALL {
                 continue;
             }
             for longhand in shorthand.longhands() {
@@ -551,6 +556,9 @@ pub mod units {
                 pieces.iter().fold(0, |all, piece| {
                     all | match &piece.token {
                         Token::Dimension(_, _, unit) => Unit::find(unit).map_or(0, of_unit),
+                        Token::Function(name) if crate::function::is_dashed_name(name) => {
+                            CUSTOM | FONT | CONTAINER
+                        }
                         Token::Function(_) => CUSTOM,
                         _ => 0,
                     }

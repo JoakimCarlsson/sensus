@@ -52,7 +52,7 @@ fn construct_list(vm: &Vm, args: &Args) -> Result {
     vm.matcher_option(options)?;
     let kind = vm.choice(options, "type", &KINDS, Some("standard"))?;
     let width = vm.choice(options, "style", &WIDTHS, Some(Width::Long))?;
-    let tag = resolve(&requested, &[]).tag;
+    let tag = resolve(vm, &requested, &[]).tag;
     let data = ListFormat {
         tag: tag.to_string(),
         kind: name_of(&KINDS, &kind),

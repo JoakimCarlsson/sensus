@@ -89,6 +89,9 @@ impl Web {
     /// Tells an element about a key. Returns whether nobody stopped what would
     /// happen.
     fn tell_key(&self, node: NodeRef, kind: &str, stroke: &Stroke) -> bool {
+        if self.keeps_keys(node) {
+            return true;
+        }
         self.in_realm(self.realm_for(node), || {
             let is_press = kind == "keypress";
             let letter = match stroke.text.chars().next() {
@@ -122,13 +125,17 @@ impl Web {
         let Some((_, target)) = self.focus_in(global) else {
             return false;
         };
+        let is_plain = stroke.held & (held::CONTROL | held::META | held::ALT) == 0;
+        let is_used = is_plain && self.key_controls(target, &stroke.key);
         if !self.tell_key(target, "keydown", stroke) {
             return false;
         }
         let Some((document, target)) = self.focus_in(global) else {
             return false;
         };
-        self.do_key(document, target, stroke);
+        if !is_used {
+            self.do_key(document, target, stroke);
+        }
         true
     }
 
@@ -144,6 +151,9 @@ impl Web {
         let Some((document, target)) = self.focus_in(global) else {
             return;
         };
+        if matches!(stroke.text.as_str(), "\r" | "\n" | " ") && self.press_controls(target) {
+            return;
+        }
         if matches!(stroke.text.as_str(), "\r" | "\n") {
             return self.press_enter(document, target, stroke.held);
         }
@@ -319,6 +329,9 @@ impl Web {
         if self.roots.hand.drag.get().is_some() {
             return self.cancel_drag();
         }
+        if self.leave_fullscreen(document) {
+            return;
+        }
         let open = crate::node::with_shadows(document).filter(|node| {
             let own = info(*node);
             own.is_some_and(|info| info.is_popover_open.get() || info.is_modal.get())
@@ -337,6 +350,10 @@ impl Web {
     /// Moves the focus to the next element, or the one before.
     fn move_on(&self, document: NodeRef, forward: bool) {
         let mut document = document;
+        let focused = crate::document::info(document).and_then(|info| info.focused.get());
+        if focused.is_some_and(|node| self.step_controls(node, forward)) {
+            return;
+        }
         loop {
             let focused = crate::document::info(document).and_then(|info| info.focused.get());
             let stops = self.hold(stops(self, document));
@@ -391,6 +408,7 @@ impl Web {
             return;
         }
         self.focus(node);
+        self.reset_controls_focus(node, !forward);
         if is_field(node) && node.is_html(name::input) {
             self.select_all(node.owner());
         }

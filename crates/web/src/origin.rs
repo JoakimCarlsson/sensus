@@ -11,8 +11,8 @@ use js::shape::Attributes;
 use js::symbol::Key;
 use js::value::{Kind, Result, Thrown, Value};
 use js::vm::{OuterData, Property};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use url::Url;
 
 /// The interface of locations.
@@ -38,15 +38,16 @@ const LOCATION_NAMES: [&str; 2] = ["href", "replace"];
 /// The number of the last origin that is like no other.
 static LAST: AtomicU64 = AtomicU64::new(0);
 
-/// Where a document comes from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Where a document comes from. Clones share the domain the page chose, as
+/// documents that took over an origin do.
+#[derive(Clone, Debug)]
 pub struct Origin {
     /// What others are told.
     text: Arc<str>,
     /// Tells it from others with the same text, or 0.
     number: u64,
     /// The domain the page chose.
-    pub domain: Option<Arc<str>>,
+    domain: Arc<Mutex<Option<Arc<str>>>>,
 }
 
 impl Default for Origin {
@@ -61,7 +62,7 @@ impl Origin {
         Origin {
             text: "null".into(),
             number: LAST.fetch_add(1, Ordering::Relaxed) + 1,
-            domain: None,
+            domain: Arc::default(),
         }
     }
 
@@ -78,13 +79,26 @@ impl Origin {
         Some(Origin {
             text: text.into(),
             number: 0,
-            domain: None,
+            domain: Arc::default(),
         })
     }
 
     /// Returns what others are told.
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Returns the domain the page chose, if it did.
+    pub fn domain(&self) -> Option<Arc<str>> {
+        self.domain
+            .lock()
+            .expect("nothing panics holding it")
+            .clone()
+    }
+
+    /// Chooses the domain, for every document that shares this origin.
+    pub fn set_domain(&self, host: &str) {
+        *self.domain.lock().expect("nothing panics holding it") = Some(host.into());
     }
 
     /// Reports whether it is like no other.
@@ -123,7 +137,7 @@ impl Origin {
         if self.number != other.number {
             return false;
         }
-        match (&self.domain, &other.domain) {
+        match (self.domain(), other.domain()) {
             (None, None) => self.text == other.text,
             (Some(one), Some(two)) => {
                 one == two && self.text.split(':').next() == other.text.split(':').next()
@@ -375,7 +389,7 @@ pub fn domain_of(web: &Web, document: NodeRef) -> String {
         return String::new();
     };
     let origin = scope.origin.borrow();
-    match &origin.domain {
+    match origin.domain() {
         Some(domain) => domain.to_string(),
         None => Url::parse(&origin.text, None).map_or_else(String::new, |url| url.hostname()),
     }
@@ -416,7 +430,7 @@ pub fn set_domain(web: &Web, document: NodeRef, text: &str) -> Result<()> {
         return Err(fail(&format!("'{text}' is not a domain of the document.")));
     }
     if !scope.window().is_keyed.get() {
-        scope.origin.borrow_mut().domain = Some(host.into());
+        scope.origin.borrow().set_domain(&host);
     }
     Ok(())
 }

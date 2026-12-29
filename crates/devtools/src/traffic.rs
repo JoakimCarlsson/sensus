@@ -19,6 +19,9 @@ use web::shared::lock;
 
 /// How much memory bodies may take.
 const MOST_KEPT: usize = 100 * 1024 * 1024;
+/// The longest body of a request that events carry; clients cannot take in
+/// what a large upload would make of them.
+const MOST_SHOWN_BODY: usize = 16 * 1024 * 1024;
 
 /// A request as clients know it.
 struct Call {
@@ -42,6 +45,14 @@ struct Call {
     is_counted: bool,
     /// Whether a service worker is asked first.
     is_passed: bool,
+    /// Whether a response that was kept answers it.
+    is_cached: bool,
+    /// Whether the body is packed on the way.
+    is_packed: bool,
+    /// Whether events carry the parts of the body.
+    is_streamed: bool,
+    /// The address it asks for.
+    url: String,
 }
 
 /// What a client wants to hold.
@@ -77,6 +88,8 @@ struct Paused {
 pub struct Traffic {
     /// The requests under way.
     calls: RefCell<HashMap<u32, Call>>,
+    /// Requests that wait until a server gives permission.
+    askers: RefCell<HashMap<u32, Call>>,
     /// Bodies by the name of the request, the oldest first.
     bodies: RefCell<VecDeque<(String, Vec<u8>)>>,
     /// The size of them all.
@@ -91,6 +104,8 @@ pub struct Traffic {
     parked: RefCell<Vec<(u32, i64, Rc<Session>)>>,
     /// The addresses of web sockets.
     sockets: RefCell<HashMap<u32, u32>>,
+    /// The last document that came whole, which its window can still refuse.
+    document: RefCell<Option<(u32, Call)>>,
 }
 
 /// Returns headers as an object, those with the same name in one text with
@@ -157,7 +172,7 @@ fn read_headers(given: &Json) -> Vec<(String, String)> {
 
 /// Returns what clients call the kind of thing a request asks for.
 fn kind_of(request: &Request) -> &'static str {
-    if request.is_preflight {
+    if request.asker.is_some() {
         return "Preflight";
     }
     match request.destination {
@@ -178,6 +193,7 @@ fn kind_of(request: &Request) -> &'static str {
 fn show_request(agent: &Agent, request: &Request, is_whole: bool) -> Json {
     let agent_name = web::Client::user_agent(agent.loader());
     let referrer = referrer_for(request);
+    let overrides = agent.loader().overrides.borrow();
     let mut headers: Vec<(&str, &str)> = request
         .headers
         .iter()
@@ -186,11 +202,21 @@ fn show_request(agent: &Agent, request: &Request, is_whole: bool) -> Json {
         })
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
-    let overrides = agent.loader().overrides.borrow();
+    let own_referrer = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("referer"))
+        .map(|(_, value)| *value)
+        .or(referrer.as_deref());
     for (name, value) in &overrides.headers {
         headers.retain(|(known, _)| !known.eq_ignore_ascii_case(name));
         headers.push((name, value));
     }
+    let second_referrer = own_referrer.filter(|_| {
+        overrides
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("referer") && name != "Referer")
+    });
     let has = |headers: &[(&str, &str)], name: &str| {
         headers
             .iter()
@@ -211,13 +237,17 @@ fn show_request(agent: &Agent, request: &Request, is_whole: bool) -> Json {
     if !cookies.is_empty() {
         headers.push(("Cookie", &cookies));
     }
+    let mut sent = show_headers(headers.into_iter());
+    if let Some(own) = second_referrer {
+        sent.set("Referer", own);
+    }
     let mut url = request.url.clone();
     let fragment = url.fragment().map(|text| format!("#{text}"));
     url.set_raw_fragment(None);
     let mut shown = object! {
         "url": url.to_string(),
         "method": request.method.clone(),
-        "headers": show_headers(headers.into_iter()),
+        "headers": sent,
         "mixedContentType": "none",
         "initialPriority": if request.mode == Mode::Navigate { "VeryHigh" } else { "High" },
         "referrerPolicy": match request.policy.as_str() {
@@ -231,9 +261,11 @@ fn show_request(agent: &Agent, request: &Request, is_whole: bool) -> Json {
     }
     if let Some(body) = &request.body {
         shown.set("hasPostData", true);
-        shown.set("postData", String::from_utf8_lossy(body).into_owned());
-        let entry = object! { "bytes": to_base64(body) };
-        shown.set("postDataEntries", Json::Array(vec![entry]));
+        if body.len() <= MOST_SHOWN_BODY && !request.is_blob_body {
+            shown.set("postData", String::from_utf8_lossy(body).into_owned());
+            let entry = object! { "bytes": to_base64(body) };
+            shown.set("postDataEntries", Json::Array(vec![entry]));
+        }
     }
     shown
 }
@@ -284,6 +316,38 @@ fn show_timing(timing: &Timing) -> Json {
     }
 }
 
+/// Where a response comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// A server.
+    Server,
+    /// A service worker.
+    Worker,
+    /// The responses that are kept.
+    Cache,
+    /// The browser itself.
+    Browser,
+}
+
+/// Returns the start of a response that did not come from a server.
+fn head_of(response: &Response) -> Head {
+    let mut headers = Headers::default();
+    for (name, value) in &response.headers {
+        headers.push(name.as_str(), value.as_str());
+    }
+    Head {
+        status: response.status,
+        reason: response.status_text.clone(),
+        headers,
+        version: Version::Http11,
+        remote: None,
+        connection: (0, false),
+        tls: None,
+        timing: None,
+        size: 0,
+    }
+}
+
 /// Describes a response.
 fn show_response(url: &Url, head: &Head) -> Json {
     let (mime, charset) = mime_of(&head.headers);
@@ -305,6 +369,7 @@ fn show_response(url: &Url, head: &Head) -> Json {
         "encodedDataLength": head.size,
         "responseTime": wall_time() * 1000.0,
         "protocol": match head.version {
+            _ if url.scheme() == "data" => "data",
             Version::Http10 => "http/1.0",
             Version::Http11 => "http/1.1",
             Version::Http2 => "h2",
@@ -353,8 +418,10 @@ fn show_response(url: &Url, head: &Head) -> Json {
 impl Agent {
     /// Returns the name of a request.
     fn call_id(&self, ticket: u32, request: &Request) -> String {
+        let is_asking = request.asker.is_some();
         match request.mode == Mode::Navigate {
             true => self.loader_id(ticket),
+            false if is_asking => format!("{}.{ticket}.0", self.engine),
             false => format!("{}.{ticket}", self.engine),
         }
     }
@@ -366,10 +433,22 @@ impl Agent {
             let call = calls.get_mut(&ticket);
             call.is_some_and(|call| std::mem::replace(&mut call.is_passed, false))
         };
-        if !is_known {
+        let traffic = &self.traffic;
+        let waiting = traffic.askers.borrow_mut().remove(&ticket);
+        if let Some(asker) = &request.asker {
+            self.announce(ticket, asker);
+            let call = traffic.calls.borrow_mut().remove(&ticket);
+            if let Some(call) = call {
+                traffic.askers.borrow_mut().insert(ticket, call);
+            }
+            self.announce(ticket, request);
+        } else if let Some(call) = waiting {
+            traffic.calls.borrow_mut().insert(ticket, call);
+        } else if !is_known {
             self.announce(ticket, request);
         }
-        self.pause(ticket, request, request.place, kind_of(request), None)
+        request.refusal.is_none()
+            && self.pause(ticket, request, request.place, kind_of(request), None)
     }
 
     /// Notes a request a service worker is asked for.
@@ -386,23 +465,36 @@ impl Agent {
             Ok(response) => response,
             Err(_) => return self.failed(ticket, "net::ERR_FAILED"),
         };
-        let mut headers = Headers::default();
-        for (name, value) in &response.headers {
-            headers.push(name.as_str(), value.as_str());
-        }
-        let head = Head {
-            status: response.status,
-            reason: response.status_text.clone(),
-            headers,
-            version: Version::Http11,
-            remote: None,
-            connection: (0, false),
-            tls: None,
-            timing: None,
-            size: 0,
-        };
-        self.tell_answer(ticket, request, &head, true);
+        self.tell_answer(ticket, request, &head_of(response), Source::Worker);
         self.finished(ticket, request, &response.body, 0);
+    }
+
+    /// Notes that a response that was kept answers a request.
+    pub fn reused(&self, ticket: u32) {
+        let known = {
+            let mut calls = self.traffic.calls.borrow_mut();
+            calls.get_mut(&ticket).map(|call| {
+                call.is_cached = true;
+                (call.id.clone(), call.place)
+            })
+        };
+        if let Some((id, place)) = known {
+            self.emit(
+                place,
+                Topic::Network,
+                "Network.requestServedFromCache",
+                || {
+                    object! { "requestId": id.clone() }
+                },
+            );
+        }
+    }
+
+    /// Notes what the browser itself answered.
+    pub fn made(&self, ticket: u32, request: &Request, response: &Response) {
+        self.announce(ticket, request);
+        self.tell_answer(ticket, request, &head_of(response), Source::Browser);
+        self.finished(ticket, request, &response.body, response.body.len());
     }
 
     /// Tells clients about a request.
@@ -431,10 +523,17 @@ impl Agent {
                 head_size: 0,
                 is_counted,
                 is_passed: false,
+                is_cached: false,
+                is_packed: false,
+                is_streamed: false,
+                url: request.url.to_string(),
             };
             calls.insert(ticket, call);
             redirect
         };
+        if let Some(body) = &request.body {
+            self.keep_body(&format!("post {id}"), body);
+        }
         if request.mode != Mode::Navigate {
             self.count(place, true);
         }
@@ -448,11 +547,32 @@ impl Agent {
                 true => request.url.to_string(),
                 false => self.address_at(place),
             };
-            let initiator = match kind {
+            let is_top = self.top_of(place) == place;
+            let spots = match kind {
+                "Document" | "Preflight" => Vec::new(),
+                _ => self.web().spots(),
+            };
+            let kind_of_start = match kind {
+                "Document" if !is_top => "parser",
+                "Document" if request.referrer.is_none() => "other",
                 "Document" | "Fetch" | "XHR" | "EventSource" => "script",
                 "Preflight" => "preflight",
+                _ if !spots.is_empty() => "script",
                 _ => "parser",
             };
+            let mut initiator = object! { "type": kind_of_start };
+            if !spots.is_empty() {
+                initiator.set("stack", crate::runtime::stack(&spots));
+            }
+            if kind_of_start == "parser" {
+                let parent = self.frame(place, |frame| frame.parent).flatten();
+                let around = parent.filter(|_| kind == "Document").unwrap_or(place);
+                let sheet = request.sheet.clone();
+                initiator.set("url", sheet.unwrap_or_else(|| self.address_at(around)));
+            }
+            if let Some(asker) = &request.asker {
+                initiator.set("requestId", self.call_id(ticket, asker));
+            }
             for session in listeners {
                 let mut params = object! {
                     "requestId": id.clone(),
@@ -461,12 +581,12 @@ impl Agent {
                     "request": show_request(self, request, false),
                     "timestamp": timestamp(),
                     "wallTime": wall_time(),
-                    "initiator": object! { "type": initiator },
+                    "initiator": initiator.clone(),
                     "redirectHasExtraInfo": before.is_some(),
                     "type": kind,
                     "hasUserGesture": false,
                 };
-                if !request.is_preflight && self.owner.is_none() {
+                if request.asker.is_none() && self.owner.is_none() {
                     params.set("frameId", self.frame_id(place));
                 }
                 if let Some(before) = &before {
@@ -478,7 +598,7 @@ impl Agent {
     }
 
     /// Returns the address of the document at a place.
-    fn address_at(&self, place: u32) -> String {
+    pub fn address_at(&self, place: u32) -> String {
         let window = self.window_at(place);
         let scope = window.and_then(|window| self.web().scope_of(window));
         let own = scope.and_then(|scope| web::document::info(scope.document()));
@@ -507,7 +627,7 @@ impl Agent {
         kind: &'static str,
         head: Option<&Head>,
     ) -> bool {
-        let top = self.top_of(place);
+        let root = self.root_of(place);
         let address = request.url.to_string();
         let mut wanting: Vec<Rc<Session>> = {
             let patterns = self.traffic.patterns.borrow();
@@ -516,7 +636,7 @@ impl Agent {
             }
             let wants = |session: &&Rc<Session>| {
                 let own = patterns.get(&session.number);
-                session.place == top
+                session.place == root
                     && own.is_some_and(|(own, _)| {
                         own.iter().any(|pattern| {
                             pattern.is_response == head.is_some()
@@ -558,7 +678,10 @@ impl Agent {
     fn hold(&self, request: &Request, paused: Paused, reason: Option<&str>) {
         let number = self.traffic.last.get() + 1;
         self.traffic.last.set(number);
-        let name = format!("interception-job-{number}.{}", self.engine);
+        let name = match paused.is_login {
+            true => format!("interception-job-login-{}.{}", paused.ticket, self.engine),
+            false => format!("interception-job-{number}.{}", self.engine),
+        };
         let kind = kind_of(request);
         let mut params = object! {
             "requestId": name.clone(),
@@ -566,6 +689,7 @@ impl Agent {
             "frameId": self.frame_id(request.place),
             "resourceType": kind,
             "networkId": self.call_id(paused.ticket, request),
+            "associatedCookies": self.cookies_to(request),
         };
         let method = match paused.is_login {
             true => "Fetch.authRequired",
@@ -617,12 +741,23 @@ impl Agent {
                 let all = own.chain(headers.iter());
                 object! {
                     "requestId": self.call_id(ticket, request),
-                    "associatedCookies": Json::Array(Vec::new()),
+                    "associatedCookies": self.cookies_to(request),
                     "headers": show_headers(all),
                     "connectTiming": object! { "requestTime": timestamp() },
                 }
             },
         );
+    }
+
+    /// Describes the cookies a request is sent with.
+    fn cookies_to(&self, request: &Request) -> Json {
+        let shown = self.loader().cookies_to(request).into_iter().map(|cookie| {
+            object! {
+                "cookie": crate::cookies::describe(&cookie),
+                "blockedReasons": Json::Array(Vec::new()),
+            }
+        });
+        Json::Array(shown.collect())
     }
 
     /// Notes the start of a response. Returns whether a client holds it.
@@ -631,12 +766,49 @@ impl Agent {
         if self.pause(ticket, request, request.place, kind, Some(head)) {
             return true;
         }
-        self.tell_answer(ticket, request, head, false);
+        let is_cached = {
+            let mut calls = self.traffic.calls.borrow_mut();
+            let call = calls.get_mut(&ticket);
+            call.is_some_and(|call| std::mem::replace(&mut call.is_cached, false))
+        };
+        let source = if is_cached {
+            Source::Cache
+        } else {
+            Source::Server
+        };
+        self.tell_answer(ticket, request, head, source);
+        self.announce_download(ticket, request, head);
         false
     }
 
+    /// Tells the browser about a download when its response begins, which may
+    /// be long before it is complete. Only a response that names its file is
+    /// announced early, as else the page may have a name for it. For clients
+    /// the request ends here, so that they stop waiting for a document.
+    fn announce_download(&self, ticket: u32, request: &Request, head: &Head) {
+        let disposition = head.headers.all("content-disposition").next();
+        let is_named = disposition.is_some_and(|value| {
+            let value = value.trim_start().to_ascii_lowercase();
+            value.starts_with("attachment") && value.contains("filename")
+        });
+        if !is_named || request.destination != "document" || head.status != 200 {
+            return;
+        }
+        let headers = head.headers.iter();
+        let headers = headers.map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let url = request.url.clone();
+        let response =
+            web::fetching::Response::new(url, head.status, headers.collect(), Vec::new());
+        let name = web::mime::download_name(&response, "");
+        let url = request.url.to_string();
+        self.host
+            .download_begins(self.engine, request.place, &url, &name);
+        self.failed(ticket, "net::ERR_ABORTED");
+    }
+
     /// Tells clients about the start of a response.
-    fn tell_answer(&self, ticket: u32, request: &Request, head: &Head, is_served: bool) {
+    fn tell_answer(&self, ticket: u32, request: &Request, head: &Head, source: Source) {
+        let is_served = source != Source::Server;
         let is_followed = matches!(head.status, 301 | 302 | 303 | 307 | 308)
             && head.headers.contains("location")
             && request.redirect == Redirect::Follow;
@@ -644,10 +816,17 @@ impl Agent {
         let listeners = self.listeners(place, Topic::Network);
         let shown = (!listeners.is_empty()).then(|| {
             let mut shown = show_response(&request.url, head);
-            shown.set("fromServiceWorker", is_served);
+            shown.set("fromServiceWorker", source == Source::Worker);
+            shown.set("fromDiskCache", source == Source::Cache);
+            if source == Source::Cache {
+                shown.set("encodedDataLength", 0);
+            }
             shown
         });
-        let text = (!listeners.is_empty() && !is_served).then(|| head_text(head));
+        let came = (!listeners.is_empty() && !is_served).then(|| self.loader().came(ticket));
+        let came = came.flatten();
+        let came = came.as_ref().unwrap_or(head);
+        let text = (!listeners.is_empty() && !is_served).then(|| head_text(came));
         let text = text.flatten();
         let known = {
             let mut calls = self.traffic.calls.borrow_mut();
@@ -658,7 +837,11 @@ impl Agent {
                 return;
             }
             call.is_answered = true;
-            call.head_size = text.as_ref().map_or(head.size, String::len);
+            call.is_packed = head.headers.contains("content-encoding");
+            call.head_size = match source {
+                Source::Cache => 0,
+                _ => text.as_ref().map_or(head.size, String::len),
+            };
             let mime = head.headers.get("content-type");
             let mime = mime.and_then(web::mime::Mime::parse);
             let way = head.headers.get("content-disposition");
@@ -680,9 +863,9 @@ impl Agent {
             let mut extra = object! {
                 "requestId": id.clone(),
                 "blockedCookies": Json::Array(Vec::new()),
-                "headers": show_headers(head.headers.iter()),
+                "headers": show_headers(came.headers.iter()),
                 "resourceIPAddressSpace": "Loopback",
-                "statusCode": u32::from(head.status),
+                "statusCode": u32::from(came.status),
             };
             if let Some(text) = &text {
                 extra.set("headersText", text.clone());
@@ -711,27 +894,84 @@ impl Agent {
         self.failed(ticket, "net::ERR_ABORTED");
     }
 
+    /// Notes that a window refused a document of which all came.
+    pub fn refused(&self, ticket: u32, why: &str) {
+        let last = self.traffic.document.take();
+        if let Some((_, call)) = last.filter(|(known, _)| *known == ticket) {
+            self.tell_failed(&call, why);
+        }
+    }
+
+    /// Reports whether a client could notice which requests a page makes.
+    pub fn shows_requests(&self, place: u32) -> bool {
+        !self.host.splits_frames()
+            || !self.traffic.patterns.borrow().is_empty()
+            || !self.listeners(place, Topic::Network).is_empty()
+    }
+
     /// Notes a part of a body.
-    pub fn received(&self, ticket: u32, count: usize) {
+    pub fn received(&self, ticket: u32, data: &[u8]) {
+        let count = data.len();
         let known = {
             let mut calls = self.traffic.calls.borrow_mut();
             let Some(call) = calls.get_mut(&ticket) else {
                 return;
             };
             call.size += count;
-            (call.id.clone(), call.place, call.redirect.is_some())
+            let is_shown = call.is_streamed && !call.is_packed;
+            (
+                call.id.clone(),
+                call.place,
+                call.redirect.is_some(),
+                is_shown,
+            )
         };
-        let (id, place, is_followed) = known;
+        let (id, place, is_followed, is_shown) = known;
         if !is_followed {
-            self.emit(place, Topic::Network, "Network.dataReceived", || {
-                object! {
-                    "requestId": id.clone(),
-                    "timestamp": timestamp(),
-                    "dataLength": count,
-                    "encodedDataLength": count,
-                }
-            });
+            self.tell_data(place, &id, count, count, is_shown.then_some(data));
         }
+    }
+
+    /// Tells clients that a part of a body came, with the part if they asked
+    /// for it.
+    fn tell_data(&self, place: u32, id: &str, length: usize, size: usize, data: Option<&[u8]>) {
+        self.emit(place, Topic::Network, "Network.dataReceived", || {
+            let mut params = object! {
+                "requestId": id,
+                "timestamp": timestamp(),
+                "dataLength": length,
+                "encodedDataLength": size,
+            };
+            if let Some(data) = data {
+                params.set("data", to_base64(data));
+            }
+            params
+        });
+    }
+
+    /// Lets the parts of a body that is under way be sent to clients and
+    /// returns what came of it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the request is not under way.
+    fn stream_content(&self, id: &str) -> Answer {
+        let found = {
+            let mut calls = self.traffic.calls.borrow_mut();
+            let found = calls.iter_mut().find(|(_, call)| call.id == id);
+            found.map(|(ticket, call)| {
+                call.is_streamed = true;
+                (*ticket, call.is_packed)
+            })
+        };
+        let Some((ticket, is_packed)) = found else {
+            return fail("Request with the provided ID has already finished loading");
+        };
+        let buffered = match is_packed {
+            true => Vec::new(),
+            false => self.loader().body_so_far(ticket),
+        };
+        Ok(object! { "bufferedData": to_base64(&buffered) })
     }
 
     /// Notes that all of a response came.
@@ -745,8 +985,8 @@ impl Agent {
             return;
         }
         let call = self.traffic.calls.borrow_mut().remove(&ticket);
-        let Some(call) = call else { return };
-        if call.is_counted {
+        let Some(mut call) = call else { return };
+        if std::mem::take(&mut call.is_counted) {
             self.count(call.place, false);
         }
         if self.listeners(call.place, Topic::Network).is_empty() {
@@ -782,7 +1022,13 @@ impl Agent {
                 },
             );
         }
-        self.keep_body(&call.id, body);
+
+        if call.is_streamed && call.is_packed {
+            self.tell_data(call.place, &call.id, body.len(), 0, Some(body));
+        }
+        if request.asker.is_none() {
+            self.keep_body(&call.id, body);
+        }
         self.emit(
             call.place,
             Topic::Network,
@@ -795,6 +1041,19 @@ impl Agent {
                 }
             },
         );
+        if call.kind == "Document" {
+            self.traffic.document.replace(Some((ticket, call)));
+        }
+    }
+
+    /// Drops the bodies of documents that are gone, as Chrome does when a
+    /// window shows another one, except that of the new document.
+    pub fn forget_bodies(&self, keep: &str) {
+        let mut bodies = self.traffic.bodies.borrow_mut();
+        let post = format!("post {keep}");
+        bodies.retain(|(id, _)| id == keep || *id == post);
+        let kept = bodies.iter().map(|(_, body)| body.len()).sum();
+        self.traffic.kept.set(kept);
     }
 
     /// Keeps a body for clients that ask for it.
@@ -809,14 +1068,53 @@ impl Agent {
         traffic.kept.set(kept);
     }
 
+    /// Tells clients about a request for a document whose scheme nothing loads,
+    /// which is made and given up at once.
+    pub fn turned_down(&self, place: u32, ticket: u32, url: &str) {
+        let id = self.loader_id(ticket);
+        self.emit(place, Topic::Network, "Network.requestWillBeSent", || {
+            object! {
+                "requestId": id.clone(),
+                "loaderId": id.clone(),
+                "frameId": self.frame_id(place),
+                "documentURL": url,
+                "type": "Document",
+                "timestamp": timestamp(),
+                "wallTime": crate::message::wall_time(),
+                "initiator": object! { "type": "other" },
+                "request": object! {
+                    "url": url,
+                    "method": "GET",
+                    "headers": object! {},
+                },
+            }
+        });
+        self.emit(place, Topic::Network, "Network.loadingFailed", || {
+            object! {
+                "requestId": id.clone(),
+                "timestamp": timestamp(),
+                "type": "Document",
+                "errorText": "net::ERR_ABORTED",
+                "canceled": true,
+            }
+        });
+    }
+
     /// Notes that there will be no response.
     pub fn failed(&self, ticket: u32, why: &str) {
-        let call = self.traffic.calls.borrow_mut().remove(&ticket);
-        self.traffic
-            .paused
-            .borrow_mut()
-            .retain(|_, paused| paused.ticket != ticket);
-        let Some(call) = call else { return };
+        let traffic = &self.traffic;
+        let call = traffic.calls.borrow_mut().remove(&ticket);
+        let asker = traffic.askers.borrow_mut().remove(&ticket);
+        let mut paused = traffic.paused.borrow_mut();
+        paused.retain(|_, paused| paused.ticket != ticket);
+        drop(paused);
+        for call in call.into_iter().chain(asker) {
+            self.tell_failed(&call, why);
+        }
+    }
+
+    /// Tells clients that there will be no response.
+    fn tell_failed(&self, call: &Call, why: &str) {
         if call.is_counted {
             self.count(call.place, false);
         }
@@ -838,16 +1136,30 @@ impl Agent {
             }
             params
         });
+        if call.kind != "Document" && why.starts_with("net::") && why != "net::ERR_ABORTED" {
+            self.emit(call.place, Topic::Log, "Log.entryAdded", || {
+                object! {
+                    "entry": object! {
+                        "source": "network",
+                        "level": "error",
+                        "text": format!("Failed to load resource: {why}"),
+                        "url": call.url.clone(),
+                        "networkRequestId": call.id.clone(),
+                        "timestamp": crate::message::wall_time() * 1000.0,
+                    },
+                }
+            });
+        }
     }
 
     /// Returns what to do about a server that wants a name and password.
     pub fn asks_login(&self, ticket: u32, request: &Request, head: &Head) -> Login {
-        let top = self.top_of(request.place);
+        let root = self.root_of(request.place);
         let sessions = self.sessions.borrow().clone();
         let session = sessions.iter().find(|session| {
             let patterns = self.traffic.patterns.borrow();
             let own = patterns.get(&session.number);
-            session.place == top && own.is_some_and(|(_, knows)| *knows)
+            session.place == root && own.is_some_and(|(_, knows)| *knows)
         });
         let Some(session) = session else {
             return Login::Decline;
@@ -972,6 +1284,7 @@ impl Agent {
     /// Lets go of everything a session holds.
     pub fn let_go(&self, session: &Session) {
         self.traffic.patterns.borrow_mut().remove(&session.number);
+        self.stop_debugging(session.number);
         let held: Vec<String> = {
             let paused = self.traffic.paused.borrow();
             let own = paused
@@ -1017,7 +1330,7 @@ impl Agent {
     /// Lets a response that was held go on.
     fn resume(&self, ticket: u32) {
         if let Some((request, head)) = self.loader().parked_head(ticket) {
-            self.tell_answer(ticket, &request, &head, false);
+            self.tell_answer(ticket, &request, &head, Source::Server);
         }
         self.loader().resume(ticket);
     }
@@ -1072,12 +1385,29 @@ fn show_body(body: &[u8]) -> Json {
     }
 }
 
+/// Describes the body of a request.
+fn show_post(body: &[u8]) -> Json {
+    match std::str::from_utf8(body) {
+        Ok(text) => object! { "postData": text, "base64Encoded": false },
+        Err(_) => object! { "postData": to_base64(body), "base64Encoded": true },
+    }
+}
+
 /// Describes the body of a response that is held.
 fn show_parked(body: Option<Result<Vec<u8>, String>>) -> Answer {
     match body {
         Some(Ok(body)) => Ok(object! { "body": to_base64(&body), "base64Encoded": true }),
         Some(Err(why)) => fail(why),
         None => fail("Can only get response body on requests captured after headers received."),
+    }
+}
+
+/// Reads how fast a client pretends the network is.
+fn read_speed(params: &Json) -> web::hints::Speed {
+    let bytes = params.get("downloadThroughput").as_f64();
+    web::hints::Speed {
+        wait: params.get("latency").as_f64().unwrap_or(0.0),
+        bytes: bytes.filter(|bytes| *bytes >= 0.0),
     }
 }
 
@@ -1098,26 +1428,35 @@ pub fn run(agent: &Agent, session: &Rc<Session>, name: &str, params: &Json) -> A
         }
         "setExtraHTTPHeaders" => {
             let given = params.get("headers").members().iter();
-            let read =
-                |(name, value): &(String, Json)| Some((name.clone(), value.as_str()?.to_owned()));
+            let read = |(name, value): &(String, Json)| {
+                let value = value.as_str()?.bytes().map(char::from).collect();
+                Some((name.clone(), value))
+            };
             agent.loader().overrides.borrow_mut().headers = given.filter_map(read).collect();
             Ok(nothing())
         }
         "setUserAgentOverride" => crate::emulation::set_agent(agent, params),
-        "emulateNetworkConditions" => {
-            let is_offline = is_set(params, "offline");
-            agent.set_offline(is_offline);
+        "emulateNetworkConditions" | "overrideNetworkState" => {
+            let read = |name: &str| params.get(name).as_f64().unwrap_or(0.0);
+            web::devices::set_network(read("latency"), read("downloadThroughput"));
+            agent.set_offline(is_set(params, "offline"));
+            agent.web().speed.set(read_speed(params));
             Ok(nothing())
         }
-        "emulateNetworkConditionsByRule" | "overrideNetworkState" => {
-            let is_offline = is_set(params, "offline")
-                || params
-                    .get("matchedNetworkConditions")
-                    .items()
-                    .iter()
-                    .any(|rule| is_set(rule, "offline"));
-            agent.set_offline(is_offline);
-            Ok(object! { "ruleIds": Json::Array(Vec::new()) })
+        "emulateNetworkConditionsByRule" => {
+            let rules = params.get("matchedNetworkConditions").items().iter();
+            let read = |rule: &Json| {
+                let pattern = rule.get("urlPattern").as_str().unwrap_or("");
+                (pattern.to_owned(), is_set(rule, "offline"))
+            };
+            let rules: Vec<(String, bool)> = rules.map(read).collect();
+            let everywhere = rules.iter().find(|(pattern, _)| pattern.is_empty());
+            agent
+                .web()
+                .tell_online(!everywhere.is_some_and(|(_, is_offline)| *is_offline));
+            let ids = rules.iter().map(|_| Json::from(String::new())).collect();
+            agent.loader().overrides.borrow_mut().rules = rules;
+            Ok(object! { "ruleIds": Json::Array(ids) })
         }
         "setBlockedURLs" => {
             let given = params.get("urls").items().iter();
@@ -1153,8 +1492,8 @@ pub fn run(agent: &Agent, session: &Rc<Session>, name: &str, params: &Json) -> A
         "setCookie" => {
             let page = Url::parse(&agent.address_at(session.place), None);
             let cookie = crate::cookies::read(params, page.as_ref())?;
-            let is_stored = lock(&agent.loader().jar).store(cookie, false);
-            Ok(object! { "success": is_stored })
+            lock(&agent.loader().jar).store(cookie, false);
+            Ok(object! { "success": true })
         }
         "setCookies" => {
             let page = Url::parse(&agent.address_at(session.place), None);
@@ -1190,14 +1529,34 @@ pub fn run(agent: &Agent, session: &Rc<Session>, name: &str, params: &Json) -> A
             lock(&agent.loader().jar).remove(|_| true);
             Ok(nothing())
         }
-        "getRequestPostData" => fail("No resource with given id was found"),
+        "getRequestPostData" => {
+            let id = format!("post {}", text(params, "requestId")?);
+            let bodies = agent.traffic.bodies.borrow();
+            match bodies.iter().rev().find(|(known, _)| *known == id) {
+                Some((_, body)) => Ok(show_post(body)),
+                None => fail("No resource with given id was found"),
+            }
+        }
         "canClearBrowserCache" | "canClearBrowserCookies" | "canEmulateNetworkConditions" => {
             Ok(object! { "result": true })
         }
-        "setCacheDisabled"
-        | "clearBrowserCache"
-        | "setBypassServiceWorker"
-        | "setAttachDebugStack"
+        "setBypassServiceWorker" => {
+            let bypasses = is_set(params, "bypass");
+            agent.web().bypasses_workers.set(bypasses);
+            Ok(nothing())
+        }
+        "streamResourceContent" => agent.stream_content(text(params, "requestId")?),
+        "setCacheDisabled" => {
+            agent.loader().overrides.borrow_mut().skips_cache = is_set(params, "cacheDisabled");
+            Ok(nothing())
+        }
+        "clearBrowserCache" => {
+            if let Some(cache) = &agent.loader().overrides.borrow().cache {
+                web::shared::lock(cache).clear();
+            }
+            Ok(nothing())
+        }
+        "setAttachDebugStack"
         | "setAcceptedEncodings"
         | "clearAcceptedEncodingsOverride"
         | "enableReportingApi"
@@ -1299,6 +1658,7 @@ fn go_on(agent: &Agent, params: &Json) -> Answer {
         .transpose()?;
     let headers = params.get("headers");
     let headers = (!headers.is_null()).then(|| read_headers(headers));
+    check_headers(headers.as_deref().unwrap_or_default())?;
     let paused = take_paused(agent, params)?;
     agent.go_on(paused, |request| {
         if let Some(url) = url {
@@ -1325,6 +1685,20 @@ fn go_on(agent: &Agent, params: &Json) -> Answer {
         }
     });
     Ok(nothing())
+}
+
+/// Checks that headers can be sent.
+///
+/// # Errors
+///
+/// Fails when one of them holds the end of a line or a zero.
+fn check_headers(headers: &[(String, String)]) -> Result<(), Failure> {
+    let is_broken = |text: &str| text.contains(['\r', '\n', '\0']);
+    let mut all = headers.iter();
+    match all.any(|(name, value)| is_broken(name) || is_broken(value)) {
+        true => invalid("Invalid header"),
+        false => Ok(()),
+    }
 }
 
 /// Lets a response go on with another status or headers.
@@ -1416,6 +1790,7 @@ fn fulfill(agent: &Agent, params: &Json) -> Answer {
             .map(|(name, value)| (name.trim().to_owned(), value.trim().to_owned()))
             .collect();
     }
+    check_headers(&headers)?;
     let phrase = params.get("responsePhrase").as_str();
     let phrase = phrase.unwrap_or_else(|| phrase_for(status)).to_owned();
     let paused = take_paused(agent, params)?;
@@ -1440,7 +1815,7 @@ fn fulfill(agent: &Agent, params: &Json) -> Answer {
         timing: None,
         size: 0,
     };
-    agent.tell_answer(ticket, &request, &head, false);
+    agent.tell_answer(ticket, &request, &head, Source::Server);
     let mut response = Response::new(request.url, status, headers, body);
     response.status_text = phrase;
     agent.loader().answer_held(ticket, Ok(response));

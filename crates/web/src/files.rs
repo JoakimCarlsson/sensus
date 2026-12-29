@@ -28,6 +28,8 @@ pub struct Blob {
     end: usize,
     /// The type.
     pub kind: String,
+    /// Whether what it stands for cannot be read.
+    is_gone: bool,
 }
 
 impl Blob {
@@ -38,6 +40,15 @@ impl Blob {
             end: bytes.len(),
             bytes: Arc::new(bytes),
             kind: kind.to_owned(),
+            is_gone: false,
+        }
+    }
+
+    /// Makes one for a file that cannot be read.
+    pub fn gone(kind: &str) -> Blob {
+        Blob {
+            is_gone: true,
+            ..Blob::new(Vec::new(), kind)
         }
     }
 
@@ -114,6 +125,17 @@ impl Web {
 }
 
 impl Web {
+    /// Returns the files a control for files holds.
+    pub fn files_of(&self, node: dom::NodeRef) -> Vec<Obj> {
+        let list = self.info(node).files.get();
+        list.as_ref().map(files_of).unwrap_or_default().to_vec()
+    }
+
+    /// Tells programs that the user chose no files for a control, or the same.
+    pub fn cancel_choice(&self, node: dom::NodeRef) {
+        event::fire_at(self, node, "cancel", event::flag::BUBBLES);
+    }
+
     /// Gives a control the files a user chose and tells programs.
     pub fn choose_files(&self, node: dom::NodeRef, files: Vec<Obj>) {
         self.info(node).files.set(Some(self.new_file_list(files)));
@@ -180,6 +202,7 @@ fn slice(web: &Web, this: Obj, args: &[Value]) -> Result {
         start: blob.start + start,
         end: blob.start + end,
         kind: clean_kind(&kind.unwrap_or_default()),
+        is_gone: blob.is_gone,
     };
     Ok(web.new_blob(part).into())
 }
@@ -320,7 +343,14 @@ fn read(web: &Web, this: Obj, value: Value, wanted: Wanted) -> Result {
             }
             web.in_realm(realm, || {
                 own.state.set(2);
-                let kind = match package(web, &blob, &wanted) {
+                let made = if blob.is_gone {
+                    let message = "A requested file or directory could not be found at the time \
+                                   an operation was processed.";
+                    Err(web.fail_dom("NotFoundError", message))
+                } else {
+                    package(web, &blob, &wanted)
+                };
+                let kind = match made {
                     Ok(result) => {
                         own.result.set(result);
                         "load"
@@ -392,6 +422,10 @@ pub const CLASSES: &[Class] = &[
                     held: streams::held([this.into()]),
                 };
                 Ok(streams::bytes::new_native(web, source).0.into())
+            }),
+            call("textStream", |web, this, _| {
+                let stream = streams::bytes::of_bytes(web, known(&this).blob.bytes());
+                streams::transform::decoded(web, stream)
             }),
             call("arrayBuffer", |web, this, _| {
                 web.new_bytes(known(&this).blob.bytes())
@@ -476,15 +510,18 @@ pub const CLASSES: &[Class] = &[
         &[
             call("createObjectURL", |web, _, args| {
                 let object = args[0].as_object().expect("the argument was converted");
-                let blob = known(&object).blob.clone();
                 let origin = web.origin_of(web.realm().global);
                 let url = format!("blob:{origin}/{}", crate::random::uuid());
-                lock(&web.shared.blobs).insert(url.clone(), blob);
+                if !crate::media::source::publish(web, &object, &url) {
+                    let blob = known(&object).blob.clone();
+                    lock(&web.shared.blobs).insert(url.clone(), blob);
+                }
                 Ok(web.text(&url))
             }),
             call("revokeObjectURL", |web, _, args| {
                 let url = web.string(args[0]);
                 lock(&web.shared.blobs).remove(&url);
+                crate::media::source::revoke(web, &url);
                 Ok(Value::UNDEFINED)
             }),
         ],

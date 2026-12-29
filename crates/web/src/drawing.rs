@@ -2,6 +2,7 @@
 
 use crate::bind::{Class, both, call};
 use crate::canvas::Canvas;
+use crate::codecs::frame::FrameData;
 use crate::idl::Interface;
 use crate::object::data;
 use crate::pen::{PathData, Pen, finite, flat};
@@ -166,6 +167,14 @@ fn usual_style() -> Rc<Style> {
     Rc::new(style)
 }
 
+/// A layer that was begun and not ended yet.
+struct Layer {
+    /// How many states were saved once it was begun.
+    depth: usize,
+    /// The pixels under it.
+    below: Arc<Surface>,
+}
+
 /// The data of a context.
 pub struct Context {
     /// The canvas.
@@ -180,6 +189,8 @@ pub struct Context {
     saved: RefCell<Vec<State>>,
     /// The path, in pixels.
     pub pen: RefCell<Pen>,
+    /// The open layers, the innermost one last.
+    layers: RefCell<Vec<Layer>>,
 }
 
 unsafe impl Trace for Context {
@@ -242,14 +253,95 @@ impl Context {
             state: RefCell::default(),
             saved: RefCell::default(),
             pen: RefCell::default(),
+            layers: RefCell::default(),
         }
     }
 
-    /// Forgets all states and the path.
+    /// Forgets all states, layers and the path.
     pub fn reset(&self) {
         self.state.take();
         self.saved.take();
         self.pen.take();
+        self.layers.take();
+        self.canvas.is_opaque.set(!self.settings.has_alpha);
+    }
+
+    /// Reports whether layers are open, so that the pixels may not be used.
+    pub fn has_layers(&self) -> bool {
+        !self.layers.borrow().is_empty()
+    }
+
+    /// Reports whether the state saved last belongs to a layer.
+    fn is_at_layer(&self) -> bool {
+        let depth = self.saved.borrow().len();
+        let layers = self.layers.borrow();
+        layers.last().is_some_and(|layer| layer.depth == depth)
+    }
+
+    /// Saves the state and lets drawing go to transparent pixels until the
+    /// layer is ended.
+    fn begin_layer(&self) {
+        let state = self.state.borrow().clone();
+        self.saved.borrow_mut().push(state);
+        let below = self.canvas.change(|surface| {
+            let empty = Surface::new(surface.width, surface.height);
+            std::mem::replace(surface, empty)
+        });
+        self.layers.borrow_mut().push(Layer {
+            depth: self.saved.borrow().len(),
+            below: Arc::new(below),
+        });
+        self.canvas.is_opaque.set(false);
+        let usual = State::default();
+        let mut state = self.state.borrow_mut();
+        state.alpha = usual.alpha;
+        state.blend = usual.blend;
+        state.shadow = usual.shadow;
+        state.shadow_place = usual.shadow_place;
+        state.shadow_blur = usual.shadow_blur;
+        state.filter = usual.filter;
+    }
+
+    /// Draws the innermost layer onto what is under it, with the state from
+    /// before it was begun.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the state saved last does not belong to a layer.
+    fn end_layer(&self, web: &Web) -> Result<()> {
+        let layer = if self.is_at_layer() {
+            self.layers.borrow_mut().pop()
+        } else {
+            None
+        };
+        let Some(layer) = layer else {
+            let message = "There is no layer to end.";
+            return Err(web.fail_dom("InvalidStateError", message));
+        };
+        let below = Arc::unwrap_or_clone(layer.below);
+        let made = self
+            .canvas
+            .change(|surface| std::mem::replace(surface, below));
+        if !self.has_layers() {
+            self.canvas.is_opaque.set(!self.settings.has_alpha);
+        }
+        let before = self.saved.borrow_mut().pop();
+        if let Some(state) = before {
+            *self.state.borrow_mut() = state;
+        }
+        let (width, height) = (made.width, made.height);
+        let source = Source::Tile(Tile {
+            surface: Arc::new(made),
+            part: [0.0, 0.0, width as f32, height as f32],
+            projection: (&Matrix::IDENTITY).into(),
+            repeats: (false, false),
+            smoothing: Smoothing::Nearest,
+        });
+        let outline = rect_outline([0.0, 0.0, width.into(), height.into()]);
+        self.draw(web, source, &|surface, paint, clip, shift| {
+            surface.fill(&outline, shift, Rule::NonZero, paint, clip);
+        });
+        Ok(())
     }
 
     /// Returns the map from numbers of programs to pixels.
@@ -700,9 +792,19 @@ fn draw_image(web: &Web, this: Obj, args: &[Value]) -> Result {
     if numbers.iter().any(|number| !number.is_finite()) {
         return Ok(Value::UNDEFINED);
     }
-    let Some(found) = web.drawable(args[0])? else {
+    let Some(mut found) = web.drawable(args[0])? else {
         return Ok(Value::UNDEFINED);
     };
+    if let Some(object) = args[0].as_object()
+        && let Some(frame) = data::<FrameData>(&object)
+        && let Some(node) = web.as_node(own.owner.into())
+        && web
+            .style_of(node)
+            .get(Property::IMAGE_ORIENTATION)
+            .is(Word::NONE)
+    {
+        found = frame.unturned().unwrap_or(found);
+    }
     let (width, height) = found.size;
     let (mut from, mut to) = match numbers[..] {
         [x, y] => ([0.0, 0.0, width, height], [x, y, width, height]),
@@ -823,6 +925,10 @@ fn get_image_data(web: &Web, this: Obj, args: &[Value]) -> Result {
         let message = "The source width or height is 0.";
         return Err(web.fail_dom("IndexSizeError", message));
     }
+    if own.has_layers() {
+        let message = "Pixels may not be read while layers are open.";
+        return Err(web.fail_dom("InvalidStateError", message));
+    }
     if !own.canvas.is_clean.get() {
         let message = "The canvas has been tainted by cross-origin data.";
         return Err(web.fail_dom("SecurityError", message));
@@ -893,6 +999,10 @@ fn put_image_data(web: &Web, this: Obj, args: &[Value]) -> Result {
         number(6, pixels.height.into()),
     ];
     let own = context(&this);
+    if own.has_layers() {
+        let message = "Pixels may not be written while layers are open.";
+        return Err(web.fail_dom("InvalidStateError", message));
+    }
     put(
         &own.canvas,
         pixels,
@@ -1405,12 +1515,24 @@ pub const CLASSES: &[Class] = &[
                 own.saved.borrow_mut().push(state);
                 Ok(Value::UNDEFINED)
             }),
-            call("restore", |_, this, _| {
+            call("restore", |web, this, _| {
                 let own = context(&this);
+                if own.is_at_layer() {
+                    let message = "restore() may not end a layer.";
+                    return Err(web.fail_dom("InvalidStateError", message));
+                }
                 let before = own.saved.borrow_mut().pop();
                 if let Some(state) = before {
                     *own.state.borrow_mut() = state;
                 }
+                Ok(Value::UNDEFINED)
+            }),
+            call("beginLayer", |_, this, _| {
+                context(&this).begin_layer();
+                Ok(Value::UNDEFINED)
+            }),
+            call("endLayer", |web, this, _| {
+                context(&this).end_layer(web)?;
                 Ok(Value::UNDEFINED)
             }),
             call("reset", |_, this, _| {
@@ -1490,6 +1612,7 @@ pub const CLASSES: &[Class] = &[
                 |web, this, args| {
                     let own = context(&this);
                     if let Some(ink) = read_ink(web, own, args[0]) {
+                        own.note_ink(&ink);
                         own.state.borrow_mut().stroke = ink;
                     }
                     Ok(Value::UNDEFINED)
@@ -1501,6 +1624,7 @@ pub const CLASSES: &[Class] = &[
                 |web, this, args| {
                     let own = context(&this);
                     if let Some(ink) = read_ink(web, own, args[0]) {
+                        own.note_ink(&ink);
                         own.state.borrow_mut().fill = ink;
                     }
                     Ok(Value::UNDEFINED)

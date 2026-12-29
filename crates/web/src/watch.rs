@@ -6,6 +6,7 @@ use crate::fetching::{Request, Response};
 use crate::idl::Interface;
 use crate::navigation::Opening;
 use crate::object::{Head, Platform, data};
+use crate::passkeys::Passkey;
 use crate::web::{WINDOW, Web};
 use crate::worker::Failure;
 use dom::NodeRef;
@@ -16,6 +17,16 @@ use js::value::{Kind, Result, Value};
 use js::vm::Realm;
 use std::cell::Cell;
 use std::rc::Rc;
+
+/// Something a policy of a document forbade.
+pub struct Violation {
+    /// The address of what was forbidden, or `inline` or `eval`.
+    pub blocked: String,
+    /// The part of the policy that forbids it.
+    pub directive: String,
+    /// Whether it happened nevertheless.
+    pub is_reported_only: bool,
+}
 
 /// Is told what happens in a page. Nothing happens by default.
 #[allow(unused_variables)]
@@ -30,7 +41,8 @@ pub trait Watcher {
     /// A frame left its document.
     fn frame_gone(&self, web: &Web, global: Obj) {}
     /// A new frame shows the empty document it began with, not another one soon.
-    fn stays_blank(&self, web: &Web, global: Obj) {}
+    /// It has no address if the program it was given as one may not run.
+    fn stays_blank(&self, web: &Web, global: Obj, has_address: bool) {}
     /// A window asks for another document.
     fn visit_began(&self, web: &Web, global: Obj, ticket: u32, request: &Request) {}
     /// A window did not get the document it asked for, for a reason if it was a
@@ -45,6 +57,8 @@ pub trait Watcher {
     fn opened(&self, web: &Web, global: Obj, from: Obj, url: &str, how: Opening) -> bool {
         false
     }
+    /// A new window waits. Returns once it does not have to anymore.
+    fn holds(&self, web: &Web, global: Obj) {}
     /// The window an object stands for was closed.
     fn closed(&self, web: &Web, outer: Obj) {}
     /// A program wrote to the console.
@@ -52,6 +66,10 @@ pub trait Watcher {
     /// A program threw something nobody handled. The promise that was rejected
     /// is there if that is how.
     fn threw(&self, web: &Web, error: Value, failure: &Failure, promise: Option<Obj>) {}
+    /// The browser found something to say in the console of a window.
+    fn reported(&self, web: &Web, global: Obj, source: &str, text: &str) {}
+    /// A policy of a document forbade something.
+    fn violated(&self, web: &Web, global: Obj, violation: &Violation) {}
     /// A window got something to be stored instead of shown.
     fn downloads(
         &self,
@@ -62,6 +80,8 @@ pub trait Watcher {
         name: &str,
     ) {
     }
+    /// What a window was to store could not be loaded.
+    fn download_failed(&self, web: &Web, global: Obj, url: &str, name: &str) {}
     /// An element wants files. Returns whether somebody takes care of that.
     fn chooses_files(&self, web: &Web, node: NodeRef) -> bool {
         false
@@ -77,14 +97,23 @@ pub trait Watcher {
     fn node_removed(&self, web: &Web, node: NodeRef, parent: NodeRef) {}
     /// An attribute was changed, or removed if there is no value.
     fn attribute_changed(&self, web: &Web, node: NodeRef, name: &str, value: Option<&str>) {}
+    /// Children of a node came or went, or its characters changed.
+    fn tree_changed(&self, web: &Web, target: NodeRef, change: &crate::observer::Change) {}
     /// A text was changed.
     fn text_changed(&self, web: &Web, node: NodeRef) {}
     /// A worker was started.
     fn worker_ready(&self, web: &Web) {}
     /// A program called a function a tool gave it.
     fn called(&self, web: &Web, global: Obj, name: &str, payload: &str) {}
+    /// A program sent a value over a channel a tool gave it for one of its
+    /// sessions.
+    fn sent(&self, web: &Web, global: Obj, session: &str, channel: &str, value: Value) {}
     /// The page asked for a picture of itself on paper.
     fn printed(&self, web: &Web, global: Obj) {}
+    /// A page asks the user which account of another site to use.
+    fn asks_account(&self, web: &Web) {}
+    /// A page used a key of an authenticator, or got a new one.
+    fn key_used(&self, web: &Web, authenticator: &str, key: &Passkey, is_new: bool) {}
 }
 
 /// The data of the global object of a world of its own, which shares the
@@ -197,19 +226,30 @@ impl Web {
         realm: Gc<Realm>,
         body: impl FnOnce() -> Result<R>,
     ) -> std::result::Result<R, Value> {
+        self.inspecting.set(self.inspecting.get() + 1);
         let result = self.nested(|| {
             let result = self.in_realm(realm, body);
             result.map_err(|_| self.take_exception())
         });
         self.checkpoint();
+        self.inspecting.set(self.inspecting.get() - 1);
         result
     }
 
     /// Returns the number of the place a window is shown in, which stays the
-    /// same while it shows other documents; for workers that is 0.
+    /// same while it shows other documents; for workers and what is gone that
+    /// is 0.
     pub fn place_number(&self, global: Obj) -> u32 {
-        let scope = self.scope_of(global).expect("the object is a window");
-        scope.window.as_ref().map_or(0, |own| own.place.id)
+        let scope = self.scope_of(global);
+        let window = scope.as_ref().and_then(|scope| scope.window.as_ref());
+        window.map_or(0, |own| own.place.id)
+    }
+
+    /// Reports whether a window that is not closed has a document.
+    pub fn is_in_window(&self, document: NodeRef) -> bool {
+        self.global_for(document)
+            .and_then(|global| self.scope_of(global))
+            .is_some_and(|scope| !scope.window().is_closed.get())
     }
 
     /// Returns an interface that is there for sure.

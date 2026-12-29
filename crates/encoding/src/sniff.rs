@@ -14,7 +14,9 @@ pub fn sniff(bytes: &[u8], transport: Option<Encoding>, fallback: Encoding) -> E
         return encoding;
     }
     transport
-        .or_else(|| prescan(&bytes[..bytes.len().min(PRESCAN)]))
+        .or_else(|| prescan(bytes))
+        .or_else(|| head_scan(bytes).filter(|_| bytes.len() > PRESCAN))
+        .or_else(|| xml_declaration(&bytes[..bytes.len().min(PRESCAN)]))
         .unwrap_or(fallback)
 }
 
@@ -49,6 +51,51 @@ pub fn from_content_type(value: &str) -> Option<Encoding> {
     }
 }
 
+/// Reads the encoding an XML declaration at the very start of a page names.
+///
+/// The first `encoding` before the first `>` counts, followed by an equals
+/// sign and a label, quoted or not. Labels of UTF-16 stand for UTF-8.
+fn xml_declaration(bytes: &[u8]) -> Option<Encoding> {
+    let rest = bytes.strip_prefix(b"<?xml")?;
+    let end = rest
+        .iter()
+        .position(|byte| *byte == b'>')
+        .unwrap_or(rest.len());
+    let head = &rest[..end];
+    let found = head.windows(8).position(|window| window == b"encoding")?;
+    let mut at = found + 8;
+    let skip_space = |at: &mut usize| {
+        while rest.get(*at).is_some_and(|byte| *byte <= b' ') {
+            *at += 1;
+        }
+    };
+    skip_space(&mut at);
+    if rest.get(at) != Some(&b'=') {
+        return None;
+    }
+    at += 1;
+    skip_space(&mut at);
+    let label = match rest.get(at)? {
+        quote @ (b'"' | b'\'') => {
+            let tail = &rest[at + 1..];
+            &tail[..tail.iter().position(|byte| byte == quote)?]
+        }
+        _ => return None,
+    };
+    let label = std::str::from_utf8(label).ok()?;
+    if label.starts_with(|c: char| c <= ' ') || label.ends_with(|c: char| c <= ' ') {
+        return None;
+    }
+    let encoding = Encoding::for_label(label)?;
+    Some(
+        if encoding == Encoding::UTF_16LE || encoding == Encoding::UTF_16BE {
+            Encoding::UTF_8
+        } else {
+            encoding
+        },
+    )
+}
+
 /// Reports whether HTML treats the byte as white space.
 fn is_space(byte: u8) -> bool {
     matches!(byte, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ')
@@ -61,6 +108,48 @@ fn prescan(bytes: &[u8]) -> Option<Encoding> {
         [0, 0x3c, 0, 0x3f, 0, 0x78, ..] => return Some(Encoding::UTF_16BE),
         _ => {}
     }
+    let mut at = 0;
+    while at < bytes.len().min(PRESCAN) {
+        let rest = &bytes[at..];
+        if rest.starts_with(b"<!--") {
+            let end = rest[2..].windows(3).position(|window| window == b"-->")?;
+            at += end + 5;
+        } else if rest.len() > 5
+            && rest[..5].eq_ignore_ascii_case(b"<meta")
+            && (is_space(rest[5]) || rest[5] == b'/')
+        {
+            at += 5;
+            if let Some(found) = meta(bytes, &mut at) {
+                return Some(found);
+            }
+        } else if is_tag(rest) {
+            let length = rest
+                .iter()
+                .position(|byte| is_space(*byte) || *byte == b'>')?;
+            let name = rest[1..length].to_ascii_lowercase();
+            at += length;
+            while attribute(bytes, &mut at)?.is_some() {}
+            if matches!(name.as_slice(), b"script" | b"style" | b"title") {
+                let mut closing = b"</".to_vec();
+                closing.extend_from_slice(&name);
+                let tail = &bytes[at..];
+                at += tail
+                    .windows(closing.len())
+                    .position(|window| window.eq_ignore_ascii_case(&closing))?;
+            }
+        } else if rest.starts_with(b"<!") || rest.starts_with(b"</") || rest.starts_with(b"<?") {
+            at += rest.iter().position(|byte| *byte == b'>')?;
+        } else {
+            at += 1;
+        }
+    }
+    None
+}
+
+/// Searches the head of a whole page, past the first kilobyte, for a `meta`
+/// element that names an encoding. Anything but the elements a head may hold
+/// directly ends the search.
+fn head_scan(bytes: &[u8]) -> Option<Encoding> {
     let mut at = 0;
     while at < bytes.len() {
         let rest = &bytes[at..];
@@ -75,18 +164,69 @@ fn prescan(bytes: &[u8]) -> Option<Encoding> {
             if let Some(found) = meta(bytes, &mut at) {
                 return Some(found);
             }
+        } else if rest.starts_with(b"<!") {
+            at += rest.iter().position(|byte| *byte == b'>')?;
         } else if is_tag(rest) {
-            at += rest
+            let length = rest
                 .iter()
                 .position(|byte| is_space(*byte) || *byte == b'>')?;
+            let name = rest[1..length].to_ascii_lowercase();
+            if !matches!(
+                name.as_slice(),
+                b"html" | b"head" | b"link" | b"base" | b"title" | b"script" | b"style"
+            ) {
+                return None;
+            }
+            at += length;
             while attribute(bytes, &mut at)?.is_some() {}
-        } else if rest.starts_with(b"<!") || rest.starts_with(b"</") || rest.starts_with(b"<?") {
-            at += rest.iter().position(|byte| *byte == b'>')?;
-        } else {
+            if matches!(name.as_slice(), b"script" | b"style" | b"title") {
+                let mut closing = b"</".to_vec();
+                closing.extend_from_slice(&name);
+                let tail = &bytes[at..];
+                at += tail
+                    .windows(closing.len())
+                    .position(|window| window.eq_ignore_ascii_case(&closing))?;
+            }
+        } else if rest[0].is_ascii_whitespace()
+            || rest[0] == b'>'
+            || rest[0] == b'<' && !is_tag(rest)
+        {
             at += 1;
+        } else {
+            return None;
         }
     }
     None
+}
+
+/// Replaces numeric character references in text by their characters.
+fn numeric_references(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("&#") {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start + 2..];
+        let (digits, radix) = match tail.strip_prefix(['x', 'X']) {
+            Some(hex) => (hex, 16),
+            None => (tail, 10),
+        };
+        let length = digits.chars().take_while(|c| c.is_digit(radix)).count();
+        let code = u32::from_str_radix(&digits[..length], radix).ok();
+        match code.and_then(char::from_u32) {
+            Some(c) => {
+                out.push(c);
+                let used = tail.len() - digits.len() + length;
+                let after = &tail[used..];
+                rest = after.strip_prefix(';').unwrap_or(after);
+            }
+            None => {
+                out.push_str("&#");
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Reports whether bytes start with a start or end tag.
@@ -117,7 +257,7 @@ fn meta(bytes: &[u8], at: &mut usize) -> Option<Encoding> {
                 }
             }
             "charset" => {
-                charset = Encoding::for_label(&value);
+                charset = Encoding::for_label(&numeric_references(&value));
                 needs_pragma = Some(false);
             }
             _ => {}

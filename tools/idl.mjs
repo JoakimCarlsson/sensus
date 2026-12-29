@@ -18,7 +18,7 @@ const { parse } = createRequire(import.meta.url)(resolve(suite, "resources/webid
 
 /** The specifications that are read. */
 const SPECS = `webidl dom html uievents pointerevents input-events touch-events cssom cssom-view
-css-font-loading css-fonts css-fonts-5 css-conditional css-conditional-5 css-anchor-position css-cascade css-cascade-6 css-animations css-animations-2 css-transitions
+css-font-loading css-fonts css-fonts-5 local-font-access css-conditional css-conditional-5 css-anchor-position css-cascade css-cascade-6 css-animations css-animations-2 css-transitions
 css-transitions-2 css-counter-styles css-properties-values-api css-nesting css-typed-om css-contain css-highlight-api
 css-view-transitions css-pseudo css-images-4 web-animations web-animations-2 scroll-animations geometry SVG svg-animations svg-paths
 filter-effects css-masking fetch xhr url urlpattern encoding streams compression FileAPI webcrypto
@@ -29,8 +29,18 @@ service-workers web-locks trusted-types notifications geolocation cookiestore re
 mathml-core console scheduling-apis screen-orientation wai-aria beacon web-share vibration gamepad battery-status
 netinfo device-memory ua-client-hints webvtt css-shadow mediacapture-streams entries-api background-sync
 referrer-policy sri savedata gpc page-lifecycle media-capabilities mediasession picture-in-picture pointerlock
-wasm-js-api wasm-web-api push-api credential-management mediaqueries-5 compat autofill-event
-keyboard-lock screen-wake-lock orientation-event speech-api file-system-access fs edit-context secure-payment-confirmation`
+wasm-js-api wasm-web-api push-api credential-management webauthn fedcm mediaqueries-5 compat autofill-event
+keyboard-lock screen-wake-lock orientation-event speech-api file-system-access fs edit-context secure-payment-confirmation
+idle-detection netinfo webaudio media-source media-playback-quality mediacapture-fromelement remote-playback
+audio-output autoplay-detection mediastream-recording mediacapture-transform webcodecs webcodecs-avc-codec-registration
+webcodecs-aac-codec-registration webcodecs-av1-codec-registration webcodecs-opus-codec-registration webcodecs-vp9-codec-registration webgl1 webgl2 ANGLE_instanced_arrays EXT_blend_minmax
+EXT_color_buffer_float EXT_color_buffer_half_float EXT_float_blend EXT_frag_depth EXT_shader_texture_lod EXT_sRGB
+EXT_texture_compression_bptc EXT_texture_compression_rgtc EXT_texture_filter_anisotropic EXT_texture_mirror_clamp_to_edge
+EXT_texture_norm16 KHR_parallel_shader_compile OES_draw_buffers_indexed OES_element_index_uint OES_fbo_render_mipmap
+OES_standard_derivatives OES_texture_float OES_texture_float_linear OES_texture_half_float OES_texture_half_float_linear
+OES_vertex_array_object WEBGL_color_buffer_float WEBGL_compressed_texture_astc WEBGL_compressed_texture_etc
+WEBGL_compressed_texture_etc1 WEBGL_compressed_texture_s3tc WEBGL_compressed_texture_s3tc_srgb WEBGL_debug_renderer_info
+WEBGL_debug_shaders WEBGL_depth_texture WEBGL_draw_buffers WEBGL_lose_context WEBGL_multi_draw`
   .split(/\s+/);
 
 const interfaces = new Map();
@@ -70,8 +80,49 @@ partial interface ShadowRoot {
   Element? elementFromPoint(double x, double y);
   sequence<Element> elementsFromPoint(double x, double y);
 };
+partial interface Document {
+  readonly attribute boolean webkitIsFullScreen;
+};
+partial interface NetworkInformation {
+  readonly attribute boolean saveData;
+};
+partial interface PerformanceNavigationTiming {
+  readonly attribute DOMHighResTimeStamp activationStart;
+};
 partial interface Navigator {
   readonly attribute boolean webdriver;
+};
+typedef (MediaSourceHandle or MediaStream) MediaProvider;
+partial interface HTMLMediaElement {
+  [SameObject, PutForwards=value] readonly attribute DOMTokenList controlsList;
+};
+partial interface MediaStreamTrack {
+  attribute DOMString contentHint;
+};
+dictionary MediaStreamTrackGeneratorInit {
+  required DOMString kind;
+  MediaStreamTrack signalTarget;
+};
+[Exposed=Window]
+interface MediaStreamTrackGenerator : MediaStreamTrack {
+  constructor(MediaStreamTrackGeneratorInit init);
+  constructor(DOMString kind);
+  readonly attribute WritableStream writable;
+};
+[Exposed=Window]
+interface MediaStreamTrackProcessor {
+  [Override] constructor(MediaStreamTrackProcessorInit init);
+  [Override] constructor(MediaStreamTrack track);
+  [Override] readonly attribute ReadableStream readable;
+  [Override] readonly attribute unsigned long long discardedFrames;
+  [Override] readonly attribute unsigned long long totalFrames;
+};
+partial interface MediaMetadata {
+  [Override] attribute FrozenArray<MediaImage> artwork;
+};
+partial interface Screen {
+  readonly attribute long availLeft;
+  readonly attribute long availTop;
 };
 dictionary SnapEventInit : EventInit {
   Node? snapTargetBlock = null;
@@ -82,6 +133,34 @@ interface SnapEvent : Event {
   constructor(DOMString type, optional SnapEventInit eventInitDict = {});
   readonly attribute Node? snapTargetBlock;
   readonly attribute Node? snapTargetInline;
+};
+[Exposed=Window, SecureContext]
+interface BluetoothDevice : EventTarget {
+  readonly attribute DOMString id;
+  readonly attribute DOMString? name;
+};
+[Exposed=Window, SecureContext]
+interface Bluetooth : EventTarget {
+  Promise<boolean> getAvailability();
+  Promise<BluetoothDevice> requestDevice(optional object options);
+};
+partial interface Navigator {
+  [SecureContext, SameObject] readonly attribute Bluetooth bluetooth;
+};
+partial namespace console {
+  undefined timeStamp(optional DOMString label = "default");
+};
+[Exposed=Window, SecureContext]
+interface ModelContext : EventTarget {
+  undefined registerTool(object tool, optional object options);
+  undefined unregisterTool(DOMString name);
+  Promise<sequence<object>> getTools();
+  Promise<any> executeTool(object tool, optional any input);
+};
+partial interface Document {
+  [SecureContext, SameObject] readonly attribute ModelContext modelContext;
+  Promise<boolean> hasStorageAccess();
+  Promise<undefined> requestStorageAccess();
 };
 partial interface mixin GlobalEventHandlers {
   attribute EventHandler onscrollsnapchange;
@@ -100,6 +179,32 @@ partial namespace WebAssembly {
 };
 enum ValueType {
   "i32", "i64", "f32", "f64", "v128", "externref", "anyfunc", "anyref", "eqref", "i31ref", "structref", "arrayref", "exnref"
+};
+partial interface mixin CanvasState {
+  undefined beginLayer(optional any options);
+  undefined endLayer();
+};
+dictionary WebSocketStreamOptions {
+  sequence<DOMString> protocols;
+  AbortSignal signal;
+};
+dictionary WebSocketCloseInfo {
+  [EnforceRange] unsigned short closeCode;
+  USVString reason = "";
+};
+[Exposed=(Window,Worker)]
+interface WebSocketStream {
+  constructor(USVString url, optional WebSocketStreamOptions options = {});
+  readonly attribute USVString url;
+  readonly attribute Promise<object> opened;
+  readonly attribute Promise<WebSocketCloseInfo> closed;
+  undefined close(optional WebSocketCloseInfo closeInfo = {});
+};
+[Exposed=(Window,Worker)]
+interface WebSocketError : DOMException {
+  constructor(optional DOMString message = "", optional WebSocketCloseInfo init = {});
+  readonly attribute unsigned short? closeCode;
+  readonly attribute USVString reason;
 };`;
 
 for (const spec of [...SPECS, "extras"]) {
@@ -110,6 +215,10 @@ for (const spec of [...SPECS, "extras"]) {
     console.error("missing", spec);
     continue;
   }
+  source = source.replace(
+    'optional boolean showUI = false, optional DOMString value = "")',
+    'optional boolean showUI = false, optional (TrustedHTML or DOMString) value = "")',
+  );
   for (const item of parse(source)) {
     const store = { interface: interfaces, namespace: interfaces, "interface mixin": mixins, dictionary: dictionaries }[item.type];
     if (store) {

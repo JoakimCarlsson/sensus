@@ -204,6 +204,9 @@ impl Web {
                 .flat_map(|child| self.quads_of(child))
                 .collect();
         }
+        if found.is_empty() && node.is_html(dom::name::br) && node.parent().is_some() {
+            found.push([(0.0, 0.0); 4]);
+        }
         let outer = found.into_iter();
         outer
             .map(|quad| self.to_outer(node.owner(), quad))
@@ -550,15 +553,37 @@ impl Web {
         }
     }
 
+    /// Scrolls to the part of a document that its address indicates: the
+    /// target element, or the top if the fragment is empty or says `top`.
+    pub fn scroll_to_fragment(&self, document: NodeRef) {
+        let Some(own) = info(document) else { return };
+        let is_top = own.url.borrow().fragment().is_some_and(|name| {
+            let name = url::percent_decode(name.as_bytes());
+            name.is_empty() || name.eq_ignore_ascii_case(b"top")
+        });
+        if let Some(target) = own.target.get() {
+            self.show_element(target, Position::Nearest, Position::Start);
+        } else if is_top && let Some((scene, view)) = self.view_of(document) {
+            let what = Scroller::Window(document);
+            self.scroll_to(&scene, &view, what, (0.0, 0.0), Way::To);
+        }
+    }
+
     /// Scrolls everything around an element so that it is seen. The positions
-    /// say where it should be, across and down.
-    pub fn show_element(&self, node: NodeRef, across: Position, down: Position) {
+    /// say where it should be along lines and along blocks, as each scroll
+    /// container writes them.
+    pub fn show_element(&self, node: NodeRef, inline: Position, block: Position) {
         let document = node.owner();
         let Some((scene, view)) = self.view_of(document) else {
             return;
         };
         let first = view
             .first_spot(node)
+            .or_else(|| {
+                let length = node.as_text()?.len() as u32;
+                let (number, _) = view.text_rects(node, 0, length).into_iter().next()?;
+                Some(number)
+            })
             .or_else(|| match crate::shapes::root_of(&view, node) {
                 Some(root) => view.first_spot(root),
                 None => {
@@ -591,6 +616,19 @@ impl Web {
             let style = view.style(number);
             let paddings = sides_of(style, &SCROLL_PADDINGS, (seen[2], seen[3]));
             let seen = grow(seen, paddings.map(|side| -side));
+            let styled = match number {
+                0 => root_element(document).and_then(|root| view.first_spot(root)),
+                _ => Some(number),
+            };
+            let flow = view.style(styled.unwrap_or(number)).flow();
+            let [across, down] = match flow.is_vertical {
+                true => [(block, 0), (inline, 2)],
+                false => [(inline, 2), (block, 0)],
+            }
+            .map(|(position, part)| match flow.side(part) {
+                1 | 2 => position.reversed(),
+                _ => position,
+            });
             let move_by = (
                 across.distance((own[0], own[2]), (seen[0], seen[2])),
                 down.distance((own[1], own[3]), (seen[1], seen[3])),
@@ -664,6 +702,15 @@ impl Position {
             Some("end") => Position::End,
             Some("nearest") => Position::Nearest,
             _ => missing,
+        }
+    }
+
+    /// Returns the position seen from the other side.
+    fn reversed(self) -> Position {
+        match self {
+            Position::Start => Position::End,
+            Position::End => Position::Start,
+            own => own,
         }
     }
 
@@ -991,6 +1038,7 @@ fn elements_at(web: &Web, this: Obj, args: &[Value], most: usize) -> Vec<NodeRef
     }
     let mut found: Vec<NodeRef> = Vec::new();
     for node in crate::shapes::nodes_at(&scene, &view, x, y) {
+        let node = node.browsers_host().unwrap_or(node);
         let seen = event::retarget(web, Target::Node(node), Target::Node(top));
         let Some(seen) = seen.node() else { continue };
         if !found.contains(&seen) {
@@ -1280,6 +1328,17 @@ fn window_size(web: &Web) -> (f64, f64) {
     (device.width, device.height)
 }
 
+/// Returns how far a window is from the left and top of the screen: where the
+/// device says it is, or else where it was opened.
+fn corner(web: &Web, this: Obj) -> (Value, Value) {
+    let device = web.device.get();
+    if (device.left, device.top) != (0.0, 0.0) {
+        return (device.left.into(), device.top.into());
+    }
+    let [_, _, left, top] = web.bounds_of(this);
+    (left.into(), top.into())
+}
+
 /// The members.
 pub const CLASSES: &[Class] = &[
     (
@@ -1420,10 +1479,10 @@ pub const CLASSES: &[Class] = &[
             call("moveBy", |_, _, _| Ok(Value::UNDEFINED)),
             call("resizeTo", |_, _, _| Ok(Value::UNDEFINED)),
             call("resizeBy", |_, _, _| Ok(Value::UNDEFINED)),
-            call("screenX", |_, _, _| Ok(Value::ZERO)),
-            call("screenLeft", |_, _, _| Ok(Value::ZERO)),
-            call("screenY", |_, _, _| Ok(Value::ZERO)),
-            call("screenTop", |_, _, _| Ok(Value::ZERO)),
+            call("screenX", |web, this, _| Ok(corner(web, this).0)),
+            call("screenLeft", |web, this, _| Ok(corner(web, this).0)),
+            call("screenY", |web, this, _| Ok(corner(web, this).1)),
+            call("screenTop", |web, this, _| Ok(corner(web, this).1)),
             call("screen", |web, this, _| {
                 single(web, this, "screen", Interface::named("Screen"))
             }),
@@ -1448,6 +1507,8 @@ pub const CLASSES: &[Class] = &[
             call("availHeight", |web, _, _| {
                 Ok(web.device.get().screen_height.into())
             }),
+            call("availLeft", |_, _, _| Ok(Value::ZERO)),
+            call("availTop", |_, _, _| Ok(Value::ZERO)),
             call("colorDepth", |_, _, _| Ok(Value::int(24))),
             call("pixelDepth", |_, _, _| Ok(Value::int(24))),
             call("orientation", |web, this, _| {

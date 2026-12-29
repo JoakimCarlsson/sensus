@@ -39,8 +39,8 @@ fn label(web: &Web, args: &[Value]) -> String {
     }
 }
 
-/// Warns about a label.
-fn warn(web: &Web, text: &str) -> Result {
+/// Writes a warning.
+pub fn warn(web: &Web, text: &str) -> Result {
     log(web, "warning", &[web.text(text)])
 }
 
@@ -79,7 +79,16 @@ pub const CLASSES: &[Class] = &[(
             log(web, "dir", args)
         }),
         call("dirxml", |web, _, args| log(web, "dirxml", args)),
-        call("table", |web, _, args| log(web, "table", args)),
+        call("table", |web, _, args| {
+            let has_columns = args
+                .get(1)
+                .is_some_and(|columns| *columns != Value::UNDEFINED);
+            log(
+                web,
+                "table",
+                &args[..args.len().min(1 + usize::from(has_columns))],
+            )
+        }),
         call("group", |web, _, args| log(web, "startGroup", args)),
         call("groupCollapsed", |web, _, args| {
             log(web, "startGroupCollapsed", args)
@@ -90,9 +99,10 @@ pub const CLASSES: &[Class] = &[(
             if args[0] == Value::TRUE {
                 return Ok(Value::UNDEFINED);
             }
-            let mut list = vec![web.text("Assertion failed")];
-            list.extend_from_slice(&args[1..]);
-            log(web, "assert", &list)
+            match args.len() {
+                0 | 1 => log(web, "assert", &[web.text("console.assert")]),
+                _ => log(web, "assert", &args[1..]),
+            }
         }),
         call("count", |web, _, args| {
             let label = label(web, args);
@@ -124,6 +134,11 @@ pub const CLASSES: &[Class] = &[(
                 true => Ok(Value::UNDEFINED),
                 false => warn(web, &format!("Timer '{label}' already exists")),
             }
+        }),
+        call("timeStamp", |web, _, args| {
+            let label = label(web, args);
+            web.tell(|watcher| watcher.logged(web, "timeStamp", &[web.text(&label)]));
+            Ok(Value::UNDEFINED)
         }),
         call("timeLog", |web, _, args| show_timer(web, args, false)),
         call("timeEnd", |web, _, args| show_timer(web, args, true)),

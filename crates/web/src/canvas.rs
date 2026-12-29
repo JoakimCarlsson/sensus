@@ -9,6 +9,7 @@ use crate::object::data;
 use crate::pixels::BitmapData;
 use crate::reflect::parse_integer;
 use crate::web::Web;
+use crate::webgl::{Drawing, POWERS, Wishes};
 use dom::{NodeRef, name};
 use gc::{Gc, Marker, Trace};
 use js::object::Obj;
@@ -38,6 +39,8 @@ pub struct Canvas {
     /// The pixels an element shares with the `OffscreenCanvas` that draws on
     /// it.
     link: RefCell<Option<Link>>,
+    /// How often its pixels were changed.
+    changes: Cell<u32>,
 }
 
 /// Pixels that two canvases share, which may be in different threads.
@@ -60,6 +63,7 @@ impl Canvas {
             is_opaque: Cell::new(false),
             is_given: Cell::new(false),
             link: RefCell::default(),
+            changes: Cell::new(0),
         }
     }
 
@@ -106,8 +110,28 @@ impl Canvas {
         surface
     }
 
+    /// Returns a number that changes with the pixels, and is 0 before anything
+    /// was drawn.
+    pub fn changes(&self) -> u32 {
+        if self.is_given.get()
+            && let Some(link) = &*self.link.borrow()
+        {
+            let shared = crate::shared::lock(link);
+            let place = shared.as_ref().map(|own| Arc::as_ptr(own) as usize);
+            return place.map_or(0, |place| (place >> 4) as u32 | 1);
+        }
+        let drawn = self.drawing().map_or(0, |drawing| drawing.changes.get());
+        self.changes.get().wrapping_add(drawn)
+    }
+
+    /// Notes that the pixels changed.
+    fn note_change(&self) {
+        self.changes.set(self.changes.get().wrapping_add(1));
+    }
+
     /// Changes the pixels.
     pub fn change<R>(&self, change: impl FnOnce(&mut Surface) -> R) -> R {
+        self.note_change();
         let mut own = self.surface.borrow_mut();
         let surface = own.get_or_insert_with(|| Arc::new(self.fresh()));
         let link = self.link.borrow();
@@ -122,6 +146,36 @@ impl Canvas {
         result
     }
 
+    /// Returns what draws on it, if that is WebGL.
+    fn drawing(&self) -> Option<Rc<Drawing>> {
+        self.context
+            .get()
+            .as_ref()
+            .and_then(crate::webgl::drawing_of)
+    }
+
+    /// Shares pixels with the element it draws on, if there is one.
+    pub fn show_on_link(&self, shown: impl FnOnce() -> Arc<Surface>) {
+        if let Some(link) = &*self.link.borrow() {
+            *crate::shared::lock(link) = Some(shown());
+        }
+    }
+
+    /// Returns the pixels as the page shows them.
+    pub fn shown(&self) -> Arc<Surface> {
+        match self.drawing() {
+            Some(drawing) if !self.is_hollow() => drawing.shown(),
+            _ => self.snapshot(),
+        }
+    }
+
+    /// Returns the pixels as they were drawn, if their colors are not
+    /// multiplied by alpha.
+    pub fn plain(&self) -> Option<Arc<Vec<[u8; 4]>>> {
+        let drawing = self.drawing().filter(|_| !self.is_hollow());
+        drawing.and_then(|drawing| drawing.plain())
+    }
+
     /// Returns the pixels as they are now.
     pub fn snapshot(&self) -> Arc<Surface> {
         if self.is_given.get()
@@ -130,12 +184,18 @@ impl Canvas {
         {
             return shared.clone();
         }
+        if let Some(drawing) = self.drawing().filter(|_| !self.is_hollow()) {
+            return drawing.picture();
+        }
         let mut own = self.surface.borrow_mut();
         own.get_or_insert_with(|| Arc::new(self.fresh())).clone()
     }
 
     /// Replaces the pixels.
     pub fn replace(&self, surface: Option<Arc<Surface>>) {
+        if surface.is_some() {
+            self.note_change();
+        }
         *self.surface.borrow_mut() = surface;
     }
 
@@ -144,6 +204,9 @@ impl Canvas {
         self.size.set((width, height));
         self.surface.borrow_mut().take();
         self.is_clean.set(true);
+        if let Some(drawing) = self.drawing() {
+            drawing.resize(width, height);
+        }
         if let Some(object) = self.context.get()
             && let Some(context) = data::<Context>(&object)
         {
@@ -290,6 +353,50 @@ fn get_context(web: &Web, this: Obj, args: &[Value]) -> Result {
             canvas.context.set(Some(made));
             Ok(made.into())
         }
+        "webgl" | "experimental-webgl" | "webgl2" => {
+            let usual = |value: Value, usual: bool| {
+                if value.is_undefined() {
+                    usual
+                } else {
+                    flag(value)
+                }
+            };
+            let is_modern = kind == "webgl2";
+            let alpha = usual(option("alpha")?, true);
+            let antialias = usual(option("antialias")?, true);
+            let depth = usual(option("depth")?, true);
+            let is_hasty = flag(option("desynchronized")?);
+            let needs_card = flag(option("failIfMajorPerformanceCaveat")?);
+            let power = read_choice(web, option("powerPreference")?, POWERS)?;
+            let is_multiplied = usual(option("premultipliedAlpha")?, true);
+            let is_kept = flag(option("preserveDrawingBuffer")?);
+            let stencil = flag(option("stencil")?);
+            check()?;
+            if let Some(known) = canvas.context.get() {
+                let is_same = crate::webgl::is_version(known, is_modern);
+                return Ok(if is_same { known.into() } else { Value::NULL });
+            }
+            let wishes = Wishes {
+                settings: gl::Settings {
+                    is_modern,
+                    alpha,
+                    depth,
+                    stencil,
+                    antialias,
+                    is_multiplied,
+                    is_kept,
+                },
+                is_hasty,
+                power,
+                needs_card,
+            };
+            let Some(made) = crate::webgl::new_context(web, &canvas, this, wishes) else {
+                return Ok(Value::NULL);
+            };
+            canvas.replace(None);
+            canvas.context.set(Some(made));
+            Ok(made.into())
+        }
         _ => Ok(Value::NULL),
     }
 }
@@ -306,8 +413,40 @@ fn read_choice(web: &Web, value: Value, known: &[&str]) -> Result<usize> {
     })
 }
 
+/// The pixels of a canvas that are to be written.
+struct Written {
+    /// The pixels.
+    surface: Arc<Surface>,
+    /// The same as they were drawn, if their colors are not multiplied by
+    /// alpha.
+    plain: Option<Arc<Vec<[u8; 4]>>>,
+}
+
+impl Written {
+    /// Takes those of a canvas.
+    fn of(canvas: &Canvas) -> Written {
+        Written {
+            surface: canvas.snapshot(),
+            plain: canvas.plain(),
+        }
+    }
+
+    /// Returns them without alpha in the colors.
+    fn bitmap(&self) -> image::Bitmap {
+        match &self.plain {
+            Some(plain) => image::Bitmap {
+                width: self.surface.width,
+                height: self.surface.height,
+                pixels: plain.to_vec(),
+            },
+            None => self.surface.to_bitmap(),
+        }
+    }
+}
+
 /// Writes pixels in a format. Returns them with the type.
-fn write(surface: &Surface, kind: &str, quality: Value) -> (Vec<u8>, &'static str) {
+fn write(own: &Written, kind: &str, quality: Value) -> (Vec<u8>, &'static str) {
+    let surface = &own.surface;
     let quality = quality
         .as_number()
         .filter(|quality| (0.0..=1.0).contains(quality));
@@ -320,8 +459,12 @@ fn write(surface: &Surface, kind: &str, quality: Value) -> (Vec<u8>, &'static st
             let quality = (quality.unwrap_or(0.92) * 100.0).round() as u8;
             (image::write_jpeg(&bitmap, quality), "image/jpeg")
         }
-        "image/webp" => (image::write_webp(&surface.to_bitmap()), "image/webp"),
-        _ => (image::write_png(&surface.to_bitmap()), "image/png"),
+        "image/webp" => {
+            let quality = quality.unwrap_or(0.8);
+            let quality = (quality < 1.0).then(|| (quality * 100.0).round() as u8);
+            (image::write_webp(&own.bitmap(), quality), "image/webp")
+        }
+        _ => (image::write_png(&own.bitmap()), "image/png"),
     }
 }
 
@@ -333,14 +476,31 @@ fn check_clean(web: &Web, canvas: &Canvas) -> Result<()> {
     Err(web.fail_dom("SecurityError", "Tainted canvases may not be exported."))
 }
 
+/// Fails while layers are open on a canvas, whose pixels may not be used then.
+///
+/// # Errors
+///
+/// Fails with an `InvalidStateError` if a layer is open.
+pub fn check_layers(web: &Web, canvas: &Canvas) -> Result<()> {
+    let is_open = canvas
+        .context
+        .get()
+        .is_some_and(|object| data::<Context>(&object).is_some_and(Context::has_layers));
+    if !is_open {
+        return Ok(());
+    }
+    Err(web.fail_dom("InvalidStateError", "Layers are open on the canvas."))
+}
+
 /// Returns the pixels as an address.
 fn to_data_url(web: &Web, this: Obj, args: &[Value]) -> Result {
     let canvas = web.canvas_of(this).expect("the interface was checked");
     check_clean(web, &canvas)?;
+    check_layers(web, &canvas)?;
     if canvas.is_hollow() {
         return Ok(web.text("data:,"));
     }
-    let (bytes, kind) = write(&canvas.snapshot(), &web.string(args[0]), args[1]);
+    let (bytes, kind) = write(&Written::of(&canvas), &web.string(args[0]), args[1]);
     let text = crate::coding::to_base64(&bytes);
     Ok(web.text(&format!("data:{kind};base64,{text}")))
 }
@@ -349,7 +509,8 @@ fn to_data_url(web: &Web, this: Obj, args: &[Value]) -> Result {
 fn to_blob(web: &Web, this: Obj, args: &[Value]) -> Result {
     let canvas = web.canvas_of(this).expect("the interface was checked");
     check_clean(web, &canvas)?;
-    let surface = (!canvas.is_hollow()).then(|| canvas.snapshot());
+    check_layers(web, &canvas)?;
+    let surface = (!canvas.is_hollow()).then(|| Written::of(&canvas));
     let kind = web.string(args[1]);
     let quality = args[2];
     let callback = args[0].as_object().expect("it was converted");
@@ -378,13 +539,14 @@ fn convert_to_blob(web: &Web, this: Obj, args: &[Value]) -> Result {
         return Err(web.fail_dom("InvalidStateError", message));
     }
     check_clean(web, &canvas)?;
+    check_layers(web, &canvas)?;
     if canvas.is_hollow() {
         let message = "The size of the canvas is zero.";
         return Err(web.fail_dom("IndexSizeError", message));
     }
     let kind = web.string_field(args[0], "type").unwrap_or_default();
     let quality = web.field(args[0], "quality");
-    let (bytes, kind) = write(&canvas.snapshot(), &kind, quality);
+    let (bytes, kind) = write(&Written::of(&canvas), &kind, quality);
     Ok(web.new_blob(Blob::new(bytes, kind)).into())
 }
 
@@ -395,7 +557,11 @@ fn to_bitmap(web: &Web, this: Obj, _: &[Value]) -> Result {
         let message = "Cannot transfer an ImageBitmap from an OffscreenCanvas with no context.";
         return Err(web.fail_dom("InvalidStateError", message));
     }
-    let surface = canvas.snapshot();
+    check_layers(web, &canvas)?;
+    let surface = match canvas.drawing() {
+        Some(drawing) => drawing.take(),
+        None => canvas.snapshot(),
+    };
     canvas.replace(None);
     Ok(web.new_image_bitmap(surface, canvas.is_clean.get()).into())
 }

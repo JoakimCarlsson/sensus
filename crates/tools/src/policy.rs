@@ -210,7 +210,7 @@ impl Engine {
             })),
         };
         Arc::new(Engine {
-            browser: Browser::new(settings),
+            browser: Browser::new(settings, None),
             policy,
         })
     }

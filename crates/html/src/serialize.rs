@@ -76,13 +76,25 @@ pub fn escape_attribute(out: &mut String, value: &str) {
 /// `scripting` says whether scripts run, in which case the text of `noscript`
 /// elements is not escaped.
 pub fn inner_html(node: NodeRef, scripting: bool) -> String {
-    inner_html_with(node, scripting, &|_| false)
+    inner_html_with(node, scripting, &|_| false, &|_| false, &|_| false)
 }
 
 /// Returns the markup of what is inside a node together with the shadow roots
-/// for which `shows` is true, as templates that declare them.
-pub fn inner_html_with(node: NodeRef, scripting: bool, shows: &dyn Fn(NodeRef) -> bool) -> String {
-    let style = Style { scripting, shows };
+/// for which `shows` is true, as templates that declare them. `lacks` tells
+/// which of their hosts have no registry of custom elements.
+pub fn inner_html_with(
+    node: NodeRef,
+    scripting: bool,
+    shows: &dyn Fn(NodeRef) -> bool,
+    lacks: &dyn Fn(NodeRef) -> bool,
+    marks: &dyn Fn(NodeRef) -> bool,
+) -> String {
+    let style = Style {
+        scripting,
+        shows,
+        lacks,
+        marks,
+    };
     let mut out = String::new();
     if !node.is_html(name::template)
         && let Some(element) = node.as_element()
@@ -102,11 +114,20 @@ pub fn inner_html_with(node: NodeRef, scripting: bool, shows: &dyn Fn(NodeRef) -
 
 /// Returns the markup of a node with everything inside it.
 pub fn outer_html(node: NodeRef, scripting: bool) -> String {
+    outer_html_with(node, scripting, &|_| false)
+}
+
+/// Returns the markup of a node with everything inside it, where `marks` tells
+/// which HTML elements are written with an empty `customelementregistry`
+/// attribute they do not have.
+pub fn outer_html_with(node: NodeRef, scripting: bool, marks: &dyn Fn(NodeRef) -> bool) -> String {
     let mut out = String::new();
     let mut open = Vec::new();
     let style = Style {
         scripting,
         shows: &|_| false,
+        lacks: &|_| false,
+        marks,
     };
     write_open(&mut out, node, &style, &mut open);
     write_from(&mut out, &style, &mut open);
@@ -119,6 +140,10 @@ struct Style<'a> {
     scripting: bool,
     /// Tells which shadow roots are written.
     shows: &'a dyn Fn(NodeRef) -> bool,
+    /// Tells which hosts have no registry of custom elements.
+    lacks: &'a dyn Fn(NodeRef) -> bool,
+    /// Tells which elements say that their registry is not the expected one.
+    marks: &'a dyn Fn(NodeRef) -> bool,
 }
 
 /// Opens the template that declares the shadow root of an element, if it is
@@ -127,7 +152,8 @@ fn write_shadow(out: &mut String, node: NodeRef, style: &Style<'_>, open: &mut V
     let Some(root) = node.shadow().filter(|root| (style.shows)(*root)) else {
         return;
     };
-    let options = root.as_shadow().expect("it is a shadow root").options.get();
+    let shadow = root.as_shadow().expect("it is a shadow root");
+    let options = shadow.options.get();
     out.push_str("<template shadowrootmode=\"");
     out.push_str(if options.open { "open" } else { "closed" });
     out.push('"');
@@ -141,6 +167,9 @@ fn write_shadow(out: &mut String, node: NodeRef, style: &Style<'_>, open: &mut V
             out.push_str(name);
             out.push_str("=\"\"");
         }
+    }
+    if shadow.registry.get().is_some() || options.null_registry && !(style.lacks)(node) {
+        out.push_str(" shadowrootcustomelementregistry=\"\"");
     }
     out.push('>');
     open.push(Frame {
@@ -196,6 +225,14 @@ fn write_open(out: &mut String, node: NodeRef, style: &Style<'_>, open: &mut Vec
         };
         out.push('<');
         out.push_str(tag.as_str());
+        if element.namespace == Namespace::Html
+            && (style.marks)(node)
+            && element
+                .attribute(Atom::new("customelementregistry"))
+                .is_none()
+        {
+            out.push_str(" customelementregistry=\"\"");
+        }
         for attribute in element.attributes().iter() {
             out.push(' ');
             match attribute.namespace {
@@ -259,7 +296,7 @@ fn write_open(out: &mut String, node: NodeRef, style: &Style<'_>, open: &mut Vec
             out.push_str(text.name.as_str());
             out.push(' ');
             out.push_str(&data);
-            out.push('>');
+            out.push_str("?>");
         }
         _ => {
             out.push_str("<!DOCTYPE ");

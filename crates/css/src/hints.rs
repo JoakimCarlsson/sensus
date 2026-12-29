@@ -13,7 +13,7 @@ use std::rc::Rc;
 /// Returns the declarations that the attributes of an element stand for.
 pub fn of(node: NodeRef, environment: &dyn Environment) -> Option<Rc<LazyBlock>> {
     let element = node.as_element()?;
-    let is_cell = matches!(element.local, name::td | name::th);
+    let is_cell = matches!(element.local, name::td | name::th | name::img);
     if element.attributes().is_empty() && !is_cell && element.local != name::a {
         return None;
     }
@@ -21,6 +21,7 @@ pub fn of(node: NodeRef, environment: &dyn Environment) -> Option<Rc<LazyBlock>>
         node,
         environment,
         element,
+        sides: None,
         block: Block::default(),
     };
     match element.namespace {
@@ -40,6 +41,8 @@ struct Hints<'a> {
     environment: &'a dyn Environment,
     /// What it is.
     element: &'a Element,
+    /// The width and height that count instead of its own attributes.
+    sides: Option<[Option<String>; 2]>,
     /// What was found.
     block: Block,
 }
@@ -156,6 +159,9 @@ impl Hints<'_> {
 
     /// Returns an attribute.
     fn get(&self, name: &str) -> Option<String> {
+        if let (Some([width, height]), "width" | "height") = (&self.sides, name) {
+            return if name == "width" { width } else { height }.clone();
+        }
         self.element
             .attribute(Atom::new(name))
             .map(|value| value.to_string())
@@ -262,6 +268,23 @@ impl Hints<'_> {
         self.set(Property::VERTICAL_ALIGN, word);
     }
 
+    /// Takes the ratio of the sides from the `width` and `height` attributes.
+    fn ratio(&mut self) {
+        let read = |name: &str| {
+            let value = self.get(name).and_then(|text| dimension(&text))?;
+            matches!(value, Value::Size(..)).then(|| value.resolve(0.0))?
+        };
+        if let (Some(width), Some(height)) = (read("width"), read("height")) {
+            let ratio = vec![
+                Word::AUTO.into(),
+                Value::Number(width),
+                Value::Mark('/'),
+                Value::Number(height),
+            ];
+            self.set(Property::ASPECT_RATIO, Value::list(ratio));
+        }
+    }
+
     /// Sets what an image and what is like it takes up.
     fn embedded(&mut self, has_ratio: bool) {
         const SIDES: [Property; 4] = [
@@ -283,19 +306,7 @@ impl Hints<'_> {
             false,
         );
         if has_ratio {
-            let read = |name: &str| {
-                let value = self.get(name).and_then(|text| dimension(&text))?;
-                matches!(value, Value::Size(..)).then(|| value.resolve(0.0))?
-            };
-            if let (Some(width), Some(height)) = (read("width"), read("height")) {
-                let ratio = vec![
-                    Word::AUTO.into(),
-                    Value::Number(width),
-                    Value::Mark('/'),
-                    Value::Number(height),
-                ];
-                self.set(Property::ASPECT_RATIO, Value::list(ratio));
-            }
+            self.ratio();
         }
         let align = self.get("align").unwrap_or_default().to_ascii_lowercase();
         match align.as_str() {
@@ -630,7 +641,12 @@ impl Hints<'_> {
                 "bottom" => self.set(Property::CAPTION_SIDE, Word::BOTTOM),
                 _ => self.align(),
             },
-            "img" | "video" | "canvas" => self.embedded(true),
+            "img" => {
+                self.sides = self.environment.source_sides(self.node);
+                self.embedded(true);
+            }
+            "video" => self.embedded(true),
+            "canvas" => self.ratio(),
             "embed" | "iframe" | "object" => self.embedded(false),
             "frameset" => self.frames(),
             "input" => {

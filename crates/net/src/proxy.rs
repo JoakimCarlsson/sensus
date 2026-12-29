@@ -1,5 +1,6 @@
 //! Proxies.
 
+use std::sync::Arc;
 use url::Url;
 
 /// How to talk to a proxy.
@@ -27,6 +28,10 @@ pub struct Proxy {
     /// Hosts that are reached directly: names, suffixes that start with a dot
     /// or `*`, or `<local>` for names without dots.
     pub bypass: Vec<String>,
+    /// The scheme of the addresses it is for, if not for all.
+    pub only: Option<String>,
+    /// The one to look at if it is not for an address.
+    pub next: Option<Arc<Proxy>>,
 }
 
 impl Proxy {
@@ -58,26 +63,61 @@ impl Proxy {
                 .has_credentials()
                 .then(|| (decode(url.username()), decode(url.password()))),
             bypass: Vec::new(),
+            only: None,
+            next: None,
         })
     }
 
-    /// Reports whether a host is reached directly.
-    pub fn bypasses(&self, host: &str) -> bool {
-        self.bypass.iter().any(|rule| match rule.trim() {
-            "" => false,
-            "*" => true,
-            "<local>" => !host.contains('.') && !host.contains(':'),
-            rule => {
-                let rule = rule.trim_start_matches('*');
-                match rule.strip_prefix('.') {
-                    Some(domain) => {
-                        host.eq_ignore_ascii_case(domain)
-                            || (host.len() > rule.len()
-                                && host[host.len() - rule.len()..].eq_ignore_ascii_case(rule))
-                    }
-                    None => host.eq_ignore_ascii_case(rule),
-                }
+    /// Parses rules as Chrome takes them, such as `http=host:80;socks=host:1`,
+    /// or one address for all. Leaves out what makes no sense.
+    pub fn parse_rules(text: &str) -> Option<Proxy> {
+        let mut first = None;
+        for rule in text.split(';').rev() {
+            let (scheme, address) = match rule.split_once('=') {
+                Some((scheme, address)) => (Some(scheme.trim()), address),
+                None => (None, rule),
+            };
+            if let Some(proxy) = Proxy::parse(address) {
+                first = Some(Proxy {
+                    only: scheme
+                        .filter(|scheme| *scheme != "socks")
+                        .map(str::to_owned),
+                    next: first.map(Arc::new),
+                    ..proxy
+                });
             }
+        }
+        first
+    }
+
+    /// Returns the one that takes requests to a port of a host, if one does.
+    pub(crate) fn choose(
+        self: &Arc<Self>,
+        scheme: &str,
+        host: &str,
+        port: u16,
+    ) -> Option<Arc<Proxy>> {
+        let scheme = match scheme {
+            "ws" => "http",
+            "wss" => "https",
+            scheme => scheme,
+        };
+        let mut all = std::iter::successors(Some(self), |proxy| proxy.next.as_ref());
+        all.find(|proxy| proxy.only.as_deref().is_none_or(|only| only == scheme))
+            .filter(|_| !self.bypasses(host, port))
+            .cloned()
+    }
+
+    /// Reports whether a port of a host is reached directly.
+    pub fn bypasses(&self, host: &str, port: u16) -> bool {
+        self.bypass.iter().any(|rule| {
+            let rule = rule.trim();
+            let named = rule.rsplit_once(':').and_then(|(name, number)| {
+                let is_whole = !name.contains(':') || name.ends_with(']');
+                Some((name, number.parse::<u16>().ok().filter(|_| is_whole)?))
+            });
+            let (rule, wanted) = named.map_or((rule, port), |(name, number)| (name, number));
+            wanted == port && fits_host(rule.trim_matches(['[', ']']), host)
         })
     }
 
@@ -88,6 +128,26 @@ impl Proxy {
             "Basic {}",
             base64(format!("{name}:{password}").as_bytes())
         ))
+    }
+}
+
+/// Reports whether a host is one a rule of a bypass list names.
+fn fits_host(rule: &str, host: &str) -> bool {
+    match rule {
+        "" => false,
+        "*" => true,
+        "<local>" => !host.contains('.') && !host.contains(':'),
+        rule => {
+            let rule = rule.trim_start_matches('*');
+            match rule.strip_prefix('.') {
+                Some(domain) => {
+                    host.eq_ignore_ascii_case(domain)
+                        || (host.len() > rule.len()
+                            && host[host.len() - rule.len()..].eq_ignore_ascii_case(rule))
+                }
+                None => host.eq_ignore_ascii_case(rule),
+            }
+        }
     }
 }
 

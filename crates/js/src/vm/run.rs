@@ -186,9 +186,11 @@ impl Vm {
                 frame.next = handler.target as usize;
                 let register = frame.base + usize::from(handler.register);
                 let error = self.state.exception.replace(Value::UNDEFINED);
+                self.state.origin.set(None);
                 unsafe { stack.register(register).write(error) };
                 return Ok(None);
             }
+            self.note_origin();
             let done = stack.pop();
             let template = done.code.template;
             if template.is_async && !template.is_generator {
@@ -850,11 +852,12 @@ impl Vm {
                                 (count > 0).then(|| r!(op.b + 2))
                             };
                             let mut value = first.unwrap_or(Value::UNDEFINED);
-                            if let Some(text) = value.as_string() {
+                            if let Some(text) = tri!(self.code_to_eval(value)) {
                                 let extra: Op = unsafe { *pc.sub(1) };
                                 let (scope, around) = code.scopes[extra.get_wide() as usize];
                                 let env = env!(extra.a);
                                 let strict = op.x & 1 != 0;
+                                tri!(self.check_evaluation());
                                 let source = text.to_wtf8();
                                 value = tri!(self.eval(&source, scope, env, around, strict));
                             }

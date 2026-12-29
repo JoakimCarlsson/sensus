@@ -325,6 +325,9 @@ impl<'a> Reader<'a> {
             self.at += end;
             let range = self.range();
             assert!(self.eat(">"), "{} at {}", self.text, self.at);
+            if name == "opentype-tag" {
+                return Node::Value(Kind::Text, Range(4.0, 4.0));
+            }
             if let Some(kind) = kind(name) {
                 return Node::Value(kind, range);
             }

@@ -522,7 +522,7 @@ fn rule_family(list: &[(Box<str>, Box<str>)]) -> Option<String> {
     let value = css::parse::parse_longhand(Property::FONT_FAMILY, text)?;
     match value.items() {
         [css::Value::Text(name)] => Some(name.to_string()),
-        [css::Value::Name(name)] => Some(name.as_str().to_owned()),
+        [css::Value::Name(name) | css::Value::Phrase(name)] => Some(name.as_str().to_owned()),
         _ => None,
     }
 }
@@ -741,7 +741,11 @@ fn try_place(web: &Web, object: Obj, at: usize) {
         .expect("fonts belong to globals")
         .document();
     web.hold_load(document);
-    let request = web.request(document, url, "font").shared_with(Some(""));
+    let mut request = web.request(document, url, "font").shared_with(Some(""));
+    let sheet = web.find_sheet(document, &|sheet| sheet.source.borrow().base == own.base);
+    request.initiator = sheet.map_or("css", |sheet| sheet.maker());
+    request.sheet = Some(own.base.clone());
+    web.guard(&mut request, document, None);
     let held = vec![object.erase(), document.erase()];
     web.fetch(request, held, move |web, held, outcome| {
         let object: Obj = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
@@ -858,7 +862,7 @@ fn wanted(web: &Web, fonts: &SetData, font: &str, text: &str) -> Result<Vec<Obj>
     let mut faces = Vec::new();
     for item in get(Property::FONT_FAMILY).items() {
         let name = match item {
-            css::Value::Name(name) => name.as_str().to_lowercase(),
+            css::Value::Name(name) | css::Value::Phrase(name) => name.as_str().to_lowercase(),
             css::Value::Text(name) => name.to_lowercase(),
             _ => continue,
         };

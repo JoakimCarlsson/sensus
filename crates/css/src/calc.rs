@@ -5,6 +5,12 @@ use crate::token::Token;
 use crate::value::{Measure, Unit, Value, write_number};
 use crate::word::Word;
 use dom::Atom;
+use std::rc::Rc;
+
+/// Allows `anchor()` among the values of a calculation.
+pub const ANCHOR: u8 = 1;
+/// Allows `anchor-size()` among the values of a calculation.
+pub const ANCHOR_SIZE: u8 = 2;
 
 /// What must be worked out.
 #[derive(Clone, PartialEq, Debug)]
@@ -98,6 +104,8 @@ struct Reader<'i, 't, 'a> {
     depth: usize,
     /// Names that stand for numbers, for the parts of a colour.
     names: &'i [Word],
+    /// Which functions for anchors are allowed: [`ANCHOR`], [`ANCHOR_SIZE`].
+    anchors: u8,
 }
 
 /// Reports whether a function is one for calculations.
@@ -135,17 +143,161 @@ pub fn is_math(word: Word) -> bool {
 /// Reads a function for calculations whose name was taken. Returns it with the
 /// shape of its result. `names` stand for numbers that are known later.
 pub fn read(input: &mut Input, name: Word, mixes: bool, names: &[Word]) -> Option<(Calc, Shape)> {
-    let mut reader = Reader {
+    let reader = Reader {
         input,
         mixes,
         depth: 0,
         names,
+        anchors: 0,
     };
-    let (calc, shape) = reader.function(name)?;
-    Some((calc.simplify(), shape))
+    reader.whole(name)
+}
+
+/// Does what [`read`] does for a length of a property that can refer to
+/// anchors. `anchors` says which functions for them it allows.
+pub fn read_anchored(
+    input: &mut Input,
+    name: Word,
+    mixes: bool,
+    anchors: u8,
+) -> Option<(Calc, Shape)> {
+    let reader = Reader {
+        input,
+        mixes,
+        depth: 0,
+        names: &[],
+        anchors,
+    };
+    reader.whole(name)
+}
+
+/// Returns what a math function that was read inside `anchor()` stands for. A
+/// lone function for anchors is written as itself.
+fn inner_value(calc: Calc) -> Value {
+    match calc.simplify() {
+        Calc::Leaf(value @ Value::Function(_)) => value,
+        other => Value::Calc(Rc::new(other)),
+    }
 }
 
 impl Reader<'_, '_, '_> {
+    /// Reads a function whose name was taken and simplifies it.
+    fn whole(mut self, name: Word) -> Option<(Calc, Shape)> {
+        let (calc, shape) = self.function(name)?;
+        Some((calc.simplify(), shape))
+    }
+
+    /// Reads the arguments of `anchor()` or, if `is_size` is set, of
+    /// `anchor-size()`: a name and a side or size in either order, and what
+    /// stands for them if there is no anchor.
+    fn anchor(&mut self, is_size: bool) -> Option<(Calc, Shape)> {
+        let mut name = None;
+        let mut what = None;
+        loop {
+            self.input.skip_space();
+            match self.input.peek() {
+                Some(Token::Ident(text)) if name.is_none() && text.starts_with("--") => {
+                    name = Some(Value::Name(Atom::new(text)));
+                    self.input.next();
+                }
+                Some(Token::Ident(text)) if what.is_none() => {
+                    let word = Word::find(text)?;
+                    let is_fine = if is_size {
+                        matches!(
+                            word,
+                            Word::WIDTH
+                                | Word::HEIGHT
+                                | Word::BLOCK
+                                | Word::INLINE
+                                | Word::SELF_BLOCK
+                                | Word::SELF_INLINE
+                        )
+                    } else {
+                        matches!(
+                            word,
+                            Word::INSIDE
+                                | Word::OUTSIDE
+                                | Word::TOP
+                                | Word::LEFT
+                                | Word::RIGHT
+                                | Word::BOTTOM
+                                | Word::START
+                                | Word::END
+                                | Word::SELF_START
+                                | Word::SELF_END
+                                | Word::CENTER
+                        )
+                    };
+                    if !is_fine {
+                        return None;
+                    }
+                    what = Some(Value::Word(word));
+                    self.input.next();
+                }
+                Some(Token::Percentage(number)) if !is_size && what.is_none() => {
+                    what = Some(Value::Percent(*number));
+                    self.input.next();
+                }
+                Some(Token::Function(text)) if !is_size && what.is_none() => {
+                    let math = Word::find(text).filter(|word| is_math(*word))?;
+                    self.input.next();
+                    let (calc, shape) = self.function(math)?;
+                    if !shape.is_percent() {
+                        return None;
+                    }
+                    what = Some(inner_value(calc));
+                }
+                _ => break,
+            }
+        }
+        if !is_size && what.is_none() {
+            return None;
+        }
+        let mut items: Vec<Value> = name.into_iter().chain(what).collect();
+        self.input.skip_space();
+        let is_closing = self.input.is_done() || self.input.peek() == Some(&Token::ParenClose);
+        if !is_closing {
+            if !items.is_empty() {
+                if !self.comma() {
+                    return None;
+                }
+                items.push(Value::Mark(','));
+            }
+            items.push(self.fallback()?);
+        }
+        self.close()?;
+        let word = if is_size {
+            Word::ANCHOR_SIZE
+        } else {
+            Word::ANCHOR
+        };
+        let value = Value::function(word, items);
+        Some((Calc::Leaf(value), Shape::of(Measure::Length)))
+    }
+
+    /// Reads the length or percentage that stands for a missing anchor.
+    fn fallback(&mut self) -> Option<Value> {
+        self.input.skip_space();
+        match self.input.next()? {
+            Token::Number(number, _) if *number == 0.0 => Some(Value::ZERO),
+            Token::Percentage(number) => Some(Value::Percent(*number)),
+            Token::Dimension(number, _, unit) => {
+                let unit = Unit::find(unit)?;
+                (unit.measure() == Measure::Length).then_some(Value::Size(*number, unit))
+            }
+            Token::Function(text) => {
+                let math = Word::find(text).filter(|word| is_math(*word))?;
+                let mixes = std::mem::replace(&mut self.mixes, true);
+                let found = self.function(math);
+                self.mixes = mixes;
+                let (calc, shape) = found?;
+                let is_fine = shape.is(Measure::Length) || shape.is_percent();
+                is_fine.then(|| inner_value(calc))
+            }
+            _ => None,
+        }
+    }
+
     /// Takes the end of a function.
     fn close(&mut self) -> Option<()> {
         self.input.skip_space();
@@ -285,39 +437,10 @@ impl Reader<'_, '_, '_> {
                 let way = way.unwrap_or(Word::NEAREST);
                 Some((Calc::Round(way, Box::new(value), Box::new(step)), shape))
             }
-            Word::ANCHOR | Word::ANCHOR_SIZE if self.depth > 1 => self.anchored(name),
+            Word::ANCHOR if self.anchors & ANCHOR != 0 => self.anchor(false),
+            Word::ANCHOR_SIZE if self.anchors & ANCHOR_SIZE != 0 => self.anchor(true),
             _ => None,
         }
-    }
-
-    /// Reads the arguments of `anchor()` or `anchor-size()` inside a
-    /// calculation and keeps them as a function, to be worked out in layout.
-    fn anchored(&mut self, name: Word) -> Option<(Calc, Shape)> {
-        let mut items = Vec::new();
-        loop {
-            self.input.skip_space();
-            if self.input.is_done() {
-                break;
-            }
-            match self.input.next()?.clone() {
-                Token::Ident(text) if text.starts_with("--") => {
-                    items.push(Value::Name(Atom::new(&text)));
-                }
-                Token::Ident(text) => items.push(Value::Word(Word::find(&text)?)),
-                Token::Percentage(number) => items.push(Value::Percent(number)),
-                Token::Comma => {
-                    let (fallback, _) = self.sum()?;
-                    self.close()?;
-                    items.push(Value::Mark(','));
-                    items.push(crate::parse::from_calc(fallback));
-                    break;
-                }
-                Token::ParenClose => break,
-                _ => return None,
-            }
-        }
-        let value = Value::function(name, items);
-        Some((Calc::Leaf(value), Shape::of(Measure::Length)))
     }
 
     /// Reads a sum.
@@ -573,7 +696,7 @@ impl Calc {
     /// Returns the leaf, if it is one with a number.
     fn leaf(&self) -> Option<&Value> {
         match self {
-            Calc::Leaf(Value::Word(_)) => None,
+            Calc::Leaf(Value::Word(_) | Value::Function(_)) => None,
             Calc::Leaf(value) => Some(value),
             _ => None,
         }
@@ -654,7 +777,7 @@ impl Calc {
             Calc::Sum(list) => simplify_sum(list),
             Calc::Product(list) => simplify_product(list),
             Calc::Negate(inner) => match inner.simplify() {
-                Calc::Leaf(value) if !matches!(value, Value::Word(_)) => {
+                Calc::Leaf(value) if !matches!(value, Value::Word(_) | Value::Function(_)) => {
                     Calc::Leaf(with(&value, -number_of(&value)))
                 }
                 Calc::Negate(inner) => *inner,
@@ -801,7 +924,7 @@ impl Calc {
 /// Writes a leaf, which can be infinite.
 fn write_leaf(out: &mut String, value: &Value) {
     let number = number_of(value);
-    if number.is_finite() || matches!(value, Value::Word(_)) {
+    if number.is_finite() || matches!(value, Value::Word(_) | Value::Function(_)) {
         value.write(out);
         return;
     }
@@ -896,7 +1019,7 @@ fn simplify_product(list: Vec<Calc>) -> Calc {
     }
     match &mut flat[..] {
         [] => return Calc::Leaf(Value::Number(factor)),
-        [Calc::Leaf(value)] if !matches!(value, Value::Word(_)) => {
+        [Calc::Leaf(value)] if !matches!(value, Value::Word(_) | Value::Function(_)) => {
             return Calc::Leaf(with(value, number_of(value) * factor));
         }
         [Calc::Sum(parts)] if parts.iter().all(|part| part.leaf().is_some()) => {

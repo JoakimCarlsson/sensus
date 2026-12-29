@@ -121,7 +121,7 @@ fn construct(vm: &Vm, args: &Args) -> Result {
     let usual = Some(Granularity::Grapheme);
     let granularity = vm.choice(options, "granularity", &GRANULARITIES, usual)?;
     let data = Segmenter {
-        tag: resolve(&requested, &[]).tag.to_string(),
+        tag: resolve(vm, &requested, &[]).tag.to_string(),
         granularity,
     };
     vm.new_intl(args, Proto::Segmenter, data).map(Into::into)

@@ -1,5 +1,6 @@
 //! Functions as objects, calling them, and errors.
 
+use super::state::Failure;
 use super::{ErrorKind, Proto, Realm, Vm};
 use crate::code::{Env, Template};
 use crate::object::{Obj, Object};
@@ -309,6 +310,15 @@ impl Vm {
         Some(frame.code.template.realm)
     }
 
+    /// Returns the realm of the script or callback that started the running
+    /// code, which the specification calls the entry realm.
+    pub fn entry_realm(&self) -> Option<Gc<Realm>> {
+        let frames = self.state.stack.frames();
+        let is_script = |frame: &&super::stack::Frame| frame.code.template.read_from == 0;
+        let frame = frames.iter().rev().find(is_script).or(frames.first())?;
+        Some(frame.code.template.realm)
+    }
+
     /// Returns the function that called another one which runs, or `null`.
     pub(crate) fn caller_of(&self, function: Obj) -> Value {
         let frames = self.state.stack.frames();
@@ -408,6 +418,23 @@ impl Vm {
     /// Throws a new error.
     #[cold]
     pub fn fail(&self, kind: ErrorKind, message: &str) -> Thrown {
-        self.throw(self.new_error(kind, message).into())
+        self.fail_with(self.new_error(kind, message), Some(kind))
+    }
+
+    /// Throws an error the engine or the platform made, of a kind if it is none
+    /// of the platform.
+    pub fn fail_with(&self, error: Obj, kind: Option<ErrorKind>) -> Thrown {
+        let depth = self.state.stack.frames().len();
+        self.state.failure.set(Some(Failure { error, kind, depth }));
+        self.throw(error.into())
+    }
+
+    /// Returns what was thrown last if no program made it and none was running
+    /// since the current function called the platform.
+    pub fn own_failure(&self) -> Option<Failure> {
+        let failure = self.state.failure.get()?;
+        let is_own = Value::from(failure.error) == self.state.exception.get()
+            && failure.depth == self.state.stack.frames().len();
+        is_own.then_some(failure)
     }
 }

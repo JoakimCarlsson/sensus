@@ -159,6 +159,7 @@ impl<'a> Parser<'a> {
             self.pending = outer.or(self.pending);
             return Ok(left);
         };
+        let at = self.token.start;
         let target = if op == AssignOp::Plain {
             self.pending = None;
             self.pattern_of(&left, false)?
@@ -170,7 +171,7 @@ impl<'a> Parser<'a> {
         let value = self.assign()?;
         self.pending = outer;
         Ok(Expr {
-            at: left.at,
+            at,
             kind: ExprKind::Assign(op, self.arena.add(target), self.keep(value)),
         })
     }
@@ -188,9 +189,9 @@ impl<'a> Parser<'a> {
                 self.check_binding(name, expr.at)?;
                 Ok(Pattern::Ident(name, expr.at))
             }
-            ExprKind::Member(_, _, false)
-            | ExprKind::Index(_, _, false)
-            | ExprKind::PrivateMember(_, _, false)
+            ExprKind::Member(_, _, false, _)
+            | ExprKind::Index(_, _, false, _)
+            | ExprKind::PrivateMember(_, _, false, _)
             | ExprKind::SuperMember(_)
             | ExprKind::SuperIndex(_) => Ok(Pattern::Target(self.keep(*expr))),
             ExprKind::Call { .. } if !self.context.strict && !no_call => {
@@ -607,27 +608,28 @@ impl<'a> Parser<'a> {
                     let object = self.keep(expr);
                     if token.kind == Kind::Private {
                         self.tracker.reference(token.name, token.start);
-                        ExprKind::PrivateMember(object, token.name, optional)
+                        ExprKind::PrivateMember(object, token.name, optional, named_at)
                     } else {
-                        ExprKind::Member(object, self.property_name(token)?, optional)
+                        ExprKind::Member(object, self.property_name(token)?, optional, named_at)
                     }
                 }
                 Kind::SquareOpen => {
-                    self.advance()?;
+                    let bracket = self.advance()?.start;
                     let index = self.expression_with_in()?;
                     self.expect(Kind::SquareClose)?;
-                    ExprKind::Index(self.keep(expr), self.keep(index), optional)
+                    ExprKind::Index(self.keep(expr), self.keep(index), optional, bracket)
                 }
                 Kind::ParenOpen => {
                     if matches!(bare(&expr).kind, ExprKind::Ident(known::EVAL)) && !optional {
                         self.evals += 1;
                         self.tracker.note_eval();
                     }
-                    let args = self.arguments()?;
                     at = match expr.kind {
                         ExprKind::Member(..) | ExprKind::PrivateMember(..) => named_at,
+                        ExprKind::Index(..) => self.token.start,
                         _ => at,
                     };
+                    let args = self.arguments()?;
                     ExprKind::Call {
                         callee: self.keep(expr),
                         args,
@@ -641,6 +643,7 @@ impl<'a> Parser<'a> {
                             "Invalid tagged template on optional chain",
                         );
                     }
+                    at = self.token.start;
                     let (quasis, values) = self.template(true)?;
                     ExprKind::Tagged(self.keep(expr), quasis, values)
                 }

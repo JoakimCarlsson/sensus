@@ -1,0 +1,275 @@
+Related = {contexts?: [text]+, userContexts?: [text]+}
+
+Proxy = {proxyType: 'autodetect' | 'direct' | 'system'}
+    | {proxyType: 'manual', httpProxy?: text, sslProxy?: text, socksProxy?: text, socksVersion?: uint(0, 255), noProxy?: [text]}
+    | {proxyType: 'pac', proxyAutoconfigUrl: text}
+
+PromptAnswer = 'accept' | 'dismiss' | 'ignore'
+
+PromptHandler = {alert?: PromptAnswer, beforeUnload?: PromptAnswer, confirm?: PromptAnswer, default?: PromptAnswer, file?: PromptAnswer, prompt?: PromptAnswer}
+
+Capability = {acceptInsecureCerts?: bool, browserName?: text, browserVersion?: text, platformName?: text, proxy?: Proxy, unhandledPromptBehavior?: PromptHandler | text}
+
+session.status = {}
+
+session.new = {capabilities: {alwaysMatch?: Capability, firstMatch?: [Capability]}}
+
+session.end = {}
+
+session.subscribe = {events: [text]+, contexts?: [text]+, userContexts?: [text]+}
+
+session.unsubscribe = {subscriptions: [text]+} | {events: [text]+}
+
+browser.close = {}
+
+browser.createUserContext = {acceptInsecureCerts?: bool, proxy?: Proxy, unhandledPromptBehavior?: PromptHandler}
+
+browser.getClientWindows = {}
+
+browser.getUserContexts = {}
+
+browser.removeUserContext = {userContext: text}
+
+browser.setClientWindowState = {clientWindow: text}
+    & ({state: 'fullscreen' | 'maximized' | 'minimized'} | {state: 'normal', width?: uint, height?: uint, x?: int, y?: int})
+
+browser.setDownloadBehavior = {downloadBehavior: null | {type: 'allowed', destinationFolder: text} | {type: 'denied'}, userContexts?: [text]+}
+
+Readiness = 'none' | 'interactive' | 'complete'
+
+SharedReference = {sharedId: text, handle?: text}
+
+Serialization = {maxDomDepth?: uint | null, maxObjectDepth?: uint | null, includeShadowTree?: 'none' | 'open' | 'all'}
+
+browsingContext.activate = {context: text}
+
+browsingContext.captureScreenshot = {context: text, origin?: 'viewport' | 'document', format?: {type: text, quality?: number(0, 1)},
+    clip?: {type: 'box', x: number, y: number, width: number, height: number} | {type: 'element', element: SharedReference}}
+
+browsingContext.close = {context: text, promptUnload?: bool}
+
+browsingContext.create = {type: 'tab' | 'window', referenceContext?: text, background?: bool, userContext?: text}
+
+browsingContext.getTree = {maxDepth?: uint, root?: text}
+
+browsingContext.handleUserPrompt = {context: text, accept?: bool, userText?: text}
+
+browsingContext.locateNodes = {context: text, maxNodeCount?: uint(1,), serializationOptions?: Serialization, startNodes?: [SharedReference]+,
+    locator: {type: 'accessibility', value: {name?: text, role?: text}} | {type: 'css' | 'xpath', value: text}
+    | {type: 'context', value: {context: text}}
+    | {type: 'innerText', value: text, ignoreCase?: bool, matchType?: 'full' | 'partial', maxDepth?: uint}}
+
+browsingContext.navigate = {context: text, url: text, wait?: Readiness}
+
+browsingContext.print = {context: text, background?: bool, orientation?: 'portrait' | 'landscape', scale?: number(0.1, 2), shrinkToFit?: bool,
+    pageRanges?: [uint | text],
+    margin?: {bottom?: number(0,), left?: number(0,), right?: number(0,), top?: number(0,)},
+    page?: {height?: number(0.0352,), width?: number(0.0352,)}}
+
+browsingContext.reload = {context: text, ignoreCache?: bool, wait?: Readiness}
+
+browsingContext.setViewport = {context?: text, userContexts?: [text]+, viewport?: {width: uint, height: uint} | null, devicePixelRatio?: number(0.00000001,) | null}
+
+browsingContext.traverseHistory = {context: text, delta: int}
+
+Contexts = {contexts?: [text]+, userContexts?: [text]+}
+
+emulation.setGeolocationOverride = Contexts & {
+    coordinates?: null | {latitude: number(-90, 90), longitude: number(-180, 180), accuracy?: number(0,), altitude?: number | null,
+        altitudeAccuracy?: number(0,) | null, heading?: number(0, 359.99999999999994) | null, speed?: number(0,) | null},
+    error?: {type: 'positionUnavailable'}}
+
+emulation.setLocaleOverride = Contexts & {locale: text | null}
+
+emulation.setMediaFeaturesOverride = Contexts & {features: null | {any-hover?: 'none' | 'hover' | null, any-pointer?: 'none' | 'coarse' | 'fine' | null,
+    color?: uint | null, color-gamut?: 'srgb' | 'p3' | 'rec2020' | null, color-index?: uint | null,
+    display-mode?: 'fullscreen' | 'standalone' | 'minimal-ui' | 'browser' | 'picture-in-picture' | null,
+    dynamic-range?: 'standard' | 'high' | null, environment-blending?: 'opaque' | 'additive' | 'subtractive' | null,
+    forced-colors?: 'none' | 'active' | null, grid?: bool | null, horizontal-viewport-segments?: uint | null,
+    hover?: 'none' | 'hover' | null, inverted-colors?: 'none' | 'inverted' | null, monochrome?: uint | null,
+    nav-controls?: 'none' | 'back' | null, overflow-block?: 'none' | 'scroll' | 'paged' | null, overflow-inline?: 'none' | 'scroll' | null,
+    pointer?: 'none' | 'coarse' | 'fine' | null, prefers-color-scheme?: 'light' | 'dark' | null,
+    prefers-contrast?: 'no-preference' | 'less' | 'more' | 'custom' | null, prefers-reduced-data?: 'no-preference' | 'reduce' | null,
+    prefers-reduced-motion?: 'no-preference' | 'reduce' | null, prefers-reduced-transparency?: 'no-preference' | 'reduce' | null,
+    scan?: 'interlace' | 'progressive' | null, scripting?: 'none' | 'initial-only' | 'enabled' | null,
+    update?: 'none' | 'slow' | 'fast' | null, vertical-viewport-segments?: uint | null,
+    video-color-gamut?: 'srgb' | 'p3' | 'rec2020' | null, video-dynamic-range?: 'standard' | 'high' | null}}
+
+emulation.setNetworkConditions = Contexts & {networkConditions: null | {type: 'offline'}}
+
+emulation.setScreenOrientationOverride = Contexts & {screenOrientation: null | {natural: 'portrait' | 'landscape',
+    type: 'portrait-primary' | 'portrait-secondary' | 'landscape-primary' | 'landscape-secondary'}}
+
+emulation.setScreenSettingsOverride = Contexts & {screenArea: null | {width: uint, height: uint}}
+
+emulation.setScriptingEnabled = Contexts & {enabled: false | null}
+
+emulation.setScrollbarTypeOverride = Contexts & {scrollbarType: 'classic' | 'overlay' | null}
+
+emulation.setTextLayoutModeOverride = Contexts & {textLayoutMode: 'mobile' | null}
+
+emulation.setTimezoneOverride = Contexts & {timezone: text | null}
+
+emulation.setTouchOverride = Contexts & {maxTouchPoints: uint(1,) | null}
+
+emulation.setUserAgentOverride = Contexts & {userAgent: text | null}
+
+emulation.setViewportMetaOverride = Contexts & {viewportMeta: true | null}
+
+Brand = {brand: text, version: text}
+
+userAgentClientHints.setClientHintsOverride = Contexts & {clientHints: null | {brands?: [Brand], fullVersionList?: [Brand], platform?: text,
+    platformVersion?: text, architecture?: text, model?: text, mobile?: bool, bitness?: text, wow64?: bool, formFactors?: [text]}}
+
+Bytes = {type: 'string' | 'base64', value: text}
+
+Header = {name: text, value: Bytes}
+
+SameSite = 'strict' | 'lax' | 'none' | 'default'
+
+SetCookie = {name: text, value: Bytes, domain?: text, httpOnly?: bool, expiry?: text, maxAge?: int, path?: text, sameSite?: SameSite, secure?: bool}
+
+network.addDataCollector = Contexts & {dataTypes: ['request' | 'response']+, maxEncodedDataSize: uint, collectorType?: 'blob'}
+
+network.addIntercept = {phases: ['beforeRequestSent' | 'responseStarted' | 'authRequired']+, contexts?: [text]+,
+    urlPatterns?: [{type: 'string', pattern: text} | {type: 'pattern', protocol?: text, hostname?: text, port?: text, pathname?: text, search?: text}]}
+
+network.continueRequest = {request: text, body?: Bytes, cookies?: [Header], headers?: [Header], method?: text, url?: text}
+
+Credentials = {type: 'password', username: text, password: text}
+
+network.continueResponse = {request: text, cookies?: [SetCookie], credentials?: Credentials, headers?: [Header], reasonPhrase?: text, statusCode?: uint}
+
+network.continueWithAuth = {request: text} & ({action: 'provideCredentials', credentials: Credentials} | {action: 'default' | 'cancel'})
+
+network.disownData = {dataType: 'request' | 'response', collector: text, request: text}
+
+network.failRequest = {request: text}
+
+network.getData = {dataType: 'request' | 'response', collector?: text, disown?: bool, request: text}
+
+network.provideResponse = {request: text, body?: Bytes, cookies?: [SetCookie], headers?: [Header], reasonPhrase?: text, statusCode?: uint}
+
+network.removeDataCollector = {collector: text}
+
+network.removeIntercept = {intercept: text}
+
+network.setCacheBehavior = {cacheBehavior: 'default' | 'bypass', contexts?: [text]+}
+
+network.setExtraHeaders = Contexts & {headers: [Header]}
+
+Ownership = 'root' | 'none'
+
+Channel = {type: 'channel', value: {channel: text, serializationOptions?: Serialization, ownership?: Ownership}}
+
+LocalPair = [text | LocalValue, LocalValue]
+
+LocalValue = {sharedId: text, handle?: text} | {handle: text, sharedId?: text} | {type: 'undefined' | 'null'} | {type: 'string', value: text}
+    | {type: 'number', value: number | 'NaN' | '-0' | 'Infinity' | '-Infinity'} | {type: 'boolean', value: bool}
+    | {type: 'bigint', value: text} | Channel | {type: 'array' | 'set', value: [LocalValue]} | {type: 'date', value: text}
+    | {type: 'map' | 'object', value: [LocalPair]} | {type: 'regexp', value: {pattern: text, flags?: text}}
+
+Target = {context: text, sandbox?: text} | {realm: text}
+
+script.addPreloadScript = {functionDeclaration: text, arguments?: [Channel], contexts?: [text]+, userContexts?: [text]+, sandbox?: text}
+
+script.callFunction = {functionDeclaration: text, awaitPromise: bool, target: Target, arguments?: [LocalValue], resultOwnership?: Ownership,
+    serializationOptions?: Serialization, this?: LocalValue, userActivation?: bool}
+
+script.disown = {handles: [text], target: Target}
+
+script.evaluate = {expression: text, awaitPromise: bool, target: Target, resultOwnership?: Ownership, serializationOptions?: Serialization,
+    userActivation?: bool}
+
+script.getRealms = {context?: text,
+    type?: 'window' | 'dedicated-worker' | 'shared-worker' | 'service-worker' | 'worker' | 'paint-worklet' | 'audio-worklet' | 'worklet'}
+
+script.removePreloadScript = {script: text}
+
+CookieFilter = {name?: text, value?: Bytes, domain?: text, path?: text, size?: uint, httpOnly?: bool, secure?: bool, sameSite?: SameSite, expiry?: uint}
+
+Partition = {type: 'context', context: text} | {type: 'storageKey', userContext?: text, sourceOrigin?: text}
+
+storage.getCookies = {filter?: CookieFilter, partition?: Partition}
+
+storage.deleteCookies = {filter?: CookieFilter, partition?: Partition}
+
+storage.setCookie = {partition?: Partition,
+    cookie: {name: text, value: Bytes, domain: text, path?: text, httpOnly?: bool, secure?: bool, sameSite?: SameSite, expiry?: uint}}
+
+Origin = 'viewport' | 'pointer' | {type: 'element', element: SharedReference}
+
+PointerFields = {width?: uint, height?: uint, pressure?: number(0, 1), tangentialPressure?: number(-1, 1), twist?: uint(0, 359),
+    altitudeAngle?: number(0, 1.5707963267948966), azimuthAngle?: number(0, 6.283185307179586)}
+
+Pause = {type: 'pause', duration?: uint}
+
+KeyAction = Pause | {type: 'keyDown' | 'keyUp', value: text}
+
+PointerAction = Pause | {type: 'pointerDown', button: uint} & PointerFields | {type: 'pointerUp', button: uint}
+    | {type: 'pointerMove', x: number, y: number, duration?: uint, origin?: Origin} & PointerFields
+
+WheelAction = Pause | {type: 'scroll', x: int, y: int, deltaX: int, deltaY: int, duration?: uint, origin?: Origin}
+
+input.performActions = {context: text, actions: [
+    {type: 'none', id: text, actions: [Pause]} | {type: 'key', id: text, actions: [KeyAction]}
+    | {type: 'pointer', id: text, parameters?: {pointerType?: 'mouse' | 'pen' | 'touch'}, actions: [PointerAction]}
+    | {type: 'wheel', id: text, actions: [WheelAction]}]}
+
+input.releaseActions = {context: text}
+
+input.setFiles = {context: text, element: SharedReference, files: [text]}
+
+permissions.setPermission = {descriptor: {name: text}, state: 'granted' | 'denied' | 'prompt', origin: text, embeddedOrigin?: text, userContext?: text}
+
+webExtension.install = {extensionData: {type: 'archivePath' | 'path', path: text} | {type: 'base64', value: text}}
+
+webExtension.uninstall = {extension: text}
+
+bluetooth.simulateAdapter = {context: text, leSupported?: bool, state: 'absent' | 'powered-off' | 'powered-on'}
+
+bluetooth.disableSimulation = {context: text}
+
+bluetooth.simulatePreconnectedPeripheral = {context: text, address: text, name: text, manufacturerData: [{key: uint, data: text}], knownServiceUuids: [text]}
+
+bluetooth.simulateGattConnectionResponse = {context: text, address: text, code: uint}
+
+bluetooth.simulateGattDisconnection = {context: text, address: text}
+
+goog:cdp.getSession = {context: text}
+
+goog:cdp.resolveRealm = {realm: text}
+
+goog:cdp.sendCommand = {method: text, params?: any, session?: text}
+
+ElementOrigin = 'viewport' | 'pointer' | {element-6066-11e4-a52e-4f735466cecf: text}
+
+ClassicFields = {width?: number(0,), height?: number(0,), pressure?: number(0, 1), tangentialPressure?: number(-1, 1), twist?: uint(0, 359),
+    altitudeAngle?: number(0, 1.5707963267948966), azimuthAngle?: number(0, 6.283185307179586), tiltX?: int(-90, 90), tiltY?: int(-90, 90)}
+
+ClassicPointer = Pause | {type: 'pointerDown', button: uint} & ClassicFields | {type: 'pointerUp', button: uint} & ClassicFields
+    | {type: 'pointerCancel'} | {type: 'pointerMove', x: number, y: number, duration?: uint, origin?: ElementOrigin} & ClassicFields
+
+ClassicWheel = Pause | {type: 'scroll', x: int, y: int, deltaX: int, deltaY: int, duration?: uint, origin?: ElementOrigin}
+
+classic.performActions = {actions: [
+    {type: 'none', id: text, actions: [Pause]} | {type: 'key', id: text, actions: [KeyAction]}
+    | {type: 'pointer', id: text, parameters?: {pointerType?: 'mouse' | 'pen' | 'touch'}, actions: [ClassicPointer]}
+    | {type: 'wheel', id: text, actions: [ClassicWheel]}]}
+
+classic.print = {background?: bool, orientation?: 'portrait' | 'landscape', scale?: number(0.1, 2), shrinkToFit?: bool, pageRanges?: [uint | text],
+    margin?: {bottom?: number(0,), left?: number(0,), right?: number(0,), top?: number(0,)},
+    page?: {height?: number(0.0352,), width?: number(0.0352,)}}
+
+classic.setPermission = {descriptor: {name: text}, state: 'granted' | 'denied' | 'prompt'}
+
+classic.addAuthenticator = {protocol: 'ctap1/u2f' | 'ctap2' | 'ctap2_1', transport: 'ble' | 'cable' | 'hybrid' | 'internal' | 'nfc' | 'smart-card' | 'usb',
+    hasResidentKey?: bool, hasUserVerification?: bool, isUserConsenting?: bool, isUserVerified?: bool, extensions?: [text],
+    defaultBackupEligibility?: bool, defaultBackupState?: bool}
+
+classic.addCredential = {credentialId: text, isResidentCredential: bool, rpId: text, privateKey: text, signCount: null | uint(0, 4294967295),
+    userHandle?: null | text, largeBlob?: null | text, backupEligibility?: bool, backupState?: bool, userName?: text, userDisplayName?: text}
+
+classic.setCredential = {signCount?: null | uint(0, 4294967295), backupEligibility?: bool, backupState?: bool}
+
+classic.setVerified = {isUserVerified: bool}

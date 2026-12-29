@@ -9,28 +9,36 @@ use std::collections::HashMap;
 type Reverse = HashMap<char, u16>;
 
 thread_local! {
-    static REVERSE: RefCell<Vec<(Index, Reverse)>> = const { RefCell::new(Vec::new()) };
+    static REVERSE: RefCell<Vec<(Index, bool, Reverse)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Finds the pointer of a character, using a table made on first use.
 fn pointer(index: Index, c: char) -> Option<usize> {
+    pointer_in(index, false, c)
+}
+
+/// Finds the pointer of a character in a table made on first use. With
+/// `shift` the pointers 8272 to 8835 of JIS X 0208 do not count.
+fn pointer_in(index: Index, shift: bool, c: char) -> Option<usize> {
     REVERSE.with_borrow_mut(|tables| {
-        let at = tables.iter().position(|(known, _)| *known == index);
+        let at = tables
+            .iter()
+            .position(|(known, kind, _)| *known == index && *kind == shift);
         let at = at.unwrap_or_else(|| {
-            tables.push((index, reverse(index)));
+            tables.push((index, shift, reverse(index, shift)));
             tables.len() - 1
         });
-        tables[at].1.get(&c).map(|pointer| usize::from(*pointer))
+        tables[at].2.get(&c).map(|pointer| usize::from(*pointer))
     })
 }
 
 /// Builds the table of pointers by character.
-fn reverse(index: Index) -> Reverse {
+fn reverse(index: Index, shift: bool) -> Reverse {
     let mut table = Reverse::new();
     for (pointer, c) in index.entries() {
         let skipped = match index {
             Index::Big5 => pointer < (0xa1 - 0x81) * 157,
-            Index::Jis0208 => (8272..=8835).contains(&pointer),
+            Index::Jis0208 => shift && (8272..=8835).contains(&pointer),
             _ => false,
         };
         if skipped {
@@ -143,9 +151,14 @@ fn gb18030(c: char, long: bool) -> Option<Vec<u8>> {
 }
 
 /// Returns the pointer of a character in JIS X 0208, with the minus sign
-/// written as its fullwidth form.
-fn jis0208(c: char) -> Option<usize> {
-    pointer(Index::Jis0208, if c == '\u{2212}' { '\u{ff0d}' } else { c })
+/// written as its fullwidth form. `shift` leaves out the extension rows that
+/// Shift_JIS does not use.
+fn jis0208(c: char, shift: bool) -> Option<usize> {
+    pointer_in(
+        Index::Jis0208,
+        shift,
+        if c == '\u{2212}' { '\u{ff0d}' } else { c },
+    )
 }
 
 /// Encodes a character in EUC-JP.
@@ -158,7 +171,7 @@ fn euc_jp(c: char) -> Option<Vec<u8>> {
         }
         _ => {}
     }
-    jis0208(c).map(|at| vec![(at / 94 + 0xa1) as u8, (at % 94 + 0xa1) as u8])
+    jis0208(c, false).map(|at| vec![(at / 94 + 0xa1) as u8, (at % 94 + 0xa1) as u8])
 }
 
 /// Encodes a character in Shift_JIS.
@@ -170,7 +183,7 @@ fn shift_jis(c: char) -> Option<Vec<u8>> {
         '\u{ff61}'..='\u{ff9f}' => return Some(vec![(u32::from(c) - 0xff61 + 0xa1) as u8]),
         _ => {}
     }
-    jis0208(c).map(|at| {
+    jis0208(c, true).map(|at| {
         let lead = at / 188;
         let trail = at % 188;
         let first = if lead < 0x1f { 0x81 } else { 0xc1 };
@@ -193,7 +206,9 @@ fn iso_2022_jp(text: &str, missing: &mut dyn FnMut(char, &mut Vec<u8>), out: &mu
     };
     for c in text.chars() {
         if matches!(c, '\x0e' | '\x0f' | '\x1b') {
-            switch(&mut set, b'B', out);
+            if set == b'$' {
+                switch(&mut set, b'B', out);
+            }
             missing('\u{fffd}', out);
         } else if c.is_ascii() {
             if set == b'$' || (set == b'J' && matches!(c, '\\' | '~')) {
@@ -211,14 +226,16 @@ fn iso_2022_jp(text: &str, missing: &mut dyn FnMut(char, &mut Vec<u8>), out: &mu
                     .unwrap_or(c),
                 other => other,
             };
-            match jis0208(wide) {
+            match jis0208(wide, false) {
                 Some(at) => {
                     switch(&mut set, b'$', out);
                     out.push((at / 94 + 0x21) as u8);
                     out.push((at % 94 + 0x21) as u8);
                 }
                 None => {
-                    switch(&mut set, b'B', out);
+                    if set == b'$' {
+                        switch(&mut set, b'B', out);
+                    }
                     missing(c, out);
                 }
             }

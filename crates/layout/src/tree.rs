@@ -8,7 +8,7 @@ use css::style::Style;
 use css::value::Value;
 use css::{Property, Word};
 use dom::{Atom, FastMap, Kind as NodeKind, Namespace, NodeRef, name};
-use paint::Surface;
+use paint::{Rect, Surface};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -111,9 +111,7 @@ pub enum Content {
 pub struct Picture {
     /// Its size.
     pub natural: Natural,
-    /// Its pixels, if it is there.
-    pub surface: Option<Arc<Surface>>,
-    /// The document of one that is made of shapes, which has no pixels.
+    /// The document of one that is made of shapes and not of pixels.
     pub vector: Option<NodeRef>,
 }
 
@@ -134,8 +132,8 @@ pub trait Page {
     /// Returns what is in an element instead of its children.
     fn content(&self, node: NodeRef) -> Content;
 
-    /// Returns the picture at an address.
-    fn picture(&self, node: Option<NodeRef>, address: &str) -> Option<Picture>;
+    /// Returns the picture at an address as a style wants it.
+    fn picture(&self, address: &str, style: &Rc<Style>) -> Option<Picture>;
 
     /// Returns the pixels of the picture or gradient a value of a style stands
     /// for, drawn for a box of a size if it has no pixels of its own.
@@ -164,6 +162,9 @@ pub trait Page {
 
     /// Reports whether the page is shown as old browsers did.
     fn is_quirky(&self) -> bool;
+
+    /// Reports whether an element is shown in front of the whole page.
+    fn is_on_top(&self, node: NodeRef) -> bool;
 }
 
 /// Where the text of a box comes from.
@@ -300,6 +301,8 @@ pub mod flag {
     pub const WILL_STACK: u32 = 1 << 24;
     /// It is letters with their note between letters.
     pub const RUBY_COLUMN: u32 = 1 << 25;
+    /// It is shown in front of the whole page.
+    pub const TOP: u32 = 1 << 26;
 }
 
 /// A box.
@@ -365,12 +368,41 @@ impl LayoutBox {
         matches!(self.kind, Kind::Replaced(_) | Kind::Shapes(_))
     }
 
-    /// Returns the size it has by itself, for pictures.
+    /// Returns the size it has by itself, for pictures: that of the part shown.
     pub fn natural(&self) -> Option<Natural> {
-        match &self.kind {
-            Kind::Replaced(natural) | Kind::Shapes(natural) => Some(*natural),
-            _ => None,
-        }
+        let (Kind::Replaced(natural) | Kind::Shapes(natural)) = &self.kind else {
+            return None;
+        };
+        let (Some(part), Some(width), Some(height)) =
+            (self.view_part(), natural.width, natural.height)
+        else {
+            return Some(*natural);
+        };
+        Some(Natural::sized(
+            width * f64::from(part.width),
+            height * f64::from(part.height),
+        ))
+    }
+
+    /// Returns the part of a picture `object-view-box` asks for, in shares of
+    /// the whole picture.
+    pub fn view_part(&self) -> Option<Rect> {
+        let shape = self.style.get(Property::OBJECT_VIEW_BOX).as_function()?;
+        let Kind::Replaced(natural) = &self.kind else {
+            return None;
+        };
+        natural.ratio?;
+        let (width, height) = (natural.width?, natural.height?);
+        let part = crate::shape::rectangle(shape, (width, height))?;
+        let (width, height) = (width as f32, height as f32);
+        (part.width.min(part.height) > 0.001).then(|| {
+            Rect::new(
+                part.x / width,
+                part.y / height,
+                part.width / width,
+                part.height / height,
+            )
+        })
     }
 }
 
@@ -406,6 +438,9 @@ impl std::ops::IndexMut<BoxId> for Tree {
 impl Tree {
     /// Returns the box that places another one that is out of the flow.
     pub fn holder(&self, id: BoxId) -> BoxId {
+        if self[id].is(flag::TOP) {
+            return BoxId::VIEW;
+        }
         let is_fixed = self[id].style.word(Property::POSITION) == Word::FIXED;
         let wanted = if is_fixed {
             flag::HOLDS_FIXED
@@ -744,7 +779,14 @@ impl Builder<'_> {
             }
             return;
         }
+        let is_on_top = self.page.is_on_top(node);
+        if is_on_top {
+            self.backdrop(parent, node);
+        }
         let id = self.make(parent, &style, display, &content);
+        if is_on_top && self.tree[id].is(flag::OUT) {
+            self.tree[id].flags |= flag::TOP;
+        }
         self.tree[id].node = Some(node);
         self.tree.by_node.insert(node, id);
         self.set_flags(id, Some(node));
@@ -764,6 +806,11 @@ impl Builder<'_> {
             }
             Content::Control(control) => self.control(id, node, &style, control),
             Content::Text(text) => self.add_text(id, text),
+            Content::Replaced(_) if node.any_shadow().is_some() => {
+                for child in self.page.children(node) {
+                    self.node(id, child);
+                }
+            }
             _ => {}
         }
         self.counters.leave();
@@ -777,6 +824,24 @@ impl Builder<'_> {
                 self.first_letter(id, node, &letter);
             }
         }
+    }
+
+    /// Adds what is between the page and an element that is in front of it.
+    fn backdrop(&mut self, parent: BoxId, node: NodeRef) {
+        let Some(style) = self.page.pseudo(node, PseudoKey::Backdrop) else {
+            return;
+        };
+        let display = read_display(style.get(Property::DISPLAY));
+        let is_placed = matches!(style.word(Property::POSITION), Word::ABSOLUTE | Word::FIXED);
+        if display.outer != Outer::Block || !is_placed {
+            return;
+        }
+        let id = self.make(parent, &style, display, &Content::Children);
+        self.tree[id].node = Some(node);
+        self.tree[id].pseudo = Some(PseudoKey::Backdrop);
+        self.tree.by_pseudo.insert((node, PseudoKey::Backdrop), id);
+        self.set_flags(id, None);
+        self.tree[id].flags |= flag::TOP;
     }
 
     /// Gives what can be in the first line of a block a style for that.
@@ -1197,7 +1262,7 @@ impl Builder<'_> {
                 }
                 Value::Url(_) | Value::Function(_) => {
                     self.add_text(parent, &std::mem::take(&mut text));
-                    self.add_picture(parent, style, item, node);
+                    self.add_picture(parent, style, item);
                 }
                 _ => {}
             }
@@ -1206,11 +1271,11 @@ impl Builder<'_> {
     }
 
     /// Adds a picture that has no element.
-    fn add_picture(&mut self, parent: BoxId, style: &Rc<Style>, image: &Value, node: NodeRef) {
+    fn add_picture(&mut self, parent: BoxId, style: &Rc<Style>, image: &Value) {
         let natural = match image {
             Value::Url(address) => self
                 .page
-                .picture(Some(node), &address.full)
+                .picture(&address.full, style)
                 .map(|picture| picture.natural),
             _ => Some(Natural::default()),
         };
@@ -1314,8 +1379,8 @@ impl Builder<'_> {
         let has_image = match &image {
             Value::Url(address) => self
                 .page
-                .picture(Some(node), &address.full)
-                .is_some_and(|picture| picture.surface.is_some()),
+                .picture(&address.full, style)
+                .is_some_and(|picture| picture.vector.is_none()),
             Value::Word(_) => false,
             _ => true,
         };
@@ -1351,7 +1416,7 @@ impl Builder<'_> {
         if !content.is(Word::NORMAL) {
             self.generated(id, node, &marker_style, &content);
         } else if has_image {
-            self.add_picture(id, &marker_style, &image, node);
+            self.add_picture(id, &marker_style, &image);
         } else {
             let number = self.counters.number(Atom::new("list-item"));
             let text = self.styles.marker(&kind, number);

@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "audio"
+version = "0.1.0"
+
+[[package]]
 name = "cc"
 version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -49,6 +53,7 @@ dependencies = [
  "net",
  "page",
  "render",
+ "ring",
  "time",
  "url",
  "web",
@@ -108,6 +113,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gl"
+version = "0.1.0"
+dependencies = [
+ "json",
+]
+
+[[package]]
 name = "html"
 version = "0.1.0"
 dependencies = [
@@ -121,6 +133,7 @@ name = "image"
 version = "0.1.0"
 dependencies = [
  "compress",
+ "video",
 ]
 
 [[package]]
@@ -181,6 +194,14 @@ dependencies = [
  "compress",
  "time",
  "unicode",
+]
+
+[[package]]
+name = "media"
+version = "0.1.0"
+dependencies = [
+ "audio",
+ "video",
 ]
 
 [[package]]
@@ -312,6 +333,7 @@ dependencies = [
  "tools",
  "url",
  "web",
+ "webdriver",
 ]
 
 [[package]]
@@ -362,6 +384,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "video"
+version = "0.1.0"
+
+[[package]]
 name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -379,16 +405,19 @@ dependencies = [
 name = "web"
 version = "0.1.0"
 dependencies = [
+ "audio",
  "css",
  "dom",
  "encoding",
  "font",
  "gc",
+ "gl",
  "html",
  "image",
  "js",
  "json",
  "layout",
+ "media",
  "paint",
  "pdf",
  "regex",
@@ -397,7 +426,22 @@ dependencies = [
  "time",
  "unicode",
  "url",
+ "video",
  "wasm",
+]
+
+[[package]]
+name = "webdriver"
+version = "0.1.0"
+dependencies = [
+ "devtools",
+ "json",
+ "net",
+ "page",
+ "time",
+ "unicode",
+ "url",
+ "web",
 ]
 
 [[package]]

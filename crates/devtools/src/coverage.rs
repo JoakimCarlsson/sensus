@@ -27,10 +27,26 @@ struct Told {
 /// What is followed for clients that ask what was used.
 #[derive(Default)]
 pub struct Coverage {
+    /// The clients that hear of new scripts.
+    debuggers: Rc<RefCell<Vec<Rc<Session>>>>,
     /// The session that enabled `CSS`.
     listener: RefCell<Option<Rc<Session>>>,
     /// The style sheets it was told of; the place of each names it.
     sheets: RefCell<Vec<Told>>,
+}
+
+/// A rule that matches an element.
+pub struct Match {
+    /// The number of the sheet.
+    pub sheet: usize,
+    /// The selectors as the source has them.
+    pub prelude: String,
+    /// The selectors.
+    pub selectors: Vec<String>,
+    /// The places of the selectors that match.
+    pub matching: Vec<usize>,
+    /// The declarations as the source has them.
+    pub body: String,
 }
 
 /// Returns the offset in UTF-16 units of an offset in bytes of a text.
@@ -178,6 +194,58 @@ impl Agent {
         Some(self.web().scope_of(window)?.document())
     }
 
+    /// Returns the rules that match an element of a window, those that win last.
+    pub fn matches_of(&self, place: u32, node: NodeRef) -> Vec<Match> {
+        self.follow_sheets(place, false);
+        let document = node.owner();
+        let environment = web::state::Live::new(self.web(), document);
+        let mut found = Vec::new();
+        let owners = web::sheets::owners_in(document);
+        for (sheet, told) in self.coverage.sheets.borrow().iter().enumerate() {
+            let is_own = |owned: &web::sheets::Owned| Rc::ptr_eq(&owned.sheet, &told.sheet);
+            let mut own = owners.iter().filter_map(|owner| web::sheets::owned(*owner));
+            if !own.any(|owned| is_own(&owned)) {
+                continue;
+            }
+            let source = told.sheet.source.borrow();
+            let text: &str = &source.text;
+            let mut used = BTreeMap::new();
+            let mut weigh = Weigh {
+                text,
+                matcher: Matcher::new(&environment),
+                elements: &[node],
+                device: self.web().device_for(self.web().global_for(document)),
+                used: &mut used,
+            };
+            weigh.rules(0, text.len());
+            let matcher = Matcher::new(&environment);
+            for (start, end) in used {
+                let Some(rule) = text[start..end].strip_suffix('}') else {
+                    continue;
+                };
+                let open = find(rule.as_bytes(), 0, b"{");
+                let prelude = rule[..open].trim();
+                let Some(list) = SelectorList::parse(prelude) else {
+                    continue;
+                };
+                let all = list.0.iter().enumerate();
+                let matching = all.filter(|(_, selector)| matcher.matches_one(selector, node));
+                let matching: Vec<_> = matching.collect();
+                let weight = matching.iter().map(|(_, own)| own.specificity.0).max();
+                let own = Match {
+                    sheet,
+                    prelude: prelude.to_owned(),
+                    selectors: list.0.iter().map(ToString::to_string).collect(),
+                    matching: matching.iter().map(|(at, _)| *at).collect(),
+                    body: rule[(open + 1).min(rule.len())..].to_owned(),
+                };
+                found.push((weight, own));
+            }
+        }
+        found.sort_by_key(|(weight, _)| *weight);
+        found.into_iter().map(|(_, own)| own).collect()
+    }
+
     /// Tells the client that follows `CSS` of the sheets of a window it does not
     /// know yet, and notes which rules of all of them are used now. `is_parsed`
     /// says that a `<style>` element that is new came with the document.
@@ -293,7 +361,7 @@ pub fn run_css(agent: &Agent, session: &Rc<Session>, command: &str, params: &Jso
                 _ => object! { "ruleUsage": usage },
             })
         }
-        _ => unknown(&format!("CSS.{command}")),
+        _ => crate::styles::run(agent, session, command, params),
     }
 }
 
@@ -305,11 +373,26 @@ fn address_of(script: &Script) -> &str {
     }
 }
 
+impl Agent {
+    /// Tells a session of no more scripts.
+    pub fn stop_debugging(&self, session: u32) {
+        let mut debuggers = self.coverage.debuggers.borrow_mut();
+        debuggers.retain(|own| own.number != session);
+        if debuggers.is_empty() {
+            self.web().tell_scripts(None);
+        }
+    }
+}
+
 /// Runs a command of the `Debugger` domain.
 pub fn run_debugger(agent: &Agent, session: &Rc<Session>, command: &str, params: &Json) -> Answer {
     match command {
         "enable" => {
-            let session = Rc::clone(session);
+            let debuggers = Rc::clone(&agent.coverage.debuggers);
+            let is_known = |own: &Rc<Session>| Rc::ptr_eq(own, session);
+            if !debuggers.borrow().iter().any(is_known) {
+                debuggers.borrow_mut().push(Rc::clone(session));
+            }
             agent
                 .web()
                 .tell_scripts(Some(Rc::new(move |script: &Script| {
@@ -324,12 +407,14 @@ pub fn run_debugger(agent: &Agent, session: &Rc<Session>, command: &str, params:
                         "hash": "",
                         "scriptLanguage": "JavaScript",
                     };
-                    session.send("Debugger.scriptParsed", parsed);
+                    for session in &*debuggers.borrow() {
+                        session.send("Debugger.scriptParsed", parsed.clone());
+                    }
                 })));
             Ok(object! { "debuggerId": "sensus" })
         }
         "disable" => {
-            agent.web().tell_scripts(None);
+            agent.stop_debugging(session.number);
             Ok(nothing())
         }
         "setSkipAllPauses" => Ok(nothing()),

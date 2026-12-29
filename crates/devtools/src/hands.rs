@@ -5,7 +5,7 @@ use crate::message::{Answer, Failure, fail, invalid, is_set, nothing, number, te
 use js::object::Obj;
 use json::{Json, object};
 use web::caret::Unit;
-use web::input::{Act, Mouse};
+use web::input::{Act, Mouse, Nib};
 use web::keys::Stroke;
 use web::touch::Finger;
 
@@ -49,6 +49,21 @@ fn held(params: &Json) -> u8 {
     params.get("modifiers").as_i64().unwrap_or(0) as u8
 }
 
+/// Returns how a pen or finger touches the screen.
+fn nib_of(params: &Json) -> Nib {
+    let read = |name: &str| params.get(name).as_f64();
+    let or_none = |name: &str| read(name).unwrap_or(0.0);
+    let radii = read("radiusX").zip(read("radiusY"));
+    Nib {
+        is_pen: params.get("pointerType").as_str() == Some("pen"),
+        size: radii.map(|(x, y)| (x * 2.0, y * 2.0)),
+        pressure: read("force"),
+        barrel: or_none("tangentialPressure"),
+        tilt: (or_none("tiltX"), or_none("tiltY")),
+        twist: or_none("twist"),
+    }
+}
+
 /// Does what a client does with the mouse.
 fn mouse(agent: &Agent, session: &Session, params: &Json) -> Answer {
     let window = window_of(agent, session)?;
@@ -74,6 +89,12 @@ fn mouse(agent: &Agent, session: &Session, params: &Json) -> Answer {
         kind => return invalid(format!("Unexpected event type '{kind}'")),
     };
     let clicks = params.get("clickCount").as_i64().unwrap_or(0);
+    let is_free = params.get("buttons").as_i64().unwrap_or(0) == 0;
+    let device = agent.web().device_for(Some(window));
+    let is_outside = x < 0.0 || y < 0.0 || x >= device.width || y >= device.height;
+    if matches!(act, Act::Move) && is_free && is_outside {
+        return Ok(nothing());
+    }
     let done = Mouse {
         act,
         x,
@@ -82,7 +103,20 @@ fn mouse(agent: &Agent, session: &Session, params: &Json) -> Answer {
         clicks: u32::try_from(clicks).unwrap_or(0),
         held: held(params),
     };
+    let hand = &agent.web().roots.hand;
+    if let Some(buttons) = params.get("buttons").as_i64() {
+        let bit = [1, 4, 2, 8, 16].get(usize::try_from(button).unwrap_or(9));
+        let bit = bit.copied().unwrap_or(0);
+        let buttons = buttons as u16;
+        hand.buttons.set(match act {
+            Act::Press => buttons & !bit,
+            Act::Release => buttons | bit,
+            Act::Move => buttons,
+        });
+    }
+    hand.nib.set(nib_of(params));
     agent.web().use_mouse(window, &done);
+    hand.nib.set(Nib::default());
     Ok(nothing())
 }
 
@@ -195,6 +229,7 @@ fn touch(agent: &Agent, session: &Session, params: &Json) -> Answer {
             id: point.get("id").as_i64().map_or(at as u32, |id| id as u32),
             x: point.get("x").as_f64().unwrap_or(0.0),
             y: point.get("y").as_f64().unwrap_or(0.0),
+            nib: nib_of(point),
         })
         .collect();
     let (web, held) = (agent.web(), held(params));
@@ -202,8 +237,8 @@ fn touch(agent: &Agent, session: &Session, params: &Json) -> Answer {
         "touchStart" => web.touch_start(window, &fingers, held),
         "touchMove" => web.touch_move(window, &fingers, held),
         kind @ ("touchEnd" | "touchCancel") => {
-            let left: Vec<u32> = fingers.iter().map(|finger| finger.id).collect();
-            web.touch_end(window, &left, held, kind == "touchCancel");
+            let lifted: Vec<u32> = fingers.iter().map(|finger| finger.id).collect();
+            web.touch_end(window, &lifted, held, kind == "touchCancel");
         }
         kind => return invalid(format!("Unexpected event type '{kind}'")),
     }
@@ -262,6 +297,7 @@ pub fn run(agent: &Agent, session: &Session, name: &str, params: &Json) -> Answe
         "synthesizeTapGesture" => {
             let window = window_of(agent, session)?;
             let finger = Finger {
+                nib: Nib::default(),
                 id: 0,
                 x: number(params, "x")?,
                 y: number(params, "y")?,

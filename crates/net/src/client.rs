@@ -1,13 +1,14 @@
 //! The thread that runs all connections.
 
 use crate::connection::{Step, Wire};
-use crate::http1::{Item, Reader, write_request};
+use crate::hsts::Hosts;
+use crate::http1::{write_request, Item, Reader};
 use crate::http2::{Http2, StreamEvent};
-use crate::sys::{Interest, Poller, Readiness, Waker, start_connect};
-use crate::{Error, Event, Proxy, ProxyKind, Request, Timing, TlsInfo};
+use crate::sys::{start_connect, Interest, Poller, Readiness, Waker};
+use crate::{Ending, Error, Event, KeyHash, Proxy, ProxyKind, Request, Timing, TlsInfo};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,22 +29,32 @@ const WAKER: u64 = u64::MAX;
 /// Receives what happens to a request, on the network thread.
 type Sink = Box<dyn FnMut(Event) + Send>;
 
+/// Whether servers are not offered HTTP/2.
+pub static HTTP1_ONLY: AtomicBool = AtomicBool::new(false);
+
 /// Settings for all requests of a client.
 #[derive(Clone, Default, Debug)]
 pub struct Config {
     /// Addresses for names; a name that starts with a dot stands for all names
     /// that end with it.
     pub hosts: Vec<(String, IpAddr)>,
+    /// The hashes of public keys whose certificates are always accepted.
+    pub keys: Arc<[KeyHash]>,
 }
 
 /// Something for the network thread to do.
 enum Command {
     /// Send a request.
     Start(Box<Job>),
+    /// Answer a request without sending it.
+    Answer(Box<Job>, Box<crate::Head>),
     /// Send bytes on an upgraded connection.
     Write(u64, Vec<u8>),
     /// Forget a request.
     Cancel(u64),
+    /// So many bytes of a body were of use, or all that will come if none are
+    /// named.
+    Took(u64, Option<usize>),
     /// Use the addresses of a host.
     Resolved(String, Vec<IpAddr>),
     /// End the thread.
@@ -80,6 +91,8 @@ impl Shared {
 pub struct Client {
     /// What the network thread sees too.
     shared: Arc<Shared>,
+    /// The hosts that asked to be reached only with encryption.
+    hosts: Arc<Mutex<Hosts>>,
 }
 
 /// A request in progress.
@@ -95,6 +108,12 @@ impl Handle {
     /// Gives the request up. Events that are on their way may still come.
     pub fn cancel(&self) {
         self.shared.send(Command::Cancel(self.id));
+    }
+
+    /// Tells that so many bytes of the body were of use, so that as many more may
+    /// come. Without a number there is no limit from now on.
+    pub fn took(&self, count: Option<usize>) {
+        self.shared.send(Command::Took(self.id, count));
     }
 
     /// Sends bytes on an upgraded connection.
@@ -138,23 +157,53 @@ impl Client {
             .stack_size(512 * 1024)
             .spawn(move || driver.run())
             .expect("a process can have one more thread");
-        Client { shared }
+        Client {
+            shared,
+            hosts: Arc::default(),
+        }
     }
 
     /// Sends a request. `sink` is called on the network thread and must not
     /// block.
-    pub fn start(&self, request: Request, sink: impl FnMut(Event) + Send + 'static) -> Handle {
+    pub fn start(
+        &self,
+        mut request: Request,
+        mut sink: impl FnMut(Event) + Send + 'static,
+    ) -> Handle {
         let id = self.shared.next.fetch_add(1, Ordering::Relaxed);
-        self.shared.send(Command::Start(Box::new(Job {
+        let known = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
+        let upgrade = known.upgrade(&request.url);
+        drop(known);
+        let key = Key::new(&request);
+        if key.login.is_some() {
+            request.headers.remove("proxy-authorization");
+        }
+        let hosts = Arc::clone(&self.hosts);
+        let asked =
+            (request.url.scheme() == "https" && !request.insecure).then(|| request.url.clone());
+        let job = Box::new(Job {
             id,
-            key: Key::new(&request),
+            key,
             request,
-            sink: Box::new(sink),
+            sink: Box::new(move |event| {
+                if let (Some(url), Event::Head(head)) = (&asked, &event) {
+                    let mut known = hosts.lock().unwrap_or_else(PoisonError::into_inner);
+                    known.note(url, head);
+                }
+                sink(event);
+            }),
             queued: Instant::now(),
             sent: None,
+            interim: None,
+            begun: None,
             answered: false,
             retried: false,
-        })));
+            ahead: 0,
+        });
+        self.shared.send(match upgrade {
+            Some(head) => Command::Answer(job, Box::new(head)),
+            None => Command::Start(job),
+        });
         Handle {
             shared: self.shared.clone(),
             id,
@@ -187,6 +236,8 @@ struct Key {
     upgrade: bool,
     /// The partition of the request.
     partition: u64,
+    /// What a tunnel is asked for with, after a proxy wanted to know.
+    login: Option<String>,
 }
 
 impl Key {
@@ -194,23 +245,28 @@ impl Key {
     fn new(request: &Request) -> Self {
         let host = request.url.hostname();
         let secure = matches!(request.url.scheme(), "https" | "wss");
-        let proxy = request
-            .proxy
-            .clone()
-            .filter(|proxy| !proxy.bypasses(host.trim_matches(['[', ']'])));
+        let bare = host.trim_matches(['[', ']']);
+        let port = request
+            .url
+            .effective_port()
+            .unwrap_or(if secure { 443 } else { 80 });
+        let proxy = request.proxy.as_ref();
+        let proxy = proxy.and_then(|proxy| proxy.choose(request.url.scheme(), bare, port));
         let mut key = Key {
             secure,
             host,
-            port: request
-                .url
-                .effective_port()
-                .unwrap_or(if secure { 443 } else { 80 }),
+            port,
             proxy,
             insecure: request.insecure,
             private: request.private,
             upgrade: request.upgrade,
             partition: request.partition,
+            login: None,
         };
+        if key.proxy.is_some() && !key.is_forwarded() {
+            let login = request.headers.get("proxy-authorization");
+            key.login = login.map(str::to_owned);
+        }
         if key.is_forwarded() {
             key.host = String::new();
             key.port = 0;
@@ -237,8 +293,9 @@ impl Key {
         }
     }
 
-    /// Returns what to do between connecting and the first request.
-    fn steps(&self) -> Vec<Step> {
+    /// Returns what to do between connecting and the first request. Certificates
+    /// with one of the keys are accepted.
+    fn steps(&self, keys: &Arc<[KeyHash]>) -> Vec<Step> {
         let mut steps = Vec::new();
         if let Some(proxy) = &self.proxy {
             if proxy.kind == ProxyKind::Https {
@@ -246,6 +303,7 @@ impl Key {
                     host: proxy.host.clone(),
                     http2: false,
                     insecure: self.insecure,
+                    keys: Arc::clone(keys),
                 });
             }
             if proxy.kind == ProxyKind::Socks5 {
@@ -253,14 +311,15 @@ impl Key {
                 steps.push(Step::SocksConnect(self.host.clone(), self.port));
             } else if !self.is_forwarded() {
                 let target = format!("{}:{}", self.host, self.port);
-                steps.push(Step::Tunnel(target, proxy.clone()));
+                steps.push(Step::Tunnel(target, proxy.clone(), self.login.clone()));
             }
         }
         if self.secure {
             steps.push(Step::Secure {
                 host: self.host.clone(),
-                http2: !self.upgrade,
+                http2: !self.upgrade && !HTTP1_ONLY.load(Ordering::Relaxed),
                 insecure: self.insecure,
+                keys: Arc::clone(keys),
             });
         }
         steps
@@ -281,13 +340,32 @@ struct Job {
     queued: Instant,
     /// When it was written.
     sent: Option<Instant>,
+    /// When the first response came that was not the last.
+    interim: Option<Instant>,
+    /// When the first bytes of the next response came.
+    begun: Option<Instant>,
     /// Whether the response began.
     answered: bool,
     /// Whether it was sent before on a connection that was closed.
     retried: bool,
+    /// How many bytes of the body came that were of no use yet.
+    ahead: usize,
 }
 
 impl Job {
+    /// Reports whether no more of the body should come for now.
+    fn is_full(&self) -> bool {
+        self.request
+            .most_ahead
+            .is_some_and(|most| self.ahead >= most)
+    }
+
+    /// Hands on an answer that has no body, in place of the one of the server.
+    fn answer(mut self, head: Box<crate::Head>) {
+        (self.sink)(Event::Head(head));
+        (self.sink)(Event::End(Ending::now(0)));
+    }
+
     /// Reports a failure.
     fn fail(mut self, error: Error) {
         (self.sink)(Event::Failed(error));
@@ -387,6 +465,11 @@ impl Connection {
         }
     }
 
+    /// Reports whether nothing should be read for now.
+    fn is_full(&self) -> bool {
+        matches!(&self.phase, Phase::One(_, Some((_, job))) if job.is_full())
+    }
+
     /// Hands an event to the job it belongs to, with all that is known about
     /// the connection.
     fn deliver(&self, id: u64, job: &mut Job, event: Event) {
@@ -406,10 +489,15 @@ impl Connection {
                         .map(|ready| (self.lookup.1, ready)),
                     secure: self.connected.filter(|_| first && self.key.secure),
                     sent: job.sent.unwrap_or(now),
-                    answered: now,
+                    interim: job.interim,
+                    answered: job.begun.unwrap_or(now),
                 });
                 job.answered = true;
                 Event::Head(head)
+            }
+            Event::Data(data) => {
+                job.ahead += data.len();
+                Event::Data(data)
             }
             other => other,
         };
@@ -606,7 +694,9 @@ impl Driver {
     fn command(&mut self, command: Command) {
         match command {
             Command::Start(job) => self.start(job),
+            Command::Answer(job, head) => job.answer(head),
             Command::Cancel(id) => self.cancel(id, None),
+            Command::Took(id, count) => self.take_more(id, count),
             Command::Write(id, bytes) => {
                 let found =
                     self.connections
@@ -644,6 +734,50 @@ impl Driver {
                 }
             }
             Command::Stop => {}
+        }
+    }
+
+    /// Lets more of a body come after so many bytes of it were of use, or all of
+    /// it.
+    fn take_more(&mut self, job_id: u64, count: Option<usize>) {
+        let relax = |job: &mut Job| {
+            let was_full = job.is_full();
+            match count {
+                Some(count) => job.ahead = job.ahead.saturating_sub(count),
+                None => job.request.most_ahead = None,
+            }
+            was_full && !job.is_full()
+        };
+        let waiting = self.groups.values_mut().flat_map(|own| &mut own.waiting);
+        if let Some(job) = waiting.into_iter().find(|job| job.id == job_id) {
+            relax(job);
+            return;
+        }
+        let mut found = None;
+        for (id, connection) in &mut self.connections {
+            match &mut connection.phase {
+                Phase::One(_, Some((_, job))) if job.id == job_id => {
+                    found = relax(job).then_some(*id);
+                    break;
+                }
+                Phase::Two(wire, http2, jobs) => {
+                    let mut own = jobs.iter_mut().filter(|(_, job)| job.id == job_id);
+                    let Some((stream, job)) = own.next() else {
+                        continue;
+                    };
+                    if relax(job) {
+                        let mut out = Vec::new();
+                        http2.hold(&mut out, *stream, false);
+                        wire.send(&out);
+                        found = Some(*id);
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(id) = found {
+            self.settle(id, None);
         }
     }
 
@@ -885,7 +1019,7 @@ impl Driver {
             match socket.take_error() {
                 Ok(None) => {
                     connection.connected = Some(Instant::now());
-                    let wire = Wire::new(socket, connection.key.steps());
+                    let wire = Wire::new(socket, connection.key.steps(&self.config.keys));
                     connection.phase = Phase::Preparing(wire);
                     connection.deadline = Instant::now() + CONNECT_TIMEOUT;
                 }
@@ -908,7 +1042,8 @@ impl Driver {
                     Ok(true) => {
                         let ended = wire.ended;
                         self.process(id);
-                        if ended {
+                        let is_full = self.connections.get(&id).is_some_and(Connection::is_full);
+                        if ended || is_full {
                             break;
                         }
                     }
@@ -950,6 +1085,7 @@ impl Driver {
             return;
         };
         let interest = connection.interest;
+        let is_full = connection.is_full();
         let Some(wire) = connection.wire() else {
             return;
         };
@@ -958,16 +1094,36 @@ impl Driver {
         }
         let ended = wire.ended;
         let wanted = Interest {
-            read: true,
+            read: !is_full,
             write: wire.is_blocked(),
         };
         if wanted != interest {
             let _ = self.poller.change(&wire.socket, id, wanted);
             connection.interest = wanted;
         }
+        if ended && self.close_head(id) {
+            self.process(id);
+        }
         if ended {
             self.lose(id, Error::Reset);
         }
+    }
+
+    /// Ends the headers of a response whose server closed the connection
+    /// after a whole line of them. Returns whether there were such.
+    fn close_head(&mut self, id: u64) -> bool {
+        let Some(connection) = self.connections.get_mut(&id) else {
+            return false;
+        };
+        let Phase::One(wire, Some((reader, _))) = &mut connection.phase else {
+            return false;
+        };
+        let input = &mut wire.input;
+        let is_cut = reader.awaits_head() && input.starts_with(b"HTTP/") && input.ends_with(b"\n");
+        if is_cut {
+            input.extend_from_slice(b"\r\n");
+        }
+        is_cut
     }
 
     /// Lets requests use a connection whose preparations are done.
@@ -1046,11 +1202,18 @@ impl Driver {
                 let input = std::mem::take(&mut wire.input);
                 let mut at = 0;
                 while let Some((reader, job)) = current {
+                    if reader.awaits_head() && at < input.len() {
+                        job.begun.get_or_insert_with(Instant::now);
+                    }
                     match reader.next(&input[at..]) {
                         Ok((used, item)) => {
                             at += used;
                             match item {
                                 None => break,
+                                Some(Item::Interim) => {
+                                    let begun = job.begun.take();
+                                    job.interim = job.interim.or(begun);
+                                }
                                 Some(Item::Data(data)) => {
                                     connection.deliver(id, job, Event::Data(data.to_vec()));
                                 }
@@ -1063,7 +1226,8 @@ impl Driver {
                                 }
                                 Some(Item::End) => {
                                     let reusable = reader.reusable && !job.request.upgrade;
-                                    connection.deliver(id, job, Event::End(reader.framing));
+                                    let ending = Ending::now(reader.framing);
+                                    connection.deliver(id, job, Event::End(ending));
                                     *current = None;
                                     free = reusable && at == input.len();
                                     if !free {
@@ -1097,9 +1261,15 @@ impl Driver {
                 wire.send(&out);
                 for (stream, event) in events {
                     let event = match event {
+                        StreamEvent::Interim => {
+                            if let Some(job) = jobs.get_mut(&stream) {
+                                job.interim.get_or_insert_with(Instant::now);
+                            }
+                            continue;
+                        }
                         StreamEvent::Head(head) => Event::Head(head),
                         StreamEvent::Data(data) => Event::Data(data),
-                        StreamEvent::End => Event::End(0),
+                        StreamEvent::End => Event::End(Ending::now(0)),
                         StreamEvent::Failed(error, unhandled) => {
                             if let Some(mut job) = jobs.remove(&stream) {
                                 if unhandled && !job.retried {
@@ -1116,6 +1286,9 @@ impl Driver {
                     let ends = matches!(event, Event::End(_));
                     if let Some(job) = jobs.get_mut(&stream) {
                         connection.deliver(id, job, event);
+                        if job.is_full() {
+                            http2.hold(&mut out, stream, true);
+                        }
                     }
                     if ends {
                         jobs.remove(&stream);
@@ -1178,7 +1351,7 @@ impl Driver {
         match std::mem::replace(&mut connection.phase, Phase::Gone) {
             Phase::One(_, Some((reader, mut job))) => match reader.finish() {
                 _ if !matches!(error, Error::Reset) => give_up(job, error),
-                Ok(()) => (job.sink)(Event::End(reader.framing)),
+                Ok(()) => (job.sink)(Event::End(Ending::now(reader.framing))),
                 Err(reason) => give_up(job, reason),
             },
             Phase::Two(_, _, jobs) => {
@@ -1186,7 +1359,7 @@ impl Driver {
                     give_up(job, error.clone());
                 }
             }
-            Phase::Raw(_, mut job) => (job.sink)(Event::End(0)),
+            Phase::Raw(_, mut job) => (job.sink)(Event::End(Ending::now(0))),
             _ => {}
         }
         for job in again {
@@ -1201,6 +1374,10 @@ impl Driver {
         let Some(connection) = self.remove(id) else {
             return;
         };
+        let challenge = match connection.phase {
+            Phase::Preparing(wire) => wire.challenge,
+            _ => None,
+        };
         let Some(group) = self.groups.get_mut(&connection.key) else {
             return;
         };
@@ -1211,7 +1388,10 @@ impl Driver {
         });
         if !others {
             for job in std::mem::take(&mut group.waiting) {
-                job.fail(error.clone());
+                match &challenge {
+                    Some(head) => job.answer(head.clone()),
+                    None => job.fail(error.clone()),
+                }
             }
         }
         self.serve(&connection.key);

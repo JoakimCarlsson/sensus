@@ -2,7 +2,7 @@
 //! that was thrown last.
 
 use super::stack::Stack;
-use super::{Load, Realm};
+use super::{ErrorKind, Load, Place, Realm};
 use crate::builtins::promise::Job;
 use crate::builtins::regexp::LastMatch;
 use crate::object::Obj;
@@ -94,12 +94,28 @@ keys! {
     async_dispose = "Symbol.asyncDispose",
 }
 
+/// An error that the engine or the platform made itself.
+#[derive(Clone, Copy)]
+pub struct Failure {
+    /// The error.
+    pub error: Obj,
+    /// Its kind, unless it is one of the platform.
+    pub kind: Option<ErrorKind>,
+    /// How many functions ran.
+    pub(super) depth: usize,
+}
+
 /// Values the engine holds on to while programs run.
 pub struct State {
     /// Keys the engine uses itself.
     pub keys: Keys,
     /// What was thrown and not handled yet.
     pub exception: Cell<Value>,
+    /// The last thing that is no error a function threw and did not handle, with
+    /// the place.
+    pub(crate) origin: Cell<Option<(Value, Place)>>,
+    /// The last error that no program made.
+    pub(super) failure: Cell<Option<Failure>>,
     /// The realm of the running function.
     pub realm: Cell<Option<Gc<Realm>>>,
     /// The registers of running functions.
@@ -108,7 +124,7 @@ pub struct State {
     pub jobs: RefCell<VecDeque<Job>>,
     /// Promises rejected before anybody looked at their error. The host decides
     /// what to do with those still not handled after the jobs ran.
-    pub rejections: RefCell<Vec<Obj>>,
+    pub rejections: RefCell<Vec<(Obj, Gc<Realm>)>>,
     /// Errors of jobs that nothing else reports.
     pub errors: RefCell<Vec<Value>>,
     /// The symbols made by `Symbol.for`.
@@ -135,10 +151,18 @@ unsafe impl Trace for State {
     fn trace(&self, marker: &mut Marker) {
         self.keys.trace(marker);
         self.exception.trace(marker);
+        if let Some((value, place)) = self.origin.get() {
+            value.trace(marker);
+            place.trace(marker);
+        }
+        self.failure.get().map(|own| own.error).trace(marker);
         self.realm.trace(marker);
         self.stack.trace(marker);
         self.jobs.borrow().iter().for_each(|job| job.trace(marker));
-        self.rejections.borrow().trace(marker);
+        for (promise, realm) in self.rejections.borrow().iter() {
+            promise.trace(marker);
+            realm.trace(marker);
+        }
         self.errors.borrow().trace(marker);
         for (key, symbol) in &*self.symbols.borrow() {
             key.trace(marker);

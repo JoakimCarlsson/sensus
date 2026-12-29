@@ -1,13 +1,17 @@
 //! Workers: programs without a document that run in threads of their own.
 
+use crate::audio::worklet;
 use crate::bind::{Class, NEW, call};
 use crate::clone::{Message, given_in};
 use crate::event;
+use crate::fetching::Response;
 use crate::fetching::{Credentials, Mode, Outcome, Request};
 use crate::idl::Interface;
+use crate::isolation::Embedding;
 use crate::object::data;
 use crate::origin::Origin;
 use crate::port::{self, End};
+use crate::resource::Record;
 use crate::service::registry::{Seen, Shown, Version, open};
 use crate::service::scope as service;
 use crate::shared::{Mailbox, Note, Shared, SharedWorker, lock};
@@ -36,6 +40,8 @@ pub struct Start {
     credentials: Credentials,
     /// The first port that is connected to it, unless it is a service worker.
     port: Option<End>,
+    /// What the content security policy it inherits says about trusted types.
+    policies: Vec<crate::trusted::Policy>,
     /// Its mailbox.
     mailbox: Arc<Mailbox>,
     /// The mailbox of the engine that made it and its number there.
@@ -52,13 +58,83 @@ pub struct Start {
     is_secure: bool,
     /// Whether its maker can share memory.
     is_isolated: bool,
+    /// What its maker's document demands of what it embeds.
+    embedding: Embedding,
     /// The number service workers know its maker by.
     client: u32,
     /// What it is as a service worker, with its registration.
     service: Option<(Arc<Version>, Shown)>,
+    /// A program that runs before the script.
+    prelude: String,
+    /// What it starts with as a worklet for sound.
+    audio: Option<worklet::Seed>,
 }
 
 impl Start {
+    /// Makes what the service worker of an extension starts with. `shared` is
+    /// what the workers of its pages share, and `prelude` runs before the
+    /// script.
+    pub fn extension(url: Url, is_module: bool, shared: Arc<Shared>, prelude: String) -> Start {
+        let (version, shown) = Version::detached(url.clone(), is_module);
+        Start {
+            origin: Origin::of(&url).unwrap_or_default(),
+            referrer: url.clone(),
+            url,
+            name: String::new(),
+            is_module,
+            is_shared: false,
+            credentials: Credentials::SameOrigin,
+            port: None,
+            mailbox: Arc::clone(&version.mailbox),
+            parent: (Arc::default(), 0),
+            shared,
+            policy: String::new(),
+            is_secure: true,
+            is_isolated: false,
+            client: 0,
+            service: Some((version, shown)),
+            policies: Vec::new(),
+            embedding: Embedding::Open,
+            prelude,
+            audio: None,
+        }
+    }
+
+    /// Makes what a worklet for sound of the current program starts with. It has
+    /// no script of its own.
+    pub fn audio(web: &Web, mailbox: Arc<Mailbox>, seed: worklet::Seed) -> Start {
+        let scope = web.scope();
+        let info = crate::document::info(scope.document());
+        let referrer = web.referrer_url(scope.document());
+        Start {
+            url: referrer.clone(),
+            name: String::new(),
+            is_module: true,
+            is_shared: false,
+            credentials: Credentials::SameOrigin,
+            port: None,
+            policies: Vec::new(),
+            mailbox,
+            parent: (Arc::clone(&web.mailbox), 0),
+            shared: Arc::clone(&web.shared),
+            origin: scope.origin.borrow().clone(),
+            referrer,
+            policy: info.map_or_else(String::new, |info| info.policy.borrow().clone()),
+            is_secure: scope.is_secure.get(),
+            is_isolated: scope.is_isolated.get(),
+            embedding: web.embedding_of(scope.global()),
+            client: scope.visitor.get(),
+            service: None,
+            prelude: String::new(),
+            audio: Some(seed),
+        }
+    }
+
+    /// Reports whether it is a worklet for sound, which tools do not see.
+    pub fn is_worklet(&self) -> bool {
+        self.audio.is_some()
+    }
+
     /// Returns the address of the script.
     pub fn url(&self) -> &Url {
         &self.url
@@ -102,6 +178,8 @@ pub struct Scope {
     parent: (Arc<Mailbox>, u32),
     /// What only service workers have.
     pub service: Option<service::Own>,
+    /// What only worklets for sound have.
+    pub audio: Option<worklet::Own>,
 }
 
 unsafe impl Trace for Scope {
@@ -109,6 +187,9 @@ unsafe impl Trace for Scope {
         self.port.trace(marker);
         if let Some(service) = &self.service {
             service.trace(marker);
+        }
+        if let Some(audio) = &self.audio {
+            audio.trace(marker);
         }
     }
 }
@@ -164,7 +245,13 @@ fn read_options(web: &Web, options: Value) -> (String, bool, Credentials) {
 
 /// Makes a `Worker` or `SharedWorker`.
 fn construct(web: &Web, proto: Obj, args: &[Value], is_shared: bool) -> Result {
-    let text = web.string(args[0]);
+    let sink = if is_shared {
+        "SharedWorker constructor"
+    } else {
+        "Worker constructor"
+    };
+    let given = web.compliant(args[0], crate::trusted::Trust::ScriptUrl, sink)?;
+    let text = web.string(given);
     let document = web.document();
     let Some(url) = web.resolve_url(document, &text) else {
         let message = format!("The script address '{text}' is not valid.");
@@ -234,7 +321,22 @@ fn construct(web: &Web, proto: Obj, args: &[Value], is_shared: bool) -> Result {
         port::redirect(port, object);
         port::start(web, port);
     }
+    let wanted = crate::csp::Use::Load {
+        destination: if is_shared { "sharedworker" } else { "worker" },
+        url: &url,
+        nonce: "",
+        is_parsed: false,
+    };
+    if !web.allows(document, None, wanted) {
+        failed(web, number);
+        return Ok(object.into());
+    }
     let info = crate::document::info(document);
+    let policies = if ["data", "blob"].contains(&url.scheme()) {
+        web.scope().trusted.policies.borrow().clone()
+    } else {
+        Vec::new()
+    };
     web.client.spawn(Start {
         url,
         name,
@@ -242,6 +344,7 @@ fn construct(web: &Web, proto: Obj, args: &[Value], is_shared: bool) -> Result {
         is_shared,
         credentials,
         port: Some(far),
+        policies,
         mailbox,
         parent: (Arc::clone(&web.mailbox), number),
         shared: Arc::clone(&web.shared),
@@ -250,8 +353,11 @@ fn construct(web: &Web, proto: Obj, args: &[Value], is_shared: bool) -> Result {
         policy: info.map_or_else(String::new, |info| info.policy.borrow().clone()),
         is_secure: scope.is_secure.get(),
         is_isolated: scope.is_isolated.get(),
+        embedding: web.embedding_of(web.realm().global),
         client: scope.visitor.get(),
         service: None,
+        audio: None,
+        prelude: String::new(),
     });
     Ok(object.into())
 }
@@ -268,6 +374,7 @@ pub fn spawn_service(web: &Web, version: Arc<Version>, shown: Shown) {
         is_shared: false,
         credentials: Credentials::SameOrigin,
         port: None,
+        policies: Vec::new(),
         mailbox: Arc::clone(&version.mailbox),
         parent: (Arc::clone(&web.mailbox), 0),
         shared: Arc::clone(&web.shared),
@@ -276,8 +383,11 @@ pub fn spawn_service(web: &Web, version: Arc<Version>, shown: Shown) {
         policy: info.map_or_else(String::new, |info| info.policy.borrow().clone()),
         is_secure: true,
         is_isolated: false,
+        embedding: Embedding::Open,
         client: 0,
         service: Some((version, shown)),
+        audio: None,
+        prelude: String::new(),
     });
 }
 
@@ -310,6 +420,14 @@ pub fn failed(web: &Web, number: u32) {
     });
 }
 
+/// Tells programs what is known about the request for the script of a worker.
+pub fn asked(web: &Web, number: u32, record: Box<Record>) {
+    let object = web.roots.workers.borrow().get(&number).copied();
+    if let Some(object) = object {
+        web.note_record(worker(&object).global, record);
+    }
+}
+
 /// Does something with a worker object in a task.
 fn tell(web: &Web, number: u32, work: impl FnOnce(&Web, Obj) + 'static) {
     let object = web.roots.workers.borrow().get(&number).copied();
@@ -340,16 +458,16 @@ pub fn thrown(web: &Web, number: u32, failure: Failure) {
     });
 }
 
-/// Forgets a worker that ended.
+/// Forgets a worker that ended, once what it said before was heard.
 pub fn ended(web: &Web, number: u32) {
-    let object = web.roots.workers.borrow_mut().remove(&number);
-    if let Some(object) = object {
+    tell(web, number, move |web, object| {
+        web.roots.workers.borrow_mut().remove(&number);
         port::close(web, worker(&object).port);
-    }
+    });
 }
 
 /// Reports whether a response is a script that may run in a worker.
-fn is_script(response: &crate::fetching::Response) -> bool {
+pub(crate) fn is_script(response: &crate::fetching::Response) -> bool {
     let is_remote = ["http", "https"].contains(&response.url.scheme());
     let is_script = response.mime().is_some_and(|mime| mime.is_script());
     response.is_ok() && (is_script || !is_remote)
@@ -370,6 +488,8 @@ impl Web {
         web.can_block.set(!start.is_shared && !is_service);
         let interface = Interface::named(if is_service {
             "ServiceWorkerGlobalScope"
+        } else if start.audio.is_some() {
+            "AudioWorkletGlobalScope"
         } else if start.is_shared {
             "SharedWorkerGlobalScope"
         } else {
@@ -379,6 +499,10 @@ impl Web {
             web.roots.services.note(&shown);
             service::Own::new(version)
         });
+        let is_worklet = start.audio.is_some();
+        let audio = start
+            .audio
+            .map(|seed| worklet::Own::new(seed, &web.mailbox));
         let own = Scope {
             name: start.name,
             is_module: start.is_module,
@@ -390,6 +514,7 @@ impl Web {
             is_closing: Cell::new(false),
             parent: start.parent,
             service,
+            audio,
         };
         let global = web.new_scope(interface, None, Some(own));
         let scope = web.scope_of(global).expect("just made");
@@ -399,12 +524,19 @@ impl Web {
             start.origin.clone()
         };
         *scope.origin.borrow_mut() = origin;
+        *scope.trusted.policies.borrow_mut() = start.policies;
         scope.is_secure.set(start.is_secure);
         scope.is_isolated.set(start.is_isolated);
+        scope.embedding.set(Some(start.embedding));
         let document = web.new_document(dom::Mode::Html, start.url.clone(), "text/html");
         let info = crate::document::info(document).expect("just made");
         info.global.set(Some(global));
         scope.set_document(document);
+        if !start.prelude.is_empty() {
+            web.enter(scope.realm(), || {
+                web.run_script(start.prelude.as_bytes(), "")
+            });
+        }
         let own = scope.worker();
         if let Some(end) = start.port {
             if start.is_shared {
@@ -414,6 +546,10 @@ impl Web {
                 port::redirect(port, global);
                 own.port.set(Some(port));
             }
+        }
+        if is_worklet {
+            scope.visitor.set(start.client);
+            return web;
         }
         let (destination, kind) = match (is_service, start.is_shared) {
             (true, _) => ("serviceworker", ""),
@@ -449,6 +585,7 @@ impl Web {
             request.credentials = Credentials::SameOrigin;
         }
         request.client = start.client;
+        request.embedding = start.embedding;
         if is_service {
             service::dress(&mut request);
         }
@@ -460,6 +597,8 @@ impl Web {
     pub fn begin_worker(&self) {
         let first = self.scope().worker().first.take();
         if let Some(request) = first {
+            let is_told = request.destination == "worker";
+            let request = request.made_by(if is_told { "other" } else { "" });
             self.fetch(request, Vec::new(), |web, _, outcome| {
                 web.run_worker(outcome);
             });
@@ -471,9 +610,29 @@ impl Web {
         self.scope().worker().is_ready.get()
     }
 
+    /// Reports whether the script of a worker is on its way.
+    pub fn is_worker_loading(&self) -> bool {
+        let own = self.scope().worker();
+        own.first.borrow().is_none() && !own.is_ready.get()
+    }
+
     /// Ends a worker soon.
     pub fn stop_worker(&self) {
         self.mailbox.stop();
+    }
+
+    /// Notes what a worker's script demands of what it embeds, which one from
+    /// a blob or data address takes from its owner. Reports whether that is
+    /// enough for the owner of a dedicated worker.
+    fn takes_policy_of(&self, response: &Response) -> bool {
+        let scope = self.scope();
+        if !matches!(response.url.scheme(), "http" | "https") || !scope.is_secure.get() {
+            return true;
+        }
+        let owners = scope.embedding.replace(Some(Embedding::of(response)));
+        scope.worker().is_shared
+            || owners.unwrap_or_default() == Embedding::Open
+            || Embedding::of(response) != Embedding::Open
     }
 
     /// Runs the script of a worker.
@@ -486,11 +645,22 @@ impl Web {
             }
         } else {
             match outcome {
-                Ok(response) if is_script(&response) => response,
+                Ok(mut response) if is_script(&response) => {
+                    if let Some(record) = response.record.take() {
+                        let parent = &self.scope().worker().parent;
+                        parent.0.put(Note::Asked(parent.1, record));
+                    }
+                    response
+                }
                 _ => return self.fail_worker(),
             }
         };
         let scope = self.scope();
+        if !is_service && !self.takes_policy_of(&response) {
+            return self.fail_worker();
+        }
+        let declared = crate::trusted::from_headers(&response);
+        scope.trusted.policies.borrow_mut().extend(declared);
         let name = response.url.to_string();
         if let Some(info) = crate::document::info(scope.document()) {
             if let Some(policy) = response.header("referrer-policy") {
@@ -697,7 +867,9 @@ fn import_scripts(web: &Web, _: Obj, args: &[Value]) -> Result {
     let document = web.document();
     let mut urls = Vec::with_capacity(args.len());
     for text in args {
-        let text = web.string(*text);
+        let sink = "WorkerGlobalScope importScripts";
+        let given = web.compliant(*text, crate::trusted::Trust::ScriptUrl, sink)?;
+        let text = web.string(given);
         let Some(url) = web.resolve_url(document, &text) else {
             let message = format!("The URL '{text}' is invalid.");
             return Err(web.fail_dom("SyntaxError", &message));
@@ -714,7 +886,7 @@ fn import_scripts(web: &Web, _: Obj, args: &[Value]) -> Result {
             Ok(Some(known)) => known,
             Ok(None) => {
                 let request = web.request(document, url.clone(), "script");
-                match web.fetch_now(request) {
+                match web.fetch_now(request.made_by("other")) {
                     Ok(response) if is_script(&response) => response,
                     _ => return Err(fail()),
                 }

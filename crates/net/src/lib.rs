@@ -8,6 +8,7 @@ mod cookie;
 mod date;
 mod headers;
 mod hpack;
+mod hsts;
 mod http1;
 mod http2;
 mod proxy;
@@ -15,14 +16,15 @@ mod sys;
 mod tls;
 pub mod websocket;
 
+pub use client::HTTP1_ONLY;
 pub use client::{Client, Config, Handle};
 pub use coding::{ACCEPT_ENCODING, decode_body};
-pub use cookie::{Cookie, Jar, SameSite, SiteContext};
+pub use cookie::{Cookie, Jar, Partition, SameSite, SiteContext};
 pub use date::{format_date, parse_date};
 pub use headers::Headers;
 pub use proxy::{Proxy, ProxyKind};
 pub use sys::{Interest, Poller, Readiness, Waker};
-pub use tls::TlsInfo;
+pub use tls::{KeyHash, TlsInfo};
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -56,6 +58,9 @@ pub struct Request {
     pub urgency: u8,
     /// When to give up.
     pub deadline: Option<Instant>,
+    /// How many bytes of the body may come before [`Handle::took`] tells that
+    /// they were of use, or nothing if there is no such limit.
+    pub most_ahead: Option<usize>,
 }
 
 impl Request {
@@ -73,6 +78,7 @@ impl Request {
             partition: 0,
             urgency: 0,
             deadline: None,
+            most_ahead: None,
         }
     }
 }
@@ -101,8 +107,29 @@ pub struct Timing {
     pub secure: Option<Instant>,
     /// The request was written.
     pub sent: Instant,
+    /// The first response came that was not the last, such as early hints.
+    pub interim: Option<Instant>,
     /// The first byte of the response came.
     pub answered: Instant,
+}
+
+/// The end of a response.
+#[derive(Clone, Copy, Debug)]
+pub struct Ending {
+    /// How many bytes came besides the content and the headers.
+    pub framing: usize,
+    /// When it came.
+    pub at: Instant,
+}
+
+impl Ending {
+    /// Makes one that comes now.
+    pub fn now(framing: usize) -> Ending {
+        Ending {
+            framing,
+            at: Instant::now(),
+        }
+    }
 }
 
 /// The start of a response.
@@ -135,9 +162,8 @@ pub enum Event {
     Head(Box<Head>),
     /// A part of the body came, as it was sent.
     Data(Vec<u8>),
-    /// The response is complete. Tells how many bytes came besides the
-    /// content and the headers.
-    End(usize),
+    /// The response is complete.
+    End(Ending),
     /// The request failed; nothing follows.
     Failed(Error),
 }
@@ -187,6 +213,9 @@ impl Error {
                 "net::ERR_CERT_COMMON_NAME_INVALID"
             }
             Error::Certificate(_) => "net::ERR_CERT_AUTHORITY_INVALID",
+            Error::Proxy(text) if text.starts_with("SOCKS5 error") => {
+                "net::ERR_SOCKS_CONNECTION_FAILED"
+            }
             Error::Proxy(_) => "net::ERR_TUNNEL_CONNECTION_FAILED",
             Error::Protocol(_) => "net::ERR_INVALID_HTTP_RESPONSE",
             Error::Empty => "net::ERR_EMPTY_RESPONSE",

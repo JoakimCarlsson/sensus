@@ -793,9 +793,9 @@ impl<'a> Engine<'a> {
             return range;
         }
         match &own.kind {
-            Kind::Replaced(natural) | Kind::Shapes(natural) => {
-                let axes = self.axes(id);
-                Range::just(axes.size(self.natural_size(natural)).inline)
+            Kind::Replaced(_) | Kind::Shapes(_) => {
+                let natural = own.natural().unwrap_or_default();
+                Range::just(self.axes(id).size(self.natural_size(&natural)).inline)
             }
             Kind::Flex => self.flex_range(id),
             Kind::Grid => self.grid_range(id),
@@ -1035,9 +1035,11 @@ impl<'a> Engine<'a> {
             return Logical::new(limit_inline(size.inline), limit_block(size.block));
         }
         if !has_natural.0 && !has_natural.1 {
-            if !room.is_endless() && !space.is_tight {
-                size.inline = room;
-            }
+            size.inline = if room.is_endless() {
+                frame.inline()
+            } else {
+                room
+            };
             size.block = self
                 .from_inline(id, frame, size.inline)
                 .unwrap_or(size.block);
@@ -1182,7 +1184,17 @@ impl<'a> Engine<'a> {
         let axes = self.axes(id);
         let frame = self.frame(id, space.base);
         let size = self.replaced_size(id, space, &frame);
-        let builder = Builder::new(id, axes, frame);
+        let mut builder = Builder::new(id, axes, frame);
+        let content = size.inline - frame.inline();
+        let content = Logical::new(content.or_zero(), (size.block - frame.block()).or_zero());
+        for child in &self.tree[id].children {
+            let around = Logical::new(Some(content.inline), Some(content.block));
+            let mut space = self.space_in(*child, axes, around);
+            space.is_definite = true;
+            let fragment = self.layout(*child, &space);
+            let at = Logical::new(frame.left(), frame.start());
+            builder.add(at, fragment);
+        }
         let mut fragment = self.finish(builder, size, space);
         let picture = self.picture_place(id, &fragment);
         if picture != fragment.content_box() {
@@ -1206,10 +1218,14 @@ impl<'a> Engine<'a> {
                 (height * ratio, height)
             }
         };
-        let own = (
-            natural.width.unwrap_or(width),
-            natural.height.unwrap_or(height),
-        );
+        let own = match (natural.width, natural.height, ratio) {
+            (Some(width), None, Some(ratio)) => (width, width / ratio),
+            (None, Some(height), Some(ratio)) => (height * ratio, height),
+            (None, None, Some(ratio)) => scaled(ratio, false),
+            (own_width, own_height, _) => {
+                (own_width.unwrap_or(width), own_height.unwrap_or(height))
+            }
+        };
         let size = match (fit, ratio) {
             (Word::CONTAIN, Some(ratio)) => scaled(ratio, false),
             (Word::COVER, Some(ratio)) => scaled(ratio, true),
@@ -1220,9 +1236,6 @@ impl<'a> Engine<'a> {
             }
             _ => (width, height),
         };
-        if size == (width, height) {
-            return content;
-        }
         let position = style.get(Property::OBJECT_POSITION).items();
         let place = |at: usize, room: f64| {
             let value = position.get(at).and_then(|value| value.resolve(room));

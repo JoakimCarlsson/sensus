@@ -281,7 +281,7 @@ impl Book {
         for item in style.get(Property::FONT_FAMILY).items() {
             let name = match item {
                 Value::Word(word) => word.name().to_owned(),
-                Value::Name(name) => name.as_str().to_lowercase(),
+                Value::Name(name) | Value::Phrase(name) => name.as_str().to_lowercase(),
                 Value::Text(name) => name.to_lowercase(),
                 _ => continue,
             };

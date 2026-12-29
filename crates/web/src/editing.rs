@@ -776,6 +776,7 @@ pub fn run_command(web: &Web, document: NodeRef, name: &str, value: &str) -> boo
     match name.as_str() {
         "selectall" => web.select_all(document),
         "unselect" => web.deselect(document),
+        "copy" | "cut" if !web.is_activated() => return false,
         "copy" => return web.copy(document, false),
         "cut" => return web.copy(document, true),
         "paste" => return web.paste(document),

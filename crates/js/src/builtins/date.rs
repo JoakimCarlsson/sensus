@@ -105,6 +105,20 @@ fn year_text(year: f64) -> String {
 }
 
 impl Vm {
+    /// Returns the name of the local time at a second, in the language of the
+    /// browser.
+    fn zone_name(&self, second: i64) -> String {
+        let mut known = self.zone_name.borrow_mut();
+        if !(known.0..known.1).contains(&second) {
+            let zone = self.zone.borrow();
+            let span = zone.at(second);
+            let tag = ::locale::Tag::parse(&self.language.borrow()).unwrap_or_default();
+            let name = ::locale::dates::zone_name(&tag, &zone, second);
+            *known = (span.start, span.end, name);
+        }
+        known.2.clone()
+    }
+
     /// Returns the current time in milliseconds since 1970.
     pub fn now(&self) -> f64 {
         time::clock::date().as_millis() as f64
@@ -144,14 +158,19 @@ impl Vm {
         local - f64::from(self.zone.borrow().offset_for(second)) * 1000.0
     }
 
-    /// Changes the local time zone. Returns `false` if there is none with the
-    /// name.
+    /// Changes the local time zone, to the one of the machine for an empty name.
+    /// Returns `false` if there is none with the name.
     pub fn set_zone(&self, name: &str) -> bool {
-        let Some(zone) = time::Zone::find(name) else {
+        let found = match name {
+            "" => Some(time::Zone::local()),
+            name => time::Zone::find(name).or_else(|| time::Zone::shifted(name)),
+        };
+        let Some(zone) = found else {
             return false;
         };
         *self.zone.borrow_mut() = zone;
         self.zone_span.set((0, 0, 0.0));
+        self.zone_name.take();
         true
     }
 
@@ -159,6 +178,12 @@ impl Vm {
     pub fn date_of(value: Value) -> Option<f64> {
         let object = value.as_object()?;
         object.data::<DateData>().map(|data| data.0.get())
+    }
+
+    /// Returns a date as `toISOString` writes it.
+    pub fn iso_of(object: Obj) -> Option<String> {
+        let time = Vm::date_of(object.into())?;
+        time.is_finite().then(|| iso_text(time))
     }
 
     /// Returns the time of the date a method was called on.
@@ -192,8 +217,7 @@ impl Vm {
         let offset = (self.local_offset(time) / 60_000.0) as i64;
         let sign = if offset < 0 { '-' } else { '+' };
         let (hours, minutes) = (offset.abs() / 60, offset.abs() % 60);
-        let zone = self.zone.borrow();
-        let name = zone.at((time / 1000.0).floor() as i64).name;
+        let name = self.zone_name((time / 1000.0).floor() as i64);
         format!("{hour:02}:{minute:02}:{second:02} GMT{sign}{hours:02}{minutes:02} ({name})")
     }
 
@@ -217,6 +241,16 @@ impl Vm {
             parts[0] = 1900.0 + year;
         }
         Ok(parts)
+    }
+
+    /// Returns the local time of a date text as `MM/DD/YYYY hh:mm:ss`. Text
+    /// that is no date stands for the current time.
+    pub fn stamp(&self, text: &str) -> String {
+        let time = self.parse_date(text);
+        let time = if time.is_nan() { self.now() } else { time };
+        let [year, month, day, hour, minute, second, _] = split(self.to_local(time));
+        let month = month as u32 + 1;
+        format!("{month:02}/{day:02}/{year:04} {hour:02}:{minute:02}:{second:02}")
     }
 
     /// Returns the time text stands for, or not a number.

@@ -131,8 +131,22 @@ fn record(object: &Obj) -> &RecordData {
 }
 
 impl Web {
+    /// Lets go of the observers whose functions belong to global objects that
+    /// are gone, which nothing would tell them in anymore.
+    pub fn drop_observers(&self, gone: &[Obj]) {
+        self.roots.observers.borrow_mut().retain(|object| {
+            let callback = observer(object).callback.as_object();
+            callback
+                .and_then(|callback| self.realm_of(callback).ok())
+                .is_none_or(|realm| !gone.contains(&realm.global))
+        });
+    }
+
     /// Tells observers about a change.
     pub fn record(&self, target: NodeRef, change: Change) {
+        if !matches!(change, Change::Attribute { .. }) {
+            self.tell(|watcher| watcher.tree_changed(self, target, &change));
+        }
         let observers = self.roots.observers.borrow().len();
         for at in 0..observers {
             let object = self.roots.observers.borrow()[at];

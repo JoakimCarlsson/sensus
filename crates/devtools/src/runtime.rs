@@ -1,6 +1,7 @@
 //! Running programs of clients: the `Runtime` domain.
 
 use crate::agent::{Agent, Awaited, Command, Context, Logged, Session, Topic};
+use crate::deep::{self, Maker};
 use crate::message::{self, Answer, Failure, fail, invalid, is_set, nothing, text, unknown};
 use crate::remote::{self, Look};
 use gc::Gc;
@@ -29,19 +30,23 @@ pub fn run(
     let params = &command.params;
     let answer = match name {
         "enable" => {
+            session.copies.set(is_set(params, "copies"));
             if session.follow(Topic::Runtime, true) {
-                let top = session.place;
+                let root = session.place;
                 for context in &*agent.kept.contexts.borrow() {
-                    if agent.top_of(context.place) == top {
+                    if agent.root_of(context.place) == root {
                         let shown = describe_context(agent, context);
                         session.send("Runtime.executionContextCreated", shown);
                     }
                 }
                 let logs = agent.kept.logs.borrow();
-                for logged in logs.iter().filter(|one| agent.top_of(one.place) == top) {
+                for logged in logs.iter().filter(|one| agent.root_of(one.place) == root) {
                     let shown = agent.show_logged(session, logged);
                     session.send("Runtime.consoleAPICalled", shown);
                 }
+            }
+            if agent.owner.is_some() && !session.is_shadow && agent.web().is_worker_ready() {
+                session.send("Inspector.workerScriptLoaded", nothing());
             }
             Ok(nothing())
         }
@@ -53,9 +58,14 @@ pub fn run(
         "callFunctionOn" => return call_function(agent, session, command).transpose(),
         "awaitPromise" => return await_promise(agent, session, command).transpose(),
         "getProperties" => get_properties(agent, session, params),
-        "releaseObject" => text(params, "objectId").map(|id| {
-            agent.handles.release(id);
-            nothing()
+        "releaseObject" => text(params, "objectId").and_then(|id| {
+            let is_named =
+                !params.get("world").is_null() || !params.get("uniqueContextId").is_null();
+            let held = agent.handles.find(id).map(|(_, context)| context);
+            if !is_named || held == Some(context_for(agent, session, params)?) {
+                agent.handles.release(id);
+            }
+            Ok(nothing())
         }),
         "releaseObjectGroup" => text(params, "objectGroup").map(|group| {
             let number = session.number;
@@ -98,10 +108,11 @@ fn describe_context(agent: &Agent, context: &Context) -> Json {
     let web = agent.web();
     let scope = web.scope_of(context.window);
     let origin = scope.map_or_else(String::new, |scope| scope.origin.borrow().text().to_owned());
-    let origin = if origin == "null" {
-        "://".to_owned()
-    } else {
-        origin
+    let origin = match &context.world {
+        Some(world) if world.starts_with("chrome-extension://") => world.clone(),
+        _ if agent.owner.is_some() => agent.address_at(context.place),
+        _ if origin == "null" => "://".to_owned(),
+        _ => origin,
     };
     let kind = if context.world.is_some() {
         "isolated"
@@ -158,9 +169,9 @@ impl Agent {
             );
         }
         self.kept.contexts.borrow_mut().push(context);
-        let top = self.top_of(place);
+        let root = self.root_of(place);
         let sessions = self.sessions.borrow().clone();
-        for session in sessions.iter().filter(|session| session.place == top) {
+        for session in sessions.iter().filter(|session| session.place == root) {
             for (name, only) in &*session.bindings.borrow() {
                 if only.is_none() || only.as_deref() == world {
                     bind(web, realm, name);
@@ -189,11 +200,12 @@ impl Agent {
             let is_lost = |one: &mut Awaited| gone.iter().any(|(id, _)| *id == one.context);
             awaited.extract_if(.., is_lost).collect()
         };
-        for lost in lost {
+        let is_closing = self.web().is_closing(window);
+        for lost in lost.into_iter().filter(|_| !is_closing) {
             let answer = fail("Execution context was destroyed.");
             self.answer(&lost.session, lost.id, answer);
         }
-        for (id, place) in &gone {
+        for (id, place) in gone.iter().filter(|_| !is_closing) {
             self.emit(
                 *place,
                 Topic::Runtime,
@@ -252,7 +264,7 @@ fn add_binding(agent: &Agent, session: &Session, params: &Json) -> Answer {
         let fits = |context: &&Context| match only {
             Some(id) => i64::from(context.id) == id,
             None => {
-                agent.top_of(context.place) == session.place
+                agent.root_of(context.place) == session.place
                     && (world.is_none() || context.world.as_deref() == world)
             }
         };
@@ -265,8 +277,36 @@ fn add_binding(agent: &Agent, session: &Session, params: &Json) -> Answer {
     Ok(nothing())
 }
 
+/// Returns the number of the context of a world in a frame, which is made if it
+/// is not there, with the program it needs. Without a name it is that of the
+/// page.
+fn world_context(agent: &Agent, session: &Session, world: &Json) -> Result<u32, Failure> {
+    let place = agent.place_in(session, world)?;
+    let name = world.get("name").as_str();
+    if let Some(known) = agent.context_of(place, name) {
+        return Ok(known);
+    }
+    if name.is_none() {
+        return fail("Cannot find default execution context");
+    }
+    let window = agent.window_at(place).expect("the place was checked");
+    let id = agent.add_context(window, name);
+    if let Some(source) = world.get("source").as_str() {
+        let (_, realm) = agent.context(id)?;
+        let web = agent.web();
+        if let Err(error) = web.probe(realm, || web.run_script(source.as_bytes(), "")) {
+            return fail(web.show(error));
+        }
+    }
+    Ok(id)
+}
+
 /// Returns the number of the context a command is for.
 fn context_for(agent: &Agent, session: &Session, params: &Json) -> Result<u32, Failure> {
+    let world = params.get("world");
+    if !world.is_null() {
+        return world_context(agent, session, world);
+    }
     if let Some(name) = params.get("uniqueContextId").as_str() {
         let id = name.split_once('.').and_then(|(engine, id)| {
             let is_own = engine.parse() == Ok(agent.engine);
@@ -285,6 +325,34 @@ fn context_for(agent: &Agent, session: &Session, params: &Json) -> Result<u32, F
     }
 }
 
+/// Defines the helpers of a console that are not there yet: `$`, `$$` and `$x`.
+const ADD_HELPERS: &[u8] = br#"(() => {
+    const helpers = {
+        $: (selector, at = document) => at.querySelector(selector),
+        $$: (selector, at = document) => Array.from(at.querySelectorAll(selector)),
+        $x: (path, at = document) => {
+            const found = document.evaluate(path, at, null, 0, null);
+            if (found.resultType === 1) return found.numberValue;
+            if (found.resultType === 2) return found.stringValue;
+            if (found.resultType === 3) return found.booleanValue;
+            const nodes = [];
+            for (let node; (node = found.iterateNext()); ) nodes.push(node);
+            return nodes;
+        },
+    };
+    const added = Object.keys(helpers).filter((name) => !(name in globalThis));
+    for (const name of added) {
+        Object.defineProperty(globalThis, name, { value: helpers[name], configurable: true });
+    }
+    Object.defineProperty(globalThis, "__helpers", { value: added, configurable: true });
+})()"#;
+
+/// Takes away the helpers `ADD_HELPERS` defined.
+const REMOVE_HELPERS: &[u8] = br#"(() => {
+    for (const name of globalThis.__helpers ?? []) delete globalThis[name];
+    delete globalThis.__helpers;
+})()"#;
+
 /// Runs a script.
 fn evaluate(
     agent: &Agent,
@@ -298,8 +366,12 @@ fn evaluate(
     let web = agent.web();
     let is_loose = is_set(params, "replMode") && source.contains("await");
     let wrapped = format!("(async () => ({source}\n))()");
+    let has_helpers = is_set(params, "includeCommandLineAPI") && source.contains('$');
     if is_set(params, "userGesture") {
         web.activate();
+    }
+    if has_helpers {
+        let _ = web.probe(realm, || web.run_script(ADD_HELPERS, ""));
     }
     let result = web.probe(realm, || {
         if is_loose && web.read_script(wrapped.as_bytes(), "", 1).is_ok() {
@@ -308,11 +380,20 @@ fn evaluate(
         web.take_exception();
         web.run_script(source.as_bytes(), "")
     });
+    if has_helpers {
+        let _ = web.probe(realm, || web.run_script(REMOVE_HELPERS, ""));
+    }
     finish(agent, session, command, id, result, is_loose)
 }
 
 /// Returns the value an argument of a call stands for.
-fn argument(agent: &Agent, given: &Json) -> Result<Value, Failure> {
+fn argument(agent: &Agent, maker: &Maker, given: &Json) -> Result<Value, Failure> {
+    if !given.get("local").is_null() {
+        return maker.local(given.get("local"));
+    }
+    if given.members().iter().any(|(name, _)| name == "plain") {
+        return maker.plain(given.get("plain"));
+    }
     if let Some(name) = given.get("objectId").as_str() {
         return match agent.handles.find(name) {
             Some((value, _)) => Ok(value),
@@ -320,15 +401,12 @@ fn argument(agent: &Agent, given: &Json) -> Result<Value, Failure> {
         };
     }
     if let Some(odd) = given.get("unserializableValue").as_str() {
-        if let Some(digits) = odd.strip_suffix('n') {
-            let made = agent
-                .web()
-                .run_script(format!("BigInt('{digits}')").as_bytes(), "");
-            return made.or_else(|_| invalid("Couldn't parse value object in call argument"));
-        }
         return match remote::read_odd(odd) {
             Some(value) => Ok(value),
-            None => invalid("Couldn't parse value object in call argument"),
+            None => agent
+                .web()
+                .run_script(odd.as_bytes(), "")
+                .or_else(|_| invalid("Couldn't parse value object in call argument")),
         };
     }
     let has_value = given.members().iter().any(|(name, _)| name == "value");
@@ -353,12 +431,23 @@ fn call_function(
         },
         None => (None, context_for(agent, session, params)?),
     };
-    let (_, realm) = agent.context(id)?;
+    let (window, realm) = agent.context(id)?;
     let web = agent.web();
+    let maker = Maker {
+        agent,
+        session,
+        place: web.place_number(window),
+    };
+    let this = match params.get("this") {
+        Json::Null => this,
+        given => Some(web.in_realm(realm, || argument(agent, &maker, given))?),
+    };
     let list = web.in_realm(realm, || {
         let given = params.get("arguments").items();
-        let list: Result<Vec<Value>, Failure> =
-            given.iter().map(|one| argument(agent, one)).collect();
+        let list: Result<Vec<Value>, Failure> = given
+            .iter()
+            .map(|one| argument(agent, &maker, one))
+            .collect();
         list.map(|list| web.new_array(&list))
     })?;
     if is_set(params, "userGesture") {
@@ -419,6 +508,7 @@ fn finish(
         group,
         context,
         session: session.number,
+        copied: Some(params.get("serializationOptions")).filter(|given| !given.is_null()),
     };
     let value = match result {
         Err(error) => return Ok(Some(thrown(agent, look, error, false))),
@@ -442,19 +532,57 @@ fn finish(
             by_value,
             has_preview,
             group: group.to_owned(),
+            copied: params.get("serializationOptions").clone(),
         });
         return Ok(None);
     }
     shown(agent, look, value).map(Some)
 }
 
+/// Shows a value, with a copy of it for WebDriver if one is wanted.
+fn show(agent: &Agent, value: Value, look: Look) -> Answer {
+    let web = agent.web();
+    let Some(options) = look.copied else {
+        return remote::show(web, &agent.handles, value, look);
+    };
+    let kind = options.get("serialization").as_str().unwrap_or("");
+    if kind == "plain" {
+        let copy = deep::plain(agent, value, &mut Vec::new())?;
+        return Ok(object! { "value": copy });
+    }
+    if kind == "json" {
+        return remote::show(web, &agent.handles, value, look);
+    }
+    let is_released = is_set(options, "isReleased");
+    let mut shown = match is_released {
+        true => nothing(),
+        false => remote::show(web, &agent.handles, value, look)?,
+    };
+    if kind == "deep" {
+        shown.set("deepSerializedValue", deep::copy(agent, value, options)?);
+    }
+    Ok(shown)
+}
+
+/// Returns how values of the console are copied for WebDriver.
+fn copies() -> Json {
+    object! {
+        "serialization": "deep",
+        "isReleased": true,
+        "additionalParameters": object! { "maxNodeDepth": 0 },
+    }
+}
+
 /// Describes what a program returned.
 fn shown(agent: &Agent, look: Look, value: Value) -> Answer {
     let (_, realm) = agent.context(look.context)?;
     let web = agent.web();
-    let result =
-        web.nested(|| web.in_realm(realm, || remote::show(web, &agent.handles, value, look)))?;
-    Ok(object! { "result": result })
+    let result = web.nested(|| web.in_realm(realm, || show(agent, value, look)))?;
+    let mut answer = object! { "result": result };
+    if look.copied.is_some() {
+        answer.set("uniqueContextId", unique_id(agent, look.context));
+    }
+    Ok(answer)
 }
 
 /// Answers a command whose promise is settled.
@@ -465,6 +593,7 @@ pub fn settled(agent: &Agent, awaited: &Awaited) {
         group: &awaited.group,
         context: awaited.context,
         session: awaited.session.number,
+        copied: Some(&awaited.copied).filter(|given| !given.is_null()),
     };
     let data = awaited.promise.data::<PromiseData>();
     let answer = match data.map(|data| (data.state(), data.result())) {
@@ -481,7 +610,7 @@ pub fn stack(spots: &[Spot]) -> Json {
         object! {
             "functionName": spot.function.clone(),
             "scriptId": spot.script.to_string(),
-            "url": spot.name.clone(),
+            "url": if spot.name.starts_with("data:") { "" } else { &*spot.name },
             "lineNumber": spot.line.saturating_sub(1),
             "columnNumber": spot.column.saturating_sub(1),
         }
@@ -496,9 +625,12 @@ fn details(agent: &Agent, look: Look, error: Value, in_promise: bool) -> Json {
     let shown = web.nested(|| {
         let look = Look {
             by_value: false,
+            copied: look
+                .copied
+                .filter(|options| options.get("serialization").as_str() == Some("deep")),
             ..look
         };
-        remote::show(web, &agent.handles, error, look)
+        show(agent, error, look)
     });
     let first = spots.first().cloned().unwrap_or_default();
     let mut details = object! {
@@ -512,6 +644,14 @@ fn details(agent: &Agent, look: Look, error: Value, in_promise: bool) -> Json {
         details.set("url", first.name.clone());
         details.set("stackTrace", stack(&spots));
     }
+    if look.copied.is_some() {
+        let is_exception = error.as_object().is_some_and(web::error::is_exception);
+        let message = web.nested(|| match is_exception {
+            true => web::error::describe(web, error).0,
+            false => web.show(error),
+        });
+        details.set("message", message);
+    }
     if let Ok(shown) = shown {
         details.set("exception", shown);
     }
@@ -522,7 +662,11 @@ fn details(agent: &Agent, look: Look, error: Value, in_promise: bool) -> Json {
 fn thrown(agent: &Agent, look: Look, error: Value, in_promise: bool) -> Json {
     let details = details(agent, look, error, in_promise);
     let result = details.get("exception").clone();
-    object! { "result": result, "exceptionDetails": details }
+    let mut answer = object! { "result": result, "exceptionDetails": details };
+    if look.copied.is_some() {
+        answer.set("uniqueContextId", unique_id(agent, look.context));
+    }
+    answer
 }
 
 /// Lists the members of an object.
@@ -542,6 +686,7 @@ fn get_properties(agent: &Agent, session: &Session, params: &Json) -> Answer {
         group: &group,
         context,
         session: session.number,
+        copied: None,
     };
     let only_own = is_set(params, "ownProperties");
     let only_accessors = is_set(params, "accessorPropertiesOnly");
@@ -709,8 +854,20 @@ fn compile(agent: &Agent, session: &Session, params: &Json) -> Answer {
 impl Agent {
     /// Describes what a program wrote to the console.
     fn show_logged(&self, session: &Session, logged: &Logged) -> Json {
+        let copies = copies();
+        let look = Look {
+            has_preview: true,
+            group: "console",
+            context: logged.context,
+            session: session.number,
+            copied: session.copies.get().then_some(&copies),
+            ..Look::default()
+        };
         let args = logged.args.iter();
-        let shown = args.map(|arg| self.show(session, logged.context, *arg, true));
+        let shown = args.map(|arg| {
+            let shown = show(self, *arg, look);
+            shown.unwrap_or_else(|_| object! { "type": "undefined" })
+        });
         object! {
             "type": logged.level.clone(),
             "args": Json::Array(shown.collect()),
@@ -734,9 +891,28 @@ impl Agent {
             time: message::wall_time() * 1000.0,
             spots: self.web().spots(),
         };
+        let mut logged = logged;
+        if self.web().scope().window.is_none() {
+            for spot in &mut logged.spots {
+                if spot.name.starts_with("data:") {
+                    spot.name.clear();
+                }
+            }
+        };
         for session in self.listeners(place, Topic::Runtime) {
             let shown = self.show_logged(&session, &logged);
             session.send("Runtime.consoleAPICalled", shown);
+        }
+        if level == "timeStamp" {
+            let label = args.first().and_then(|label| label.as_string());
+            let label = label.map(|label| label.to_string()).unwrap_or_default();
+            for session in self.listeners(place, Topic::Performance) {
+                let params = object! {
+                    "title": label.clone(),
+                    "metrics": crate::measure::metrics(self),
+                };
+                session.send("Performance.metrics", params);
+            }
         }
         let mut logs = self.kept.logs.borrow_mut();
         logs.push_back(logged);
@@ -751,17 +927,19 @@ impl Agent {
             return;
         };
         let place = self.web().place_number(self.web().realm().global);
+        let copies = copies();
         for session in self.listeners(place, Topic::Runtime) {
             let look = Look {
                 has_preview: true,
                 group: "console",
                 context,
                 session: session.number,
+                copied: session.copies.get().then_some(&copies),
                 ..Look::default()
             };
             let mut details = details(self, look, error, promise.is_some());
             details.set("executionContextId", context);
-            if details.get("url").is_null() {
+            if details.get("url").as_str().is_none_or(str::is_empty) {
                 let (line, column) = failure.place;
                 details.set("url", failure.name.clone());
                 details.set("lineNumber", line.saturating_sub(1));

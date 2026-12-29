@@ -140,6 +140,10 @@ fn functions() {
         ),
         ("var a = 1, b = 2; [a, b] = [b, a]; a + '' + b", "21"),
         (
+            "(function (e) { var { a: e, b: x } = e, y; ({ b: x, ...y } = x = { a: 5, b: x }); return [e, x, y.a] + '' })({ a: 1, b: 2 })",
+            "1,2,5",
+        ),
+        (
             "function f() { return this.x } f.x = 1; var o = { x: 7, f }; o.f()",
             "7",
         ),

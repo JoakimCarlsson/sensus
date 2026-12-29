@@ -25,9 +25,24 @@ impl Web {
             if node.is_html(name::body) || node.is_html(name::frameset) {
                 event::note_body(self, node);
             }
+            if node.is_html(name::meta) {
+                self.meta_policy(node);
+            }
             self.update_sheet(node);
+            if crate::media::is_media(node) {
+                self.media_connected(node);
+            } else if (node.is_html(name::source) || node.is_html(name::track))
+                && let Some(parent) = node.parent()
+                && crate::media::is_media(parent)
+            {
+                self.media_children_changed(parent);
+            }
             if node.is_html(name::link) {
                 self.load_ahead(node);
+            }
+            if node.is_html(name::meta) {
+                self.note_refresh(node);
+                self.follow_policy(node);
             }
             let wants_focus = |own: &dom::Element| own.has_attribute(name::autofocus);
             if node.as_element().is_some_and(wants_focus) {
@@ -40,7 +55,7 @@ impl Web {
                 });
             }
             let is_new = info(node).is_none_or(|info| info.picture.borrow().is_none());
-            if is_new && node.is_html(name::img) {
+            if is_new && crate::picture::is_picture(node) {
                 self.update_picture(node);
             } else if let Some(parent) = node.parent()
                 && parent.is_html(Atom::new("picture"))
@@ -74,12 +89,20 @@ impl Web {
             return;
         };
         let request = self.request(node.owner(), url, kind);
+        let is_followed = crate::document::info(node.owner());
+        let is_followed = is_followed.is_some_and(|info| info.is_following.get());
+        let request = request.made_by(match has("modulepreload") {
+            true if is_followed => "other",
+            true => "script",
+            false => "link",
+        });
         let shared = read(name::crossorigin);
         let shared = match has("modulepreload") {
             true => shared.or(Some(String::new())),
             false => shared,
         };
-        let request = request.shared_with(shared.as_deref());
+        let mut request = request.shared_with(shared.as_deref());
+        self.guard(&mut request, node.owner(), Some(node));
         self.fetch(request, vec![node.erase()], |web, held, outcome| {
             let node: NodeRef = unsafe { gc::Gc::from_ptr(held[0].as_ptr().cast()) };
             let is_there = outcome.is_ok_and(|response| response.is_ok());
@@ -90,6 +113,7 @@ impl Web {
     /// Follows an element that left a document.
     pub fn element_disconnected(&self, node: NodeRef, parent: NodeRef) {
         self.leave_motion(node);
+        crate::invoker::hide_removed(node);
         if let Some(document) = crate::document::info(node.owner())
             && document.focused.get() == Some(node)
         {
@@ -98,6 +122,9 @@ impl Web {
         if node.is_html(name::iframe) || node.is_html(name::frame) {
             self.unload_frame(node);
         } else {
+            if crate::media::is_media(node) {
+                self.media_disconnected(node);
+            }
             self.update_sheet(node);
             if parent.is_html(Atom::new("picture")) {
                 self.picture_moved(node, Some(parent));
@@ -112,11 +139,17 @@ impl Web {
         {
             info.is_dirty.set(false);
         }
+        if crate::script::is_script(parent) {
+            self.info(parent).is_tampered.set(true);
+        }
         if crate::script::is_script(parent) && is_connected(parent) && parent.first().is_some() {
             self.prepare_script(parent);
         }
         if !parent.is_html(name::link) {
             self.update_sheet(parent);
+        }
+        if crate::media::is_media(parent) {
+            self.media_children_changed(parent);
         }
     }
 
@@ -148,7 +181,18 @@ impl Web {
                     && !self.is_writing_style.get()
                 {
                     info.style.take();
+                    if let Some(new) = new {
+                        let wanted = crate::csp::Use::Inline {
+                            kind: crate::csp::Inline::StyleAttribute,
+                            nonce: "",
+                            text: new,
+                        };
+                        self.allows(node.owner(), Some(node), wanted);
+                    }
                 }
+            }
+            name::selected if node.is_html(name::option) && old.is_none() && new.is_some() => {
+                crate::select::follow_selected(self, node);
             }
             name::rel | name::href | name::disabled if node.is_html(name::link) => {
                 self.update_sheet(node);
@@ -170,6 +214,33 @@ impl Web {
                 let top = crate::node::root(node);
                 self.slots_moved(top, node);
             }
+            name::src if crate::media::is_media(node) => {
+                if new.is_some() {
+                    self.load_media(node);
+                }
+            }
+            name::loading
+                if node.is_html(name::img)
+                    || node.is_html(name::iframe)
+                    || crate::media::is_media(node) =>
+            {
+                self.lazy_changed(node);
+            }
+            name::preload | name::autoplay if crate::media::is_media(node) => {
+                self.media_wishes_changed(node);
+            }
+            name::src if node.is_html(name::track) => self.track_source_changed(node),
+            name::href | name::crossorigin if crate::picture::is_svg_image(node) => {
+                self.update_picture(node);
+            }
+            name::src | name::type_
+                if crate::picture::is_picture(node) && !node.is_html(name::img) =>
+            {
+                self.update_picture(node);
+            }
+            _ if local.as_str() == "data" && node.is_html(name::object) => {
+                self.update_picture(node);
+            }
             name::src
             | name::srcset
             | name::sizes
@@ -185,13 +256,24 @@ impl Web {
                 }
             }
             name::width | name::height if node.is_html(name::canvas) => self.canvas_resized(node),
-            name::src | name::srcdoc if node.is_html(name::iframe) && is_connected(node) => {
+            name::src | name::srcdoc
+                if (node.is_html(name::iframe) || node.is_html(name::frame))
+                    && is_connected(node) =>
+            {
                 self.load_frame(node);
             }
             name::src if node.is_html(name::script) && old.is_none() && is_connected(node) => {
                 self.prepare_script(node);
             }
             _ => {}
+        }
+    }
+
+    /// Tells a media element that a `source` element was moved into or out of
+    /// it.
+    fn source_moved(&self, parent: NodeRef, node: NodeRef) {
+        if node.is_html(name::source) && crate::media::is_media(parent) {
+            self.media_children_changed(parent);
         }
     }
 
@@ -202,6 +284,7 @@ impl Web {
         self.cut_ranges(node, old);
         self.child_moved(old, node);
         node.detach();
+        self.source_moved(old, node);
         self.record(
             old,
             crate::observer::Change::Children {
@@ -220,6 +303,7 @@ impl Web {
         };
         parent.insert(node, child);
         self.child_moved(parent, node);
+        self.source_moved(parent, node);
         self.record(
             parent,
             crate::observer::Change::Children {

@@ -1,16 +1,20 @@
 //! What pages are allowed to do, and where they are told the device is.
 
 use crate::bind::{Class, call};
-use crate::event;
+use crate::event::{self, Target};
 use crate::idl::Interface;
 use crate::object::{data, head};
 use crate::shared::lock;
 use crate::web::Web;
+use dom::NodeRef;
 use gc::{Gc, Marker, Trace};
 use js::object::Obj;
 use js::value::{Result, Value};
 use js::vm::ErrorKind;
 use std::cell::{Cell, RefCell};
+
+/// The name under which a document keeps that it asked for its storage.
+const STORAGE_ACCESS: &str = "storageAccess";
 
 /// What is known to be asked for, with whether pages may do it unasked.
 const NAMES: &[(&str, bool)] = &[
@@ -102,6 +106,11 @@ impl Grants {
             }
         })
     }
+}
+
+/// Returns the name of an origin in frames of pages of another one.
+pub fn inside(around: &str, own: &str) -> String {
+    format!("{around} {own}")
 }
 
 /// Where the device is said to be.
@@ -242,7 +251,7 @@ fn tell_place(web: &Web, global: Obj, found: Value, failed: Value) {
     let failure = match (state.as_str(), web.spot.get()) {
         ("granted", Some(spot)) => {
             let coords = web.new_platform(Interface::named("GeolocationCoordinates"), spot);
-            let time = (web.scope().origin_time + web.now()).floor();
+            let time = (web.scope().origin_time.get() + web.now()).floor();
             let made = PositionData { coords, time };
             let made = web.new_platform(Interface::named("GeolocationPosition"), made);
             web.invoke(found, Value::UNDEFINED, &[made.into()]);
@@ -275,13 +284,31 @@ fn locate(web: &Web, found: Value, failed: Value) {
 impl Web {
     /// Returns `granted`, `denied` or `prompt` for something a page wants.
     pub fn grant_state(&self, global: Obj, name: &str) -> String {
-        let origin = self.origin_of(global);
+        let mut origin = self.origin_of(global);
+        if name == "storage-access" {
+            let around = self.origin_of(self.top_of(global));
+            if around != origin {
+                origin = inside(&around, &origin);
+            }
+        }
         lock(&self.shared.grants).state(&origin, name).to_owned()
+    }
+
+    /// Returns what `Notification.permission` says of the current page.
+    fn notification_permission(&self) -> &'static str {
+        match self
+            .grant_state(self.realm().global, "notifications")
+            .as_str()
+        {
+            "granted" => "granted",
+            "denied" => "denied",
+            _ => "default",
+        }
     }
 
     /// Returns something the navigator of a global object keeps, if a program
     /// used it.
-    fn from_navigator(&self, global: Obj, name: &str) -> Option<Obj> {
+    pub(crate) fn from_navigator(&self, global: Obj, name: &str) -> Option<Obj> {
         let navigator = head(&global)?.kept("navigator")?.as_object()?;
         head(&navigator)?.kept(name)?.as_object()
     }
@@ -361,8 +388,162 @@ fn check_clipboard(web: &Web, name: &str) -> Result<()> {
     Err(web.fail_dom("NotAllowedError", &message))
 }
 
+/// `requestStorageAccess()`: allows a frame of another site to use its
+/// cookies if that was granted, and rejects otherwise.
+fn request_storage_access(web: &Web, this: Obj, _: &[Value]) -> Result {
+    let global = web.realm().global;
+    if web.site_around(global).is_cross && web.grant_state(global, "storage-access") != "granted" {
+        let message = "requestStorageAccess not allowed";
+        let error = crate::error::new_exception(web, "NotAllowedError", message);
+        return Ok(web.rejected(error.into()).into());
+    }
+    if let Some(own) = head(&this) {
+        own.keep(STORAGE_ACCESS, Value::TRUE);
+    }
+    Ok(web.resolved(Value::UNDEFINED).into())
+}
+
+impl Web {
+    /// Returns the element of a document that fills the screen.
+    pub fn fullscreen_in(&self, document: NodeRef) -> Option<NodeRef> {
+        let shown = crate::document::info(document)?.fullscreen.get();
+        shown.filter(|node| crate::node::is_connected(*node))
+    }
+
+    /// Lets an element fill the screen, with the frames around it.
+    pub fn enter_fullscreen(&self, node: NodeRef) {
+        let frames = std::iter::successors(self.frame_around(node.owner()), |frame| {
+            self.frame_around(frame.owner())
+        });
+        let all: Vec<NodeRef> = std::iter::once(node).chain(frames).collect();
+        let all = self.hold(all);
+        for shown in all.iter().rev() {
+            self.show_full(shown.owner(), Some(*shown));
+        }
+    }
+
+    /// Lets nothing fill the screen anymore in a document and in those around
+    /// it. Returns whether something did.
+    pub fn leave_fullscreen(&self, document: NodeRef) -> bool {
+        if self.fullscreen_in(document).is_none() {
+            return false;
+        }
+        let documents = std::iter::successors(Some(document), |document| {
+            self.frame_around(*document).map(|frame| frame.owner())
+        });
+        let all = self.hold(documents.collect());
+        for document in all.iter() {
+            self.show_full(*document, None);
+        }
+        true
+    }
+
+    /// Changes which element of a document fills the screen and tells the page.
+    fn show_full(&self, document: NodeRef, node: Option<NodeRef>) {
+        let Some(info) = crate::document::info(document) else {
+            return;
+        };
+        let before = info.fullscreen.get();
+        info.fullscreen.set(node);
+        document.touch();
+        if let Some(changed) = node.or(before) {
+            event::fire_at(self, changed, "fullscreenchange", event::flag::BUBBLES);
+        }
+    }
+}
+
 /// The members.
 pub const CLASSES: &[Class] = &[
+    (
+        "Notification",
+        &[
+            call("permission", |web, _, _| {
+                Ok(web.text(web.notification_permission()))
+            }),
+            call("requestPermission", |web, _, _| {
+                Ok(web.text(web.notification_permission()))
+            }),
+        ],
+    ),
+    (
+        "Element",
+        &[call("requestFullscreen", |web, this, _| {
+            web.enter_fullscreen(web.node(this));
+            Ok(web.resolved(Value::UNDEFINED).into())
+        })],
+    ),
+    (
+        "Document",
+        &[
+            call("exitFullscreen", |web, this, _| {
+                web.leave_fullscreen(web.node(this).owner());
+                Ok(web.resolved(Value::UNDEFINED).into())
+            }),
+            call("fullscreenEnabled", |_, _, _| Ok(Value::TRUE)),
+        ],
+    ),
+    (
+        "Document",
+        &[
+            call("hasStorageAccess", |web, this, _| {
+                let was_given = head(&this).and_then(|own| own.kept(STORAGE_ACCESS));
+                let is_own = !web.site_around(web.realm().global).is_cross;
+                Ok(web.resolved((is_own || was_given.is_some()).into()).into())
+            }),
+            call("requestStorageAccess", request_storage_access),
+        ],
+    ),
+    (
+        "PublicKeyCredential",
+        &[
+            call("static getClientCapabilities", |web, _, _| {
+                let found = web.object_with(&[("conditionalGet", Value::FALSE)]);
+                Ok(web.resolved(found.into()).into())
+            }),
+            call("static isConditionalMediationAvailable", |web, _, _| {
+                Ok(web.resolved(Value::FALSE).into())
+            }),
+            call(
+                "static isUserVerifyingPlatformAuthenticatorAvailable",
+                |web, _, _| Ok(web.resolved(Value::FALSE).into()),
+            ),
+        ],
+    ),
+    (
+        "Document ShadowRoot",
+        &[call("fullscreenElement", |web, this, _| {
+            let root = web.node(this);
+            let node = web.fullscreen_in(root.owner());
+            let shown = node.and_then(|node| {
+                event::retarget(web, Target::Node(node), Target::Node(root)).node()
+            });
+            let shown = shown.filter(|shown| crate::node::root(*shown) == root);
+            Ok(web.wrap_or_null(shown))
+        })],
+    ),
+    (
+        "Window",
+        &[call("showDirectoryPicker", |web, _, _| {
+            let message = "The user aborted a request.";
+            let error = crate::error::new_exception(web, "AbortError", message);
+            Ok(web.rejected(error.into()).into())
+        })],
+    ),
+    (
+        "Navigator",
+        &[call("wakeLock", |web, this, _| {
+            web.kept(this, "wakeLock", || {
+                Ok(web.new_platform(Interface::named("WakeLock"), ()))
+            })
+        })],
+    ),
+    (
+        "WakeLock",
+        &[call("request", |web, _, _| {
+            let lock = web.new_platform(Interface::named("WakeLockSentinel"), ());
+            Ok(web.resolved(lock.into()).into())
+        })],
+    ),
     (
         "Navigator WorkerNavigator",
         &[
@@ -382,6 +563,23 @@ pub const CLASSES: &[Class] = &[
                 let interface = Interface::named("Clipboard");
                 web.kept(this, "clipboard", || Ok(web.new_platform(interface, ())))
             }),
+        ],
+    ),
+    (
+        "Window",
+        &[call("queryLocalFonts", |web, _, _| {
+            let font = web.new_platform(Interface::named("FontData"), ());
+            let fonts = web.new_array(&[font.into()]);
+            Ok(web.resolved(fonts.into()).into())
+        })],
+    ),
+    (
+        "FontData",
+        &[
+            call("family", |web, _, _| Ok(web.text("Arial"))),
+            call("fullName", |web, _, _| Ok(web.text("Arial"))),
+            call("postscriptName", |web, _, _| Ok(web.text("ArialMT"))),
+            call("style", |web, _, _| Ok(web.text("Regular"))),
         ],
     ),
     ("Permissions", &[call("query", query)]),

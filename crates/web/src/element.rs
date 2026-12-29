@@ -7,6 +7,7 @@ use crate::exotic::Rules;
 use crate::idl::Interface;
 use crate::info::info;
 use crate::object::data;
+use crate::trusted::Trust;
 use crate::web::Web;
 use css::{Matcher, Plain, SelectorList};
 use dom::{Atom, Attribute, Kind, Mode, Namespace, Node, NodeRef, Quirks, ShadowOptions, name};
@@ -80,7 +81,7 @@ pub fn is_html(node: NodeRef) -> bool {
         && node
             .owner()
             .as_document()
-            .is_some_and(|document| document.mode == Mode::Html)
+            .is_some_and(|document| document.mode.get() == Mode::Html)
 }
 
 /// Returns the attribute with a full name.
@@ -248,7 +249,17 @@ impl Web {
             let message = "The node provided is an attribute node that is already an attribute of another Element";
             return Err(self.fail_dom("InUseAttributeError", message));
         }
-        let attribute = attr.attribute.borrow().clone();
+        let mut attribute = attr.attribute.borrow().clone();
+        let given = self.text(&attribute.value);
+        let namespace = attribute.namespace.url();
+        let verified =
+            self.compliant_attribute(node, attribute.local.as_str(), namespace, given)?;
+        if attr.element.get().is_some() {
+            let message = "The node provided is an attribute node that is already an attribute of another Element";
+            return Err(self.fail_dom("InUseAttributeError", message));
+        }
+        attribute.value = verified.into();
+        *attr.attribute.borrow_mut() = attribute.clone();
         let old = find_attribute_ns(node, attribute.namespace.url(), attribute.local.as_str());
         let old = old.map(|old| {
             let old_node = self.attr_node(node, &old);
@@ -290,16 +301,34 @@ impl Web {
     ///
     /// Fails when the markup of an XML document is not well formed.
     pub fn parse_fragment(&self, context: NodeRef, markup: &str) -> Result<NodeRef> {
+        self.parse_fragment_in(context, context, markup)
+    }
+
+    /// Does what [`Web::parse_fragment`] does with markup that goes into a
+    /// node other than the one it is parsed inside of, such as a shadow root.
+    /// The elements get their registries of custom elements from `around`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the markup of an XML document is not well formed.
+    pub fn parse_fragment_in(
+        &self,
+        context: NodeRef,
+        around: NodeRef,
+        markup: &str,
+    ) -> Result<NodeRef> {
         let is_xml = context
             .owner()
             .as_document()
-            .is_some_and(|document| document.mode == Mode::Xml);
+            .is_some_and(|document| document.mode.get() == Mode::Xml);
         if is_xml {
             return crate::xml::parse_fragment(self, context, markup);
         }
         let options = html::Options {
-            scripting: crate::document::info(context.owner())
-                .is_some_and(|info| info.global.get().is_some()),
+            scripting: !context.is_html(name::template)
+                && self.device.get().has_scripts
+                && crate::document::info(context.owner())
+                    .is_some_and(|info| info.global.get().is_some()),
             ..html::Options::default()
         };
         let fragment = html::parse_fragment(&self.heap, context, markup, options);
@@ -308,6 +337,7 @@ impl Web {
                 self.info(node).is_started.set(true);
             }
         }
+        self.inherit_registry(around, fragment);
         self.load_pictures_in(fragment);
         Ok(fragment)
     }
@@ -364,7 +394,7 @@ fn set_attribute(web: &Web, this: Obj, args: &[Value]) -> Result {
         let message = format!("'{name}' is not a valid attribute name.");
         return Err(web.fail_dom("InvalidCharacterError", &message));
     }
-    let value = web.string(args[1]);
+    let value = web.compliant_attribute(node, &name, "", args[1])?;
     let attribute = match find_attribute(node, &name) {
         Some(known) => Attribute {
             value: value.into(),
@@ -445,6 +475,7 @@ fn insert_adjacent_html(web: &Web, this: Obj, args: &[Value]) -> Result {
     let node = web.node(this);
     let place = web.string(args[0]);
     let is_outside = ["beforebegin", "afterend"].contains(&place.to_ascii_lowercase().as_str());
+    let markup = web.compliant_for(node, args[1], Trust::Html, "Element insertAdjacentHTML")?;
     let mut context = node;
     if is_outside {
         context = match node.parent() {
@@ -458,7 +489,8 @@ fn insert_adjacent_html(web: &Web, this: Obj, args: &[Value]) -> Result {
     if context.kind() != Kind::Element || (is_html(context) && context.is_html(name::html)) {
         context = Node::html(&web.heap, node.owner(), name::body);
     }
-    let made = web.parse_fragment(context, &web.string(args[1]))?;
+    let around = node.parent().filter(|_| is_outside).unwrap_or(node);
+    let made = web.parse_fragment_in(context, around, &markup)?;
     insert_adjacent(web, node, &place, made)?;
     Ok(Value::UNDEFINED)
 }
@@ -466,6 +498,7 @@ fn insert_adjacent_html(web: &Web, this: Obj, args: &[Value]) -> Result {
 /// Replaces an element by markup.
 fn set_outer_html(web: &Web, this: Obj, args: &[Value]) -> Result {
     let node = web.node(this);
+    let markup = web.compliant_for(node, args[0], Trust::Html, "Element outerHTML")?;
     let Some(parent) = node.parent() else {
         return Ok(Value::UNDEFINED);
     };
@@ -478,7 +511,7 @@ fn set_outer_html(web: &Web, this: Obj, args: &[Value]) -> Result {
         Kind::Element => parent,
         _ => Node::html(&web.heap, node.owner(), name::body),
     };
-    let made = web.parse_fragment(context, &web.string(args[0]))?;
+    let made = web.parse_fragment_in(context, parent, &markup)?;
     web.replace(parent, made, node)?;
     Ok(Value::UNDEFINED)
 }
@@ -488,21 +521,27 @@ fn markup(web: &Web, node: NodeRef, outer: bool) -> Result {
     let is_xml = node
         .owner()
         .as_document()
-        .is_some_and(|document| document.mode == Mode::Xml);
+        .is_some_and(|document| document.mode.get() == Mode::Xml);
     if is_xml {
         return crate::xml::write(web, node, outer, true).map(|text| web.text(&text));
     }
+    let marks = |node: NodeRef| web.marks_registry(node);
+    let scripting =
+        crate::document::info(node.owner()).is_some_and(|info| info.global.get().is_some());
     Ok(web.text(&if outer {
-        html::outer_html(node, true)
+        html::outer_html_with(node, scripting, &marks)
     } else {
-        html::inner_html(node, true)
+        html::inner_html_with(node, scripting, &|_| false, &|_| false, &marks)
     }))
 }
 
-/// Gives an element a shadow root.
+/// Gives an element a shadow root, with the registry of custom elements the
+/// options name, or that of its document.
 fn attach_shadow(web: &Web, this: Obj, args: &[Value]) -> Result {
     let options = args[0];
+    let host = web.node(this);
     let is = |name: &str, wanted: &str| web.string_field(options, name).as_deref() == Some(wanted);
+    let registry = web.chosen_registry(host.owner(), options)?;
     let options = ShadowOptions {
         open: is("mode", "open"),
         delegates_focus: web.flag(options, "delegatesFocus"),
@@ -510,8 +549,16 @@ fn attach_shadow(web: &Web, this: Obj, args: &[Value]) -> Result {
         serializable: web.flag(options, "serializable"),
         manual_slots: is("slotAssignment", "manual"),
         declarative: false,
+        null_registry: false,
+        forgets_null_registry: false,
+        is_browsers: false,
     };
-    Ok(web.wrap(web.attach_shadow(web.node(this), options)?))
+    let had_one = host.shadow().is_some();
+    let root = web.attach_shadow(host, options)?;
+    if !had_one {
+        web.bind_shadow(root, registry);
+    }
+    Ok(web.wrap(root))
 }
 
 /// Removes an attribute through a map or element.
@@ -588,7 +635,7 @@ pub const CLASSES: &[Class] = &[
             call("prefix", |web, this, _| {
                 let node = web.node(this);
                 let element = node.as_element().expect("the interface was checked");
-                let prefix = Some(element.prefix.as_str());
+                let prefix = Some(element.prefix.get().as_str());
                 Ok(web.optional(prefix.filter(|prefix| !prefix.is_empty())))
             }),
             call("localName", |web, this, _| {
@@ -632,11 +679,14 @@ pub const CLASSES: &[Class] = &[
             call("setAttributeNS", |web, this, args| {
                 let (url, name) = (web.string(args[0]), web.string(args[1]));
                 let (namespace, prefix, local) = split_name(web, &url, &name, true)?;
+                let node = web.node(this);
+                let value =
+                    web.compliant_attribute(node, local.as_str(), namespace.url(), args[2])?;
                 let attribute = Attribute {
                     namespace,
                     prefix,
                     local,
-                    value: web.string(args[2]).into(),
+                    value: value.into(),
                 };
                 web.put_attribute(web.node(this), attribute);
                 Ok(Value::UNDEFINED)
@@ -733,7 +783,9 @@ pub const CLASSES: &[Class] = &[
                 |web, this, _| markup(web, web.node(this), false),
                 |web, this, args| {
                     let node = web.node(this);
-                    let made = web.parse_fragment(node, &web.string(args[0]))?;
+                    let sink = "Element innerHTML";
+                    let markup = web.compliant_for(node, args[0], Trust::Html, sink)?;
+                    let made = web.parse_fragment(node, &markup)?;
                     let target = match node.as_element().and_then(|element| element.inner.get()) {
                         Some(contents) if node.is_html(name::template) => contents,
                         _ => node,
@@ -814,7 +866,8 @@ pub const CLASSES: &[Class] = &[
                 let node = web.node(this);
                 let list = web.selectors(&web.string(args[0]))?;
                 let environment = crate::state::Live::new(web, node);
-                let matcher = Matcher::new(&environment).with_scope(node);
+                let host = node.as_shadow().map(|shadow| shadow.host);
+                let matcher = Matcher::new(&environment).with_scope(node).with_host(host);
                 let found = matcher.find(node, &list).next();
                 Ok(web.wrap_or_null(found))
             }),
@@ -822,7 +875,8 @@ pub const CLASSES: &[Class] = &[
                 let node = web.node(this);
                 let list = web.selectors(&web.string(args[0]))?;
                 let environment = crate::state::Live::new(web, node);
-                let matcher = Matcher::new(&environment).with_scope(node);
+                let host = node.as_shadow().map(|shadow| shadow.host);
+                let matcher = Matcher::new(&environment).with_scope(node).with_host(host);
                 let found: Vec<NodeRef> = matcher.find(node, &list).collect();
                 Ok(collection::fixed(web, found).into())
             }),
@@ -955,7 +1009,7 @@ pub const CLASSES: &[Class] = &[
                 "value",
                 |web, this, _| Ok(web.text(&attr_value(web.node(this)))),
                 |web, this, args| {
-                    web.set_attr_value(web.node(this), &web.string(args[0]));
+                    web.set_attr_checked(web.node(this), args[0])?;
                     Ok(Value::UNDEFINED)
                 },
             ),

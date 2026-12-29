@@ -135,6 +135,7 @@ impl Web {
         self.checkpoint();
         self.notice_motion();
         self.notice_sights();
+        self.notice_plays();
         true
     }
 

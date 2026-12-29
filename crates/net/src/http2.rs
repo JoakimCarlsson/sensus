@@ -33,6 +33,8 @@ const PRIORITY: u8 = 32;
 
 /// What happened on a stream.
 pub(crate) enum StreamEvent {
+    /// A response came that is not the last.
+    Interim,
     /// The response began.
     Head(Box<Head>),
     /// A part of the body came.
@@ -49,12 +51,25 @@ struct Stream {
     window: i64,
     /// Bytes received since the last window update.
     received: u32,
+    /// Whether the server is not told that there is room for more.
+    is_held: bool,
     /// Body that is not sent yet, and where it continues.
     body: Option<(Arc<[u8]>, usize)>,
     /// Whether the headers of the response came.
     answered: bool,
     /// What is to be sent on a stream that stays open for another protocol.
     tail: Option<Vec<u8>>,
+}
+
+impl Stream {
+    /// Tells the server that there is room for more once much of it was used,
+    /// unless it is to wait.
+    fn make_room(&mut self, out: &mut Vec<u8>, id: u32) {
+        if self.received > STREAM_WINDOW / 2 && !self.is_held {
+            write_window(out, id, self.received);
+            self.received = 0;
+        }
+    }
 }
 
 /// One side of a connection.
@@ -211,6 +226,7 @@ impl Http2 {
             Stream {
                 window: self.first_window,
                 received: 0,
+                is_held: false,
                 body,
                 answered: false,
                 tail: request.upgrade.then(Vec::new),
@@ -234,6 +250,15 @@ impl Http2 {
         if self.streams.remove(&id).is_some() {
             write_frame(out, 4, RESET, 0, id);
             out.extend_from_slice(&8u32.to_be_bytes());
+        }
+    }
+
+    /// Keeps the server from sending more of a body than there is room for by
+    /// now, or lets it go on.
+    pub(crate) fn hold(&mut self, out: &mut Vec<u8>, id: u32, is_held: bool) {
+        if let Some(stream) = self.streams.get_mut(&id) {
+            stream.is_held = is_held;
+            stream.make_room(out, id);
         }
     }
 
@@ -416,10 +441,7 @@ impl Http2 {
             return Ok(());
         }
         stream.received += payload.len() as u32;
-        if stream.received > STREAM_WINDOW / 2 {
-            write_window(out, id, stream.received);
-            stream.received = 0;
-        }
+        stream.make_room(out, id);
         Ok(())
     }
 
@@ -456,6 +478,7 @@ impl Http2 {
                 .and_then(|(_, value)| value.parse().ok())
                 .ok_or(Error::Protocol("no status"))?;
             if (100..200).contains(&status) {
+                events.push((id, StreamEvent::Interim));
                 return Ok(());
             }
             stream.answered = true;

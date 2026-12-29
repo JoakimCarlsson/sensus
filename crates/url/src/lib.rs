@@ -157,7 +157,8 @@ impl Url {
     /// Returns the origin as text, `null` when it is opaque.
     pub fn origin(&self) -> String {
         match self.scheme.as_str() {
-            "http" | "https" | "ws" | "wss" | "ftp" => {
+            "chrome-extension" if self.port.is_some() => "null".into(),
+            "http" | "https" | "ws" | "wss" | "ftp" | "chrome-extension" => {
                 format!("{}://{}", self.scheme, self.host_and_port())
             }
             "blob" => Url::parse(&self.path(), None)

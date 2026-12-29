@@ -4,6 +4,7 @@ use super::{Keyword, Stored, is_type, number::name_of, resolve};
 use crate::object::Obj;
 use crate::value::{Result, Value};
 use crate::vm::{Args, Proto, Vm};
+use ::locale::negotiate::DEFAULT;
 use ::locale::sort::{self, CaseFirst, Sensitivity, Settings};
 use std::cmp::Ordering;
 
@@ -52,6 +53,7 @@ impl Vm {
         let is_case = |text: &str| CASES.iter().any(|(name, _)| *name == text);
         let case = self.checked_option(options, "caseFirst", is_case)?;
         let resolved = resolve(
+            self,
             &requested,
             &[
                 Keyword {
@@ -104,7 +106,7 @@ impl Vm {
         tags: Value,
         options: Value,
     ) -> Result<Ordering> {
-        if tags.is_undefined() && options.is_undefined() {
+        if tags.is_undefined() && options.is_undefined() && *self.language.borrow() == DEFAULT {
             return Ok(sort::usual(|order| order.compare(one, two)));
         }
         Ok(self.collator(tags, options)?.order.compare(one, two))

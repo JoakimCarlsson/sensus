@@ -1,6 +1,7 @@
 //! How clients reach the browser: web sockets, some HTTP and pipes.
 
 use crate::browser::{Browser, VERSION};
+use crate::message::Sink;
 use json::{Json, object};
 use net::websocket::{Frame, Reader, accept_key};
 use std::fs::File;
@@ -13,9 +14,12 @@ use web::shared::lock;
 /// The longest head of a request.
 const MOST_HEAD: usize = 64 * 1024;
 
-/// Takes clients until the program ends.
+/// Takes clients until the browser ends.
 pub fn listen(browser: &Arc<Browser>, listener: &TcpListener) {
     for stream in listener.incoming().flatten() {
+        if browser.is_over() {
+            return;
+        }
         let browser = Arc::clone(browser);
         let thread = std::thread::Builder::new().name("client".to_owned());
         let _ = thread.spawn(move || serve(&browser, stream));
@@ -23,12 +27,9 @@ pub fn listen(browser: &Arc<Browser>, listener: &TcpListener) {
 }
 
 /// Reads the head of a request. Returns it and what came after it.
-fn read_head(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
-    let mut bytes = Vec::new();
+pub fn read_head(stream: &mut TcpStream, mut bytes: Vec<u8>) -> Option<(String, Vec<u8>)> {
     let mut part = [0; 4096];
     loop {
-        let count = stream.read(&mut part).ok().filter(|count| *count > 0)?;
-        bytes.extend_from_slice(&part[..count]);
         let end = bytes.windows(4).position(|four| four == b"\r\n\r\n");
         if let Some(end) = end {
             let rest = bytes.split_off(end + 4);
@@ -37,11 +38,13 @@ fn read_head(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
         if bytes.len() > MOST_HEAD {
             return None;
         }
+        let count = stream.read(&mut part).ok().filter(|count| *count > 0)?;
+        bytes.extend_from_slice(&part[..count]);
     }
 }
 
 /// Returns the value of a header.
-fn header<'h>(head: &'h str, name: &str) -> Option<&'h str> {
+pub fn header<'h>(head: &'h str, name: &str) -> Option<&'h str> {
     let mut lines = head.lines().skip(1);
     lines.find_map(|line| {
         let (known, value) = line.split_once(':')?;
@@ -50,7 +53,7 @@ fn header<'h>(head: &'h str, name: &str) -> Option<&'h str> {
 }
 
 /// Reports whether a request names this machine, not a name that leads here.
-fn is_local(host: &str) -> bool {
+pub fn is_local(host: &str) -> bool {
     let name = match host.rsplit_once(':') {
         Some((name, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => name,
         _ => host,
@@ -63,50 +66,59 @@ fn is_local(host: &str) -> bool {
 fn serve(browser: &Arc<Browser>, mut stream: TcpStream) {
     let _ = stream.set_nodelay(true);
     let mut pending = Vec::new();
-    loop {
-        let Some((head, rest)) = read_head(&mut stream) else {
-            return;
+    while let Some((head, rest)) = read_head(&mut stream, pending) {
+        pending = match serve_request(browser, stream, &head, rest) {
+            Some((same, rest)) => {
+                stream = same;
+                rest
+            }
+            None => return,
         };
-        pending.extend(rest);
-        let mut words = head.split_ascii_whitespace();
-        let (_, path) = (words.next(), words.next().unwrap_or("/").to_owned());
-        let host = header(&head, "host").unwrap_or("").to_owned();
-        if !is_local(&host) {
-            respond(
-                &mut stream,
-                "500 Internal Server Error",
-                "Host header is not allowed",
-            );
-            return;
-        }
-        if let Some(key) = header(&head, "sec-websocket-key") {
-            if header(&head, "origin").is_some() {
-                respond(&mut stream, "403 Forbidden", "Origins are not allowed");
-                return;
-            }
-            let answer = format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
-                 Sec-WebSocket-Accept: {}\r\n\r\n",
-                accept_key(key)
-            );
-            if stream.write_all(answer.as_bytes()).is_ok() {
-                talk(browser, stream, &path, &pending);
-            }
-            return;
-        }
-        let (status, body) = answer(browser, &path, &host);
-        respond(&mut stream, status, &body);
-        if header(&head, "connection").is_some_and(|value| value.eq_ignore_ascii_case("close")) {
-            return;
-        }
     }
 }
 
-/// Writes a response.
-fn respond(stream: &mut TcpStream, status: &str, body: &str) {
+/// Answers one request, whose head was read. Returns the connection and what
+/// came after the request if it goes on.
+pub fn serve_request(
+    browser: &Arc<Browser>,
+    mut stream: TcpStream,
+    head: &str,
+    rest: Vec<u8>,
+) -> Option<(TcpStream, Vec<u8>)> {
+    let path = head.split_ascii_whitespace().nth(1).unwrap_or("/");
+    let host = header(head, "host").unwrap_or("");
+    if !is_local(host) {
+        let why = "Host header is not allowed";
+        respond(&mut stream, "500 Internal Server Error", JSON, why);
+        return None;
+    }
+    if header(head, "sec-websocket-key").is_some() {
+        if header(head, "origin").is_some() {
+            respond(
+                &mut stream,
+                "403 Forbidden",
+                JSON,
+                "Origins are not allowed",
+            );
+            return None;
+        }
+        talk(browser, Socket::accept(stream, head)?, path, &rest);
+        return None;
+    }
+    let (status, body) = answer(browser, path, host);
+    respond(&mut stream, status, JSON, &body);
+    let connection = header(head, "connection").unwrap_or("");
+    (!connection.eq_ignore_ascii_case("close")).then_some((stream, rest))
+}
+
+/// The type of JSON as Chrome names it.
+const JSON: &str = "application/json; charset=UTF-8";
+
+/// Writes a response with content of a type.
+pub fn respond(stream: &mut TcpStream, status: &str, kind: &str, body: &str) {
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json; charset=UTF-8\r\n\
-         Content-Length: {}\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\n\
+         Cache-Control: no-cache\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(head.as_bytes());
@@ -140,7 +152,9 @@ fn answer(browser: &Browser, path: &str, host: &str) -> (&'static str, String) {
         "/json/new" => {
             let address = url::percent_decode(query.as_bytes());
             let address = String::from_utf8_lossy(&address).into_owned();
-            let made = browser.open(&address, None).unwrap_or_default();
+            let made = browser
+                .open(&address, None, false, false)
+                .unwrap_or_default();
             let targets = browser.list();
             let found = targets
                 .iter()
@@ -152,51 +166,95 @@ fn answer(browser: &Browser, path: &str, host: &str) -> (&'static str, String) {
     ("200 OK", body.to_string())
 }
 
-/// Talks to a client over a web socket.
-fn talk(browser: &Browser, mut stream: TcpStream, path: &str, pending: &[u8]) {
-    let Ok(writer) = stream.try_clone() else {
-        return;
-    };
-    let writer = Arc::new(Mutex::new(writer));
-    let own = Arc::clone(&writer);
-    let write = move |frame: &Frame| {
-        let _ = lock(&own).write_all(&frame.write(None));
-    };
-    let reply = write.clone();
-    let connection = browser.connect(Arc::new(move |text| write(&Frame::Text(text))));
-    if let Some(target) = path.strip_prefix("/devtools/page/")
-        && !browser.follow(connection, target)
-    {
-        browser.disconnect(connection);
-        let _ = stream.shutdown(Shutdown::Both);
-        return;
+/// Ends a connection of a client.
+pub type Closer = Arc<dyn Fn() + Send + Sync>;
+
+/// A web socket of a client.
+pub struct Socket {
+    /// The connection.
+    stream: TcpStream,
+    /// The connection to write to.
+    writer: Arc<Mutex<TcpStream>>,
+}
+
+impl Socket {
+    /// Accepts a client that asks for a web socket.
+    pub fn accept(mut stream: TcpStream, head: &str) -> Option<Socket> {
+        let answer = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {}\r\n\r\n",
+            accept_key(header(head, "sec-websocket-key")?)
+        );
+        stream.write_all(answer.as_bytes()).ok()?;
+        let writer = Arc::new(Mutex::new(stream.try_clone().ok()?));
+        Some(Socket { stream, writer })
     }
-    let mut reader = Reader::for_server();
-    let mut part = vec![0; 256 * 1024];
-    let mut frames = Vec::new();
-    let mut is_open = reader.feed(pending, &mut frames).is_ok();
-    while is_open {
-        for frame in frames.drain(..) {
-            match frame {
-                Frame::Text(text) => browser.receive(connection, &text),
-                Frame::Ping(data) => reply(&Frame::Pong(data)),
-                Frame::Close(end) => {
-                    reply(&Frame::Close(end));
-                    is_open = false;
-                }
-                _ => {}
-            }
-        }
-        if !is_open {
-            break;
-        }
-        is_open = match stream.read(&mut part) {
-            Ok(0) | Err(_) => false,
-            Ok(count) => reader.feed(&part[..count], &mut frames).is_ok(),
+
+    /// Returns where messages for the client go.
+    pub fn sink(&self) -> Sink {
+        let writer = Arc::clone(&self.writer);
+        Arc::new(move |text| {
+            let _ = lock(&writer).write_all(&Frame::Text(text).write(None));
+        })
+    }
+
+    /// Returns what ends the connection.
+    pub fn closer(&self) -> Closer {
+        let writer = Arc::clone(&self.writer);
+        Arc::new(move || {
+            let mut writer = lock(&writer);
+            let _ = writer.write_all(&Frame::Close(None).write(None));
+            let _ = writer.shutdown(Shutdown::Both);
+        })
+    }
+
+    /// Ends the connection.
+    pub fn close(&self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+
+    /// Takes messages of the client until it leaves. `pending` came with the
+    /// request.
+    pub fn read(&mut self, pending: &[u8], take: impl Fn(&str)) {
+        let reply = |frame: &Frame| {
+            let _ = lock(&self.writer).write_all(&frame.write(None));
         };
+        let mut reader = Reader::for_server();
+        let mut part = vec![0; 256 * 1024];
+        let mut frames = Vec::new();
+        let mut is_open = reader.feed(pending, &mut frames).is_ok();
+        while is_open {
+            for frame in frames.drain(..) {
+                match frame {
+                    Frame::Text(text) => take(&text),
+                    Frame::Ping(data) => reply(&Frame::Pong(data)),
+                    Frame::Close(end) => {
+                        reply(&Frame::Close(end));
+                        is_open = false;
+                    }
+                    _ => {}
+                }
+            }
+            if !is_open {
+                break;
+            }
+            is_open = match self.stream.read(&mut part) {
+                Ok(0) | Err(_) => false,
+                Ok(count) => reader.feed(&part[..count], &mut frames).is_ok(),
+            };
+        }
+    }
+}
+
+/// Talks to a client over a web socket.
+fn talk(browser: &Browser, mut socket: Socket, path: &str, pending: &[u8]) {
+    let connection = browser.connect(socket.sink());
+    let target = path.strip_prefix("/devtools/page/");
+    if target.is_none_or(|target| browser.follow(connection, target)) {
+        socket.read(pending, |text| browser.receive(connection, text));
     }
     browser.disconnect(connection);
-    let _ = stream.shutdown(Shutdown::Both);
+    socket.close();
 }
 
 /// Talks to the program that started this one over its files 3 and 4 until it

@@ -1,14 +1,19 @@
 //! Encryption, done by rustls.
 
 use crate::Error;
+use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, ring};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::server::ParsedCertificate;
 use rustls::{
     ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme,
 };
 use std::io::{Read, Write};
 use std::sync::{Arc, OnceLock};
+
+/// The SHA-256 hash of a public key as certificates hold it.
+pub type KeyHash = [u8; 32];
 
 /// Details of an encrypted connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +67,86 @@ impl ServerCertVerifier for AcceptAll {
     }
 }
 
+/// Accepts certificates with certain keys and others as usual.
+#[derive(Debug)]
+struct AcceptKeys {
+    /// Checks the others.
+    usual: Arc<WebPkiServerVerifier>,
+    /// The hashes of the keys.
+    keys: Arc<[KeyHash]>,
+}
+
+impl ServerCertVerifier for AcceptKeys {
+    fn verify_server_cert(
+        &self,
+        own: &CertificateDer<'_>,
+        others: &[CertificateDer<'_>],
+        name: &ServerName<'_>,
+        status: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let is_known = |certificate: &CertificateDer<'_>| {
+            ParsedCertificate::try_from(certificate).is_ok_and(|parsed| {
+                let key = parsed.subject_public_key_info();
+                let hash = ::ring::digest::digest(&::ring::digest::SHA256, &key);
+                self.keys.iter().any(|known| known == hash.as_ref())
+            })
+        };
+        if std::iter::once(own).chain(others).any(is_known) {
+            return Ok(ServerCertVerified::assertion());
+        }
+        self.usual
+            .verify_server_cert(own, others, name, status, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.usual
+            .verify_tls12_signature(message, certificate, signature)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.usual
+            .verify_tls13_signature(message, certificate, signature)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.usual.supported_verify_schemes()
+    }
+}
+
+/// Returns the authorities servers are trusted by.
+fn roots() -> RootCertStore {
+    RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    }
+}
+
+/// Returns settings for connections that also accept certificates with certain
+/// keys.
+#[allow(deprecated)]
+fn config_with(keys: &Arc<[KeyHash]>, http2: bool) -> Arc<ClientConfig> {
+    let provider = Arc::new(ring::default_provider());
+    let usual = WebPkiServerVerifier::builder_with_provider(Arc::new(roots()), provider)
+        .build()
+        .expect("there are authorities");
+    let keys = Arc::clone(keys);
+    let mut config = ClientConfig::clone(&config(false, http2));
+    config
+        .dangerous()
+        .set_certificate_verifier(Arc::new(AcceptKeys { usual, keys }));
+    Arc::new(config)
+}
+
 /// Returns the settings for connections, made on first use.
 #[allow(deprecated)]
 fn config(insecure: bool, http2: bool) -> Arc<ClientConfig> {
@@ -79,10 +164,9 @@ fn config(insecure: bool, http2: bool) -> Arc<ClientConfig> {
                     .with_custom_certificate_verifier(Arc::new(AcceptAll(provider)))
                     .with_no_client_auth()
             } else {
-                let roots = RootCertStore {
-                    roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-                };
-                builder.with_root_certificates(roots).with_no_client_auth()
+                builder
+                    .with_root_certificates(roots())
+                    .with_no_client_auth()
             };
             if http2 {
                 config.alpn_protocols.push(b"h2".to_vec());
@@ -110,11 +194,20 @@ impl Session {
     /// # Errors
     ///
     /// Fails when the host is not a valid name.
-    pub(crate) fn new(host: &str, insecure: bool, http2: bool) -> Result<Self, Error> {
+    pub(crate) fn new(
+        host: &str,
+        insecure: bool,
+        http2: bool,
+        keys: &Arc<[KeyHash]>,
+    ) -> Result<Self, Error> {
         let host = host.trim_matches(['[', ']']).trim_end_matches('.');
         let name = ServerName::try_from(host.to_owned())
             .map_err(|_| Error::Tls("bad host name".into()))?;
-        ClientConnection::new(config(insecure, http2), name)
+        let config = match insecure || keys.is_empty() {
+            true => config(insecure, http2),
+            false => config_with(keys, http2),
+        };
+        ClientConnection::new(config, name)
             .map(|session| Session(Box::new(session)))
             .map_err(|error| explain(&error))
     }

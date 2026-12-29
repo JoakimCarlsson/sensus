@@ -31,15 +31,31 @@ pub struct Device {
     pub has_contrast: bool,
     /// Whether colours are restricted.
     pub has_forced_colors: bool,
-    /// Whether it is used with a finger.
-    pub is_touch: bool,
+    /// How many fingers it can tell apart, 0 without a touch screen.
+    pub touches: u32,
+    /// Whether less is to show through.
+    pub has_less_transparency: bool,
+    /// The widest range of colours it shows: sRGB, P3 or Rec. 2020.
+    pub gamut: u8,
     /// Whether scripts run.
     pub has_scripts: bool,
     /// Whether pages may choose the width they are laid out in.
     pub is_mobile: bool,
+    /// Whether the page is shown in a window of an installed web app's own.
+    pub is_standalone: bool,
     /// How the screen is held, and the angle it was turned by, if that does not
     /// follow from its size.
     pub turn: Option<(&'static str, i32)>,
+    /// The colour schemes the page names for its root: 1 for light, 2 for dark.
+    pub scheme: u8,
+    /// How far the window is from the left of the screen.
+    pub left: f64,
+    /// How far the window is from the top of the screen.
+    pub top: f64,
+    /// The size of the window with what is around the page, if that differs.
+    pub outer: Option<(f64, f64)>,
+    /// Whether the window is not shown.
+    pub is_hidden: bool,
 }
 
 impl Default for Device {
@@ -55,10 +71,18 @@ impl Default for Device {
             is_still: false,
             has_contrast: false,
             has_forced_colors: false,
-            is_touch: false,
+            touches: 0,
+            has_less_transparency: false,
+            gamut: 0,
             has_scripts: true,
             is_mobile: false,
+            is_standalone: false,
             turn: None,
+            scheme: 0,
+            left: 0.0,
+            top: 0.0,
+            outer: None,
+            is_hidden: false,
         }
     }
 }
@@ -721,17 +745,23 @@ fn evaluate(feature: &Feature, device: &Device) -> Option<bool> {
                 "overflow-block" if device.is_print => "paged",
                 "overflow-inline" if device.is_print => "none",
                 "overflow-block" | "overflow-inline" => "scroll",
-                "color-gamut" => "srgb",
+                "color-gamut" => {
+                    let held = &words_of(name)[..=usize::from(device.gamut.min(2))];
+                    let mut held = held.iter().rev();
+                    return Some(held.any(|word| compare_word(feature, word)));
+                }
                 "dynamic-range" | "video-dynamic-range" => "standard",
                 "inverted-colors" => "none",
-                "pointer" | "any-pointer" if device.is_touch => "coarse",
+                "pointer" | "any-pointer" if device.touches > 0 => "coarse",
                 "pointer" | "any-pointer" => "fine",
-                "hover" | "any-hover" if device.is_touch => "none",
+                "hover" | "any-hover" if device.touches > 0 => "none",
                 "hover" | "any-hover" => "hover",
+                "display-mode" if device.is_standalone => "standalone",
                 "display-mode" => "browser",
                 "scripting" if !device.has_scripts => "none",
                 "scripting" => "enabled",
                 "prefers-reduced-motion" if device.is_still => "reduce",
+                "prefers-reduced-transparency" if device.has_less_transparency => "reduce",
                 "prefers-contrast" if device.has_contrast => "more",
                 "prefers-color-scheme" if device.is_dark => "dark",
                 "prefers-color-scheme" => "light",

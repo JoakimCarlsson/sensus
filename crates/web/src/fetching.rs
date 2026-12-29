@@ -1,8 +1,10 @@
 //! Getting things from elsewhere. The program around the page moves the bytes;
 //! what may be asked for and seen is decided here.
 
+use crate::isolation::{self, Embedding};
 use crate::mime::{Mime, split_list};
 use crate::origin::Origin;
+use crate::resource::{Ending, Record, Trip};
 use crate::service::registry::{Answer, Asked, News, Version, open, tell};
 use crate::web::Web;
 use dom::NodeRef;
@@ -112,6 +114,15 @@ impl Redirect {
     }
 }
 
+/// The pages around a window, as far as cookies care.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Site {
+    /// The scheme and registrable domain of the outermost page.
+    pub top: String,
+    /// Whether a page of another site is among them.
+    pub is_cross: bool,
+}
+
 /// What a page asks for.
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -125,8 +136,13 @@ pub struct Request {
     pub own_headers: Vec<(String, String)>,
     /// Whether the response is handed over in pieces.
     pub in_pieces: bool,
+    /// Whether pieces come only as fast as [`crate::web::Client::took`] is told
+    /// that they were of use.
+    pub is_paced: bool,
     /// The body.
     pub body: Option<Vec<u8>>,
+    /// Whether a program gave the body as a `Blob`, which tools do not show.
+    pub is_blob_body: bool,
     /// What it is for, as `Sec-Fetch-Dest` names it.
     pub destination: &'static str,
     /// What tools call the kind of request if it is not for an element.
@@ -151,17 +167,37 @@ pub struct Request {
     pub is_careful: bool,
     /// The number of the place whose document asks, or 0.
     pub place: u32,
-    /// Whether it only asks a server for permission.
-    pub is_preflight: bool,
+    /// The request it asks a server for permission for, if it does only that.
+    pub asker: Option<Box<Request>>,
+    /// The address of the style sheet that asks, if one does.
+    pub sheet: Option<String>,
     /// The number service workers know the window or worker by that asks, or
     /// 0 if none is to answer.
     pub client: u32,
+    /// Why it must not be sent, if the page may not ask for it.
+    pub refusal: Option<&'static str>,
     /// Whether it is for a document that is loaded again or that the history
     /// leads to.
     pub visit: Visit,
     /// Whether it goes on without the window that asks.
     pub is_lasting: bool,
+    /// Whether cookies for its own site only stay behind: it is asked for
+    /// from, or came by way of, another site.
+    pub is_foreign: bool,
+    /// Whether it is for the document of a window that is inside no other.
+    pub is_top: bool,
+    /// What the document that asks demands of what it embeds.
+    pub embedding: Embedding,
+    /// The site of the pages around the request, if it is made in a page.
+    pub site: Option<Site>,
+    /// What programs are told made it, or nothing if they are not told of it.
+    pub initiator: &'static str,
+    /// Whether the page is not drawn before the response is there.
+    pub is_blocking: bool,
 }
+
+/// The numbers of the place and of the window or worker that ask for something.
+pub type Asker = (u32, u32);
 
 /// Why a document is asked for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -184,7 +220,9 @@ impl Request {
             headers: Vec::new(),
             own_headers: Vec::new(),
             in_pieces: false,
+            is_paced: false,
             body: None,
+            is_blob_body: false,
             destination,
             api: "Fetch",
             mode: Mode::NoCors,
@@ -197,11 +235,38 @@ impl Request {
             sends_cookies: true,
             is_careful: false,
             place: 0,
-            is_preflight: false,
+            asker: None,
+            sheet: None,
+            refusal: None,
             client: 0,
             visit: Visit::New,
             is_lasting: false,
+            is_foreign: false,
+            is_top: false,
+            embedding: Embedding::Open,
+            site: None,
+            initiator: "",
+            is_blocking: false,
         }
+    }
+
+    /// Returns the request as one that programs are told of as made by
+    /// something.
+    #[must_use]
+    pub fn made_by(mut self, initiator: &'static str) -> Request {
+        self.initiator = initiator;
+        self
+    }
+
+    /// Returns what tells the global object that asks from others.
+    fn asker_key(&self) -> Asker {
+        (self.place, self.client)
+    }
+
+    /// Reports whether what is told about it is left to those who get the
+    /// response: it is for a document or a worker.
+    fn is_handed_on(&self) -> bool {
+        self.mode == Mode::Navigate && self.place != 0 || self.destination == "worker"
     }
 
     /// Returns the request for what an element with a `crossorigin` attribute
@@ -234,6 +299,42 @@ pub enum Tainting {
     Redirect,
 }
 
+/// How the address of something relates to who asks for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Relation {
+    /// Both have one origin.
+    #[default]
+    SameOrigin,
+    /// Both have one owner and one scheme.
+    SameSite,
+    /// Neither is so.
+    CrossSite,
+}
+
+impl Relation {
+    /// Relates an address to the origin that asks for it.
+    fn of(url: &Url, origin: &str) -> Relation {
+        if url.origin() == origin {
+            return Relation::SameOrigin;
+        }
+        let asker = Url::parse(origin, None).and_then(|url| Origin::of(&url));
+        let target = Origin::of(url);
+        match asker.zip(target) {
+            Some((asker, target)) if asker.is_same_site(&target) => Relation::SameSite,
+            _ => Relation::CrossSite,
+        }
+    }
+
+    /// Returns what `Sec-Fetch-Site` calls it.
+    fn name(self) -> &'static str {
+        match self {
+            Relation::SameOrigin => "same-origin",
+            Relation::SameSite => "same-site",
+            Relation::CrossSite => "cross-site",
+        }
+    }
+}
+
 /// What came back.
 #[derive(Clone, Debug)]
 pub struct Response {
@@ -255,6 +356,10 @@ pub struct Response {
     pub is_partial: bool,
     /// Whether a service worker returned it.
     pub is_served: bool,
+    /// When its parts happened, if it came over the network.
+    pub trip: Option<Box<Trip>>,
+    /// What is to be told about a request for a document or worker.
+    pub record: Option<Box<Record>>,
 }
 
 /// A part of a response.
@@ -265,7 +370,7 @@ pub enum Piece {
     /// A part of the body.
     Data(Vec<u8>),
     /// The body is complete.
-    End,
+    End(Ending),
     /// There is no response, or it broke off.
     Failed(String),
 }
@@ -281,6 +386,8 @@ pub struct Flow {
     /// The number of the window or worker that follows it, or 0 if it goes on
     /// without that.
     client: u32,
+    /// What programs will be told about it, with who asked.
+    record: Option<(Asker, Box<Record>)>,
 }
 
 /// Reports whether an address has a port no page may use.
@@ -309,6 +416,8 @@ impl Response {
             is_redirected: false,
             is_partial: false,
             is_served: false,
+            trip: None,
+            record: None,
         }
     }
 
@@ -349,10 +458,16 @@ pub struct Waiting {
     pub held: Vec<AnyGc>,
     /// What to do with the response.
     work: Work,
+    /// What else is done with it, with cells that must stay alive.
+    pub others: Vec<(Vec<AnyGc>, Work)>,
     /// The request as it is now.
     request: Request,
     /// How often the server named another address.
     hops: u32,
+    /// The origin that asked first.
+    asker: String,
+    /// The most distant relation of an address left behind to that origin.
+    left: Relation,
     /// How much of the response the page may see.
     tainting: Tainting,
     /// Whether the permission of the server is being asked for.
@@ -367,6 +482,8 @@ pub struct Waiting {
     server: Option<Arc<Version>>,
     /// What that returned until now if all of it is wanted at once.
     coming: Option<Box<Response>>,
+    /// What programs will be told about it.
+    record: Option<Box<Record>>,
 }
 
 /// Reports whether a header can be sent to anybody.
@@ -403,13 +520,28 @@ pub fn is_safe_header(name: &str, value: &str) -> bool {
 }
 
 /// Reports whether an address cannot be read or changed on the way.
-fn is_trustworthy(url: &Url) -> bool {
+pub fn is_trustworthy(url: &Url) -> bool {
     let host = url.hostname();
     ["https", "wss", "file"].contains(&url.scheme())
         || host == "localhost"
         || host.ends_with(".localhost")
         || host.starts_with("127.")
         || host == "[::1]"
+}
+
+/// Returns the client hints of a browser that was not told to pretend
+/// otherwise, for one that calls itself `agent`.
+pub fn default_hints(agent: &str) -> Vec<(&'static str, String)> {
+    let version = agent.split_once("Chrome/").map_or("", |(_, rest)| rest);
+    let major = version.split('.').next().unwrap_or_default();
+    vec![
+        (
+            "Sec-CH-UA",
+            format!("\"Chromium\";v=\"{major}\", \"Not.A/Brand\";v=\"99\""),
+        ),
+        ("Sec-CH-UA-Mobile", "?0".to_owned()),
+        ("Sec-CH-UA-Platform", "\"Linux\"".to_owned()),
+    ]
 }
 
 /// Returns what the server is told about the page that asks.
@@ -552,17 +684,32 @@ impl Waiting {
         })
     }
 
-    /// Returns the request as it is sent.
-    fn packed(&self) -> Request {
+    /// Returns the most distant relation of any address on the way to the
+    /// origin that asked. Nothing relates to what a user asked for.
+    fn relation(&self) -> Relation {
+        if self.asker == "null" && self.request.referrer.is_none() {
+            return Relation::SameOrigin;
+        }
+        self.left.max(Relation::of(&self.request.url, &self.asker))
+    }
+
+    /// Returns the request as it is sent, or the one that asks for permission.
+    fn packed(&self, is_asking: bool) -> Request {
         let mut request = self.request.clone();
+        let relation = self.relation();
+        request.is_foreign |= relation == Relation::CrossSite;
         let is_cross = self.is_cross();
         request.sends_cookies = match request.credentials {
             Credentials::Omit => false,
-            Credentials::Include => true,
+            Credentials::Include => {
+                request.mode != Mode::NoCors
+                    || request.embedding != Embedding::Credentialless
+                    || !is_cross
+            }
             Credentials::SameOrigin => !is_cross && self.tainting == Tainting::Basic,
         };
         let is_cors = self.tainting == Tainting::Cors;
-        if self.is_asking {
+        if is_asking {
             let names = self.unsafe_names();
             request.headers = vec![
                 ("Accept".to_owned(), "*/*".to_owned()),
@@ -572,7 +719,7 @@ impl Waiting {
                 let name = "Access-Control-Request-Headers".to_owned();
                 request.headers.push((name, names.join(",")));
             }
-            request.is_preflight = true;
+            request.asker = Some(Box::new(self.packed(false)));
             request.method = "OPTIONS".to_owned();
             request.body = None;
             request.sends_cookies = false;
@@ -584,12 +731,12 @@ impl Waiting {
             }
         };
         let is_quiet = ["GET", "HEAD"].contains(&&*self.request.method);
-        add("Accept", accept_of(request.destination));
-        if !self.is_asking {
+        if !is_asking {
             for (name, value) in &self.request.own_headers {
                 add(name, value);
             }
         }
+        add("Accept", accept_of(request.destination));
         if is_cors || !is_quiet {
             let is_hidden = !is_cors
                 && match self.request.policy.as_str() {
@@ -614,14 +761,13 @@ impl Waiting {
             };
             add("Sec-Fetch-Dest", destination);
             add("Sec-Fetch-Mode", self.request.mode.name());
-            let site = if self.request.referrer.is_none() && self.request.mode == Mode::Navigate {
-                "none"
-            } else if is_cross {
-                "cross-site"
-            } else {
-                "same-origin"
-            };
+            let is_typed = self.request.referrer.is_none() && self.request.mode == Mode::Navigate;
+            let site = if is_typed { "none" } else { relation.name() };
             add("Sec-Fetch-Site", site);
+            let is_crossing = matches!(relation, Relation::CrossSite);
+            if is_crossing && self.request.credentials == Credentials::Include {
+                add("Sec-Fetch-Storage-Access", "none");
+            }
         }
         request
     }
@@ -630,8 +776,10 @@ impl Waiting {
     fn follow(&mut self, response: &Response, location: &str) -> Result<(), &'static str> {
         self.hops += 1;
         if self.hops > MOST_REDIRECTS {
-            return Err("too many redirects");
+            return Err("net::ERR_TOO_MANY_REDIRECTS");
         }
+        self.left = self.relation();
+        let from = self.request.url.clone();
         let request = &mut self.request;
         let mut url = Url::parse(location, Some(&request.url)).ok_or("a broken redirect")?;
         if url.fragment().is_none() {
@@ -672,6 +820,9 @@ impl Waiting {
         }
         request.url = url;
         self.is_allowed = false;
+        if let Some(record) = &mut self.record {
+            record.turn(&self.request, &from, response);
+        }
         Ok(())
     }
 }
@@ -694,12 +845,21 @@ impl Web {
         if let Some(global) = self.global_for(document) {
             request.origin = self.origin_of(global);
             let scope = self.scope_of(global);
+            request.site = Some(self.site_around(global));
             if let Some(scope) = scope {
+                request.embedding = self.embedding_of(global);
                 request.client = scope.visitor.get();
             }
             if let Some(window) = scope.and_then(|scope| scope.window.as_ref()) {
                 request.place = window.place.id;
             }
+        }
+        if let Some(global) = self.global_for(document) {
+            let parent = self.parent_of(global);
+            request.is_top = parent.is_none();
+            let own = Url::parse(&request.origin, None);
+            let target = own.as_ref().unwrap_or(&request.url);
+            request.is_foreign = self.is_under_strangers(parent, target);
         }
         if let Some(info) = crate::document::info(document) {
             request.referrer = Some(self.referrer_url(document));
@@ -737,7 +897,49 @@ impl Web {
         held: Vec<AnyGc>,
         work: impl FnOnce(&Web, &[AnyGc], Outcome) + 'static,
     ) -> u32 {
-        let ticket = self.start(request, held, Box::new(work), false);
+        self.fetch_as(self.take_ticket(), request, held, work)
+    }
+
+    /// Does what [`Web::fetch`] does, but shares the answer with requests of the
+    /// same document for the same thing that are under way.
+    pub fn fetch_shared(
+        &self,
+        request: Request,
+        held: Vec<AnyGc>,
+        work: impl FnOnce(&Web, &[AnyGc], Outcome) + 'static,
+    ) {
+        let is_same = |waiting: &&mut Waiting| {
+            let own = &waiting.request;
+            waiting.hops == 0
+                && own.api == request.api
+                && own.client == request.client
+                && own.place == request.place
+                && own.url == request.url
+                && own.destination == request.destination
+                && own.mode == request.mode
+                && own.credentials == request.credentials
+        };
+        let mut fetches = self.roots.fetches.borrow_mut();
+        if let Some(same) = fetches.values_mut().find(is_same) {
+            same.others.push((held, Box::new(work)));
+            if let Some(record) = same.record.as_mut().filter(|_| request.is_blocking) {
+                record.is_blocking = true;
+            }
+            return;
+        }
+        drop(fetches);
+        self.fetch(request, held, work);
+    }
+
+    /// Does what [`Web::fetch`] does with a number that was taken before.
+    pub fn fetch_as(
+        &self,
+        ticket: u32,
+        request: Request,
+        held: Vec<AnyGc>,
+        work: impl FnOnce(&Web, &[AnyGc], Outcome) + 'static,
+    ) -> u32 {
+        self.start(ticket, request, held, Box::new(work), false);
         self.advance(ticket);
         ticket
     }
@@ -773,7 +975,7 @@ impl Web {
                 if !body.is_empty() {
                     web.piece(ticket, Piece::Data(body));
                 }
-                web.piece(ticket, Piece::End);
+                web.piece(ticket, Piece::End(Ending::default()));
             }
         };
         let flow = Flow {
@@ -781,8 +983,10 @@ impl Web {
             work: std::rc::Rc::new(work),
             server: None,
             client,
+            record: None,
         };
-        let ticket = self.start(request, held, Box::new(begin), false);
+        let ticket = self.take_ticket();
+        self.start(ticket, request, held, Box::new(begin), false);
         number.set(ticket);
         self.roots.flows.borrow_mut().insert(ticket, flow);
         self.advance(ticket);
@@ -791,14 +995,20 @@ impl Web {
 
     /// Hands over a part of a response.
     pub fn piece(&self, ticket: u32, piece: Piece) {
-        let is_last = matches!(piece, Piece::End | Piece::Failed(_));
+        let is_last = matches!(piece, Piece::End(_) | Piece::Failed(_));
         let found = {
             let mut flows = self.roots.flows.borrow_mut();
             let found = flows
                 .get(&ticket)
                 .map(|flow| (flow.held.clone(), flow.work.clone()));
-            if is_last {
-                flows.remove(&ticket);
+            let record = is_last.then(|| flows.remove(&ticket)?.record).flatten();
+            drop(flows);
+            if let Some((asker, mut record)) = record {
+                match &piece {
+                    Piece::End(ending) => record.end(*ending, ending.encoded),
+                    _ => record.fail(true),
+                }
+                self.note_request(asker, record);
             }
             found
         };
@@ -812,12 +1022,13 @@ impl Web {
     /// Hands over an answer that is there already as if it was fetched.
     pub fn answer(
         &self,
+        ticket: u32,
         held: Vec<AnyGc>,
         outcome: Outcome,
         work: impl FnOnce(&Web, &[AnyGc], Outcome) + 'static,
     ) -> u32 {
         let request = Request::get(crate::document::blank(), "document");
-        let ticket = self.start(request, held, Box::new(work), false);
+        self.start(ticket, request, held, Box::new(work), false);
         self.queue_task(Vec::new(), move |web, _| web.finish(ticket, outcome));
         ticket
     }
@@ -829,7 +1040,8 @@ impl Web {
         let work = Box::new(move |_: &Web, _: &[AnyGc], outcome| {
             *inner.borrow_mut() = Some(outcome);
         });
-        let ticket = self.start(request, Vec::new(), work, true);
+        let ticket = self.take_ticket();
+        self.start(ticket, request, Vec::new(), work, true);
         self.advance(ticket);
         while result.borrow().is_none() {
             if let Some(news) = self.mailbox.take_answer(ticket) {
@@ -853,13 +1065,29 @@ impl Web {
         outcome.expect("the loop ended")
     }
 
-    /// Notes a new request.
-    fn start(&self, request: Request, held: Vec<AnyGc>, work: Work, is_blocking: bool) -> u32 {
+    /// Returns a number for a new request.
+    pub fn take_ticket(&self) -> u32 {
         let ticket = self.next_ticket.get();
         self.next_ticket.set(ticket + 1);
+        ticket
+    }
+
+    /// Notes a new request.
+    fn start(
+        &self,
+        ticket: u32,
+        request: Request,
+        held: Vec<AnyGc>,
+        work: Work,
+        is_blocking: bool,
+    ) {
         let waiting = Waiting {
+            record: Record::begin(&request),
+            asker: request.origin.clone(),
+            left: Relation::SameOrigin,
             held,
             work,
+            others: Vec::new(),
             request,
             hops: 0,
             tainting: Tainting::Basic,
@@ -871,13 +1099,29 @@ impl Web {
             coming: None,
         };
         self.roots.fetches.borrow_mut().insert(ticket, waiting);
-        ticket
     }
 
-    /// Forgets a request.
+    /// Forgets a request. Programs are told that it ended.
     pub fn stop_fetch(&self, ticket: u32) {
-        let asked = self.roots.fetches.borrow_mut().remove(&ticket);
-        let coming = self.roots.flows.borrow_mut().remove(&ticket);
+        self.drop_fetch(ticket, true);
+    }
+
+    /// Forgets a request. The flag tells whether programs hear that it ended.
+    fn drop_fetch(&self, ticket: u32, tells: bool) {
+        let mut asked = self.roots.fetches.borrow_mut().remove(&ticket);
+        let mut coming = self.roots.flows.borrow_mut().remove(&ticket);
+        let begun = coming.as_mut().and_then(|own| own.record.take());
+        let has_begun = begun.is_some();
+        let record = begun.or_else(|| {
+            let own = asked.as_mut()?;
+            let is_ours = !own.request.is_handed_on();
+            let record = own.record.take().filter(|_| is_ours);
+            Some((own.request.asker_key(), record?))
+        });
+        if let Some((asker, mut record)) = record.filter(|_| tells) {
+            record.fail(has_begun);
+            self.note_request(asker, record);
+        }
         let server = asked.as_ref().and_then(|asked| asked.server.as_ref());
         let server = server.or_else(|| coming.as_ref()?.server.as_ref());
         if let Some(server) = server {
@@ -908,7 +1152,7 @@ impl Web {
         }
         tickets.sort_unstable();
         for ticket in tickets {
-            self.stop_fetch(ticket);
+            self.drop_fetch(ticket, false);
         }
     }
 
@@ -958,30 +1202,39 @@ impl Web {
         };
         match url.scheme() {
             "http" | "https" => {}
-            "file" => return Next::Send(request.clone()),
-            "about" if url.path() == "blank" => {
+            "file" | "chrome-extension" | "devtools" => return Next::Send(request.clone()),
+            "about" if url.path() == "blank" && request.mode == Mode::Navigate => {
                 return local("text/html;charset=utf-8".to_owned(), Vec::new());
             }
             "data" => {
                 return match read_data_url(&url) {
-                    Some((kind, body)) => local(kind.to_string(), body),
+                    Some((kind, body)) => {
+                        let next = local(kind.to_string(), body);
+                        if let Next::Done(Ok(response)) = &next {
+                            self.client.made(ticket, request, response);
+                        }
+                        next
+                    }
                     None => fail("the address is broken"),
                 };
             }
             "blob" => return self.read_blob_url(request, local),
-            _ => return fail("nobody knows the scheme of the address"),
+            _ => return fail("net::ERR_ABORTED"),
         }
         if let Some((version, asked)) = self.serve(ticket, waiting) {
             waiting.server = Some(Arc::clone(&version));
+            if let Some(record) = &mut waiting.record {
+                record.serve();
+            }
             return Next::Serve(version, asked);
         }
         let request = &waiting.request;
         if is_blocked_port(&url) {
-            return fail("the port is not allowed");
+            return fail("net::ERR_UNSAFE_PORT");
         }
         let is_free = request.mode == Mode::Navigate;
         if is_free || (!waiting.is_cross() && waiting.tainting == Tainting::Basic) {
-            return Next::Send(waiting.packed());
+            return Next::Send(waiting.packed(false));
         }
         match request.mode {
             Mode::SameOrigin => return fail("the address is of another origin"),
@@ -996,13 +1249,17 @@ impl Web {
                 waiting.is_asking = !waiting.is_allowed && waiting.needs_permission();
             }
         }
-        Next::Send(waiting.packed())
+        Next::Send(waiting.packed(waiting.is_asking))
     }
 
     /// Returns the service worker that is to answer a request, with what it is
     /// asked, if there is one.
     fn serve(&self, ticket: u32, waiting: &Waiting) -> Option<(Arc<Version>, Box<Asked>)> {
-        if !self.shared.has_services() || waiting.is_passed || waiting.is_asking {
+        if !self.shared.has_services()
+            || self.bypasses_workers.get()
+            || waiting.is_passed
+            || waiting.is_asking
+        {
             return None;
         }
         let request = &waiting.request;
@@ -1203,18 +1460,120 @@ impl Web {
                 Err(message) => Some(Err(message)),
             }
         };
+        self.report_refusal(ticket, result.as_ref());
         match result {
             Some(outcome) => self.finish(ticket, outcome),
             None => self.advance(ticket),
         }
     }
 
+    /// Tells the console of the window that asked if a server did not let
+    /// its page read a response.
+    fn report_refusal(&self, ticket: u32, result: Option<&Outcome>) {
+        let Some(Err(why)) = result else {
+            return;
+        };
+        let reason = match why.as_str() {
+            "the server does not share the response" => {
+                "No 'Access-Control-Allow-Origin' header is present on the requested resource."
+            }
+            "the server gave no permission" => {
+                "Response to preflight request doesn't pass access control check."
+            }
+            _ => return,
+        };
+        let asked = {
+            let fetches = self.roots.fetches.borrow();
+            fetches.get(&ticket).map(|waiting| {
+                let request = &waiting.request;
+                let text = format!(
+                    "Access to fetch at '{}' from origin '{}' has been blocked by CORS policy: {reason}",
+                    request.url, request.origin
+                );
+                (request.place, text)
+            })
+        };
+        let Some((place, text)) = asked else {
+            return;
+        };
+        let window = self.window_at(place);
+        if let Some(scope) = window.and_then(|window| self.scope_of(window)) {
+            self.report_to_console(scope.document(), "javascript", &text);
+        }
+    }
+
     /// Ends a request.
-    fn finish(&self, ticket: u32, outcome: Outcome) {
+    fn finish(&self, ticket: u32, mut outcome: Outcome) {
         let waiting = self.roots.fetches.borrow_mut().remove(&ticket);
-        if let Some(waiting) = waiting {
+        if let Some(mut waiting) = waiting {
+            if waiting.is_asking {
+                self.client.served(ticket, &waiting.request, &outcome);
+            }
+            if let Some(record) = waiting.record.take() {
+                self.record_outcome(ticket, &waiting.request, record, &mut outcome);
+            }
+            if let Ok(response) = &mut outcome {
+                response.trip = None;
+            }
+            let shared = waiting.others.into_iter();
+            let all: Vec<_> = shared
+                .map(|(held, work)| (List::from_vec(&self.heap, held), work, outcome.clone()))
+                .collect();
             let held = List::from_vec(&self.heap, waiting.held);
             (waiting.work)(self, &held, outcome);
+            for (held, work, outcome) in all {
+                work(self, &held, outcome);
+            }
+        }
+    }
+
+    /// Completes what programs are told about a request. For one whose body is
+    /// still to come that waits until it is there, and what led to a document or
+    /// worker is left to those who show or run it.
+    fn record_outcome(
+        &self,
+        ticket: u32,
+        request: &Request,
+        mut record: Box<Record>,
+        outcome: &mut Outcome,
+    ) {
+        let asker = request.asker_key();
+        let seen = outcome.as_mut().ok();
+        let Some(response) = seen.filter(|own| own.tainting != Tainting::Redirect) else {
+            record.fail(false);
+            if !request.is_handed_on() {
+                self.note_request(asker, record);
+            }
+            return;
+        };
+        record.answer(response);
+        if response.is_partial
+            && let Some(flow) = self.roots.flows.borrow_mut().get_mut(&ticket)
+        {
+            flow.record = Some((asker, record));
+            return;
+        }
+        let size = response.body.len() as u64;
+        let ending = response.trip.as_ref().map(|trip| trip.ending);
+        let ending = ending.unwrap_or(Ending {
+            encoded: size,
+            at: None,
+        });
+        let is_unread =
+            response.status >= 400 && ["script", "style"].contains(&request.destination);
+        match is_unread {
+            true => record.end(
+                Ending {
+                    encoded: 0,
+                    ..ending
+                },
+                0,
+            ),
+            false => record.end(ending, size),
+        }
+        match request.is_handed_on() {
+            true => response.record = Some(record),
+            false => self.note_request(asker, record),
         }
     }
 
@@ -1230,7 +1589,11 @@ impl Web {
 
     /// Reports whether something may come without a task for it.
     pub fn is_waiting(&self) -> bool {
-        self.is_fetching() || self.has_busy_workers()
+        self.is_fetching()
+            || self.has_busy_workers()
+            || self.has_busy_sounds()
+            || self.has_busy_codecs()
+            || self.has_busy_recorders()
     }
 
     /// Reports whether anything is still to come.
@@ -1249,6 +1612,9 @@ fn judge_served(waiting: &mut Waiting, mut response: Response) -> Option<Outcome
     let is_document = request.mode == Mode::Navigate;
     let follows = request.redirect == Redirect::Follow && !is_document;
     response.is_served = true;
+    if let Some(record) = &mut waiting.record {
+        record.judge(request, response.tainting, &response);
+    }
     match response.tainting {
         Tainting::Opaque if request.mode != Mode::NoCors => {
             return fail("the service worker returned a response nobody may look into");
@@ -1288,6 +1654,9 @@ fn judge_served(waiting: &mut Waiting, mut response: Response) -> Option<Outcome
     if is_document {
         response.url = waiting.request.url.clone();
     }
+    if !isolation::lets_in(&response, &waiting.packed(false)) {
+        return fail("the server does not let the response be embedded");
+    }
     Some(Ok(response))
 }
 
@@ -1299,6 +1668,8 @@ fn accept_of(destination: &str) -> &'static str {
         }
         "image" => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
         "style" => "text/css,*/*;q=0.1",
+        "json" => "application/json,*/*;q=0.5",
+        "text" => "text/plain,*/*;q=0.5",
         _ => "*/*",
     }
 }
@@ -1313,6 +1684,9 @@ fn judge(waiting: &mut Waiting, mut response: Response) -> Option<Outcome> {
         waiting.is_asking = false;
         waiting.is_allowed = true;
         return None;
+    }
+    if let Some(record) = &mut waiting.record {
+        record.judge(&waiting.request, waiting.tainting, &response);
     }
     if waiting.tainting == Tainting::Cors && !waiting.is_shared(&response) {
         return fail("the server does not share the response");
@@ -1334,6 +1708,9 @@ fn judge(waiting: &mut Waiting, mut response: Response) -> Option<Outcome> {
                 Err(message) => fail(message),
             };
         }
+    }
+    if !isolation::lets_in(&response, &waiting.packed(false)) {
+        return fail("the server does not let the response be embedded");
     }
     response.tainting = waiting.tainting;
     response.url = waiting.request.url.clone();

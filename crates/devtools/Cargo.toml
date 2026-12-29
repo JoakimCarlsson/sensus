@@ -18,6 +18,7 @@ json = { workspace = true }
 layout = { workspace = true }
 net = { workspace = true }
 page = { workspace = true }
+ring = { workspace = true }
 render = { workspace = true }
 time = { workspace = true }
 url = { workspace = true }

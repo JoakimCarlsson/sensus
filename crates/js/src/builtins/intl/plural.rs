@@ -37,7 +37,7 @@ fn construct(vm: &Vm, args: &Args) -> Result {
     let notation = vm.compact_option(options, notation)?;
     let is_compact = matches!(notation, Notation::Compact { .. });
     let digits = vm.digit_options(options, (0, 3), is_compact)?;
-    let tag = resolve(&requested, &[]).tag;
+    let tag = resolve(vm, &requested, &[]).tag;
     let options = Options {
         kind: Kind::Plain,
         notation,

@@ -1,11 +1,11 @@
 //! Pictures, drawings and controls.
 
 use crate::painter::Painter;
-use css::{Property, Word};
+use css::{Property, Value, Word};
 use layout::fragment::{Extra, Shape};
 use layout::shape;
-use layout::tree::{Control, Kind};
-use paint::{Cap, Join, Stroke, Tile};
+use layout::tree::{Control, Kind, flag};
+use paint::{Blend, Cap, Join, Smoothing, Stroke, Tile};
 use paint::{Matrix, Outline, Paint, Point, Projection, Rect, Rule, Segment, Source};
 
 /// The color of controls that are on.
@@ -14,6 +14,27 @@ const ACCENT: [u8; 4] = [0, 117, 255, 255];
 const EDGE: [u8; 4] = [118, 118, 118, 255];
 /// The color of what is not filled.
 const TRACK: [u8; 4] = [239, 239, 239, 255];
+/// How many pixels a side of a picture gets at most if only a part is shown.
+const MOST_PIXELS: f32 = 4096.0;
+
+/// Returns where a whole picture is, if a part of it, given in shares of the
+/// whole, is in some place.
+fn whole(place: &Rect, part: &Rect) -> Rect {
+    let (width, height) = (place.width / part.width, place.height / part.height);
+    Rect::new(
+        place.x - part.x * width,
+        place.y - part.y * height,
+        width,
+        height,
+    )
+}
+
+/// Returns the outline of a rectangle.
+fn rect_outline(rect: &Rect) -> Outline {
+    let mut outline = Outline::default();
+    paint::add_rect(&mut outline, rect);
+    outline
+}
 
 impl Painter<'_> {
     /// Paints what is in a spot that is no box: text, a picture or a control.
@@ -35,7 +56,7 @@ impl Painter<'_> {
     fn replaced(&mut self, spot: u32) {
         let fragment = &self.spot(spot).fragment;
         let own = &self.view.tree[fragment.id];
-        let (Some(matrix), Some(node)) = (self.matrix(spot), own.node) else {
+        let Some(matrix) = self.matrix(spot) else {
             return;
         };
         let content = fragment.content_box().to_rect();
@@ -43,11 +64,19 @@ impl Painter<'_> {
             Some(Extra::Picture(place)) => place.to_rect(),
             _ => content,
         };
-        if content.is_empty() || place.is_empty() {
+        if content.is_empty() || place.is_empty() || own.is(flag::SKIPS) {
             return;
         }
         let (content, place) = (self.snap(&content, &matrix), self.snap(&place, &matrix));
         let style = self.style(spot);
+        let generated = style.get(Property::CONTENT);
+        let Some(node) = own.node.filter(|_| !matches!(generated, Value::Url(_))) else {
+            if let Some(image) = self.image(spot, generated) {
+                let to = (&rect_outline(&content), &content);
+                self.picture(spot, &image, &place, to, &matrix, Blend::Over);
+            }
+            return;
+        };
         if matches!(own.kind, Kind::Shapes(_)) {
             let size = (f64::from(content.width), f64::from(content.height));
             let moved = matrix.after(&Matrix {
@@ -64,10 +93,23 @@ impl Painter<'_> {
                 painter.drawing(node, size, &moved);
             });
         }
-        let across = place.width * matrix.xx.hypot(matrix.yx);
-        let down = place.height * matrix.xy.hypot(matrix.yy);
+        let part = own.view_part();
+        let place = part.map_or(place, |part| whole(&place, &part));
+        let seen = if style.word(Property::OVERFLOW_X) == Word::VISIBLE {
+            place
+        } else {
+            place.shared(&content)
+        };
+        if !self.reaches(&seen, &matrix) {
+            return;
+        }
+        let most = part.map_or(f32::MAX, |_| MOST_PIXELS);
+        let across = (place.width * matrix.xx.hypot(matrix.yx)).min(most);
+        let down = (place.height * matrix.xy.hypot(matrix.yy)).min(most);
         let size = (across.round().max(1.0) as u32, down.round().max(1.0) as u32);
-        let Some(surface) = self.stage.shown(node, size) else {
+        let smoothing = Self::smoothing(style);
+        let is_smooth = smoothing == Smoothing::Smooth;
+        let Some(surface) = self.stage.shown(node, size, is_smooth) else {
             return;
         };
         let (width, height) = (surface.width as f32, surface.height as f32);
@@ -87,7 +129,7 @@ impl Painter<'_> {
             part: [0.0, 0.0, width, height],
             projection: Projection::from(&map),
             repeats: (false, false),
-            smoothing: Self::smoothing(style),
+            smoothing,
         }));
         let border = self.boxes(spot, &matrix);
         let sides: [f32; 4] = [
@@ -98,11 +140,6 @@ impl Painter<'_> {
         ];
         let corners = shape::inner_radii(&border.corners, sides);
         let mut outline = Outline::default();
-        let seen = if style.word(Property::OVERFLOW_X) == Word::VISIBLE {
-            place
-        } else {
-            place.shared(&content)
-        };
         if corners == shape::Corners::default() {
             return self.fill_rect(&seen, &matrix, &paint);
         }

@@ -43,7 +43,97 @@ struct Part {
 }
 
 /// The parts of the library that wait.
-const PARTS: [Part; 8] = [
+const PARTS: [Part; 19] = [
+    Part {
+        install: object::install_reflect,
+        names: &["Reflect"],
+        protos: &[],
+    },
+    Part {
+        install: error::install,
+        names: &[
+            "Error",
+            "EvalError",
+            "RangeError",
+            "ReferenceError",
+            "SyntaxError",
+            "TypeError",
+            "URIError",
+            "AggregateError",
+            "SuppressedError",
+        ],
+        protos: &[
+            Proto::Error,
+            Proto::EvalError,
+            Proto::RangeError,
+            Proto::ReferenceError,
+            Proto::SyntaxError,
+            Proto::TypeError,
+            Proto::UriError,
+            Proto::AggregateError,
+            Proto::SuppressedError,
+            Proto::CompileError,
+            Proto::LinkError,
+            Proto::RuntimeError,
+        ],
+    },
+    Part {
+        install: primitive::install_symbol,
+        names: &["Symbol"],
+        protos: &[Proto::Symbol],
+    },
+    Part {
+        install: primitive::install_boolean,
+        names: &["Boolean"],
+        protos: &[Proto::Boolean],
+    },
+    Part {
+        install: primitive::install_number,
+        names: &["Number", "parseFloat", "parseInt", "isFinite", "isNaN"],
+        protos: &[Proto::Number],
+    },
+    Part {
+        install: primitive::install_bigint,
+        names: &["BigInt"],
+        protos: &[Proto::BigInt],
+    },
+    Part {
+        install: primitive::install_uri,
+        names: &[
+            "decodeURI",
+            "decodeURIComponent",
+            "encodeURI",
+            "encodeURIComponent",
+            "escape",
+            "unescape",
+        ],
+        protos: &[],
+    },
+    Part {
+        install: string::install,
+        names: &["String"],
+        protos: &[Proto::String, Proto::StringIterator],
+    },
+    Part {
+        install: promise::install,
+        names: &["Promise"],
+        protos: &[Proto::Promise],
+    },
+    Part {
+        install: json::install,
+        names: &["JSON"],
+        protos: &[],
+    },
+    Part {
+        install: helper::install,
+        names: &["Iterator", "Proxy"],
+        protos: &[
+            Proto::Iterator,
+            Proto::AsyncIterator,
+            Proto::IteratorHelper,
+            Proto::WrapForValidIterator,
+        ],
+    },
     Part {
         install: math::install,
         names: &["Math"],
@@ -161,7 +251,7 @@ const PARTS: [Part; 8] = [
     },
 ];
 /// One bit for each of [`PARTS`].
-pub(crate) const ALL_PARTS: u8 = u8::MAX >> (8 - PARTS.len());
+pub(crate) const ALL_PARTS: u32 = u32::MAX >> (32 - PARTS.len());
 
 /// The data of prototypes and plain global objects, whose properties may still
 /// have to be made.
@@ -222,10 +312,7 @@ impl Vm {
 
     /// Makes what a prototype or plain global object has, of which a property
     /// is wanted, or everything.
-    pub(crate) fn install_for(&self, object: Obj, waiting: &Waiting, key: Option<Key>) {
-        let Some(realm) = waiting.realm.get() else {
-            return;
-        };
+    pub(crate) fn install_for(&self, object: Obj, realm: Gc<Realm>, key: Option<Key>) {
         if object == realm.global {
             match key {
                 Some(key) => drop(self.install_named(realm, key)),
@@ -385,17 +472,11 @@ pub(crate) fn install(vm: &Vm) {
     }
     let key = vm.key("globalThis");
     vm.put(global, key, global.into(), Attributes::HIDDEN);
-    let install: [fn(&Vm); 11] = [
+    let install: [fn(&Vm); 5] = [
         object::install,
         function::install,
-        error::install,
-        primitive::install,
         array::install,
         iterator::install,
-        promise::install,
-        string::install,
-        json::install,
-        helper::install,
         hosted::install,
     ];
     install.iter().for_each(|install| install(vm));

@@ -17,6 +17,12 @@ pub fn now() -> Instant {
     Instant::now() + AHEAD.get()
 }
 
+/// Returns the moment this clock shows at one of the clock of the system.
+#[inline]
+pub fn shown(moment: Instant) -> Instant {
+    moment + AHEAD.get()
+}
+
 /// Returns the time since a moment.
 #[inline]
 pub fn since(start: Instant) -> Duration {

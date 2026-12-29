@@ -117,7 +117,7 @@ fn symbol_description(vm: &Vm, args: &Args) -> Result {
 }
 
 /// Adds `Symbol`.
-fn install_symbol(vm: &Vm) {
+pub(super) fn install_symbol(vm: &Vm) {
     let keys = &vm.state.keys;
     let proto = vm.proto(Proto::Symbol);
     let symbol = vm.add_constructor("Symbol", 0, symbol, proto);
@@ -393,7 +393,7 @@ fn number_value_of(vm: &Vm, args: &Args) -> Result {
 }
 
 /// Adds `Number` and the global functions about numbers.
-fn install_number(vm: &Vm) {
+pub(super) fn install_number(vm: &Vm) {
     let proto = vm.proto(Proto::Number);
     let class = vm.add_constructor("Number", 1, number, proto);
     let constants = [
@@ -686,9 +686,8 @@ fn unescape(vm: &Vm, args: &Args) -> Result {
     Ok(result.build(&vm.heap).into())
 }
 
-/// Adds everything here.
-pub(super) fn install(vm: &Vm) {
-    install_symbol(vm);
+/// Makes `Boolean`.
+pub(super) fn install_boolean(vm: &Vm) {
     let proto = vm.proto(Proto::Boolean);
     vm.add_constructor("Boolean", 1, boolean, proto);
     vm.add_methods(
@@ -698,7 +697,10 @@ pub(super) fn install(vm: &Vm) {
             ("valueOf", 0, boolean_value_of),
         ],
     );
-    install_number(vm);
+}
+
+/// Makes `BigInt`.
+pub(super) fn install_bigint(vm: &Vm) {
     let proto = vm.proto(Proto::BigInt);
     let class = vm.add_constructor("BigInt", 1, bigint, proto);
     vm.add_methods(class, &[("asIntN", 2, as_int_n), ("asUintN", 2, as_uint_n)]);
@@ -714,6 +716,10 @@ pub(super) fn install(vm: &Vm) {
         ],
     );
     vm.add_tag(proto, "BigInt");
+}
+
+/// Makes the functions for parts of addresses.
+pub(super) fn install_uri(vm: &Vm) {
     vm.add_methods(
         vm.realm().global,
         &[

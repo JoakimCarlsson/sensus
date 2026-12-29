@@ -1,8 +1,12 @@
 //! Values packed so that another window or thread can have a copy.
 
 use crate::canvas::{Canvas, Link, Offscreen};
+use crate::codecs::chunk::Chunk;
+use crate::codecs::frame::{FrameData, Shot};
+use crate::codecs::sound::{Piece, SoundData};
 use crate::error::ExceptionData;
 use crate::files::{Blob, BlobData, FileListData, blob_of};
+use crate::idl::Interface;
 use crate::object::data;
 use crate::pixels::{BitmapData, PixelData};
 use crate::port::End;
@@ -129,6 +133,13 @@ enum Record {
     Module(Arc<Module>, Cluster),
     /// A shared memory of WebAssembly.
     Memory(crate::wasm::Shared),
+    /// A `VideoFrame` with the programs that may have it.
+    Frame(Shot, Cluster),
+    /// An `AudioData` with the programs that may have it.
+    Sound(Piece, Cluster),
+    /// An `EncodedVideoChunk` or `EncodedAudioChunk` with the programs that may
+    /// have it.
+    Chunk(Chunk, Cluster),
 }
 
 /// Something that was given away.
@@ -145,8 +156,14 @@ enum Moved {
     Transform(End, End),
     /// The pixels of an `ImageBitmap` and whether programs may look at them.
     Bitmap(Arc<Surface>, bool),
+    /// A `MediaSourceHandle`.
+    Handle(Arc<crate::media::source::Link>),
     /// An `OffscreenCanvas`: its size and what it draws on.
     Canvas(u32, u32, Option<Link>),
+    /// A `VideoFrame` with the programs that may have it.
+    Frame(Shot, Cluster),
+    /// An `AudioData` with the programs that may have it.
+    Sound(Piece, Cluster),
 }
 
 /// A packed value with everything it needs.
@@ -159,15 +176,42 @@ pub struct Message {
     moved: Vec<Moved>,
 }
 
-/// What tells programs apart that never share memory: what their threads share
-/// and whether they are workers of no single page.
-type Cluster = (usize, u8);
+/// The exposure of workers that belong to no single page.
+const LONE_WORKERS: u8 = 12;
+
+/// What tells programs apart that never share memory: what their threads share,
+/// whether they are workers of no single page, and their site, which workers of
+/// a page do not have if they have no origin.
+#[derive(Clone, PartialEq, Eq)]
+struct Cluster {
+    /// The address of what their threads share.
+    shared: usize,
+    /// The bits of the kinds of workers of no single page.
+    lone: u8,
+    /// The site.
+    site: Option<String>,
+}
+
+impl Cluster {
+    /// Reports whether programs of one may have what the other shares.
+    fn is_near(&self, other: &Cluster) -> bool {
+        let sites = self.site.as_ref().zip(other.site.as_ref());
+        (self.shared, self.lone) == (other.shared, other.lone)
+            && sites.is_none_or(|(own, other)| own == other)
+    }
+}
 
 /// Returns the cluster the running program belongs to.
 fn cluster(web: &Web) -> Cluster {
-    const LONE_WORKERS: u8 = 12;
     let shared = Arc::as_ptr(&web.shared) as usize;
-    (shared, web.scope().exposure & LONE_WORKERS)
+    let scope = web.scope();
+    let origin = scope.origin.borrow();
+    let is_inner = scope.window.is_none() && origin.is_opaque();
+    Cluster {
+        shared,
+        lone: scope.exposure & LONE_WORKERS,
+        site: (!is_inner).then(|| origin.site()),
+    }
 }
 
 /// Where a packed value goes.
@@ -430,6 +474,9 @@ impl Packer<'_> {
             let surface = surface.ok_or_else(|| self.fail(object.into()))?;
             return Ok(Record::Bitmap(surface));
         }
+        if let Some(record) = self.pack_decoded(&object)? {
+            return Ok(record);
+        }
         if let Some(given) = blob_of(&object) {
             return Ok(Record::Blob(pack_blob(object, given)));
         }
@@ -456,6 +503,45 @@ impl Packer<'_> {
             .map(Record::Geometry)
             .ok_or_else(|| self.fail(object.into()))
     }
+}
+
+impl Packer<'_> {
+    /// Packs a picture, sound or chunk of WebCodecs. Returns nothing if the
+    /// object is something else.
+    fn pack_decoded(&self, object: &Obj) -> Result<Option<Record>> {
+        let web = self.web;
+        let fail = |message: &str| web.fail_dom("DataCloneError", message);
+        let is_stored = self.reach == Reach::Storage;
+        if let Some(frame) = data::<FrameData>(object) {
+            if is_stored {
+                return Err(fail("A VideoFrame cannot be serialized for storage."));
+            }
+            let message = "A VideoFrame could not be cloned because it was closed.";
+            let shot = frame.shot().ok_or_else(|| fail(message))?;
+            return Ok(Some(Record::Frame(shot, cluster(web))));
+        }
+        if let Some(sound) = data::<SoundData>(object) {
+            if is_stored {
+                return Err(fail("AudioData cannot be serialized for storage."));
+            }
+            let message = "AudioData could not be cloned because it was closed.";
+            let piece = sound.piece().ok_or_else(|| fail(message))?;
+            return Ok(Some(Record::Sound(piece, cluster(web))));
+        }
+        let Some(chunk) = data::<Chunk>(object) else {
+            return Ok(None);
+        };
+        match is_stored {
+            true => Err(fail("Encoded chunks cannot be serialized for storage.")),
+            false => Ok(Some(Record::Chunk(chunk.clone(), cluster(web)))),
+        }
+    }
+}
+
+/// Fails because decoded data came to programs that may not have it.
+fn fail_cluster(web: &Web) -> Thrown {
+    let message = "Decoded data cannot be sent to these programs.";
+    web.fail_dom("DataCloneError", message)
 }
 
 /// Unpacks values.
@@ -512,6 +598,18 @@ impl Unpacker<'_, '_> {
     fn unpack_object(&mut self, place: usize) -> Result<Obj> {
         let web = self.web;
         let records = self.records;
+        let kind = match &records[place] {
+            Record::Pixels(..) => Some("ImageData"),
+            Record::Bitmap(_) => Some("ImageBitmap"),
+            Record::Blob(_) | Record::Files(_) => Some("Blob"),
+            _ => None,
+        };
+        if let Some(kind) =
+            kind.filter(|kind| !web.sees_interface(web.scope(), Interface::named(kind)))
+        {
+            let message = format!("{kind} is not available to these programs.");
+            return Err(web.fail_dom("DataCloneError", &message));
+        }
         let object = match &records[place] {
             Record::Open => unreachable!("packing ended"),
             Record::Wrapped(inner) => {
@@ -593,7 +691,7 @@ impl Unpacker<'_, '_> {
             }
             Record::Bitmap(surface) => web.new_image_bitmap(surface.clone(), true),
             Record::Blob(packed) => unpack_blob(web, packed),
-            Record::Module(module, own) if *own == cluster(web) => {
+            Record::Module(module, own) if own.is_near(&cluster(web)) => {
                 crate::wasm::new_module(web, module.clone())
             }
             Record::Module(..) => {
@@ -601,6 +699,12 @@ impl Unpacker<'_, '_> {
                 return Err(web.fail_dom("DataCloneError", message));
             }
             Record::Memory(memory) => memory.show(web),
+            Record::Frame(shot, own) if own.is_near(&cluster(web)) => shot.to_object(web),
+            Record::Sound(piece, own) if own.is_near(&cluster(web)) => piece.to_object(web),
+            Record::Chunk(chunk, own) if own.is_near(&cluster(web)) => chunk.to_object(web),
+            Record::Frame(..) | Record::Sound(..) | Record::Chunk(..) => {
+                return Err(fail_cluster(web));
+            }
             Record::Geometry(packed) => crate::geometry::unpack(web, packed),
             Record::Files(files) => {
                 let mut list = List::new(&web.heap);
@@ -642,7 +746,10 @@ fn is_movable(object: &Obj) -> bool {
     buffer.is_some_and(|buffer| !buffer.is_shared && !buffer.is_immutable)
         || crate::port::is_port(object)
         || data::<BitmapData>(object).is_some()
+        || data::<FrameData>(object).is_some()
+        || data::<SoundData>(object).is_some()
         || data::<Offscreen>(object).is_some()
+        || crate::media::source::is_handle(object)
         || crate::streams::cross::is_stream(object)
 }
 
@@ -672,6 +779,14 @@ fn give(web: &Web, object: Obj) -> Result<Moved> {
         let surface = bitmap.surface.borrow_mut().take().ok_or_else(gone)?;
         return Ok(Moved::Bitmap(surface, bitmap.is_clean.get()));
     }
+    if let Some(frame) = data::<FrameData>(&object) {
+        let shot = frame.take().ok_or_else(gone)?;
+        return Ok(Moved::Frame(shot, cluster(web)));
+    }
+    if let Some(sound) = data::<SoundData>(&object) {
+        let piece = sound.take().ok_or_else(gone)?;
+        return Ok(Moved::Sound(piece, cluster(web)));
+    }
     if let Some(Offscreen(canvas)) = data::<Offscreen>(&object) {
         if canvas.is_given.get() {
             return Err(gone());
@@ -686,6 +801,10 @@ fn give(web: &Web, object: Obj) -> Result<Moved> {
         canvas.reset(0, 0);
         canvas.is_given.set(true);
         return Ok(Moved::Canvas(width, height, link));
+    }
+    if crate::media::source::is_handle(&object) {
+        let link = crate::media::source::give(&object).ok_or_else(gone)?;
+        return Ok(Moved::Handle(link));
     }
     let mut ends = crate::streams::cross::give(web, object)?.into_iter();
     let mut end = || ends.next().expect("streams have an end or two");
@@ -788,6 +907,14 @@ impl Message {
                 Moved::Bitmap(surface, is_clean) => {
                     web.new_image_bitmap(surface.clone(), *is_clean)
                 }
+                Moved::Frame(shot, own) if own.is_near(&cluster(web)) => shot.to_object(web),
+                Moved::Sound(piece, own) if own.is_near(&cluster(web)) => piece.to_object(web),
+                Moved::Frame(..) | Moved::Sound(..) => return Err(fail_cluster(web)),
+                Moved::Handle(_) if web.scope().exposure & LONE_WORKERS != 0 => {
+                    let message = "A MediaSourceHandle cannot be used here.";
+                    return Err(web.fail_dom("DataCloneError", message));
+                }
+                Moved::Handle(link) => crate::media::source::take(web, Arc::clone(link)),
                 Moved::Canvas(width, height, link) => {
                     let canvas = Canvas::linked(*width, *height, link.clone());
                     web.new_offscreen(Rc::new(canvas))

@@ -69,9 +69,14 @@ pub fn owner_of(node: NodeRef) -> Option<NodeRef> {
 pub fn control_type(node: NodeRef) -> String {
     let value = attribute(node, name::type_).map(|value| value.to_ascii_lowercase());
     if node.is_html(name::button) {
+        let commands = ["command", "commandfor"]
+            .iter()
+            .any(|local| attribute(node, dom::Atom::new(local)).is_some());
         return match value.as_deref() {
             Some("reset") => "reset",
             Some("button") => "button",
+            Some("submit") => "submit",
+            _ if commands => "button",
             _ => "submit",
         }
         .to_owned();
@@ -349,6 +354,7 @@ impl Web {
             is_apart: is_quiet || has("noopener") || is_new && !has("opener"),
             is_quiet,
             is_popup: false,
+            bounds: [0; 4],
             is_users: false,
         };
         let entries = crate::formdata::entries_of(&data).expect("it was just made");
@@ -395,14 +401,13 @@ impl Web {
         let own = self.info(form);
         let number = own.sending.get() + 1;
         own.sending.set(number);
+        let is_over = crate::document::info(form.owner()).is_some_and(|info| info.is_over.get());
+        let step = if is_over { How::Push } else { How::Replace };
         self.queue_task(vec![form.erase()], move |web, held| {
             let form: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
             if web.info(form).sending.get() == number
                 && let Some(from) = web.global_for(form.owner())
             {
-                let is_over =
-                    crate::document::info(form.owner()).is_some_and(|info| info.is_over.get());
-                let step = if is_over { How::Push } else { How::Replace };
                 web.open_window(from, &target, Some(request), how, step);
             }
         });

@@ -10,6 +10,8 @@ use crate::object::data;
 use crate::range::{Point, compare};
 use crate::tree::byte_at;
 use crate::web::Web;
+use css::style::Style;
+use css::{Property, Word};
 use dom::{Atom, Namespace, Node, NodeRef, Tree, name};
 use gc::{Marker, Trace};
 use js::object::Obj;
@@ -163,7 +165,13 @@ pub fn tab_index(node: NodeRef) -> i32 {
         node.as_element()
             .is_some_and(|link| link.has_attribute(name::href))
     };
-    if is_natural || is_link || crate::activation::is_first_summary(node) || is_host(node) {
+    let is_media = crate::media::is_media(node);
+    if is_natural
+        || is_link
+        || is_media
+        || crate::activation::is_first_summary(node)
+        || is_host(node)
+    {
         0
     } else {
         -1
@@ -194,6 +202,11 @@ pub fn is_focusable(node: NodeRef) -> bool {
     let has_index = attribute(node, name::tabindex)
         .and_then(|text| crate::reflect::parse_integer(&text))
         .is_some();
+    if crate::media::is_media(node) && !has_index {
+        let info = crate::document::info(node.owner());
+        let is_full = info.is_some_and(|info| info.fullscreen.get() == Some(node));
+        return is_full || attribute(node, name::controls).is_some();
+    }
     has_index || tab_index(node) >= 0
 }
 
@@ -255,6 +268,7 @@ impl Web {
                 self.move_focus(scope.document(), None);
             }
             crate::control::commit(self, from);
+            self.reset_controls_focus(from, false);
             info.focused.set(None);
             document.touch();
             tell_focus(self, from, "blur", to);
@@ -266,6 +280,7 @@ impl Web {
         let Some(to) = to.filter(|to| is_connected(*to)) else {
             return;
         };
+        self.reset_controls_focus(to, false);
         info.focused.set(Some(to));
         document.touch();
         self.note_focus();
@@ -275,7 +290,8 @@ impl Web {
                 .selected(document)
                 .is_some_and(|(_, focus)| crate::node::contains_with_shadows(to, focus.0))
         {
-            self.select(document, (to, 0), (to, 0));
+            let start = first_position(to);
+            self.select(document, (start, 0), (start, 0));
         }
         tell_focus(self, to, "focus", from);
         if info.focused.get() == Some(to) {
@@ -288,109 +304,137 @@ impl Web {
         let Some(target) = focus_target(node) else {
             return;
         };
-        if let Some(global) = self.global_for(node.owner()) {
-            let frame = self
-                .scope_of(global)
-                .and_then(|scope| scope.window().frame.get());
-            if let Some(frame) = frame
-                && crate::document::info(frame.owner())
-                    .is_some_and(|info| info.focused.get() != Some(frame))
-            {
-                self.move_focus(frame.owner(), Some(frame));
-            }
+        let frame_around = |node: NodeRef| {
+            let scope = self.scope_of(self.global_for(node.owner())?)?;
+            scope.window().frame.get()
+        };
+        let around = std::iter::successors(frame_around(node), |frame| frame_around(*frame));
+        let around = self.hold(around.collect());
+        for frame in around.iter().rev() {
+            self.move_focus(frame.owner(), Some(*frame));
         }
         self.move_focus(node.owner(), Some(target));
     }
 }
 
-/// Reports whether an element starts a line of its own unless styles say
-/// otherwise.
-fn is_block(node: NodeRef) -> bool {
-    const BLOCKS: &str = " address article aside blockquote body center dd details dialog dir div dl \
-         dt fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr html legend \
-         li listing main menu nav ol optgroup option p plaintext pre search section summary table \
-         tbody tfoot thead tr ul xmp ";
-    let Some(element) = node.as_element() else {
-        return false;
-    };
-    element.namespace == Namespace::Html
-        && BLOCKS.contains(&format!(" {} ", element.local.as_str()))
+/// Returns where the caret goes in an element that gets the focus: at the
+/// start of the first text in it, going into the elements that begin it.
+fn first_position(host: NodeRef) -> NodeRef {
+    let mut at = host;
+    loop {
+        let is_space = |node: &NodeRef| {
+            node.as_text()
+                .is_some_and(|text| text.to_string().trim().is_empty())
+        };
+        let child = at.children().find(|child| !is_space(child));
+        match child {
+            Some(child) if child.as_text().is_some() => return child,
+            Some(child) if child.first().is_some() => at = child,
+            _ => return at,
+        }
+    }
 }
 
-/// Collects the text of a node as it is shown.
+/// Collects the text of a node as it is shown. `around` is the style of what it
+/// is in.
 fn collect_text(
+    web: &Web,
     node: NodeRef,
+    around: &Style,
     out: &mut Vec<Piece>,
-    keeps_spaces: bool,
     within: Option<(Point, Point)>,
 ) {
     if within.is_some_and(|within| is_outside(node, within)) {
         return;
     }
     if let Some(text) = node.as_text() {
+        if around.word(Property::VISIBILITY) != Word::VISIBLE {
+            return;
+        }
         let text = match within {
             Some(within) => part_within(node, &text, within),
             None => text.to_string(),
         };
-        if keeps_spaces {
-            out.push(Piece::Text(text));
-        } else {
-            out.push(Piece::Loose(text));
-        }
+        let language = match around.get(Property::TEXT_TRANSFORM).is(Word::NONE) {
+            true => String::new(),
+            false => language_of(node),
+        };
+        let text = layout::inline::transformed(around, &language, text);
+        out.push(match around.word(Property::WHITE_SPACE_COLLAPSE) {
+            Word::COLLAPSE => Piece::Loose(text),
+            Word::PRESERVE_BREAKS => Piece::Lines(text),
+            _ => Piece::Text(text),
+        });
         return;
     }
-    let Some(element) = node.as_element() else {
-        return;
-    };
-    const HIDDEN: [Atom; 13] = [
-        name::script,
-        name::style,
-        name::template,
-        name::noscript,
-        name::head,
-        name::title,
-        name::datalist,
+    const REPLACED: [Atom; 7] = [
         name::iframe,
         name::video,
         name::audio,
         name::canvas,
         name::textarea,
         name::object,
+        name::noscript,
     ];
-    let is_html = element.namespace == Namespace::Html;
-    if is_html && (HIDDEN.contains(&element.local) || element.has_attribute(name::hidden)) {
+    let Some(element) = node.as_element() else {
+        return;
+    };
+    if element.namespace == Namespace::Html && REPLACED.contains(&element.local) {
+        return;
+    }
+    let style = web.style_of(node);
+    let display = style.word(Property::DISPLAY);
+    if display == Word::NONE {
         return;
     }
     if node.is_html(name::br) {
         out.push(Piece::Text("\n".to_owned()));
         return;
     }
-    let keeps = keeps_spaces || node.is_html(name::pre) || node.is_html(name::listing);
-    let breaks = if node.is_html(name::p) {
-        2
-    } else {
-        u8::from(is_block(node))
+    let is_block = matches!(
+        display,
+        Word::BLOCK
+            | Word::FLOW_ROOT
+            | Word::FLEX
+            | Word::GRID
+            | Word::LIST_ITEM
+            | Word::TABLE
+            | Word::TABLE_CAPTION
+    );
+    let breaks = match node.is_html(name::p) {
+        true => 2,
+        false => u8::from(is_block),
     };
     if breaks > 0 {
         out.push(Piece::Break(breaks));
     }
     for child in node.children() {
-        collect_text(child, out, keeps, within);
+        collect_text(web, child, &style, out, within);
     }
-    let is_cell = |node: NodeRef| node.is_html(name::td) || node.is_html(name::th);
-    if is_cell(node) {
-        let mut next = node.next();
-        while let Some(sibling) = next {
-            if is_cell(sibling) {
+    let next = std::iter::successors(node.next(), |node| node.next());
+    let mut next = next.filter(|node| node.as_element().is_some());
+    match display {
+        Word::TABLE_CELL => {
+            let is_cell = |node| web.style_of(node).word(Property::DISPLAY) == Word::TABLE_CELL;
+            if next.any(is_cell) {
                 out.push(Piece::Text("\t".to_owned()));
-                break;
             }
-            next = sibling.next();
         }
+        Word::TABLE_ROW | Word::TABLE_ROW_GROUP | Word::TABLE_HEADER_GROUP => {
+            out.push(Piece::Break(1));
+        }
+        _ => {}
     }
     if breaks > 0 {
         out.push(Piece::Break(breaks));
     }
+}
+
+/// Returns the language of a node, from the attributes around it.
+fn language_of(node: NodeRef) -> String {
+    let mut around = node.ancestors();
+    let found = around.find_map(|node| attribute(node, name::lang));
+    found.map(|text| text.to_string()).unwrap_or_default()
 }
 
 /// A part of the text of an element as it is shown.
@@ -399,33 +443,34 @@ enum Piece {
     Text(String),
     /// Text whose spaces are joined.
     Loose(String),
+    /// Text whose spaces are joined, but not its line breaks.
+    Lines(String),
     /// That many line breaks at least.
     Break(u8),
 }
 
 /// Returns the text of an element as it is shown.
-pub fn inner_text(node: NodeRef) -> String {
+pub fn inner_text(web: &Web, node: NodeRef) -> String {
+    if !web.is_rendered(node) {
+        return node.text_content();
+    }
     let mut pieces = Vec::new();
-    let keeps = std::iter::once(node)
-        .chain(node.ancestors())
-        .any(|node| node.is_html(name::pre));
+    let style = web.style_of(node);
     for child in node.children() {
-        collect_text(child, &mut pieces, keeps, None);
+        collect_text(web, child, &style, &mut pieces, None);
     }
     join_pieces(pieces)
 }
 
 /// Returns the text between two places as it is shown.
-pub fn text_between(start: Point, end: Point) -> String {
+pub fn text_between(web: &Web, start: Point, end: Point) -> String {
     let mut around = std::iter::once(start.0).chain(start.0.ancestors());
-    let Some(top) = around.find(|node| node.contains(end.0)) else {
+    let Some(top) = around.find(|node| node.contains(end.0) && node.as_element().is_some()) else {
         return String::new();
     };
-    let keeps = std::iter::once(top)
-        .chain(top.ancestors())
-        .any(|node| node.is_html(name::pre));
     let mut pieces = Vec::new();
-    collect_text(top, &mut pieces, keeps, Some((start, end)));
+    let style = web.style_of(top);
+    collect_text(web, top, &style, &mut pieces, Some((start, end)));
     join_pieces(pieces)
 }
 
@@ -471,6 +516,21 @@ fn join_pieces(pieces: Vec<Piece>) -> String {
                 flush(&mut out, &mut breaks, space && !text.starts_with('\n'));
                 space = false;
                 out.push_str(&text);
+            }
+            Piece::Lines(text) => {
+                for (at, line) in text.split('\n').enumerate() {
+                    if at > 0 {
+                        flush(&mut out, &mut breaks, false);
+                        out.push('\n');
+                        space = false;
+                    }
+                    for word in line.split_ascii_whitespace() {
+                        flush(&mut out, &mut breaks, space);
+                        out.push_str(word);
+                        space = true;
+                    }
+                    space = line.ends_with([' ', '\t']);
+                }
             }
             Piece::Loose(text) => {
                 for c in text.chars() {
@@ -586,8 +646,11 @@ fn set_link_part(web: &Web, this: Obj, part: Part, value: Value) -> Result {
 }
 
 /// Shows a dialog.
-fn show_dialog(web: &Web, this: Obj, is_modal: bool) -> Result {
-    let node = web.node(this);
+///
+/// # Errors
+///
+/// Fails when the dialog is open another way or has no document.
+pub fn show_dialog(web: &Web, node: NodeRef, is_modal: bool) -> Result {
     let is_open = attribute(node, name::open).is_some();
     let info = web.info(node);
     if is_open && info.is_modal.get() == is_modal {
@@ -648,6 +711,15 @@ pub fn close_dialog(web: &Web, node: NodeRef, value: Option<String>) {
         let node: NodeRef = unsafe { gc::Gc::from_ptr(held[0].as_ptr().cast()) };
         event::fire_at(web, node, "close", 0);
     });
+}
+
+/// Closes an open dialog unless a listener to its `cancel` event objects.
+pub fn request_close(web: &Web, node: NodeRef, value: Option<String>) {
+    if attribute(node, name::open).is_some()
+        && event::fire_at(web, node, "cancel", flag::CANCELABLE)
+    {
+        close_dialog(web, node, value);
+    }
 }
 
 /// Tells an element that it is about to open or close, or did. Returns whether
@@ -868,7 +940,30 @@ fn get_own_text(web: &Web, this: Obj, _: &[Value]) -> Result {
 
 /// Replaces the content of an element by text.
 pub fn set_all_text(web: &Web, this: Obj, args: &[Value]) -> Result {
-    crate::node::set_text(web, web.node(this), &web.string(args[0]));
+    let node = web.node(this);
+    if node.is_html(name::script) {
+        return set_script_text(web, node, args[0], "text");
+    }
+    crate::node::set_text(web, node, &web.string(args[0]));
+    Ok(Value::UNDEFINED)
+}
+
+/// Replaces the text of a script element through the property with a name,
+/// which makes the text one that may run.
+///
+/// # Errors
+///
+/// Fails when a trusted value is required and there is none.
+pub fn set_script_text(web: &Web, node: NodeRef, value: Value, property: &str) -> Result {
+    let value = if value.is_nullish() {
+        web.text("")
+    } else {
+        value
+    };
+    let sink = format!("HTMLScriptElement {property}");
+    let text = web.compliant_for(node, value, crate::trusted::Trust::Script, &sink)?;
+    *web.info(node).script_text.borrow_mut() = Some(text.clone());
+    crate::node::set_text(web, node, &text);
     Ok(Value::UNDEFINED)
 }
 
@@ -1052,7 +1147,7 @@ pub const CLASSES: &[Class] = &[
             ),
             both(
                 "innerText",
-                |web, this, _| Ok(web.text(&inner_text(web.node(this)))),
+                |web, this, _| Ok(web.text(&inner_text(web, web.node(this)))),
                 |web, this, args| {
                     let node = web.node(this);
                     let made = rendered(web, node.owner(), &web.string(args[0]));
@@ -1062,7 +1157,7 @@ pub const CLASSES: &[Class] = &[
             ),
             both(
                 "outerText",
-                |web, this, _| Ok(web.text(&inner_text(web.node(this)))),
+                |web, this, _| Ok(web.text(&inner_text(web, web.node(this)))),
                 set_outer_text,
             ),
             both(
@@ -1277,21 +1372,20 @@ pub const CLASSES: &[Class] = &[
                     Ok(Value::UNDEFINED)
                 },
             ),
-            call("show", |web, this, _| show_dialog(web, this, false)),
-            call("showModal", |web, this, _| show_dialog(web, this, true)),
+            call("show", |web, this, _| {
+                show_dialog(web, web.node(this), false)
+            }),
+            call("showModal", |web, this, _| {
+                show_dialog(web, web.node(this), true)
+            }),
             call("close", |web, this, args| {
                 let value = args[0].as_string().map(|text| text.to_string());
                 close_dialog(web, web.node(this), value);
                 Ok(Value::UNDEFINED)
             }),
             call("requestClose", |web, this, args| {
-                let node = web.node(this);
-                if attribute(node, name::open).is_some()
-                    && event::fire_at(web, node, "cancel", flag::CANCELABLE)
-                {
-                    let value = args[0].as_string().map(|text| text.to_string());
-                    close_dialog(web, node, value);
-                }
+                let value = args[0].as_string().map(|text| text.to_string());
+                request_close(web, web.node(this), value);
                 Ok(Value::UNDEFINED)
             }),
         ],

@@ -9,12 +9,14 @@ license-file = "LICENSE"
 publish = false
 
 [workspace.dependencies]
+audio = { path = "crates/audio" }
 compress = { path = "crates/compress" }
 css = { path = "crates/css" }
 devtools = { path = "crates/devtools" }
 font = { path = "crates/font" }
 extract = { path = "crates/extract" }
 gc = { path = "crates/gc" }
+gl = { path = "crates/gl" }
 html = { path = "crates/html" }
 image = { path = "crates/image" }
 layout = { path = "crates/layout" }
@@ -23,6 +25,7 @@ job = { path = "crates/job" }
 js = { path = "crates/js" }
 json = { path = "crates/json" }
 net = { path = "crates/net" }
+media = { path = "crates/media" }
 page = { path = "crates/page" }
 paint = { path = "crates/paint" }
 pdf = { path = "crates/pdf" }
@@ -33,10 +36,12 @@ time = { path = "crates/time" }
 tools = { path = "crates/tools" }
 unicode = { path = "crates/unicode" }
 url = { path = "crates/url" }
+video = { path = "crates/video" }
 dom = { path = "crates/dom" }
 encoding = { path = "crates/encoding" }
 web = { path = "crates/web" }
 wasm = { path = "crates/wasm" }
+webdriver = { path = "crates/webdriver" }
 
 [workspace.lints.rust]
 missing_docs = "warn"

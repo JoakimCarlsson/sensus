@@ -243,6 +243,15 @@ impl Vm {
         self.places().iter().map(Spot::of).collect()
     }
 
+    /// Returns all objects that are alive, kept alive as long as the list is.
+    pub fn live_objects(&self) -> gc::List<'_, Obj> {
+        let mut found = Vec::new();
+        self.heap.each_live(crate::object::OBJECT, |cell| {
+            found.push(unsafe { Gc::from_ptr(cell.as_ptr().cast()) });
+        });
+        gc::List::from_vec(&self.heap, found)
+    }
+
     /// Returns all objects that inherit from another one.
     pub fn objects_with(&self, proto: Obj) -> Vec<Value> {
         let mut found = Vec::new();

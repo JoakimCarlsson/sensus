@@ -3,6 +3,7 @@
 mod agent;
 mod arguments;
 mod chrome;
+mod driver;
 mod kept;
 mod mcp;
 mod read;
@@ -19,6 +20,9 @@ fn main() -> ExitCode {
     let words: Vec<String> = std::env::args().skip(1).collect();
     if chrome::is_wanted(&words) {
         return chrome::run(&words);
+    }
+    if driver::is_wanted(&words) {
+        return driver::run(&words);
     }
     match words.first().map(String::as_str) {
         Some("mcp") => return mcp::run(&words[1..], false),

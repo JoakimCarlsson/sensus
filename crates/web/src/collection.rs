@@ -224,6 +224,21 @@ pub fn has_name(node: NodeRef, wanted: &str) -> bool {
                 .is_some_and(|name| *name == *wanted))
 }
 
+/// Reports whether an element goes by a name on the window: by its `id`, or by
+/// its `name` if it is one of the kinds of elements that have one there.
+pub fn has_window_name(node: NodeRef, wanted: &str) -> bool {
+    let Some(element) = node.as_element() else {
+        return false;
+    };
+    element.id() == *wanted
+        || ([name::embed, name::form, name::img, name::object]
+            .iter()
+            .any(|local| node.is_html(*local))
+            && element
+                .attribute(name::name)
+                .is_some_and(|name| *name == *wanted))
+}
+
 /// Returns the element with an `id` or `name`.
 pub fn named(object: Obj, wanted: &str) -> Option<NodeRef> {
     if wanted.is_empty() {

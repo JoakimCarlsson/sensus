@@ -87,7 +87,7 @@ fn way(property: Property) -> Way {
         | Property::TEXT_DECORATION
         | Property::TEXT_EMPHASIS
         | Property::TEXT_WRAP
-        | Property::COLUMNS
+        | Property::COLOR_ADJUST
         | Property::WEBKIT_TEXT_STROKE => Way::Any,
         Property::COLUMN_RULE_INSET_CAP
         | Property::COLUMN_RULE_INSET_JUNCTION
@@ -448,9 +448,62 @@ fn own(property: Property, reader: &mut Reader, out: &mut Pairs) -> Option<()> {
             out.push((longhands[1], kind));
             Some(())
         }
+        Property::COLUMNS => {
+            let (mut found, mut autos) = ([None, None], 0);
+            while autos + found.iter().flatten().count() < 2 {
+                if word(reader, Word::AUTO) {
+                    autos += 1;
+                    continue;
+                }
+                let next = (0..2).find_map(|at| {
+                    if found[at].is_some() {
+                        return None;
+                    }
+                    reader.longhand(longhands[at]).map(|value| (at, value))
+                });
+                let Some((at, value)) = next else { break };
+                found[at] = Some(value);
+            }
+            if autos == 0 && found.iter().all(Option::is_none) {
+                return None;
+            }
+            for (part, value) in longhands.iter().zip(found) {
+                out.push((*part, value.unwrap_or_else(|| part.initial())));
+            }
+            Some(())
+        }
         Property::MARKER => {
             let value = reader.longhand(longhands[0])?;
             out.extend(longhands.iter().map(|each| (*each, value.clone())));
+            Some(())
+        }
+        Property::CORNER
+        | Property::CORNER_TOP_LEFT
+        | Property::CORNER_TOP_RIGHT
+        | Property::CORNER_BOTTOM_RIGHT
+        | Property::CORNER_BOTTOM_LEFT
+        | Property::CORNER_START_START
+        | Property::CORNER_START_END
+        | Property::CORNER_END_START
+        | Property::CORNER_END_END
+        | Property::CORNER_TOP
+        | Property::CORNER_BOTTOM
+        | Property::CORNER_LEFT
+        | Property::CORNER_RIGHT
+        | Property::CORNER_BLOCK_START
+        | Property::CORNER_BLOCK_END
+        | Property::CORNER_INLINE_START
+        | Property::CORNER_INLINE_END => corners(reader, longhands, out),
+        Property::BORDER_TOP_RADIUS
+        | Property::BORDER_RIGHT_RADIUS
+        | Property::BORDER_BOTTOM_RADIUS
+        | Property::BORDER_LEFT_RADIUS
+        | Property::BORDER_BLOCK_START_RADIUS
+        | Property::BORDER_BLOCK_END_RADIUS
+        | Property::BORDER_INLINE_START_RADIUS
+        | Property::BORDER_INLINE_END_RADIUS => {
+            let radii = corner_radii(reader, longhands.len())?;
+            out.extend(longhands.iter().copied().zip(radii));
             Some(())
         }
         Property::PAGE_BREAK_AFTER | Property::PAGE_BREAK_BEFORE | Property::PAGE_BREAK_INSIDE => {
@@ -465,6 +518,20 @@ fn own(property: Property, reader: &mut Reader, out: &mut Pairs) -> Option<()> {
                 value
             };
             out.push((longhands[0], value));
+            Some(())
+        }
+        Property::WEBKIT_LINE_CLAMP => {
+            let mut items = Vec::new();
+            if !reader.node(property.grammar(), &mut items) {
+                return None;
+            }
+            let value = items.pop()?;
+            let [lines, ellipsis, continuing] = if value.is(Word::NONE) {
+                [Word::AUTO, Word::NO_ELLIPSIS, Word::NORMAL].map(Value::from)
+            } else {
+                [value, Word::ELLIPSIS.into(), Word::WEBKIT_LEGACY.into()]
+            };
+            out.extend(longhands.iter().copied().zip([lines, ellipsis, continuing]));
             Some(())
         }
         Property::POSITION_TRY => {
@@ -546,6 +613,134 @@ fn own(property: Property, reader: &mut Reader, out: &mut Pairs) -> Option<()> {
         Property::GRID_TEMPLATE => grid_template(reader, out),
         Property::GRID => grid(reader, out),
         _ => None,
+    }
+}
+
+/// Reads the radii of `count` corners: the horizontal ones, and the vertical
+/// ones after a slash. A single corner can have both without one. Returns the
+/// value of each corner.
+fn corner_radii(reader: &mut Reader, count: usize) -> Option<Vec<Value>> {
+    let length = Node::Value(Kind::LengthPercentage, Range(0.0, f64::INFINITY));
+    let read = |reader: &mut Reader, most: usize| {
+        let mut found = Vec::new();
+        while found.len() < most && reader.node(&length, &mut found) {}
+        found
+    };
+    let mut across = read(reader, count.max(2));
+    if across.is_empty() {
+        return None;
+    }
+    let down = if slash(reader) {
+        let down = read(reader, count);
+        if down.is_empty() || count == 1 && across.len() > 1 {
+            return None;
+        }
+        down
+    } else if count == 1 && across.len() > 1 {
+        across.split_off(1)
+    } else {
+        across.clone()
+    };
+    let pick = |list: &[Value], at: usize| {
+        let from = [at, at % 2, 0].into_iter().find(|from| *from < list.len());
+        list[from.unwrap_or(0)].clone()
+    };
+    let radius = |at: usize| {
+        let (one, other) = (pick(&across, at), pick(&down, at));
+        if one == other {
+            one
+        } else {
+            Value::list(vec![one, other])
+        }
+    };
+    Some((0..count).map(radius).collect())
+}
+
+/// Reads `corner` or one of its parts: shapes and radii in either order.
+/// `longhands` are the shapes of the corners and then their radii.
+fn corners(reader: &mut Reader, longhands: &[Property], out: &mut Pairs) -> Option<()> {
+    let (shape_parts, radius_parts) = longhands.split_at(longhands.len() / 2);
+    let count = shape_parts.len();
+    let (mut shapes, mut radii) = (Vec::new(), None);
+    loop {
+        if radii.is_none() {
+            let mark = reader.input.mark();
+            if let Some(found) = corner_radii(reader, count) {
+                radii = Some(found);
+                continue;
+            }
+            reader.input.back(mark);
+        }
+        if shapes.is_empty() {
+            while shapes.len() < count
+                && let Some(shape) = reader.longhand(shape_parts[shapes.len()])
+            {
+                shapes.push(shape);
+            }
+            if !shapes.is_empty() {
+                continue;
+            }
+        }
+        break;
+    }
+    if shapes.is_empty() && radii.is_none() {
+        return None;
+    }
+    for (at, part) in shape_parts.iter().enumerate() {
+        let from = [at, at % 2, 0]
+            .into_iter()
+            .find(|from| *from < shapes.len());
+        let shape = from.map_or_else(|| part.initial(), |from| shapes[from].clone());
+        out.push((*part, shape));
+    }
+    let radii = radii.unwrap_or_else(|| vec![Value::ZERO; count]);
+    out.extend(radius_parts.iter().copied().zip(radii));
+    Some(())
+}
+
+/// Writes the radii of corners the way `border-radius` does.
+fn radii_text(radii: &[Value]) -> String {
+    if let [one] = radii {
+        return one.to_string();
+    }
+    let part = |at: usize| {
+        let pick = |value: &Value| {
+            let items = value.items();
+            items.get(at).unwrap_or(&items[0]).clone()
+        };
+        let mut items: Vec<Value> = radii.iter().map(pick).collect();
+        shorten_sides(&mut items);
+        Value::list(items)
+    };
+    let (across, down) = (part(0), part(1));
+    if across == down {
+        across.to_string()
+    } else {
+        format!("{across} / {down}")
+    }
+}
+
+/// Writes `corner` or one of its parts from the shapes and radii of its
+/// corners, leaving out shapes that are all round and radii that are all
+/// nothing.
+fn contract_corners(values: &[Value]) -> String {
+    let (shapes, radii) = values.split_at(values.len() / 2);
+    let is_round = shapes
+        .iter()
+        .all(|shape| matches!(shape.to_string().as_str(), "round" | "superellipse(1)"));
+    let mut parts = Vec::new();
+    if !is_round {
+        let mut shapes = shapes.to_vec();
+        shorten_sides(&mut shapes);
+        parts.push(Value::list(shapes).to_string());
+    }
+    if radii.iter().any(|radius| *radius != Value::ZERO) {
+        parts.push(radii_text(radii));
+    }
+    if parts.is_empty() {
+        "0px".to_owned()
+    } else {
+        parts.join(" ")
     }
 }
 
@@ -908,6 +1103,10 @@ fn font(reader: &mut Reader, longhands: &[Property], out: &mut Pairs) -> Option<
                 continue;
             }
             let mark = reader.input.mark();
+            if word(reader, Word::NORMAL) {
+                reader.input.back(mark);
+                break;
+            }
             let Some(value) = reader.longhand(*kind) else {
                 continue;
             };
@@ -1345,14 +1544,28 @@ fn contract_own(property: Property, longhands: &[Property], values: Vec<Value>) 
         Property::ANIMATION_RANGE | Property::SCROLL_TIMELINE | Property::VIEW_TIMELINE => {
             let rows = rows(&values)?;
             let layer = |row: &Vec<Value>| {
-                let mut text = row[0].to_string();
+                let is_range = property == Property::ANIMATION_RANGE;
+                let plain = |value: &Value, usual: f64| match value.items() {
+                    [name, Value::Percent(offset)] if is_range && *offset == usual => name.clone(),
+                    _ => value.clone(),
+                };
+                let start = plain(&row[0], 0.0);
+                let mut text = start.to_string();
                 for (at, value) in row.iter().enumerate().skip(1) {
-                    let is_named = property == Property::ANIMATION_RANGE
-                        && row[0].items()[0] == *value
-                        && !value.is(Word::NORMAL);
-                    let is_whole =
-                        property == Property::ANIMATION_RANGE && *value == Value::Percent(100.0);
-                    if *value != longhands[at].initial() && !is_named && !is_whole {
+                    let value = plain(value, 100.0);
+                    let named = start.items()[0]
+                        .word()
+                        .is_some_and(|word| word != Word::NORMAL);
+                    let is_usual = match (is_range, named) {
+                        (true, true) => value == start.items()[0],
+                        (true, false) => {
+                            value == Value::Percent(100.0)
+                                || value == longhands[at].initial()
+                                || matches!(value.items(), [only] if only.is(Word::NORMAL))
+                        }
+                        (false, _) => value == longhands[at].initial(),
+                    };
+                    if !is_usual {
                         text.push_str(&format!(" {value}"));
                     }
                 }
@@ -1421,15 +1634,57 @@ fn contract_own(property: Property, longhands: &[Property], values: Vec<Value>) 
         } else {
             format!("{} / {}", values[0], values[1])
         }),
+        Property::COLUMNS => Some(some(longhands, &values)),
         Property::MARKER => {
             let is_same = values.iter().all(|value| *value == values[0]);
             is_same.then(|| values[0].to_string())
         }
+        Property::CORNER
+        | Property::CORNER_TOP_LEFT
+        | Property::CORNER_TOP_RIGHT
+        | Property::CORNER_BOTTOM_RIGHT
+        | Property::CORNER_BOTTOM_LEFT
+        | Property::CORNER_START_START
+        | Property::CORNER_START_END
+        | Property::CORNER_END_START
+        | Property::CORNER_END_END
+        | Property::CORNER_TOP
+        | Property::CORNER_BOTTOM
+        | Property::CORNER_LEFT
+        | Property::CORNER_RIGHT
+        | Property::CORNER_BLOCK_START
+        | Property::CORNER_BLOCK_END
+        | Property::CORNER_INLINE_START
+        | Property::CORNER_INLINE_END => Some(contract_corners(&values)),
+        Property::BORDER_TOP_RADIUS
+        | Property::BORDER_RIGHT_RADIUS
+        | Property::BORDER_BOTTOM_RADIUS
+        | Property::BORDER_LEFT_RADIUS
+        | Property::BORDER_BLOCK_START_RADIUS
+        | Property::BORDER_BLOCK_END_RADIUS
+        | Property::BORDER_INLINE_START_RADIUS
+        | Property::BORDER_INLINE_END_RADIUS => Some(radii_text(&values)),
         Property::PAGE_BREAK_AFTER | Property::PAGE_BREAK_BEFORE | Property::PAGE_BREAK_INSIDE => {
             match values[0].word()? {
                 Word::PAGE => Some("always".to_owned()),
                 Word::AUTO | Word::AVOID | Word::LEFT | Word::RIGHT => Some(values[0].to_string()),
                 _ => None,
+            }
+        }
+        Property::WEBKIT_LINE_CLAMP => {
+            let [lines, ellipsis, continuing] = &values[..] else {
+                return None;
+            };
+            if lines.is(Word::AUTO) && ellipsis.is(Word::NO_ELLIPSIS) && continuing.is(Word::NORMAL)
+            {
+                Some("none".to_owned())
+            } else if lines.number().is_some()
+                && ellipsis.is(Word::ELLIPSIS)
+                && continuing.is(Word::WEBKIT_LEGACY)
+            {
+                Some(lines.to_string())
+            } else {
+                None
             }
         }
         Property::POSITION_TRY => Some(if is_initial(0) {
@@ -1605,7 +1860,8 @@ fn contract_font(longhands: &[Property], values: &[Value]) -> Option<String> {
         let is_initial = *value == property.initial();
         match *property {
             Property::FONT_STYLE | Property::FONT_WEIGHT => {
-                if !is_initial {
+                let is_usual = *property == Property::FONT_WEIGHT && *value == Value::Number(400.0);
+                if !is_initial && !is_usual {
                     parts.push(value.to_string());
                 }
             }
@@ -1615,8 +1871,9 @@ fn contract_font(longhands: &[Property], values: &[Value]) -> Option<String> {
                 _ => return None,
             },
             Property::FONT_WIDTH => {
-                if !is_initial {
-                    parts.push(width_name(value)?.to_owned());
+                let name = width_name(value)?;
+                if !is_initial && name != "normal" {
+                    parts.push(name.to_owned());
                 }
             }
             Property::FONT_SIZE => size = value.to_string(),

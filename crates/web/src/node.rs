@@ -274,6 +274,22 @@ pub fn value_of(node: NodeRef) -> Option<String> {
     }
 }
 
+/// Changes the value of a node as a program asks, with `change` for all but
+/// attributes, which may want a trusted value.
+fn set_from(web: &Web, node: NodeRef, value: Value, change: fn(&Web, NodeRef, &str)) -> Result {
+    if node.kind() == Kind::Attr {
+        let value = if value.is_nullish() {
+            web.text("")
+        } else {
+            value
+        };
+        web.set_attr_checked(node, value)?;
+    } else {
+        change(web, node, &web.string(value));
+    }
+    Ok(Value::UNDEFINED)
+}
+
 /// Changes the characters of a node, if it has some.
 fn set_value(web: &Web, node: NodeRef, value: &str) {
     match node.kind() {
@@ -309,7 +325,7 @@ fn same_attributes(a: NodeRef, b: NodeRef) -> bool {
     let (Some(a), Some(b)) = (a.as_element(), b.as_element()) else {
         return true;
     };
-    if a.namespace != b.namespace || a.prefix != b.prefix || a.local != b.local {
+    if a.namespace != b.namespace || a.prefix.get() != b.prefix.get() || a.local != b.local {
         return false;
     }
     let (a, b) = (a.attributes(), b.attributes());
@@ -489,7 +505,7 @@ pub fn find_namespace(node: NodeRef, prefix: &str) -> Option<String> {
         let Some(element) = node.as_element() else {
             break;
         };
-        if element.namespace != Namespace::None && element.prefix == *prefix {
+        if element.namespace != Namespace::None && element.prefix.get() == *prefix {
             return Some(element.namespace.url().to_owned());
         }
         for attribute in &*element.attributes() {
@@ -522,8 +538,8 @@ fn find_prefix(node: NodeRef, url: &str) -> Option<String> {
         let Some(element) = node.as_element() else {
             break;
         };
-        if element.namespace.url() == url && !element.prefix.is_empty() {
-            return Some(element.prefix.to_string());
+        if element.namespace.url() == url && !element.prefix.get().is_empty() {
+            return Some(element.prefix.get().to_string());
         }
         for attribute in &*element.attributes() {
             if attribute.prefix == name::xmlns && *attribute.value == *url {
@@ -615,18 +631,12 @@ pub const CLASSES: &[Class] = &[(
         both(
             "nodeValue",
             |web, this, _| Ok(web.optional(value_of(web.node(this)).as_deref())),
-            |web, this, args| {
-                set_value(web, web.node(this), &web.string(args[0]));
-                Ok(Value::UNDEFINED)
-            },
+            |web, this, args| set_from(web, web.node(this), args[0], set_value),
         ),
         both(
             "textContent",
             |web, this, _| Ok(web.optional(text_of(web.node(this)).as_deref())),
-            |web, this, args| {
-                set_text(web, web.node(this), &web.string(args[0]));
-                Ok(Value::UNDEFINED)
-            },
+            |web, this, args| set_from(web, web.node(this), args[0], set_text),
         ),
         call("normalize", normalize),
         call("cloneNode", clone_node),

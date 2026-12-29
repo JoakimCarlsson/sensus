@@ -48,9 +48,19 @@ pub fn public_suffix(domain: &str) -> &str {
     }
 }
 
+/// Reports whether the name of a host is an address: only those end with a
+/// number or a bracket.
+fn is_address(host: &str) -> bool {
+    let last = host.rsplit('.').next().unwrap_or(host);
+    host.ends_with(']') || !last.is_empty() && last.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// Returns the part of a domain name that somebody registered, or `None` when
-/// the name is itself a public suffix.
+/// the name is itself a public suffix or an address.
 pub fn registrable_domain(domain: &str) -> Option<&str> {
+    if is_address(domain) {
+        return None;
+    }
     let suffix = public_suffix(domain);
     let before = domain.len().checked_sub(suffix.len() + 1)?;
     let start = domain[..before].rfind('.').map_or(0, |at| at + 1);

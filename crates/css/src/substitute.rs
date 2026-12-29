@@ -1,6 +1,9 @@
 //! Putting values in place of `var()` and the functions like it.
 
 use crate::calc;
+use crate::container::ContainerQuery;
+use crate::function::{Function, if_holds, is_dashed_name};
+use crate::media::MediaList;
 use crate::parse::split;
 use crate::token::Token;
 use crate::value::{Unit, write_text};
@@ -21,8 +24,58 @@ pub trait Values {
         2
     }
 
-    /// Reports whether the condition of `if()` holds.
-    fn holds(&mut self, _condition: &str) -> bool {
+    /// Returns the value `inherit()` takes a custom property from.
+    fn inherited(&mut self, _name: Atom) -> Option<Rc<str>> {
+        None
+    }
+
+    /// Returns what a custom property has initially.
+    fn initial(&mut self, _name: Atom) -> Option<Rc<str>> {
+        None
+    }
+
+    /// Returns what a custom property is compared with where `style()` names
+    /// a value: nothing inside if that is no value at all, and nothing if the
+    /// value is not valid.
+    fn meaning(&mut self, _name: Atom, value: &str) -> Option<Option<Rc<str>>> {
+        Some(Some(value.into()))
+    }
+
+    /// Reports whether a test of `if()` other than `style()` holds, given
+    /// its name in small letters and what is in its parentheses.
+    fn test(&mut self, _name: &str, _inside: &str) -> bool {
+        false
+    }
+
+    /// Returns what a value measures and how much, to compare it.
+    fn amount(&mut self, _text: &str) -> Option<(u8, f64)> {
+        None
+    }
+
+    /// Returns the function of the page with a name.
+    fn function(&mut self, _name: Atom) -> Option<Rc<Function>> {
+        None
+    }
+
+    /// Reports whether a call of a function is part of a call of the same
+    /// one, and marks all calls in between as circular.
+    fn enter_circle(&mut self, _name: Atom) -> bool {
+        false
+    }
+
+    /// Returns a value as a syntax computes it, or nothing if it does not
+    /// fit.
+    fn computed(&mut self, syntax: &str, text: &str) -> Option<String> {
+        crate::register::matches(syntax, text).then(|| text.to_owned())
+    }
+
+    /// Reports whether media queries hold.
+    fn fits_media(&mut self, _media: &MediaList) -> bool {
+        false
+    }
+
+    /// Reports whether one of the queries about containers holds.
+    fn fits_containers(&mut self, _queries: &[ContainerQuery]) -> bool {
         false
     }
 }
@@ -49,6 +102,23 @@ pub fn substitute(text: &str, values: &mut dyn Values) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     write(text, values, &mut out, 0)?;
     Some(out)
+}
+
+/// Returns the index of the item that `random-item()` takes. A `fixed` key
+/// says where in the list it is; other keys pick by a hash of their text.
+fn chosen(key: &str, count: usize) -> usize {
+    let fixed = key
+        .split_whitespace()
+        .skip_while(|word| !word.eq_ignore_ascii_case("fixed"))
+        .nth(1)
+        .and_then(|number| number.parse::<f64>().ok());
+    let place = fixed.unwrap_or_else(|| {
+        let hash = key.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+        });
+        f64::from(hash) / (f64::from(u32::MAX) + 1.0)
+    });
+    ((place.clamp(0.0, 1.0) * count as f64) as usize).min(count.saturating_sub(1))
 }
 
 /// Splits the arguments of a function at the first mark outside of brackets.
@@ -92,7 +162,8 @@ fn environment(name: &str) -> Option<&'static str> {
 /// Reports whether a name is that of a function that is replaced.
 fn is_replaced(name: &str) -> bool {
     crate::parse::is_sibling_function(name)
-        || ["var", "env", "attr", "if"]
+        || is_dashed_name(name)
+        || ["var", "env", "attr", "if", "inherit", "random-item"]
             .iter()
             .any(|known| name.eq_ignore_ascii_case(known))
 }
@@ -176,11 +247,60 @@ fn replace(
             let (condition, value) = split_first(branch, &Token::Colon);
             let Some(value) = value else { continue };
             let condition = condition.trim();
-            if condition.eq_ignore_ascii_case("else") || values.holds(condition) {
-                return write(value.trim(), values, out, depth + 1);
+            if condition.eq_ignore_ascii_case("else") || if_holds(values, condition) {
+                return write(value.trim_start(), values, out, depth + 1);
             }
         }
         return None;
+    }
+    if is_dashed_name(name) {
+        let mut given = Vec::new();
+        if !inside.trim().is_empty() {
+            for argument in crate::function::arguments(inside) {
+                let argument = argument.trim();
+                if argument.is_empty() {
+                    return None;
+                }
+                let argument = argument
+                    .strip_prefix('{')
+                    .and_then(|rest| rest.strip_suffix('}'))
+                    .unwrap_or(argument);
+                let mut made = String::new();
+                let is_made = write(argument.trim(), values, &mut made, depth + 1);
+                given.push(is_made.map(|()| made.trim().to_owned()));
+            }
+        }
+        let made = crate::function::call(values, Atom::new(name), given)?;
+        out.push_str(&made);
+        return (out.len() < MOST_LENGTH).then_some(());
+    }
+    if name.eq_ignore_ascii_case("random-item") {
+        let mut parts = crate::function::arguments(inside).into_iter();
+        let key = parts.next()?.trim();
+        let items: Vec<&str> = parts.map(str::trim).collect();
+        let item = items.get(chosen(key, items.len()))?;
+        let item = item
+            .strip_prefix('{')
+            .and_then(|rest| rest.strip_suffix('}'))
+            .unwrap_or(item);
+        return write(item.trim(), values, out, depth + 1);
+    }
+    if name.eq_ignore_ascii_case("inherit") {
+        let (first, fallback) = split_first(inside, &Token::Comma);
+        return match values.inherited(Atom::new(first.trim())) {
+            Some(value) => {
+                out.push_str(value.trim());
+                (out.len() < MOST_LENGTH).then_some(())
+            }
+            None => {
+                let fallback = fallback?.trim();
+                let fallback = fallback
+                    .strip_prefix('{')
+                    .and_then(|rest| rest.strip_suffix('}'))
+                    .unwrap_or(fallback);
+                write(fallback.trim(), values, out, depth + 1)
+            }
+        };
     }
     let (first, fallback) = split_first(inside, &Token::Comma);
     let mut words = split(first)
