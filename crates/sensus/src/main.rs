@@ -6,6 +6,8 @@ mod chrome;
 mod driver;
 mod kept;
 mod mcp;
+#[cfg(all(target_env = "gnu", target_feature = "crt-static", unix))]
+mod names;
 mod read;
 mod run;
 mod serve;
@@ -18,6 +20,8 @@ use std::process::ExitCode;
 
 /// Runs the command and returns its exit code.
 fn main() -> ExitCode {
+    #[cfg(all(target_env = "gnu", target_feature = "crt-static", unix))]
+    names::look_up_alone();
     let words: Vec<String> = std::env::args().skip(1).collect();
     if chrome::is_wanted(&words) {
         return chrome::run(&words);

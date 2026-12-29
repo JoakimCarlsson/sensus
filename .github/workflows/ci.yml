@@ -64,6 +64,9 @@ jobs:
           echo "PROGRAM=build/dist/sensus$suffix" >> "$GITHUB_ENV"
       - name: Check the program on this system
         run: python3 tests/platform/run.py "$PROGRAM"
+      - name: Check the program on another distribution
+        if: runner.os == 'Linux'
+        run: docker run --rm -v "$PWD/$PROGRAM:/sensus:ro" fedora:latest /sensus text https://example.com
       - name: Check the browser tools
         run: python3 tests/tools/run.py "$PROGRAM"
       - uses: actions/upload-artifact@v7
