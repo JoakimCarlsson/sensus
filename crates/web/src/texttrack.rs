@@ -462,6 +462,7 @@ impl Web {
         let shared = attribute(media, name::crossorigin);
         let mut request = self
             .request(document, url, "track")
+            .made_by("track")
             .shared_with(shared.as_deref());
         if shared.is_none() {
             request.mode = Mode::SameOrigin;

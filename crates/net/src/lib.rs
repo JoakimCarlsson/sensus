@@ -103,8 +103,29 @@ pub struct Timing {
     pub secure: Option<Instant>,
     /// The request was written.
     pub sent: Instant,
+    /// The first response came that was not the last, such as early hints.
+    pub interim: Option<Instant>,
     /// The first byte of the response came.
     pub answered: Instant,
+}
+
+/// The end of a response.
+#[derive(Clone, Copy, Debug)]
+pub struct Ending {
+    /// How many bytes came besides the content and the headers.
+    pub framing: usize,
+    /// When it came.
+    pub at: Instant,
+}
+
+impl Ending {
+    /// Makes one that comes now.
+    pub fn now(framing: usize) -> Ending {
+        Ending {
+            framing,
+            at: Instant::now(),
+        }
+    }
 }
 
 /// The start of a response.
@@ -137,9 +158,8 @@ pub enum Event {
     Head(Box<Head>),
     /// A part of the body came, as it was sent.
     Data(Vec<u8>),
-    /// The response is complete. Tells how many bytes came besides the
-    /// content and the headers.
-    End(usize),
+    /// The response is complete.
+    End(Ending),
     /// The request failed; nothing follows.
     Failed(Error),
 }

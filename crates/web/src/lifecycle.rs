@@ -89,6 +89,13 @@ impl Web {
             return;
         };
         let request = self.request(node.owner(), url, kind);
+        let is_followed = crate::document::info(node.owner());
+        let is_followed = is_followed.is_some_and(|info| info.is_following.get());
+        let request = request.made_by(match has("modulepreload") {
+            true if is_followed => "other",
+            true => "script",
+            false => "link",
+        });
         let shared = read(name::crossorigin);
         let shared = match has("modulepreload") {
             true => shared.or(Some(String::new())),

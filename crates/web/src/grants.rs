@@ -251,7 +251,7 @@ fn tell_place(web: &Web, global: Obj, found: Value, failed: Value) {
     let failure = match (state.as_str(), web.spot.get()) {
         ("granted", Some(spot)) => {
             let coords = web.new_platform(Interface::named("GeolocationCoordinates"), spot);
-            let time = (web.scope().origin_time + web.now()).floor();
+            let time = (web.scope().origin_time.get() + web.now()).floor();
             let made = PositionData { coords, time };
             let made = web.new_platform(Interface::named("GeolocationPosition"), made);
             web.invoke(found, Value::UNDEFINED, &[made.into()]);

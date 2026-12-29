@@ -578,7 +578,7 @@ impl Web {
             false => "audio",
         };
         let shared = attribute(node, name::crossorigin);
-        let request = self.request(node.owner(), url, kind);
+        let request = self.request(node.owner(), url, kind).made_by(kind);
         let mut request: Request = request.shared_with(shared.as_deref());
         request.own_headers = vec![
             ("Accept-Encoding".to_owned(), coding.to_owned()),
@@ -694,7 +694,7 @@ impl Web {
                     false => self.refuse_file(node, BAD_FILE),
                 }
             }
-            Piece::End => self.end_supply(node),
+            Piece::End(_) => self.end_supply(node),
             Piece::Failed(_) => self.lose_supply(node),
         }
     }

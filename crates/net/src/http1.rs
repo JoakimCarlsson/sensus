@@ -77,6 +77,8 @@ enum State {
 
 /// What a reader found.
 pub(crate) enum Item<'a> {
+    /// A response came that is not the last.
+    Interim,
     /// The headers.
     Head(Box<Head>),
     /// Bytes of the body.
@@ -156,7 +158,7 @@ impl Reader {
                     used += length;
                     let head = parse_head(&rest[..length])?;
                     if (100..200).contains(&head.status) && head.status != 101 {
-                        continue;
+                        return Ok((used, Some(Item::Interim)));
                     }
                     self.start_body(&head)?;
                     return Ok((used, Some(Item::Head(Box::new(head)))));

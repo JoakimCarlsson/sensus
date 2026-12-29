@@ -33,6 +33,8 @@ const PRIORITY: u8 = 32;
 
 /// What happened on a stream.
 pub(crate) enum StreamEvent {
+    /// A response came that is not the last.
+    Interim,
     /// The response began.
     Head(Box<Head>),
     /// A part of the body came.
@@ -456,6 +458,7 @@ impl Http2 {
                 .and_then(|(_, value)| value.parse().ok())
                 .ok_or(Error::Protocol("no status"))?;
             if (100..200).contains(&status) {
+                events.push((id, StreamEvent::Interim));
                 return Ok(());
             }
             stream.answered = true;

@@ -1,7 +1,7 @@
 //! Loading documents and running their scripts.
 
 use crate::csp::{Inline, Use};
-use crate::document::{Ready, info};
+use crate::document::{Moment, Ready, info};
 use crate::event;
 use crate::fetching::{Mode, Request};
 use crate::node::is_connected;
@@ -517,9 +517,9 @@ impl Web {
         }
         self.queue_task(vec![document.erase()], |web, held| {
             let document: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
-            web.note_moment(document, 1);
+            web.note_moment(document, Moment::ReadStart);
             event::fire_at(web, document, "DOMContentLoaded", event::flag::BUBBLES);
-            web.note_moment(document, 2);
+            web.note_moment(document, Moment::ReadEnd);
             if let Some(global) = web.global_for(document) {
                 crate::service::container::document_read(web, global);
                 web.tell(|watcher| watcher.became(web, global, Ready::Interactive));
@@ -659,6 +659,7 @@ impl Web {
                 url
             }
         };
+        let is_blocking = matches!(turn, Turn::Blocking);
         self.queue_pending(node, turn);
         if kind == Kind::Module {
             self.load_module_script(node, global, url);
@@ -668,7 +669,8 @@ impl Web {
             .attribute(name::charset)
             .and_then(|label| Encoding::for_label(&label))
             .unwrap_or(Encoding::UTF_8);
-        let request = self.script_request(node, url);
+        let mut request = self.script_request(node, url);
+        request.is_blocking = self.holds_picture(node, is_blocking);
         let integrity = crate::form::attribute(node, name::integrity).unwrap_or_default();
         self.fetch(request, vec![node.erase()], move |web, held, outcome| {
             let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
@@ -693,6 +695,7 @@ impl Web {
     /// Returns the request for the script of an element.
     fn script_request(&self, node: NodeRef, url: Url) -> Request {
         let request = self.request(node.owner(), url, "script");
+        let request = request.made_by("script");
         let shared = crate::form::attribute(node, name::crossorigin);
         let mut request = request.shared_with(shared.as_deref());
         let policy = crate::form::attribute(node, name::referrerpolicy);
@@ -976,6 +979,7 @@ impl Web {
             return self.module_parsed(node, Ok(module));
         }
         let mut request = self.script_request(node, url);
+        request.is_blocking = self.holds_picture(node, false);
         if request.mode != Mode::Cors {
             request = request.shared_with(Some(""));
         }
@@ -1235,7 +1239,8 @@ impl Host for Modules {
             "text" => "text",
             _ => "script",
         };
-        let mut request = web.request(document, url, destination);
+        let request = web.request(document, url, destination);
+        let mut request = request.made_by("script");
         web.guard_as(&mut request, document, None, &mark);
         web.fetch_shared(
             request.shared_with(Some("")),

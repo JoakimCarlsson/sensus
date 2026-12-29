@@ -26,6 +26,8 @@ pub struct Sheet {
     pub namespaces: RefCell<Namespaces>,
     /// Whether it is not used.
     pub is_disabled: Cell<bool>,
+    /// Whether programs may not know what it says.
+    pub is_opaque: Cell<bool>,
     /// The queries it depends on.
     pub media: RefCell<MediaList>,
 }
@@ -1224,6 +1226,26 @@ impl Sheet {
         let sheet = Rc::new(Sheet::default());
         sheet.replace(source);
         sheet
+    }
+
+    /// Returns what programs are told makes the requests of its rules, or
+    /// nothing if they are not told of those.
+    pub fn maker(&self) -> &'static str {
+        if self.is_opaque.get() { "" } else { "css" }
+    }
+
+    /// Returns the first of it and the sheets it brings in that fits.
+    pub fn find(self: &Rc<Sheet>, fits: &dyn Fn(&Sheet) -> bool) -> Option<Rc<Sheet>> {
+        if fits(self) {
+            return Some(Rc::clone(self));
+        }
+        let rules = self.rules.borrow();
+        rules.iter().find_map(|rule| {
+            let RuleKind::Import(import) = &rule.kind else {
+                return None;
+            };
+            import.sheet.borrow().as_ref()?.find(fits)
+        })
     }
 
     /// Reads other rules in place of the old ones.

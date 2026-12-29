@@ -123,7 +123,9 @@ impl Cache {
         };
         let is_free = request.visit == Visit::History
             || ["force-cache", "only-if-cached"].contains(&&*request.cache);
-        let is_checked = ["no-cache", "reload"].contains(&&*request.cache);
+        let is_checked = ["no-cache", "reload"].contains(&&*request.cache)
+            || has_word(sent, "no-cache")
+            || seconds(sent, "max-age").is_some_and(|most| entry.age() >= most);
         if is_free || !is_checked && entry.age() < entry.lifetime() {
             return Found::Fresh(entry);
         }

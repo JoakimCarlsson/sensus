@@ -436,6 +436,7 @@ fn answer(web: &Web, asked: Asked) {
         let mut own = request.clone();
         let name = "Service-Worker-Navigation-Preload".to_owned();
         own.headers.push((name, value));
+        own.initiator = http::AHEAD;
         let object = http::show_request(web, own, Guard::Immutable).ok()?;
         let promise = http::send(web, object).ok()?.as_object()?;
         mark_handled(promise);

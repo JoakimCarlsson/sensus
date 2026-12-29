@@ -19,7 +19,6 @@ use js::object::Obj;
 use js::value::{Result, Value};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use time::clock;
 use url::Url;
 
 /// How far a document is loaded.
@@ -150,8 +149,8 @@ pub struct DocumentInfo {
     pub motion: crate::motion::Motion,
     /// What is selected in it, as a `Selection`.
     pub selection: Cell<Option<Obj>>,
-    /// When it was read, when programs were told that, and when it was complete.
-    pub moments: Cell<[f64; 6]>,
+    /// When it got to each [`Moment`], or 0 for those that did not come yet.
+    pub moments: Cell<[f64; 7]>,
     /// The line in the source where the script starts that the parser found.
     pub script_line: Cell<u32>,
 }
@@ -185,6 +184,25 @@ unsafe impl Trace for DocumentInfo {
             list.borrow().iter().for_each(|script| script.trace(marker));
         }
     }
+}
+
+/// How far a document can be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moment {
+    /// Its source began to be read.
+    Loading,
+    /// It was read.
+    Interactive,
+    /// Programs began to be told that.
+    ReadStart,
+    /// Programs were told that.
+    ReadEnd,
+    /// It was complete.
+    Complete,
+    /// Programs began to be told that.
+    LoadStart,
+    /// Programs were told that.
+    LoadEnd,
 }
 
 /// Returns what is known about a document.
@@ -352,8 +370,8 @@ impl Web {
         let Some(info) = info(document) else { return };
         if info.ready.replace(ready) != ready {
             match ready {
-                Ready::Interactive => self.note_moment(document, 0),
-                Ready::Complete => self.note_moment(document, 3),
+                Ready::Interactive => self.note_moment(document, Moment::Interactive),
+                Ready::Complete => self.note_moment(document, Moment::Complete),
                 Ready::Loading => {}
             }
             event::fire_at(self, document, "readystatechange", 0);
@@ -364,12 +382,22 @@ impl Web {
         }
     }
 
-    /// Notes when a document got somewhere, by the number of that.
-    pub fn note_moment(&self, document: NodeRef, number: usize) {
+    /// Returns when the document of the current window got somewhere, in
+    /// milliseconds since the start of its time, or 0.
+    pub fn moment(&self, moment: Moment) -> f64 {
+        let own = info(self.document());
+        own.map_or(0.0, |own| own.moments.get()[moment as usize])
+    }
+
+    /// Notes when a document got somewhere for the first time.
+    pub fn note_moment(&self, document: NodeRef, moment: Moment) {
         let scope = self.global_for(document).and_then(|own| self.scope_of(own));
         if let (Some(info), Some(scope)) = (info(document), scope) {
             let mut moments = info.moments.get();
-            moments[number] = clock::since(scope.started).as_secs_f64() * 1000.0;
+            let own = &mut moments[moment as usize];
+            if *own == 0.0 {
+                *own = scope.now().max(0.1);
+            }
             info.moments.set(moments);
         }
     }

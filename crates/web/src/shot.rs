@@ -51,7 +51,7 @@ impl Stage for Scene<'_> {
     }
 
     fn pixels(&self, address: &str, style: &Rc<Style>) -> Option<Arc<Surface>> {
-        let loaded = self.web.style_picture(self.document, address)?;
+        let loaded = self.web.style_picture(self.document, address, None)?;
         let loaded = loaded.styled(|| style.clone());
         self.web
             .shown_pixels(&loaded, (loaded.width, loaded.height))

@@ -491,7 +491,7 @@ impl Web {
                 }
                 is_good
             }
-            Piece::End => {
+            Piece::End(_) => {
                 drop(lines);
                 return self.finish_job(node, show, side);
             }

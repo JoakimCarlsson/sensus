@@ -5,19 +5,20 @@ use crate::tap::{Login, Tap};
 use net::websocket::{Frame, Reader, check_answer, opening_headers, to_base64};
 use net::{
     ACCEPT_ENCODING, Client, Config, Cookie, Event, Handle, Head, Headers, Jar, Partition, Proxy,
-    SiteContext, decode_body,
+    SiteContext, Version, decode_body,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use url::Url;
 use web::Web;
 use web::fetching::{Mode, Outcome, Piece, Request, Response, Site, Visit, is_trustworthy};
 use web::hints::Hints;
 use web::random;
+use web::resource::{Ending, Source, Trip};
 use web::shared::lock;
 use web::websocket::{Message, Opening, SocketEvent};
 
@@ -116,6 +117,8 @@ struct Transfer {
     body: Vec<u8>,
     /// How much of it came.
     size: usize,
+    /// How much of it there is.
+    encoded: u64,
     /// What came while it has to wait.
     parked: Option<Vec<Event>>,
     /// Whether a name and password were tried.
@@ -717,8 +720,11 @@ impl Loader {
         {
             transfer.size += data.len();
         }
-        if let Event::End(framing) = &event {
-            transfer.size += framing;
+        if let Event::Data(data) = &event {
+            transfer.encoded += data.len() as u64;
+        }
+        if let Event::End(ending) = &event {
+            transfer.size += ending.framing;
         }
         let known = match &event {
             Event::Head(head) => Some(&**head),
@@ -733,6 +739,7 @@ impl Loader {
                     }
                     let mut response = start_of(&transfer.request, &head, Vec::new());
                     response.is_partial = true;
+                    response.trip = trip_of(transfer, &head, Ending::default());
                     transfer.head = Some(*head);
                     return Some(Delivery::Outcome(Ok(response)));
                 }
@@ -754,12 +761,15 @@ impl Loader {
                     }
                     Delivery::Outcome(Err(error.name().to_owned()))
                 }
-                Event::End(_) => {
+                Event::End(ending) => {
                     self.keep(transfer);
                     if let Some(tap) = &tap {
                         tap.finished(ticket, &transfer.request, &transfer.body, transfer.size);
                     }
-                    Delivery::Piece(Piece::End)
+                    Delivery::Piece(Piece::End(Ending {
+                        encoded: transfer.encoded,
+                        at: Some(ending.at),
+                    }))
                 }
             };
             transfers.remove(&ticket);
@@ -797,7 +807,7 @@ impl Loader {
                 }
                 fail(error.name())
             }
-            Event::End(_) => {
+            Event::End(ending) => {
                 let mut transfer = transfers.remove(&ticket)?;
                 let mut head = transfer.head.take()?;
                 let is_validated = ["last-modified", "etag"]
@@ -819,6 +829,11 @@ impl Loader {
                     }
                     None => self.keep(&transfer),
                 }
+                let ending = Ending {
+                    encoded: transfer.body.len() as u64,
+                    at: Some(ending.at),
+                };
+                let trip = trip_of(&transfer, &head, ending);
                 let body = match decode_body(&head.headers, transfer.body, MOST_BYTES) {
                     Ok(body) => body,
                     Err(error) => {
@@ -831,7 +846,8 @@ impl Loader {
                 if let Some(tap) = &tap {
                     tap.finished(ticket, &transfer.request, &body, transfer.size);
                 }
-                let response = start_of(&transfer.request, &head, body);
+                let mut response = start_of(&transfer.request, &head, body);
+                response.trip = trip;
                 Some(Delivery::Outcome(Ok(response)))
             }
         }
@@ -1028,7 +1044,7 @@ impl Loader {
             Some((head, body)) => {
                 tell(Event::Head(Box::new(head)));
                 tell(Event::Data(body));
-                tell(Event::End(0));
+                tell(Event::End(net::Ending::now(0)));
                 None
             }
             None => Some(self.client.start(sent, tell)),
@@ -1040,6 +1056,7 @@ impl Loader {
             head: None,
             body: Vec::new(),
             size: 0,
+            encoded: 0,
             parked: None,
             has_login: false,
             sent: headers,
@@ -1204,6 +1221,47 @@ fn needs_all(transfer: &Transfer, head: &Head) -> bool {
         || head.status == 304 && transfer.stale.is_some()
         || head.headers.contains("content-encoding")
         || (300..400).contains(&head.status) && head.headers.contains("location")
+}
+
+/// Returns when the parts of a request happened whose response begins with
+/// `head` as the page sees it, and how it ended.
+fn trip_of(transfer: &Transfer, head: &Head, ending: Ending) -> Option<Box<Trip>> {
+    let came = transfer.came.as_ref()?;
+    let now = Instant::now();
+    let kept = Trip {
+        source: Source::Kept,
+        protocol: "",
+        is_encrypted: came.tls.is_some(),
+        lookup: None,
+        connect: None,
+        secure: None,
+        sent: now,
+        interim: None,
+        answered: now,
+        ending,
+    };
+    if transfer.handle.is_none() {
+        return Some(Box::new(kept));
+    }
+    let timing = came.timing?;
+    Some(Box::new(Trip {
+        source: match came.status == 304 && head.status != 304 {
+            true => Source::Checked,
+            false => Source::Server,
+        },
+        protocol: match came.version {
+            Version::Http10 => "http/1.0",
+            Version::Http11 => "http/1.1",
+            Version::Http2 => "h2",
+        },
+        lookup: timing.lookup,
+        connect: timing.connect,
+        secure: timing.secure,
+        sent: timing.sent,
+        interim: timing.interim,
+        answered: timing.answered,
+        ..kept
+    }))
 }
 
 /// Returns the response to a request.

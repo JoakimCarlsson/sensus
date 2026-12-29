@@ -86,6 +86,9 @@ partial interface Document {
 partial interface NetworkInformation {
   readonly attribute boolean saveData;
 };
+partial interface PerformanceNavigationTiming {
+  readonly attribute DOMHighResTimeStamp activationStart;
+};
 partial interface Navigator {
   readonly attribute boolean webdriver;
 };

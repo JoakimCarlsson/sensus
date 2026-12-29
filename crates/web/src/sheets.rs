@@ -13,7 +13,7 @@ use css::cascade::{PseudoKey, Styles};
 use css::media::{Device, MediaList};
 use css::sheet::{Rule, RuleKind, Sheet};
 use css::style::Style;
-use dom::{FastMap, NodeRef, Quirks, Tree, name};
+use dom::{Atom, FastMap, NodeRef, Quirks, Tree, name};
 use encoding::Encoding;
 use gc::Gc;
 use js::object::Obj;
@@ -422,14 +422,38 @@ impl Web {
         Some(block)
     }
 
-    /// Returns the address of the style sheet that names a picture.
-    pub fn sheet_naming(&self, document: NodeRef, address: &str) -> Option<String> {
+    /// Returns the style sheet that names a picture.
+    pub fn sheet_naming(&self, document: NodeRef, address: &str) -> Option<Rc<Sheet>> {
         let name = address.rsplit('/').next().unwrap_or(address);
+        self.find_sheet(document, &|sheet| sheet.source.borrow().text.contains(name))
+    }
+
+    /// Returns the first style sheet of a document that fits.
+    pub fn find_sheet(
+        &self,
+        document: NodeRef,
+        fits: &dyn Fn(&Sheet) -> bool,
+    ) -> Option<Rc<Sheet>> {
         let mut owned = owners_in(document).into_iter().filter_map(owned);
-        owned.find_map(|owned| {
-            let source = owned.sheet.source.borrow();
-            source.text.contains(name).then(|| source.base.clone())
-        })
+        owned.find_map(|owned| owned.sheet.find(fits))
+    }
+
+    /// Reports whether a document is not drawn before what an element asks for
+    /// is there: it says so in the head or while there is no body yet, or it is
+    /// of a kind for which that is so and comes before the body.
+    pub fn holds_picture(&self, node: NodeRef, is_usual: bool) -> bool {
+        let wishes = || {
+            let named = attribute(node, Atom::new("blocking")).unwrap_or_default();
+            let mut named = named.split_ascii_whitespace();
+            named.any(|word| word.eq_ignore_ascii_case("render"))
+        };
+        let body = crate::document::body_of(node.owner());
+        let is_in_head = || {
+            node.parent()
+                .is_some_and(|parent| parent.is_html(name::head))
+        };
+        let is_early = || !node.ancestors().any(|around| Some(around) == body);
+        is_usual && is_early() || (body.is_none() || is_in_head()) && wishes()
     }
 
     /// Follows an element that may have a style sheet: when it came, left or
@@ -481,6 +505,9 @@ impl Web {
             is_quirky: is_quirky(document),
         };
         let sheet = Sheet::parse(source);
+        let is_followed = info(document).is_some_and(|info| info.is_following.get());
+        let is_usual = is_followed || own.is_blocking.get();
+        own.is_blocking.set(self.holds_picture(node, is_usual));
         self.hold_sheet(node, false);
         self.own_sheet(node, sheet, None, true);
         let ticket = own.ticket.get();
@@ -514,9 +541,14 @@ impl Web {
         let is_used = media.matches(&self.device_for(self.global_for(document)));
         self.hold_sheet(node, is_used && !is_alternate);
         let shared = attribute(node, name::crossorigin);
+        let is_followed = info(document).is_some_and(|info| info.is_following.get());
+        let is_blocking = is_used && !is_alternate && self.holds_picture(node, is_followed);
+        own.is_blocking.set(is_blocking);
         let mut request = self
             .request(document, url, "style")
+            .made_by("link")
             .shared_with(shared.as_deref());
+        request.is_blocking = is_blocking;
         let policy = attribute(node, name::referrerpolicy)
             .unwrap_or_default()
             .to_ascii_lowercase();
@@ -579,7 +611,9 @@ impl Web {
             is_quirky,
         };
         let is_clean = response.tainting != Tainting::Opaque;
-        Some((Sheet::parse(source), response.url.to_string(), is_clean))
+        let sheet = Sheet::parse(source);
+        sheet.is_opaque.set(!is_clean);
+        Some((sheet, response.url.to_string(), is_clean))
     }
 
     /// Gives the `style` elements of a document that no window shows their
@@ -661,6 +695,8 @@ impl Web {
             if let Some(base) = Url::parse(&sheet.source.borrow().base, None) {
                 request.referrer = Some(base);
             }
+            request.initiator = sheet.maker();
+            request.is_blocking = own.is_blocking.get() && is_used;
             self.guard(&mut request, document, Some(node));
             self.fetch_shared(request, vec![node.erase()], move |web, held, outcome| {
                 let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };

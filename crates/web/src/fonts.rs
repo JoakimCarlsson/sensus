@@ -742,6 +742,8 @@ fn try_place(web: &Web, object: Obj, at: usize) {
         .document();
     web.hold_load(document);
     let mut request = web.request(document, url, "font").shared_with(Some(""));
+    let sheet = web.find_sheet(document, &|sheet| sheet.source.borrow().base == own.base);
+    request.initiator = sheet.map_or("css", |sheet| sheet.maker());
     request.sheet = Some(own.base.clone());
     web.guard(&mut request, document, None);
     let held = vec![object.erase(), document.erase()];

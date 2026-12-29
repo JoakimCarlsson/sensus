@@ -4,13 +4,14 @@
 use crate::bind::{Class, both, call};
 use crate::clone::{Message, Reach};
 use crate::csp::Policy;
-use crate::document::{self, DocumentInfo, Ready, blank, info};
+use crate::document::{self, DocumentInfo, Moment, Ready, blank, info};
 use crate::event;
 use crate::fetching::{Mode, Outcome, Request, Response, Visit};
 use crate::idl::Interface;
 use crate::isolation::{Embedding, OpenerPolicy, demands_consent};
 use crate::mime::Mime;
 use crate::origin::Origin;
+use crate::resource::Departure;
 use crate::service::registry::{News, Reply, Seen, tell};
 use crate::web::Web;
 use dom::{NodeRef, Tree, name};
@@ -20,6 +21,7 @@ use js::object::Obj;
 use js::value::{Result, Value};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Instant;
 use url::Url;
 
 /// How many steps a history keeps.
@@ -498,6 +500,10 @@ impl Web {
             made
         });
         let element = node.as_element().expect("frames are elements");
+        let maker = match node.is_html(name::frame) {
+            true => "frame",
+            false => "iframe",
+        };
         let read = |local| element.attribute(local).map(|value| value.to_string());
         if let Some(entry) = before {
             let request = entry.request.clone();
@@ -546,6 +552,7 @@ impl Web {
                 }
                 let mut request = self.request_for(parent, url, false);
                 self.guard(&mut request, node.owner(), Some(node));
+                request.initiator = maker;
                 self.visit(global, parent, request, None, step);
             }
             Some(url) if !is_new => {
@@ -812,6 +819,11 @@ impl Web {
             return true;
         }
         let mut request = request;
+        let owner = match request.initiator {
+            "navigation" => "",
+            owner => owner,
+        };
+        request.initiator = "navigation";
         request.place = place.id;
         request.visit = match &how {
             How::Reload => Visit::Reload,
@@ -838,6 +850,10 @@ impl Web {
             });
             return true;
         }
+        let departure = Departure {
+            owner,
+            ..Departure::now()
+        };
         place.is_typed.set(false);
         let old = place.ticket.take();
         self.stop_fetch(old);
@@ -876,7 +892,7 @@ impl Web {
             if entry.text.is_some() {
                 web.place(global).keeps_policy.set(true);
             }
-            web.show(global, outcome, &entry, how);
+            web.show(global, outcome, &entry, how, departure);
         };
         let parent = self.parent_of(global);
         request.is_top = parent.is_none();
@@ -959,7 +975,7 @@ impl Web {
                     is_manual: Cell::new(false),
                 });
                 let response = Response::new(url, 200, headers, body);
-                web.show(global, Ok(response), &entry, How::Replace);
+                web.show(global, Ok(response), &entry, How::Replace, Departure::now());
             } else {
                 if place.is_fresh.get()
                     && let Some(frame) = frame.filter(|_| !is_gone)
@@ -1079,7 +1095,14 @@ impl Web {
     }
 
     /// Shows what came back in a window.
-    fn show(&self, global: Obj, outcome: Outcome, asked: &Rc<Entry>, how: How) {
+    fn show(
+        &self,
+        global: Obj,
+        outcome: Outcome,
+        asked: &Rc<Entry>,
+        how: How,
+        departure: Departure,
+    ) {
         let scope = self.scope_of(global).expect("the object is a window");
         let place = self.place(global);
         let frame = scope.window().frame.get();
@@ -1096,9 +1119,20 @@ impl Web {
         };
         let is_nothing =
             |response: &Response| [204, 205].contains(&response.status) || is_download(response);
+        let around = self.parent_of(global).filter(|_| {
+            let is_download = outcome.as_ref().is_ok_and(is_download);
+            !departure.owner.is_empty() && !is_download
+        });
+        let owed = around.and_then(|around| {
+            let response = outcome.as_ref().ok();
+            self.note_frame(around, departure, &asked.request.url, response)
+        });
         if let Ok(response) = outcome.as_ref()
             && is_nothing(response)
         {
+            if let Some((around, record)) = around.zip(owed) {
+                self.note_late(around, record);
+            }
             if is_download(response) {
                 let request = &asked.request;
                 self.tell(|watcher| watcher.downloads(self, global, request, response, ""));
@@ -1121,7 +1155,7 @@ impl Web {
         if let Some(message) = &failure {
             self.tell(|watcher| watcher.visit_ended(self, global, ticket, Some(message)));
         }
-        let response =
+        let mut response =
             outcome.unwrap_or_else(|_| Response::new(asked.url.clone(), 0, Vec::new(), Vec::new()));
         let mut url = response.url.clone();
         if url.fragment().is_none() {
@@ -1131,7 +1165,9 @@ impl Web {
             url.clone_from(&asked.url);
         }
         let old_number = self.number_of(global);
-        self.leave(global);
+        let old_origin = self.origin_of(global);
+        let is_new = place.is_fresh.get();
+        let left = self.leave(global).filter(|_| !is_new);
         if scope.window().is_closed.get() {
             self.let_go(&place, frame);
             return;
@@ -1157,6 +1193,11 @@ impl Web {
             (severs, stays),
         );
         let own = info(document).expect("just made");
+        let visit = match &how {
+            How::Reload => "reload",
+            How::Traverse(_) => "back_forward",
+            _ => "navigate",
+        };
         match &how {
             How::Traverse(entry) => own.number.set(entry.document),
             How::Reload => {
@@ -1190,6 +1231,9 @@ impl Web {
             _ => self.note(global, &entry, How::Replace),
         }
         self.describe(global, &response, &asked.request);
+        let left = left.filter(|_| old_origin != "null" && old_origin == self.origin_of(global));
+        self.note_arrival(global, departure, &mut response, visit, left);
+        self.owe_record(global, owed);
         let scope = self.scope_of(global).expect("just made");
         self.in_realm(scope.realm(), || self.load_state(global, &entry));
         self.tell(|watcher| watcher.window_shown(self, global, Some(&response)));
@@ -1213,6 +1257,7 @@ impl Web {
             _ => read_text(&response, kind, fallback),
         };
         own.encoding.set(encoding);
+        self.note_moment(document, Moment::Loading);
         if let Some(refresh) = response.header("refresh") {
             self.declare_refresh(document, refresh);
         }
@@ -1302,16 +1347,16 @@ impl Web {
     }
 
     /// Tells the documents of a window that they are left.
-    fn leave(&self, global: Obj) {
+    fn leave(&self, global: Obj) -> Option<(Instant, Instant)> {
         let scope = self.scope_of(global).expect("the object is a window");
         let place = self.place(global);
         if place.is_leaving.replace(true) {
-            return;
+            return None;
         }
         let document = scope.document();
         let own = self.shown_in(global);
         own.no_write.set(own.no_write.get() + 1);
-        if own.is_over.get() {
+        let told = own.is_over.get().then(|| {
             self.in_realm(scope.realm(), || {
                 let named = Some(event::Target::Node(document));
                 let target = event::Target::Object(global);
@@ -1323,15 +1368,18 @@ impl Web {
                 own.is_hidden.set(true);
                 event::fire_at(self, document, "visibilitychange", event::flag::BUBBLES);
                 let made = event::new_event(self, event::EVENT, "unload", 0, &[]);
+                let start = Instant::now();
                 event::dispatch_to(self, target, made, named);
-            });
-        }
+                (start, Instant::now())
+            })
+        });
         for frame in self.frames(document) {
             self.leave(frame);
         }
         self.send_deferred(global);
         own.no_write.set(own.no_write.get() - 1);
         place.is_leaving.set(false);
+        told
     }
 
     /// Forgets the window of a frame that was removed.
@@ -1650,6 +1698,7 @@ impl Web {
             bounds: [0; 4],
             is_users: is_apart,
         };
+        self.send_pings(node, &url);
         let mut request = self.request_for(from, url, is_quiet);
         if let Some(policy) = read(name::referrerpolicy).filter(|_| !is_quiet) {
             let policy = policy.to_ascii_lowercase();
@@ -2145,13 +2194,14 @@ impl Web {
         let is_leaving = self.place(global).ticket.get() != 0;
         self.set_ready(document, Ready::Complete);
         self.flush_motion(document);
-        self.note_moment(document, 4);
+        self.note_moment(document, Moment::LoadStart);
         self.in_realm(scope.realm(), || {
             let target = event::Target::Object(global);
             let named = Some(event::Target::Node(document));
             let made = event::new_event(self, event::EVENT, "load", 0, &[]);
             event::dispatch_to(self, target, made, named);
-            self.note_moment(document, 5);
+            self.note_moment(document, Moment::LoadEnd);
+            crate::timing::note_arrived(self);
             let interface = Interface::named("PageTransitionEvent");
             let fields = [("persisted", Value::FALSE)];
             let flags = event::flag::BUBBLES | event::flag::CANCELABLE;
@@ -2162,6 +2212,7 @@ impl Web {
         self.want_frame();
         self.tell(|watcher| watcher.became(self, global, Ready::Complete));
         if let Some(frame) = scope.window().frame.get() {
+            self.pay_record(global);
             if !is_leaving {
                 event::fire_at(self, frame, "load", 0);
             }

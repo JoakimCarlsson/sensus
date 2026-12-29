@@ -8,6 +8,7 @@ pub mod anchor;
 pub mod animation;
 pub mod attributes;
 pub mod audio;
+pub mod beacon;
 pub mod bind;
 pub mod boxes;
 pub mod canvas;
@@ -82,6 +83,7 @@ pub mod random;
 pub mod range;
 pub mod reflect;
 pub mod refresh;
+pub mod resource;
 pub mod scene;
 pub mod script;
 pub mod select;
@@ -150,6 +152,8 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     animation::CLASSES,
     effect::CLASSES,
     timing::CLASSES,
+    resource::CLASSES,
+    beacon::CLASSES,
     attributes::CLASSES,
     dialog::CLASSES,
     grants::CLASSES,

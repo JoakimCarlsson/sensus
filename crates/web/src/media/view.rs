@@ -155,7 +155,7 @@ impl Web {
             return None;
         }
         let url = self.resolve_url(node.owner(), &text)?;
-        self.style_picture(node.owner(), &url.to_string())
+        self.style_picture(node.owner(), &url.to_string(), Some("video"))
     }
 
     /// Returns the size a video has by itself, if it is known.

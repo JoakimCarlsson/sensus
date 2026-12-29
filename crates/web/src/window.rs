@@ -2,7 +2,7 @@
 
 use crate::bind::{Class, both, call};
 use crate::custom::Registry;
-use crate::document::{blank, document_of, info};
+use crate::document::{Moment, blank, document_of, info};
 use crate::exotic::Rules;
 use crate::idl::Interface;
 use crate::navigation::{How, Place, Source};
@@ -453,19 +453,23 @@ impl Web {
     }
 }
 
-/// Returns when the document of a window got somewhere, in milliseconds since
-/// 1970, or when the window was made.
-fn moment(web: &Web, number: Option<usize>) -> Value {
-    let scope = web.scope();
-    let origin = scope.origin_time.floor();
-    let Some(number) = number else {
-        return origin.into();
-    };
-    let own = scope.window.as_ref().and_then(|own| info(own.document()));
-    let passed = own.map_or(0.0, |own| own.moments.get()[number]);
-    match passed {
-        0.0 => Value::int(0),
-        _ => (origin + passed.floor()).into(),
+/// Returns the milliseconds from 1970 to when the document of the current
+/// window got somewhere, or 0.
+///
+/// # Errors
+///
+/// Never fails, but has the form of what programs read.
+#[inline(never)]
+fn date_at(web: &Web, moment: Moment) -> Result {
+    Ok(date_of(web, web.moment(moment)))
+}
+
+/// Returns the milliseconds from 1970 to a time of the current window, or 0 if
+/// that is 0.
+fn date_of(web: &Web, time: f64) -> Value {
+    match time {
+        0.0 => Value::ZERO,
+        _ => (web.scope().origin_time.get() + time).floor().into(),
     }
 }
 
@@ -850,7 +854,9 @@ pub const CLASSES: &[Class] = &[
         "Performance",
         &[
             call("now", |web, _, _| Ok(web.now().into())),
-            call("timeOrigin", |web, _, _| Ok(web.scope().origin_time.into())),
+            call("timeOrigin", |web, _, _| {
+                Ok(web.scope().origin_time.get().into())
+            }),
             call("timing", |web, this, _| {
                 let interface = Interface::named("PerformanceTiming");
                 web.kept(this, "timing", || Ok(web.new_platform(interface, ())))
@@ -864,38 +870,70 @@ pub const CLASSES: &[Class] = &[
     (
         "PerformanceNavigation",
         &[
-            call("type", |_, _, _| Ok(Value::int(0))),
-            call("redirectCount", |_, _, _| Ok(Value::int(0))),
+            call("type", |web, _, _| Ok(web.visit_kind().0.into())),
+            call("redirectCount", |web, _, _| Ok(web.visit_kind().1.into())),
         ],
     ),
     (
         "PerformanceTiming",
         &[
-            call("navigationStart", |web, _, _| Ok(moment(web, None))),
-            call("unloadEventStart", |_, _, _| Ok(Value::int(0))),
-            call("unloadEventEnd", |_, _, _| Ok(Value::int(0))),
-            call("redirectStart", |_, _, _| Ok(Value::int(0))),
-            call("redirectEnd", |_, _, _| Ok(Value::int(0))),
-            call("fetchStart", |web, _, _| Ok(moment(web, None))),
-            call("domainLookupStart", |web, _, _| Ok(moment(web, None))),
-            call("domainLookupEnd", |web, _, _| Ok(moment(web, None))),
-            call("connectStart", |web, _, _| Ok(moment(web, None))),
-            call("connectEnd", |web, _, _| Ok(moment(web, None))),
-            call("secureConnectionStart", |_, _, _| Ok(Value::int(0))),
-            call("requestStart", |web, _, _| Ok(moment(web, None))),
-            call("responseStart", |web, _, _| Ok(moment(web, None))),
-            call("responseEnd", |web, _, _| Ok(moment(web, None))),
-            call("domLoading", |web, _, _| Ok(moment(web, None))),
-            call("domInteractive", |web, _, _| Ok(moment(web, Some(0)))),
+            call("navigationStart", |web, _, _| {
+                Ok(web.scope().origin_time.get().floor().into())
+            }),
+            call("unloadEventStart", |web, _, _| {
+                Ok(date_of(web, web.unloaded().0))
+            }),
+            call("unloadEventEnd", |web, _, _| {
+                Ok(date_of(web, web.unloaded().1))
+            }),
+            call("redirectStart", |web, _, _| {
+                Ok(date_of(web, web.arrived_at("redirectStart")))
+            }),
+            call("redirectEnd", |web, _, _| {
+                Ok(date_of(web, web.arrived_at("redirectEnd")))
+            }),
+            call("fetchStart", |web, _, _| {
+                Ok(date_of(web, web.arrived_at("fetchStart")))
+            }),
+            call("domainLookupStart", |web, _, _| {
+                Ok(date_of(web, web.arrived_at("domainLookupStart")))
+            }),
+            call("domainLookupEnd", |web, _, _| {
+                Ok(date_of(web, web.arrived_at("domainLookupEnd")))
+            }),
+            call("connectStart", |web, _, _| {
+                Ok(date_of(web, web.arrived_at("connectStart")))
+            }),
+            call("connectEnd", |web, _, _| {
+                Ok(date_of(web, web.arrived_at("connectEnd")))
+            }),
+            call("secureConnectionStart", |web, _, _| {
+                Ok(date_of(web, web.arrived_at("secureConnectionStart")))
+            }),
+            call("requestStart", |web, _, _| {
+                Ok(date_of(web, web.arrived_at("requestStart")))
+            }),
+            call("responseStart", |web, _, _| {
+                Ok(date_of(web, web.arrived_at("responseStart")))
+            }),
+            call("responseEnd", |web, _, _| {
+                Ok(date_of(web, web.arrived_at("responseEnd")))
+            }),
+            call("domLoading", |web, _, _| date_at(web, Moment::Loading)),
+            call("domInteractive", |web, _, _| {
+                date_at(web, Moment::Interactive)
+            }),
             call("domContentLoadedEventStart", |web, _, _| {
-                Ok(moment(web, Some(1)))
+                date_at(web, Moment::ReadStart)
             }),
             call("domContentLoadedEventEnd", |web, _, _| {
-                Ok(moment(web, Some(2)))
+                date_at(web, Moment::ReadEnd)
             }),
-            call("domComplete", |web, _, _| Ok(moment(web, Some(3)))),
-            call("loadEventStart", |web, _, _| Ok(moment(web, Some(4)))),
-            call("loadEventEnd", |web, _, _| Ok(moment(web, Some(5)))),
+            call("domComplete", |web, _, _| date_at(web, Moment::Complete)),
+            call("loadEventStart", |web, _, _| {
+                date_at(web, Moment::LoadStart)
+            }),
+            call("loadEventEnd", |web, _, _| date_at(web, Moment::LoadEnd)),
         ],
     ),
     (

@@ -11,6 +11,7 @@ use crate::isolation::Embedding;
 use crate::object::data;
 use crate::origin::Origin;
 use crate::port::{self, End};
+use crate::resource::Record;
 use crate::service::registry::{Seen, Shown, Version, open};
 use crate::service::scope as service;
 use crate::shared::{Mailbox, Note, Shared, SharedWorker, lock};
@@ -419,6 +420,14 @@ pub fn failed(web: &Web, number: u32) {
     });
 }
 
+/// Tells programs what is known about the request for the script of a worker.
+pub fn asked(web: &Web, number: u32, record: Box<Record>) {
+    let object = web.roots.workers.borrow().get(&number).copied();
+    if let Some(object) = object {
+        web.note_record(worker(&object).global, record);
+    }
+}
+
 /// Does something with a worker object in a task.
 fn tell(web: &Web, number: u32, work: impl FnOnce(&Web, Obj) + 'static) {
     let object = web.roots.workers.borrow().get(&number).copied();
@@ -588,6 +597,8 @@ impl Web {
     pub fn begin_worker(&self) {
         let first = self.scope().worker().first.take();
         if let Some(request) = first {
+            let is_told = request.destination == "worker";
+            let request = request.made_by(if is_told { "other" } else { "" });
             self.fetch(request, Vec::new(), |web, _, outcome| {
                 web.run_worker(outcome);
             });
@@ -634,7 +645,13 @@ impl Web {
             }
         } else {
             match outcome {
-                Ok(response) if is_script(&response) => response,
+                Ok(mut response) if is_script(&response) => {
+                    if let Some(record) = response.record.take() {
+                        let parent = &self.scope().worker().parent;
+                        parent.0.put(Note::Asked(parent.1, record));
+                    }
+                    response
+                }
                 _ => return self.fail_worker(),
             }
         };
@@ -869,7 +886,7 @@ fn import_scripts(web: &Web, _: Obj, args: &[Value]) -> Result {
             Ok(Some(known)) => known,
             Ok(None) => {
                 let request = web.request(document, url.clone(), "script");
-                match web.fetch_now(request) {
+                match web.fetch_now(request.made_by("other")) {
                     Ok(response) if is_script(&response) => response,
                     _ => return Err(fail()),
                 }

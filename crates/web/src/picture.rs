@@ -988,14 +988,16 @@ impl Web {
         let Some(url) = found else {
             return self.fail_picture(node, Progress::Broken, text, true);
         };
-        let destination = match () {
-            () if node.is_html(name::object) => "object",
-            () if node.is_html(name::embed) => "embed",
-            () => "image",
+        let (destination, maker) = match () {
+            () if node.is_html(name::object) => ("object", "object"),
+            () if node.is_html(name::embed) => ("embed", "embed"),
+            () if is_svg_image(node) => ("image", "image"),
+            () => ("image", "img"),
         };
         let shared = attribute(node, name::crossorigin);
         let mut request = self
             .request(document, url.clone(), destination)
+            .made_by(maker)
             .shared_with(shared.as_deref());
         let policy = attribute(node, name::referrerpolicy).unwrap_or_default();
         let policy = policy.to_ascii_lowercase();
@@ -1055,9 +1057,15 @@ impl Web {
         });
     }
 
-    /// Returns the picture at an address a style names. It is asked for if that
-    /// did not happen yet, and the document is shown anew once it is there.
-    pub fn style_picture(&self, document: NodeRef, address: &str) -> Option<Rc<Loaded>> {
+    /// Returns the picture at an address a style names, or an element of a kind.
+    /// It is asked for if that did not happen yet, and the document is shown
+    /// anew once it is there.
+    pub fn style_picture(
+        &self,
+        document: NodeRef,
+        address: &str,
+        maker: Option<&'static str>,
+    ) -> Option<Rc<Loaded>> {
         let info = crate::document::info(document)?;
         if let Some(found) = info.album.find(address) {
             return Some(found);
@@ -1073,8 +1081,14 @@ impl Web {
         self.hold_load(document);
         info.album.waiting.set(info.album.waiting.get() + 1);
         let key = address.to_owned();
+        let sheet = self.sheet_naming(document, address);
         let mut request = self.request(document, url, "image");
-        request.sheet = self.sheet_naming(document, address);
+        request.initiator = maker.unwrap_or_else(|| match &sheet {
+            Some(sheet) => sheet.maker(),
+            None if self.is_behind_body(document, address) => "body",
+            None => "css",
+        });
+        request.sheet = sheet.map(|sheet| sheet.source.borrow().base.clone());
         self.guard(&mut request, document, None);
         self.fetch(
             request,
@@ -1094,6 +1108,14 @@ impl Web {
             },
         );
         None
+    }
+
+    /// Reports whether the `background` attribute of the body names a picture.
+    fn is_behind_body(&self, document: NodeRef, address: &str) -> bool {
+        let body = crate::document::body_of(document);
+        let named = body.and_then(|body| attribute(body, name::background));
+        let url = named.and_then(|named| self.resolve_url(document, &named));
+        url.is_some_and(|url| url.to_string() == address)
     }
 
     /// Notes that an element has to be drawn anew.

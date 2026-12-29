@@ -297,7 +297,7 @@ impl Page for Scene<'_> {
         }
         let style = self.style(node);
         if let Value::Url(address) = style.get(Property::CONTENT)
-            && let Some(loaded) = self.web.style_picture(self.document, &address.full)
+            && let Some(loaded) = self.web.style_picture(self.document, &address.full, None)
         {
             return Content::Replaced(loaded.styled(|| style.clone()).natural);
         }
@@ -388,7 +388,7 @@ impl Page for Scene<'_> {
     }
 
     fn picture(&self, address: &str, style: &Rc<Style>) -> Option<Picture> {
-        let loaded = self.web.style_picture(self.document, address)?;
+        let loaded = self.web.style_picture(self.document, address, None)?;
         let loaded = loaded.styled(|| style.clone());
         Some(Picture {
             natural: loaded.natural,
@@ -405,7 +405,7 @@ impl Page for Scene<'_> {
     ) -> Option<Arc<Surface>> {
         match value {
             Value::Url(address) => {
-                let loaded = self.web.style_picture(self.document, &address.full)?;
+                let loaded = self.web.style_picture(self.document, &address.full, None)?;
                 match loaded.vector {
                     Some(document) => {
                         let drawn = (f64::from(size.0), f64::from(size.1));
@@ -537,7 +537,7 @@ fn ask_for_pictures(scene: &Scene<'_>, view: &View) {
             if !std::ptr::eq(*last, value) && !value.is(Word::NONE) {
                 *last = value;
                 each_address(value, &mut |address| {
-                    let _ = scene.web.style_picture(scene.document, address);
+                    let _ = scene.web.style_picture(scene.document, address, None);
                 });
             }
         }

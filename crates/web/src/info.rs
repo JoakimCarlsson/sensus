@@ -168,6 +168,8 @@ pub struct ElementInfo {
     pub has_failed: Cell<bool>,
     /// Whether scripts wait for it.
     pub holds_scripts: Cell<bool>,
+    /// Whether the page is not drawn before its sheet is there.
+    pub is_blocking: Cell<bool>,
     /// Whether a program chose the sheet among others.
     pub is_chosen: Cell<bool>,
     /// The picture it shows.

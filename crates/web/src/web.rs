@@ -21,7 +21,7 @@ use std::cell::{Cell, RefCell};
 use std::ops::Deref;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use time::clock;
 use url::Url;
 
@@ -46,9 +46,9 @@ pub struct Scope {
     /// The realm.
     realm: Cell<Option<Gc<Realm>>>,
     /// When the global was made.
-    pub started: Instant,
+    pub started: Cell<Instant>,
     /// The milliseconds from 1970 to then.
-    pub origin_time: f64,
+    pub origin_time: Cell<f64>,
     /// What only windows have.
     pub window: Option<Window>,
     /// What only workers have.
@@ -93,10 +93,24 @@ unsafe impl Trace for Scope {
 }
 
 impl Scope {
-    /// Returns the milliseconds since it was made, as programs are told.
+    /// Returns the milliseconds since it was made, as programs are told: more
+    /// exact for those that share no process with others.
     pub fn now(&self) -> f64 {
-        let passed = clock::since(self.started);
-        (passed.as_nanos() / 5_000) as f64 / 200.0
+        let passed = clock::since(self.started.get()).as_nanos();
+        match self.is_isolated.get() {
+            true => (passed / 5_000) as f64 / 200.0,
+            false => (passed / 100_000) as f64 / 10.0,
+        }
+    }
+
+    /// Lets its time begin with the visit that led to it, or up to a tenth of a
+    /// millisecond before: at a moment the clocks of all windows show alike, so
+    /// that none is ahead of another.
+    pub fn begin_at(&self, start: Instant) {
+        let date = clock::date().saturating_sub(clock::since(start));
+        let over = Duration::from_nanos((date.as_nanos() % 100_000) as u64);
+        self.started.set(start.checked_sub(over).unwrap_or(start));
+        self.origin_time.set(date_of(date));
     }
 
     /// Reports whether something is there for globals as bits say. No bits stand
@@ -183,6 +197,11 @@ impl Scope {
     pub fn set_document(&self, document: NodeRef) {
         self.document.set(Some(document));
     }
+}
+
+/// Returns the milliseconds of a time since 1970, as exact as programs are told.
+fn date_of(date: std::time::Duration) -> f64 {
+    (date.as_micros() / 100) as f64 / 10.0
 }
 
 /// What a page tells the program that shows it.
@@ -542,8 +561,8 @@ impl Web {
                     embedding: Cell::new(None),
                     classes: Classes::default(),
                     realm: Cell::new(None),
-                    started: clock::now(),
-                    origin_time: (clock::date().as_micros() / 5) as f64 / 200.0,
+                    started: Cell::new(clock::now()),
+                    origin_time: Cell::new(date_of(clock::date())),
                     window,
                     worker,
                     origin: RefCell::default(),
@@ -564,6 +583,7 @@ impl Web {
         let global = realm.global;
         self.roots.globals.borrow_mut().push(global);
         let scope = self.scope_of(global).expect("just made");
+        scope.begin_at(scope.started.get());
         scope.realm.set(Some(realm));
         self.state.realm.set(Some(realm));
         let proto = self.proto_in(scope, interface);

@@ -10,6 +10,7 @@ use crate::idl::Interface;
 use crate::iterate::PAIR;
 use crate::mime::{Mime, is_token_text, split_list};
 use crate::object::data;
+use crate::resource::Ending;
 use crate::shared::lock;
 use crate::streams;
 use crate::streams::readable::{self, Source};
@@ -23,6 +24,9 @@ use js::vm::ErrorKind;
 use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex};
 use url::Url;
+
+/// What made a request for a document that goes ahead of its service worker.
+pub const AHEAD: &str = "ahead";
 
 /// Which changes of headers are possible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -919,7 +923,7 @@ fn take_piece(
     let realm = unsafe { Gc::from_ptr(held[1].as_ptr().cast()) };
     let ticket = object(4);
     let coming = ticket.dense().get(1).and_then(|own| own.as_object());
-    if matches!(piece, Piece::End | Piece::Failed(_)) {
+    if matches!(piece, Piece::End(_) | Piece::Failed(_)) {
         abort::remove_algorithm(object(2), object(3).into());
     }
     web.in_realm(realm, || match (piece, coming) {
@@ -940,7 +944,7 @@ fn take_piece(
                 streams::bytes::fail_from_source(web, controller, error);
             }
         }
-        (Piece::End, Some(controller)) => {
+        (Piece::End(_), Some(controller)) => {
             if streams::bytes::end(web, controller).is_err() {
                 web.take_exception();
             }
@@ -955,7 +959,7 @@ fn take_piece(
                 lock(hidden).body.extend_from_slice(&bytes);
             }
         }
-        (Piece::End, None) => {
+        (Piece::End(_), None) => {
             if let Some(hidden) = &*slot.borrow() {
                 lock(hidden).is_partial = false;
             }
@@ -980,6 +984,11 @@ pub fn send(web: &Web, object: Obj) -> Result {
         .as_ref()
         .map(|bytes| bytes.to_vec());
     asked.is_lasting = given.keepalive;
+    asked.initiator = match asked.initiator {
+        AHEAD => "navigation",
+        _ => "fetch",
+    };
+    asked.is_blocking = false;
     let with_cookies = asked.credentials == Credentials::Include;
     let is_head = asked.method == "HEAD";
     let integrity = given.integrity.clone();
@@ -1171,6 +1180,8 @@ struct Pump {
     stream: Obj,
     /// What gets the parts.
     take: Take,
+    /// How many bytes it had until now.
+    size: Cell<u64>,
     /// What is kept for that.
     held: streams::Held,
 }
@@ -1196,11 +1207,17 @@ fn pump(web: &Web, object: Obj) {
                     .copy_bytes(chunk)
                     .filter(|_| view == Some(Element::Uint8))
                 {
-                    Some(bytes) => Piece::Data(bytes),
+                    Some(bytes) => {
+                        own.size.set(own.size.get() + bytes.len() as u64);
+                        Piece::Data(bytes)
+                    }
                     None => Piece::Failed("a part of the body is no Uint8Array".to_owned()),
                 }
             }
-            readable::Outcome::Close(_) => Piece::End,
+            readable::Outcome::Close(_) => Piece::End(Ending {
+                encoded: own.size.get(),
+                at: None,
+            }),
             readable::Outcome::Error(_) => Piece::Failed("the body broke off".to_owned()),
         };
         let goes_on = matches!(piece, Piece::Data(_));
@@ -1234,7 +1251,12 @@ pub fn stream_body(web: &Web, object: Obj, held: streams::Held, take: Take) -> O
         web.take_exception();
         return None;
     }
-    let made = Pump { stream, take, held };
+    let made = Pump {
+        stream,
+        take,
+        size: Cell::new(0),
+        held,
+    };
     let shape = web.bare_shape;
     let object = js::object::Object::with(web, js::value::Kind::Object, shape, made);
     pump(web, object);

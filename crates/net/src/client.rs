@@ -5,7 +5,7 @@ use crate::hsts::Hosts;
 use crate::http1::{Item, Reader, write_request};
 use crate::http2::{Http2, StreamEvent};
 use crate::sys::{Interest, Poller, Readiness, Waker, start_connect};
-use crate::{Error, Event, KeyHash, Proxy, ProxyKind, Request, Timing, TlsInfo};
+use crate::{Ending, Error, Event, KeyHash, Proxy, ProxyKind, Request, Timing, TlsInfo};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -185,6 +185,8 @@ impl Client {
             }),
             queued: Instant::now(),
             sent: None,
+            interim: None,
+            begun: None,
             answered: false,
             retried: false,
         });
@@ -328,6 +330,10 @@ struct Job {
     queued: Instant,
     /// When it was written.
     sent: Option<Instant>,
+    /// When the first response came that was not the last.
+    interim: Option<Instant>,
+    /// When the first bytes of the next response came.
+    begun: Option<Instant>,
     /// Whether the response began.
     answered: bool,
     /// Whether it was sent before on a connection that was closed.
@@ -338,7 +344,7 @@ impl Job {
     /// Hands on an answer that has no body, in place of the one of the server.
     fn answer(mut self, head: Box<crate::Head>) {
         (self.sink)(Event::Head(head));
-        (self.sink)(Event::End(0));
+        (self.sink)(Event::End(Ending::now(0)));
     }
 
     /// Reports a failure.
@@ -459,7 +465,8 @@ impl Connection {
                         .map(|ready| (self.lookup.1, ready)),
                     secure: self.connected.filter(|_| first && self.key.secure),
                     sent: job.sent.unwrap_or(now),
-                    answered: now,
+                    interim: job.interim,
+                    answered: job.begun.unwrap_or(now),
                 });
                 job.answered = true;
                 Event::Head(head)
@@ -1120,11 +1127,18 @@ impl Driver {
                 let input = std::mem::take(&mut wire.input);
                 let mut at = 0;
                 while let Some((reader, job)) = current {
+                    if reader.awaits_head() && at < input.len() {
+                        job.begun.get_or_insert_with(Instant::now);
+                    }
                     match reader.next(&input[at..]) {
                         Ok((used, item)) => {
                             at += used;
                             match item {
                                 None => break,
+                                Some(Item::Interim) => {
+                                    let begun = job.begun.take();
+                                    job.interim = job.interim.or(begun);
+                                }
                                 Some(Item::Data(data)) => {
                                     connection.deliver(id, job, Event::Data(data.to_vec()));
                                 }
@@ -1137,7 +1151,8 @@ impl Driver {
                                 }
                                 Some(Item::End) => {
                                     let reusable = reader.reusable && !job.request.upgrade;
-                                    connection.deliver(id, job, Event::End(reader.framing));
+                                    let ending = Ending::now(reader.framing);
+                                    connection.deliver(id, job, Event::End(ending));
                                     *current = None;
                                     free = reusable && at == input.len();
                                     if !free {
@@ -1171,9 +1186,15 @@ impl Driver {
                 wire.send(&out);
                 for (stream, event) in events {
                     let event = match event {
+                        StreamEvent::Interim => {
+                            if let Some(job) = jobs.get_mut(&stream) {
+                                job.interim.get_or_insert_with(Instant::now);
+                            }
+                            continue;
+                        }
                         StreamEvent::Head(head) => Event::Head(head),
                         StreamEvent::Data(data) => Event::Data(data),
-                        StreamEvent::End => Event::End(0),
+                        StreamEvent::End => Event::End(Ending::now(0)),
                         StreamEvent::Failed(error, unhandled) => {
                             if let Some(mut job) = jobs.remove(&stream) {
                                 if unhandled && !job.retried {
@@ -1252,7 +1273,7 @@ impl Driver {
         match std::mem::replace(&mut connection.phase, Phase::Gone) {
             Phase::One(_, Some((reader, mut job))) => match reader.finish() {
                 _ if !matches!(error, Error::Reset) => give_up(job, error),
-                Ok(()) => (job.sink)(Event::End(reader.framing)),
+                Ok(()) => (job.sink)(Event::End(Ending::now(reader.framing))),
                 Err(reason) => give_up(job, reason),
             },
             Phase::Two(_, _, jobs) => {
@@ -1260,7 +1281,7 @@ impl Driver {
                     give_up(job, error.clone());
                 }
             }
-            Phase::Raw(_, mut job) => (job.sink)(Event::End(0)),
+            Phase::Raw(_, mut job) => (job.sink)(Event::End(Ending::now(0))),
             _ => {}
         }
         for job in again {

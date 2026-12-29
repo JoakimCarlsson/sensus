@@ -4,6 +4,7 @@
 use crate::isolation::{self, Embedding};
 use crate::mime::{Mime, split_list};
 use crate::origin::Origin;
+use crate::resource::{Ending, Record, Trip};
 use crate::service::registry::{Answer, Asked, News, Version, open, tell};
 use crate::web::Web;
 use dom::NodeRef;
@@ -186,7 +187,14 @@ pub struct Request {
     pub embedding: Embedding,
     /// The site of the pages around the request, if it is made in a page.
     pub site: Option<Site>,
+    /// What programs are told made it, or nothing if they are not told of it.
+    pub initiator: &'static str,
+    /// Whether the page is not drawn before the response is there.
+    pub is_blocking: bool,
 }
+
+/// The numbers of the place and of the window or worker that ask for something.
+pub type Asker = (u32, u32);
 
 /// Why a document is asked for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -233,7 +241,28 @@ impl Request {
             is_top: false,
             embedding: Embedding::Open,
             site: None,
+            initiator: "",
+            is_blocking: false,
         }
+    }
+
+    /// Returns the request as one that programs are told of as made by
+    /// something.
+    #[must_use]
+    pub fn made_by(mut self, initiator: &'static str) -> Request {
+        self.initiator = initiator;
+        self
+    }
+
+    /// Returns what tells the global object that asks from others.
+    fn asker_key(&self) -> Asker {
+        (self.place, self.client)
+    }
+
+    /// Reports whether what is told about it is left to those who get the
+    /// response: it is for a document or a worker.
+    fn is_handed_on(&self) -> bool {
+        self.mode == Mode::Navigate && self.place != 0 || self.destination == "worker"
     }
 
     /// Returns the request for what an element with a `crossorigin` attribute
@@ -323,6 +352,10 @@ pub struct Response {
     pub is_partial: bool,
     /// Whether a service worker returned it.
     pub is_served: bool,
+    /// When its parts happened, if it came over the network.
+    pub trip: Option<Box<Trip>>,
+    /// What is to be told about a request for a document or worker.
+    pub record: Option<Box<Record>>,
 }
 
 /// A part of a response.
@@ -333,7 +366,7 @@ pub enum Piece {
     /// A part of the body.
     Data(Vec<u8>),
     /// The body is complete.
-    End,
+    End(Ending),
     /// There is no response, or it broke off.
     Failed(String),
 }
@@ -349,6 +382,8 @@ pub struct Flow {
     /// The number of the window or worker that follows it, or 0 if it goes on
     /// without that.
     client: u32,
+    /// What programs will be told about it, with who asked.
+    record: Option<(Asker, Box<Record>)>,
 }
 
 /// Reports whether an address has a port no page may use.
@@ -377,6 +412,8 @@ impl Response {
             is_redirected: false,
             is_partial: false,
             is_served: false,
+            trip: None,
+            record: None,
         }
     }
 
@@ -441,6 +478,8 @@ pub struct Waiting {
     server: Option<Arc<Version>>,
     /// What that returned until now if all of it is wanted at once.
     coming: Option<Box<Response>>,
+    /// What programs will be told about it.
+    record: Option<Box<Record>>,
 }
 
 /// Reports whether a header can be sent to anybody.
@@ -736,6 +775,7 @@ impl Waiting {
             return Err("net::ERR_TOO_MANY_REDIRECTS");
         }
         self.left = self.relation();
+        let from = self.request.url.clone();
         let request = &mut self.request;
         let mut url = Url::parse(location, Some(&request.url)).ok_or("a broken redirect")?;
         if url.fragment().is_none() {
@@ -776,6 +816,9 @@ impl Waiting {
         }
         request.url = url;
         self.is_allowed = false;
+        if let Some(record) = &mut self.record {
+            record.turn(&self.request, &from, response);
+        }
         Ok(())
     }
 }
@@ -875,6 +918,9 @@ impl Web {
         let mut fetches = self.roots.fetches.borrow_mut();
         if let Some(same) = fetches.values_mut().find(is_same) {
             same.others.push((held, Box::new(work)));
+            if let Some(record) = same.record.as_mut().filter(|_| request.is_blocking) {
+                record.is_blocking = true;
+            }
             return;
         }
         drop(fetches);
@@ -925,7 +971,7 @@ impl Web {
                 if !body.is_empty() {
                     web.piece(ticket, Piece::Data(body));
                 }
-                web.piece(ticket, Piece::End);
+                web.piece(ticket, Piece::End(Ending::default()));
             }
         };
         let flow = Flow {
@@ -933,6 +979,7 @@ impl Web {
             work: std::rc::Rc::new(work),
             server: None,
             client,
+            record: None,
         };
         let ticket = self.take_ticket();
         self.start(ticket, request, held, Box::new(begin), false);
@@ -944,14 +991,20 @@ impl Web {
 
     /// Hands over a part of a response.
     pub fn piece(&self, ticket: u32, piece: Piece) {
-        let is_last = matches!(piece, Piece::End | Piece::Failed(_));
+        let is_last = matches!(piece, Piece::End(_) | Piece::Failed(_));
         let found = {
             let mut flows = self.roots.flows.borrow_mut();
             let found = flows
                 .get(&ticket)
                 .map(|flow| (flow.held.clone(), flow.work.clone()));
-            if is_last {
-                flows.remove(&ticket);
+            let record = is_last.then(|| flows.remove(&ticket)?.record).flatten();
+            drop(flows);
+            if let Some((asker, mut record)) = record {
+                match &piece {
+                    Piece::End(ending) => record.end(*ending, ending.encoded),
+                    _ => record.fail(true),
+                }
+                self.note_request(asker, record);
             }
             found
         };
@@ -1025,6 +1078,7 @@ impl Web {
         is_blocking: bool,
     ) {
         let waiting = Waiting {
+            record: Record::begin(&request),
             asker: request.origin.clone(),
             left: Relation::SameOrigin,
             held,
@@ -1043,10 +1097,27 @@ impl Web {
         self.roots.fetches.borrow_mut().insert(ticket, waiting);
     }
 
-    /// Forgets a request.
+    /// Forgets a request. Programs are told that it ended.
     pub fn stop_fetch(&self, ticket: u32) {
-        let asked = self.roots.fetches.borrow_mut().remove(&ticket);
-        let coming = self.roots.flows.borrow_mut().remove(&ticket);
+        self.drop_fetch(ticket, true);
+    }
+
+    /// Forgets a request. The flag tells whether programs hear that it ended.
+    fn drop_fetch(&self, ticket: u32, tells: bool) {
+        let mut asked = self.roots.fetches.borrow_mut().remove(&ticket);
+        let mut coming = self.roots.flows.borrow_mut().remove(&ticket);
+        let begun = coming.as_mut().and_then(|own| own.record.take());
+        let has_begun = begun.is_some();
+        let record = begun.or_else(|| {
+            let own = asked.as_mut()?;
+            let is_ours = !own.request.is_handed_on();
+            let record = own.record.take().filter(|_| is_ours);
+            Some((own.request.asker_key(), record?))
+        });
+        if let Some((asker, mut record)) = record.filter(|_| tells) {
+            record.fail(has_begun);
+            self.note_request(asker, record);
+        }
         let server = asked.as_ref().and_then(|asked| asked.server.as_ref());
         let server = server.or_else(|| coming.as_ref()?.server.as_ref());
         if let Some(server) = server {
@@ -1077,7 +1148,7 @@ impl Web {
         }
         tickets.sort_unstable();
         for ticket in tickets {
-            self.stop_fetch(ticket);
+            self.drop_fetch(ticket, false);
         }
     }
 
@@ -1148,6 +1219,9 @@ impl Web {
         }
         if let Some((version, asked)) = self.serve(ticket, waiting) {
             waiting.server = Some(Arc::clone(&version));
+            if let Some(record) = &mut waiting.record {
+                record.serve();
+            }
             return Next::Serve(version, asked);
         }
         let request = &waiting.request;
@@ -1425,11 +1499,17 @@ impl Web {
     }
 
     /// Ends a request.
-    fn finish(&self, ticket: u32, outcome: Outcome) {
+    fn finish(&self, ticket: u32, mut outcome: Outcome) {
         let waiting = self.roots.fetches.borrow_mut().remove(&ticket);
-        if let Some(waiting) = waiting {
+        if let Some(mut waiting) = waiting {
             if waiting.is_asking {
                 self.client.served(ticket, &waiting.request, &outcome);
+            }
+            if let Some(record) = waiting.record.take() {
+                self.record_outcome(ticket, &waiting.request, record, &mut outcome);
+            }
+            if let Ok(response) = &mut outcome {
+                response.trip = None;
             }
             let shared = waiting.others.into_iter();
             let all: Vec<_> = shared
@@ -1440,6 +1520,56 @@ impl Web {
             for (held, work, outcome) in all {
                 work(self, &held, outcome);
             }
+        }
+    }
+
+    /// Completes what programs are told about a request. For one whose body is
+    /// still to come that waits until it is there, and what led to a document or
+    /// worker is left to those who show or run it.
+    fn record_outcome(
+        &self,
+        ticket: u32,
+        request: &Request,
+        mut record: Box<Record>,
+        outcome: &mut Outcome,
+    ) {
+        let asker = request.asker_key();
+        let seen = outcome.as_mut().ok();
+        let Some(response) = seen.filter(|own| own.tainting != Tainting::Redirect) else {
+            record.fail(false);
+            if !request.is_handed_on() {
+                self.note_request(asker, record);
+            }
+            return;
+        };
+        record.answer(response);
+        if response.is_partial
+            && let Some(flow) = self.roots.flows.borrow_mut().get_mut(&ticket)
+        {
+            flow.record = Some((asker, record));
+            return;
+        }
+        let size = response.body.len() as u64;
+        let ending = response.trip.as_ref().map(|trip| trip.ending);
+        let ending = ending.unwrap_or(Ending {
+            encoded: size,
+            at: None,
+        });
+        let is_unread =
+            response.status >= 400 && ["script", "style"].contains(&request.destination);
+        match is_unread {
+            true => record.end(
+                Ending {
+                    encoded: 0,
+                    ..ending
+                },
+                0,
+            ),
+            false => record.end(ending, size),
+        }
+        match request.is_handed_on() {
+            true => response.record = Some(record),
+            false => self.note_request(asker, record),
         }
     }
 
@@ -1478,6 +1608,9 @@ fn judge_served(waiting: &mut Waiting, mut response: Response) -> Option<Outcome
     let is_document = request.mode == Mode::Navigate;
     let follows = request.redirect == Redirect::Follow && !is_document;
     response.is_served = true;
+    if let Some(record) = &mut waiting.record {
+        record.judge(request, response.tainting, &response);
+    }
     match response.tainting {
         Tainting::Opaque if request.mode != Mode::NoCors => {
             return fail("the service worker returned a response nobody may look into");
@@ -1547,6 +1680,9 @@ fn judge(waiting: &mut Waiting, mut response: Response) -> Option<Outcome> {
         waiting.is_asking = false;
         waiting.is_allowed = true;
         return None;
+    }
+    if let Some(record) = &mut waiting.record {
+        record.judge(&waiting.request, waiting.tainting, &response);
     }
     if waiting.tainting == Tainting::Cors && !waiting.is_shared(&response) {
         return fail("the server does not share the response");

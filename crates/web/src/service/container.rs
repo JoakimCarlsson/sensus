@@ -370,7 +370,8 @@ pub fn follow(web: &Web, news: News) {
 fn is_read(web: &Web, global: Obj) -> bool {
     let scope = web.scope_of(global).expect("the object is a global");
     let info = crate::document::info(scope.document());
-    scope.window.is_none() || info.is_some_and(|info| info.moments.get()[2] > 0.0)
+    let read = crate::document::Moment::ReadEnd as usize;
+    scope.window.is_none() || info.is_some_and(|info| info.moments.get()[read] > 0.0)
 }
 
 /// Hands over the messages that wait.
