@@ -2,9 +2,9 @@
 
 use crate::connection::{Step, Wire};
 use crate::hsts::Hosts;
-use crate::http1::{Item, Reader, write_request};
+use crate::http1::{write_request, Item, Reader};
 use crate::http2::{Http2, StreamEvent};
-use crate::sys::{Interest, Poller, Readiness, Waker, start_connect};
+use crate::sys::{start_connect, Interest, Poller, Readiness, Waker};
 use crate::{Ending, Error, Event, KeyHash, Proxy, ProxyKind, Request, Timing, TlsInfo};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
@@ -52,6 +52,9 @@ enum Command {
     Write(u64, Vec<u8>),
     /// Forget a request.
     Cancel(u64),
+    /// So many bytes of a body were of use, or all that will come if none are
+    /// named.
+    Took(u64, Option<usize>),
     /// Use the addresses of a host.
     Resolved(String, Vec<IpAddr>),
     /// End the thread.
@@ -105,6 +108,12 @@ impl Handle {
     /// Gives the request up. Events that are on their way may still come.
     pub fn cancel(&self) {
         self.shared.send(Command::Cancel(self.id));
+    }
+
+    /// Tells that so many bytes of the body were of use, so that as many more may
+    /// come. Without a number there is no limit from now on.
+    pub fn took(&self, count: Option<usize>) {
+        self.shared.send(Command::Took(self.id, count));
     }
 
     /// Sends bytes on an upgraded connection.
@@ -189,6 +198,7 @@ impl Client {
             begun: None,
             answered: false,
             retried: false,
+            ahead: 0,
         });
         self.shared.send(match upgrade {
             Some(head) => Command::Answer(job, Box::new(head)),
@@ -338,9 +348,18 @@ struct Job {
     answered: bool,
     /// Whether it was sent before on a connection that was closed.
     retried: bool,
+    /// How many bytes of the body came that were of no use yet.
+    ahead: usize,
 }
 
 impl Job {
+    /// Reports whether no more of the body should come for now.
+    fn is_full(&self) -> bool {
+        self.request
+            .most_ahead
+            .is_some_and(|most| self.ahead >= most)
+    }
+
     /// Hands on an answer that has no body, in place of the one of the server.
     fn answer(mut self, head: Box<crate::Head>) {
         (self.sink)(Event::Head(head));
@@ -446,6 +465,11 @@ impl Connection {
         }
     }
 
+    /// Reports whether nothing should be read for now.
+    fn is_full(&self) -> bool {
+        matches!(&self.phase, Phase::One(_, Some((_, job))) if job.is_full())
+    }
+
     /// Hands an event to the job it belongs to, with all that is known about
     /// the connection.
     fn deliver(&self, id: u64, job: &mut Job, event: Event) {
@@ -470,6 +494,10 @@ impl Connection {
                 });
                 job.answered = true;
                 Event::Head(head)
+            }
+            Event::Data(data) => {
+                job.ahead += data.len();
+                Event::Data(data)
             }
             other => other,
         };
@@ -668,6 +696,7 @@ impl Driver {
             Command::Start(job) => self.start(job),
             Command::Answer(job, head) => job.answer(head),
             Command::Cancel(id) => self.cancel(id, None),
+            Command::Took(id, count) => self.take_more(id, count),
             Command::Write(id, bytes) => {
                 let found =
                     self.connections
@@ -705,6 +734,50 @@ impl Driver {
                 }
             }
             Command::Stop => {}
+        }
+    }
+
+    /// Lets more of a body come after so many bytes of it were of use, or all of
+    /// it.
+    fn take_more(&mut self, job_id: u64, count: Option<usize>) {
+        let relax = |job: &mut Job| {
+            let was_full = job.is_full();
+            match count {
+                Some(count) => job.ahead = job.ahead.saturating_sub(count),
+                None => job.request.most_ahead = None,
+            }
+            was_full && !job.is_full()
+        };
+        let waiting = self.groups.values_mut().flat_map(|own| &mut own.waiting);
+        if let Some(job) = waiting.into_iter().find(|job| job.id == job_id) {
+            relax(job);
+            return;
+        }
+        let mut found = None;
+        for (id, connection) in &mut self.connections {
+            match &mut connection.phase {
+                Phase::One(_, Some((_, job))) if job.id == job_id => {
+                    found = relax(job).then_some(*id);
+                    break;
+                }
+                Phase::Two(wire, http2, jobs) => {
+                    let mut own = jobs.iter_mut().filter(|(_, job)| job.id == job_id);
+                    let Some((stream, job)) = own.next() else {
+                        continue;
+                    };
+                    if relax(job) {
+                        let mut out = Vec::new();
+                        http2.hold(&mut out, *stream, false);
+                        wire.send(&out);
+                        found = Some(*id);
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(id) = found {
+            self.settle(id, None);
         }
     }
 
@@ -969,7 +1042,8 @@ impl Driver {
                     Ok(true) => {
                         let ended = wire.ended;
                         self.process(id);
-                        if ended {
+                        let is_full = self.connections.get(&id).is_some_and(Connection::is_full);
+                        if ended || is_full {
                             break;
                         }
                     }
@@ -1011,6 +1085,7 @@ impl Driver {
             return;
         };
         let interest = connection.interest;
+        let is_full = connection.is_full();
         let Some(wire) = connection.wire() else {
             return;
         };
@@ -1019,7 +1094,7 @@ impl Driver {
         }
         let ended = wire.ended;
         let wanted = Interest {
-            read: true,
+            read: !is_full,
             write: wire.is_blocked(),
         };
         if wanted != interest {
@@ -1211,6 +1286,9 @@ impl Driver {
                     let ends = matches!(event, Event::End(_));
                     if let Some(job) = jobs.get_mut(&stream) {
                         connection.deliver(id, job, event);
+                        if job.is_full() {
+                            http2.hold(&mut out, stream, true);
+                        }
                     }
                     if ends {
                         jobs.remove(&stream);

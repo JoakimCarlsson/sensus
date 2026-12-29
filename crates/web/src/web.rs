@@ -212,6 +212,9 @@ pub trait Client {
     fn fetch(&self, ticket: u32, request: Request);
     /// Something is not needed anymore.
     fn stop(&self, ticket: u32);
+    /// All that came of a response to a request with [`Request::is_paced`] was
+    /// of use, so that more may come.
+    fn took(&self, ticket: u32);
     /// Opens a web socket; [`Web::socket_event`] is told what happens to it.
     fn open_socket(&self, ticket: u32, opening: crate::websocket::Opening);
     /// Sends a message over a socket.

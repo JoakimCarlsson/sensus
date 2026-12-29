@@ -812,12 +812,14 @@ pub fn visible_headers(response: &fetching::Response, with_cookies: bool) -> Vec
 }
 
 /// Makes the `Response` for what a server returned.
-/// The body is empty if it comes later.
+/// The body is empty if it comes later, for the request whose number `ticket`
+/// begins with.
 fn show_response(
     web: &Web,
     mut found: fetching::Response,
     with_cookies: bool,
     is_head: bool,
+    ticket: Option<Obj>,
 ) -> (Obj, Option<Obj>) {
     let is_hidden = matches!(found.tainting, Tainting::Opaque | Tainting::Redirect);
     let list = if is_hidden {
@@ -831,9 +833,15 @@ fn show_response(
         Body::default()
     } else if found.is_partial {
         let source = Source::Native {
-            pull: |web, _, _| web.resolved(Value::UNDEFINED),
-            cancel: |web, _, _| web.resolved(Value::UNDEFINED),
-            held: streams::held([]),
+            pull: |web, held, _| {
+                web.client.took(number_in(held[0].as_object()));
+                web.resolved(Value::UNDEFINED)
+            },
+            cancel: |web, held, _| {
+                web.stop_fetch(number_in(held[0].as_object()));
+                web.resolved(Value::UNDEFINED)
+            },
+            held: streams::held([ticket.map_or(Value::UNDEFINED, Obj::into)]),
         };
         let (stream, own) = streams::bytes::new_native(web, source);
         controller = Some(own);
@@ -867,12 +875,17 @@ fn show_response(
     (shown, controller)
 }
 
+/// Returns the number of the request an array begins with, or 0.
+fn number_in(ticket: Option<Obj>) -> u32 {
+    let number = ticket.and_then(|holder| holder.dense().first()?.as_number());
+    number.unwrap_or(0.0) as u32
+}
+
 /// Stops a `fetch` whose signal was aborted.
 fn stop(vm: &js::vm::Vm, args: &js::vm::Args) -> Result {
     let web = Web::of(vm);
     let ticket = args.capture(0).as_object();
-    let number = ticket.and_then(|holder| holder.dense().first()?.as_number());
-    web.stop_fetch(number.unwrap_or(0.0) as u32);
+    web.stop_fetch(number_in(ticket));
     let coming = ticket.and_then(|holder| holder.dense().get(1)?.as_object());
     if let Some(controller) = coming {
         streams::bytes::fail_from_source(web, controller, args.get(0));
@@ -929,7 +942,7 @@ fn take_piece(
     web.in_realm(realm, || match (piece, coming) {
         (Piece::Start(mut found), _) => {
             found.is_partial = true;
-            let (shown, controller) = show_response(web, found, with_cookies, is_head);
+            let (shown, controller) = show_response(web, found, with_cookies, is_head, Some(ticket));
             if let Some(controller) = controller {
                 web.push(ticket, controller.into());
             }
@@ -955,6 +968,7 @@ fn take_piece(
         }
         (Piece::Failed(message), None) => fail_fetch(web, object(0), &message),
         (Piece::Data(bytes), None) => {
+            web.client.took(number_in(Some(ticket)));
             if let Some(hidden) = &*slot.borrow() {
                 lock(hidden).body.extend_from_slice(&bytes);
             }
@@ -989,6 +1003,7 @@ pub fn send(web: &Web, object: Obj) -> Result {
         _ => "fetch",
     };
     asked.is_blocking = false;
+    asked.is_paced = true;
     let with_cookies = asked.credentials == Credentials::Include;
     let is_head = asked.method == "HEAD";
     let integrity = given.integrity.clone();
@@ -1032,7 +1047,7 @@ pub fn send(web: &Web, object: Obj) -> Result {
             });
             match outcome {
                 Ok(found) => {
-                    let (shown, _) = show_response(web, found, with_cookies, is_head);
+                    let (shown, _) = show_response(web, found, with_cookies, is_head, None);
                     web.resolve_promise(object(0), shown.into());
                 }
                 Err(message) => fail_fetch(web, object(0), &message),

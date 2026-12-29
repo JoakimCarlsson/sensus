@@ -136,6 +136,9 @@ pub struct Request {
     pub own_headers: Vec<(String, String)>,
     /// Whether the response is handed over in pieces.
     pub in_pieces: bool,
+    /// Whether pieces come only as fast as [`crate::web::Client::took`] is told
+    /// that they were of use.
+    pub is_paced: bool,
     /// The body.
     pub body: Option<Vec<u8>>,
     /// Whether a program gave the body as a `Blob`, which tools do not show.
@@ -217,6 +220,7 @@ impl Request {
             headers: Vec::new(),
             own_headers: Vec::new(),
             in_pieces: false,
+            is_paced: false,
             body: None,
             is_blob_body: false,
             destination,

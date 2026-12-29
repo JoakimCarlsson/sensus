@@ -24,6 +24,8 @@ use web::websocket::{Message, Opening, SocketEvent};
 
 /// The largest response.
 const MOST_BYTES: usize = 512 * 1024 * 1024;
+/// How much of a response may wait for the page.
+const MOST_AHEAD: usize = 8 * 1024 * 1024;
 /// How much room is made for a response before it comes.
 const MOST_RESERVED: usize = 8 * 1024 * 1024;
 /// The size of the stack of a worker.
@@ -120,6 +122,8 @@ struct Transfer {
     /// How much of it there is.
     encoded: u64,
     /// What came while it has to wait.
+    /// How much of it the page did not say anything about yet.
+    ahead: usize,
     parked: Option<Vec<Event>>,
     /// Whether a name and password were tried.
     has_login: bool,
@@ -136,6 +140,25 @@ impl Transfer {
     fn cancel(&self) {
         if let Some(handle) = &self.handle {
             handle.cancel();
+        }
+    }
+
+    /// Lets all of the response come, however long the page does nothing with
+    /// it.
+    fn let_come(&self) {
+        if let Some(handle) = self.handle.as_ref().filter(|_| self.request.is_paced) {
+            handle.took(None);
+        }
+    }
+
+    /// Keeps what came of a body that is handed over in pieces, unless it is too
+    /// large for that.
+    fn copy(&mut self, data: &[u8]) {
+        let is_whole = (self.body.len() + data.len()) as u64 == self.encoded;
+        if is_whole && self.encoded <= MOST_BYTES as u64 {
+            self.body.extend_from_slice(data);
+        } else {
+            self.body = Vec::new();
         }
     }
 }
@@ -700,6 +723,7 @@ impl Loader {
                         let transfer = transfers.get_mut(&ticket)?;
                         transfer.head = Some((**head).clone());
                         transfer.parked = Some(vec![event]);
+                        transfer.let_come();
                         return None;
                     }
                 }
@@ -730,6 +754,11 @@ impl Loader {
             Event::Head(head) => Some(&**head),
             _ => transfer.head.as_ref(),
         };
+        if let (Event::Head(head), true) = (&event, transfer.request.in_pieces)
+            && needs_all(transfer, head)
+        {
+            transfer.let_come();
+        }
         if transfer.request.in_pieces && known.is_none_or(|head| !needs_all(transfer, head)) {
             let has_begun = transfer.head.is_some();
             let delivery = match event {
@@ -745,8 +774,9 @@ impl Loader {
                 }
                 Event::Data(data) => {
                     if tap.is_some() || self.cache().is_some() {
-                        transfer.body.extend_from_slice(&data);
+                        transfer.copy(&data);
                     }
+                    transfer.ahead += data.len();
                     return Some(Delivery::Piece(Piece::Data(data)));
                 }
                 Event::Failed(error) if has_begun => {
@@ -762,7 +792,9 @@ impl Loader {
                     Delivery::Outcome(Err(error.name().to_owned()))
                 }
                 Event::End(ending) => {
-                    self.keep(transfer);
+                    if transfer.body.len() as u64 == transfer.encoded {
+                        self.keep(transfer);
+                    }
                     if let Some(tap) = &tap {
                         tap.finished(ticket, &transfer.request, &transfer.body, transfer.size);
                     }
@@ -1007,6 +1039,7 @@ impl Loader {
             headers.push("Cookie", cookies);
         }
         let mut sent = self.dress(&request.method, request.url.clone(), headers);
+        sent.most_ahead = request.is_paced.then_some(MOST_AHEAD);
         if let Some(body) = &request.body {
             sent.body = body.as_slice().into();
         }
@@ -1057,6 +1090,7 @@ impl Loader {
             body: Vec::new(),
             size: 0,
             encoded: 0,
+            ahead: 0,
             parked: None,
             has_login: false,
             sent: headers,
@@ -1416,6 +1450,15 @@ impl web::Client for Loader {
         self.ready
             .borrow_mut()
             .retain(|(known, _)| *known != ticket);
+    }
+
+    fn took(&self, ticket: u32) {
+        if let Some(transfer) = self.transfers.borrow_mut().get_mut(&ticket)
+            && transfer.ahead >= MOST_AHEAD / 2
+            && let Some(handle) = &transfer.handle
+        {
+            handle.took(Some(std::mem::take(&mut transfer.ahead)));
+        }
     }
 
     fn wait(&self, ticket: u32) -> Option<Outcome> {

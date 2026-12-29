@@ -58,6 +58,9 @@ pub struct Request {
     pub urgency: u8,
     /// When to give up.
     pub deadline: Option<Instant>,
+    /// How many bytes of the body may come before [`Handle::took`] tells that
+    /// they were of use, or nothing if there is no such limit.
+    pub most_ahead: Option<usize>,
 }
 
 impl Request {
@@ -75,6 +78,7 @@ impl Request {
             partition: 0,
             urgency: 0,
             deadline: None,
+            most_ahead: None,
         }
     }
 }

@@ -1,14 +1,14 @@
 //! Tests with servers on this machine.
 
 use crate::{
-    Client, Config, Cookie, Error, Event, Head, Jar, Partition, Proxy, Request, SiteContext,
-    Version, format_date, parse_date,
+    format_date, parse_date, Client, Config, Cookie, Error, Event, Head, Jar, Partition, Proxy,
+    Request, SiteContext, Version,
 };
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use url::Url;
@@ -223,6 +223,43 @@ fn proxies_forward_and_tunnel() {
     let proxy = Proxy::parse(&format!("socks5://a:b@127.0.0.1:{socks}")).unwrap();
     request.proxy = Some(Arc::new(proxy));
     assert_eq!(fetch(&client, request).unwrap().1, b"body");
+}
+
+#[test]
+fn bodies_wait_until_they_are_of_use() {
+    const SIZE: usize = 64 << 20;
+    let port = serve(|mut stream| {
+        read_head(&mut stream);
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\n\r\n");
+        stream.get_mut().write_all(head.as_bytes()).unwrap();
+        let _ = stream.get_mut().write_all(&vec![1; SIZE]);
+    });
+    let client = Client::new(Config::default());
+    let (sender, receiver) = mpsc::channel();
+    let mut request = get(port, "/");
+    request.most_ahead = Some(1 << 20);
+    let handle = client.start(request, move |event| sender.send(event).unwrap());
+    let mut sum = 0;
+    loop {
+        let mut came = 0;
+        while let Ok(event) = receiver.recv_timeout(Duration::from_millis(200)) {
+            match event {
+                Event::Data(data) => came += data.len(),
+                Event::End(_) => {
+                    assert_eq!(sum + came, SIZE);
+                    return;
+                }
+                Event::Failed(error) => panic!("{error:?}"),
+                Event::Head(_) => {}
+            }
+        }
+        assert!((1 << 20..2 << 20).contains(&came), "{came} bytes came");
+        sum += came;
+        handle.took(Some(came));
+        if sum > 8 << 20 {
+            handle.took(None);
+        }
+    }
 }
 
 #[test]
