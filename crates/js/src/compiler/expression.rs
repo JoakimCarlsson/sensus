@@ -184,6 +184,17 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
         self.any(expr)
     }
 
+    /// Evaluates what a pattern takes apart into a register that stays the same
+    /// while the parts are assigned, perhaps to the variable it came from.
+    pub(super) fn source(&mut self, expr: &Expr<'a>) -> Result<Reg> {
+        if matches!(bare(expr).kind, ExprKind::Ident(_) | ExprKind::Assign(..)) {
+            let to = self.temp();
+            self.to(expr, to)?;
+            return Ok(to);
+        }
+        self.any(expr)
+    }
+
     /// Evaluates an expression for its effects only.
     pub(super) fn discard(&mut self, expr: &Expr<'a>) -> Result {
         let free = self.next;
@@ -1092,7 +1103,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
             Pattern::Ident(name, _) => self.variable(*name)?,
             Pattern::Target(expr) => self.reference(expr, &[value])?,
             Pattern::Object { .. } | Pattern::Array { .. } => {
-                let value = self.any(value)?;
+                let value = self.source(value)?;
                 self.assign_pattern(target, value, None)?;
                 return Ok(value);
             }
