@@ -4,7 +4,6 @@ use super::motion::SLACK;
 use super::sample::Sample;
 use crate::{Frame, Plane};
 use std::sync::{Arc, Mutex};
-use std::thread;
 
 /// How many pictures nobody looks at are kept.
 const MOST_FREE: usize = 3;
@@ -76,11 +75,11 @@ pub(crate) fn share_out<T, W: FnMut(T)>(
 ) {
     let jobs = Mutex::new(jobs);
     let next = || jobs.lock().ok()?.next();
-    let run = || std::iter::from_fn(next).for_each(make());
-    thread::scope(|scope| {
-        for _ in 1..threads {
-            drop(thread::Builder::new().spawn_scoped(scope, run));
+    crate::help::share(threads.saturating_sub(1), &|| {
+        if let Some(first) = next() {
+            let mut work = make();
+            work(first);
+            std::iter::from_fn(next).for_each(work);
         }
-        run();
     });
 }

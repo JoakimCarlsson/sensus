@@ -77,11 +77,11 @@ impl Transform {
 #[derive(Clone, Copy, Debug)]
 enum Step {
     /// Turns both by an angle, given its cosine and sine.
-    Turn(u8, u8, i32, i32),
+    Turn(u8, u8, i16, i16),
     /// The same where the second is 0.
-    TurnFirst(u8, u8, i32, i32),
+    TurnFirst(u8, u8, i16, i16),
     /// The same where the first is 0.
-    TurnSecond(u8, u8, i32, i32),
+    TurnSecond(u8, u8, i16, i16),
     /// Puts the sum into the first and the difference into the second.
     Add(u8, u8),
     /// The same where the second is 0.
@@ -133,7 +133,7 @@ impl Writer {
     /// function `B` of the specification.
     fn turn(&mut self, one: usize, other: usize, angle: usize, is_exchanged: bool) {
         let (first, second) = (self.places[one], self.places[other]);
-        let (cos, sin) = (cosine(angle), cosine(angle + 192));
+        let (cos, sin) = (cosine(angle) as i16, cosine(angle + 192) as i16);
         let is_set = [first, second].map(|at| self.is_set[usize::from(at)]);
         let step = match is_set {
             [true, true] => Some(Step::Turn(first, second, cos, sin)),
@@ -443,8 +443,140 @@ static SINE_PROGRAMS: LazyLock<Vec<Vec<Program>>> = LazyLock::new(|| {
         .collect()
 });
 
+/// The least and largest number of a direction.
+type Limits = (i32, i32);
+
+/// What transforms compute with: 16 bits for samples of 8 bits, else 32. In
+/// streams that follow the specification, nothing leaves 16 bits then.
+trait Number: Copy {
+    /// Nothing.
+    const ZERO: Self;
+
+    /// Returns the number with 32 bits.
+    fn wide(self) -> i32;
+
+    /// Makes the nearest number there is.
+    fn narrow(value: i32) -> Self;
+
+    /// Adds a number and stays within limits.
+    fn plus(self, other: Self, limits: Limits) -> Self;
+
+    /// Subtracts a number and stays within limits.
+    fn minus(self, other: Self, limits: Limits) -> Self;
+
+    /// Returns the nearest number within limits.
+    fn within(self, limits: Limits) -> Self;
+
+    /// Divides by a power of two and rounds.
+    fn cut(self, shift: u32) -> Self;
+
+    /// Multiplies two lines, adds the products and divides by 4096.
+    #[inline(always)]
+    fn mix<const L: usize>(one: &[Self; L], other: &[Self; L], by: [i16; 2]) -> [Self; L] {
+        std::array::from_fn(|at| {
+            let one = one[at].wide().wrapping_mul(by[0].into());
+            let other = other[at].wide().wrapping_mul(by[1].into());
+            Self::narrow(round(one.wrapping_add(other), 12))
+        })
+    }
+
+    /// Weaves two lines into each other: their first halves, then the others.
+    #[inline(always)]
+    fn weave<const L: usize>(one: &[Self; L], other: &[Self; L]) -> [[Self; L]; 2] {
+        std::array::from_fn(|half| {
+            std::array::from_fn(|at| {
+                let from = [one, other][at & 1];
+                from[half * L / 2 + at / 2]
+            })
+        })
+    }
+}
+
+impl Number for i32 {
+    const ZERO: i32 = 0;
+
+    #[inline(always)]
+    fn wide(self) -> i32 {
+        self
+    }
+
+    #[inline(always)]
+    fn narrow(value: i32) -> i32 {
+        value
+    }
+
+    #[inline(always)]
+    fn plus(self, other: i32, (least, most): Limits) -> i32 {
+        self.wrapping_add(other).clamp(least, most)
+    }
+
+    #[inline(always)]
+    fn minus(self, other: i32, (least, most): Limits) -> i32 {
+        self.wrapping_sub(other).clamp(least, most)
+    }
+
+    #[inline(always)]
+    fn within(self, (least, most): Limits) -> i32 {
+        self.clamp(least, most)
+    }
+
+    #[inline(always)]
+    fn cut(self, shift: u32) -> i32 {
+        round(self, shift)
+    }
+}
+
+impl Number for i16 {
+    const ZERO: i16 = 0;
+
+    #[inline(always)]
+    fn wide(self) -> i32 {
+        i32::from(self)
+    }
+
+    #[inline(always)]
+    fn narrow(value: i32) -> i16 {
+        value.clamp(i16::MIN.into(), i16::MAX.into()) as i16
+    }
+
+    #[inline(always)]
+    fn plus(self, other: i16, _: Limits) -> i16 {
+        self.saturating_add(other)
+    }
+
+    #[inline(always)]
+    fn minus(self, other: i16, _: Limits) -> i16 {
+        self.saturating_sub(other)
+    }
+
+    #[inline(always)]
+    fn within(self, _: Limits) -> i16 {
+        self
+    }
+
+    #[inline(always)]
+    fn cut(self, shift: u32) -> i16 {
+        let half = 1i16 << shift >> 1;
+        (self >> shift) + i16::from(self & half != 0)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn mix<const L: usize>(one: &[i16; L], other: &[i16; L], by: [i16; 2]) -> [i16; L] {
+        debug_assert!(crate::vp8::sample::has_wide());
+        unsafe { short::mix(one, other, by) }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn weave<const L: usize>(one: &[i16; L], other: &[i16; L]) -> [[i16; L]; 2] {
+        debug_assert!(crate::vp8::sample::has_wide());
+        unsafe { short::weave(one, other) }
+    }
+}
+
 /// Numbers at the same place of several lines.
-type Lanes<const L: usize> = [i32; L];
+type Lanes<T, const L: usize> = [T; L];
 
 /// Divides by a power of two and rounds.
 #[inline(always)]
@@ -452,55 +584,145 @@ fn round(value: i32, shift: u32) -> i32 {
     value.wrapping_add(1 << shift >> 1) >> shift
 }
 
-/// Adds two products and divides by 4096.
+/// Work on lines of 4, 8 or 16 numbers of 16 bits.
+#[cfg(target_arch = "x86_64")]
+mod short {
+    use std::arch::x86_64::*;
+
+    /// See [`super::Number::mix`].
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub fn mix<const L: usize>(one: &[i16; L], other: &[i16; L], by: [i16; 2]) -> [i16; L] {
+        const { assert!(L == 4 || L == 8 || L == 16) }
+        let by = i32::from(by[0]) & 0xffff | i32::from(by[1]) << 16;
+        let mut made = [0i16; L];
+        let (one, other, to) = (one.as_ptr(), other.as_ptr(), made.as_mut_ptr());
+        let (by, half) = (_mm256_set1_epi32(by), _mm256_set1_epi32(2048));
+        let cut = |pairs: __m256i| {
+            _mm256_srai_epi32::<12>(_mm256_add_epi32(_mm256_madd_epi16(pairs, by), half))
+        };
+        if L == 16 {
+            let one = unsafe { _mm256_loadu_si256(one.cast()) };
+            let other = unsafe { _mm256_loadu_si256(other.cast()) };
+            let low = cut(_mm256_unpacklo_epi16(one, other));
+            let high = cut(_mm256_unpackhi_epi16(one, other));
+            unsafe { _mm256_storeu_si256(to.cast(), _mm256_packs_epi32(low, high)) };
+            return made;
+        }
+        let (by, half) = (_mm256_castsi256_si128(by), _mm256_castsi256_si128(half));
+        let cut =
+            |pairs: __m128i| _mm_srai_epi32::<12>(_mm_add_epi32(_mm_madd_epi16(pairs, by), half));
+        if L == 8 {
+            let one = unsafe { _mm_loadu_si128(one.cast()) };
+            let other = unsafe { _mm_loadu_si128(other.cast()) };
+            let low = cut(_mm_unpacklo_epi16(one, other));
+            let high = cut(_mm_unpackhi_epi16(one, other));
+            unsafe { _mm_storeu_si128(to.cast(), _mm_packs_epi32(low, high)) };
+        } else {
+            let one = unsafe { _mm_loadl_epi64(one.cast()) };
+            let other = unsafe { _mm_loadl_epi64(other.cast()) };
+            let low = cut(_mm_unpacklo_epi16(one, other));
+            unsafe { _mm_storel_epi64(to.cast(), _mm_packs_epi32(low, low)) };
+        }
+        made
+    }
+
+    /// See [`super::Number::weave`].
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub fn weave<const L: usize>(one: &[i16; L], other: &[i16; L]) -> [[i16; L]; 2] {
+        const { assert!(L == 4 || L == 8 || L == 16) }
+        let mut made = [[0i16; L]; 2];
+        let (one, other) = (one.as_ptr(), other.as_ptr());
+        let [first, second] = made.each_mut().map(|half| half.as_mut_ptr());
+        match L {
+            16 => unsafe {
+                let one = _mm256_loadu_si256(one.cast());
+                let other = _mm256_loadu_si256(other.cast());
+                let low = _mm256_unpacklo_epi16(one, other);
+                let high = _mm256_unpackhi_epi16(one, other);
+                _mm256_storeu_si256(first.cast(), _mm256_permute2x128_si256::<0x20>(low, high));
+                _mm256_storeu_si256(second.cast(), _mm256_permute2x128_si256::<0x31>(low, high));
+            },
+            8 => unsafe {
+                let one = _mm_loadu_si128(one.cast());
+                let other = _mm_loadu_si128(other.cast());
+                _mm_storeu_si128(first.cast(), _mm_unpacklo_epi16(one, other));
+                _mm_storeu_si128(second.cast(), _mm_unpackhi_epi16(one, other));
+            },
+            _ => unsafe {
+                let both =
+                    _mm_unpacklo_epi16(_mm_loadl_epi64(one.cast()), _mm_loadl_epi64(other.cast()));
+                _mm_storel_epi64(first.cast(), both);
+                _mm_storel_epi64(second.cast(), _mm_unpackhi_epi64(both, both));
+            },
+        }
+        made
+    }
+}
+
+/// Multiplies and divides by 4096.
 #[inline(always)]
-fn mixed(one: i32, by: i32, other: i32, by_other: i32) -> i32 {
-    round(
-        one.wrapping_mul(by)
-            .wrapping_add(other.wrapping_mul(by_other)),
-        12,
-    )
+fn scaled<T: Number>(one: T, by: i16) -> T {
+    T::narrow(round(one.wide().wrapping_mul(by.into()), 12))
 }
 
 /// Computes numbers from those at the same place of two lines.
 #[inline(always)]
-fn each<const L: usize>(
-    one: Lanes<L>,
-    other: Lanes<L>,
-    compute: impl Fn(i32, i32) -> i32,
-) -> Lanes<L> {
+fn each<T: Number, const L: usize>(
+    one: Lanes<T, L>,
+    other: Lanes<T, L>,
+    compute: impl Fn(T, T) -> T,
+) -> Lanes<T, L> {
     std::array::from_fn(|at| compute(one[at], other[at]))
+}
+
+/// Exchanges rows and columns, by weaving both halves of the rows into each
+/// other until all are in place.
+#[inline(always)]
+fn turned<T: Number, const L: usize>(from: &[Lanes<T, L>; L]) -> [Lanes<T, L>; L] {
+    let mut own = *from;
+    for _ in 0..L.ilog2() {
+        let mut next = own;
+        let (first, second) = own.split_at(L / 2);
+        let pairs = first.iter().zip(second);
+        for (to, (one, other)) in next.as_chunks_mut::<2>().0.iter_mut().zip(pairs) {
+            *to = T::weave(one, other);
+        }
+        own = next;
+    }
+    own
 }
 
 /// Room for lines while they are transformed. What it holds at first does not
 /// matter.
-pub(super) struct Room<const L: usize> {
+struct Room<T, const L: usize> {
     /// The results of the first direction: for each group of rows all
     /// columns.
-    middle: Vec<Lanes<L>>,
+    middle: Vec<Lanes<T, L>>,
     /// What goes into a direction.
-    lines: [Lanes<L>; 64],
+    lines: [Lanes<T, L>; 64],
     /// What comes out of it.
-    made: [Lanes<L>; 64],
+    made: [Lanes<T, L>; 64],
     /// The places programs work on.
-    places: [Lanes<L>; 64],
+    places: [Lanes<T, L>; 64],
 }
 
-impl<const L: usize> Room<L> {
+impl<T: Number, const L: usize> Room<T, L> {
     /// Makes room.
-    pub fn new() -> Room<L> {
+    fn new() -> Room<T, L> {
         Room {
-            middle: vec![[0; L]; 32 / L * 64],
-            lines: [[0; L]; 64],
-            made: [[0; L]; 64],
-            places: [[0; L]; 64],
+            middle: vec![[T::ZERO; L]; 32 / L * 64],
+            lines: [[T::ZERO; L]; 64],
+            made: [[T::ZERO; L]; 64],
+            places: [[T::ZERO; L]; 64],
         }
     }
 }
 
 /// Runs a program on the lines of a room. Numbers stay between two limits.
 #[inline(always)]
-fn run<const L: usize>(program: &Program, (least, most): (i32, i32), room: &mut Room<L>) {
+fn run<T: Number, const L: usize>(program: &Program, limits: Limits, room: &mut Room<T, L>) {
     let Room {
         lines: input,
         made: output,
@@ -514,51 +736,30 @@ fn run<const L: usize>(program: &Program, (least, most): (i32, i32), room: &mut 
         let (one, other, new_one, new_other) = match *step {
             Step::Turn(one, other, cos, sin) => {
                 let (x, y) = (own[usize::from(one) & 63], own[usize::from(other) & 63]);
-                let first = each(
-                    x,
-                    y,
-                    #[inline(always)]
-                    |x, y| mixed(x, cos, y, -sin),
-                );
-                let second = each(
-                    x,
-                    y,
-                    #[inline(always)]
-                    |x, y| mixed(x, sin, y, cos),
-                );
-                (one, other, first, second)
+                (
+                    one,
+                    other,
+                    T::mix(&x, &y, [cos, -sin]),
+                    T::mix(&x, &y, [sin, cos]),
+                )
             }
             Step::TurnFirst(one, other, cos, sin) => {
                 let x = own[usize::from(one) & 63];
-                let first = each(
-                    x,
-                    x,
-                    #[inline(always)]
-                    |x, _| round(x.wrapping_mul(cos), 12),
-                );
-                let second = each(
-                    x,
-                    x,
-                    #[inline(always)]
-                    |x, _| round(x.wrapping_mul(sin), 12),
-                );
-                (one, other, first, second)
+                (
+                    one,
+                    other,
+                    T::mix(&x, &x, [cos, 0]),
+                    T::mix(&x, &x, [sin, 0]),
+                )
             }
             Step::TurnSecond(one, other, cos, sin) => {
                 let y = own[usize::from(other) & 63];
-                let first = each(
-                    y,
-                    y,
-                    #[inline(always)]
-                    |y, _| round(y.wrapping_mul(-sin), 12),
-                );
-                let second = each(
-                    y,
-                    y,
-                    #[inline(always)]
-                    |y, _| round(y.wrapping_mul(cos), 12),
-                );
-                (one, other, first, second)
+                (
+                    one,
+                    other,
+                    T::mix(&y, &y, [-sin, 0]),
+                    T::mix(&y, &y, [cos, 0]),
+                )
             }
             Step::Add(one, other) => {
                 let (x, y) = (own[usize::from(one) & 63], own[usize::from(other) & 63]);
@@ -566,13 +767,13 @@ fn run<const L: usize>(program: &Program, (least, most): (i32, i32), room: &mut 
                     x,
                     y,
                     #[inline(always)]
-                    |x, y| x.wrapping_add(y).clamp(least, most),
+                    |x, y| x.plus(y, limits),
                 );
                 let second = each(
                     x,
                     y,
                     #[inline(always)]
-                    |x, y| x.wrapping_sub(y).clamp(least, most),
+                    |x, y| x.minus(y, limits),
                 );
                 (one, other, first, second)
             }
@@ -582,7 +783,7 @@ fn run<const L: usize>(program: &Program, (least, most): (i32, i32), room: &mut 
                     x,
                     x,
                     #[inline(always)]
-                    |x, _| x.clamp(least, most),
+                    |x, _| x.within(limits),
                 );
                 (one, other, first, first)
             }
@@ -592,13 +793,13 @@ fn run<const L: usize>(program: &Program, (least, most): (i32, i32), room: &mut 
                     y,
                     y,
                     #[inline(always)]
-                    |y, _| y.clamp(least, most),
+                    |y, _| y.within(limits),
                 );
                 let second = each(
                     y,
                     y,
                     #[inline(always)]
-                    |y, _| y.wrapping_neg().clamp(least, most),
+                    |y, _| T::ZERO.minus(y, limits),
                 );
                 (one, other, first, second)
             }
@@ -613,7 +814,7 @@ fn run<const L: usize>(program: &Program, (least, most): (i32, i32), room: &mut 
                 own,
                 own,
                 #[inline(always)]
-                |own, _| own.wrapping_neg(),
+                |own, _| T::narrow(own.wide().wrapping_neg()),
             )
         } else {
             own
@@ -623,10 +824,10 @@ fn run<const L: usize>(program: &Program, (least, most): (i32, i32), room: &mut 
 
 /// Runs the sine transform of four numbers on the lines of a room.
 #[inline(always)]
-fn small_sine<const L: usize>(room: &mut Room<L>) {
+fn small_sine<T: Number, const L: usize>(room: &mut Room<T, L>) {
     let (input, output) = (&room.lines, &mut room.made);
     for lane in 0..L {
-        let [a, b, c, d] = [0, 1, 2, 3].map(|at| input[at][lane]);
+        let [a, b, c, d] = [0, 1, 2, 3].map(|at| input[at][lane].wide());
         let by = |value: i32, factor: i32| value.wrapping_mul(factor);
         let first = by(a, 1321)
             .wrapping_add(by(c, 3803))
@@ -636,22 +837,23 @@ fn small_sine<const L: usize>(room: &mut Room<L>) {
             .wrapping_sub(by(d, 3803));
         let third = by(a.wrapping_sub(c).wrapping_add(d), 3344);
         let both = by(b, 3344);
-        output[0][lane] = round(first.wrapping_add(both), 12);
-        output[1][lane] = round(second.wrapping_add(both), 12);
-        output[2][lane] = round(third, 12);
-        output[3][lane] = round(first.wrapping_add(second).wrapping_sub(both), 12);
+        output[0][lane] = T::narrow(round(first.wrapping_add(both), 12));
+        output[1][lane] = T::narrow(round(second.wrapping_add(both), 12));
+        output[2][lane] = T::narrow(round(third, 12));
+        let last = first.wrapping_add(second).wrapping_sub(both);
+        output[3][lane] = T::narrow(round(last, 12));
     }
 }
 
 /// Runs a transform of `4 << power` numbers on the lines of a room. Only the
 /// first `used` numbers may be other than 0.
 #[inline(always)]
-fn line<const L: usize>(
+fn line<T: Number, const L: usize>(
     kind: Line,
     power: u8,
     used: usize,
-    limits: (i32, i32),
-    room: &mut Room<L>,
+    limits: Limits,
+    room: &mut Room<T, L>,
 ) {
     let size = 4 << power;
     let power = usize::from(power);
@@ -668,25 +870,25 @@ fn line<const L: usize>(
                         *own,
                         *own,
                         #[inline(always)]
-                        |own, _| round(own.wrapping_mul(5793), 12),
+                        |own, _| scaled(own, 5793),
                     ),
                     1 => each(
                         *own,
                         *own,
                         #[inline(always)]
-                        |own, _| own * 2,
+                        |own, _| T::narrow(own.wide() * 2),
                     ),
                     2 => each(
                         *own,
                         *own,
                         #[inline(always)]
-                        |own, _| round(own.wrapping_mul(11586), 12),
+                        |own, _| scaled(own, 11586),
                     ),
                     _ => each(
                         *own,
                         *own,
                         #[inline(always)]
-                        |own, _| own * 4,
+                        |own, _| T::narrow(own.wide() * 4),
                     ),
                 };
             }
@@ -715,7 +917,7 @@ pub(super) struct Job<'a> {
 
 /// Runs both directions, `L` lines at once.
 #[inline(always)]
-fn both<const L: usize>(job: &mut Job, room: &mut Room<L>, out: &mut Area) {
+fn both<T: Number, const L: usize>(job: &mut Job, room: &mut Room<T, L>, out: &mut Area) {
     let Job {
         transform,
         shape,
@@ -736,30 +938,28 @@ fn both<const L: usize>(job: &mut Job, room: &mut Room<L>, out: &mut Area) {
     let rows = found.rows.next_multiple_of(L);
     for from in (0..rows).step_by(L) {
         for (column, line) in room.lines[..columns].iter_mut().enumerate() {
-            let start = column * stored + from;
-            for (to, value) in line.iter_mut().zip(&mut coefficients[start..start + L]) {
-                *to = if is_halved {
-                    round(*value * 2896, 12)
-                } else {
-                    *value
-                };
-                *value = 0;
+            let own = &mut coefficients[column * stored + from..][..L];
+            for (to, value) in line.iter_mut().zip(&*own) {
+                *to = T::narrow(*value);
             }
+            if is_halved {
+                *line = T::mix(line, line, [2896, 0]);
+            }
+            own.fill(0);
         }
-        room.lines[columns..width].fill([0; L]);
+        room.lines[columns..width].fill([T::ZERO; L]);
         line(across, shape.across, columns, row_limits, room);
         let group = &mut room.middle[from / L * 64..][..width];
         for (to, from) in group.iter_mut().zip(&room.made) {
-            let (least, most) = column_limits;
             *to = each(
                 *from,
                 *from,
                 #[inline(always)]
-                |own, _| round(own, shift).clamp(least, most),
+                |own, _| own.cut(shift).within(column_limits),
             );
         }
     }
-    let most = (1i32 << depth) - 1;
+    let most = ((1i32 << depth) - 1) as i16;
     for start in (0..width).step_by(L) {
         for (group, to) in room.lines[..rows]
             .as_chunks_mut::<L>()
@@ -767,14 +967,12 @@ fn both<const L: usize>(job: &mut Job, room: &mut Room<L>, out: &mut Area) {
             .iter_mut()
             .enumerate()
         {
-            let from: &[Lanes<L>; L] = room.middle[group * 64 + start..]
+            let from: &[Lanes<T, L>; L] = room.middle[group * 64 + start..]
                 .first_chunk()
                 .expect("the room is that large");
-            for (row, to) in to.iter_mut().enumerate() {
-                *to = std::array::from_fn(|column| from[column][row]);
-            }
+            *to = turned(from);
         }
-        room.lines[rows..height].fill([0; L]);
+        room.lines[rows..height].fill([T::ZERO; L]);
         line(down, shape.down, rows, column_limits, room);
         for (row, from) in room.made[..height].iter().enumerate() {
             let to: &mut [u16; L] = out
@@ -782,7 +980,8 @@ fn both<const L: usize>(job: &mut Job, room: &mut Room<L>, out: &mut Area) {
                 .first_chunk_mut()
                 .expect("the row is that long");
             for (to, from) in to.iter_mut().zip(from) {
-                *to = (i32::from(*to) + round(*from, 4)).clamp(0, most) as u16;
+                let change = i16::narrow(from.cut(4).wide());
+                *to = (*to as i16).saturating_add(change).clamp(0, most) as u16;
             }
         }
     }
@@ -814,9 +1013,15 @@ fn first_shift(shape: Shape) -> u32 {
 /// Room for all transforms.
 pub(super) struct Rooms {
     /// Room for four lines at once.
-    small: Room<4>,
+    small: Room<i32, 4>,
     /// Room for eight lines at once.
-    large: Room<8>,
+    large: Room<i32, 8>,
+    /// Room for four lines of 16 bits.
+    short_small: Room<i16, 4>,
+    /// Room for eight lines of 16 bits.
+    short_middle: Room<i16, 8>,
+    /// Room for 16 lines of 16 bits.
+    short_large: Room<i16, 16>,
 }
 
 impl Rooms {
@@ -825,6 +1030,9 @@ impl Rooms {
         Rooms {
             small: Room::new(),
             large: Room::new(),
+            short_small: Room::new(),
+            short_middle: Room::new(),
+            short_large: Room::new(),
         }
     }
 }
@@ -844,16 +1052,30 @@ pub(super) fn apply(job: &mut Job, rooms: &mut Rooms, out: &mut Area) {
             #[inline(always)]
             || flat(shape, depth, value, job.place, out),
         );
-    } else if shape.least() == 0 {
-        crate::wide(
+        return;
+    }
+    let is_short = depth == 8 && either!(true, cfg!(not(target_arch = "x86_64")));
+    match (is_short, shape.least()) {
+        (true, 0) => crate::wide(
+            #[inline(always)]
+            || both(job, &mut rooms.short_small, out),
+        ),
+        (true, 1) => crate::wide(
+            #[inline(always)]
+            || both(job, &mut rooms.short_middle, out),
+        ),
+        (true, _) => crate::wide(
+            #[inline(always)]
+            || both(job, &mut rooms.short_large, out),
+        ),
+        (_, 0) => crate::wide(
             #[inline(always)]
             || both(job, &mut rooms.small, out),
-        );
-    } else {
-        crate::wide(
+        ),
+        _ => crate::wide(
             #[inline(always)]
             || both(job, &mut rooms.large, out),
-        );
+        ),
     }
 }
 

@@ -320,6 +320,11 @@ fn smooth_row(
     }
 }
 
+thread_local! {
+    /// The pixels around a block, for a thread that smooths nothing now.
+    static AROUND: threads::Home<Box<[i16; STRIDE * STRIDE]>> = const { threads::Home::new(None) };
+}
+
 /// Smooths a frame into another, whose planes are copies of those of the
 /// first.
 pub(super) fn run(
@@ -344,7 +349,7 @@ pub(super) fn run(
     threads::each(
         jobs.into_iter().enumerate().collect(),
         threads,
-        || Box::new([0; STRIDE * STRIDE]),
+        || threads::kept(&AROUND, |_| true, || Box::new([0; STRIDE * STRIDE])),
         |around, (row, mut out)| {
             for (plane, (out, stride)) in out.iter_mut().enumerate() {
                 let start = ((row * 64) >> frame.shifts(plane).1) * *stride;

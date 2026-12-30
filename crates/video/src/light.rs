@@ -171,6 +171,43 @@ fn light_of(transfer: u8, value: f32) -> f32 {
     }
 }
 
+/// Raises a number from 0 on to a power in the way Skia does, whose small
+/// errors decide how some bytes are rounded.
+#[inline(always)]
+fn raised(value: f32, power: f32) -> f32 {
+    if value == 0.0 || value == 1.0 {
+        return value;
+    }
+    let bits = value.to_bits();
+    let part = f32::from_bits(bits & 0x7f_ffff | 0x3f00_0000);
+    let log = bits as f32 / 8_388_608.0
+        - 124.225_52
+        - 1.498_030_3 * part
+        - 1.725_88 / (0.352_088_7 + part);
+    let whole = log * power;
+    let part = whole - whole.floor();
+    let bits = whole + 121.274_06 - 1.490_129_1 * part + 27.728_024 / (4.842_525_5 - part);
+    f32::from_bits((bits.clamp(0.0, 255.0) * 8_388_608.0).round_ties_even() as u32)
+}
+
+/// Returns the byte of sRGB for light, as Skia does.
+#[inline(always)]
+fn byte_of_light(light: f32) -> u8 {
+    let number = if light <= 0.003_130_8 {
+        light.max(0.0) * 12.92
+    } else {
+        raised(light * 1.137_286_3, 1.0 / 2.4) - 0.054_979_563
+    };
+    (number.min(1.0) * 255.0 + 0.5) as u8
+}
+
+/// The matrix from sRGB to XYZ for white paper.
+const SRGB_ON_PAPER: Matrix = [
+    [0.436_065_67, 0.385_147_1, 0.143_066_4],
+    [0.222_488_4, 0.716_873_17, 0.060_607_91],
+    [0.013_916_016, 0.097_076_416, 0.714_096_07],
+];
+
 /// How many steps the table from light to sRGB has.
 const STEPS: usize = 1 << 14;
 
@@ -284,7 +321,7 @@ impl Colours<'_> {
         };
         match self {
             Colours::Numbered(_, transfer) => same(&|value| light_of(transfer, value)),
-            Colours::Power(power, _) => same(&|value| value.powf(power)),
+            Colours::Power(power, _) => same(&|value| raised(value, power)),
             Colours::Profile(profile) => {
                 let mut lights = [const { Vec::new() }; 3];
                 for (lights, name) in lights.iter_mut().zip([b"rTRC", b"gTRC", b"bTRC"]) {
@@ -300,9 +337,18 @@ impl Colours<'_> {
     /// primaries, or nothing if a profile has none.
     fn matrix(self, primaries: u8) -> Option<Matrix> {
         let goal = to_xyz(primaries);
+        let day = [0.3127 / 0.329, 1.0, 0.3583 / 0.329];
+        let paper = [0.9642, 1.0, 0.8249];
+        let on_paper = || match primaries {
+            1 => SRGB_ON_PAPER,
+            _ => adapted(goal, day, paper),
+        };
         let made = match self {
             Colours::Numbered(own, _) => product(&inverse(&goal), &to_xyz(own)),
-            Colours::Power(_, points) => product(&inverse(&goal), &points_to_xyz(points)),
+            Colours::Power(_, points) => {
+                let own = adapted(points_to_xyz(points), day, [0.96422, 1.0, 0.82521]);
+                product(&inverse(&on_paper()), &own)
+            }
             Colours::Profile(profile) => {
                 if profile.get(16..20)? != b"RGB " {
                     return None;
@@ -314,9 +360,7 @@ impl Colours<'_> {
                     *column = [part(at + 8)?, part(at + 12)?, part(at + 16)?];
                 }
                 let own: Matrix = std::array::from_fn(|row| columns.map(|column| column[row]));
-                let paper = [0.9642, 1.0, 0.8249];
-                let day = [0.3127 / 0.329, 1.0, 0.3583 / 0.329];
-                product(&inverse(&adapted(goal, day, paper)), &own)
+                product(&inverse(&on_paper()), &own)
             }
         };
         let is_finite = made.as_flattened().iter().all(|part| part.is_finite());
@@ -517,10 +561,15 @@ impl Shades {
             let factor = self.curve.factor(red.max(green).max(blue));
             light = light.map(|value| value * factor);
         }
-        let [red, green, blue] = apply(&self.matrix, light).map(|value| {
-            let at = value.clamp(0.0, 1.0).sqrt() * STEPS as f32;
-            self.bytes[(at + 0.5) as usize]
-        });
+        let light = apply(&self.matrix, light);
+        let [red, green, blue] = if self.glow == Glow::None {
+            light.map(byte_of_light)
+        } else {
+            light.map(|value| {
+                let at = value.clamp(0.0, 1.0).sqrt() * STEPS as f32;
+                self.bytes[(at + 0.5) as usize]
+            })
+        };
         [red, green, blue, 255]
     }
 
@@ -566,7 +615,7 @@ fn curve_of_profile(data: &[u8], numbers: &[f32]) -> Option<Vec<f32>> {
             }
             if count == 1 {
                 let power = f32::from(half(12)?) / 256.0;
-                return Some(values.map(|value| value.powf(power)).collect());
+                return Some(values.map(|value| raised(value, power)).collect());
             }
             let table = data.get(12..count.checked_mul(2)?.checked_add(12)?)?;
             let entry = |at: usize| {
@@ -597,7 +646,7 @@ fn curve_of_profile(data: &[u8], numbers: &[f32]) -> Option<Vec<f32>> {
             };
             let light = |value: f32| {
                 let light = if value >= d {
-                    (a * value + b).max(0.0).powf(power) + e
+                    raised((a * value + b).max(0.0), power) + e
                 } else {
                     c * value + f
                 };
