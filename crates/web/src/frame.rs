@@ -82,10 +82,15 @@ impl Web {
     /// Does what happens before each picture.
     pub fn run_frame(&self) {
         let globals = self.roots.globals.borrow().clone();
+        let mut is_held = false;
         for global in globals {
             let Some(scope) = self.scope_of(global) else {
                 continue;
             };
+            if scope.window.is_some() && self.is_holding_frames(scope.document()) {
+                is_held = true;
+                continue;
+            }
             if scope.window.is_some() {
                 self.enter(scope.realm(), || {
                     self.tell_scrolls(scope.document());
@@ -127,11 +132,16 @@ impl Web {
                 });
                 self.flush_motion(scope.document());
                 self.plan_motion(scope.document());
+                self.settle_skipping(scope.document());
+                self.fix_focus(scope.document());
             }
         }
         self.follow_processors();
         self.tell_sights();
         self.present_drawings();
+        if is_held && self.wants_frames() {
+            self.want_frame();
+        }
     }
 }
 

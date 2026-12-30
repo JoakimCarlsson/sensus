@@ -1,10 +1,13 @@
 //! Builds the document from tokens.
 
 use crate::foreign;
+use crate::marker;
 use crate::quirks::quirks_of;
+use crate::sanitize::{Action, Name, Sanitizer};
 use crate::token::{RCDATA_NAMES, State, Tag, Token, Tokenizer};
-use dom::{Atom, Kind, Mode, Namespace, Node, NodeRef, Quirks, ShadowOptions, Tree, name};
+use dom::{Atom, FastMap, Kind, Mode, Namespace, Node, NodeRef, Quirks, ShadowOptions, Tree, name};
 use gc::{Heap, Marker, Trace};
+use std::rc::Rc;
 
 /// Choices that change what markup means.
 #[derive(Clone, Copy, Debug, Default)]
@@ -25,6 +28,8 @@ pub enum Step {
     NeedInput,
     /// A script element is complete and may have to run first.
     Script(NodeRef),
+    /// Nodes have to be taken out of the document before anything else.
+    Remove,
     /// The document is complete.
     Done,
 }
@@ -72,6 +77,35 @@ struct Format {
     tag: Tag,
 }
 
+/// An open template whose content goes into a part of the document.
+struct Patch {
+    /// The template, which is in no document.
+    template: NodeRef,
+    /// The node its content goes into.
+    target: NodeRef,
+    /// The marker at the start of the part.
+    start: NodeRef,
+    /// The marker at the end of the part, if there is one.
+    end: Option<NodeRef>,
+    /// The namespace of its content.
+    namespace: Namespace,
+}
+
+/// How many of the nodes that were added last are asked whether one is among
+/// them.
+const RECENT: usize = 8;
+
+/// A place for a node: the node it goes into and the one it comes before.
+type Place = (NodeRef, Option<NodeRef>);
+
+/// An open element that does not become a part of the document.
+struct Shade {
+    /// Whether what is inside goes where the element would have been.
+    is_open: bool,
+    /// Where the element would have been, unless that is not known yet.
+    place: Option<Place>,
+}
+
 /// Turns input into a document, step by step.
 ///
 /// The owner must trace the parser while it is alive, because it refers to
@@ -93,6 +127,27 @@ unsafe impl Trace for Parser {
         self.builder.script.trace(marker);
         self.builder.unfinished.trace(marker);
         self.builder.added.trace(marker);
+        for (control, form) in &self.builder.owned {
+            control.trace(marker);
+            form.trace(marker);
+        }
+        self.builder.removed.trace(marker);
+        for patch in &self.builder.patches {
+            patch.template.trace(marker);
+            patch.target.trace(marker);
+            patch.start.trace(marker);
+            patch.end.trace(marker);
+        }
+        for (node, shade) in &self.builder.shades {
+            node.trace(marker);
+            if let Some((parent, before)) = shade.place {
+                parent.trace(marker);
+                before.trace(marker);
+            }
+        }
+        for node in self.builder.grown.keys() {
+            node.trace(marker);
+        }
         for format in self.builder.formatting.iter().flatten() {
             format.node.trace(marker);
         }
@@ -135,8 +190,26 @@ struct Builder {
     script: Option<NodeRef>,
     /// The script the input ended inside of.
     unfinished: Option<NodeRef>,
-    /// Elements the host was not told about yet.
+    /// Nodes the host was not told about yet.
     added: Vec<NodeRef>,
+    /// Controls outside of the form that was open when they were added, with
+    /// that form, which the host was not told about yet.
+    owned: Vec<(NodeRef, NodeRef)>,
+    /// The open templates whose content goes into a part of the document.
+    patches: Vec<Patch>,
+    /// Nodes the host has to take out of the document.
+    removed: Vec<NodeRef>,
+    /// Says what is left out, if something is.
+    filter: Option<Rc<Sanitizer>>,
+    /// The elements that are left out.
+    shades: FastMap<NodeRef, Shade>,
+    /// Whether the nodes go right to where the owner wants them.
+    is_live: bool,
+    /// Whether the node all others were to come before is not there anymore.
+    is_lost: bool,
+    /// The text nodes that were there and grew since the owner asked last, with
+    /// what they held before.
+    grown: FastMap<NodeRef, String>,
     /// Whether the end was reached.
     done: bool,
 }
@@ -165,6 +238,14 @@ impl Parser {
                 script: None,
                 unfinished: None,
                 added: Vec::new(),
+                owned: Vec::new(),
+                patches: Vec::new(),
+                removed: Vec::new(),
+                filter: None,
+                shades: FastMap::default(),
+                is_live: false,
+                is_lost: false,
+                grown: FastMap::default(),
                 done: false,
             },
         }
@@ -226,6 +307,62 @@ impl Parser {
         parser
     }
 
+    /// Creates a parser for markup inside `context` whose nodes go right into
+    /// `parent`, before one of its children or at the end.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `context` is not an element.
+    pub fn live(
+        heap: &Heap,
+        context: NodeRef,
+        (parent, before): (NodeRef, Option<NodeRef>),
+        options: Options,
+    ) -> Self {
+        let mut parser = Parser::fragment(heap, context, options);
+        let root = parser.builder.stack[0];
+        let shade = Shade {
+            is_open: true,
+            place: Some((parent, before)),
+        };
+        parser.builder.shades.insert(root, shade);
+        parser.builder.is_live = true;
+        parser
+    }
+
+    /// Leaves out what a configuration does not allow.
+    pub fn sanitize(&mut self, filter: Option<Rc<Sanitizer>>) {
+        self.builder.filter = filter;
+    }
+
+    /// Reports whether something could not be put before the node all was to
+    /// come before, because that is not there anymore.
+    pub fn is_lost(&self) -> bool {
+        self.builder.is_lost
+    }
+
+    /// Returns the style sheet whose end was not read yet.
+    pub fn open_style(&self) -> Option<NodeRef> {
+        let current = self.builder.stack.last().copied();
+        current.filter(|node| node.is_html(name::style))
+    }
+
+    /// Returns the script whose end was not read yet.
+    pub fn open_script(&self) -> Option<NodeRef> {
+        self.builder
+            .stack
+            .last()
+            .copied()
+            .filter(|node| node.is_html(name::script) || is_svg_script(*node))
+    }
+
+    /// Returns the text nodes that were there and grew since this was asked
+    /// last, with what they held before. Only a parser that puts nodes right
+    /// where they belong knows.
+    pub fn take_grown(&mut self) -> Vec<(NodeRef, String)> {
+        self.builder.grown.drain().collect()
+    }
+
     /// Returns the document being built.
     pub fn document(&self) -> NodeRef {
         self.builder.document
@@ -241,9 +378,20 @@ impl Parser {
         self.builder.unfinished
     }
 
-    /// Returns the elements inserted since this was asked last.
+    /// Reports whether an element is open: its end was not read yet.
+    pub fn is_open(&self, node: NodeRef) -> bool {
+        self.builder.stack.contains(&node)
+    }
+
+    /// Returns the nodes inserted since this was asked last.
     pub fn take_added(&mut self) -> Vec<NodeRef> {
         std::mem::take(&mut self.builder.added)
+    }
+
+    /// Returns the controls that belong to a form although they are not inside
+    /// of it, with that form, inserted since this was asked last.
+    pub fn take_owned(&mut self) -> Vec<(NodeRef, NodeRef)> {
+        std::mem::take(&mut self.builder.owned)
     }
 
     /// Adds input at the end.
@@ -256,6 +404,22 @@ impl Parser {
         self.tokenizer.finish();
     }
 
+    /// Returns the nodes to take out of the document, in order.
+    pub fn take_removed(&mut self) -> Vec<NodeRef> {
+        std::mem::take(&mut self.builder.removed)
+    }
+
+    /// Builds to the end of the input without a page that follows it.
+    pub fn run_through(&mut self, heap: &Heap) {
+        loop {
+            match self.run(heap) {
+                Step::Done => return,
+                Step::Remove => self.take_removed().into_iter().for_each(Tree::detach),
+                Step::NeedInput | Step::Script(_) => {}
+            }
+        }
+    }
+
     /// Builds until input runs out, a script is complete or the end is
     /// reached.
     pub fn run(&mut self, heap: &Heap) -> Step {
@@ -263,7 +427,8 @@ impl Parser {
             if self.builder.done {
                 return Step::Done;
             }
-            let cdata = self.builder.adjusted().is_some_and(|node| !in_html(node));
+            let node = self.builder.adjusted();
+            let cdata = node.is_some_and(|node| self.builder.content_of(node) != Namespace::Html);
             let Some(token) = self.tokenizer.next(cdata) else {
                 return Step::NeedInput;
             };
@@ -271,7 +436,11 @@ impl Parser {
             if let Some(state) = self.builder.switch.take() {
                 self.tokenizer.set_state(state);
             }
-            if let Some(script) = self.builder.script.take() {
+            if !self.builder.removed.is_empty() {
+                return Step::Remove;
+            }
+            let script = self.builder.script.take();
+            if let Some(script) = script.filter(|script| self.builder.is_shown(*script)) {
                 return Step::Script(script);
             }
         }
@@ -298,6 +467,15 @@ fn is_mathml_text(node: NodeRef) -> bool {
         element.namespace == Namespace::MathMl
             && [name::mi, name::mo, name::mn, name::ms, name::mtext].contains(&element.local)
     })
+}
+
+/// Reports whether nothing may be put in the place of markers in a MathML
+/// element, since it would be read in another way there.
+fn refuses_patches(node: NodeRef) -> bool {
+    is_mathml_text(node)
+        || node
+            .as_element()
+            .is_some_and(|element| element.local == name::annotation_xml)
 }
 
 /// Reports whether the element holds HTML although it is foreign.
@@ -501,6 +679,24 @@ impl Builder {
         }
     }
 
+    /// Returns where the content of an open template goes, if that is into a
+    /// part of the document.
+    fn patch_of(&self, template: NodeRef) -> Option<&Patch> {
+        self.patches
+            .iter()
+            .rfind(|patch| patch.template == template)
+    }
+
+    /// Returns the namespace that what is in an open element belongs to.
+    fn content_of(&self, node: NodeRef) -> Namespace {
+        match self.patch_of(node) {
+            Some(patch) => patch.namespace,
+            None => node
+                .as_element()
+                .map_or(Namespace::Html, |element| element.namespace),
+        }
+    }
+
     /// Handles a token completely.
     fn process(&mut self, heap: &Heap, token: Token) {
         let mut token = token;
@@ -528,7 +724,7 @@ impl Builder {
         let Some(node) = self.adjusted() else {
             return false;
         };
-        if in_html(node) {
+        if self.content_of(node) == Namespace::Html {
             return false;
         }
         match token {
@@ -590,6 +786,11 @@ impl Builder {
                     let node = self.stack[at];
                     if node.is_html(name::template) {
                         parent = node;
+                    } else if let Some((above, _)) =
+                        self.shades.get(&node).and_then(|shade| shade.place)
+                    {
+                        parent = above;
+                        before = Some(node);
                     } else if let Some(above) = node.parent() {
                         parent = above;
                         before = Some(node);
@@ -599,17 +800,141 @@ impl Builder {
                 }
             }
         }
-        if parent.is_html(name::template)
-            && let Some(contents) = parent.as_element().and_then(|element| element.inner.get())
-        {
-            return (contents, None);
+        if parent.is_html(name::template) {
+            if let Some(patch) = self.patch_of(parent) {
+                let end = patch.end.filter(|end| end.parent() == Some(patch.target));
+                return (patch.target, end);
+            }
+            if let Some(contents) = parent.as_element().and_then(|element| element.inner.get()) {
+                return (contents, None);
+            }
         }
         (parent, before)
     }
 
+    /// Returns what happens to an element.
+    fn action(&self, local: Atom, namespace: Namespace) -> Action {
+        let action = match &self.filter {
+            Some(filter) => filter.action(Name { local, namespace }),
+            None => return Action::Keep,
+        };
+        let is_template = local == name::template && namespace == Namespace::Html;
+        match action {
+            Action::Unwrap if is_template => Action::Remove,
+            action => action,
+        }
+    }
+
+    /// Takes the attributes out of a tag that its element may not have.
+    fn clean(&self, tag: &mut Tag, namespace: Namespace) {
+        if let Some(filter) = &self.filter {
+            let element = Name {
+                local: tag.name,
+                namespace,
+            };
+            tag.attributes.retain(|own| {
+                let attribute = Name {
+                    local: own.local,
+                    namespace: own.namespace,
+                };
+                filter.allows_attribute(element, attribute, &own.value)
+            });
+        }
+    }
+
+    /// Finds where a node really goes that belongs somewhere, passing elements
+    /// that are left out.
+    fn resolve(&mut self, (parent, before): Place) -> Place {
+        if self.shades.is_empty() {
+            return (parent, before);
+        }
+        let (mut parent, mut before) = (parent, before);
+        for _ in 0..=self.shades.len() {
+            if let Some(shade) = before.and_then(|before| self.shades.get(&before)) {
+                before = shade.place.and_then(|place| place.1);
+                continue;
+            }
+            let Some(shade) = self.shades.get(&parent).filter(|shade| shade.is_open) else {
+                break;
+            };
+            let Some((above, next)) = shade.place else {
+                break;
+            };
+            let is_gone = !self.shades.contains_key(&above)
+                && next.is_some_and(|next| {
+                    next.parent() != Some(above) && !self.shades.contains_key(&next)
+                });
+            if is_gone {
+                self.is_lost |= self.is_live && parent == self.stack[0];
+                return (parent, None);
+            }
+            before = before.or(next);
+            parent = above;
+        }
+        (
+            parent,
+            before.filter(|before| before.parent() == Some(parent)),
+        )
+    }
+
+    /// Reports whether what is in a node is part of the result.
+    fn is_shown(&self, node: NodeRef) -> bool {
+        if self.shades.is_empty() {
+            return true;
+        }
+        let top = node.ancestors().last().unwrap_or(node);
+        !self.shades.contains_key(&top)
+    }
+
+    /// Notes that an element that was made is left out.
+    fn hide(&mut self, node: NodeRef, action: Action, place: Option<Place>) {
+        let shade = Shade {
+            is_open: action == Action::Unwrap,
+            place,
+        };
+        self.shades.insert(node, shade);
+    }
+
+    /// Moves a node somewhere, or what is inside if it is left out itself.
+    fn attach(&mut self, node: NodeRef, place: Place) {
+        if let Some(shade) = self.shades.get_mut(&node) {
+            shade.place = Some(place);
+            if shade.is_open {
+                let inside: Vec<NodeRef> = node.children().collect();
+                for child in inside {
+                    self.attach(child, (node, None));
+                }
+            }
+            return;
+        }
+        let (parent, before) = self.resolve(place);
+        if self.is_lost && parent == self.stack[0] {
+            return;
+        }
+        node.detach();
+        let is_full = parent.kind() == Kind::Document && parent.children().any(is_element);
+        if !is_full && !node.contains(parent) {
+            parent.insert(node, before);
+        }
+    }
+
+    /// Reports whether the owner wants to know about new nodes.
+    fn is_noting(&self) -> bool {
+        self.options.scripting || self.is_live
+    }
+
+    /// Notes a node that was added to `parent`, if that is part of the result
+    /// and the owner wants to know.
+    fn note_in(&mut self, parent: NodeRef, node: NodeRef) {
+        if self.is_noting() && self.is_shown(parent) {
+            self.added.push(node);
+        }
+    }
+
     /// Adds text at the current place.
     fn insert_text(&mut self, heap: &Heap, text: &str) {
-        let (parent, before) = self.place(None);
+        let place = self.place(None);
+        let (parent, before) = self.resolve(place);
         if parent.kind() == Kind::Document || text.is_empty() {
             return;
         }
@@ -621,40 +946,63 @@ impl Builder {
             && node.kind() == Kind::Text
             && let Some(old) = node.as_character()
         {
+            let recent = self.added.iter().rev().take(RECENT);
+            if self.is_live && !recent.copied().any(|known| known == node) {
+                let before = || old.data().to_string();
+                self.grown.entry(node).or_insert_with(before);
+            }
             old.push(text);
             heap.add_external(text.len());
             return;
         }
         let node = Node::text(heap, parent.owner(), text);
         parent.insert(node, before);
+        self.note_in(parent, node);
     }
 
     /// Adds a comment to `parent`, or at the current place.
-    fn insert_comment(&self, heap: &Heap, text: &str, parent: Option<NodeRef>) {
-        let (parent, before) = parent.map_or_else(|| self.place(None), |parent| (parent, None));
+    fn insert_comment(&mut self, heap: &Heap, text: &str, parent: Option<NodeRef>) {
+        let filter = self.filter.as_ref();
+        if filter.is_some_and(|filter| !filter.allows_comments()) {
+            return;
+        }
+        let place = parent.map_or_else(|| self.place(None), |parent| (parent, None));
+        let (parent, before) = self.resolve(place);
         let node = Node::comment(heap, parent.owner(), text);
         parent.insert(node, before);
+        self.note_in(parent, node);
     }
 
     /// Adds a comment or instruction. Returns any other token.
-    fn insert_note<'a>(&self, heap: &Heap, token: Token<'a>, parent: Option<NodeRef>) -> Again<'a> {
+    fn insert_note<'a>(
+        &mut self,
+        heap: &Heap,
+        token: Token<'a>,
+        parent: Option<NodeRef>,
+    ) -> Again<'a> {
         match token {
             Token::Comment(text) => self.insert_comment(heap, &text, parent),
             Token::Instruction(target, data) => {
-                let (parent, before) =
-                    parent.map_or_else(|| self.place(None), |parent| (parent, None));
                 let target = Atom::new(target);
+                let filter = self.filter.as_ref();
+                if filter.is_some_and(|filter| !filter.allows_instruction(target)) {
+                    return None;
+                }
+                let place = parent.map_or_else(|| self.place(None), |parent| (parent, None));
+                let (parent, before) = self.resolve(place);
                 let node = Node::instruction(heap, parent.owner(), target, data);
                 parent.insert(node, before);
+                self.note_in(parent, node);
             }
             other => return Some(other),
         }
         None
     }
 
-    /// Creates the element a tag asks for.
-    fn create(&self, heap: &Heap, tag: Tag, namespace: Namespace, parent: NodeRef) -> NodeRef {
-        let node = Node::element(heap, parent.owner(), namespace, Atom::EMPTY, tag.name);
+    /// Creates the element a tag asks for in the document of `near`.
+    fn create(&self, heap: &Heap, mut tag: Tag, namespace: Namespace, near: NodeRef) -> NodeRef {
+        self.clean(&mut tag, namespace);
+        let node = Node::element(heap, near.owner(), namespace, Atom::EMPTY, tag.name);
         if !tag.attributes.is_empty() {
             node.as_element()
                 .expect("just made")
@@ -663,18 +1011,65 @@ impl Builder {
         node
     }
 
+    /// Creates an element again that a tag asked for, which goes nowhere yet.
+    fn create_again(&mut self, heap: &Heap, tag: Tag, near: NodeRef) -> NodeRef {
+        let action = self.action(tag.name, Namespace::Html);
+        let (near, _) = self.resolve((near, None));
+        let node = self.create(heap, tag, Namespace::Html, near);
+        if action != Action::Keep {
+            self.hide(node, action, None);
+        }
+        node
+    }
+
     /// Adds the element a tag asks for and opens it.
     fn insert_foreign(&mut self, heap: &Heap, tag: Tag, namespace: Namespace) -> NodeRef {
-        let (parent, before) = self.place(None);
+        let place = self.place(None);
+        let action = self.action(tag.name, namespace);
+        let (parent, before) = self.resolve(place);
         let node = self.create(heap, tag, namespace, parent);
-        if parent.kind() != Kind::Document || !parent.children().any(is_element) {
+        if action != Action::Keep {
+            self.hide(node, action, Some(place));
+        } else if parent.kind() != Kind::Document || !parent.children().any(is_element) {
             parent.insert(node, before);
-            if self.options.scripting {
-                self.added.push(node);
-            }
+            self.note_in(parent, node);
+            self.note_owner(node);
         }
         self.stack.push(node);
         node
+    }
+
+    /// Notes that a new control belongs to the open form if it is outside of it
+    /// but in the same tree.
+    fn note_owner(&mut self, node: NodeRef) {
+        let Some(form) = self
+            .form
+            .filter(|_| self.is_noting() && !self.in_open_template())
+        else {
+            return;
+        };
+        let is_control = [
+            name::button,
+            name::fieldset,
+            name::input,
+            name::object,
+            name::output,
+            name::select,
+            name::textarea,
+        ]
+        .iter()
+        .any(|local| node.is_html(*local));
+        let is_told = is_control
+            && node
+                .as_element()
+                .is_some_and(|element| element.has_attribute(name::form));
+        if is_told || !is_control && !node.is_html(name::img) {
+            return;
+        }
+        let top = |node: NodeRef| node.ancestors().last();
+        if !node.ancestors().any(|outer| outer == form) && top(node) == top(form) {
+            self.owned.push((node, form));
+        }
     }
 
     /// Adds an HTML element and opens it.
@@ -909,7 +1304,8 @@ impl Builder {
                 continue;
             };
             let entry = self.formatting[position].as_ref().expect("not a marker");
-            let copy = self.create(heap, entry.tag.clone(), Namespace::Html, ancestor);
+            let tag = entry.tag.clone();
+            let copy = self.create_again(heap, tag, ancestor);
             if let Some(entry) = &mut self.formatting[position] {
                 entry.node = copy;
             }
@@ -917,19 +1313,30 @@ impl Builder {
             if last == block {
                 bookmark = position + 1;
             }
-            copy.append(last);
+            self.attach(last, (copy, None));
             last = copy;
         }
-        last.detach();
+        let was_shown = self.is_shown(last);
         let foster = std::mem::replace(&mut self.foster, true);
-        let (parent, before) = self.place(Some(ancestor));
+        let place = self.place(Some(ancestor));
         self.foster = foster;
-        if !last.contains(parent) {
-            parent.insert(last, before);
+        self.attach(last, place);
+        if !was_shown && self.is_live && self.is_shown(last) {
+            self.added.push(last);
+            self.added.extend(last.descendants());
         }
-        let copy = self.create(heap, tag.clone(), Namespace::Html, block);
-        block.move_children(copy);
-        block.append(copy);
+        let copy = self.create_again(heap, tag.clone(), block);
+        let is_open = |node| self.shades.get(&node).is_some_and(|shade| shade.is_open);
+        if !is_open(block) && !is_open(copy) {
+            block.move_children(copy);
+            for node in &self.stack {
+                let place = self.shades.get_mut(node).and_then(|own| own.place.as_mut());
+                if let Some((parent, _)) = place.filter(|place| place.0 == block) {
+                    *parent = copy;
+                }
+            }
+        }
+        self.attach(copy, (block, None));
         let old = self.format_index(element).expect("the element is listed");
         self.formatting.remove(old);
         if old < bookmark {
@@ -1047,10 +1454,15 @@ impl Builder {
             Token::End(end) if !closes_early(end.name) => return None,
             other => again = Some(self.insert_note(heap, other, Some(self.document))?),
         }
+        let action = self.action(tag.name, Namespace::Html);
         let node = self.create(heap, tag, Namespace::Html, self.document);
-        self.document.append(node);
-        if self.options.scripting {
-            self.added.push(node);
+        if action == Action::Keep {
+            self.document.append(node);
+            if self.is_noting() {
+                self.added.push(node);
+            }
+        } else {
+            self.hide(node, action, Some((self.document, None)));
         }
         self.stack.push(node);
         self.phase = Phase::BeforeHead;
@@ -1152,8 +1564,74 @@ impl Builder {
         None
     }
 
+    /// Opens a template whose content goes where a marker in the document
+    /// says, if it names one that is there. Reports whether it does.
+    fn start_patch(&mut self, heap: &Heap, tag: &Tag) -> bool {
+        let Some(name) = tag.attribute(name::for_).filter(|name| !name.is_empty()) else {
+            return false;
+        };
+        let place = self.place(None);
+        let (mut scope, before) = self.resolve(place);
+        if before.is_some_and(|before| before.parent() != Some(scope)) {
+            return false;
+        }
+        if self.context.is_none()
+            && scope.is_html(name::body)
+            && self.stack.contains(&scope)
+            && let Some(parent) = scope.parent().filter(|parent| is_element(*parent))
+        {
+            scope = parent;
+        }
+        let Some((start, end)) = marker::find(scope, name) else {
+            return false;
+        };
+        let target = start.parent().expect("it is below the scope");
+        let around = match self.context {
+            Some(context) if target == self.stack[0] => context,
+            _ => target.as_shadow().map_or(target, |shadow| shadow.host),
+        };
+        let namespace = match around.as_element().map(|element| element.namespace) {
+            Some(Namespace::MathMl) if refuses_patches(around) => return false,
+            Some(own @ (Namespace::MathMl | Namespace::Svg)) if !is_html_point(around) => own,
+            _ => Namespace::Html,
+        };
+        if end != Some(start) {
+            let rest = std::iter::successors(start.next(), |node| node.next());
+            self.removed
+                .extend(rest.take_while(|node| Some(*node) != end));
+        }
+        let template = self.create(heap, tag.clone(), Namespace::Html, target);
+        self.stack.push(template);
+        self.patches.push(Patch {
+            template,
+            target,
+            start,
+            end,
+            namespace,
+        });
+        if namespace != Namespace::Html {
+            self.templates.pop();
+            self.templates.push(Phase::InBody);
+            self.phase = Phase::InBody;
+        }
+        true
+    }
+
+    /// Takes away the markers of the innermost open template, if its content
+    /// went to some.
+    fn end_patch(&mut self) {
+        let last = self.stack.iter().rfind(|node| node.is_html(name::template));
+        if let Some(patch) = self.patches.pop_if(|patch| Some(&patch.template) == last) {
+            self.removed.push(patch.start);
+            let end = patch.end.filter(|end| *end != patch.start);
+            self.removed.extend(end);
+        }
+    }
+
     /// Opens a template, or the shadow root it declares.
-    fn start_template(&mut self, heap: &Heap, tag: Tag) {
+    fn start_template(&mut self, heap: &Heap, mut tag: Tag) {
+        self.clean(&mut tag, Namespace::Html);
+        let is_kept = self.action(name::template, Namespace::Html) == Action::Keep;
         self.formatting.push(None);
         self.frameset_ok = false;
         self.phase = Phase::InTemplate;
@@ -1169,8 +1647,12 @@ impl Builder {
                 && self.stack.len() > 1
                 && accepts_shadow(host)
                 && host.shadow().is_none()
+                && is_kept
+                && !self.shades.contains_key(&host)
         }) else {
-            self.insert(heap, tag);
+            if !is_kept || !self.start_patch(heap, &tag) {
+                self.insert(heap, tag);
+            }
             return;
         };
         let options = ShadowOptions {
@@ -1203,6 +1685,7 @@ impl Builder {
             return;
         }
         self.close_thoroughly();
+        self.end_patch();
         self.pop_until(&[name::template]);
         self.clear_formatting();
         self.templates.pop();
@@ -1371,8 +1854,9 @@ impl Builder {
         }
     }
 
-    /// Adds the attributes of `tag` that an element lacks.
-    fn merge_attributes(node: NodeRef, tag: Tag) {
+    /// Adds the attributes of `tag` that an element lacks and may have.
+    fn merge_attributes(&self, node: NodeRef, mut tag: Tag) {
+        self.clean(&mut tag, Namespace::Html);
         let Some(element) = node.as_element() else {
             return;
         };
@@ -1389,7 +1873,7 @@ impl Builder {
         match local {
             name::html => {
                 if !self.in_open_template() {
-                    Self::merge_attributes(self.stack[0], tag);
+                    self.merge_attributes(self.stack[0], tag);
                 }
             }
             name::base
@@ -1410,7 +1894,7 @@ impl Builder {
                     && !self.in_open_template()
                 {
                     self.frameset_ok = false;
-                    Self::merge_attributes(body, tag);
+                    self.merge_attributes(body, tag);
                 }
             }
             name::frameset => {
@@ -2297,6 +2781,7 @@ impl Builder {
                     self.done = true;
                     return None;
                 }
+                self.end_patch();
                 self.pop_until(&[name::template]);
                 self.clear_formatting();
                 self.templates.pop();
@@ -2467,13 +2952,14 @@ impl Builder {
             }
             Token::Start(mut tag) => {
                 if foreign::breaks_out(&tag) {
-                    self.leave_foreign();
-                    return self.by_phase(heap, Token::Start(tag));
+                    return match self.leave_foreign() {
+                        true => self.by_phase(heap, Token::Start(tag)),
+                        false => None,
+                    };
                 }
                 let namespace = self
                     .adjusted()
-                    .and_then(|node| node.as_element().map(|element| element.namespace))
-                    .unwrap_or(Namespace::Html);
+                    .map_or(Namespace::Html, |node| self.content_of(node));
                 if namespace == Namespace::Svg {
                     tag.name = foreign::svg_name(tag.name);
                 }
@@ -2495,14 +2981,19 @@ impl Builder {
     }
 
     /// Closes foreign elements up to one that holds HTML.
-    fn leave_foreign(&mut self) {
+    /// Reports whether that led out of it: templates whose content goes into a
+    /// part of foreign content keep it.
+    fn leave_foreign(&mut self) -> bool {
         while self.stack.len() > 1 {
             let node = self.current();
             if in_html(node) || is_html_point(node) || is_mathml_text(node) {
-                return;
+                break;
             }
             self.stack.pop();
         }
+        let current = self.current();
+        self.patch_of(current)
+            .is_none_or(|patch| patch.namespace == Namespace::Html)
     }
 
     /// Handles an end tag inside SVG or MathML.
@@ -2512,8 +3003,10 @@ impl Builder {
             return None;
         }
         if tag.name == name::br || tag.name == name::p {
-            self.leave_foreign();
-            return self.by_phase(heap, Token::End(tag));
+            return match self.leave_foreign() {
+                true => self.by_phase(heap, Token::End(tag)),
+                false => None,
+            };
         }
         for at in (1..self.stack.len()).rev() {
             let node = self.stack[at];

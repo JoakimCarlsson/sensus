@@ -902,7 +902,7 @@ pub fn dispatch_to(web: &Web, target: Target, object: Obj, named: Option<Target>
         if is_canceled {
             activation::undo(web, node, state);
         } else {
-            activation::run(web, node, object);
+            activation::run(web, node, object, state);
         }
     }
     !is_canceled
@@ -991,6 +991,17 @@ fn invoke_legacy(web: &Web, object: Obj, owner: Obj, capture: bool) {
         }
         data.kind.set(kind);
     }
+}
+
+/// Reports whether an element itself has handlers or listeners of any kind.
+pub fn is_heard(node: NodeRef) -> bool {
+    let listens = |wrapper: gc::AnyGc| {
+        let wrapper: Obj = unsafe { gc::Gc::from_ptr(wrapper.as_ptr().cast()) };
+        head(&wrapper)
+            .and_then(|head| Some(!head.listeners()?.is_empty()))
+            .unwrap_or(false)
+    };
+    has_handler(node) || node.wrapper.get().is_some_and(listens)
 }
 
 /// Reports whether an element has a handler in an attribute.
@@ -1100,7 +1111,7 @@ fn call_handler(web: &Web, object: Obj, callback: Value, this: Value) {
                 head.keep("returnValue", text);
             }
         }
-    } else if result == Value::from(is_error) {
+    } else if result == Value::from(is_error) && data.kind.get() != web.key("beforeunload") {
         data.cancel();
     }
 }

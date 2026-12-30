@@ -410,9 +410,12 @@ pub fn set_domain(web: &Web, document: NodeRef, text: &str) -> Result<()> {
         .and_then(|global| web.scope_of(global))
         .filter(|scope| scope.document() == document && !scope.window().is_closed.get())
         .ok_or_else(|| fail("the document has no window."))?;
-    let frame = scope.window().frame.get();
-    let is_apart = |frame: NodeRef| crate::form::attribute(frame, dom::name::sandbox).is_some();
-    if frame.is_some_and(is_apart) {
+    if scope
+        .window()
+        .confines
+        .get()
+        .has(crate::confines::Confines::DOMAIN)
+    {
         return Err(fail("the document is sandboxed."));
     }
     let own = domain_of(web, document);

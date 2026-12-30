@@ -18,6 +18,7 @@ use crate::shared::{Mailbox, Note, Shared, SharedWorker, lock};
 use crate::web::{Client, Web};
 use encoding::Encoding;
 use gc::{Gc, Marker, Trace};
+use js::code::Mark;
 use js::object::Obj;
 use js::value::{Result, Value};
 use js::vm::{ErrorKind, Module};
@@ -162,6 +163,10 @@ pub struct Scope {
     name: String,
     /// Whether its script is a module.
     is_module: bool,
+    /// Whether what its script imports goes to other origins with cookies.
+    sends_all: bool,
+    /// Whether everything its script needs from the start is there.
+    is_linked: Cell<bool>,
     /// Whether several pages use it.
     is_shared: bool,
     /// The port of its maker, which it does not see itself.
@@ -180,6 +185,14 @@ pub struct Scope {
     pub service: Option<service::Own>,
     /// What only worklets for sound have.
     pub audio: Option<worklet::Own>,
+}
+
+impl Scope {
+    /// Reports whether it may import modules now: service workers may only
+    /// name them from the start.
+    pub fn may_import(&self) -> bool {
+        self.service.is_none() || self.is_module && !self.is_linked.get()
+    }
 }
 
 unsafe impl Trace for Scope {
@@ -366,7 +379,8 @@ fn construct(web: &Web, proto: Obj, args: &[Value], is_shared: bool) -> Result {
 pub fn spawn_service(web: &Web, version: Arc<Version>, shown: Shown) {
     let scope = web.scope();
     let info = crate::document::info(scope.document());
-    let origin = scope.origin.borrow().clone();
+    let origin = Origin::of(&version.url);
+    let origin = origin.unwrap_or_else(|| scope.origin.borrow().clone());
     web.client.spawn(Start {
         url: version.url.clone(),
         name: String::new(),
@@ -506,6 +520,8 @@ impl Web {
         let own = Scope {
             name: start.name,
             is_module: start.is_module,
+            sends_all: start.credentials == Credentials::Include,
+            is_linked: Cell::new(false),
             is_shared: start.is_shared,
             port: Cell::new(None),
             waiting: RefCell::default(),
@@ -597,6 +613,9 @@ impl Web {
     pub fn begin_worker(&self) {
         let first = self.scope().worker().first.take();
         if let Some(request) = first {
+            if let Some(known) = service::known_script(self) {
+                return self.queue_task(Vec::new(), |web, _| web.run_worker(Ok(known)));
+            }
             let is_told = request.destination == "worker";
             let request = request.made_by(if is_told { "other" } else { "" });
             self.fetch(request, Vec::new(), |web, _, outcome| {
@@ -662,19 +681,22 @@ impl Web {
         let declared = crate::trusted::from_headers(&response);
         scope.trusted.policies.borrow_mut().extend(declared);
         let name = response.url.to_string();
+        let mark = Rc::new(Mark {
+            sends_all: scope.worker().sends_all,
+            policy: response.referrer_policy().unwrap_or_default(),
+            ..Mark::default()
+        });
         if let Some(info) = crate::document::info(scope.document()) {
-            if let Some(policy) = response.header("referrer-policy") {
-                let mut last = policy.split(',').map(str::trim);
-                let last = last.rfind(|policy| crate::fetching::is_policy(policy));
-                last.unwrap_or("").clone_into(&mut info.policy.borrow_mut());
+            if response.header("referrer-policy").is_some() {
+                *info.policy.borrow_mut() = mark.policy.clone();
             }
             *info.url.borrow_mut() = response.url;
         }
-        let text = encoding::decode(&response.body, Encoding::UTF_8);
+        let text = crate::script::module_text(&response.body);
         if scope.worker().is_module {
-            return self.run_worker_module(&text, &name);
+            return self.marked(&mark, || self.run_worker_module(&text, &name));
         }
-        match self.read_script(text.as_bytes(), &name, 1) {
+        match self.marked(&mark, || self.read_script(text.as_bytes(), &name, 1)) {
             Ok(program) => {
                 let before = self.failures.get();
                 self.enter(scope.realm(), || self.run_program(&program));
@@ -707,9 +729,17 @@ impl Web {
                     web.take_exception();
                     return web.fail_worker();
                 }
-                let promise = web.enter(web.realm(), || Ok(web.evaluate(module)));
+                let own = web.scope().worker();
+                own.is_linked.set(true);
+                let is_service = own.service.is_some();
+                let promise = web.enter(web.realm(), || {
+                    let promise = web.evaluate(module);
+                    if !is_service {
+                        web.report_rejection(promise);
+                    }
+                    Ok(promise)
+                });
                 let promise = promise.and_then(|own| Some(own.data::<js::PromiseData>()?.state()));
-                let is_service = web.scope().worker().service.is_some();
                 if is_service && promise == Some(js::PromiseState::Rejected) {
                     return web.fail_worker();
                 }
@@ -895,8 +925,12 @@ fn import_scripts(web: &Web, _: Obj, args: &[Value]) -> Result {
         service::remember(web, &url, &response);
         let text = encoding::decode(&response.body, Encoding::UTF_8);
         let name = response.url.to_string();
-        let result = web.run_script(text.as_bytes(), &name);
         let is_hidden = response.tainting == crate::fetching::Tainting::Opaque;
+        let mark = Rc::new(Mark {
+            base: is_hidden.then(|| "about:blank".to_owned()),
+            ..Mark::default()
+        });
+        let result = web.marked(&mark, || web.run_script(text.as_bytes(), &name));
         if result.is_err() && is_hidden && !web.is_interrupted() {
             web.take_exception();
             return Err(fail());

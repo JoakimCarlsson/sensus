@@ -438,7 +438,7 @@ impl Web {
         );
         for (page, number) in out.pages.iter_mut().zip(chosen) {
             let surface = self.heap.pause(|| {
-                let made = crate::markup::parse_document(self, &markup, url.clone(), false);
+                let made = crate::markup::parse_document(self, &markup, url.clone(), false, None);
                 let nodes: Vec<NodeRef> = Tree::descendants(made).collect();
                 for node in nodes {
                     let element = node.as_element();

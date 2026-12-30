@@ -471,7 +471,7 @@ impl Web {
     }
 
     /// Reports whether an element is at most a margin away from the view.
-    fn is_around_view(&self, node: NodeRef, margin: &str) -> bool {
+    pub(crate) fn is_around_view(&self, node: NodeRef, margin: &str) -> bool {
         let Some(home) = self.global_for(node.owner()) else {
             return false;
         };
@@ -505,13 +505,22 @@ impl Web {
             let Some(global) = self.global_for(node.owner()) else {
                 continue;
             };
-            let is_ready = !is_lazy || (crate::node::is_connected(node) && self.is_near_view(node));
+            let is_ready = !is_lazy
+                || (crate::node::is_connected(node)
+                    && !self.is_picture_idle(node)
+                    && self.is_near_view(node));
             if !is_ready {
                 self.roots.lookers.lazy.borrow_mut().push(node);
                 continue;
             }
             self.in_realm(self.realm_of_window(global), || self.resume_lazy(node));
         }
+    }
+
+    /// Reports whether an element is a picture nobody will see and no program
+    /// listens for, so that it is not worth finding out where it is.
+    fn is_picture_idle(&self, node: NodeRef) -> bool {
+        self.is_unseen.get() && node.is_html(dom::name::img) && !crate::event::is_heard(node)
     }
 
     /// Reports whether an element asks to load when it is near the view and
@@ -595,7 +604,8 @@ impl Web {
     /// Asks for a picture if observers may have something to see.
     pub fn notice_sights(&self) {
         let lookers = &self.roots.lookers;
-        let is_idle = lookers.seers.borrow().is_empty()
+        let is_idle = !(css::parse::may_skip() && !self.is_unseen.get())
+            && lookers.seers.borrow().is_empty()
             && lookers.sizers.borrow().is_empty()
             && lookers.lazy.borrow().is_empty()
             && lookers.fitted.borrow().is_empty();
@@ -616,6 +626,7 @@ impl Web {
             .sizers
             .borrow_mut()
             .retain(|object| globals.contains(&sizer(object).home));
+        self.remember_sizes();
         self.tell_sizes();
         self.wake_lazy();
         for node in List::from_vec(&self.heap, lookers.fitted.take()).iter() {
@@ -799,6 +810,9 @@ impl Web {
                 let sized = &own.sized.borrow()[at];
                 (sized.target, sized.side, sized.last)
             };
+            if self.skipper_around(target).is_some() {
+                continue;
+            }
             let (rect, sizes) = self.measure(target);
             let now = match side {
                 Side::Border => sizes[0],

@@ -509,6 +509,34 @@ impl Web {
         !self.animations_at((node, key)).is_empty()
     }
 
+    /// Reports whether an element has animations that are not over and make it
+    /// painted as a whole, even before they start.
+    pub fn is_stacking(&self, node: NodeRef, style: &Style) -> bool {
+        const STACKING: [Property; 11] = [
+            Property::OPACITY,
+            Property::TRANSFORM,
+            Property::TRANSLATE,
+            Property::ROTATE,
+            Property::SCALE,
+            Property::PERSPECTIVE,
+            Property::FILTER,
+            Property::BACKDROP_FILTER,
+            Property::CLIP_PATH,
+            Property::MASK_IMAGE,
+            Property::MIX_BLEND_MODE,
+        ];
+        self.animations_at((node, None)).into_iter().any(|object| {
+            let moment = self.moment_of_animation(object);
+            let is_over = moment.progress.is_none() && moment.phase != Phase::Before;
+            !is_over
+                && animation(&object).effect.get().is_some_and(|what| {
+                    let targets = effect(&what).targets(style.flow());
+                    let stacks = |target: &Target| matches!(target, Target::Known(own) if STACKING.contains(own));
+                    targets.iter().any(stacks)
+                })
+        })
+    }
+
     /// Returns what the animations of an element or pseudo-element set now.
     pub fn moved(
         &self,
@@ -1096,10 +1124,15 @@ impl Web {
                 if !is_possible {
                     continue;
                 }
-                if styles.pseudo(node, key, &live).is_none() {
+                let Some(shown) = styles.pseudo(node, key, &live) else {
                     continue;
-                }
-                let Some(own) = styles.calm_pseudo(node, key, &calm) else {
+                };
+                let own = if motion.list.borrow().is_empty() {
+                    Some(shown)
+                } else {
+                    styles.calm_pseudo(node, key, &calm)
+                };
+                let Some(own) = own else {
                     continue;
                 };
                 if !is_generated(key, &own) {
@@ -1429,7 +1462,7 @@ impl Web {
                     continue;
                 }
                 let from = match *target {
-                    Target::Known(_) => crate::cssom::settle_color(&from, &old),
+                    Target::Known(_) => crate::cssom::settle_value(&from, &old),
                     Target::Custom(_) => from,
                 };
                 if can_go(&from) {
@@ -1562,5 +1595,6 @@ impl Web {
 
 /// Returns the versions of a document and of the states of elements.
 fn versions(document: NodeRef) -> (u64, u64) {
-    (document_of(document).version.get(), crate::info::version())
+    let own = document_of(document);
+    (own.version.get() - own.shown.get(), crate::info::version())
 }

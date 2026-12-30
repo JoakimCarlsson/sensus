@@ -26,6 +26,8 @@ pub struct Hooks {
     pub define: fn(&Vm, Obj, Key, Descriptor) -> Result<bool>,
     /// Deletes a property of a [`Kind::Host`] object.
     pub delete: fn(&Vm, Obj, Key) -> Result<bool>,
+    /// Reports whether the prototype of an object of the host never changes.
+    pub is_fixed: fn(&Vm, Obj) -> bool,
     /// Adds the keys of the host to those of a [`Kind::Host`] object.
     pub keys: fn(&Vm, Obj, &mut List<'_, Key>) -> Result<()>,
     /// Returns what the current realm may see of the global object of another.

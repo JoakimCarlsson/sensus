@@ -164,12 +164,15 @@ fn agent_start(vm: &Vm, args: &Args) -> Result {
         if vm.run_script(&source, "agent").is_err() {
             vm.take_exception();
         }
-        vm.run_jobs();
-        while vm.poll_waits() {
+        loop {
             vm.run_jobs();
+            let count = vm.state.waits.borrow().len();
+            if count == 0 {
+                break;
+            }
+            vm.poll_waits();
             std::thread::sleep(Duration::from_millis(1));
         }
-        vm.run_jobs();
     };
     let thread = std::thread::Builder::new().stack_size(16 << 20).spawn(run);
     drop(thread);
@@ -388,7 +391,8 @@ impl Host for Loader {
         attributes: &[(JsStr, JsStr)],
         ticket: u32,
     ) {
-        let folder = Path::new(&referrer.name).parent().unwrap_or(Path::new(""));
+        let from = referrer.mark.base.as_ref().unwrap_or(&referrer.name);
+        let folder = Path::new(from).parent().unwrap_or(Path::new(""));
         let name = specifier.to_string();
         let path = folder.join(name.trim_start_matches("./"));
         let kind = attributes

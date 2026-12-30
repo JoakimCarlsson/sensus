@@ -77,12 +77,21 @@ struct SocketData {
     as_buffer: Cell<bool>,
     /// How many bytes were not handed over yet.
     waiting: Cell<usize>,
+    /// How many of them the connection has, which count until the next task.
+    sent: Cell<usize>,
     /// Its number.
     ticket: u32,
     /// The global object it belongs to.
     global: Obj,
     /// What a `WebSocketStream` has besides, and a `WebSocket` lacks.
     duplex: Option<stream::Duplex>,
+}
+
+impl SocketData {
+    /// Stops counting the bytes that the connection has.
+    fn settle(&self) {
+        self.waiting.set(self.waiting.get() - self.sent.take());
+    }
 }
 
 unsafe impl Trace for SocketData {
@@ -192,6 +201,7 @@ fn create(
         protocol: RefCell::default(),
         as_buffer: Cell::new(false),
         waiting: Cell::new(0),
+        sent: Cell::new(0),
         ticket,
         global: web.realm().global,
         duplex,
@@ -269,6 +279,7 @@ impl Web {
     /// Tells a socket about something in its realm.
     fn tell_socket(&self, object: Obj, what: SocketEvent) {
         let own = socket(&object);
+        own.settle();
         if own.duplex.is_some() {
             return stream::follow(self, object, what);
         }
@@ -350,11 +361,11 @@ fn send(web: &Web, this: Obj, args: &[Value]) -> Result {
     };
     own.waiting.set(own.waiting.get() + size);
     if own.state.get() == state::OPEN {
+        own.sent.set(own.sent.get() + size);
         web.client.send(own.ticket, message);
-        web.queue_task(vec![own.global.erase(), this.erase()], move |_, held| {
+        web.queue_task(vec![own.global.erase(), this.erase()], |_, held| {
             let this: Obj = unsafe { gc::Gc::from_ptr(held[1].as_ptr().cast()) };
-            let own = socket(&this);
-            own.waiting.set(own.waiting.get() - size);
+            socket(&this).settle();
         });
     }
     Ok(Value::UNDEFINED)

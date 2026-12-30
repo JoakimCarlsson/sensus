@@ -4,8 +4,9 @@ use crate::bind::{Class, both, call};
 use crate::collection::{self, Filter, elements_as};
 use crate::document::collapse;
 use crate::exotic::Rules;
-use crate::form::{attribute, is_selected, owner_of, value_of};
+use crate::form::{attribute, is_checked, is_selected, owner_of, value_of};
 use crate::idl::Interface;
+use crate::info::info;
 use crate::web::Web;
 use dom::{Kind, Node, NodeRef, Tree, name};
 use js::object::Obj;
@@ -38,16 +39,25 @@ pub static OPTIONS: Rules = Rules {
     ..Rules::NONE
 };
 
-/// Returns the options of a list.
+/// Returns the options of a list. Those inside of other options, nested groups
+/// and separators do not count.
 pub fn options_of(select: NodeRef) -> Vec<NodeRef> {
     let mut found = Vec::new();
     let mut walk = select.descendants();
     while let Some(node) = walk.next() {
-        if node.is_html(name::option) {
+        let is_option = node.is_html(name::option);
+        if is_option {
             found.push(node);
         }
-        let is_nested = node.is_html(name::select) || node.is_html(name::datalist);
-        if is_nested || node.is_html(name::option) {
+        let is_nested_group = node.is_html(name::optgroup)
+            && node
+                .ancestors()
+                .take_while(|outer| *outer != select)
+                .any(|outer| outer.is_html(name::optgroup));
+        let is_closed = [name::select, name::datalist, name::hr]
+            .iter()
+            .any(|local| node.is_html(*local));
+        if is_option || is_nested_group || is_closed {
             walk.skip_children(node);
         }
     }
@@ -56,11 +66,116 @@ pub fn options_of(select: NodeRef) -> Vec<NodeRef> {
 
 /// Returns the list an option belongs to.
 pub fn select_of(option: NodeRef) -> Option<NodeRef> {
-    let mut around = option.ancestors();
-    let stop = around.find(|node| {
-        node.is_html(name::select) || node.is_html(name::option) || node.is_html(name::datalist)
+    let mut groups = 0;
+    for around in option.ancestors() {
+        if around.is_html(name::select) {
+            return Some(around);
+        }
+        groups += u32::from(around.is_html(name::optgroup));
+        let is_closed = [name::option, name::datalist, name::hr]
+            .iter()
+            .any(|local| around.is_html(*local));
+        if groups > 1 || is_closed {
+            return None;
+        }
+    }
+    None
+}
+
+/// Reports whether only one option of a list is shown and can be chosen.
+fn is_menu(select: NodeRef) -> bool {
+    let size = attribute(select, name::size).and_then(|size| crate::reflect::parse_integer(&size));
+    attribute(select, name::multiple).is_none() && size.unwrap_or(1) <= 1
+}
+
+/// Returns the option that is chosen in a list of which only one can be: the
+/// last that is said to be, or the first that can be chosen.
+pub fn chosen_of(select: NodeRef) -> Option<NodeRef> {
+    let options = options_of(select);
+    let told = options.iter().rfind(|option| is_checked(**option));
+    if told.is_some() || !is_menu(select) || info(select).is_some_and(|own| own.is_dirty.get()) {
+        return told.copied();
+    }
+    options
+        .into_iter()
+        .find(|option| !css::is_disabled(*option))
+}
+
+/// Puts copies of what is in the chosen option into the `selectedcontent`
+/// element of a list.
+pub fn show_chosen(web: &Web, select: NodeRef) {
+    if !web.has_chosen_copies.get() {
+        return;
+    }
+    let button = select.children().find(|node| node.is_html(name::button));
+    let place = button.and_then(|button| {
+        let mut inside = button.descendants();
+        inside.find(|node| node.is_html(name::selectedcontent))
     });
-    stop.filter(|node| node.is_html(name::select))
+    let Some(place) = place else { return };
+    let chosen = chosen_of(select).filter(|_| attribute(select, name::multiple).is_none());
+    let copies = chosen.map(|option| {
+        let copies = Node::fragment(&web.heap, select.owner());
+        for child in option.children() {
+            copies.append(web.clone_tree(child, select.owner(), true));
+        }
+        copies
+    });
+    web.replace_all(place, copies);
+}
+
+/// Does [`show_chosen`] once the program that runs is over.
+pub fn show_chosen_soon(web: &Web, select: NodeRef) {
+    if !web.has_chosen_copies.get() || web.info(select).is_copying.replace(true) {
+        return;
+    }
+    web.queue_microtask(
+        |vm, args| {
+            let web = Web::of(vm);
+            let select = web.as_node(args.capture(0)).expect("it is an element");
+            web.info(select).is_copying.set(false);
+            show_chosen(web, select);
+            Ok(Value::UNDEFINED)
+        },
+        vec![web.wrap(select)],
+    );
+}
+
+/// Follows an option or a place for the chosen one that came into a document.
+pub fn follow_connected(web: &Web, node: NodeRef) {
+    let select = if node.is_html(name::option) {
+        select_of(node)
+    } else if node.is_html(name::selectedcontent) {
+        web.has_chosen_copies.set(true);
+        node.ancestors().find(|node| node.is_html(name::select))
+    } else {
+        None
+    };
+    let Some(select) = select else { return };
+    let is_parsed = crate::document::info(node.owner()).is_some_and(|own| own.is_following.get());
+    if is_parsed {
+        show_chosen_soon(web, select);
+    } else {
+        show_chosen(web, select);
+    }
+}
+
+/// Follows a list whose attributes changed so that another option may be
+/// chosen. Of several that are, the first stays.
+pub fn follow_kind(web: &Web, select: NodeRef) {
+    if attribute(select, name::multiple).is_none() {
+        let mut told = options_of(select)
+            .into_iter()
+            .filter(|option| is_checked(*option));
+        told.next();
+        for other in told.collect::<Vec<_>>() {
+            web.info(other).checked.set(Some(false));
+        }
+    }
+    if let Some(own) = info(select) {
+        own.is_dirty.set(false);
+    }
+    show_chosen(web, select);
 }
 
 /// Returns the text of an option without its scripts.
@@ -177,20 +292,20 @@ fn choose(web: &Web, select: NodeRef, wanted: Option<NodeRef>) {
     }
     web.info(select).is_dirty.set(true);
     select.touch();
+    show_chosen(web, select);
 }
 
 /// Follows an option of a list of one choice that got the `selected`
 /// attribute: the others are not chosen anymore.
 pub fn follow_selected(web: &Web, option: NodeRef) {
-    let select = option.ancestors().find(|node| node.is_html(name::select));
+    let select = select_of(option);
     let Some(select) = select.filter(|node| attribute(*node, name::multiple).is_none()) else {
         return;
     };
-    let others = select
-        .descendants()
-        .filter(|node| node.is_html(name::option) && *node != option);
-    for other in others {
-        web.info(other).checked.set(Some(false));
+    for other in options_of(select) {
+        if other != option {
+            web.info(other).checked.set(Some(false));
+        }
     }
 }
 
@@ -210,12 +325,19 @@ pub fn set_selected(web: &Web, option: NodeRef, selected: bool) {
         web.info(select).is_dirty.set(false);
     }
     option.touch();
+    if let Some(select) = select {
+        show_chosen(web, select);
+    }
 }
 
 /// Returns the index of the first selected option.
 fn selected_index(select: NodeRef) -> i32 {
     let options = options_of(select);
-    let at = options.iter().position(|option| is_selected(*option));
+    let at = if attribute(select, name::multiple).is_some() {
+        options.iter().position(|option| is_checked(*option))
+    } else {
+        chosen_of(select).and_then(|chosen| options.iter().position(|option| *option == chosen))
+    };
     at.map_or(-1, |at| at as i32)
 }
 

@@ -346,8 +346,8 @@ fn read_places(text: &str) -> Option<Vec<Place>> {
                 let Token::String(address) = tokens.next()? else {
                     return None;
                 };
-                let place = Place::Address(address.into_owned());
-                (tokens.next() == Some(Token::ParenClose)).then_some(place)
+                let asks = css::asks::Asks::read(|| tokens.next());
+                asks.map(|asks| Place::Address(asks.join(&address)))
             }
             Token::Function(name) if name.eq_ignore_ascii_case("local") => {
                 let mut words = Vec::new();
@@ -733,6 +733,7 @@ fn try_place(web: &Web, object: Obj, at: usize) {
         Place::Address(address) => address,
     };
     let base = url::Url::parse(&own.base, None);
+    let (address, asks) = css::asks::Asks::of(address);
     let Some(url) = url::Url::parse(address, base.as_ref()) else {
         return try_place(web, object, at + 1);
     };
@@ -741,17 +742,25 @@ fn try_place(web: &Web, object: Obj, at: usize) {
         .expect("fonts belong to globals")
         .document();
     web.hold_load(document);
-    let mut request = web.request(document, url, "font").shared_with(Some(""));
+    let mut request = web
+        .request(document, url, "font")
+        .shared_with(Some(""))
+        .asking(&asks);
     let sheet = web.find_sheet(document, &|sheet| sheet.source.borrow().base == own.base);
     request.initiator = sheet.map_or("css", |sheet| sheet.maker());
     request.sheet = Some(own.base.clone());
+    web.refer_to_sheet(&mut request, document);
     web.guard(&mut request, document, None);
     let held = vec![object.erase(), document.erase()];
     web.fetch(request, held, move |web, held, outcome| {
         let object: Obj = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
         let document: NodeRef = unsafe { Gc::from_ptr(held[1].as_ptr().cast()) };
         let response = outcome.ok().filter(|response| {
-            response.tainting != Tainting::Opaque
+            let is_checked = asks.integrity.as_ref().is_some_and(|own| !own.is_empty());
+            let is_hidden = asks.cross_origin.is_none() && response.tainting != Tainting::Basic;
+            crate::integrity::fits(&asks, response)
+                && !(is_checked && is_hidden)
+                && response.tainting != Tainting::Opaque
                 && (response.status == 0 || (200..300).contains(&response.status))
         });
         match response.and_then(|response| read_font(response.body)) {
@@ -785,6 +794,13 @@ fn look_later(web: &Web, holder: Obj) {
     });
 }
 
+/// Reports whether a set has fonts nobody asked for so far, which text may need.
+fn has_unloaded(fonts: &SetData) -> bool {
+    let (ruled, added) = (fonts.ruled.borrow(), fonts.added.borrow());
+    let mut all = ruled.iter().chain(&*added);
+    all.any(|own| face(own).status.get() == Status::Unloaded)
+}
+
 /// Tells programs if everything of a set is there.
 fn look(web: &Web, holder: Obj) {
     let fonts = set(&holder);
@@ -798,7 +814,7 @@ fn look(web: &Web, holder: Obj) {
         if is_open {
             return;
         }
-        if !web.is_unseen.get() {
+        if !web.is_unseen.get() && has_unloaded(fonts) {
             let _ = web.view_of(document);
         }
     }

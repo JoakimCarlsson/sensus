@@ -439,6 +439,7 @@ impl Job {
     /// Takes a picture of a page or an element of it.
     fn shoot(&self, visit: &Visit, document: NodeRef, root: NodeRef) -> Result<Content, Failure> {
         let web = &visit.page.web;
+        web.shows_all.set(self.is_full || root != document);
         if !self.keeps_motion {
             visit.ask(FINISH)?;
         }

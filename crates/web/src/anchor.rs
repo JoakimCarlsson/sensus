@@ -242,6 +242,11 @@ impl Web {
                 .and_then(|node| before.first_spot(node))
                 .filter(|at| *at > old_port && *at < before.spot(old_port).end)
                 .filter(|at| {
+                    let up = |at: &u32| Some(before.spot(*at).parent).filter(|at| *at > old_port);
+                    !std::iter::successors(Some(*at), up)
+                        .any(|at| before.style(at).word(Property::POSITION) == Word::FIXED)
+                })
+                .filter(|at| {
                     let (start, end) = seen.span(*at);
                     end > seen.window.0 && start < seen.window.1
                 });

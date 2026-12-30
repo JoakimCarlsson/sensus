@@ -221,7 +221,7 @@ fn last_inside(node: NodeRef) -> NodeRef {
 }
 
 /// Returns the node after a node and all inside of it.
-fn following(node: NodeRef, top: NodeRef) -> Option<NodeRef> {
+pub fn following(node: NodeRef, top: NodeRef) -> Option<NodeRef> {
     let mut at = node;
     while at != top {
         if let Some(next) = at.next() {
@@ -588,13 +588,8 @@ fn contextual_fragment(web: &Web, this: Obj, args: &[Value]) -> Result {
     };
     let around = element.unwrap_or(start);
     let sink = "Range createContextualFragment";
-    let markup = web.compliant_for(start, args[0], crate::trusted::Trust::Html, sink)?;
-    let made = web.parse_fragment_in(context, around, &markup)?;
-    for node in made.descendants() {
-        if node.is_html(name::script) {
-            web.info(node).is_started.set(false);
-        }
-    }
+    let (markup, wish) = web.compliant_old_markup(start, args[0], sink, true)?;
+    let made = web.parse_fragment_in(context, around, &markup, &wish)?;
     Ok(web.wrap(made))
 }
 

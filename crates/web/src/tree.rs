@@ -208,6 +208,9 @@ impl Web {
             self.record_children(parent, &nodes, &[], previous, child);
         }
         self.children_changed(parent);
+        if !is_connected(parent) {
+            crate::form::settle_inserted(self, parent, &nodes);
+        }
         if is_connected(parent) {
             let mut all = List::new(&self.heap);
             for node in nodes.iter() {
@@ -226,6 +229,8 @@ impl Web {
             for node in all.iter() {
                 self.element_connected(*node);
             }
+            crate::form::settle_checked(self, &all);
+            crate::details::settle_inserted(self, &all);
         }
         nodes
     }
@@ -248,6 +253,9 @@ impl Web {
         self.child_moved(parent, node);
         let top = self.has_shadows.get().then(|| root(parent));
         node.detach();
+        if self.has_parsed_owners.get() {
+            crate::form::leave_owners(node);
+        }
         if let Some(top) = top {
             self.slots_moved(top, node);
         }
@@ -463,6 +471,9 @@ impl Web {
                 self.optional(Some(url).filter(|url| !url.is_empty())),
             ];
             self.tell_custom(node, Callback::Attribute, &list);
+        }
+        if local == dom::name::popover && namespace == dom::Namespace::None {
+            crate::front::popover_changed(self, node);
         }
         self.tell(|watcher| watcher.attribute_changed(self, node, local.as_str(), new));
         if namespace == dom::Namespace::None {

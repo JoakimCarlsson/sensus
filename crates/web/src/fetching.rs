@@ -288,6 +288,19 @@ impl Request {
         }
         self
     }
+
+    /// Returns the request for an address in a style that asks for something.
+    #[must_use]
+    pub fn asking(self, asks: &css::asks::Asks) -> Request {
+        let mut made = match asks.cross_origin {
+            Some(own) => self.shared_with(Some(own)),
+            None => self,
+        };
+        if let Some(policy) = asks.policy {
+            made.policy = policy.to_owned();
+        }
+        made
+    }
 }
 
 /// How much of a response a page may see.

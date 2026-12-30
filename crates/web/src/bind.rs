@@ -197,10 +197,20 @@ pub static HOOKS: Hooks = Hooks {
     set,
     define,
     delete,
+    is_fixed: |vm, object| {
+        let web = Web::of(vm);
+        let is_window = web.scope_of(object).is_some_and(|own| own.window.is_some());
+        is_window || is_location(object)
+    },
     keys,
     enter,
     compile: |vm| Web::of(vm).check_evaluation(),
 };
+
+/// Reports whether an object is a location.
+fn is_location(object: Obj) -> bool {
+    crate::object::data::<crate::origin::LocationData>(&object).is_some()
+}
 
 /// Returns the realm of a global object.
 fn realm_of_global(web: &Web, global: Obj) -> Option<gc::Gc<js::vm::Realm>> {
@@ -567,7 +577,8 @@ impl Web {
 
     /// Stores another name of an interface, or a factory function.
     fn resolve_alias(&self, global: Obj, scope: &Scope, name: &[u8], key: Key) {
-        const ALIASES: [(&str, Interface); 8] = [
+        const ALIASES: [(&str, Interface); 9] = [
+            ("HTMLDocument", Interface::named("Document")),
             ("SVGPoint", Interface::named("DOMPoint")),
             ("SVGRect", Interface::named("DOMRect")),
             ("SVGMatrix", Interface::named("DOMMatrix")),
@@ -687,7 +698,10 @@ impl Web {
                     let attribute = attributes.next()?;
                     attribute.flags().reflects().then_some(reflect::STRINGIFY)
                 });
-                let Some(main) = main else { return };
+                let is_moved = interface == crate::origin::LOCATION && !is_location(target);
+                let Some(main) = main.filter(|_| !is_moved) else {
+                    return;
+                };
                 let host = (main, pack(interface, member));
                 let method = self.new_host_native(key, 0, call_stringifier, Vec::new(), host);
                 self.put(target, key, method.into(), Attributes::ALL);
@@ -701,7 +715,8 @@ impl Web {
                     self.new_host_native(name, length, native, Vec::new(), host)
                         .into()
                 };
-                let is_static = member.kind() == MemberKind::StaticGetter;
+                let is_static =
+                    member.kind() == MemberKind::StaticGetter || interface.is_namespace();
                 let native = if is_static { call_static } else { call_getter };
                 let getter = make("get", 0, get, native);
                 let setter = match set {
@@ -1013,7 +1028,7 @@ fn call_static(vm: &Vm, args: &Args) -> Result {
     let (address, packed) = args.host();
     let (interface, member) = unpack(packed);
     let class = web.class_of_interface(interface);
-    if member.kind() == MemberKind::StaticGetter {
+    if matches!(member.kind(), MemberKind::StaticGetter | MemberKind::Getter) {
         return unsafe { run(address, web, class, &[]) };
     }
     let list = web.convert_arguments(member.signature(), args.list);

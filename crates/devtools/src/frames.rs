@@ -362,7 +362,7 @@ fn visit_entry(agent: &Agent, session: &Session, params: &Json) -> Answer {
     }
     let by = wanted as i32 - i32::try_from(at).unwrap_or(0);
     agent.is_going.set(true);
-    agent.web().traverse(window, by);
+    agent.web().traverse(window, by, None);
     agent.is_going.set(false);
     Ok(nothing())
 }

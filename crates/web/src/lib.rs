@@ -18,6 +18,7 @@ pub mod clone;
 mod codecs;
 pub mod coding;
 pub mod collection;
+mod confines;
 pub mod console;
 pub mod control;
 pub mod convert;
@@ -26,6 +27,7 @@ pub mod csp;
 pub mod cssom;
 pub mod custom;
 pub mod database;
+pub mod details;
 pub mod device;
 pub mod devices;
 pub mod dialog;
@@ -41,13 +43,16 @@ pub mod exotic;
 pub mod fetch_later;
 pub mod fetching;
 pub mod files;
+pub mod flowing;
 pub mod fonts;
 pub mod form;
 pub mod formdata;
 pub mod frame;
+pub mod front;
 pub mod geometry;
 pub mod grants;
 pub mod hints;
+pub mod holding;
 pub mod html;
 pub mod http;
 pub mod identity;
@@ -84,6 +89,7 @@ pub mod range;
 pub mod reflect;
 pub mod refresh;
 pub mod resource;
+pub mod sanitizer;
 pub mod scene;
 pub mod script;
 pub mod select;
@@ -95,6 +101,7 @@ pub mod shared;
 pub mod sheets;
 pub mod shot;
 pub mod sight;
+pub mod skipping;
 pub mod snap;
 pub mod state;
 pub mod storage;
@@ -184,6 +191,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     eventsource::CLASSES,
     shadow::CLASSES,
     markup::CLASSES,
+    sanitizer::CLASSES,
     cssom::CLASSES,
     custom::CLASSES,
     observer::CLASSES,

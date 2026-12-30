@@ -443,6 +443,19 @@ pub struct Handler {
     pub register: u16,
 }
 
+/// What a host knows of a script, which holds for the modules it asks for too.
+#[derive(Clone, Debug, Default)]
+pub struct Mark {
+    /// The nonce policies know it by.
+    pub nonce: String,
+    /// How much servers are told about it, or nothing if the page decides.
+    pub policy: String,
+    /// Whether cookies go to other origins.
+    pub sends_all: bool,
+    /// The address that relative names start from, if not that of the script.
+    pub base: Option<String>,
+}
+
 /// The source of functions and what they have in common.
 pub struct Script {
     /// The source as WTF-8.
@@ -459,7 +472,7 @@ pub struct Script {
     /// when needed.
     pub asks_arguments: OnceCell<bool>,
     /// What the host wants to know when it asks for modules.
-    pub mark: String,
+    pub mark: Rc<Mark>,
     /// A number different from that of all other scripts.
     pub id: u32,
 }

@@ -405,6 +405,15 @@ fn request_storage_access(web: &Web, this: Obj, _: &[Value]) -> Result {
 }
 
 impl Web {
+    /// Notes that an element is shown in front of the page and of all that is
+    /// there already.
+    pub fn put_in_front(&self, node: NodeRef) {
+        let number = crate::motion::Motion::next_number();
+        self.info(node)
+            .front
+            .set(u32::try_from(number).unwrap_or(u32::MAX));
+    }
+
     /// Returns the element of a document that fills the screen.
     pub fn fullscreen_in(&self, document: NodeRef) -> Option<NodeRef> {
         let shown = crate::document::info(document)?.fullscreen.get();
@@ -446,6 +455,9 @@ impl Web {
         };
         let before = info.fullscreen.get();
         info.fullscreen.set(node);
+        if let Some(node) = node {
+            self.put_in_front(node);
+        }
         document.touch();
         if let Some(changed) = node.or(before) {
             event::fire_at(self, changed, "fullscreenchange", event::flag::BUBBLES);

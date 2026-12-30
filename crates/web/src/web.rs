@@ -298,6 +298,8 @@ pub struct Roots {
     pub sources: RefCell<Vec<Obj>>,
     /// Modules by window, kind and address.
     pub modules: RefCell<FastMap<(usize, String, String), Gc<Module>>>,
+    /// The errors of modules that cannot be read, by the same.
+    pub broken_modules: RefCell<FastMap<(usize, String, String), Value>>,
     /// Open ports and channels by number.
     pub ports: RefCell<FastMap<u32, Obj>>,
     /// Workers by number.
@@ -363,6 +365,9 @@ unsafe impl Trace for Roots {
         for module in self.modules.borrow().values() {
             module.trace(marker);
         }
+        for error in self.broken_modules.borrow().values() {
+            error.trace(marker);
+        }
         self.others.borrow().trace(marker);
         for worker in self.workers.borrow().values() {
             worker.trace(marker);
@@ -406,10 +411,17 @@ pub struct Web {
     /// Whether nobody will see the page, so that style sheets need not move
     /// anything and fonts do not matter.
     pub is_unseen: Cell<bool>,
+    /// Whether nothing is skipped for being far from the view, as more than that
+    /// is drawn.
+    pub shows_all: crate::info::Noted<bool>,
     /// Whether programs want to be told about animations of style sheets.
     pub hears_motion: Cell<bool>,
     /// Whether there was a shadow root.
     pub has_shadows: Cell<bool>,
+    /// Whether there was a place for copies of the chosen option of a list.
+    pub has_chosen_copies: Cell<bool>,
+    /// Whether the parser gave a form a control that is not inside of it.
+    pub has_parsed_owners: Cell<bool>,
     /// The number of the next listener.
     pub next_number: Cell<u32>,
     /// The number of the next request.
@@ -496,8 +508,11 @@ impl Web {
             is_watched: Cell::new(false),
             notifies: Cell::new(false),
             is_unseen: Cell::new(false),
+            shows_all: crate::info::Noted::new(false),
             hears_motion: Cell::new(false),
             has_shadows: Cell::new(false),
+            has_chosen_copies: Cell::new(false),
+            has_parsed_owners: Cell::new(false),
             next_number: Cell::new(1),
             next_ticket: Cell::new(1),
             running_timer: Cell::new(0),

@@ -4,6 +4,7 @@
 use crate::bind::{Class, both};
 use crate::event::{self, flag};
 use crate::form::{attribute, control_type, owner_of};
+use crate::front::{self, Hiding};
 use crate::idl::Interface;
 use crate::web::Web;
 use dom::{Atom, Namespace, NodeRef, name};
@@ -113,9 +114,7 @@ fn command(web: &Web, button: NodeRef, target: NodeRef) {
         return;
     }
     let supports = match command.as_str() {
-        "toggle-popover" | "show-popover" | "hide-popover" => {
-            crate::html::popover_kind(target).is_some()
-        }
+        "toggle-popover" | "show-popover" | "hide-popover" => front::popover_kind(target).is_some(),
         "close" | "request-close" | "show-modal" => target.is_html(name::dialog),
         _ => true,
     };
@@ -137,15 +136,19 @@ fn command(web: &Web, button: NodeRef, target: NodeRef) {
     if !is_fine || !crate::node::is_connected(target) {
         return;
     }
-    if crate::html::popover_kind(target).is_some() {
+    if front::popover_kind(target).is_some() {
         let is_open = web.info(target).is_popover_open.get();
         match command.as_str() {
             "toggle-popover" | "hide-popover" if is_open => {
-                let _ = crate::html::hide_popover(web, target, true);
+                let how = Hiding {
+                    source: Some(button),
+                    ..Hiding::ASKED
+                };
+                front::conceal(web, target, how);
                 return;
             }
             "toggle-popover" | "show-popover" if !is_open => {
-                if crate::html::show_popover(web, target, Some(button)).is_err() {
+                if front::show_popover(web, target, Some(button)).is_err() {
                     web.take_exception();
                 }
                 return;
@@ -159,10 +162,10 @@ fn command(web: &Web, button: NodeRef, target: NodeRef) {
     let value = attribute(button, name::value);
     let is_open = attribute(target, name::open).is_some();
     match command.as_str() {
-        "close" if is_open => crate::html::close_dialog(web, target, value),
-        "request-close" if is_open => crate::html::request_close(web, target, value),
+        "close" if is_open => front::close_dialog(web, target, value, Some(button)),
+        "request-close" if is_open => front::request_close(web, target, value, Some(button)),
         "show-modal" if !is_open && !web.info(target).is_popover_open.get() => {
-            if crate::html::show_dialog(web, target, true).is_err() {
+            if front::show_dialog(web, target, true, Some(button)).is_err() {
                 web.take_exception();
             }
         }
@@ -170,12 +173,23 @@ fn command(web: &Web, button: NodeRef, target: NodeRef) {
     }
 }
 
+/// Returns the popover that a button opens and closes, if a node is one.
+pub fn popover_of(web: &Web, node: NodeRef) -> Option<NodeRef> {
+    let is_button = node.is_html(name::button) || node.is_html(name::input);
+    if !is_button {
+        return None;
+    }
+    let command = target_of(web, node, Atom::new("commandfor"))
+        .filter(|_| command_of(node).ends_with("-popover"));
+    command.or_else(|| target_of(web, node, name::popovertarget))
+}
+
 /// Shows or hides the popover a button names with `popovertarget`.
 fn toggle(web: &Web, button: NodeRef, clicked: Option<NodeRef>) {
     let Some(popover) = target_of(web, button, name::popovertarget) else {
         return;
     };
-    if crate::html::popover_kind(popover).is_none() {
+    if front::popover_kind(popover).is_none() {
         return;
     }
     let is_submit = matches!(control_type(button).as_str(), "submit" | "image");
@@ -193,10 +207,14 @@ fn toggle(web: &Web, button: NodeRef, clicked: Option<NodeRef>) {
         .to_ascii_lowercase();
     let is_open = web.info(popover).is_popover_open.get();
     if is_open && action != "show" {
-        let _ = crate::html::hide_popover(web, popover, true);
+        let how = Hiding {
+            source: Some(button),
+            ..Hiding::ASKED
+        };
+        front::conceal(web, popover, how);
     } else if !is_open
         && action != "hide"
-        && crate::html::show_popover(web, popover, Some(button)).is_err()
+        && front::show_popover(web, popover, Some(button)).is_err()
     {
         web.take_exception();
     }
@@ -239,18 +257,3 @@ pub const CLASSES: &[Class] = &[
         )],
     ),
 ];
-
-/// Forgets that an element is shown above the page, as it leaves its document.
-pub fn hide_removed(node: NodeRef) {
-    let Some(info) = crate::info::info(node) else {
-        return;
-    };
-    if info.is_popover_open.get() {
-        info.is_popover_open.set(false);
-        node.touch();
-    }
-    if info.is_modal.get() {
-        info.is_modal.set(false);
-        node.touch();
-    }
-}

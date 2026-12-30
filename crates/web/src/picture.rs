@@ -650,6 +650,42 @@ pub fn is_holder(node: NodeRef) -> bool {
     node.is_html(name::object) || node.is_html(name::embed)
 }
 
+/// Reports whether an address leads to a document that needs no server.
+fn is_document_at_hand(url: &Url) -> bool {
+    let path = url.path();
+    let kind = path.split([',', ';']).next().unwrap_or_default();
+    url.scheme() == "about" || url.scheme() == "data" && is_document_type(kind.trim())
+}
+
+/// Reports whether an element is in an object that shows something else than
+/// what is in it, or may do so once it is loaded.
+fn is_in_object(node: NodeRef) -> bool {
+    let shows = |own: NodeRef| {
+        let has_window = crate::info::info(own).is_some_and(|info| info.window.get().is_some());
+        has_window
+            || with_picture(own, |shown| shown.is_pending || shown.loaded.is_some())
+                .unwrap_or_default()
+    };
+    let around = std::iter::successors(node.parent(), |at| at.parent());
+    around.filter(|at| at.is_html(name::object)).any(shows)
+}
+
+/// Returns the document of the drawing an object shows, if it does.
+pub fn drawing_of(node: NodeRef) -> Option<NodeRef> {
+    if !is_holder(node) {
+        return None;
+    }
+    with_picture(node, |shown| shown.loaded.as_ref()?.vector).flatten()
+}
+
+/// Reports whether something of a type is shown as a document of its own.
+fn is_document_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        "text/html" | "text/plain" | "text/xml" | "application/xml" | "application/xhtml+xml"
+    )
+}
+
 /// Reports whether an element is a button with a picture.
 fn is_image_button(node: NodeRef) -> bool {
     node.is_html(name::input) && crate::form::control_type(node) == "image"
@@ -859,6 +895,9 @@ impl Web {
         if is_holder(node) && (is_other || !crate::node::is_connected(node)) {
             return;
         }
+        if is_holder(node) && is_in_object(node) {
+            return;
+        }
         if is_holder(node) && !self.is_rendered(node) {
             return self.follow_look(node);
         }
@@ -953,6 +992,10 @@ impl Web {
             shown.is_pending = false;
         });
         self.picture_changed(node);
+        if is_holder(node) {
+            let inner: Vec<NodeRef> = node.descendants().filter(|it| is_holder(*it)).collect();
+            inner.into_iter().for_each(|it| self.update_picture(it));
+        }
         self.settle_waits(node, false);
         if tells {
             self.tell_picture(node, node.owner(), "error");
@@ -998,6 +1041,18 @@ impl Web {
         let Some(url) = found else {
             return self.fail_picture(node, Progress::Broken, text, true);
         };
+        if is_holder(node) && url.scheme() == "javascript" {
+            let tells = node.is_html(name::object);
+            return self.fail_picture(node, Progress::Broken, text, tells);
+        }
+        if is_holder(node) && is_document_at_hand(&url) {
+            self.with_shown(node, |shown| {
+                shown.loaded = None;
+                shown.is_pending = false;
+            });
+            self.release_picture(node, document);
+            return self.load_frame(node);
+        }
         let (destination, maker) = match () {
             () if node.is_html(name::object) => ("object", "object"),
             () if node.is_html(name::embed) => ("embed", "embed"),
@@ -1032,6 +1087,11 @@ impl Web {
             let document: NodeRef = unsafe { Gc::from_ptr(held[1].as_ptr().cast()) };
             let source: NodeRef = unsafe { Gc::from_ptr(held[2].as_ptr().cast()) };
             let is_there = outcome.as_ref().is_ok_and(|response| response.is_ok());
+            let is_document = is_holder(node)
+                && outcome.as_ref().is_ok_and(|response| {
+                    let kind = response.mime().map(|mime| mime.essence);
+                    response.is_ok() && kind.is_some_and(|kind| is_document_type(&kind))
+                });
             let loaded = web.read_picture(outcome);
             let loaded = loaded.filter(|_| is_there || !is_holder(node));
             if let Some(vector) = loaded.as_ref().and_then(|own| own.vector)
@@ -1046,6 +1106,18 @@ impl Web {
             });
             if web.info(node).ticket.get() != ticket {
                 return;
+            }
+            if is_document {
+                web.with_shown(node, |shown| {
+                    shown.loaded = None;
+                    shown.is_pending = false;
+                });
+                web.picture_changed(node);
+                web.release_picture(node, document);
+                return web.load_frame(node);
+            }
+            if is_holder(node) {
+                web.unload_frame(node);
             }
             let Some(loaded) = loaded else {
                 let tells = !is_holder(node) || node.is_html(name::object) && !is_there;
@@ -1083,7 +1155,8 @@ impl Web {
         if !info.album.wants(address) {
             return None;
         }
-        let url = Url::parse(address, None)?;
+        let (name, asks) = css::asks::Asks::of(address);
+        let url = Url::parse(name, None)?;
         let is_picture = info.global.get().is_none() && info.url.borrow().scheme() == "about";
         if is_picture && url.scheme() != "data" {
             return None;
@@ -1091,27 +1164,35 @@ impl Web {
         self.hold_load(document);
         info.album.waiting.set(info.album.waiting.get() + 1);
         let key = address.to_owned();
-        let sheet = self.sheet_naming(document, address);
-        let mut request = self.request(document, url, "image");
+        let sheet = self.sheet_naming(document, name);
+        let mut request = self.request(document, url, "image").asking(&asks);
         request.initiator = maker.unwrap_or_else(|| match &sheet {
             Some(sheet) => sheet.maker(),
-            None if self.is_behind_body(document, address) => "body",
+            None if self.is_behind_body(document, name) => "body",
             None => "css",
         });
         request.sheet = sheet.map(|sheet| sheet.source.borrow().base.clone());
+        self.refer_to_sheet(&mut request, document);
         self.guard(&mut request, document, None);
         self.fetch(
             request,
             vec![document.erase()],
             move |web, held, outcome| {
                 let document: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
-                let loaded = web.read_picture(outcome);
+                let is_intact = outcome
+                    .as_ref()
+                    .is_ok_and(|response| crate::integrity::fits(&asks, response));
+                let loaded = if is_intact {
+                    web.read_picture(outcome)
+                } else {
+                    None
+                };
                 if let Some(info) = crate::document::info(document) {
                     info.album.waiting.set(info.album.waiting.get() - 1);
                     if let Some(loaded) = loaded {
                         let loaded = info.album.add(key, loaded);
                         web.let_move(&loaded);
-                        document.touch();
+                        document.touch_shown();
                     }
                 }
                 web.release_load(document);
@@ -1130,7 +1211,7 @@ impl Web {
 
     /// Notes that an element has to be drawn anew.
     fn picture_changed(&self, node: NodeRef) {
-        node.touch();
+        node.touch_shown();
     }
 
     /// Lets the picture an element got begin anew, together with all others

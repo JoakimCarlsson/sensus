@@ -461,7 +461,7 @@ pub struct Vm {
     /// span of local time that was used last.
     pub(crate) zone_span: Cell<(i64, i64, f64)>,
     /// What scripts that are read now carry for the host.
-    pub(crate) mark: RefCell<String>,
+    pub(crate) mark: RefCell<Rc<crate::code::Mark>>,
     /// The name of the local time last written, with the seconds it holds for.
     pub(crate) zone_name: RefCell<(i64, i64, String)>,
     /// The state of the random numbers.

@@ -372,6 +372,33 @@ pub fn input_value(node: NodeRef) -> String {
     }
 }
 
+/// Follows a change of the type of an `input`, which had the given one before.
+pub fn follow_type(web: &Web, node: NodeRef, old: Option<&str>) {
+    let (kind, old) = (
+        control_type(node),
+        crate::form::input_type(old.map(str::to_ascii_lowercase)),
+    );
+    let Some(own) = info(node).filter(|_| kind != old) else {
+        return;
+    };
+    let known = own.value.borrow_mut().take();
+    if old == "file" {
+        own.files.set(None);
+    }
+    if !has_own_value(&old) || kind == "file" {
+        own.is_edited.set(false);
+        own.selected.set(Selected::default());
+        return;
+    }
+    let Some(known) = known else { return };
+    let value = sanitize(node, &old, &known);
+    if has_own_value(&kind) {
+        *own.value.borrow_mut() = Some(sanitize(node, &kind, &value));
+    } else if !value.is_empty() {
+        web.set_attribute(node, name::value, &value);
+    }
+}
+
 /// Returns how far a slider is, between 0 and 1.
 pub fn share_of(node: NodeRef) -> f64 {
     let (min, max) = range(node, "range");
@@ -542,7 +569,11 @@ fn problems(node: NodeRef) -> u16 {
     if attribute(node, name::required).is_some() {
         let is_missing = match kind.as_str() {
             "checkbox" => !is_checked(node),
-            "radio" => !is_checked(node) && crate::form::checked_in_group(node).is_none(),
+            "radio" => {
+                attribute(node, name::name).is_some_and(|name| !name.is_empty())
+                    && !is_checked(node)
+                    && crate::form::checked_in_group(node).is_none()
+            }
             "hidden" | "range" | "color" | "submit" | "image" | "reset" | "button" => false,
             "file" => value.is_empty(),
             _ if node.is_html(name::select) => is_placeholder_chosen(node),
@@ -636,7 +667,10 @@ fn is_placeholder_chosen(select: NodeRef) -> bool {
     is_plain
         && chosen.iter().all(|option| {
             Some(**option) == options.first().copied()
-                && option.parent() == Some(select)
+                && option
+                    .ancestors()
+                    .take_while(|node| *node != select)
+                    .all(|node| !node.is_html(name::optgroup))
                 && value_of(**option).is_empty()
         })
 }
@@ -657,6 +691,21 @@ pub fn is_valid(node: NodeRef) -> Option<bool> {
         );
     }
     is_checked_at_all(node).then(|| problems(node) == 0)
+}
+
+/// Reports whether the value of a control is within its limits, if it has any.
+/// A control without a value is.
+pub fn is_in_range(node: NodeRef) -> Option<bool> {
+    let kind = control_type(node);
+    if !node.is_html(name::input) || !has_number(&kind) || !is_checked_at_all(node) {
+        return None;
+    }
+    if to_number(&kind, &input_value(node)).is_none() {
+        return Some(true);
+    }
+    let (min, max) = range(node, &kind);
+    let is_out = problems(node) & (wrong::UNDER | wrong::OVER) != 0;
+    (min.is_some() || max.is_some()).then_some(!is_out)
 }
 
 /// Returns the value of a control whose direction follows from what is written
@@ -694,6 +743,26 @@ pub fn check_form(web: &Web, form: NodeRef) -> bool {
     let mut is_fine = true;
     for node in controls.iter() {
         is_fine &= check(web, *node);
+    }
+    is_fine
+}
+
+/// Checks the controls of a form that is to be sent and brings the user to the
+/// first one that is wrong, unless a listener takes care of it.
+pub fn ask_form(web: &Web, form: NodeRef) -> bool {
+    let controls = web.hold(crate::form::controls(form));
+    let mut first = None;
+    let mut is_fine = true;
+    for node in controls.iter().copied() {
+        if is_checked_at_all(node) && problems(node) != 0 {
+            is_fine = false;
+            if event::fire_at(web, node, "invalid", flag::CANCELABLE) {
+                first = first.or(Some(node));
+            }
+        }
+    }
+    if let Some(first) = first.filter(|first| crate::node::is_connected(*first)) {
+        web.focus(first);
     }
     is_fine
 }
@@ -904,7 +973,8 @@ fn step_by(web: &Web, this: Obj, count: f64) -> Result {
     if matches!((min, max), (Some(min), Some(max)) if min > max) || count == 0.0 {
         return Ok(Value::UNDEFINED);
     }
-    let before = to_number(&kind, &value_of(node)).unwrap_or(0.0);
+    let known = to_number(&kind, &value_of(node));
+    let before = known.unwrap_or(0.0);
     let mut number = before;
     if is_off_step(number, step, base) {
         let place = (number - base) / step;
@@ -927,7 +997,8 @@ fn step_by(web: &Web, this: Obj, count: f64) -> Result {
     {
         number = base + ((max - base) / step).floor() * step;
     }
-    if (count > 0.0 && number < before) || (count < 0.0 && number > before) {
+    let is_back = (count > 0.0 && number < before) || (count < 0.0 && number > before);
+    if known.is_some() && is_back {
         return Ok(Value::UNDEFINED);
     }
     let digits = |text: &str| text.split_once('.').map_or(0, |(_, part)| part.len());

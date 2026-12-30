@@ -327,9 +327,8 @@ pub const CLASSES: &[Class] = &[
                     let root = web.node(this);
                     let host = root.as_shadow().expect("the interface was checked").host;
                     let sink = "ShadowRoot innerHTML";
-                    let markup =
-                        web.compliant_for(root, args[0], crate::trusted::Trust::Html, sink)?;
-                    let fragment = web.parse_fragment_in(host, root, &markup)?;
+                    let (markup, wish) = web.compliant_old_markup(root, args[0], sink, false)?;
+                    let fragment = web.parse_fragment_in(host, root, &markup, &wish)?;
                     web.replace_all(root, Some(fragment));
                     Ok(Value::UNDEFINED)
                 },

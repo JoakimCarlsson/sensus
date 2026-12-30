@@ -17,11 +17,56 @@ pub struct Before {
     other: Option<NodeRef>,
 }
 
+/// Reports whether something inside a label is or is in an element that does
+/// something by itself when it is clicked.
+fn is_in_interactive(label: NodeRef, target: NodeRef) -> bool {
+    let mut inside = std::iter::once(target)
+        .chain(target.ancestors())
+        .take_while(|node| *node != label);
+    inside.any(|node| {
+        let Some(element) = node.as_element() else {
+            return false;
+        };
+        element.namespace == dom::Namespace::Html
+            && match element.local {
+                name::a => element.has_attribute(name::href),
+                name::audio | name::video => element.has_attribute(name::controls),
+                name::img | name::object => element.has_attribute(name::usemap),
+                name::input => control_type(node) != "hidden",
+                name::button
+                | name::details
+                | name::embed
+                | name::iframe
+                | name::label
+                | name::select
+                | name::textarea => true,
+                _ => false,
+            }
+    })
+}
+
+/// Returns the address a link leads to, if an element is one.
+pub fn address_of(node: NodeRef) -> Option<String> {
+    let element = node.as_element()?;
+    let own = || element.attribute(name::href);
+    let address = match element.namespace {
+        dom::Namespace::Html if matches!(element.local, name::a | name::area) => own(),
+        dom::Namespace::Svg if element.local == name::a => {
+            own().or_else(|| element.attribute_ns(dom::Namespace::XLink, name::href))
+        }
+        _ => None,
+    };
+    address.map(|address| address.to_string())
+}
+
 /// Reports whether a click on an element does something.
 pub fn has_behavior(node: NodeRef) -> bool {
     let Some(element) = node.as_element() else {
         return false;
     };
+    if element.namespace == dom::Namespace::Svg {
+        return address_of(node).is_some();
+    }
     if element.namespace != dom::Namespace::Html {
         return false;
     }
@@ -86,8 +131,8 @@ pub fn undo(web: &Web, node: NodeRef, before: Before) {
     }
 }
 
-/// Does what a click on an element is for.
-pub fn run(web: &Web, node: NodeRef, object: Obj) {
+/// Does what a click on an element is for, given what [`before`] found.
+pub fn run(web: &Web, node: NodeRef, object: Obj, before: Before) {
     let data: &EventData = event::event(&object);
     let Some(element) = node.as_element() else {
         return;
@@ -115,7 +160,9 @@ pub fn run(web: &Web, node: NodeRef, object: Obj) {
             let target = data.target.get().and_then(event::Target::node);
             let control = form::labeled(node);
             if let Some(control) = control
-                && target.is_none_or(|target| !control.contains(target))
+                && target.is_none_or(|target| {
+                    !control.contains(target) && !is_in_interactive(node, target)
+                })
                 && !css::is_disabled(control)
             {
                 click(web, control);
@@ -123,7 +170,9 @@ pub fn run(web: &Web, node: NodeRef, object: Obj) {
         }
         name::input | name::button if !css::is_disabled(node) => {
             let clicked = data.target.get().and_then(event::Target::node);
-            run_control(web, node, clicked);
+            if control_type(node) != "radio" || !before.checked {
+                run_control(web, node, clicked);
+            }
         }
         _ => {}
     }

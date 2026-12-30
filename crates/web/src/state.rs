@@ -40,7 +40,11 @@ impl Environment for Live<'_> {
     }
 
     fn state(&self, node: NodeRef, state: State) -> Option<bool> {
-        if self.web.is_browsers_part(node) {
+        let is_of_part = matches!(
+            state.name(),
+            "focus" | "focus-visible" | "active" | "past" | "future"
+        );
+        if is_of_part && self.web.is_browsers_part(node) {
             match state.name() {
                 "focus" => return Some(self.web.is_focused_part(node)),
                 "focus-visible" => {
@@ -61,10 +65,30 @@ impl Environment for Live<'_> {
                 (is_box && info(node).is_some()).then(|| crate::form::is_checked(node))
             }
             "indeterminate" if node.is_html(name::input) => {
-                let known = info(node).is_some_and(|info| info.indeterminate.get());
-                known.then_some(true)
+                Some(match crate::form::control_type(node).as_str() {
+                    "checkbox" => info(node).is_some_and(|info| info.indeterminate.get()),
+                    "radio" => {
+                        !crate::form::is_checked(node)
+                            && crate::form::checked_in_group(node).is_none()
+                    }
+                    _ => false,
+                })
             }
-            "focus" => Some(self.focused(node) == Some(node)),
+            "default" if node.is_html(name::button) || node.is_html(name::input) => {
+                let kind = crate::form::control_type(node);
+                matches!(kind.as_str(), "submit" | "image").then(|| {
+                    let form = crate::form::owner_of(node);
+                    form.and_then(crate::form::default_button) == Some(node)
+                })
+            }
+            "read-write" | "read-only" => {
+                let is_field = node.is_html(name::input) || node.is_html(name::textarea);
+                let is_on = crate::document::info(node.owner())?.is_editable.get();
+                (is_on && !is_field).then_some(state.name() == "read-write")
+            }
+            "in-range" => Some(crate::control::is_in_range(node) == Some(true)),
+            "out-of-range" => Some(crate::control::is_in_range(node) == Some(false)),
+            "focus" => Some(self.focused(node) == Some(node) && !self.has_focus_inside(node)),
             "focus-visible" => {
                 let is_seen = !self.web.roots.hand.by_mouse.get() || crate::editing::is_field(node);
                 Some(is_seen && self.focused(node) == Some(node))
@@ -93,6 +117,10 @@ impl Environment for Live<'_> {
             }
             _ => None,
         }
+    }
+
+    fn directed_value(&self, node: NodeRef) -> Option<String> {
+        crate::control::directed_value(node)
     }
 
     fn address(&self, node: NodeRef, text: &str) -> String {
@@ -167,6 +195,15 @@ impl<'w> Live<'w> {
         looks.asks.set(true);
         let seen = looks.seen.borrow().get(&node).copied();
         seen
+    }
+
+    /// Reports whether something in the page of a frame has the focus.
+    fn has_focus_inside(&self, frame: NodeRef) -> bool {
+        let inner = info(frame).and_then(|info| info.window.get());
+        let scope = inner.and_then(|inner| self.web.scope_of(inner));
+        scope
+            .and_then(|scope| crate::document::info(scope.document()))
+            .is_some_and(|inner| inner.focused.get().is_some())
     }
 
     /// Returns the focused element of a node's document.
