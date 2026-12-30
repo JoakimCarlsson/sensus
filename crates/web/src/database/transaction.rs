@@ -10,7 +10,6 @@ use crate::error::new_exception;
 use crate::event::{self, flag};
 use crate::idl::Interface;
 use crate::object::data;
-use crate::shared::lock;
 use crate::web::Web;
 use gc::{Gc, Marker, Trace};
 use js::object::Obj;
@@ -217,7 +216,11 @@ pub fn new_transaction(
 ) -> Obj {
     let own = database(&owner);
     let ids = scope.iter().map(|(_, id)| *id).collect();
-    let id = lock(&own.link.base).begin(own.link.address.clone(), mode, ids);
+    let id = own
+        .link
+        .base
+        .lock()
+        .begin(own.link.address.clone(), mode, ids);
     let made = TransactionData {
         database: owner,
         id,
@@ -293,7 +296,7 @@ pub fn advance(web: &Web, object: Obj) {
         return;
     }
     if !own.is_started.get() {
-        let can_run = lock(&database(&own.database).link.base).can_run(own.id);
+        let can_run = database(&own.database).link.base.lock().can_run(own.id);
         if !can_run {
             return;
         }
@@ -412,14 +415,14 @@ fn run(web: &Web, object: Obj, work: Work) -> Result {
             mut keys,
             may_replace,
         } => {
-            let next = lock(base).store(store).and_then(|own| own.next);
+            let next = base.lock().store(store).and_then(|own| own.next);
             let key = match key {
                 Some(key) => {
-                    lock(base).skip_keys(own.id, store, &key);
+                    base.lock().skip_keys(own.id, store, &key);
                     key
                 }
                 None => {
-                    let made = lock(base).make_key(own.id, store);
+                    let made = base.lock().make_key(own.id, store);
                     made.ok_or_else(|| broken(web, "The key generator has no keys left."))?
                 }
             };
@@ -427,14 +430,14 @@ fn run(web: &Web, object: Obj, work: Work) -> Result {
                 let (copy, _) = value.unpack(web)?;
                 key::store(web, copy, &inside, &key)?;
                 value = Arc::new(Message::pack(web, copy, &[])?);
-                let indexes = store::indexes_of(&lock(base), store);
+                let indexes = store::indexes_of(&base.lock(), store);
                 keys = index_keys(web, copy, &indexes)?;
             }
             let shown = key.show(web)?;
             let record = Record { value, keys };
-            let done = lock(base).put(own.id, store, key, record, may_replace);
+            let done = base.lock().put(own.id, store, key, record, may_replace);
             if let Err(why) = done {
-                lock(base).reset_keys(store, next);
+                base.lock().reset_keys(store, next);
                 return Err(broken(web, why));
             }
             Ok(shown)
@@ -447,7 +450,7 @@ fn run(web: &Web, object: Obj, work: Work) -> Result {
             what,
             is_list,
         } => {
-            let found = find(&lock(base), place, &range, direction, (most, what));
+            let found = find(&base.lock(), place, &range, direction, (most, what));
             if !is_list {
                 return match found.into_iter().next() {
                     Some(found) => show(web, found, what),
@@ -462,21 +465,21 @@ fn run(web: &Web, object: Obj, work: Work) -> Result {
             Ok(list.into())
         }
         Work::Count(place, range) => {
-            let count = lock(base).count(place, &range);
+            let count = base.lock().count(place, &range);
             Ok(Value::number(count as f64))
         }
         Work::Delete(store, range) => {
-            lock(base).delete(own.id, store, &range);
+            base.lock().delete(own.id, store, &range);
             Ok(Value::UNDEFINED)
         }
         Work::Clear(store) => {
-            lock(base).clear(own.id, store);
+            base.lock().clear(own.id, store);
             Ok(Value::UNDEFINED)
         }
         Work::Step(cursor) => store::step(web, base, cursor),
         Work::Fill(store, index) => {
             let (records, wanted) = {
-                let base = lock(base);
+                let base = base.lock();
                 let own = base.store(store).and_then(|own| own.index(index));
                 let wanted = own.map(|own| (index, own.path.clone(), own.is_multi));
                 (base.records(store), Vec::from_iter(wanted))
@@ -487,7 +490,7 @@ fn run(web: &Web, object: Obj, work: Work) -> Result {
                 let found = index_keys(web, value, &wanted)?;
                 keys.push((key, found.into_iter().map(|(_, key)| key).collect()));
             }
-            if lock(base).fill_index(store, index, keys) {
+            if base.lock().fill_index(store, index, keys) {
                 return Ok(Value::UNDEFINED);
             }
             let message = "Unable to add key to index: at least one key does not satisfy the uniqueness requirements.";
@@ -533,7 +536,7 @@ fn commit(web: &Web, object: Obj) {
     let own = transaction(&object);
     own.state.set(State::Committing);
     own.is_busy.set(true);
-    lock(&database(&own.database).link.base).end(own.id, true);
+    database(&own.database).link.base.lock().end(own.id, true);
     later(web, own.database, object, |web, object| {
         let own = transaction(&object);
         own.state.set(State::Finished);
@@ -565,7 +568,7 @@ pub fn abort(web: &Web, object: Obj, error: Value) {
     }
     own.error.set(error);
     let owner = database(&own.database);
-    lock(&owner.link.base).end(own.id, false);
+    owner.link.base.lock().end(own.id, false);
     if own.opener.is_some() {
         factory::refresh(own.database);
         owner.is_closing.set(true);
@@ -617,7 +620,7 @@ pub fn store_object(web: &Web, object: Obj, id: u32) -> Option<Obj> {
     if let Some((_, store)) = known {
         return Some(store);
     }
-    let made = StoreData::of(&lock(&database(&own.database).link.base), object, id)?;
+    let made = StoreData::of(&database(&own.database).link.base.lock(), object, id)?;
     let made = web.new_platform(Interface::named("IDBObjectStore"), made);
     own.stores.borrow_mut().push((id, made));
     Some(made)

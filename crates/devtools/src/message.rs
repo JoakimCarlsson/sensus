@@ -6,6 +6,28 @@ use std::sync::Arc;
 /// Takes messages for a client.
 pub type Sink = Arc<dyn Fn(String) + Send + Sync>;
 
+/// Leads to a client.
+#[derive(Clone)]
+pub struct Line {
+    /// The number of its connection.
+    pub number: u32,
+    /// Where messages go.
+    pub send: Sink,
+}
+
+impl ipc::Pack for Line {
+    fn pack(&self, out: &mut Vec<u8>) {
+        self.number.pack(out);
+    }
+
+    fn unpack(input: &mut ipc::Input) -> Option<Self> {
+        Some(Line {
+            number: ipc::Pack::unpack(input)?,
+            send: Arc::new(|_| {}),
+        })
+    }
+}
+
 /// Why a command failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure {

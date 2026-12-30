@@ -25,6 +25,7 @@ sensus serve --mcp [--host IP] [--port N] [--max-clients N] [--tools LIST] [--to
 Both: --allow-origin URL (repeat to restrict browser network origins);
   --allow-private-networks for trusted private sites; --search-url HTTPS_PREFIX;
   --window-size WIDTHxHEIGHT (800x600); --download-dir DIR to enable saving downloads.
+  --single-process to run pages in this process instead of one sandboxed one each.
 Without --tools all tools are available. Local files and private networks are off by default.
 ";
 /// The current version.
@@ -760,7 +761,10 @@ struct Options {
 
 /// Reads the options. Returns nothing if they were explained instead.
 fn parse(words: &[String], is_http: bool) -> Result<Option<Options>, String> {
-    let mut policy = Policy::default();
+    let mut policy = Policy {
+        is_apart: true,
+        ..Policy::default()
+    };
     let (mut host, mut port) = (IpAddr::V4(Ipv4Addr::LOCALHOST), 9222);
     let mut clients = 256;
     let mut token = std::env::var("SENSUS_TOKEN").ok().filter(|_| is_http);

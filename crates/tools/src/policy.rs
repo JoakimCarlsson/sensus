@@ -14,6 +14,8 @@ pub struct Policy {
     pub origins: Vec<String>,
     /// Whether pages may ask hosts in private networks.
     pub is_private: bool,
+    /// Whether pages run in processes of their own, which can do little else.
+    pub is_apart: bool,
     /// Where downloads go, if they are kept.
     pub downloads: Option<PathBuf>,
     /// The start of the address of a search.
@@ -31,6 +33,7 @@ impl Default for Policy {
         Policy {
             origins: Vec::new(),
             is_private: false,
+            is_apart: false,
             downloads: None,
             search: "https://duckduckgo.com/?q=".to_owned(),
             size: (800.0, 600.0),
@@ -93,6 +96,8 @@ impl Policy {
     ) -> Result<bool, String> {
         match name {
             "--allow-private-networks" => self.is_private = true,
+            "--isolate" => self.is_apart = true,
+            "--single-process" => self.is_apart = false,
             "--allow-origin" => {
                 if self.origins.len() >= 128 {
                     return Err("at most 128 allowed origins".to_owned());
@@ -184,7 +189,6 @@ impl Engine {
     /// Starts a browser that keeps to a policy.
     pub fn new(policy: Policy) -> Arc<Engine> {
         let major = VERSION.split('.').next().unwrap_or_default();
-        let origins = policy.origins.clone();
         let settings = Settings {
             config: net::Config::default(),
             user_agent: web::hints::user_agent(major),
@@ -194,20 +198,12 @@ impl Engine {
             size: policy.size,
             insecure: false,
             private: policy.is_private,
-            console: Arc::new(|_, _| {}),
-            answer: Some(Arc::new(move |request: &web::fetching::Request| {
-                let is_refused = match request.url.scheme() {
-                    "http" | "https" | "ws" | "wss" => {
-                        !origins.is_empty() && !origins.contains(&request.url.origin())
-                    }
-                    "file" => true,
-                    _ => false,
-                };
-                is_refused.then(|| Err("net::ERR_BLOCKED_BY_CLIENT".to_owned()))
-            })),
+            console: None,
+            answer: None,
+            origins: Some(Arc::new(policy.origins.clone())),
         };
         Arc::new(Engine {
-            browser: Browser::new(settings, None),
+            browser: Browser::new(settings, None, policy.is_apart),
             policy,
         })
     }

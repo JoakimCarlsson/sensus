@@ -1,9 +1,12 @@
 //! Reading pages for the command line.
 
 use crate::arguments::Arguments;
+use crate::worker::{self, Worker};
 use crate::{kept, wrap};
+use ipc::Store;
 use job::{Failure, Job, Output};
 use net::{Client, Config};
+use std::borrow::Cow;
 use std::io::Write;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,7 +23,7 @@ struct Outcome {
     /// Why there is less than there should be.
     failure: Option<Failure>,
     /// What people are told.
-    notes: Vec<&'static str>,
+    notes: Vec<Cow<'static, str>>,
 }
 
 /// Prints a failure and returns its exit code.
@@ -45,22 +48,42 @@ fn read(
             .any(|name| !json.get(name).is_null());
     let work = || {
         let (mut job, how) = Job::parse(output, &json)?;
-        job.is_last = true;
-        let jar = Arc::new(Mutex::new(match &arguments.jar {
+        let number = index as u64 + 1;
+        let before = match &arguments.jar {
             Some(path) => kept::read(path)?,
             None => net::Jar::default(),
-        }));
-        let done = job.run(client, &jar)?;
-        if let Some(path) = &arguments.jar {
-            kept::write(path, &lock(&jar))?;
-        }
-        let notes = done.notes.clone();
-        let bytes = match is_wrapped {
-            true => wrap::envelope(output, done, &how, index as u64 + 1)
-                .to_string()
-                .into_bytes(),
-            false => wrap::plain(output, done).1,
         };
+        let (after, bytes, notes) = if arguments.is_apart {
+            let request = worker::Request {
+                output: output.map(|output| output.name().to_owned()),
+                timeout: job.timeout,
+                is_private: job.private,
+                job: json.clone(),
+                is_wrapped,
+                number,
+                jar: before,
+            };
+            let (after, done) = Worker::start(true)?.run(&request);
+            let answer = done?;
+            let notes = answer.notes.into_iter().map(Cow::Owned).collect();
+            (after.unwrap_or(request.jar), answer.body.0, notes)
+        } else {
+            job.is_last = true;
+            let jar = Arc::new(Store::new(before));
+            let done = job.run(client, &jar)?;
+            let notes = done.notes.iter().map(|note| Cow::Borrowed(*note)).collect();
+            let bytes = match is_wrapped {
+                true => wrap::envelope(output, done, &how, number)
+                    .to_string()
+                    .into_bytes(),
+                false => wrap::plain(output, done).1,
+            };
+            let after = std::mem::take(&mut *jar.lock());
+            (after, bytes, notes)
+        };
+        if let Some(path) = &arguments.jar {
+            kept::write(path, &after)?;
+        }
         Ok((bytes, notes))
     };
     match work() {

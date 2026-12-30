@@ -17,6 +17,7 @@ use crate::streams::readable::{self, Source};
 use crate::web::Web;
 use encoding::Encoding;
 use gc::{AnyGc, Gc, Marker, Trace};
+use ipc::{Input, Pack};
 use js::buffer::{Element, ViewData};
 use js::object::Obj;
 use js::value::{Result, Value};
@@ -1136,6 +1137,45 @@ pub struct Packed {
     body: Option<Arc<Vec<u8>>>,
     /// The response behind it if programs may not look inside.
     hidden: Option<Arc<Mutex<fetching::Response>>>,
+}
+
+/// The types of responses that can be packed.
+const KINDS: [&str; 6] = [
+    "default",
+    "basic",
+    "cors",
+    "opaque",
+    "opaqueredirect",
+    "error",
+];
+
+impl Pack for Packed {
+    fn pack(&self, out: &mut Vec<u8>) {
+        self.kind.to_owned().pack(out);
+        self.url.as_ref().map(Url::to_string).pack(out);
+        self.is_redirected.pack(out);
+        self.status.pack(out);
+        self.status_text.pack(out);
+        self.headers.pack(out);
+        self.body.pack(out);
+        let hidden = self.hidden.as_ref();
+        hidden.map(|own| lock(own).clone()).pack(out);
+    }
+
+    fn unpack(input: &mut Input) -> Option<Self> {
+        let kind = String::unpack(input)?;
+        let url = Option::<String>::unpack(input)?;
+        Some(Packed {
+            kind: KINDS.into_iter().find(|known| *known == kind)?,
+            url: url.and_then(|url| Url::parse(&url, None)),
+            is_redirected: Pack::unpack(input)?,
+            status: Pack::unpack(input)?,
+            status_text: Pack::unpack(input)?,
+            headers: Pack::unpack(input)?,
+            body: Pack::unpack(input)?,
+            hidden: Option::unpack(input)?.map(|own| Arc::new(Mutex::new(own))),
+        })
+    }
 }
 
 impl Packed {

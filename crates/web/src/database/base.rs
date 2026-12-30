@@ -2,16 +2,17 @@
 
 use super::key::{Key, Path, Range, Units};
 use crate::clone::Message;
-use crate::shared::{Mailbox, Note, lock};
+use crate::shared::{Mailbox, Note, find_mailbox, is_live, tell_far};
+use ipc::{Input, Pack, Store as Shelf, pack_enum, pack_struct};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-/// A database engines share.
-pub type Shared = Arc<Mutex<Base>>;
+/// A database engines share, also those of other processes.
+pub type Shared = Arc<Shelf<Base>>;
 
-/// Databases by the origin and their name.
-pub type Bases = BTreeMap<(String, Units), Shared>;
+/// The origins and names of all databases that were ever asked for.
+pub type Names = BTreeSet<(String, Units)>;
 
 /// What an engine is told about a database.
 #[derive(Clone, Copy, Debug)]
@@ -23,24 +24,29 @@ pub enum Nudge {
     Change(u64, Option<u64>),
 }
 
+pack_enum!(Nudge {
+    0 => Go,
+    1 => Change(old, new),
+});
+
 /// Something of an engine that is told about a database.
-#[derive(Clone)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Address {
-    /// The mailbox of the engine.
-    pub mailbox: Arc<Mailbox>,
+    /// The number of the engine among those of all processes.
+    pub engine: u64,
     /// The number there.
     pub number: u32,
 }
 
+pack_struct!(Address { engine, number });
+
 impl Address {
     /// Tells it something.
     pub fn nudge(&self, nudge: Nudge) {
-        self.mailbox.put(Note::Database(self.number, nudge));
-    }
-
-    /// Reports whether both are the same.
-    fn is(&self, other: &Address) -> bool {
-        self.number == other.number && Arc::ptr_eq(&self.mailbox, &other.mailbox)
+        match find_mailbox(self.engine) {
+            Some(mailbox) => mailbox.put(Note::Database(self.number, nudge)),
+            None => tell_far(self, nudge),
+        }
     }
 }
 
@@ -54,6 +60,12 @@ pub enum Mode {
     /// Change everything.
     Upgrade,
 }
+
+pack_enum!(Mode {
+    0 => Read,
+    1 => Write,
+    2 => Upgrade,
+});
 
 /// The order in which records are found.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,6 +89,8 @@ pub struct Record {
     pub keys: Vec<(u32, Key)>,
 }
 
+pack_struct!(Record { value, keys });
+
 /// An index of a store.
 pub struct Index {
     /// Its number.
@@ -97,6 +111,17 @@ pub struct Index {
     entries: BTreeSet<(Key, Key)>,
 }
 
+pack_struct!(Index {
+    id,
+    name,
+    path,
+    is_multi,
+    is_unique,
+    is_ready,
+    is_gone,
+    entries,
+});
+
 /// A store of records.
 pub struct Store {
     /// Its number.
@@ -114,6 +139,16 @@ pub struct Store {
     /// The indexes.
     pub indexes: Vec<Index>,
 }
+
+pack_struct!(Store {
+    id,
+    name,
+    path,
+    next,
+    is_gone,
+    records,
+    indexes,
+});
 
 /// Something a transaction did, as what undoes it.
 enum Undo {
@@ -139,6 +174,19 @@ enum Undo {
     Version(u64),
 }
 
+pack_enum!(Undo {
+    0 => Record(store, key, record),
+    1 => Clear(store, records),
+    2 => Next(store, key),
+    3 => AddStore(store),
+    4 => DropStore(store),
+    5 => NameStore(store, name),
+    6 => AddIndex(store, index),
+    7 => DropIndex(store, index),
+    8 => NameIndex(store, index, name),
+    9 => Version(version),
+});
+
 /// A transaction that is not over.
 struct Entry {
     /// Its number.
@@ -153,6 +201,14 @@ struct Entry {
     undo: Vec<Undo>,
 }
 
+pack_struct!(Entry {
+    id,
+    owner,
+    mode,
+    scope,
+    undo,
+});
+
 /// Somebody who uses the database.
 struct Connection {
     /// Who.
@@ -160,6 +216,8 @@ struct Connection {
     /// Whether it knows that somebody else wants the database.
     has_heard: bool,
 }
+
+pack_struct!(Connection { address, has_heard });
 
 /// Where the records of a store or index are: the numbers of both.
 pub type Place = (u32, Option<u32>);
@@ -184,6 +242,31 @@ pub struct Base {
     waiting: VecDeque<Address>,
     /// The transactions in the order in which they were made.
     entries: Vec<Entry>,
+}
+
+impl Pack for Base {
+    fn pack(&self, out: &mut Vec<u8>) {
+        (self.version, self.before).pack(out);
+        self.stores.pack(out);
+        self.next_id.pack(out);
+        self.connections.pack(out);
+        self.waiting.pack(out);
+        self.entries.pack(out);
+    }
+
+    fn unpack(input: &mut Input) -> Option<Self> {
+        let mut base = Base {
+            version: Pack::unpack(input)?,
+            before: Pack::unpack(input)?,
+            stores: Pack::unpack(input)?,
+            next_id: Pack::unpack(input)?,
+            connections: Pack::unpack(input)?,
+            waiting: Pack::unpack(input)?,
+            entries: Pack::unpack(input)?,
+        };
+        base.purge();
+        Some(base)
+    }
 }
 
 /// The last key a store makes.
@@ -798,13 +881,13 @@ impl Base {
 
     /// Reports whether it is somebody's turn.
     pub fn is_next(&self, address: &Address) -> bool {
-        self.waiting.front().is_some_and(|first| first.is(address))
+        self.waiting.front() == Some(address)
     }
 
     /// Returns the number of who is next if that is in an engine.
     pub fn next_in(&self, mailbox: &Arc<Mailbox>) -> Option<u32> {
         let first = self.waiting.front()?;
-        Arc::ptr_eq(&first.mailbox, mailbox).then_some(first.number)
+        (first.engine == mailbox.number()).then_some(first.number)
     }
 
     /// Reports whether somebody uses the database.
@@ -828,7 +911,7 @@ impl Base {
     /// Notes that somebody knows that somebody else wants the database.
     pub fn heard(&mut self, address: &Address) {
         for connection in &mut self.connections {
-            connection.has_heard |= connection.address.is(address);
+            connection.has_heard |= connection.address == *address;
         }
         self.wake_next();
     }
@@ -846,16 +929,36 @@ impl Base {
         self.version = 0;
     }
 
+    /// Reports whether somebody who used the database or wanted to is gone with
+    /// a process.
+    pub fn has_dead(&self) -> bool {
+        self.dead().next().is_some()
+    }
+
+    /// Returns those who are gone with their process.
+    fn dead(&self) -> impl Iterator<Item = Address> {
+        let connections = self.connections.iter().map(|one| one.address);
+        let all = connections.chain(self.waiting.iter().copied());
+        all.filter(|address| !is_live(address.engine))
+    }
+
+    /// Forgets those who are gone with their process.
+    pub fn purge(&mut self) {
+        for address in self.dead().collect::<Vec<_>>() {
+            self.leave(&address);
+        }
+    }
+
     /// Forgets somebody who used the database or wanted to.
     pub fn leave(&mut self, address: &Address) {
-        let own = self.entries.iter().filter(|entry| entry.owner.is(address));
+        let own = self.entries.iter().filter(|entry| entry.owner == *address);
         let own: Vec<u32> = own.map(|entry| entry.id).collect();
         for transaction in own.into_iter().rev() {
             self.end(transaction, false);
         }
         let count = (self.connections.len(), self.waiting.len());
-        self.connections.retain(|one| !one.address.is(address));
-        self.waiting.retain(|one| !one.is(address));
+        self.connections.retain(|one| one.address != *address);
+        self.waiting.retain(|one| one != address);
         if count != (self.connections.len(), self.waiting.len()) {
             self.wake_next();
         }
@@ -873,7 +976,7 @@ pub struct Link {
 impl Link {
     /// Forgets that it is there.
     pub fn leave(&self) {
-        lock(&self.base).leave(&self.address);
+        self.base.lock().leave(&self.address);
     }
 }
 

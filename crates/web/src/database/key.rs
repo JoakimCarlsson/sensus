@@ -6,6 +6,7 @@ use crate::idl::Interface;
 use crate::object::data;
 use crate::web::Web;
 use gc::{Marker, Trace};
+use ipc::{Input, Pack};
 use js::buffer::BufferData;
 use js::object::Obj;
 use js::shape::Attributes;
@@ -104,6 +105,49 @@ impl PartialEq for Key {
 
 impl Eq for Key {}
 
+/// How deep lists can be in the key of another process.
+const DEEPEST: u32 = 2000;
+
+impl Key {
+    /// Reads a key with lists that are at most so deep.
+    fn unpack_in(input: &mut Input, depth: u32) -> Option<Key> {
+        Some(match u8::unpack(input)? {
+            0 => Key::First,
+            1 => Key::Number(Pack::unpack(input)?),
+            2 => Key::Date(Pack::unpack(input)?),
+            3 => Key::Text(Pack::unpack(input)?),
+            4 => Key::Binary(Pack::unpack(input)?),
+            5 => {
+                let depth = depth.checked_sub(1)?;
+                let mut keys = Vec::new();
+                for _ in 0..usize::unpack(input)? {
+                    keys.push(Key::unpack_in(input, depth)?);
+                }
+                Key::Array(keys)
+            }
+            6 => Key::Last,
+            _ => return None,
+        })
+    }
+}
+
+impl Pack for Key {
+    fn pack(&self, out: &mut Vec<u8>) {
+        out.push(self.rank());
+        match self {
+            Key::First | Key::Last => {}
+            Key::Number(number) | Key::Date(number) => number.pack(out),
+            Key::Text(text) => text.pack(out),
+            Key::Binary(bytes) => bytes.pack(out),
+            Key::Array(keys) => keys.pack(out),
+        }
+    }
+
+    fn unpack(input: &mut Input) -> Option<Self> {
+        Key::unpack_in(input, DEEPEST)
+    }
+}
+
 /// Returns text as a value.
 pub fn show_units(web: &Web, text: &[u16]) -> Value {
     Str::wide(&web.heap, text).into()
@@ -186,6 +230,11 @@ pub enum Path {
     /// At several.
     Many(Vec<Units>),
 }
+
+ipc::pack_enum!(Path {
+    0 => One(place),
+    1 => Many(places),
+});
 
 /// Reports whether text says where a key is.
 fn is_path(text: &[u16]) -> bool {

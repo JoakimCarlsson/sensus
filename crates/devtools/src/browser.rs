@@ -2,14 +2,16 @@
 //! follows which page.
 
 use crate::agent::{Agent, Command, Host, Link, Note, SILENT, Shape};
+use crate::apart::{Bank, Hatch, Process};
 use crate::crew::Crew;
 use crate::extensions::{Extension, Program};
 use crate::frames::Eyes;
 use crate::message::{
-    self, Answer, Sink, fail, frame_name, invalid, is_set, nothing, text, unknown, write_answer,
-    write_event,
+    self, Answer, Line, Sink, fail, frame_name, invalid, is_set, nothing, text, unknown,
+    write_answer, write_event,
 };
 use crate::profile::Profile;
+use ipc::Store;
 use json::{Json, object};
 use net::{Client, Jar};
 use page::{Loader, Page, Settings};
@@ -30,7 +32,7 @@ struct Group {
     /// Its name.
     name: String,
     /// The cookies.
-    jar: Arc<Mutex<Jar>>,
+    jar: Arc<Store<Jar>>,
     /// What pages stored.
     shared: Arc<Shared>,
     /// How its pages are made.
@@ -39,6 +41,30 @@ struct Group {
     saving: Saving,
     /// The responses its pages keep.
     cache: Arc<Mutex<page::cache::Cache>>,
+    /// What knows which process has what they share, if they have such.
+    bank: Option<Arc<Bank>>,
+}
+
+impl Group {
+    /// Makes a group without pages, which run in processes of their own or not.
+    fn new(settings: Settings, is_apart: bool) -> Group {
+        let (bank, shared, jar) = match is_apart {
+            true => {
+                let (bank, shared, jar) = Bank::open();
+                (Some(bank), shared, jar)
+            }
+            false => (None, Arc::default(), Arc::default()),
+        };
+        Group {
+            name: random::uuid().replace('-', "").to_uppercase(),
+            jar,
+            shared,
+            settings,
+            saving: Saving::default(),
+            cache: Arc::default(),
+            bank,
+        }
+    }
 }
 
 /// Describes how far a download is.
@@ -332,6 +358,16 @@ struct Connection {
     sink: Sink,
 }
 
+impl Connection {
+    /// Returns what leads to the client.
+    fn line(&self) -> Line {
+        Line {
+            number: self.number,
+            send: Arc::clone(&self.sink),
+        }
+    }
+}
+
 /// All that changes.
 #[derive(Default)]
 struct State {
@@ -351,6 +387,8 @@ struct State {
     connections: Vec<Connection>,
     /// The names of the targets whose windows crashed.
     crashed: Vec<String>,
+    /// The names of the targets that are to be closed.
+    closing: Vec<String>,
     /// The downloads under way, by their name and address.
     coming: Vec<(String, String)>,
     /// The addresses of downloads that were canceled while under way.
@@ -369,6 +407,8 @@ struct State {
     opens_tools: bool,
     /// The web apps that are installed.
     apps: Vec<crate::pwa::App>,
+    /// The name of the target that records a trace, if one does.
+    tracer: Option<String>,
 }
 
 /// The browser.
@@ -385,9 +425,45 @@ pub struct Browser {
     state: Mutex<State>,
     /// Where it keeps things between runs, if anywhere.
     profile: Mutex<Option<Profile>>,
+    /// Whether pages run in processes of their own.
+    is_apart: bool,
+    /// The commands about devices, for processes that start later.
+    devices: Mutex<Vec<(String, Json)>>,
+    /// A process that waits for a page.
+    spare: Mutex<Option<Arc<Process>>>,
 }
 
 impl State {
+    /// Returns the processes of all targets.
+    fn processes(&self) -> Vec<&Arc<Process>> {
+        let mut found: Vec<&Arc<Process>> = Vec::new();
+        for process in self.targets.iter().filter_map(|own| own.link.process()) {
+            if !found.iter().any(|known| Arc::ptr_eq(known, process)) {
+                found.push(process);
+            }
+        }
+        found
+    }
+
+    /// Notes which target records a trace, if a command starts or ends one.
+    /// Reports whether it may: a browser records one at a time.
+    fn may_trace(&mut self, target: &str, method: &str) -> bool {
+        match method {
+            "Tracing.start" => {
+                let tracer = self.tracer.as_ref();
+                if tracer.is_some_and(|known| known != target && self.target(known).is_some()) {
+                    return false;
+                }
+                self.tracer = Some(target.to_owned());
+            }
+            "Tracing.end" => {
+                self.tracer.take_if(|known| known == target);
+            }
+            _ => {}
+        }
+        true
+    }
+
     /// Returns what happens to what the page of an engine stores.
     fn saving_of(&self, engine: u32) -> Option<Saving> {
         let mut targets = self.targets.iter();
@@ -537,7 +613,7 @@ impl State {
             found.link.put(Note::Attach {
                 session: name.clone(),
                 place: found.place,
-                sink: Arc::clone(&to.sink),
+                line: to.line(),
                 is_shadow: false,
             });
         }
@@ -683,7 +759,7 @@ impl State {
             link.put(Note::Attach {
                 session: session.name.clone(),
                 place,
-                sink: Arc::clone(&to.sink),
+                line: to.line(),
                 is_shadow: true,
             });
             link.put(Note::Command(Command {
@@ -824,6 +900,8 @@ impl State {
             return;
         };
         let gone = self.targets.remove(at);
+        self.closing.retain(|known| known != name);
+        self.crashed.retain(|known| known != name);
         let pages = self.tools.iter().filter(|(page, _)| page == name);
         let pages: Vec<String> = pages.map(|(_, tool)| tool.clone()).collect();
         self.tools
@@ -867,20 +945,15 @@ impl State {
 
 impl Browser {
     /// Makes a browser without pages, which goes on with what a profile kept.
-    pub fn new(settings: Settings, profile: Option<Profile>) -> Arc<Browser> {
+    /// `is_apart` says whether pages get processes of their own, which can do
+    /// little else.
+    pub fn new(settings: Settings, profile: Option<Profile>, is_apart: bool) -> Arc<Browser> {
         let client = Arc::new(Client::new(settings.config.clone()));
-        let group = Group {
-            name: random::uuid().replace('-', "").to_uppercase(),
-            jar: Arc::default(),
-            shared: Arc::default(),
-            settings,
-            saving: Saving::default(),
-            cache: Arc::default(),
-        };
+        let group = Group::new(settings, is_apart);
         if let Some(profile) = &profile {
-            profile.load(&mut lock(&group.jar), &group.shared);
+            profile.load(&mut group.jar.lock(), &group.shared);
         }
-        Arc::new_cyclic(|this| Browser {
+        let browser = Arc::new_cyclic(|this| Browser {
             this: Weak::clone(this),
             id: random::uuid(),
             client,
@@ -890,7 +963,75 @@ impl Browser {
                 ..State::default()
             }),
             profile: Mutex::new(profile),
-        })
+            is_apart,
+            devices: Mutex::default(),
+            spare: Mutex::default(),
+        });
+        if is_apart {
+            font::System::prepare();
+            browser.prepare();
+        }
+        browser
+    }
+
+    /// Starts a process for the next page, if none waits.
+    fn prepare(&self) {
+        let settings = lock(&self.state).groups[0].settings.clone();
+        let mut spare = lock(&self.spare);
+        if spare.is_none() {
+            *spare = Process::start(Weak::clone(&self.this), &settings).ok();
+        }
+    }
+
+    /// Returns a process for a page, and starts one for the next.
+    fn process(&self, settings: &Settings) -> std::io::Result<Arc<Process>> {
+        let waiting = lock(&self.spare).take().filter(|own| !own.is_gone());
+        let process = match waiting {
+            Some(process) => process,
+            None => Process::start(Weak::clone(&self.this), settings)?,
+        };
+        for (name, params) in lock(&self.devices).iter() {
+            process.emulate(name, params);
+        }
+        if let Some(browser) = self.this.upgrade() {
+            let thread = std::thread::Builder::new().name("spare".to_owned());
+            let _ = thread.spawn(move || browser.prepare());
+        }
+        Ok(process)
+    }
+
+    /// Reports whether a page or worker runs in a process.
+    pub fn is_run_by(&self, engine: u32, process: &Process) -> bool {
+        let state = lock(&self.state);
+        let mut targets = state.targets.iter();
+        targets.any(|target| target.engine == engine && target.link.is_in(process))
+    }
+
+    /// Takes care of the pages of a process that is gone. They stay as crashed
+    /// ones; its workers do not.
+    pub fn lost(&self, process: &Process) {
+        let mut state = lock(&self.state);
+        let own = state.targets.iter();
+        let own = own.filter(|target| target.kind != "tab" && target.link.is_in(process));
+        let own: Vec<(String, bool)> = own
+            .map(|target| (target.name.clone(), target.kind == "page"))
+            .collect();
+        for (name, is_page) in own {
+            if !is_page || state.closing.contains(&name) {
+                state.remove(&name);
+                continue;
+            }
+            let mut sessions = state.sessions.iter();
+            let followers = sessions
+                .by_ref()
+                .filter(|session| session.target.as_ref() == Some(&name));
+            for session in followers {
+                state.send(session, "Inspector.targetCrashed", nothing());
+            }
+            if !state.crashed.contains(&name) {
+                state.crashed.push(name);
+            }
+        }
     }
 
     /// Adds a connection of a client. Returns its number.
@@ -957,7 +1098,7 @@ impl Browser {
             target.link.put(Note::Attach {
                 session: format!("direct-{connection}"),
                 place: target.place,
-                sink: Arc::clone(&to.sink),
+                line: to.line(),
                 is_shadow: false,
             });
         }
@@ -981,18 +1122,32 @@ impl Browser {
         lock(&self.state).is_over
     }
 
+    /// Keeps what outlives the browser, if there is a profile for it.
+    fn keep(&self) {
+        let Some(profile) = lock(&self.profile).take() else {
+            return;
+        };
+        let (jar, shared) = {
+            let state = lock(&self.state);
+            let group = &state.groups[0];
+            if let Some(bank) = &group.bank {
+                bank.gather(&group.shared);
+            }
+            (Arc::clone(&group.jar), Arc::clone(&group.shared))
+        };
+        if let Err(error) = profile.save(&jar.lock(), &shared) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "sensus: cannot save the profile: {error}"
+            );
+        }
+    }
+
     /// Ends all pages and keeps what outlives the browser.
     pub fn end(&self) {
+        self.keep();
+        lock(&self.spare).take();
         let mut state = lock(&self.state);
-        if let Some(profile) = lock(&self.profile).take() {
-            let group = &state.groups[0];
-            if let Err(error) = profile.save(&lock(&group.jar), &group.shared) {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "sensus: cannot save the profile: {error}"
-                );
-            }
-        }
         for target in &state.targets {
             target.link.put(Note::Quit);
         }
@@ -1067,6 +1222,10 @@ impl Browser {
                 drop(state);
                 return sink(write_answer(id, answer, &given));
             }
+            if !state.may_trace(target, &method) {
+                drop(state);
+                return sink(write_answer(id, fail(crate::tracing::TAKEN), &given));
+            }
             let is_fetch = domain == "Fetch";
             let command = Command {
                 id,
@@ -1077,6 +1236,11 @@ impl Browser {
             if is_fetch {
                 state.pass_fetch(connection, target, command);
             } else if let Some(target) = state.target(target) {
+                if target.link.is_dead() {
+                    let answer = write_answer(command.id, fail("Target crashed"), &command.session);
+                    drop(state);
+                    return sink(answer);
+                }
                 target.link.put(Note::Command(command));
             }
             return;
@@ -1086,7 +1250,13 @@ impl Browser {
             "Target" => self.target(name, &params, connection, &given, target.as_deref()),
             "Storage" => self.storage(name, &params),
             "PWA" => self.apps(name, &params),
-            "BluetoothEmulation" if web::devices::emulate(name, &params) => Ok(nothing()),
+            "BluetoothEmulation" if web::devices::emulate(name, &params) => {
+                lock(&self.devices).push((name.to_owned(), params.clone()));
+                for process in lock(&self.state).processes() {
+                    process.emulate(name, &params);
+                }
+                Ok(nothing())
+            }
             "Extensions" => self.extensions(name, &params),
             "Emulation" => self.screens(name, &params),
             "Security" if name == "setIgnoreCertificateErrors" => {
@@ -1097,6 +1267,7 @@ impl Browser {
         };
         sink(write_answer(id, answer, &given));
         if method == "Browser.close" {
+            self.keep();
             self.drop_targets();
             self.end();
             std::process::exit(0);
@@ -1299,19 +1470,22 @@ impl Browser {
             (Some(around), Some(own)) if around != own => Some(web::grants::inside(&around, &own)),
             (origin, _) => origin,
         };
-        let state = lock(&self.state);
-        let own = target.and_then(|name| state.target(name));
-        let at = match own.filter(|_| params.get("browserContextId").is_null()) {
-            Some(own) => {
-                let mut groups = state.groups.iter();
-                groups
-                    .position(|group| group.name == own.group)
-                    .unwrap_or(0)
-            }
-            None => state.group_at(params)?,
+        let (group, shared) = {
+            let state = lock(&self.state);
+            let own = target.and_then(|name| state.target(name));
+            let at = match own.filter(|_| params.get("browserContextId").is_null()) {
+                Some(own) => {
+                    let mut groups = state.groups.iter();
+                    groups
+                        .position(|group| group.name == own.group)
+                        .unwrap_or(0)
+                }
+                None => state.group_at(params)?,
+            };
+            let group = &state.groups[at];
+            (group.name.clone(), Arc::clone(&group.shared))
         };
-        let group = &state.groups[at];
-        let mut grants = lock(&group.shared.grants);
+        let mut grants = shared.grants.lock();
         match name {
             "grantPermissions" => {
                 let mut names = Vec::new();
@@ -1335,11 +1509,8 @@ impl Browser {
             _ => grants.clear(),
         }
         drop(grants);
-        for target in state
-            .targets
-            .iter()
-            .filter(|target| target.group == group.name)
-        {
+        let state = lock(&self.state);
+        for target in state.targets.iter().filter(|target| target.group == group) {
             target.link.put(Note::Granted);
         }
         Ok(nothing())
@@ -1478,14 +1649,18 @@ impl Browser {
                 if name == self.id {
                     return fail("Specified target doesn't support closing");
                 }
-                let state = lock(&self.state);
-                match state.target(name) {
-                    Some(target) => {
-                        target.link.put(Note::Close(target.place));
-                        Ok(object! { "success": true })
-                    }
-                    None => fail("No target with given id found"),
+                let mut state = lock(&self.state);
+                let Some(target) = state.target(name) else {
+                    return fail("No target with given id found");
+                };
+                let is_dead = target.link.is_dead();
+                target.link.put(Note::Close(target.place));
+                let name = target.name.trim_start_matches('T').to_owned();
+                match is_dead {
+                    true => state.remove(&name),
+                    false => state.closing.push(name),
                 }
+                Ok(object! { "success": true })
             }
             "activateTarget" => {
                 lock(&self.state).activate(text(params, "targetId")?);
@@ -1579,10 +1754,11 @@ impl Browser {
             Some(wanted) => groups.find(|group| group.name == wanted),
             None => groups.next(),
         };
-        let Some(group) = group else {
+        let Some(jar) = group.map(|group| Arc::clone(&group.jar)) else {
             return fail("Browser context not found");
         };
-        crate::cookies::run(&group.jar, name, params)
+        drop(state);
+        crate::cookies::run(&jar, name, params)
             .unwrap_or_else(|| unknown(&format!("Storage.{name}")))
     }
 
@@ -1597,15 +1773,9 @@ impl Browser {
                 Arc::new(proxy)
             });
         }
-        let name = random::uuid().replace('-', "").to_uppercase();
-        state.groups.push(Group {
-            name: name.clone(),
-            jar: Arc::default(),
-            shared: Arc::default(),
-            settings,
-            saving: Saving::default(),
-            cache: Arc::default(),
-        });
+        let group = Group::new(settings, self.is_apart);
+        let name = group.name.clone();
+        state.groups.push(group);
         Ok(object! { "browserContextId": name })
     }
 
@@ -1671,8 +1841,7 @@ impl Browser {
         let Some(url) = Url::parse(address, None) else {
             return fail("Failed to open a new tab");
         };
-        let link = Arc::<Link>::default();
-        let (engine, settings, jar, shared, cache, group) = {
+        let (engine, settings, jar, shared, cache, bank, is_whole, group) = {
             let mut state = lock(&self.state);
             state.last += 1;
             let engine = state.last;
@@ -1690,25 +1859,38 @@ impl Browser {
                 Arc::clone(&found.jar),
                 Arc::clone(&found.shared),
                 Arc::clone(&found.cache),
+                found.bank.clone(),
+                state.is_whole,
                 found.name.clone(),
             )
         };
-        let host: Arc<dyn Host> = self.this.upgrade().expect("the browser is there");
-        let (sender, receiver) = channel();
-        let (client, own) = (Arc::clone(&self.client), Arc::clone(&link));
         let start = (address != "about:blank").then_some(url);
-        let work = move || {
-            let page = Page::with(settings, client, jar, shared);
-            let agent = Agent::new(page, engine, own, host, None, false);
-            *agent.start.borrow_mut() = start;
-            agent.loader().overrides.borrow_mut().cache = Some(cache);
-            let place = agent.kept.frames.borrow()[0].place;
-            let _ = sender.send(place);
-            follow(&agent);
+        let (link, receiver) = if let Some(bank) = bank {
+            let Ok(process) = self.process(&settings) else {
+                return fail("There are too many pages");
+            };
+            let start = start.map(|url| url.to_string());
+            let receiver = process.open(&settings, &bank, is_whole, engine, start);
+            (Arc::new(Link::far(process, engine)), receiver)
+        } else {
+            let link = Arc::<Link>::default();
+            let host: Arc<dyn Host> = self.this.upgrade().expect("the browser is there");
+            let (sender, receiver) = channel();
+            let (client, own) = (Arc::clone(&self.client), Arc::clone(&link));
+            let work = move || {
+                let page = Page::with(settings, client, jar, shared);
+                let agent = Agent::new(page, engine, own, host, None, false);
+                *agent.start.borrow_mut() = start;
+                agent.loader().overrides.borrow_mut().cache = Some(cache);
+                let place = agent.kept.frames.borrow()[0].place;
+                let _ = sender.send(place);
+                follow(&agent);
+            };
+            if self.crew.run(work).is_err() {
+                return fail("There are too many pages");
+            }
+            (link, receiver)
         };
-        if self.crew.run(work).is_err() {
-            return fail("There are too many pages");
-        }
         let Ok(place) = receiver.recv() else {
             return fail("The page did not start");
         };
@@ -1837,7 +2019,20 @@ impl Browser {
             }
             return Ok(nothing());
         }
-        let answer = crate::extensions::run(&mut lock(&self.state).extensions, name, params)?;
+        let answer = {
+            let mut state = lock(&self.state);
+            let answer = crate::extensions::run(&mut state.extensions, name, params)?;
+            let id = match name {
+                "loadUnpacked" => text(&answer, "id")?,
+                "uninstall" => text(params, "id")?,
+                _ => return Ok(answer),
+            };
+            let own = state.extensions.iter().find(|own| own.id == id);
+            for process in state.processes() {
+                process.package(id, own.map(|own| &own.path[..]));
+            }
+            answer
+        };
         match name {
             "loadUnpacked" => {
                 let id = text(&answer, "id")?;
@@ -1877,7 +2072,6 @@ impl Browser {
 
     /// Starts the service worker of an extension that has one.
     fn start_background(&self, id: &str) {
-        let link = Arc::<Link>::default();
         let mut state = lock(&self.state);
         let background = state.extensions.iter().find(|own| own.id == id);
         let Some((url, is_module, prelude)) = background.and_then(Extension::background) else {
@@ -1887,8 +2081,24 @@ impl Browser {
         let engine = state.last;
         let group = &state.groups[0];
         let (settings, jar) = (group.settings.clone(), Arc::clone(&group.jar));
-        let (shared, group) = (Arc::clone(&group.shared), group.name.clone());
+        let (shared, bank) = (Arc::clone(&group.shared), group.bank.clone());
+        let group = group.name.clone();
         let name = frame_name(engine, 0);
+        let process = match bank.is_some() {
+            true => match self.process(&settings) {
+                Ok(process) => Some(process),
+                Err(_) => return,
+            },
+            false => None,
+        };
+        let link = Arc::new(match &process {
+            Some(process) => Link::far(Arc::clone(process), engine),
+            None => Link::default(),
+        });
+        if let Some((process, bank)) = process.zip(bank) {
+            let what = (url.clone(), is_module, prelude.clone());
+            process.hatch(&settings, &bank, engine, what);
+        }
         state.targets.push(Target {
             kind: "service_worker",
             parent: None,
@@ -1911,6 +2121,9 @@ impl Browser {
             link.put(Note::Release(0));
         }
         drop(state);
+        if link.process().is_some() {
+            return;
+        }
         let host: Arc<dyn Host> = self.this.upgrade().expect("the browser is there");
         let client = Arc::clone(&self.client);
         let start = web::worker::Start::extension(url, is_module, shared, prelude);
@@ -2100,7 +2313,7 @@ pub fn split_hosts(text: &str) -> Vec<String> {
 }
 
 /// Runs an agent that is told what its page does.
-fn follow(agent: &Rc<Agent>) {
+pub fn follow(agent: &Rc<Agent>) {
     let eyes = Rc::new(Eyes(Rc::downgrade(agent)));
     agent.web().watch(Some(eyes.clone()));
     *agent.loader().tap.borrow_mut() = Some(eyes);
@@ -2109,22 +2322,28 @@ fn follow(agent: &Rc<Agent>) {
     *agent.loader().tap.borrow_mut() = None;
 }
 
-impl Host for Browser {
-    fn spawned(&self, agent: &Agent, start: web::worker::Start) {
-        let web = agent.web();
-        let place = web.place_number(web.realm().global);
-        let owner = agent.frame_id(place);
-        let above = frame_name(agent.engine, agent.root_of(place));
-        let link = Arc::<Link>::default();
+impl Browser {
+    /// Adds a worker that a page in a process starts there. Returns its number.
+    pub fn hatched(&self, hatch: &Hatch, process: &Process) -> Option<u32> {
+        let process = {
+            let state = lock(&self.state);
+            let mut processes = state.targets.iter().filter_map(|own| own.link.process());
+            Arc::clone(processes.find(|own| std::ptr::eq(&raw const ***own, process))?)
+        };
+        self.add_worker(hatch, |engine| Arc::new(Link::far(process, engine)))
+    }
+
+    /// Adds the target of a worker. Returns its number, unless its page is gone.
+    fn add_worker(&self, hatch: &Hatch, link: impl FnOnce(u32) -> Arc<Link>) -> Option<u32> {
+        let above = frame_name(hatch.engine, hatch.place);
         let mut state = lock(&self.state);
         state.last += 1;
         let engine = state.last;
-        let Some(group) = state.target(&above).map(|above| above.group.clone()) else {
-            return;
-        };
-        let is_service = start.is_service();
+        let group = state.target(&above).map(|above| above.group.clone())?;
+        let is_service = hatch.is_service;
         let maker = is_service.then(|| above.clone());
-        let (is_apart, name) = (start.is_shared() || is_service, frame_name(engine, 0));
+        let (is_apart, name) = (hatch.is_shared || is_service, frame_name(engine, 0));
+        let link = link(engine);
         state.targets.push(Target {
             kind: match (is_service, is_apart) {
                 (true, _) => "service_worker",
@@ -2132,17 +2351,17 @@ impl Host for Browser {
                 _ => "worker",
             },
             parent: (!is_apart).then_some(above),
-            frame: (!is_apart).then(|| owner.clone()),
+            frame: (!is_apart).then(|| hatch.owner.clone()),
             name: name.clone(),
             engine,
             place: 0,
             link: Arc::clone(&link),
             group,
             opener: None,
-            url: start.url().to_string(),
+            url: hatch.url.clone(),
             title: match is_service {
-                true => format!("Service Worker {}", start.url()),
-                false => start.name().to_owned(),
+                true => format!("Service Worker {}", hatch.url),
+                false => hatch.name.clone(),
             },
             tab: None,
             window: 0,
@@ -2154,16 +2373,28 @@ impl Host for Browser {
         if !state.attach_all(&name, maker.as_deref()) {
             link.put(Note::Release(0));
         }
-        drop(state);
+        Some(engine)
+    }
+}
+
+impl Host for Browser {
+    fn spawned(&self, agent: &Agent, start: web::worker::Start) {
+        let hatch = Hatch::new(agent, &start);
+        let link = Arc::<Link>::default();
+        let Some(engine) = self.add_worker(&hatch, |_| Arc::clone(&link)) else {
+            return;
+        };
         let host: Arc<dyn Host> = self.this.upgrade().expect("the browser is there");
         agent.workers.borrow_mut().push(Arc::downgrade(&link));
         let twin = agent.loader().twin();
         let work = move || {
             let page = Page::worker(twin(), start);
-            follow(&Agent::new(page, engine, link, host, Some(owner), is_apart));
+            let is_apart = hatch.is_shared || hatch.is_service;
+            let owner = Some(hatch.owner);
+            follow(&Agent::new(page, engine, link, host, owner, is_apart));
         };
         if self.crew.run(work).is_err() {
-            lock(&self.state).remove(&name);
+            lock(&self.state).remove(&frame_name(engine, 0));
         }
     }
 

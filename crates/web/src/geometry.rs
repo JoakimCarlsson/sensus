@@ -7,6 +7,7 @@ use crate::object::data;
 use crate::web::Web;
 use css::transform::Matrix;
 use gc::{Marker, Trace};
+use ipc::{Input, Pack};
 use js::buffer::Element;
 use js::object::Obj;
 use js::shape::Attributes;
@@ -58,6 +59,38 @@ pub struct Packed {
     numbers: Vec<f64>,
     /// Whether a matrix is one of the plane.
     is_flat: bool,
+}
+
+/// The names of what can be packed.
+const NAMES: [&str; 7] = [
+    "DOMPoint",
+    "DOMPointReadOnly",
+    "DOMRect",
+    "DOMRectReadOnly",
+    "DOMQuad",
+    "DOMMatrix",
+    "DOMMatrixReadOnly",
+];
+
+impl Pack for Packed {
+    fn pack(&self, out: &mut Vec<u8>) {
+        self.name.to_owned().pack(out);
+        self.numbers.pack(out);
+        self.is_flat.pack(out);
+    }
+
+    fn unpack(input: &mut Input) -> Option<Self> {
+        let name = String::unpack(input)?;
+        let place = NAMES.iter().position(|known| *known == name)?;
+        let numbers: Vec<f64> = Pack::unpack(input)?;
+        let is_flat = bool::unpack(input)?;
+        let count = if place < 4 { 4 } else { 16 };
+        (numbers.len() == count).then_some(Packed {
+            name: NAMES[place],
+            numbers,
+            is_flat,
+        })
+    }
 }
 
 /// Returns the numbers of a point or rectangle.

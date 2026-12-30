@@ -5,13 +5,11 @@ use crate::capture;
 use crate::message::{Answer, fail, nothing, timestamp, unknown};
 use json::{Json, object};
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The category of pictures of the page.
 const SCREENSHOTS: &str = "disabled-by-default-devtools.screenshot";
-
-/// Whether some page records a trace; a browser records one at a time.
-static IS_RECORDING: AtomicBool = AtomicBool::new(false);
+/// Why a second trace cannot start.
+pub const TAKEN: &str = "Tracing has already been started (possibly in another tab).";
 
 /// What a trace that records asks for.
 struct Recording {
@@ -41,15 +39,6 @@ impl Recording {
 pub struct Tracing {
     /// What records, if anything does.
     recording: RefCell<Option<Recording>>,
-}
-
-impl Drop for Tracing {
-    /// Lets others record once a page that did is gone.
-    fn drop(&mut self) {
-        if self.recording.get_mut().is_some() {
-            IS_RECORDING.store(false, Ordering::Release);
-        }
-    }
 }
 
 /// Returns the categories of a list of a configuration.
@@ -123,8 +112,8 @@ fn screenshot(agent: &Agent, session: &Session) -> Option<Json> {
 pub fn run(agent: &Agent, session: &Session, name: &str, params: &Json) -> Answer {
     match name {
         "start" => {
-            if IS_RECORDING.swap(true, Ordering::AcqRel) {
-                return fail("Tracing has already been started (possibly in another tab).");
+            if agent.tracing.recording.borrow().is_some() {
+                return fail(TAKEN);
             }
             let config = params.get("traceConfig");
             let mut included = categories(config.get("includedCategories"));
@@ -147,7 +136,6 @@ pub fn run(agent: &Agent, session: &Session, name: &str, params: &Json) -> Answe
             let Some(recording) = agent.tracing.recording.borrow_mut().take() else {
                 return fail("Tracing is not started");
             };
-            IS_RECORDING.store(false, Ordering::Release);
             let mut events = events(agent, &recording);
             if recording.wants(SCREENSHOTS) {
                 events.extend(screenshot(agent, session));

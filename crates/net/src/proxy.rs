@@ -34,6 +34,21 @@ pub struct Proxy {
     pub next: Option<Arc<Proxy>>,
 }
 
+ipc::pack_enum!(ProxyKind {
+    0 => Http,
+    1 => Https,
+    2 => Socks5,
+});
+ipc::pack_struct!(Proxy {
+    kind,
+    host,
+    port,
+    credentials,
+    bypass,
+    only,
+    next,
+});
+
 impl Proxy {
     /// Parses an address such as `socks5://name:password@host:1080`. The
     /// scheme defaults to `http`.

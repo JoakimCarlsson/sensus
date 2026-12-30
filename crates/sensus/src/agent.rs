@@ -47,6 +47,7 @@ sensus agent [--no-llm] [--url URL] [--task TEXT] [--save [FILE.js]]
   --download-dir DIR   permit leaf files here for /load, /save and screenshots
   --allow-origin URL   Restrict browser requests to this exact origin (repeatable)
   --allow-private-networks   allow trusted sites on the private network
+  --isolate   run each page in a sandboxed process of its own
   --secret NAME=https://site   grant an environment variable for fill
   --tools LIST   comma-separated tool allowlist
   --trace   write argument-free step JSON to stderr

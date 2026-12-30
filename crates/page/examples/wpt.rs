@@ -65,13 +65,14 @@ fn settings(is_done: Arc<AtomicBool>) -> Settings {
         insecure: true,
         size: (800.0, 600.0),
         private: true,
-        console: Arc::new(move |_, text| {
+        console: Some(Arc::new(move |_, text| {
             if text == "END" {
                 is_done.store(true, Ordering::Relaxed);
             } else if !text.starts_with("TRACE ") || std::env::var_os("WPT_TRACE").is_some() {
                 println!("{text}");
             }
-        }),
+        })),
+        origins: None,
         answer: Some(Arc::new(|request| {
             let is_report = request.url.path() == "/resources/testharnessreport.js";
             is_report.then(|| {
@@ -129,7 +130,12 @@ fn run_one(path: &str) {
 
 /// Returns the address of a test.
 fn address(path: &str) -> Url {
-    let is_safe = [".https.", ".serviceworker.", "wpt_flags=https"];
+    let is_safe = [
+        ".https.",
+        ".serviceworker.",
+        ".serviceworker-module.",
+        "wpt_flags=https",
+    ];
     let host = if path.contains(".h2.") || path.contains("wpt_flags=h2") {
         HTTP2_HOST
     } else if is_safe.iter().any(|mark| path.contains(mark)) {
@@ -213,6 +219,7 @@ fn picture(url: Url) -> Option<(Surface, Vec<Reference>)> {
         page.run(LIMIT, |_| !is_waiting());
         settle();
     }
+    page.web.run_frame();
     let shot = Shot {
         area: [0.0, 0.0, 800.0, 600.0],
         scale: 1.0,
@@ -251,6 +258,14 @@ fn picture(url: Url) -> Option<(Surface, Vec<Reference>)> {
             if fits {
                 reference.most = *most;
             }
+        }
+        let own = url.to_string();
+        let shown = reference.url.to_string();
+        if let Some(at) = own.find('?')
+            && !shown.contains('?')
+            && let Some(url) = Url::parse(&format!("{shown}{}", &own[at..]), None)
+        {
+            reference.url = url;
         }
     }
     Some((made, references))

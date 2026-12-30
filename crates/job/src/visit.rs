@@ -3,6 +3,7 @@
 use crate::failure::Failure;
 use crate::{Job, Kinds, Until};
 use dom::{NodeRef, Tree, name};
+use ipc::Store;
 use js::object::Obj;
 use js::value::Value;
 use js::{PromiseData, PromiseState};
@@ -124,14 +125,15 @@ fn answer_for(
 
 impl Visit {
     /// Begins to load a page.
-    pub fn start(job: &Job, client: Arc<Client>, jar: Arc<Mutex<Jar>>) -> Visit {
+    pub fn start(job: &Job, client: Arc<Client>, jar: Arc<Store<Jar>>) -> Visit {
         clock::reset();
         if let Some(date) = job.date {
             clock::set_date(date);
         }
         for (name, value) in &job.cookies {
             let host = job.url.hostname();
-            lock(&jar).store(Cookie::new(name, value, &host, "/"), false);
+            jar.lock()
+                .store(Cookie::new(name, value, &host, "/"), false);
         }
         let settings = page::Settings {
             config: net::Config::default(),
@@ -142,8 +144,9 @@ impl Visit {
             size: job.size,
             insecure: job.insecure,
             private: job.private,
-            console: Arc::new(|_, _| {}),
+            console: None,
             answer: Some(Arc::new(answer_for(job))),
+            origins: None,
         };
         let page = Page::with(settings, client, jar, Arc::default());
         let mut device = page.web.device.get();

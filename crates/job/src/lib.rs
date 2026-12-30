@@ -15,9 +15,10 @@ pub use visit::Visit;
 use css::SelectorList;
 use dom::NodeRef;
 use extract::Options;
+use ipc::Store;
 use json::{Json, object};
 use net::{Client, Jar, Proxy};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use url::Url;
 use web::print::Printing;
@@ -314,7 +315,7 @@ impl Job {
     /// # Errors
     ///
     /// Fails when the page cannot be loaded in time or something is not there.
-    pub fn run(&self, client: &Arc<Client>, jar: &Arc<Mutex<Jar>>) -> Result<Done, Failure> {
+    pub fn run(&self, client: &Arc<Client>, jar: &Arc<Store<Jar>>) -> Result<Done, Failure> {
         let start = Instant::now();
         let visit = Visit::start(self, Arc::clone(client), Arc::clone(jar));
         visit.load(self.until)?;
@@ -493,7 +494,7 @@ impl Job {
             .ok_or_else(|| Failure::new("internal", "there is nothing to paint"))?;
         let bitmap = surface.into_bitmap();
         let (kind, bytes) = match self.quality {
-            Some(quality) => ("image/jpeg", image::write_jpeg(&bitmap, quality)),
+            Some(quality) => ("image/jpeg", image::write_jpeg(&bitmap, quality, false)),
             None => ("image/png", image::write_png(&bitmap)),
         };
         Ok(Content::Picture(kind, bytes, bitmap.width, bitmap.height))

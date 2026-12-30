@@ -13,6 +13,7 @@ use crate::port::End;
 use crate::web::Web;
 use ::wasm::module::Module;
 use gc::List;
+use ipc::{Input, Pack, pack_enum, pack_struct};
 use js::DataViewData;
 use js::bigint::{BigInt, Number};
 use js::buffer::{Block, BufferData, Element, ViewData};
@@ -47,6 +48,46 @@ enum Item {
     Moved(u32),
 }
 
+impl Pack for Item {
+    fn pack(&self, out: &mut Vec<u8>) {
+        match self {
+            Item::Undefined | Item::Moved(_) => out.push(0),
+            Item::Null => out.push(1),
+            Item::Bool(is) => (2u8, *is).pack(out),
+            Item::Number(number) => (3u8, *number).pack(out),
+            Item::Text(text) => {
+                out.push(4);
+                text.pack(out);
+            }
+            Item::Big(number) => {
+                (5u8, number.negative).pack(out);
+                number.digits.pack(out);
+            }
+            Item::Object(place) => (6u8, *place).pack(out),
+        }
+    }
+
+    fn unpack(input: &mut Input) -> Option<Self> {
+        Some(match u8::unpack(input)? {
+            0 => Item::Undefined,
+            1 => Item::Null,
+            2 => Item::Bool(Pack::unpack(input)?),
+            3 => Item::Number(Pack::unpack(input)?),
+            4 => Item::Text(Pack::unpack(input)?),
+            5 => {
+                let negative = bool::unpack(input)?;
+                let digits: Vec<u32> = Pack::unpack(input)?;
+                if digits.last().map_or(negative, |last| *last == 0) {
+                    return None;
+                }
+                Item::Big(Number { negative, digits })
+            }
+            6 => Item::Object(Pack::unpack(input)?),
+            _ => return None,
+        })
+    }
+}
+
 /// The memory of a buffer.
 #[derive(Clone)]
 struct Memory {
@@ -58,6 +99,32 @@ struct Memory {
     is_shared: bool,
 }
 
+impl Pack for Memory {
+    fn pack(&self, out: &mut Vec<u8>) {
+        let length = self.block.len();
+        self.max.pack(out);
+        length.pack(out);
+        out.extend_from_slice(unsafe { std::slice::from_raw_parts(self.block.start(), length) });
+    }
+
+    fn unpack(input: &mut Input) -> Option<Self> {
+        let max = Option::<usize>::unpack(input)?;
+        let length = usize::unpack(input)?;
+        let bytes = input.take(length)?;
+        let block = Block::new(length, max.unwrap_or(length).max(length))?;
+        unsafe {
+            block
+                .start()
+                .copy_from_nonoverlapping(bytes.as_ptr(), length)
+        };
+        Some(Memory {
+            block: Arc::new(block),
+            max: max.map(|max| max.max(length)),
+            is_shared: false,
+        })
+    }
+}
+
 /// A packed file.
 #[derive(Clone)]
 struct PackedBlob {
@@ -66,6 +133,8 @@ struct PackedBlob {
     /// The name and time of a file.
     file: Option<(String, f64)>,
 }
+
+pack_struct!(PackedBlob { blob, file });
 
 /// A packed error.
 #[derive(Clone)]
@@ -80,13 +149,34 @@ struct PackedError {
     stack: String,
 }
 
+impl Pack for PackedError {
+    fn pack(&self, out: &mut Vec<u8>) {
+        let place = ERRORS.iter().position(|(_, proto)| *proto == self.proto);
+        place.pack(out);
+        self.message.pack(out);
+        self.cause.pack(out);
+        self.stack.pack(out);
+    }
+
+    fn unpack(input: &mut Input) -> Option<Self> {
+        let place = Option::<usize>::unpack(input)?;
+        let known = place.and_then(|place| ERRORS.get(place));
+        Some(PackedError {
+            proto: known.map_or(Proto::Error, |(_, proto)| *proto),
+            message: Pack::unpack(input)?,
+            cause: Pack::unpack(input)?,
+            stack: Pack::unpack(input)?,
+        })
+    }
+}
+
 /// Named values.
 type Fields = Vec<(Vec<u8>, Item)>;
 
 /// A packed object.
 #[derive(Clone)]
 enum Record {
-    /// One that is not packed yet.
+    /// One that is not packed yet, or cannot go to another process.
     Open,
     /// An object around another value.
     Wrapped(Item),
@@ -142,6 +232,146 @@ enum Record {
     Chunk(Chunk, Cluster),
 }
 
+/// What can go to another process of a [`Record`].
+enum Parcel {
+    /// Nothing.
+    Nothing,
+    /// An object around another value.
+    Wrapped(Item),
+    /// A date.
+    Date(f64),
+    /// A regular expression with its flags.
+    RegExp(Vec<u8>, Vec<u8>),
+    /// A buffer.
+    Buffer(Memory),
+    /// A view: the buffer, the place of the type of its elements, the first
+    /// byte and the number of elements.
+    View(Item, Option<usize>, usize, Option<usize>),
+    /// A map.
+    Map(Vec<(Item, Item)>),
+    /// A set.
+    Set(Vec<Item>),
+    /// An error.
+    Error(PackedError),
+    /// An array.
+    Array(u32, Fields),
+    /// Any other object.
+    Plain(Fields),
+    /// A `Blob` or `File`.
+    Blob(PackedBlob),
+    /// A `FileList`.
+    Files(Vec<PackedBlob>),
+    /// A point, rectangle, quadrilateral or matrix.
+    Geometry(crate::geometry::Packed),
+    /// An `ImageData`.
+    Pixels(u32, u32, Item, bool),
+    /// An `ImageBitmap`: its size and pixels.
+    Bitmap(u32, u32, Vec<u8>),
+    /// An exception.
+    Exception(Vec<u8>, Vec<u8>),
+}
+
+pack_enum!(Parcel {
+    0 => Nothing,
+    1 => Wrapped(inner),
+    2 => Date(time),
+    3 => RegExp(source, flags),
+    4 => Buffer(memory),
+    5 => View(buffer, element, offset, fixed),
+    6 => Map(entries),
+    7 => Set(values),
+    8 => Error(error),
+    9 => Array(length, fields),
+    10 => Plain(fields),
+    11 => Blob(blob),
+    12 => Files(files),
+    13 => Geometry(packed),
+    14 => Pixels(width, height, array, is_wide),
+    15 => Bitmap(width, height, pixels),
+    16 => Exception(name, message),
+});
+
+impl Pack for Record {
+    fn pack(&self, out: &mut Vec<u8>) {
+        let parcel = match self.clone() {
+            Record::Wrapped(inner) => Parcel::Wrapped(inner),
+            Record::Date(time) => Parcel::Date(time),
+            Record::RegExp(source, flags) => Parcel::RegExp(source, flags),
+            Record::Buffer(memory) if !memory.is_shared => Parcel::Buffer(memory),
+            Record::View {
+                buffer,
+                element,
+                offset,
+                fixed,
+            } => {
+                let place = |own| Element::ALL.iter().position(|known| *known == own);
+                Parcel::View(buffer, element.and_then(place), offset, fixed)
+            }
+            Record::Map(entries) => Parcel::Map(entries),
+            Record::Set(values) => Parcel::Set(values),
+            Record::Error(error) => Parcel::Error(error),
+            Record::Array(length, fields) => Parcel::Array(length, fields),
+            Record::Plain(fields) => Parcel::Plain(fields),
+            Record::Blob(blob) => Parcel::Blob(blob),
+            Record::Files(files) => Parcel::Files(files),
+            Record::Geometry(packed) => Parcel::Geometry(packed),
+            Record::Pixels(width, height, array, is_wide) => {
+                Parcel::Pixels(width, height, array, is_wide)
+            }
+            Record::Bitmap(own) if own.record.is_none() => {
+                Parcel::Bitmap(own.width, own.height, own.pixels.concat())
+            }
+            Record::Exception(name, message) => Parcel::Exception(name, message),
+            _ => Parcel::Nothing,
+        };
+        parcel.pack(out);
+    }
+
+    fn unpack(input: &mut Input) -> Option<Self> {
+        Some(match Parcel::unpack(input)? {
+            Parcel::Nothing => Record::Open,
+            Parcel::Wrapped(inner) => Record::Wrapped(inner),
+            Parcel::Date(time) => Record::Date(time),
+            Parcel::RegExp(source, flags) => Record::RegExp(source, flags),
+            Parcel::Buffer(memory) => Record::Buffer(memory),
+            Parcel::View(buffer, element, offset, fixed) => Record::View {
+                buffer,
+                element: match element {
+                    Some(place) => Some(*Element::ALL.get(place)?),
+                    None => None,
+                },
+                offset,
+                fixed,
+            },
+            Parcel::Map(entries) => Record::Map(entries),
+            Parcel::Set(values) => Record::Set(values),
+            Parcel::Error(error) => Record::Error(error),
+            Parcel::Array(length, fields) => Record::Array(length, fields),
+            Parcel::Plain(fields) => Record::Plain(fields),
+            Parcel::Blob(blob) => Record::Blob(blob),
+            Parcel::Files(files) => Record::Files(files),
+            Parcel::Geometry(packed) => Record::Geometry(packed),
+            Parcel::Pixels(width, height, array, is_wide) => {
+                Record::Pixels(width, height, array, is_wide)
+            }
+            Parcel::Bitmap(width, height, pixels) => {
+                let count = (width as usize).checked_mul(height as usize)?;
+                let (pixels, rest) = pixels.as_chunks::<4>();
+                if pixels.len() != count || !rest.is_empty() {
+                    return None;
+                }
+                Record::Bitmap(Arc::new(Surface {
+                    width,
+                    height,
+                    pixels: pixels.to_vec(),
+                    record: None,
+                }))
+            }
+            Parcel::Exception(name, message) => Record::Exception(name, message),
+        })
+    }
+}
+
 /// Something that was given away.
 enum Moved {
     /// The memory of a buffer.
@@ -176,6 +406,82 @@ pub struct Message {
     moved: Vec<Moved>,
 }
 
+impl Pack for Message {
+    fn pack(&self, out: &mut Vec<u8>) {
+        self.root.pack(out);
+        self.records.pack(out);
+    }
+
+    fn unpack(input: &mut Input) -> Option<Self> {
+        let message = Message {
+            root: Pack::unpack(input)?,
+            records: Pack::unpack(input)?,
+            moved: Vec::new(),
+        };
+        let mut records = message.records.iter();
+        let is_fine = message.has(&message.root) && records.all(|own| message.is_sound(own));
+        is_fine.then_some(message)
+    }
+}
+
+impl Message {
+    /// Reports whether an object is there, if a value is one.
+    fn has(&self, item: &Item) -> bool {
+        match item {
+            Item::Object(place) => (*place as usize) < self.records.len(),
+            _ => true,
+        }
+    }
+
+    /// Returns the record of a value that is an object.
+    fn record(&self, item: &Item) -> Option<&Record> {
+        match item {
+            Item::Object(place) => self.records.get(*place as usize),
+            _ => None,
+        }
+    }
+
+    /// Reports whether an object another process packed fits to the others, so
+    /// that nothing outside of buffers can be reached.
+    fn is_sound(&self, record: &Record) -> bool {
+        let has_all = |fields: &Fields| fields.iter().all(|(_, item)| self.has(item));
+        match record {
+            Record::Wrapped(inner) => self.has(inner),
+            Record::Map(entries) => entries.iter().all(|(a, b)| self.has(a) && self.has(b)),
+            Record::Set(values) => values.iter().all(|item| self.has(item)),
+            Record::Error(error) => error.cause.as_ref().is_none_or(|item| self.has(item)),
+            Record::Array(_, fields) | Record::Plain(fields) => has_all(fields),
+            Record::View {
+                buffer,
+                element,
+                offset,
+                fixed,
+            } => {
+                let Some(Record::Buffer(memory)) = self.record(buffer) else {
+                    return false;
+                };
+                let size = element.map_or(1, Element::size);
+                let end = fixed.unwrap_or(0).checked_mul(size);
+                let end = end.and_then(|length| length.checked_add(*offset));
+                offset % size == 0 && end.is_some_and(|end| end <= memory.block.len())
+            }
+            Record::Pixels(width, height, array, is_wide) => {
+                let Some(Record::View { element, fixed, .. }) = self.record(array) else {
+                    return false;
+                };
+                let wanted = match is_wide {
+                    true => Element::Float16,
+                    false => Element::Uint8Clamped,
+                };
+                let count = u64::from(*width) * u64::from(*height);
+                let count = count.checked_mul(4).map(|count| count as usize);
+                *element == Some(wanted) && fixed.is_some() && *fixed == count
+            }
+            _ => true,
+        }
+    }
+}
+
 /// The exposure of workers that belong to no single page.
 const LONE_WORKERS: u8 = 12;
 
@@ -190,14 +496,18 @@ struct Cluster {
     lone: u8,
     /// The site.
     site: Option<String>,
+    /// The origin, and whether they share nothing with others of the site.
+    origin: (String, bool),
 }
 
 impl Cluster {
     /// Reports whether programs of one may have what the other shares.
     fn is_near(&self, other: &Cluster) -> bool {
+        let is_keyed = self.origin.1 || other.origin.1;
         let sites = self.site.as_ref().zip(other.site.as_ref());
         (self.shared, self.lone) == (other.shared, other.lone)
             && sites.is_none_or(|(own, other)| own == other)
+            && (!is_keyed || sites.is_none() || self.origin.0 == other.origin.0)
     }
 }
 
@@ -211,6 +521,13 @@ fn cluster(web: &Web) -> Cluster {
         shared,
         lone: scope.exposure & LONE_WORKERS,
         site: (!is_inner).then(|| origin.site()),
+        origin: (
+            origin.text().to_owned(),
+            scope
+                .window
+                .as_ref()
+                .is_some_and(|window| window.is_keyed.get()),
+        ),
     }
 }
 
@@ -611,7 +928,7 @@ impl Unpacker<'_, '_> {
             return Err(web.fail_dom("DataCloneError", &message));
         }
         let object = match &records[place] {
-            Record::Open => unreachable!("packing ended"),
+            Record::Open => return Err(fail_cluster(web)),
             Record::Wrapped(inner) => {
                 let inner = self.unpack(inner)?;
                 web.to_object(inner)?

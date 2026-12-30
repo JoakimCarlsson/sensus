@@ -16,8 +16,10 @@ use webdriver::server::{Rules, Server};
 struct Flags {
     /// The port to listen at.
     port: Option<u16>,
-    /// The address to listen at.
-    address: Option<IpAddr>,
+    /// The address to listen at, as it was written.
+    address: Option<String>,
+    /// Whether what pages write to their consoles is shown.
+    shows_console: bool,
     /// Whether the program that started this one talks over pipes.
     has_pipe: bool,
     /// What the browser calls itself.
@@ -46,6 +48,8 @@ struct Flags {
     extensions: Vec<String>,
     /// Whether pages get developer tools.
     opens_tools: bool,
+    /// Whether all pages run in this process.
+    is_single: bool,
 }
 
 /// Reads rules like `MAP *.example.com 127.0.0.1` that give hosts an address.
@@ -83,7 +87,8 @@ impl Flags {
             let (name, value) = word.split_once('=').unwrap_or((word, ""));
             match name {
                 "--remote-debugging-port" => flags.port = value.parse().ok(),
-                "--remote-debugging-address" => flags.address = value.parse().ok(),
+                "--remote-debugging-address" => flags.address = Some(value.to_owned()),
+                "--enable-logging" => flags.shows_console = true,
                 "--remote-debugging-pipe" => flags.has_pipe = true,
                 "--user-agent" => flags.user_agent = Some(value.to_owned()),
                 "--lang" | "--accept-lang" => flags.language = Some(value.to_owned()),
@@ -122,6 +127,7 @@ impl Flags {
                     flags.extensions = value.split(',').map(str::to_owned).collect();
                 }
                 "--auto-open-devtools-for-tabs" => flags.opens_tools = true,
+                "--single-process" => flags.is_single = true,
                 "--autoplay-policy" if value == "no-user-gesture-required" => {
                     web::audio::IS_FREE.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -161,10 +167,24 @@ impl Flags {
             size: self.size.unwrap_or((1280.0, 720.0)),
             insecure: self.is_insecure,
             private: true,
-            console: Arc::new(|_, _| {}),
+            console: self
+                .shows_console
+                .then(|| Arc::new(show_message) as page::Console),
             answer: None,
+            origins: None,
         }
     }
+}
+
+/// Writes what a page wrote to its console the way Chrome logs it.
+fn show_message(level: &str, text: &str) {
+    let level = match level {
+        "error" | "assert" => "ERROR",
+        "warning" => "WARNING",
+        _ => "INFO",
+    };
+    let line = format!("[{}:{level}:CONSOLE] \"{text}\"\n", std::process::id());
+    let _ = std::io::stderr().write_all(line.as_bytes());
 }
 
 /// Makes a browser without pages from flags.
@@ -176,12 +196,18 @@ pub fn make(words: &[String]) -> Result<Arc<Browser>, String> {
     let flags = Flags::parse(words);
     let profile = flags.folder.as_deref().map(Profile::open).transpose();
     let profile = profile.map_err(|error| format!("cannot create user data directory: {error}"))?;
-    Ok(Browser::new(flags.settings(), profile))
+    Ok(Browser::new(flags.settings(), profile, !flags.is_single))
 }
 
 /// Runs the browser until its clients close it.
 pub fn run(words: &[String]) -> ExitCode {
     let flags = Flags::parse(words);
+    let address = flags.address.as_deref().filter(|own| !own.is_empty());
+    let address = address.map_or(Ok(Ipv4Addr::LOCALHOST.into()), str::parse::<IpAddr>);
+    let Ok(address) = address else {
+        eprintln!("Invalid devtools server address");
+        return ExitCode::FAILURE;
+    };
     let profile = match flags.folder.as_deref().map(Profile::open).transpose() {
         Ok(profile) => profile,
         Err(error) => {
@@ -193,7 +219,7 @@ pub fn run(words: &[String]) -> ExitCode {
             return ExitCode::from(21);
         }
     };
-    let browser = Browser::new(flags.settings(), profile);
+    let browser = Browser::new(flags.settings(), profile, !flags.is_single);
     if flags.opens_tools {
         browser.open_tools_for_tabs();
     }
@@ -213,7 +239,6 @@ pub fn run(words: &[String]) -> ExitCode {
         browser.end();
         return ExitCode::SUCCESS;
     };
-    let address = flags.address.unwrap_or(Ipv4Addr::LOCALHOST.into());
     let listener = match TcpListener::bind((address, port)) {
         Ok(listener) => listener,
         Err(error) => {

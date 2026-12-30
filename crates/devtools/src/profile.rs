@@ -7,7 +7,7 @@ use std::fs::{File, TryLockError};
 use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
 use web::shared::Shared;
-use web::storage::{list_areas, new_area};
+use web::storage::list_areas;
 
 /// The name of the file that is locked by the program that uses the folder.
 const LOCK: &str = "sensus.lock";
@@ -50,14 +50,13 @@ impl Profile {
                 jar.store(cookie, false);
             }
         }
-        let mut areas = web::shared::lock(&shared.areas);
         for area in kept.get("areas").items() {
             let texts = area.get("texts").items().iter().filter_map(|pair| {
                 let read = |at: usize| pair.items().get(at)?.as_str().map(str::to_owned);
                 Some((read(0)?, read(1)?))
             });
             if let Some(key) = area.get("key").as_str() {
-                areas.insert(key.to_owned(), new_area(texts));
+                shared.area(key).lock().fill(texts);
             }
         }
     }
@@ -70,7 +69,7 @@ impl Profile {
     pub fn save(&self, jar: &Jar, shared: &Shared) -> Result<(), Error> {
         let lasting = jar.all().into_iter();
         let lasting = lasting.filter(|cookie| cookie.expires.is_some());
-        let areas = list_areas(&web::shared::lock(&shared.areas));
+        let areas = list_areas(shared);
         let areas = areas.into_iter().map(|(key, texts)| {
             let texts = texts.into_iter();
             let texts = texts.map(|(name, text)| Json::Array(vec![name.into(), text.into()]));

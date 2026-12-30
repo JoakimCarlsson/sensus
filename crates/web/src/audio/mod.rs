@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Whether sound may start though the user never did anything.
 pub static IS_FREE: AtomicBool = AtomicBool::new(false);
 /// Whether the user hears the sound of pages.
-static IS_HEARD: AtomicBool = AtomicBool::new(false);
+pub static IS_HEARD: AtomicBool = AtomicBool::new(false);
 
 /// Lets the user hear the sound of pages. Returns whether there is something to
 /// play it.

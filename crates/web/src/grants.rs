@@ -4,7 +4,6 @@ use crate::bind::{Class, call};
 use crate::event::{self, Target};
 use crate::idl::Interface;
 use crate::object::{data, head};
-use crate::shared::lock;
 use crate::web::Web;
 use dom::NodeRef;
 use gc::{Gc, Marker, Trace};
@@ -59,6 +58,8 @@ pub struct Grants {
     /// Single answers for an origin.
     single: Vec<(Option<String>, String, String)>,
 }
+
+ipc::pack_struct!(Grants { given, single });
 
 impl Grants {
     /// Allows an origin, or all if there is none, only these things.
@@ -291,7 +292,7 @@ impl Web {
                 origin = inside(&around, &origin);
             }
         }
-        lock(&self.shared.grants).state(&origin, name).to_owned()
+        self.shared.grants.lock().state(&origin, name).to_owned()
     }
 
     /// Returns what `Notification.permission` says of the current page.

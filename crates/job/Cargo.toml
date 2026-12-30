@@ -6,6 +6,7 @@ license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
+ipc.workspace = true
 css = { workspace = true }
 dom = { workspace = true }
 extract = { workspace = true }

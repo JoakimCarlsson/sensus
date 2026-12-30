@@ -16,7 +16,7 @@ use tools::{Engine, Policy, Reply, Session, TOOLS, plain, redact};
 
 /// What `run --help` prints.
 const HELP: &str = "\
-sensus run FILE.js [--allow-origin URL] [--allow-private-networks] [--download-dir DIR]
+sensus run FILE.js [--allow-origin URL] [--allow-private-networks] [--download-dir DIR] [--isolate]
   An async JavaScript body with page methods, not Node or a shell.
   Example: await page.goto(\"https://example.org\"); return await page.markdown();
   Methods are the browser tools and take an arguments object, a selector or a

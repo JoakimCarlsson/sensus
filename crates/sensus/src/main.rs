@@ -13,6 +13,7 @@ mod run;
 mod serve;
 #[cfg_attr(windows, path = "signals_windows.rs")]
 mod signals;
+mod worker;
 mod wrap;
 
 use arguments::{Arguments, Command};
@@ -23,6 +24,15 @@ fn main() -> ExitCode {
     #[cfg(all(target_env = "gnu", target_feature = "crt-static", unix))]
     names::look_up_alone();
     let words: Vec<String> = std::env::args().skip(1).collect();
+    if words
+        .first()
+        .is_some_and(|word| word == devtools::apart::WORD)
+    {
+        return devtools::apart::run(&words[1..]);
+    }
+    if words.first().is_some_and(|word| word == worker::WORD) {
+        return worker::run(&words[1..]);
+    }
     if chrome::is_wanted(&words) {
         return chrome::run(&words);
     }

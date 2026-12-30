@@ -9,6 +9,7 @@ use crate::service::registry::{Answer, Asked, News, Version, open, tell};
 use crate::web::Web;
 use dom::NodeRef;
 use gc::{AnyGc, List};
+use ipc::{Input, Pack};
 use js::object::Obj;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -194,6 +195,9 @@ pub struct Request {
     pub initiator: &'static str,
     /// Whether the page is not drawn before the response is there.
     pub is_blocking: bool,
+    /// Whether it asks for a module, which a page loads only once no matter how
+    /// it is asked for.
+    pub is_module: bool,
 }
 
 /// The numbers of the place and of the window or worker that ask for something.
@@ -247,6 +251,7 @@ impl Request {
             site: None,
             initiator: "",
             is_blocking: false,
+            is_module: false,
         }
     }
 
@@ -360,6 +365,49 @@ pub struct Response {
     pub trip: Option<Box<Trip>>,
     /// What is to be told about a request for a document or worker.
     pub record: Option<Box<Record>>,
+}
+
+/// Adds an address to bytes for another process.
+pub fn pack_url(url: &Url, out: &mut Vec<u8>) {
+    url.to_string().pack(out);
+}
+
+/// Reads an address of another process.
+pub fn unpack_url(input: &mut Input) -> Option<Url> {
+    Url::parse(&String::unpack(input)?, None)
+}
+
+ipc::pack_enum!(Tainting {
+    0 => Basic,
+    1 => Cors,
+    2 => Opaque,
+    3 => Redirect,
+});
+
+impl Pack for Response {
+    fn pack(&self, out: &mut Vec<u8>) {
+        pack_url(&self.url, out);
+        self.status.pack(out);
+        self.status_text.pack(out);
+        self.headers.pack(out);
+        self.body.pack(out);
+        self.tainting.pack(out);
+        self.is_redirected.pack(out);
+    }
+
+    fn unpack(input: &mut Input) -> Option<Self> {
+        let url = unpack_url(input)?;
+        let status = u16::unpack(input)?;
+        let status_text = String::unpack(input)?;
+        let headers = Pack::unpack(input)?;
+        let body = Pack::unpack(input)?;
+        Some(Response {
+            status_text,
+            tainting: Pack::unpack(input)?,
+            is_redirected: Pack::unpack(input)?,
+            ..Response::new(url, status, headers, body)
+        })
+    }
 }
 
 /// A part of a response.
@@ -573,6 +621,16 @@ pub fn referrer_for(request: &Request) -> Option<String> {
         "origin-when-cross-origin" => Some(if is_same { full() } else { origin() }),
         _ if is_same => Some(full()),
         _ => (!is_downgrade).then(origin),
+    }
+}
+
+impl Response {
+    /// Returns what its server says about how much others are told of it, or
+    /// nothing if it says nothing that browsers know.
+    pub fn referrer_policy(&self) -> Option<String> {
+        let given = self.all("referrer-policy").flat_map(split_list);
+        let last = given.filter(|policy| is_policy(policy)).last();
+        last.map(str::to_owned)
     }
 }
 
@@ -916,8 +974,11 @@ impl Web {
                 && own.place == request.place
                 && own.url == request.url
                 && own.destination == request.destination
-                && own.mode == request.mode
-                && own.credentials == request.credentials
+                && own.is_module == request.is_module
+                && (own.is_module
+                    || own.mode == request.mode
+                        && own.credentials == request.credentials
+                        && own.policy == request.policy)
         };
         let mut fetches = self.roots.fetches.borrow_mut();
         if let Some(same) = fetches.values_mut().find(is_same) {
@@ -1267,16 +1328,20 @@ impl Web {
         let is_worker = ["worker", "sharedworker"].contains(&request.destination);
         let mut resulting = String::new();
         let mut preload = None;
+        let document = match is_document {
+            true => Some(self.window_at(request.place)?),
+            false => None,
+        };
+        let key = match document {
+            Some(global) => self.storage_key_of(&Origin::of(&request.url)?, self.parent_of(global)),
+            None => self.storage_key(self.realm().global),
+        };
+        if is_document || is_worker {
+            crate::service::container::adopt(self, &key);
+        }
         let mut registry = open(&self.shared.services);
         let version = if is_document || is_worker {
-            let global = match is_document {
-                true => self.window_at(request.place)?,
-                false => self.realm().global,
-            };
-            let key = match is_document {
-                true => self.storage_key_of(&Origin::of(&request.url)?, self.parent_of(global)),
-                false => self.storage_key(global),
-            };
+            let global = document.unwrap_or_else(|| self.realm().global);
             let is_apart = is_document && self.is_apart(global);
             let found = registry.find(&key, &request.url).filter(|_| !is_apart);
             let found = found.filter(|own| own.active().is_some());
@@ -1317,6 +1382,8 @@ impl Web {
             resulting,
             preload,
         };
+        drop(registry);
+        crate::service::container::awake(self, &version);
         Some((version, Box::new(asked)))
     }
 
@@ -1450,17 +1517,24 @@ impl Web {
 
     /// Looks at what a server returned.
     fn handle(&self, ticket: u32, outcome: Outcome) {
-        let result = {
+        let (result, refused) = {
             let mut fetches = self.roots.fetches.borrow_mut();
             let Some(waiting) = fetches.get_mut(&ticket) else {
                 return;
             };
             match outcome {
-                Ok(response) => judge(waiting, response),
-                Err(message) => Some(Err(message)),
+                Ok(response) => {
+                    let result = judge(waiting, response);
+                    let is_refused = matches!(result, Some(Err(_)));
+                    (result, is_refused.then(|| waiting.request.clone()))
+                }
+                Err(message) => (Some(Err(message)), None),
             }
         };
         self.report_refusal(ticket, result.as_ref());
+        if let Some((request, outcome)) = refused.as_ref().zip(result.as_ref()) {
+            self.client.served(ticket, request, outcome);
+        }
         match result {
             Some(outcome) => self.finish(ticket, outcome),
             None => self.advance(ticket),

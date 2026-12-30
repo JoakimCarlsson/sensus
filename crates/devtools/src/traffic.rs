@@ -15,7 +15,6 @@ use std::rc::Rc;
 use std::time::Instant;
 use url::Url;
 use web::fetching::{Mode, Outcome, Redirect, Request, Response, referrer_for};
-use web::shared::lock;
 
 /// How much memory bodies may take.
 const MOST_KEPT: usize = 100 * 1024 * 1024;
@@ -459,10 +458,12 @@ impl Agent {
         }
     }
 
-    /// Notes what a service worker answered.
+    /// Notes what a service worker answered, or that a request ended for a reason
+    /// its page found.
     pub fn served(&self, ticket: u32, request: &Request, outcome: &Outcome) {
         let response = match outcome {
             Ok(response) => response,
+            Err(why) if why.starts_with("net::") => return self.failed(ticket, why),
             Err(_) => return self.failed(ticket, "net::ERR_FAILED"),
         };
         self.tell_answer(ticket, request, &head_of(response), Source::Worker);
@@ -1481,7 +1482,7 @@ pub fn run(agent: &Agent, session: &Rc<Session>, name: &str, params: &Json) -> A
                     .filter_map(|place| Url::parse(&agent.address_at(place), None))
                     .collect();
             }
-            let jar = lock(&agent.loader().jar);
+            let jar = agent.loader().jar.lock();
             let known = jar.all().into_iter();
             let fits = known.filter(|cookie| urls.iter().any(|url| cookie.is_for(url)));
             let shown = fits.map(crate::cookies::describe).collect();
@@ -1492,7 +1493,7 @@ pub fn run(agent: &Agent, session: &Rc<Session>, name: &str, params: &Json) -> A
         "setCookie" => {
             let page = Url::parse(&agent.address_at(session.place), None);
             let cookie = crate::cookies::read(params, page.as_ref())?;
-            lock(&agent.loader().jar).store(cookie, false);
+            agent.loader().jar.lock().store(cookie, false);
             Ok(object! { "success": true })
         }
         "setCookies" => {
@@ -1501,7 +1502,7 @@ pub fn run(agent: &Agent, session: &Rc<Session>, name: &str, params: &Json) -> A
             let made: Result<Vec<_>, _> = given
                 .map(|cookie| crate::cookies::read(cookie, page.as_ref()))
                 .collect();
-            let mut jar = lock(&agent.loader().jar);
+            let mut jar = agent.loader().jar.lock();
             for cookie in made? {
                 jar.store(cookie, false);
             }
@@ -1518,7 +1519,7 @@ pub fn run(agent: &Agent, session: &Rc<Session>, name: &str, params: &Json) -> A
                 None => url.or(page).map(|url| url.hostname()),
             };
             let path = params.get("path").as_str();
-            lock(&agent.loader().jar).remove(|cookie| {
+            agent.loader().jar.lock().remove(|cookie| {
                 cookie.name == wanted
                     && host.as_ref().is_none_or(|host| cookie.domain == *host)
                     && path.is_none_or(|path| cookie.path == path)
@@ -1526,7 +1527,7 @@ pub fn run(agent: &Agent, session: &Rc<Session>, name: &str, params: &Json) -> A
             Ok(nothing())
         }
         "clearBrowserCookies" => {
-            lock(&agent.loader().jar).remove(|_| true);
+            agent.loader().jar.lock().remove(|_| true);
             Ok(nothing())
         }
         "getRequestPostData" => {

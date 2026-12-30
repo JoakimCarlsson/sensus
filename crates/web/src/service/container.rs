@@ -16,6 +16,7 @@ use js::vm::ErrorKind;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use url::Url;
 
 /// What an engine knows of service workers.
@@ -424,6 +425,7 @@ fn is_pending(promise: Obj) -> bool {
 fn check_ready(web: &Web, global: Obj, promise: Obj) {
     let key = web.storage_key(global);
     let url = web.creation_url(global);
+    adopt(web, &key);
     let shown = {
         let mut registry = open(&web.shared.services);
         let id = registry.find(&key, &url).map(|own| own.id);
@@ -482,12 +484,30 @@ fn add_job(web: &Web, scope: Url, what: What) -> Obj {
     let reply = (Arc::clone(&web.mailbox), ticket);
     web.shared.use_services();
     web.note_focus();
+    adopt(web, &key);
     let job = Job::new(key.clone(), scope.clone(), what, reply);
     let is_first = open(&web.shared.services).add_job(job);
     if is_first {
         run_jobs(web, &key, &scope);
     }
     promise
+}
+
+/// Notes the service workers of an owner that serve in other processes.
+pub fn adopt(web: &Web, key: &str) {
+    for kept in web.shared.take_services(key) {
+        open(&web.shared.services).adopt(kept);
+    }
+}
+
+/// Starts a service worker if only another process did.
+pub fn awake(web: &Web, version: &Arc<Version>) {
+    if version.is_idle.swap(false, Ordering::AcqRel) {
+        let shown = open(&web.shared.services).show(version.registration);
+        if let Some(shown) = shown {
+            crate::worker::spawn_service(web, Arc::clone(version), shown);
+        }
+    }
 }
 
 /// Goes on with the jobs of a scope.
@@ -535,6 +555,7 @@ fn get_registration(web: &Web, _: Obj, args: &[Value]) -> Result {
     check_origin(web, &url, "documentURL")?;
     let (ticket, promise) = wait(web);
     let key = web.storage_key(web.realm().global);
+    adopt(web, &key);
     let mut registry = open(&web.shared.services);
     let id = registry.find(&key, &url).map(|own| own.id);
     let news = match id.and_then(|id| registry.show(id)) {
@@ -549,6 +570,7 @@ fn get_registration(web: &Web, _: Obj, args: &[Value]) -> Result {
 fn get_registrations(web: &Web, _: Obj, _: &[Value]) -> Result {
     let (ticket, promise) = wait(web);
     let key = web.storage_key(web.realm().global);
+    adopt(web, &key);
     let mut registry = open(&web.shared.services);
     let all = registry.show_all(&key);
     tell(&web.mailbox, News::Listed(ticket, all));
@@ -614,6 +636,8 @@ fn post(web: &Web, this: Obj, args: &[Value]) -> Result {
             None => return Ok(Value::UNDEFINED),
         },
     };
+    drop(registry);
+    awake(web, version);
     let _ = version.give(News::Say(message, from, origin));
     Ok(Value::UNDEFINED)
 }

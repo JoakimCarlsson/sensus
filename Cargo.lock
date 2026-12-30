@@ -43,9 +43,11 @@ dependencies = [
  "css",
  "dom",
  "extract",
+ "font",
  "gc",
  "html",
  "image",
+ "ipc",
  "job",
  "js",
  "json",
@@ -54,6 +56,7 @@ dependencies = [
  "page",
  "render",
  "ring",
+ "sandbox",
  "time",
  "url",
  "web",
@@ -137,6 +140,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ipc"
+version = "0.1.0"
+
+[[package]]
 name = "job"
 version = "0.1.0"
 dependencies = [
@@ -145,6 +152,7 @@ dependencies = [
  "extract",
  "html",
  "image",
+ "ipc",
  "js",
  "json",
  "net",
@@ -169,6 +177,9 @@ dependencies = [
 [[package]]
 name = "json"
 version = "0.1.0"
+dependencies = [
+ "ipc",
+]
 
 [[package]]
 name = "layout"
@@ -209,6 +220,7 @@ name = "net"
 version = "0.1.0"
 dependencies = [
  "compress",
+ "ipc",
  "ring",
  "rustls",
  "url",
@@ -228,6 +240,7 @@ dependencies = [
  "dom",
  "encoding",
  "image",
+ "ipc",
  "net",
  "paint",
  "render",
@@ -321,15 +334,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandbox"
+version = "0.1.0"
+
+[[package]]
 name = "sensus"
 version = "0.1.0"
 dependencies = [
  "devtools",
+ "font",
+ "ipc",
  "job",
  "js",
  "json",
  "net",
  "page",
+ "sandbox",
  "tools",
  "url",
  "web",
@@ -414,6 +434,7 @@ dependencies = [
  "gl",
  "html",
  "image",
+ "ipc",
  "js",
  "json",
  "layout",
