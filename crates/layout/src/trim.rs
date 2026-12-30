@@ -5,6 +5,7 @@ use css::{Property, Word};
 use crate::engine::Engine;
 use crate::geometry::Len;
 use crate::inline::is_central;
+use crate::line::is_under_first;
 use crate::tree::{BoxId, Kind, flag};
 
 impl Engine<'_> {
@@ -12,18 +13,10 @@ impl Engine<'_> {
     /// is to be trimmed: by the box itself, or by a block around it that has
     /// no line, border or padding between its edge and that of this box.
     fn is_trimmed(&self, mut id: BoxId, is_end: bool) -> bool {
-        let (side, padding, border) = if is_end {
-            (
-                Word::TRIM_END,
-                Property::PADDING_BOTTOM,
-                Property::BORDER_BOTTOM_WIDTH,
-            )
+        let side = if is_end {
+            Word::TRIM_END
         } else {
-            (
-                Word::TRIM_START,
-                Property::PADDING_TOP,
-                Property::BORDER_TOP_WIDTH,
-            )
+            Word::TRIM_START
         };
         loop {
             let own = &self.tree[id];
@@ -33,10 +26,13 @@ impl Engine<'_> {
                 if trim == side || trim == Word::TRIM_BOTH {
                     return true;
                 }
-                let has_edge = [padding, border]
-                    .iter()
-                    .any(|property| style.get(*property).resolve(0.0).is_some_and(|w| w > 0.0));
-                if has_edge {
+                let frame = self.frame(id, None);
+                let edge = if is_end {
+                    frame.block() - frame.start()
+                } else {
+                    frame.start()
+                };
+                if edge > Len::ZERO {
                     return false;
                 }
             }
@@ -72,32 +68,72 @@ impl Engine<'_> {
             return Len::ZERO;
         }
         self.is_first.set(in_first);
+        let (over, under) = self.letter_edges(id);
+        self.is_first.set(false);
+        let edge = if is_end == is_under_first(self.axes(id)) {
+            over
+        } else {
+            under
+        };
+        reach - edge
+    }
+
+    /// Returns how far up and down from the base line the parts of letters go
+    /// that `text-box-edge` names.
+    fn letter_edges(&self, id: BoxId) -> (Len, Len) {
         let style = self.style(id);
         let words = style.get(Property::TEXT_BOX_EDGE).items();
         let first = &words[0];
         let last = &words[words.len() - 1];
         let set = self.book.set(style);
         let used = set.first();
-        let (ascent, descent) = if is_central(style) {
-            let half = (used.ascent + used.descent) / 2.0;
-            (half, half)
+        let middle = if is_central(style) {
+            (used.ascent - used.descent) / 2.0
         } else {
-            (used.ascent, used.descent)
+            0.0
         };
-        let edge = if is_end {
-            if words.len() > 1 && last.is(Word::ALPHABETIC) {
-                0.0
-            } else {
-                descent
-            }
-        } else if first.is(Word::CAP) {
+        let over = if first.is(Word::CAP) {
             used.metrics.cap_height * used.scale()
         } else if first.is(Word::EX) {
             used.metrics.x_height * used.scale()
         } else {
-            ascent
+            used.ascent
         };
-        self.is_first.set(false);
-        reach - Len::px(edge.into())
+        let under = if words.len() > 1 && last.is(Word::ALPHABETIC) {
+            0.0
+        } else {
+            used.descent
+        };
+        (
+            Len::px((over - middle).into()),
+            Len::px((under + middle).into()),
+        )
+    }
+
+    /// Returns how far up and down from its base line the content of an element
+    /// in a line goes, whose letters go up and down by `whole`.
+    pub fn trimmed_edges(&self, id: BoxId, whole: (Len, Len)) -> (Len, Len) {
+        let trim = self.style(id).word(Property::TEXT_BOX_TRIM);
+        if trim == Word::NONE {
+            return whole;
+        }
+        let own = self.letter_edges(id);
+        let is_turned = is_under_first(self.axes(id));
+        let (at_over, at_under) = if is_turned {
+            (Word::TRIM_END, Word::TRIM_START)
+        } else {
+            (Word::TRIM_START, Word::TRIM_END)
+        };
+        let pick = |side: Word, own: Len, whole: Len| {
+            if trim == side || trim == Word::TRIM_BOTH {
+                own
+            } else {
+                whole
+            }
+        };
+        (
+            pick(at_over, own.0, whole.0),
+            pick(at_under, own.1, whole.1),
+        )
     }
 }

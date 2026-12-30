@@ -947,7 +947,11 @@ impl Vm {
         if object.proto() == proto {
             return Ok(true);
         }
-        let is_fixed = !object.is_extensible() || object.kind() == Kind::Namespace;
+        let is_theirs = matches!(object.kind(), Kind::Host | Kind::Platform);
+        let hooks = self.hooks.get().filter(|_| is_theirs);
+        let is_fixed = !object.is_extensible()
+            || object.kind() == Kind::Namespace
+            || hooks.is_some_and(|hooks| (hooks.is_fixed)(self, object));
         if is_fixed || object == self.proto(Proto::Object) {
             return Ok(false);
         }

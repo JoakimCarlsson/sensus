@@ -675,19 +675,20 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
 
     /// Finds the variable a name stands for.
     fn resolve(&self, name: Name) -> Found {
-        self.resolve_from(name, self.scopes.len())
+        self.resolve_from(name, self.scopes.len(), false)
     }
 
     /// Finds the variable a name stands for in the first `count` scopes or
-    /// around the function.
-    fn resolve_from(&self, name: Name, count: usize) -> Found {
+    /// around the function. With `skips_with` those of `with` do not count.
+    fn resolve_from(&self, name: Name, count: usize, skips_with: bool) -> Found {
         let mut objects = Vec::new();
         let is_plain = name.0 < known::THIS.0
             || name.0 > known::FUNCTION.0
                 && !matches!(self.unit.texts[name.0 as usize].first(), Some(b'#' | b'%'));
+        let counts = |usage: ScopeUse| is_plain && !(skips_with && usage == ScopeUse::With);
         for scope in self.scopes[..count].iter().rev() {
             if matches!(scope.usage, ScopeUse::With | ScopeUse::Vars) {
-                if is_plain {
+                if counts(scope.usage) {
                     objects.push(Place::Slot {
                         env: scope.env.unwrap_or(NONE),
                         depth: 0,
@@ -728,7 +729,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
         let key = self.unit.key(name);
         while let Some(info) = next {
             if matches!(info.usage, ScopeUse::With | ScopeUse::Vars) {
-                if is_plain {
+                if counts(info.usage) {
                     objects.push(Place::Slot {
                         env: NONE,
                         depth,

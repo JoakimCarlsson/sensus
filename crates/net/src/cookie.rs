@@ -116,6 +116,33 @@ pub struct Cookie {
     created: u64,
 }
 
+ipc::pack_enum!(SameSite {
+    0 => Unset,
+    1 => None,
+    2 => Lax,
+    3 => Strict,
+});
+ipc::pack_struct!(Partition { top, is_cross });
+ipc::pack_struct!(Cookie {
+    name,
+    value,
+    domain,
+    host_only,
+    path,
+    secure,
+    http_only,
+    same_site,
+    expires,
+    partition,
+    is_sourceless,
+    created,
+});
+ipc::pack_struct!(Jar {
+    cookies,
+    count,
+    strict
+});
+
 /// Returns the current time in seconds since the epoch.
 fn now() -> f64 {
     SystemTime::now()

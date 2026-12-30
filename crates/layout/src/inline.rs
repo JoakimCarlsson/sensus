@@ -7,6 +7,7 @@ use crate::engine::{Engine, Range, length};
 use crate::fonts::{FontSet, Used};
 use crate::fragment::{Edge, Fragment};
 use crate::geometry::{Axes, Edges, Len, Logical};
+use crate::runs::Wanted;
 use crate::shaping::{Direction, Shaped, Spacing};
 use crate::tree::{BoxId, Kind, Source, flag};
 use css::style::Style;
@@ -30,7 +31,7 @@ pub struct Run {
 
 impl Run {
     /// Collects where letters are.
-    fn new(shaped: Shaped, first: &Rc<Used>) -> Run {
+    pub(crate) fn new(shaped: Shaped, first: &Rc<Used>) -> Run {
         let count = shaped.pieces.iter().map(|piece| piece.glyphs.len()).sum();
         let mut widths: Vec<(u32, f32)> = Vec::with_capacity(count);
         let mut others: Option<(Len, Len)> = None;
@@ -846,7 +847,7 @@ pub struct Cursor {
     /// The byte in it.
     at: u32,
     /// The elements that are open.
-    open: Vec<BoxId>,
+    open: Rc<Vec<BoxId>>,
 }
 
 /// A part of a line.
@@ -882,7 +883,7 @@ pub struct Line {
     /// Whether nothing is in it that has a height.
     pub is_empty: bool,
     /// The elements that were open before it.
-    pub open: Vec<BoxId>,
+    pub open: Rc<Vec<BoxId>>,
     /// Whether it does not fit although it is as short as it can be.
     pub is_too_long: bool,
 }
@@ -962,20 +963,34 @@ impl Engine<'_> {
             let direction = direction_of(style, axes, item.level);
             let set = self.book.set(style);
             let spacing = spacing_of(style, &set);
-            let mut shaped = set.shape(text, &languages.1, direction, spacing);
+            let mut places = Vec::new();
             if style.word(Property::TEXT_AUTOSPACE) == Word::NORMAL && !unspaced.contains(&at) {
                 let (start, end) = (item.start as usize, item.end as usize);
-                let places = autospace::places(&made.text, start, end, |at| {
+                places = autospace::places(&made.text, start, end, |at| {
                     unspaced.iter().any(|other| {
                         let other = &made.items[*other];
                         (other.start as usize..other.end as usize).contains(&at)
                     })
                 });
+            }
+            let shape = || set.shape(text, &languages.1, direction, spacing);
+            let run = if places.is_empty() {
+                let wanted = Wanted {
+                    text,
+                    set: &set,
+                    language: &languages.1,
+                    direction,
+                    spacing,
+                };
+                let make = || Run::new(shape(), &set.first());
+                self.book.runs.find(wanted, make)
+            } else {
+                let mut shaped = shape();
                 let amount = style.font_size() as f32 / 8.0;
                 autospace::apply(&mut shaped, &places, amount, direction == Direction::Left);
-            }
-            let run = Run::new(shaped, &set.first());
-            made.items[at].kind = ItemKind::Text(Rc::new(run));
+                Rc::new(Run::new(shaped, &set.first()))
+            };
+            made.items[at].kind = ItemKind::Text(run);
         }
         made
     }
@@ -1370,6 +1385,8 @@ impl Engine<'_> {
                     let mut at = start;
                     part.end = start;
                     line.items.push(part);
+                    let from = run.before(start - item.start);
+                    let width_to = |at: u32| Len::above(run.before(at - item.start) - from);
                     while at < item.end {
                         let mut to = at + 1;
                         while to < item.end && !paragraph.breaks[to as usize] {
@@ -1384,15 +1401,13 @@ impl Engine<'_> {
                         } else {
                             text.len()
                         } as u32;
-                        let from = start - item.start;
                         let is_soft = text.ends_with('\u{ad}');
                         let hyphen = if is_soft {
                             self.hyphen_width(item.id)
                         } else {
                             Len::ZERO
                         };
-                        let needed =
-                            before + Len::above(run.width(from, at + shown - item.start)) + hyphen;
+                        let needed = before + width_to(at + shown) + hyphen;
                         let fits = needed <= limits.width || shown == 0;
                         let can_wrap = spaces.wraps || candidate.is_some();
                         if !fits && can_wrap {
@@ -1402,7 +1417,8 @@ impl Engine<'_> {
                             }
                             if spaces.wraps && cuts_of(style) != Cuts::Never {
                                 let rest = limits.width - before;
-                                let cut = self.cut(run, text, at - item.start, from, rest);
+                                let cut =
+                                    self.cut(run, text, at - item.start, start - item.start, rest);
                                 let cut = if cut == 0 && !has_content && at == start {
                                     first_letter(text)
                                 } else {
@@ -1414,7 +1430,7 @@ impl Engine<'_> {
                                     is_full = true;
                                     let last = line.items.last_mut().expect("it was added");
                                     last.end = at;
-                                    last.width = Len::above(run.width(from, at - item.start));
+                                    last.width = width_to(at);
                                     width = before + last.width;
                                     cursor.at = at;
                                     break;
@@ -1426,7 +1442,7 @@ impl Engine<'_> {
                         at = to;
                         let last = line.items.last_mut().expect("it was added");
                         last.end = at;
-                        last.width = Len::above(run.width(from, at - item.start));
+                        last.width = width_to(at);
                         width = before + last.width;
                         cursor.at = at;
                         if paragraph.breaks[at as usize] {
@@ -1508,9 +1524,9 @@ impl Engine<'_> {
                     part.margins = edges;
                     width += part.width;
                     if is_open {
-                        cursor.open.push(item.id);
+                        Rc::make_mut(&mut cursor.open).push(item.id);
                     } else {
-                        cursor.open.pop();
+                        Rc::make_mut(&mut cursor.open).pop();
                     }
                     line.items.push(part);
                     if matches!(self.tree[item.id].kind, Kind::WordBreak) && !is_open {
@@ -1649,7 +1665,7 @@ impl Engine<'_> {
                 has_hyphen: false,
             });
             *width += own;
-            cursor.open.pop();
+            Rc::make_mut(&mut cursor.open).pop();
             cursor.item += 1;
         }
     }
@@ -1852,7 +1868,7 @@ impl Engine<'_> {
         let before = flow.clone();
         let count = filling.len();
         let tops = self.fill_lines_breaking(id, room, flow, filling, None);
-        let page = |top: &Len| (pages.at + *top).0.div_euclid(pages.height.0.max(1));
+        let page = |top: &Len| pages.top_of(*top);
         let (Some(first), Some(last)) = (tops.first().map(page), tops.last().map(page)) else {
             return;
         };
@@ -2050,16 +2066,14 @@ impl Engine<'_> {
     /// Returns where a box would be in a line if it was not placed.
     pub fn static_place(&self, id: BoxId, child: BoxId, at: Len, room: &Room) -> (Len, Edge) {
         let axes = self.axes(id);
-        let own = &self.tree[child];
-        if own.is(flag::WAS_INLINE) {
-            let edge = if axes.is_reversed {
-                Edge::End
-            } else {
-                Edge::Start
-            };
-            return (at, edge);
-        }
-        static_edge(Word::START, axes, room)
+        let is_inline = self.tree[child].is(flag::WAS_INLINE);
+        let (start, _) = static_edge(Word::START, axes, room);
+        let empty = Room {
+            left: if is_inline { at } else { start },
+            width: Len::ZERO,
+            height: None,
+        };
+        static_edge(self.static_word(child, Word::START, axes), axes, &empty)
     }
 }
 

@@ -40,7 +40,10 @@ fn read_stack(vm: &Vm, args: &Args) -> Result {
         let message = "Error.prototype.stack was read from something that is no object";
         return Err(vm.fail(ErrorKind::Type, message));
     };
-    let stack = vm.stack_of(object);
+    let is_read = vm.asked_key() == Some(vm.state.keys.stack);
+    let stack = vm
+        .stack_of(object)
+        .or_else(|| vm.text_of_stack(object).filter(|_| !is_read));
     Ok(stack.map_or(Value::UNDEFINED, |stack| vm.text(&stack)))
 }
 
@@ -52,6 +55,9 @@ fn write_stack(vm: &Vm, args: &Args) -> Result {
     };
     if !args.get(0).is_string() {
         return Err(vm.fail(ErrorKind::Type, "The stack must be a string"));
+    }
+    if let Some(data) = object.data::<ErrorData>() {
+        data.is_bare.set(false);
     }
     vm.set_beside_proto(object, Proto::Error, vm.state.keys.stack, args.get(0))
 }
@@ -95,10 +101,16 @@ impl Vm {
 
     /// Returns the stack of an error as text, if the object is one.
     pub fn stack_of(&self, error: Obj) -> Option<String> {
-        let data = error.data::<ErrorData>()?;
-        if data.is_bare.get() {
+        let is_bare = |data: &ErrorData| data.is_bare.get();
+        if error.data::<ErrorData>().is_none_or(is_bare) {
             return None;
         }
+        self.text_of_stack(error)
+    }
+
+    /// Returns the stack of an error as text, also if a program deleted it.
+    fn text_of_stack(&self, error: Obj) -> Option<String> {
+        let data = error.data::<ErrorData>()?;
         let trace = Place::list(self, &data.frames.borrow());
         Some(format!("{}{trace}", data.title.borrow()))
     }

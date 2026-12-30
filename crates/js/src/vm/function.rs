@@ -2,7 +2,7 @@
 
 use super::state::Failure;
 use super::{ErrorKind, Proto, Realm, Vm};
-use crate::code::{Env, Template};
+use crate::code::{Code, Env, Template};
 use crate::object::{Obj, Object};
 use crate::shape::Attributes;
 use crate::symbol::Key;
@@ -327,9 +327,34 @@ impl Vm {
         };
         let is_function = |frame: &&super::stack::Frame| frame.code.template.read_from != 0;
         let caller = frames[..at].iter().rev().find(is_function);
+        let hides = |own: Gc<Template>| own.strict || own.is_async || own.is_generator;
         match caller {
-            Some(frame) if !frame.code.template.strict => frame.function.into(),
+            Some(frame) if !hides(frame.code.template) => frame.function.into(),
             _ => Value::NULL,
+        }
+    }
+
+    /// Returns what a running function was called with, or `null`.
+    pub(crate) fn arguments_of(&self, function: Obj) -> Value {
+        let mut frames = self.state.stack.frames().iter().rev();
+        let frame = frames.find(|frame| frame.function == function);
+        frame.map_or(Value::NULL, |frame| {
+            self.new_arguments(&frame.args, Some(function), None).into()
+        })
+    }
+
+    /// Returns the key of the property the running instruction reads, if it is
+    /// one that does so.
+    pub(crate) fn asked_key(&self) -> Option<Key> {
+        let frame = self.state.stack.frames().last()?;
+        let op = frame.code.ops.get(frame.next.checked_sub(1)?)?;
+        match op.code {
+            Code::GetProp => Some(frame.code.caches[usize::from(op.c)].key),
+            Code::GetIndex => {
+                let register = self.state.stack.register(frame.base + usize::from(op.c));
+                self.to_key(unsafe { register.read() }).ok()
+            }
+            _ => None,
         }
     }
 
@@ -419,6 +444,18 @@ impl Vm {
     #[cold]
     pub fn fail(&self, kind: ErrorKind, message: &str) -> Thrown {
         self.fail_with(self.new_error(kind, message), Some(kind))
+    }
+
+    /// Throws a new error in the name of whoever called the running function.
+    #[cold]
+    pub(super) fn fail_outside(&self, kind: ErrorKind, message: &str) -> Thrown {
+        let caller = self.state.stack.frames().iter().rev().nth(1);
+        let realm = caller.map(|frame| frame.code.template.realm);
+        let before = self.state.realm.get();
+        self.state.realm.set(realm.or(before));
+        let thrown = self.fail(kind, message);
+        self.state.realm.set(before);
+        thrown
     }
 
     /// Throws an error the engine or the platform made, of a kind if it is none

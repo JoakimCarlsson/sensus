@@ -9,6 +9,9 @@ unsafe extern "system" {
     fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
 }
 
+/// Whether a range can be touched after [`discard`] without asking again.
+pub(crate) const KEEPS_DISCARDED: bool = false;
+
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE: u32 = 0x2000;
 const MEM_DECOMMIT: u32 = 0x4000;

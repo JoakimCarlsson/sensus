@@ -131,6 +131,8 @@ pub struct Book {
     sets: RefCell<FastMap<String, Rc<FontSet>>>,
     /// Whether some font of the page is wanted that is not there.
     has_wishes: Rc<Cell<bool>>,
+    /// Texts that were turned into glyphs.
+    pub(crate) runs: crate::runs::Runs,
 }
 
 /// A family that is tried.
@@ -219,6 +221,7 @@ impl Book {
     pub fn forget(&self) {
         self.near.borrow_mut().clear();
         self.sets.borrow_mut().clear();
+        self.runs.clear();
     }
 
     /// Reports whether text needed fonts that are not there, once.

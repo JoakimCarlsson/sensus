@@ -5,7 +5,7 @@ use crate::event::{self, Target, flag};
 use crate::exotic::Rules;
 use crate::form::attribute;
 use crate::idl::Interface;
-use crate::node::{is_connected, root};
+use crate::node::is_connected;
 use crate::object::data;
 use crate::range::{Point, compare};
 use crate::tree::byte_at;
@@ -161,10 +161,7 @@ pub fn tab_index(node: NodeRef) -> i32 {
         name::textarea,
     ];
     let is_natural = is_natural.iter().any(|local| node.is_html(*local));
-    let is_link = (node.is_html(name::a) || node.is_html(name::area)) && {
-        node.as_element()
-            .is_some_and(|link| link.has_attribute(name::href))
-    };
+    let is_link = crate::activation::address_of(node).is_some();
     let is_media = crate::media::is_media(node);
     if is_natural
         || is_link
@@ -188,6 +185,7 @@ pub fn is_focusable(node: NodeRef) -> bool {
     if !is_connected(node) || css::is_disabled(node) {
         return false;
     }
+    let is_open_dialog = node.is_html(name::dialog) && attribute(node, name::open).is_some();
     if node.is_html(name::input) && crate::form::control_type(node) == "hidden" {
         return false;
     }
@@ -207,7 +205,7 @@ pub fn is_focusable(node: NodeRef) -> bool {
         let is_full = info.is_some_and(|info| info.fullscreen.get() == Some(node));
         return is_full || attribute(node, name::controls).is_some();
     }
-    has_index || tab_index(node) >= 0
+    has_index || is_open_dialog || tab_index(node) >= 0
 }
 
 /// Returns the element that gets the focus when another is asked to have it.
@@ -304,6 +302,9 @@ impl Web {
         let Some(target) = focus_target(node) else {
             return;
         };
+        if !target.is_html(name::area) && !self.may_focus(target) {
+            return;
+        }
         let frame_around = |node: NodeRef| {
             let scope = self.scope_of(self.global_for(node.owner())?)?;
             scope.window().frame.get()
@@ -408,8 +409,10 @@ fn collect_text(
     if breaks > 0 {
         out.push(Piece::Break(breaks));
     }
-    for child in node.children() {
-        collect_text(web, child, &style, out, within);
+    if !web.is_skipping(node, &style) {
+        for child in node.children() {
+            collect_text(web, child, &style, out, within);
+        }
     }
     let next = std::iter::successors(node.next(), |node| node.next());
     let mut next = next.filter(|node| node.as_element().is_some());
@@ -454,8 +457,11 @@ pub fn inner_text(web: &Web, node: NodeRef) -> String {
     if !web.is_rendered(node) {
         return node.text_content();
     }
-    let mut pieces = Vec::new();
     let style = web.style_of(node);
+    if web.is_skipping(node, &style) || web.skipper_around(node).is_some() {
+        return String::new();
+    }
+    let mut pieces = Vec::new();
     for child in node.children() {
         collect_text(web, child, &style, &mut pieces, None);
     }
@@ -643,271 +649,6 @@ fn set_link_part(web: &Web, this: Obj, part: Part, value: Value) -> Result {
         web.set_attribute(node, name::href, &url.to_string());
     }
     Ok(Value::UNDEFINED)
-}
-
-/// Shows a dialog.
-///
-/// # Errors
-///
-/// Fails when the dialog is open another way or has no document.
-pub fn show_dialog(web: &Web, node: NodeRef, is_modal: bool) -> Result {
-    let is_open = attribute(node, name::open).is_some();
-    let info = web.info(node);
-    if is_open && info.is_modal.get() == is_modal {
-        return Ok(Value::UNDEFINED);
-    }
-    if is_open || (is_modal && !is_connected(node)) {
-        let message = if is_open {
-            "The dialog is already open."
-        } else {
-            "The element is not in a Document."
-        };
-        return Err(web.fail_dom("InvalidStateError", message));
-    }
-    if info.is_popover_open.get() {
-        let message = "The dialog is already open as a popover.";
-        return Err(web.fail_dom("InvalidStateError", message));
-    }
-    if !tell_toggle(web, node, "beforetoggle", false, true, None) {
-        return Ok(Value::UNDEFINED);
-    }
-    if attribute(node, name::open).is_some() {
-        return Ok(Value::UNDEFINED);
-    }
-    queue_toggle(web, node, false, true, None);
-    web.set_attribute(node, name::open, "");
-    info.is_modal.set(is_modal);
-    let before = crate::document::info(node.owner()).and_then(|info| info.focused.get());
-    info.focus_before.set(before);
-    let mut inside = node.descendants();
-    let wanted = node
-        .descendants()
-        .find(|node| attribute(*node, name::autofocus).is_some() && is_focusable(*node));
-    let target = wanted.or_else(|| inside.find(|node| is_focusable(*node)));
-    web.move_focus(node.owner(), target.or(is_focusable(node).then_some(node)));
-    Ok(Value::UNDEFINED)
-}
-
-/// Closes a dialog.
-pub fn close_dialog(web: &Web, node: NodeRef, value: Option<String>) {
-    if attribute(node, name::open).is_none() {
-        return;
-    }
-    tell_toggle(web, node, "beforetoggle", true, false, None);
-    if attribute(node, name::open).is_none() {
-        return;
-    }
-    queue_toggle(web, node, true, false, None);
-    web.drop_attribute(node, Namespace::None, name::open);
-    let info = web.info(node);
-    info.is_modal.set(false);
-    if let Some(value) = value {
-        *info.value.borrow_mut() = Some(value);
-    }
-    if let Some(before) = info.focus_before.take() {
-        web.focus(before);
-    }
-    web.queue_task(vec![node.erase()], |web, held| {
-        let node: NodeRef = unsafe { gc::Gc::from_ptr(held[0].as_ptr().cast()) };
-        event::fire_at(web, node, "close", 0);
-    });
-}
-
-/// Closes an open dialog unless a listener to its `cancel` event objects.
-pub fn request_close(web: &Web, node: NodeRef, value: Option<String>) {
-    if attribute(node, name::open).is_some()
-        && event::fire_at(web, node, "cancel", flag::CANCELABLE)
-    {
-        close_dialog(web, node, value);
-    }
-}
-
-/// Tells an element that it is about to open or close, or did. Returns whether
-/// that is fine.
-fn tell_toggle(
-    web: &Web,
-    node: NodeRef,
-    kind: &str,
-    was_open: bool,
-    is_open: bool,
-    source: Option<NodeRef>,
-) -> bool {
-    let realm = web.realm_for(node);
-    web.in_realm(realm, || {
-        let name = |is_open: bool| web.text(if is_open { "open" } else { "closed" });
-        let fields = [
-            ("oldState", name(was_open)),
-            ("newState", name(is_open)),
-            ("source", web.wrap_or_null(source)),
-        ];
-        let flags = if kind == "beforetoggle" && is_open {
-            flag::CANCELABLE
-        } else {
-            0
-        };
-        let interface = Interface::named("ToggleEvent");
-        let made = event::new_event(web, interface, kind, flags, &fields);
-        event::dispatch_to(web, Target::Node(node), made, None)
-    })
-}
-
-/// Tells an element later that it opened or closed.
-pub fn queue_toggle(
-    web: &Web,
-    node: NodeRef,
-    was_open: bool,
-    is_open: bool,
-    source: Option<NodeRef>,
-) {
-    let info = web.info(node);
-    let count = info.toggles.get() + 1;
-    info.toggles.set(count);
-    if count == 1 {
-        info.was_open.set(was_open);
-    }
-    let mut held = vec![node.erase()];
-    held.extend(source.map(|source| source.erase()));
-    web.queue_task(held, move |web, held| {
-        let node: NodeRef = unsafe { gc::Gc::from_ptr(held[0].as_ptr().cast()) };
-        let source = held
-            .get(1)
-            .map(|cell| -> NodeRef { unsafe { gc::Gc::from_ptr(cell.as_ptr().cast()) } });
-        let info = web.info(node);
-        if info.toggles.get() == count {
-            info.toggles.set(0);
-            tell_toggle(web, node, "toggle", info.was_open.get(), is_open, source);
-        }
-    });
-}
-
-/// Returns how a popover behaves, if an element is one.
-pub fn popover_kind(node: NodeRef) -> Option<&'static str> {
-    let value = attribute(node, name::popover)?.to_ascii_lowercase();
-    Some(match value.as_str() {
-        "" | "auto" => "auto",
-        "hint" => "hint",
-        _ => "manual",
-    })
-}
-
-/// Fails unless an element is a popover in a state in which it can be changed.
-fn check_popover(web: &Web, node: NodeRef) -> Result<()> {
-    if popover_kind(node).is_none() {
-        let message =
-            "Not supported on elements that do not have a valid value for the 'popover' attribute.";
-        return Err(web.fail_dom("NotSupportedError", message));
-    }
-    if !is_connected(node) {
-        let message = "Invalid on popover elements which are not connected.";
-        return Err(web.fail_dom("InvalidStateError", message));
-    }
-    Ok(())
-}
-
-/// Shows a popover.
-///
-/// # Errors
-///
-/// Fails when the element is none or cannot be shown.
-pub fn show_popover(web: &Web, node: NodeRef, source: Option<NodeRef>) -> Result<()> {
-    check_popover(web, node)?;
-    let info = web.info(node);
-    if info.is_popover_open.get() {
-        return Ok(());
-    }
-    if node.is_html(name::dialog) && attribute(node, name::open).is_some() {
-        let message = "The dialog is already open.";
-        return Err(web.fail_dom("InvalidStateError", message));
-    }
-    if !tell_toggle(web, node, "beforetoggle", false, true, source) {
-        return Ok(());
-    }
-    check_popover(web, node)?;
-    if info.is_popover_open.get() {
-        return Ok(());
-    }
-    if popover_kind(node) == Some("auto") {
-        let open: Vec<NodeRef> = root(node)
-            .descendants()
-            .filter(|other| {
-                *other != node
-                    && popover_kind(*other).is_some_and(|kind| kind != "manual")
-                    && crate::info::info(*other).is_some_and(|info| info.is_popover_open.get())
-                    && !other.contains(node)
-                    && source.is_none_or(|source| !other.contains(source))
-            })
-            .collect();
-        for other in open {
-            hide_popover(web, other, true)?;
-        }
-    }
-    info.is_popover_open.set(true);
-    node.touch();
-    queue_toggle(web, node, false, true, source);
-    let mut inside = std::iter::once(node).chain(node.descendants());
-    let target =
-        inside.find(|node| attribute(*node, name::autofocus).is_some() && is_focusable(*node));
-    if let Some(target) = target {
-        let before = crate::document::info(node.owner()).and_then(|info| info.focused.get());
-        info.focus_before.set(before);
-        web.focus(target);
-    }
-    Ok(())
-}
-
-/// Hides a popover.
-///
-/// # Errors
-///
-/// Fails when the element is none.
-pub fn hide_popover(web: &Web, node: NodeRef, tells: bool) -> Result<()> {
-    if tells {
-        check_popover(web, node)?;
-    }
-    let info = web.info(node);
-    if !info.is_popover_open.get() {
-        return Ok(());
-    }
-    let inside: Vec<NodeRef> = node
-        .descendants()
-        .filter(|node| crate::info::info(*node).is_some_and(|info| info.is_popover_open.get()))
-        .collect();
-    for inner in inside {
-        hide_popover(web, inner, tells)?;
-    }
-    if tells {
-        tell_toggle(web, node, "beforetoggle", true, false, None);
-        if !info.is_popover_open.get() {
-            return Ok(());
-        }
-        queue_toggle(web, node, true, false, None);
-    }
-    info.is_popover_open.set(false);
-    node.touch();
-    if let Some(before) = info.focus_before.take()
-        && tells
-    {
-        web.focus(before);
-    }
-    Ok(())
-}
-
-/// Shows or hides a popover.
-fn toggle_popover(web: &Web, this: Obj, args: &[Value]) -> Result {
-    let node = web.node(this);
-    let force = args[0]
-        .as_bool()
-        .or_else(|| web.field(args[0], "force").as_bool());
-    let source = web.as_node(web.field(args[0], "source"));
-    let is_open = web.info(node).is_popover_open.get();
-    if is_open && force != Some(true) {
-        hide_popover(web, node, true)?;
-    } else if !is_open && force != Some(false) {
-        show_popover(web, node, source)?;
-    } else {
-        check_popover(web, node)?;
-    }
-    Ok(web.info(node).is_popover_open.get().into())
 }
 
 /// Makes the object `new Image()` returns.
@@ -1197,7 +938,7 @@ pub const CLASSES: &[Class] = &[
             }),
             both(
                 "popover",
-                |web, this, _| Ok(web.optional(popover_kind(web.node(this)))),
+                |web, this, _| Ok(web.optional(crate::front::popover_kind(web.node(this)))),
                 |web, this, args| {
                     let node = web.node(this);
                     if args[0].is_nullish() {
@@ -1210,14 +951,16 @@ pub const CLASSES: &[Class] = &[
             ),
             call("showPopover", |web, this, args| {
                 let source = web.as_node(web.field(args[0], "source"));
-                show_popover(web, web.node(this), source)?;
+                crate::front::show_popover(web, web.node(this), source)?;
                 Ok(Value::UNDEFINED)
             }),
             call("hidePopover", |web, this, _| {
-                hide_popover(web, web.node(this), true)?;
+                crate::front::hide_popover(web, web.node(this), crate::front::Hiding::ASKED)?;
                 Ok(Value::UNDEFINED)
             }),
-            call("togglePopover", toggle_popover),
+            call("togglePopover", |web, this, args| {
+                crate::front::toggle_popover(web, web.node(this), args[0])
+            }),
         ],
     ),
     (
@@ -1337,7 +1080,7 @@ pub const CLASSES: &[Class] = &[
                     let is_ordered = web.info(node).is_ordered.get();
                     let is_forced = !web.info(node).is_parsed.get() && !is_ordered;
                     let has = attribute(node, name::async_).is_some();
-                    Ok((has || is_forced && crate::script::is_loose(web, node)).into())
+                    Ok((has || is_forced).into())
                 },
                 |web, this, args| {
                     let node = web.node(this);
@@ -1373,19 +1116,21 @@ pub const CLASSES: &[Class] = &[
                 },
             ),
             call("show", |web, this, _| {
-                show_dialog(web, web.node(this), false)
+                crate::front::show_dialog(web, web.node(this), false, None)?;
+                Ok(Value::UNDEFINED)
             }),
             call("showModal", |web, this, _| {
-                show_dialog(web, web.node(this), true)
+                crate::front::show_dialog(web, web.node(this), true, None)?;
+                Ok(Value::UNDEFINED)
             }),
             call("close", |web, this, args| {
                 let value = args[0].as_string().map(|text| text.to_string());
-                close_dialog(web, web.node(this), value);
+                crate::front::close_dialog(web, web.node(this), value, None);
                 Ok(Value::UNDEFINED)
             }),
             call("requestClose", |web, this, args| {
                 let value = args[0].as_string().map(|text| text.to_string());
-                request_close(web, web.node(this), value);
+                crate::front::request_close(web, web.node(this), value, None);
                 Ok(Value::UNDEFINED)
             }),
         ],
@@ -1466,7 +1211,11 @@ pub const CLASSES: &[Class] = &[
                 Ok(attributes.any(|(name, _)| name == wanted).into())
             }),
             call("setAttribute", |web, this, args| {
-                let (name, value) = (web.string(args[0]), web.string(args[1]));
+                let (name, value) = (instruction_name(web, args[0])?, web.string(args[1]));
+                if has_lone(args[1]) || !value.chars().all(html::names::is_allowed) {
+                    let message = "The value has a character that is not allowed.";
+                    return Err(web.fail_dom("InvalidCharacterError", message));
+                }
                 change_instruction(web, web.node(this), &name, Some(value))?;
                 Ok(Value::UNDEFINED)
             }),
@@ -1476,7 +1225,7 @@ pub const CLASSES: &[Class] = &[
             }),
             call("toggleAttribute", |web, this, args| {
                 let node = web.node(this);
-                let wanted = web.string(args[0]);
+                let wanted = instruction_name(web, args[0])?;
                 let mut attributes = instruction_attributes(node).into_iter();
                 let has = attributes.any(|(name, _)| name == wanted);
                 let wants = args[1].as_bool().unwrap_or(!has);
@@ -1489,45 +1238,36 @@ pub const CLASSES: &[Class] = &[
     ),
 ];
 
-/// Reads the data of a processing instruction as attributes, or nothing if it
-/// is something else.
+/// Returns the attributes in the data of a processing instruction.
 fn instruction_attributes(node: NodeRef) -> Vec<(String, String)> {
     let data = crate::node::value_of(node).unwrap_or_default();
-    let mut rest = data.trim_start_matches(['\t', '\n', '\r', ' ']);
-    let mut found: Vec<(String, String)> = Vec::new();
-    while !rest.is_empty() {
-        let Some((name, after)) = rest.split_once('=') else {
-            return Vec::new();
-        };
-        let name = name.trim_end();
-        let after = after.trim_start();
-        let Some(quote) = after.chars().next().filter(|c| "\"'".contains(*c)) else {
-            return Vec::new();
-        };
-        let Some((value, more)) = after[1..].split_once(quote) else {
-            return Vec::new();
-        };
-        if !crate::xml::is_name(name) || found.iter().any(|(known, _)| known == name) {
-            return Vec::new();
-        }
-        let value = value
-            .replace("&quot;", "\"")
-            .replace("&apos;", "'")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&amp;", "&");
-        found.push((name.to_owned(), value));
-        rest = more.trim_start_matches(['\t', '\n', '\r', ' ']);
+    html::instruction_attributes(&data)
+}
+
+/// Reads a name for an attribute of a processing instruction.
+///
+/// # Errors
+///
+/// Fails when it is not a name.
+fn instruction_name(web: &Web, value: Value) -> Result<String> {
+    let name = web.string(value);
+    if !has_lone(value) && crate::xml::is_name(&name) {
+        return Ok(name);
     }
-    found
+    let message = format!("'{name}' is not a valid attribute name.");
+    Err(web.fail_dom("InvalidCharacterError", &message))
+}
+
+/// Reports whether a string has a surrogate without a partner.
+pub(crate) fn has_lone(value: Value) -> bool {
+    value.as_string().is_some_and(|raw| {
+        let mut points = raw.chars().code_points();
+        points.any(|c| (0xd800..0xe000).contains(&c))
+    })
 }
 
 /// Changes or removes an attribute in the data of a processing instruction.
 fn change_instruction(web: &Web, node: NodeRef, name: &str, value: Option<String>) -> Result<()> {
-    if value.is_some() && !crate::xml::is_name(name) {
-        let message = format!("'{name}' is not a valid attribute name.");
-        return Err(web.fail_dom("InvalidCharacterError", &message));
-    }
     let mut attributes = instruction_attributes(node);
     match (
         attributes.iter_mut().find(|(known, _)| known == name),

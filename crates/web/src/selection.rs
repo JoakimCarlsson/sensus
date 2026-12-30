@@ -127,6 +127,9 @@ impl Web {
 
     /// Tells programs soon that something else is selected.
     fn selection_changed(&self, object: Obj) {
+        if css::parse::may_skip() {
+            crate::info::bump();
+        }
         if selection(&object).is_told.replace(true) {
             return;
         }

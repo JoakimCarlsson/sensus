@@ -154,6 +154,8 @@ pub struct Hand {
     field: Cell<Option<(NodeRef, u32)>>,
     /// What may be dragged from where the button was pressed.
     draggable: Cell<Option<NodeRef>>,
+    /// The popover that the button was pressed on, or whose button was.
+    pub popover: Cell<Option<NodeRef>>,
     /// The element whose corner is pulled, and its size when that began.
     sized: Cell<Option<(NodeRef, (f64, f64))>>,
     /// What is dragged.
@@ -189,6 +191,7 @@ unsafe impl Trace for Hand {
         self.chosen.trace(marker);
         self.captured.trace(marker);
         self.draggable.trace(marker);
+        self.popover.trace(marker);
         self.drag_over.trace(marker);
         if let Some((node, _)) = self.anchor.get() {
             node.trace(marker);
@@ -634,7 +637,7 @@ impl Web {
                 if !self.tell_mouse(target, kind, &moment, None) && before == 0 {
                     hand.is_quiet.set(true);
                 }
-                self.dismiss(target);
+                self.press_popover(target);
                 hand.clicked.set(Some(target));
                 hand.clicks.set(moment.detail);
                 hand.start.set((mouse.x, mouse.y));
@@ -660,6 +663,7 @@ impl Web {
                     "pointermove"
                 };
                 self.tell_mouse(target, kind, &moment, None);
+                self.dismiss_popovers(target);
                 if !hand.is_quiet.get() {
                     self.tell_mouse(target, "mouseup", &moment, None);
                 }
@@ -693,7 +697,7 @@ impl Web {
             detail: self.roots.hand.clicks.get(),
             ..*moment
         };
-        if moment.detail == 0 || !crate::node::is_connected(pressed) {
+        if moment.detail == 0 || moment.button < 0 || !crate::node::is_connected(pressed) {
             return;
         }
         let Some(target) = shared(self, target, pressed) else {
@@ -717,25 +721,6 @@ impl Web {
         }
         if moment.detail % 2 == 0 && crate::node::is_connected(target) {
             self.tell_mouse(target, "dblclick", moment, None);
-        }
-    }
-
-    /// Closes popovers and dialogs that close when something else is pressed.
-    fn dismiss(&self, target: NodeRef) {
-        let document = target.owner();
-        let open = crate::node::with_shadows(document).filter(|node| {
-            info(*node).is_some_and(|info| info.is_popover_open.get())
-                && crate::html::popover_kind(*node) != Some("manual")
-                && !contains_with_shadows(*node, target)
-        });
-        let opens = around(self, target).any(|node| attribute(node, name::popovertarget).is_some());
-        if opens {
-            return;
-        }
-        for node in self.hold(open.collect()).iter() {
-            if crate::html::hide_popover(self, *node, true).is_err() {
-                self.take_exception();
-            }
         }
     }
 
@@ -1321,6 +1306,9 @@ impl Web {
 /// Reports whether the mouse is over an element.
 pub fn is_hovered(web: &Web, node: NodeRef) -> bool {
     let over = web.roots.hand.over.borrow();
+    if over.is_empty() {
+        return false;
+    }
     if node.browsers_host().is_some() {
         let mut inner = over.iter().filter_map(|spot| spot.inner);
         return inner.any(|inner| contains_with_shadows(node, inner));

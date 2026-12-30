@@ -63,6 +63,11 @@ pub struct DocumentInfo {
     pub focused: Noted<Option<NodeRef>>,
     /// The element that fills the screen.
     pub fullscreen: Noted<Option<NodeRef>>,
+    /// The popovers that are shown and close by themselves, the last one on
+    /// top, and whether each is among the hints.
+    pub popovers: RefCell<Vec<(NodeRef, bool)>>,
+    /// Whether something chose what has the focus, so that `autofocus` does not.
+    pub is_focus_chosen: Cell<bool>,
     /// The element the address points at.
     pub target: Noted<Option<NodeRef>>,
     /// What reads its source.
@@ -102,6 +107,12 @@ pub struct DocumentInfo {
     pub modified: RefCell<String>,
     /// How many scripts must not write.
     pub no_write: Cell<u32>,
+    /// How many changes of it are being made in which programs that write into
+    /// it fail.
+    pub bars_write: Cell<u32>,
+    /// Whether markup in it may declare shadow roots although it is in no
+    /// window.
+    pub takes_shadows: Cell<bool>,
     /// Whether `document.designMode` is on.
     pub is_editable: Cell<bool>,
     /// Tells it from others in the history.
@@ -127,6 +138,10 @@ pub struct DocumentInfo {
     pub view: RefCell<Option<crate::scene::Kept>>,
     /// How far the window is scrolled.
     pub scroll: Cell<(f64, f64)>,
+    /// How often the window or something in it was scrolled.
+    pub scrolls: Cell<u64>,
+    /// The dialogs that block the rest of the document, the last one on top.
+    pub modals: RefCell<Vec<NodeRef>>,
     /// The sides it was scrolled towards last, clockwise from the top.
     pub scrolled_to: Cell<[bool; 4]>,
     /// The elements that are scrolled.
@@ -137,6 +152,10 @@ pub struct DocumentInfo {
     pub snaps: RefCell<Vec<crate::snap::Snap>>,
     /// The view transitions in it that are not over, as `ViewTransition`s.
     pub transitions: RefCell<Vec<Obj>>,
+    /// What reads the streams of markup that go into it.
+    pub flows: RefCell<Vec<Obj>>,
+    /// Elements with `content-visibility: auto` or a remembered size.
+    pub skipping: RefCell<Vec<NodeRef>>,
     /// What the user changed in elements that can be edited.
     pub changes: crate::changes::Changes,
     /// Pictures that were loaded for it.
@@ -145,8 +164,9 @@ pub struct DocumentInfo {
     pub sheets_waiting: Cell<u32>,
     /// Whether what the parser inserted is being followed.
     pub is_following: Cell<bool>,
-    /// The script that waits for them, if it needs nothing else.
-    pub held_script: Cell<Option<NodeRef>>,
+    /// The elements it is not drawn before: they name a part of it or ask for
+    /// something that is not there yet.
+    pub holders: RefCell<Vec<NodeRef>>,
     /// Its animations.
     pub motion: crate::motion::Motion,
     /// What is selected in it, as a `Selection`.
@@ -164,8 +184,12 @@ unsafe impl Trace for DocumentInfo {
         self.current_script.trace(marker);
         self.focused.get().trace(marker);
         self.fullscreen.get().trace(marker);
+        self.modals.borrow().trace(marker);
+        for (popover, _) in self.popovers.borrow().iter() {
+            popover.trace(marker);
+        }
         self.target.get().trace(marker);
-        self.held_script.trace(marker);
+        self.holders.borrow().trace(marker);
         self.scrolled.borrow().trace(marker);
         self.scroll_events.borrow().trace(marker);
         self.snaps
@@ -174,6 +198,8 @@ unsafe impl Trace for DocumentInfo {
             .for_each(|snap| snap.trace(marker));
         self.changes.trace(marker);
         self.transitions.borrow().trace(marker);
+        self.flows.borrow().trace(marker);
+        self.skipping.borrow().trace(marker);
         self.album.trace(marker);
         self.motion.trace(marker);
         self.selection.trace(marker);
@@ -247,6 +273,8 @@ impl Web {
             current_script: Cell::new(None),
             focused: Noted::new(None),
             fullscreen: Noted::new(None),
+            popovers: RefCell::default(),
+            is_focus_chosen: Cell::new(false),
             target: Noted::new(None),
             parser: RefCell::default(),
             xml: RefCell::default(),
@@ -266,6 +294,8 @@ impl Web {
             csp: RefCell::default(),
             modified: RefCell::default(),
             no_write: Cell::new(0),
+            bars_write: Cell::new(0),
+            takes_shadows: Cell::new(false),
             is_editable: Cell::new(false),
             number: Cell::new(self.next_number()),
             children: Cell::new(0),
@@ -279,18 +309,22 @@ impl Web {
             album: crate::picture::Album::default(),
             sheets_waiting: Cell::new(0),
             is_following: Cell::new(false),
-            held_script: Cell::new(None),
+            holders: RefCell::default(),
             view: RefCell::default(),
             motion: crate::motion::Motion::default(),
             selection: Cell::new(None),
             moments: Cell::default(),
             script_line: Cell::new(0),
             scroll: Cell::default(),
+            scrolls: Cell::new(0),
+            modals: RefCell::default(),
             scrolled_to: Cell::default(),
             scrolled: RefCell::default(),
             scroll_events: RefCell::default(),
             snaps: RefCell::default(),
             transitions: RefCell::default(),
+            flows: RefCell::default(),
+            skipping: RefCell::default(),
             changes: crate::changes::Changes::default(),
         };
         let made = self.heap.alloc(made);
@@ -308,6 +342,8 @@ impl Web {
         made_info.is_xml.set(old.is_xml.get());
         made_info.is_made_xml.set(old.is_made_xml.get());
         made_info.encoding.set(old.encoding.get());
+        let takes_shadows = old.takes_shadows.get() || old.global.get().is_some();
+        made_info.takes_shadows.set(takes_shadows);
         document_of(to).info.set(document_of(made).info.get());
     }
 
@@ -811,11 +847,29 @@ fn has_names(document: NodeRef) -> bool {
 
 /// Fails for documents whose source programs cannot write.
 fn check_writable(web: &Web, this: Obj, method: &str) -> Result<()> {
+    if own_info(web, this).bars_write.get() > 0 {
+        let message = format!("The document is being changed, which {method}() must not do.");
+        return Err(web.fail_dom("InvalidStateError", &message));
+    }
     if document_of(web.node(this)).mode.get() == Mode::Html {
         return Ok(());
     }
     let message = format!("Only HTML documents support {method}().");
     Err(web.fail_dom("InvalidStateError", &message))
+}
+
+/// Checks that a document may use cookies.
+///
+/// # Errors
+///
+/// Fails if it belongs to no origin.
+fn check_cookies(web: &Web, document: NodeRef) -> Result<()> {
+    let scope = web.global_for(document).and_then(|it| web.scope_of(it));
+    if scope.is_some_and(|scope| scope.origin.borrow().is_opaque()) {
+        let message = "Access is denied for this document: it belongs to no origin.";
+        return Err(web.fail_dom("SecurityError", message));
+    }
+    Ok(())
 }
 
 /// Opens a document to be written anew.
@@ -966,12 +1020,8 @@ pub const CLASSES: &[Class] = &[
             }),
             call("createProcessingInstruction", |web, this, args| {
                 let (target, text) = (web.string(args[0]), web.string(args[1]));
-                let has_lone = args[0].as_string().is_some_and(|raw| {
-                    raw.chars()
-                        .code_points()
-                        .any(|c| (0xd800..0xe000).contains(&c))
-                });
-                if has_lone || !crate::xml::is_name(&target) || text.contains("?>") {
+                let is_name = crate::xml::is_name(&target) && !crate::html::has_lone(args[0]);
+                if !is_name || text.contains("?>") {
                     let message = format!("The target provided ('{target}') is not a valid name.");
                     return Err(web.fail_dom("InvalidCharacterError", &message));
                 }
@@ -1178,12 +1228,14 @@ pub const CLASSES: &[Class] = &[
             both(
                 "cookie",
                 |web, this, _| {
+                    check_cookies(web, web.node(this))?;
                     let url = own_info(web, this).url.borrow().clone();
                     let site = web.global_for(web.node(this));
                     let site = site.map(|global| web.site_around(global));
                     Ok(web.text(&web.client.cookies(&url, site.as_ref())))
                 },
                 |web, this, args| {
+                    check_cookies(web, web.node(this))?;
                     let url = own_info(web, this).url.borrow().clone();
                     let text = web.string(args[0]);
                     let site = web.global_for(web.node(this));
@@ -1215,6 +1267,7 @@ pub const CLASSES: &[Class] = &[
                     let text = web.string(args[0]).to_ascii_lowercase();
                     if text == "on" || text == "off" {
                         own_info(web, this).is_editable.set(text == "on");
+                        web.node(this).touch();
                     }
                     Ok(Value::UNDEFINED)
                 },
@@ -1263,14 +1316,28 @@ pub const CLASSES: &[Class] = &[
             }),
             call("parseFromString", |web, this, args| {
                 let sink = "DOMParser parseFromString";
-                let markup = web.compliant(args[0], crate::trusted::Trust::Html, sink)?;
-                let (text, kind) = (web.string(markup), web.string(args[1]));
+                let kind = web.string(args[1]);
+                let is_html = kind == "text/html";
+                let node = web.scope().document();
+                let (text, wish) = match is_html {
+                    true => {
+                        let none = Value::UNDEFINED;
+                        let made = web.compliant_markup(node, args[0], none, sink, false)?;
+                        (made.0, made.1.settle(web)?)
+                    }
+                    false => {
+                        let trust = crate::trusted::Trust::Html;
+                        let text = web.compliant(args[0], trust, sink)?;
+                        (web.string(text), crate::sanitizer::Wish::default())
+                    }
+                };
                 let owner = data::<ParserData>(&this).map(|data| data.0);
                 let url = owner
                     .and_then(info)
                     .map_or_else(blank, |info| info.url.borrow().clone());
-                if kind == "text/html" {
-                    return Ok(web.wrap(crate::markup::parse_document(web, &text, url, false)));
+                if is_html {
+                    let made = crate::markup::parse_document(web, &text, url, false, wish.filter);
+                    return Ok(web.wrap(made));
                 }
                 let document = web.new_document(Mode::Xml, url, &kind);
                 info(document).expect("just made").is_xml.set(true);

@@ -1,21 +1,21 @@
 //! `Cache` and `CacheStorage`: responses programs keep.
 
 use crate::bind::{Class, call};
-use crate::fetching::Request;
+use crate::fetching::{Request, pack_url, unpack_url};
 use crate::http::{self, Guard, Packed, joined};
 use crate::idl::Interface;
 use crate::mime::split_list;
 use crate::object::data;
-use crate::shared::lock;
+
 use crate::streams;
 use crate::web::Web;
 use gc::{Marker, Trace};
+use ipc::{Input, Pack, Store, pack_struct};
 use js::object::Obj;
 use js::value::{Kind, Result, Value};
 use js::vm::ErrorKind;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use url::Url;
 
 /// A response with the request it is for.
@@ -27,22 +27,110 @@ pub struct Entry {
     response: Packed,
 }
 
-/// The entries of a cache. Programs can use it after it was deleted.
-type Entries = Arc<Mutex<Vec<Entry>>>;
+impl Pack for Entry {
+    fn pack(&self, out: &mut Vec<u8>) {
+        pack_url(&self.request.url, out);
+        self.request.method.pack(out);
+        self.request.headers.pack(out);
+        self.response.pack(out);
+    }
 
-/// The caches by origin, with their names in the order they were made.
-pub type Caches = HashMap<String, Vec<(String, Entries)>>;
+    fn unpack(input: &mut Input) -> Option<Self> {
+        let mut request = Request::get(unpack_url(input)?, "empty");
+        request.method = Pack::unpack(input)?;
+        request.headers = Pack::unpack(input)?;
+        Some(Entry {
+            request,
+            response: Pack::unpack(input)?,
+        })
+    }
+}
+
+/// A cache.
+#[derive(Default)]
+struct Drawer {
+    /// Its number.
+    id: u32,
+    /// Its name.
+    name: String,
+    /// Whether it was deleted. Programs that opened it can still use it.
+    is_gone: bool,
+    /// What is in it.
+    entries: Vec<Entry>,
+}
+
+pack_struct!(Drawer {
+    id,
+    name,
+    is_gone,
+    entries
+});
+
+/// The caches of an origin in the order they were made.
+#[derive(Default)]
+pub struct Cabinet {
+    /// The number of the last one.
+    last: u32,
+    /// All.
+    drawers: Vec<Drawer>,
+}
+
+pack_struct!(Cabinet { last, drawers });
+
+impl Cabinet {
+    /// Returns those that were not deleted.
+    fn present(&self) -> impl Iterator<Item = &Drawer> {
+        self.drawers.iter().filter(|own| !own.is_gone)
+    }
+
+    /// Returns the number of the one with a name, which is made if needed.
+    fn open(&mut self, name: String) -> u32 {
+        if let Some(own) = self.present().find(|own| own.name == name) {
+            return own.id;
+        }
+        self.last += 1;
+        self.drawers.push(Drawer {
+            id: self.last,
+            name,
+            ..Drawer::default()
+        });
+        self.last
+    }
+}
 
 /// The data of a `Cache`.
-struct CacheData(Entries);
+#[derive(Clone)]
+struct CacheData {
+    /// The caches of its origin.
+    cabinet: Arc<Store<Cabinet>>,
+    /// Its number there.
+    id: u32,
+}
 
 unsafe impl Trace for CacheData {
     fn trace(&self, _: &mut Marker) {}
 }
 
-/// Returns the entries of a cache.
-fn entries(object: &Obj) -> &Entries {
-    &data::<CacheData>(object).expect("the object is a cache").0
+impl CacheData {
+    /// Looks at the entries.
+    fn see<R>(&self, work: impl FnOnce(&[Entry]) -> R) -> R {
+        let cabinet = self.cabinet.lock();
+        let own = cabinet.drawers.iter().find(|own| own.id == self.id);
+        work(own.map_or(&[], |own| &own.entries))
+    }
+
+    /// Changes the entries.
+    fn change<R: Default>(&self, work: impl FnOnce(&mut Vec<Entry>) -> R) -> R {
+        let mut cabinet = self.cabinet.lock();
+        let mut drawers = cabinet.drawers.iter_mut();
+        let own = drawers.find(|own| own.id == self.id);
+        own.map(|own| work(&mut own.entries)).unwrap_or_default()
+    }
+}
+
+/// Returns the data of a cache.
+fn cache(object: &Obj) -> &CacheData {
+    data::<CacheData>(object).expect("the object is a cache")
 }
 
 /// What does not matter when requests are compared.
@@ -102,11 +190,11 @@ fn check_origin(web: &Web) -> Result<()> {
     Ok(())
 }
 
-/// Does something with the caches of the origin.
-fn with_all<R>(web: &Web, work: impl FnOnce(&mut Vec<(String, Entries)>) -> R) -> Result<R> {
+/// Returns the caches of the origin.
+fn cabinet(web: &Web) -> Result<Arc<Store<Cabinet>>> {
     check_origin(web)?;
     let key = web.storage_key(web.realm().global);
-    Ok(work(lock(&web.shared.caches).entry(key).or_default()))
+    Ok(web.shared.cabinet(&key))
 }
 
 /// Returns the request a program looks for, or nothing for one no entry can
@@ -120,21 +208,23 @@ fn wanted(web: &Web, value: Value, options: Options) -> Result<Option<Request>> 
 fn find(web: &Web, this: Obj, args: &[Value]) -> Result<Vec<Entry>> {
     let options = Options::read(web, args[1]);
     if args[0].is_undefined() {
-        return Ok(lock(entries(&this)).clone());
+        return Ok(cache(&this).see(<[Entry]>::to_vec));
     }
     let Some(request) = wanted(web, args[0], options)? else {
         return Ok(Vec::new());
     };
-    let all = lock(entries(&this));
-    let found = all.iter().filter(|entry| is_for(entry, &request, options));
-    Ok(found.cloned().collect())
+    Ok(cache(&this).see(|all| {
+        let found = all.iter().filter(|entry| is_for(entry, &request, options));
+        found.cloned().collect()
+    }))
 }
 
 /// Stores a response in place of those for the same request.
-fn store(all: &Entries, request: Request, response: Packed) {
-    let mut all = lock(all);
-    all.retain(|entry| !is_for(entry, &request, Options::default()));
-    all.push(Entry { request, response });
+fn store(cache: &CacheData, request: Request, response: Packed) {
+    cache.change(|all| {
+        all.retain(|entry| !is_for(entry, &request, Options::default()));
+        all.push(Entry { request, response });
+    });
 }
 
 /// Fails unless a request can be stored.
@@ -165,7 +255,7 @@ fn flaw(response: Obj) -> Option<&'static str> {
 /// Responses that are fetched or read to be stored together.
 struct Batch {
     /// The cache.
-    cache: Entries,
+    cache: CacheData,
     /// The requests.
     requests: Vec<Request>,
     /// The responses that are complete.
@@ -190,9 +280,9 @@ fn batch(object: &Obj) -> &Batch {
 }
 
 /// Makes a batch.
-fn new_batch(web: &Web, cache: &Entries, requests: Vec<Request>, is_fetched: bool) -> Obj {
+fn new_batch(web: &Web, cache: &CacheData, requests: Vec<Request>, is_fetched: bool) -> Obj {
     let made = Batch {
-        cache: Arc::clone(cache),
+        cache: cache.clone(),
         responses: RefCell::new(vec![None; requests.len()]),
         missing: Cell::new(requests.len()),
         requests,
@@ -250,7 +340,7 @@ fn put(web: &Web, this: Obj, args: &[Value]) -> Result {
         return Err(web.fail(ErrorKind::Type, flaw));
     }
     http::check_unused(web, response)?;
-    let object = new_batch(web, entries(&this), vec![request], false);
+    let object = new_batch(web, cache(&this), vec![request], false);
     take(web, object, Value::int(0), response);
     Ok(batch(&object).promise.into())
 }
@@ -281,7 +371,7 @@ fn add_all(web: &Web, this: Obj, given: &[Value]) -> Result {
         return Err(web.fail_dom("InvalidStateError", message));
     }
     let objects = gc::List::from_vec(&web.heap, objects);
-    let object = new_batch(web, entries(&this), requests, true);
+    let object = new_batch(web, cache(&this), requests, true);
     for (at, request) in objects.iter().enumerate() {
         let coming = streams::object(http::send(web, *request)?);
         let held = streams::held([object.into(), (at as u32).into()]);
@@ -314,16 +404,17 @@ fn match_any(web: &Web, _: Obj, args: &[Value]) -> Result {
     let Some(request) = wanted(web, args[0], options)? else {
         return Ok(Value::UNDEFINED);
     };
-    let found = with_all(web, |all| {
-        let mut own = all
-            .iter()
-            .filter(|(known, _)| name.as_ref().is_none_or(|name| name == known));
-        own.find_map(|(_, own)| {
-            let own = lock(own);
-            let mut own = own.iter();
+    let found = {
+        let cabinet = cabinet(web)?;
+        let cabinet = cabinet.lock();
+        let mut own = cabinet
+            .present()
+            .filter(|own| name.as_ref().is_none_or(|name| *name == own.name));
+        own.find_map(|own| {
+            let mut own = own.entries.iter();
             own.find(|entry| is_for(entry, &request, options)).cloned()
         })
-    })?;
+    };
     Ok(found.map_or(Value::UNDEFINED, |entry| {
         http::unpack(web, &entry.response).into()
     }))
@@ -346,35 +437,28 @@ pub const CLASSES: &[Class] = &[
             call("match", match_any),
             call("has", |web, _, args| {
                 let name = web.string(args[0]);
-                let has = with_all(web, |all| all.iter().any(|(known, _)| *known == name))?;
+                let has = cabinet(web)?.lock().present().any(|own| own.name == name);
                 Ok(has.into())
             }),
             call("open", |web, _, args| {
                 let name = web.string(args[0]);
-                let found = with_all(web, |all| {
-                    if let Some((_, own)) = all.iter().find(|(known, _)| *known == name) {
-                        return Arc::clone(own);
-                    }
-                    let made = Entries::default();
-                    all.push((name, Arc::clone(&made)));
-                    made
-                })?;
-                Ok(web
-                    .new_platform(Interface::named("Cache"), CacheData(found))
-                    .into())
+                let cabinet = cabinet(web)?;
+                let id = cabinet.lock().open(name);
+                let made = CacheData { cabinet, id };
+                Ok(web.new_platform(Interface::named("Cache"), made).into())
             }),
             call("delete", |web, _, args| {
                 let name = web.string(args[0]);
-                let is_gone = with_all(web, |all| {
-                    let place = all.iter().position(|(known, _)| *known == name);
-                    place.map(|at| all.remove(at)).is_some()
-                })?;
-                Ok(is_gone.into())
+                let cabinet = cabinet(web)?;
+                let mut cabinet = cabinet.lock();
+                let mut drawers = cabinet.drawers.iter_mut();
+                let own = drawers.find(|own| !own.is_gone && own.name == name);
+                Ok(own.map(|own| own.is_gone = true).is_some().into())
             }),
             call("keys", |web, _, _| {
-                let names: Vec<String> = with_all(web, |all| {
-                    all.iter().map(|(name, _)| name.clone()).collect()
-                })?;
+                let cabinet = cabinet(web)?;
+                let names = cabinet.lock();
+                let names: Vec<String> = names.present().map(|own| own.name.clone()).collect();
                 let names: Vec<Value> = names.iter().map(|name| web.text(name)).collect();
                 Ok(web.new_array(&names).into())
             }),
@@ -405,10 +489,12 @@ pub const CLASSES: &[Class] = &[
                 let Some(request) = wanted(web, args[0], options)? else {
                     return Ok(Value::FALSE);
                 };
-                let mut all = lock(entries(&this));
-                let count = all.len();
-                all.retain(|entry| !is_for(entry, &request, options));
-                Ok((all.len() < count).into())
+                let is_changed = cache(&this).change(|all| {
+                    let count = all.len();
+                    all.retain(|entry| !is_for(entry, &request, options));
+                    all.len() < count
+                });
+                Ok(is_changed.into())
             }),
             call("keys", |web, this, args| {
                 let found = find(web, this, args)?;

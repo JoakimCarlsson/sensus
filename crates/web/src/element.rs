@@ -7,7 +7,6 @@ use crate::exotic::Rules;
 use crate::idl::Interface;
 use crate::info::info;
 use crate::object::data;
-use crate::trusted::Trust;
 use crate::web::Web;
 use css::{Matcher, Plain, SelectorList};
 use dom::{Atom, Attribute, Kind, Mode, Namespace, Node, NodeRef, Quirks, ShadowOptions, name};
@@ -295,18 +294,9 @@ impl Web {
         Ok(list)
     }
 
-    /// Turns markup into nodes as if it was inside of an element.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the markup of an XML document is not well formed.
-    pub fn parse_fragment(&self, context: NodeRef, markup: &str) -> Result<NodeRef> {
-        self.parse_fragment_in(context, context, markup)
-    }
-
-    /// Does what [`Web::parse_fragment`] does with markup that goes into a
-    /// node other than the one it is parsed inside of, such as a shadow root.
-    /// The elements get their registries of custom elements from `around`.
+    /// Turns markup into nodes as if it was inside of an element, and does what
+    /// is asked of the parser. The elements get their registries of custom
+    /// elements from `around`, the node the markup goes into.
     ///
     /// # Errors
     ///
@@ -316,13 +306,16 @@ impl Web {
         context: NodeRef,
         around: NodeRef,
         markup: &str,
+        wish: &crate::sanitizer::Wish,
     ) -> Result<NodeRef> {
         let is_xml = context
             .owner()
             .as_document()
             .is_some_and(|document| document.mode.get() == Mode::Xml);
         if is_xml {
-            return crate::xml::parse_fragment(self, context, markup);
+            let made = crate::xml::parse_fragment(self, context, markup)?;
+            self.follow_scripts((made, None), wish.runs);
+            return Ok(made);
         }
         let options = html::Options {
             scripting: !context.is_html(name::template)
@@ -331,12 +324,10 @@ impl Web {
                     .is_some_and(|info| info.global.get().is_some()),
             ..html::Options::default()
         };
-        let fragment = html::parse_fragment(&self.heap, context, markup, options);
-        for node in crate::node::with_shadows(fragment) {
-            if node.is_html(name::script) {
-                self.info(node).is_started.set(true);
-            }
-        }
+        let filter = wish.filter.clone();
+        let made = html::parse_fragment(&self.heap, context, markup, options, filter);
+        self.follow_scripts(made, wish.runs);
+        let fragment = made.0;
         self.inherit_registry(around, fragment);
         self.load_pictures_in(fragment);
         Ok(fragment)
@@ -475,7 +466,8 @@ fn insert_adjacent_html(web: &Web, this: Obj, args: &[Value]) -> Result {
     let node = web.node(this);
     let place = web.string(args[0]);
     let is_outside = ["beforebegin", "afterend"].contains(&place.to_ascii_lowercase().as_str());
-    let markup = web.compliant_for(node, args[1], Trust::Html, "Element insertAdjacentHTML")?;
+    let sink = "Element insertAdjacentHTML";
+    let (markup, wish) = web.compliant_old_markup(node, args[1], sink, false)?;
     let mut context = node;
     if is_outside {
         context = match node.parent() {
@@ -490,7 +482,7 @@ fn insert_adjacent_html(web: &Web, this: Obj, args: &[Value]) -> Result {
         context = Node::html(&web.heap, node.owner(), name::body);
     }
     let around = node.parent().filter(|_| is_outside).unwrap_or(node);
-    let made = web.parse_fragment_in(context, around, &markup)?;
+    let made = web.parse_fragment_in(context, around, &markup, &wish)?;
     insert_adjacent(web, node, &place, made)?;
     Ok(Value::UNDEFINED)
 }
@@ -498,7 +490,8 @@ fn insert_adjacent_html(web: &Web, this: Obj, args: &[Value]) -> Result {
 /// Replaces an element by markup.
 fn set_outer_html(web: &Web, this: Obj, args: &[Value]) -> Result {
     let node = web.node(this);
-    let markup = web.compliant_for(node, args[0], Trust::Html, "Element outerHTML")?;
+    let sink = "Element outerHTML";
+    let (markup, wish) = web.compliant_old_markup(node, args[0], sink, false)?;
     let Some(parent) = node.parent() else {
         return Ok(Value::UNDEFINED);
     };
@@ -511,7 +504,7 @@ fn set_outer_html(web: &Web, this: Obj, args: &[Value]) -> Result {
         Kind::Element => parent,
         _ => Node::html(&web.heap, node.owner(), name::body),
     };
-    let made = web.parse_fragment_in(context, parent, &markup)?;
+    let made = web.parse_fragment_in(context, parent, &markup, &wish)?;
     web.replace(parent, made, node)?;
     Ok(Value::UNDEFINED)
 }
@@ -784,8 +777,8 @@ pub const CLASSES: &[Class] = &[
                 |web, this, args| {
                     let node = web.node(this);
                     let sink = "Element innerHTML";
-                    let markup = web.compliant_for(node, args[0], Trust::Html, sink)?;
-                    let made = web.parse_fragment(node, &markup)?;
+                    let (markup, wish) = web.compliant_old_markup(node, args[0], sink, false)?;
+                    let made = web.parse_fragment_in(node, node, &markup, &wish)?;
                     let target = match node.as_element().and_then(|element| element.inner.get()) {
                         Some(contents) if node.is_html(name::template) => contents,
                         _ => node,

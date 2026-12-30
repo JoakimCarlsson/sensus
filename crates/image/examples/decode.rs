@@ -28,7 +28,7 @@ fn main() -> ExitCode {
     let own = &first.bitmap;
     let out = match format.as_str() {
         "png" => image::write_png(own),
-        "jpeg" => image::write_jpeg(own, 92),
+        "jpeg" => image::write_jpeg(own, 92, false),
         kind if kind.starts_with("webp") => {
             let quality = kind.strip_prefix("webp=").and_then(|own| own.parse().ok());
             image::write_webp(own, quality)

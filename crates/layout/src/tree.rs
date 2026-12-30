@@ -163,8 +163,22 @@ pub trait Page {
     /// Reports whether the page is shown as old browsers did.
     fn is_quirky(&self) -> bool;
 
-    /// Reports whether an element is shown in front of the whole page.
-    fn is_on_top(&self, node: NodeRef) -> bool;
+    /// Returns where an element that is shown in front of the whole page stands
+    /// among those that are, or nothing if it is not. Dialogs, popovers and
+    /// what fills the screen are.
+    fn front(&self, node: NodeRef, style: &Style) -> Option<u32>;
+
+    /// Reports whether what is in an element is laid out but not seen, because
+    /// of the `content-visibility` of its style.
+    fn is_skipping(&self, node: NodeRef, style: &Style) -> bool;
+
+    /// Reports whether an element is painted as a whole because of what its
+    /// animations change.
+    fn is_stacking(&self, node: NodeRef, style: &Style) -> bool;
+
+    /// Returns the width and height the content of an element had when it was
+    /// seen last, as far as they are remembered.
+    fn remembered(&self, node: NodeRef) -> (Option<f64>, Option<f64>);
 }
 
 /// Where the text of a box comes from.
@@ -413,10 +427,15 @@ pub struct Tree {
     pub boxes: Vec<LayoutBox>,
     /// The boxes of nodes.
     pub by_node: FastMap<NodeRef, BoxId>,
+    /// Where the boxes in front of the page stand among each other.
+    pub fronts: FastMap<BoxId, u32>,
     /// The boxes of pseudo-elements.
     pub by_pseudo: FastMap<(NodeRef, PseudoKey), BoxId>,
     /// Whether the page is shown as old browsers did.
     pub is_quirky: bool,
+    /// Whether there is a box whose content is not seen because of
+    /// `content-visibility`.
+    pub has_skipped: bool,
 }
 
 impl std::ops::Index<BoxId> for Tree {
@@ -562,10 +581,16 @@ pub fn is_transformed(style: &Style) -> bool {
 
 /// Reports whether a kind of containment is asked for.
 pub fn contains(style: &Style, wanted: Word) -> bool {
+    let is_apart = matches!(
+        style.word(Property::CONTENT_VISIBILITY),
+        Word::AUTO | Word::HIDDEN
+    );
+    if is_apart && matches!(wanted, Word::LAYOUT | Word::STYLE | Word::PAINT) {
+        return true;
+    }
     let items = style.get(Property::CONTAIN).items();
     if items[0].is(Word::NONE) {
-        return style.word(Property::CONTENT_VISIBILITY) == Word::AUTO
-            && matches!(wanted, Word::LAYOUT | Word::STYLE | Word::PAINT);
+        return false;
     }
     items.iter().any(|item| match item.word() {
         Some(Word::STRICT) => wanted != Word::INLINE_SIZE,
@@ -601,6 +626,8 @@ struct Builder<'p> {
     passes: Option<NodeRef>,
     /// The blocks whose first line has a style.
     firsts: Vec<BoxId>,
+    /// How many boxes around the current one have content that is not seen.
+    skipped: u32,
 }
 
 /// Builds the boxes of a page.
@@ -641,6 +668,7 @@ pub fn build(page: &dyn Page, root: Option<NodeRef>) -> Tree {
         plain: RefCell::default(),
         passes,
         firsts: Vec::new(),
+        skipped: 0,
     };
     builder.tree.boxes.push(LayoutBox {
         kind: Kind::Block,
@@ -764,6 +792,10 @@ impl Builder<'_> {
         if display.outer == Outer::Nothing {
             return;
         }
+        let front = self.page.front(node, &style);
+        if self.skipped > 0 && front.is_some() {
+            return;
+        }
         let content = self.page.content(node);
         if matches!(content, Content::Nothing) {
             return;
@@ -779,13 +811,13 @@ impl Builder<'_> {
             }
             return;
         }
-        let is_on_top = self.page.is_on_top(node);
-        if is_on_top {
-            self.backdrop(parent, node);
+        if let Some(front) = front {
+            self.backdrop(parent, node, front);
         }
         let id = self.make(parent, &style, display, &content);
-        if is_on_top && self.tree[id].is(flag::OUT) {
+        if let Some(front) = front.filter(|_| self.tree[id].is(flag::OUT)) {
             self.tree[id].flags |= flag::TOP;
+            self.tree.fronts.insert(id, front);
         }
         self.tree[id].node = Some(node);
         self.tree.by_node.insert(node, id);
@@ -793,9 +825,8 @@ impl Builder<'_> {
         if let Content::Control(control) = &content {
             self.tree[id].control = Some(control.clone());
         }
-        if self.tree[id].is(flag::SKIPS) {
-            return;
-        }
+        let is_skipping = self.tree[id].is(flag::SKIPS);
+        self.skipped += u32::from(is_skipping);
         self.counters.enter();
         match &content {
             Content::Children => {
@@ -814,6 +845,7 @@ impl Builder<'_> {
             _ => {}
         }
         self.counters.leave();
+        self.skipped -= u32::from(is_skipping);
         self.settle(id);
         if matches!(self.tree[id].kind, Kind::Block | Kind::Cell | Kind::Caption) {
             self.tree[id].first_line = self.page.pseudo(node, PseudoKey::FirstLine);
@@ -826,8 +858,9 @@ impl Builder<'_> {
         }
     }
 
-    /// Adds what is between the page and an element that is in front of it.
-    fn backdrop(&mut self, parent: BoxId, node: NodeRef) {
+    /// Adds what is between the page and an element that is in front of it, at
+    /// a place among those that are.
+    fn backdrop(&mut self, parent: BoxId, node: NodeRef, front: u32) {
         let Some(style) = self.page.pseudo(node, PseudoKey::Backdrop) else {
             return;
         };
@@ -842,6 +875,7 @@ impl Builder<'_> {
         self.tree.by_pseudo.insert((node, PseudoKey::Backdrop), id);
         self.set_flags(id, None);
         self.tree[id].flags |= flag::TOP;
+        self.tree.fronts.insert(id, front);
     }
 
     /// Gives what can be in the first line of a block a style for that.
@@ -1149,8 +1183,9 @@ impl Builder<'_> {
                     flags |= flag::SIZED_BLOCK;
                 }
             }
-            if style.word(Property::CONTENT_VISIBILITY) == Word::HIDDEN {
+            if node.is_some_and(|node| self.page.is_skipping(node, &style)) {
                 flags |= flag::SKIPS
+                    | flag::HIDES
                     | flag::SIZED_INLINE
                     | flag::SIZED_BLOCK
                     | flag::CONTEXT
@@ -1184,7 +1219,11 @@ impl Builder<'_> {
             "isolation",
             "contain",
         ];
-        if stacks.into_iter().any(will) {
+        let is_named = has(&style, Property::VIEW_TRANSITION_NAME, Word::NONE);
+        if is_named
+            || stacks.into_iter().any(will)
+            || node.is_some_and(|node| self.page.is_stacking(node, &style))
+        {
             flags |= flag::WILL_STACK;
         }
         if has_filter && !is_root {
@@ -1209,6 +1248,7 @@ impl Builder<'_> {
                 flags |= flag::FIELDSET | flag::CONTEXT;
             }
         }
+        self.tree.has_skipped |= flags & flag::SKIPS != 0;
         self.tree[id].flags = flags;
     }
 
@@ -1917,9 +1957,11 @@ impl Builder<'_> {
 
     /// Finds the legend of a group and puts everything else into a box.
     fn settle_fieldset(&mut self, id: BoxId) {
+        let is_open = !self.tree[id].is(flag::SKIPS);
         let legend = self.tree[id].children.iter().position(|child| {
             let own = &self.tree[*child];
-            own.is_in_flow() && own.node.is_some_and(|node| node.is_html(name::legend))
+            let is_legend = own.node.is_some_and(|node| node.is_html(name::legend));
+            is_open && own.is_in_flow() && is_legend
         });
         if let Some(at) = legend {
             let child = self.tree[id].children.remove(at);

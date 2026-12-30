@@ -54,6 +54,8 @@ const OPEN: Stretch = Stretch {
 pub struct Gap {
     /// Where its middle is, across the way it runs.
     pub at: Len,
+    /// How wide it is.
+    pub space: Len,
     /// Its joints, from start to end.
     pub joints: Vec<Joint>,
     /// What is between each joint and the next.
@@ -73,6 +75,34 @@ pub struct Gaps {
     pub columns: Vec<Gap>,
     /// The gaps between rows, in the same way.
     pub rows: Vec<Gap>,
+    /// The part of the content box that is seen across lines, where nothing is
+    /// cut off at its ends.
+    pub seen: (Len, Len),
+}
+
+impl Gaps {
+    /// The part of the content box that is seen if a box is not cut.
+    pub const WHOLE: (Len, Len) = (Len(i32::MIN), Len(i32::MAX));
+
+    /// Keeps the gaps of a part of a cut box, which starts `down` in the box.
+    /// `from` and `to` are where in the box its content is cut, if it is.
+    pub fn cut(&mut self, down: Len, from: Option<Len>, to: Option<Len>) {
+        let origin = self.origin.block;
+        if let Some(from) = from {
+            self.seen.0 = self.seen.0.max(from - origin);
+        }
+        if let Some(to) = to {
+            self.seen.1 = self.seen.1.min(to - origin);
+        }
+        self.origin.block = origin - down;
+    }
+
+    /// Reports whether a gap between rows is in the part of the box that is
+    /// seen. One that meets the end of a column or page is not.
+    pub fn shows_row(&self, gap: &Gap) -> bool {
+        let start = gap.at - gap.space.half();
+        start >= self.seen.0 && start + gap.space < self.seen.1
+    }
 }
 
 /// Reports whether a box asks for lines in its gaps.
@@ -134,6 +164,7 @@ pub fn between_tracks(
                 .collect();
             Gap {
                 at: (pair[0].0 + pair[0].1 + pair[1].0).half(),
+                space: pair[1].0 - pair[0].0 - pair[0].1,
                 joints: joints.clone(),
                 stretches,
             }
@@ -203,6 +234,7 @@ pub fn between_items(
             spaces.push((before.1, after.0));
             inner.push(Gap {
                 at: (before.1 + after.0).half(),
+                space: after.0 - before.1,
                 joints: vec![low, high],
                 stretches: vec![OPEN],
             });
@@ -234,6 +266,7 @@ pub fn between_items(
             joints.push(end(size.0));
             Gap {
                 at: (*near + *far).half(),
+                space: *far - *near,
                 stretches: vec![OPEN; joints.len() - 1],
                 joints,
             }
@@ -270,6 +303,7 @@ pub fn between_columns(columns: &[(Len, Len)], parts: &[(Len, Len, usize)]) -> V
             }
             Gap {
                 at: (pair[0].0 + pair[0].1 + pair[1].0).half(),
+                space: pair[1].0 - pair[0].0 - pair[0].1,
                 joints: joints.clone(),
                 stretches,
             }

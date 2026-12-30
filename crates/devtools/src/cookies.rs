@@ -1,11 +1,10 @@
 //! Cookies as clients see them.
 
 use crate::message::{Answer, Failure, fail, nothing, text};
+use ipc::Store;
 use json::{Json, object};
 use net::{Cookie, Jar, Partition, SameSite};
-use std::sync::Mutex;
 use url::Url;
-use web::shared::lock;
 
 /// Describes a cookie.
 pub fn describe(cookie: &Cookie) -> Json {
@@ -97,10 +96,10 @@ pub fn read(given: &Json, other: Option<&Url>) -> Result<Cookie, Failure> {
 
 /// Runs a command about all cookies of a group. Returns nothing if it is about
 /// something else.
-pub fn run(jar: &Mutex<Jar>, name: &str, params: &Json) -> Option<Answer> {
+pub fn run(jar: &Store<Jar>, name: &str, params: &Json) -> Option<Answer> {
     Some(match name {
         "getCookies" => {
-            let jar = lock(jar);
+            let jar = jar.lock();
             let shown = jar.all().into_iter().map(describe).collect();
             Ok(object! { "cookies": Json::Array(shown) })
         }
@@ -109,7 +108,7 @@ pub fn run(jar: &Mutex<Jar>, name: &str, params: &Json) -> Option<Answer> {
             let made: Result<Vec<Cookie>, Failure> =
                 given.iter().map(|cookie| read(cookie, None)).collect();
             made.map(|made| {
-                let mut jar = lock(jar);
+                let mut jar = jar.lock();
                 for cookie in made {
                     jar.store(cookie, false);
                 }
@@ -117,7 +116,7 @@ pub fn run(jar: &Mutex<Jar>, name: &str, params: &Json) -> Option<Answer> {
             })
         }
         "clearCookies" => {
-            lock(jar).remove(|_| true);
+            jar.lock().remove(|_| true);
             Ok(nothing())
         }
         _ => return None,

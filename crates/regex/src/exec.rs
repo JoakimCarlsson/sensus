@@ -542,7 +542,10 @@ impl<U: Units> Machine<'_, U> {
         };
         let length = end - start;
         let from = if back { at.checked_sub(length)? } else { at };
-        if from + length > self.text.len() {
+        if from + length > self.text.len()
+            || self.is_inside_pair(from)
+            || self.is_inside_pair(from + length)
+        {
             return None;
         }
         if !ignore_case {

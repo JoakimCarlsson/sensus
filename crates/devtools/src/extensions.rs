@@ -32,7 +32,7 @@ pub struct Extension {
     /// What it says about itself.
     manifest: Json,
     /// Where it is.
-    path: String,
+    pub path: String,
     /// What it adds to pages.
     additions: Vec<Addition>,
     /// Whether it adds that to pages of other browser contexts too.

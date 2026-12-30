@@ -17,6 +17,7 @@ impl Web {
         if !is_connected(node) {
             return;
         }
+        crate::select::follow_connected(self, node);
         if crate::script::is_script(node) {
             self.prepare_script(node);
         } else if node.is_html(name::iframe) || node.is_html(name::frame) {
@@ -43,13 +44,17 @@ impl Web {
             if node.is_html(name::meta) {
                 self.note_refresh(node);
                 self.follow_policy(node);
+                self.follow_referrer(node);
             }
             let wants_focus = |own: &dom::Element| own.has_attribute(name::autofocus);
             if node.as_element().is_some_and(wants_focus) {
                 self.queue_task(vec![node.erase()], |web, held| {
                     let node: NodeRef = unsafe { gc::Gc::from_ptr(held[0].as_ptr().cast()) };
                     let info = crate::document::info(node.owner());
-                    if info.is_some_and(|info| info.focused.get().is_none()) {
+                    let is_free = info.is_some_and(|info| {
+                        info.focused.get().is_none() && !info.is_focus_chosen.get()
+                    });
+                    if is_free {
                         web.focus(node);
                     }
                 });
@@ -102,7 +107,15 @@ impl Web {
             false => shared,
         };
         let mut request = request.shared_with(shared.as_deref());
+        let policy = read(name::referrerpolicy).unwrap_or_default();
+        let policy = policy.to_ascii_lowercase();
+        if crate::fetching::is_policy(&policy) {
+            request.policy = policy;
+        }
         self.guard(&mut request, node.owner(), Some(node));
+        if has("modulepreload") {
+            return self.preload_module(node, request);
+        }
         self.fetch(request, vec![node.erase()], |web, held, outcome| {
             let node: NodeRef = unsafe { gc::Gc::from_ptr(held[0].as_ptr().cast()) };
             let is_there = outcome.is_ok_and(|response| response.is_ok());
@@ -113,13 +126,15 @@ impl Web {
     /// Follows an element that left a document.
     pub fn element_disconnected(&self, node: NodeRef, parent: NodeRef) {
         self.leave_motion(node);
-        crate::invoker::hide_removed(node);
+        crate::front::hide_removed(self, node);
+        self.release_frames(node.owner(), node);
         if let Some(document) = crate::document::info(node.owner())
             && document.focused.get() == Some(node)
         {
             document.focused.set(None);
         }
-        if node.is_html(name::iframe) || node.is_html(name::frame) {
+        let has_window = info(node).is_some_and(|info| info.window.get().is_some());
+        if has_window || node.is_html(name::iframe) || node.is_html(name::frame) {
             self.unload_frame(node);
         } else {
             if crate::media::is_media(node) {
@@ -134,6 +149,10 @@ impl Web {
 
     /// Follows a change of the children of a node.
     pub fn children_changed(&self, parent: NodeRef) {
+        let mut near = std::iter::once(parent).chain(parent.parent());
+        if let Some(select) = near.find(|node| node.is_html(name::select)) {
+            crate::select::show_chosen_soon(self, select);
+        }
         if parent.is_html(name::select)
             && let Some(info) = info(parent)
         {
@@ -170,6 +189,39 @@ impl Web {
                 .borrow_mut()
                 .retain(|(known, _)| *known != local);
         }
+        if node.is_html(name::details) {
+            match local {
+                name::open if old.is_some() != new.is_some() => {
+                    crate::details::follow_open(self, node, new.is_some());
+                }
+                name::name => crate::details::follow_name(self, node),
+                _ => {}
+            }
+        }
+        if node.is_html(name::option)
+            && local == name::selected
+            && let Some(info) = info(node)
+            && !info.is_dirty.get()
+        {
+            info.checked.set(None);
+        }
+        if node.is_html(name::select) && matches!(local, name::multiple | name::size) {
+            crate::select::follow_kind(self, node);
+        }
+        if node.is_html(name::input) && local == name::type_ {
+            crate::control::follow_type(self, node, old);
+        }
+        if node.is_html(name::input)
+            && matches!(local, name::name | name::type_ | name::form | name::checked)
+        {
+            if local == name::checked
+                && let Some(info) = info(node)
+                && !info.is_dirty.get()
+            {
+                info.checked.set(None);
+            }
+            crate::form::settle_radio(self, node);
+        }
         match local {
             name::style => {
                 if let Some(new) = new
@@ -197,6 +249,7 @@ impl Web {
             name::rel | name::href | name::disabled if node.is_html(name::link) => {
                 self.update_sheet(node);
             }
+            _ if local.as_str() == "blocking" => self.follow_blocking(node),
             name::type_ if node.is_html(name::link) || node.is_html(name::style) => {
                 self.update_sheet(node);
             }
@@ -262,7 +315,18 @@ impl Web {
             {
                 self.load_frame(node);
             }
-            name::src if node.is_html(name::script) && old.is_none() && is_connected(node) => {
+            name::name | name::content if node.is_html(name::meta) && is_connected(node) => {
+                self.follow_referrer(node);
+            }
+            name::src if new.is_some() && node.is_html(name::script) && is_connected(node) => {
+                self.prepare_script(node);
+            }
+            name::href
+                if old.is_none()
+                    && !node.is_html(name::script)
+                    && crate::script::is_script(node)
+                    && is_connected(node) =>
+            {
                 self.prepare_script(node);
             }
             _ => {}

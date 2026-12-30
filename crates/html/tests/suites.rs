@@ -163,7 +163,7 @@ fn build(heap: &Heap, case: &Case, scripting: bool, pieces: usize) -> String {
             let document = Node::document(heap, Mode::Html);
             let local = Atom::new(local);
             let context = Node::element(heap, document, namespace, Atom::EMPTY, local);
-            html::parse_fragment(heap, context, &case.data, options)
+            html::parse_fragment(heap, context, &case.data, options, None).0
         }
         None if pieces == 1 => html::parse(heap, &case.data, options),
         None => heap.pause(|| {

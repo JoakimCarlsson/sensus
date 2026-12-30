@@ -309,6 +309,12 @@ pub fn report(web: &Web, error: Value) {
     if web.is_interrupted() {
         return;
     }
+    let failure = failure_of(web, error);
+    report_failure(web, &failure, error);
+}
+
+/// Describes an error nobody handled.
+fn failure_of(web: &Web, error: Value) -> Failure {
     let (message, mut name, line, column) = describe(web, error);
     if name.is_empty() || name == "<anonymous>" {
         let scope = web.scope();
@@ -318,39 +324,66 @@ pub fn report(web: &Web, error: Value) {
                 .unwrap_or_default();
         }
     }
-    let failure = Failure {
+    Failure {
         message: format!("Uncaught {message}"),
         name,
         place: (line, column),
+    }
+}
+
+/// Tells the page that a script of a stranger failed, but not how, and the
+/// console what happened if the page does not care.
+pub fn report_muted(web: &Web, error: Value) {
+    if web.is_interrupted() {
+        return;
+    }
+    let failure = failure_of(web, error);
+    let hidden = Failure {
+        message: "Script error.".to_owned(),
+        name: String::new(),
+        place: (0, 0),
     };
-    report_failure(web, &failure, error);
+    if !tell_page(web, &hidden, Value::NULL) {
+        tell_console(web, &failure, error);
+    }
 }
 
 /// Tells the page about an error that was described, and the console if the
 /// page does not care.
 pub fn report_failure(web: &Web, failure: &Failure, error: Value) {
-    let Failure {
-        message,
-        name,
-        place: (line, column),
-    } = failure;
+    if !tell_page(web, failure, error) {
+        tell_console(web, failure, error);
+    }
+}
+
+/// Fires `error` at the global object for an error that was described. Reports
+/// whether the page took care of it.
+fn tell_page(web: &Web, failure: &Failure, error: Value) -> bool {
     let global = web.realm().global;
     let is_told = web.is_reporting.replace(true);
     let handled = !is_told && web.scope_of(global).is_some() && {
         let fields = [
-            ("message", web.text(message)),
-            ("filename", web.text(name)),
-            ("lineno", (*line).into()),
-            ("colno", (*column).into()),
+            ("message", web.text(&failure.message)),
+            ("filename", web.text(&failure.name)),
+            ("lineno", failure.place.0.into()),
+            ("colno", failure.place.1.into()),
             ("error", error),
         ];
         let made = event::new_event(web, Interface::named("ErrorEvent"), "error", 2, &fields);
         !event::dispatch(web, global, made)
     };
     web.is_reporting.set(is_told);
-    if handled {
-        return;
-    }
+    handled
+}
+
+/// Tells the console, or the maker of a worker, about an error the page did
+/// not take care of.
+fn tell_console(web: &Web, failure: &Failure, error: Value) {
+    let Failure {
+        message,
+        name,
+        place: (line, column),
+    } = failure;
     let copy = Failure {
         message: message.clone(),
         name: name.clone(),

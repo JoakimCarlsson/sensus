@@ -23,6 +23,15 @@ pub enum Json {
     Object(Vec<(String, Json)>),
 }
 
+ipc::pack_enum!(Json {
+    0 => Null,
+    1 => Bool(value),
+    2 => Number(value),
+    3 => String(value),
+    4 => Array(items),
+    5 => Object(members),
+});
+
 /// Says where a text stops being JSON.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParseError {

@@ -11,7 +11,7 @@ pub const UNITS: u32 = 32;
 /// Textures of both stages.
 pub const ALL_UNITS: u32 = 64;
 /// Buffers that take colors.
-pub const DRAW_BUFFERS: u32 = 6;
+pub const DRAW_BUFFERS: u32 = 8;
 /// The least and greatest offset of texels.
 pub const OFFSETS: (i32, i32) = (-8, 7);
 /// Blocks of uniforms of a stage.

@@ -1,10 +1,11 @@
 //! The parts of boxes that float which lines go around, as `shape-outside`
 //! says.
 
+use crate::corners::Corners;
 use crate::engine::Engine;
 use crate::fragment::Fragment;
 use crate::geometry::{Axes, Bounds, Len, Offset, Sides, Size};
-use crate::shape::{self, Corners};
+use crate::shape;
 use crate::tree::BoxId;
 use css::value::{Value, function_name};
 use css::{Property, Word};
@@ -80,20 +81,6 @@ impl Area {
         }
         Area { rows }
     }
-}
-
-/// Returns the radii of the corners of a margin box, from those of the border
-/// box and the margins.
-fn margin_corners(corners: &Corners, margins: &Sides) -> Corners {
-    let [top, right, bottom, left] = shape::sides(margins);
-    let grow = |radius: f32, by: f32| shape::outer_radii(&[(radius, radius); 4], by)[0].0;
-    let at = |own: (f32, f32), x: f32, y: f32| (grow(own.0, x), grow(own.1, y));
-    [
-        at(corners[0], left, top),
-        at(corners[1], right, top),
-        at(corners[2], right, bottom),
-        at(corners[3], left, bottom),
-    ]
 }
 
 impl Engine<'_> {
@@ -173,26 +160,26 @@ impl Engine<'_> {
                 Some(_) => Word::MARGIN_BOX,
                 None => word?,
             };
-            let radii = shape::radii(style, &border.to_rect());
+            let own = Corners::of(style, &border.to_rect());
             let widths = shape::sides(&fragment.border);
             let (rect, corners): (Rect, Corners) = match word.unwrap_or(fallback) {
-                Word::BORDER_BOX => (border.to_rect(), radii),
-                Word::PADDING_BOX => (padding.to_rect(), shape::inner_radii(&radii, widths)),
+                Word::BORDER_BOX => (border.to_rect(), own),
+                Word::PADDING_BOX => (padding.to_rect(), own.inside(widths)),
                 Word::CONTENT_BOX => {
                     let paddings = shape::sides(&fragment.padding);
                     let both = std::array::from_fn(|at| widths[at] + paddings[at]);
-                    (content.to_rect(), shape::inner_radii(&radii, both))
+                    (content.to_rect(), own.inside(both))
                 }
                 _ => (
                     Bounds::new(Offset::default(), size).to_rect(),
-                    margin_corners(&radii, &margins),
+                    own.inside(shape::sides(&margins).map(|own| -own)),
                 ),
             };
             let outline = match function {
                 Some(function) => shape::basic(function, &rect, None)?.0,
                 None => {
                     let mut outline = Outline::default();
-                    shape::add(&mut outline, &rect, &corners);
+                    corners.add(&mut outline, &rect);
                     outline
                 }
             };

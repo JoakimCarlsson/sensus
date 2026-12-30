@@ -408,11 +408,14 @@ impl Weak for Homes {
     }
 }
 
-/// Returns a different start for the random numbers of each engine.
+/// Returns a different start for the random numbers of each engine, also in
+/// copies of a process, which have the same keys for hashes.
 fn seed() -> [u64; 2] {
     use std::hash::{BuildHasher, RandomState};
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let own = (std::process::id(), now.unwrap_or_default());
     let state = RandomState::new();
-    [state.hash_one(1), state.hash_one(2) | 1]
+    [state.hash_one((own, 1)), state.hash_one((own, 2)) | 1]
 }
 
 /// An engine, used by one thread.
@@ -461,7 +464,7 @@ pub struct Vm {
     /// span of local time that was used last.
     pub(crate) zone_span: Cell<(i64, i64, f64)>,
     /// What scripts that are read now carry for the host.
-    pub(crate) mark: RefCell<String>,
+    pub(crate) mark: RefCell<Rc<crate::code::Mark>>,
     /// The name of the local time last written, with the seconds it holds for.
     pub(crate) zone_name: RefCell<(i64, i64, String)>,
     /// The state of the random numbers.

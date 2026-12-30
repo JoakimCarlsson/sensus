@@ -1441,7 +1441,7 @@ impl Context {
     pub(crate) fn is_drawn_level(&self, texture: &Texture, level: u32) -> bool {
         let contents = texture.contents.borrow();
         let (base, last) = self.range(texture);
-        if contents.fixed.is_some() || level == base {
+        if contents.fixed.is_some() || level == base && base <= last {
             return true;
         }
         let sides = texture.sides();

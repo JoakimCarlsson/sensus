@@ -11,7 +11,6 @@ use crate::error::new_exception;
 use crate::event::{self, flag};
 use crate::idl::Interface;
 use crate::object::{data, head};
-use crate::shared::lock;
 use crate::web::Web;
 use gc::{Gc, List, Marker, Trace};
 use js::object::Obj;
@@ -82,7 +81,7 @@ pub fn database(object: &Obj) -> &DatabaseData {
 /// Returns a new address of an engine.
 fn new_address(web: &Web) -> Address {
     Address {
-        mailbox: Arc::clone(&web.mailbox),
+        engine: web.mailbox.number(),
         number: web.next_number(),
     }
 }
@@ -101,12 +100,9 @@ fn ask(web: &Web, name: Value, version: Option<u64>, is_delete: bool) -> Result 
     check_origin(web)?;
     let name = key::units(name);
     let origin = web.storage_key(web.realm().global);
-    let base = {
-        let mut bases = lock(&web.shared.bases);
-        Arc::clone(bases.entry((origin, name.clone())).or_default())
-    };
+    let base = web.shared.base(&origin, &name);
     let address = new_address(web);
-    lock(&base).wait(address.clone());
+    base.lock().wait(address);
     let number = address.number;
     let opening = Opening {
         link: Link { base, address },
@@ -146,8 +142,8 @@ pub fn notify(web: &Web, number: u32, nudge: Nudge) {
                 if !own.is_closing.get() {
                     fire_change(web, object, "versionchange", (old, new));
                 }
-                lock(&own.link.base).heard(&own.link.address);
-                let next = lock(&own.link.base).next_in(&web.mailbox);
+                own.link.base.lock().heard(&own.link.address);
+                let next = own.link.base.lock().next_in(&web.mailbox);
                 let databases = web.roots.databases.borrow();
                 let next = next.and_then(|next| databases.get(&next).copied());
                 drop(databases);
@@ -195,7 +191,7 @@ enum Next {
 
 /// Returns what a request for a database does next.
 fn plan(opening: &Opening) -> Next {
-    let mut base = lock(&opening.link.base);
+    let mut base = opening.link.base.lock();
     let stage = opening.stage.get();
     if stage == Stage::Running || !base.is_next(&opening.link.address) {
         return Next::Wait;
@@ -263,8 +259,8 @@ fn connect(web: &Web, opening: &Opening) -> Obj {
     let number = address.number;
     let base = Arc::clone(&opening.link.base);
     let (version, names) = {
-        let mut base = lock(&base);
-        base.connect(address.clone());
+        let mut base = base.lock();
+        base.connect(address);
         (base.version, base.names())
     };
     let made = DatabaseData {
@@ -292,7 +288,7 @@ fn upgrade(web: &Web, object: Obj, old: u64, new: u64) {
     let how = ("default".to_owned(), Some(object));
     let change = new_transaction(web, made, Mode::Upgrade, scope, how);
     let id = transaction::transaction(&change).id;
-    lock(&opening.link.base).set_version(id, new);
+    opening.link.base.lock().set_version(id, new);
     connection.version.set(new);
     connection.upgrade.set(Some(change));
     own.settle(Ok(made.into()));
@@ -368,7 +364,7 @@ pub fn close_if_over(web: &Web, object: Obj) {
 /// Reads the version and names again after a change was undone.
 pub fn refresh(object: Obj) {
     let own = database(&object);
-    let base = lock(&own.link.base);
+    let base = own.link.base.lock();
     own.version.set(base.version);
     *own.names.borrow_mut() = base.names();
 }
@@ -376,7 +372,7 @@ pub fn refresh(object: Obj) {
 /// Reads the names again after a change.
 pub fn refresh_names(object: Obj) {
     let own = database(&object);
-    let names = lock(&own.link.base).names();
+    let names = own.link.base.lock().names();
     *own.names.borrow_mut() = names;
 }
 
@@ -484,7 +480,7 @@ fn create_store(web: &Web, this: Obj, args: &[Value]) -> Result {
         return Err(web.fail_dom("InvalidAccessError", message));
     }
     let id = transaction::transaction(&change).id;
-    let id = lock(&own.link.base).add_store(id, name, path, makes_keys);
+    let id = own.link.base.lock().add_store(id, name, path, makes_keys);
     refresh_names(this);
     let made = store_object(web, change, id).expect("the store was made");
     Ok(made.into())
@@ -506,7 +502,10 @@ fn delete_store(web: &Web, this: Obj, args: &[Value]) -> Result {
         return Err(web.fail_dom("NotFoundError", message));
     };
     let made = store_object(web, change, id);
-    lock(&own.link.base).drop_store(transaction::transaction(&change).id, id);
+    own.link
+        .base
+        .lock()
+        .drop_store(transaction::transaction(&change).id, id);
     if let Some(made) = made {
         super::store::delete(made);
     }
@@ -519,11 +518,12 @@ fn list(web: &Web, _: Obj, _: &[Value]) -> Result {
     check_origin(web)?;
     let origin = web.storage_key(web.realm().global);
     let found: Vec<(Units, u64)> = {
-        let bases = lock(&web.shared.bases);
-        let own = bases.iter().filter(|((of, _), _)| *of == origin);
-        let versions = own.map(|((_, name), base)| {
-            let base = lock(base);
-            (name.clone(), base.before.unwrap_or(base.version))
+        let names = web.shared.names_of(&origin).into_iter();
+        let versions = names.map(|name| {
+            let base = web.shared.base(&origin, &name);
+            let base = base.lock();
+            let version = base.before.unwrap_or(base.version);
+            (name, version)
         });
         versions.filter(|(_, version)| *version > 0).collect()
     };

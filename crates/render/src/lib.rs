@@ -22,6 +22,17 @@ use paint::{Matrix, Paint, Rect, Surface};
 use std::rc::Rc;
 use std::sync::Arc;
 
+/// A highlighted part of a text.
+#[derive(Clone, Debug)]
+pub struct Highlighted {
+    /// The first byte in the node.
+    pub from: u32,
+    /// The byte after the last one.
+    pub to: u32,
+    /// How it looks.
+    pub overlay: css::cascade::Overlay,
+}
+
 /// What painting asks about a page.
 pub trait Stage: Page {
     /// Returns what an element such as a picture, drawing or frame shows.
@@ -32,6 +43,9 @@ pub trait Stage: Page {
     /// Returns the pixels of the picture at an address a style or a drawing
     /// names, as they are shown now. That is asked only where they are seen.
     fn pixels(&self, address: &str, style: &Rc<Style>) -> Option<Arc<Surface>>;
+
+    /// Returns the highlighted parts of a text, those painted first in front.
+    fn highlights(&self, node: NodeRef) -> Vec<Highlighted>;
 
     /// Draws a document made of shapes with a size in pixels of the page, onto
     /// some number of pixels. `is_dark` says whether what shows it is dark.

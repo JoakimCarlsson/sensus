@@ -3,7 +3,7 @@
 
 use crate::clone::Message;
 use crate::fetching::{Piece, Request, Response};
-use crate::shared::{Mailbox, Note, lock};
+use crate::shared::{Mailbox, Note, lock, show_service};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -72,6 +72,8 @@ pub struct Version {
     busy: AtomicU32,
     /// Its scripts by address.
     pub scripts: Mutex<HashMap<String, Response>>,
+    /// Whether it serves in another process and was not started here yet.
+    pub is_idle: AtomicBool,
 }
 
 impl Version {
@@ -96,6 +98,7 @@ impl Version {
             handles_fetch: AtomicBool::new(false),
             busy: AtomicU32::new(0),
             scripts: Mutex::default(),
+            is_idle: AtomicBool::new(false),
         };
         (Arc::new(version), shown)
     }
@@ -258,11 +261,67 @@ impl Registration {
         self.slots.iter().flatten().next()
     }
 
+    /// Returns its name among those of all processes.
+    fn name(&self) -> String {
+        format!("{} {}", self.key, self.scope)
+    }
+
+    /// Describes it for other processes if its worker serves.
+    fn describe(&self) -> Option<Kept> {
+        let active = self.active()?;
+        let scripts = lock(&active.scripts);
+        let scripts = scripts.iter();
+        Some(Kept {
+            key: self.key.clone(),
+            scope: self.scope.to_string(),
+            via: self.via.clone(),
+            url: active.url.to_string(),
+            is_module: active.is_module,
+            handles_fetch: active.handles_fetch.load(Ordering::Acquire),
+            preload: self.preload.clone(),
+            scripts: scripts
+                .map(|(url, own)| (url.clone(), own.clone()))
+                .collect(),
+        })
+    }
+
     /// Returns the worker that serves.
     pub fn active(&self) -> Option<&Arc<Version>> {
         self.slots[2].as_ref()
     }
 }
+
+/// A registration whose worker serves, for other processes. Each runs a worker
+/// of its own for what it shows.
+pub struct Kept {
+    /// Whom it belongs to.
+    pub key: String,
+    /// The start of the addresses.
+    scope: String,
+    /// When caches are used for its scripts.
+    via: String,
+    /// The address of the script.
+    url: String,
+    /// Whether that is a module.
+    is_module: bool,
+    /// Whether it listens to requests.
+    handles_fetch: bool,
+    /// Whether a request is sent while a worker starts, and its header.
+    preload: (bool, String),
+    /// The scripts by address.
+    scripts: Vec<(String, Response)>,
+}
+
+ipc::pack_struct!(Kept {
+    key,
+    scope,
+    via,
+    url,
+    is_module,
+    handles_fetch,
+    preload,
+    scripts
+});
 
 /// A window or worker that can be served.
 struct Visitor {
@@ -381,6 +440,52 @@ impl Registry {
         own.max_by_key(|own| own.scope.to_string().len())
     }
 
+    /// Makes the registration another process showed, unless there is one.
+    /// Its worker is started once there is something to do.
+    pub fn adopt(&mut self, kept: Kept) -> Option<()> {
+        let scope = Url::parse(&kept.scope, None)?;
+        let url = Url::parse(&kept.url, None)?;
+        if self.with_scope(&kept.key, &scope).is_some() {
+            return None;
+        }
+        let id = self.next();
+        let version = Arc::new(Version {
+            id: self.next(),
+            registration: id,
+            url,
+            is_module: kept.is_module,
+            mailbox: Arc::default(),
+            state: AtomicU8::new(State::Activated as u8),
+            skips: AtomicBool::new(false),
+            handles_fetch: AtomicBool::new(kept.handles_fetch),
+            busy: AtomicU32::new(0),
+            scripts: Mutex::new(kept.scripts.into_iter().collect()),
+            is_idle: AtomicBool::new(true),
+        });
+        self.registrations.push(Registration {
+            id,
+            key: kept.key,
+            scope,
+            via: kept.via,
+            slots: [None, None, Some(version)],
+            preload: kept.preload,
+            is_gone: false,
+        });
+        Some(())
+    }
+
+    /// Forgets a registration another process removed or changed once nobody
+    /// uses it here.
+    pub fn disown(&mut self, name: &str) {
+        let mut all = self.registrations.iter_mut();
+        let own = all.find(|own| !own.is_gone && own.name() == name);
+        if let Some(own) = own {
+            own.is_gone = true;
+            let id = own.id;
+            self.try_clear(id);
+        }
+    }
+
     /// Returns a registration as it is now.
     pub fn show(&mut self, id: u32) -> Option<Shown> {
         self.stamp += 1;
@@ -487,6 +592,7 @@ impl Registry {
                     if let Some((id, _)) = known {
                         if let Some(own) = self.registration_mut(id) {
                             own.is_gone = true;
+                            show_service(&own.name(), None);
                         }
                         self.try_clear(id);
                     }
@@ -543,6 +649,7 @@ impl Registry {
                 handles_fetch: AtomicBool::new(false),
                 busy: AtomicU32::new(0),
                 scripts: Mutex::default(),
+                is_idle: AtomicBool::new(false),
             }));
         }
     }
@@ -663,6 +770,11 @@ impl Registry {
     pub fn activated(&mut self, version: &Arc<Version>) {
         if version.state() == State::Activating {
             self.advance(version, State::Activated);
+            if let Some(own) = self.registration(version.registration)
+                && let Some(kept) = own.describe()
+            {
+                show_service(&own.name(), Some(&kept));
+            }
         }
     }
 

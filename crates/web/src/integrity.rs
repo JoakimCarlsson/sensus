@@ -2,6 +2,16 @@
 
 use ring::digest;
 
+/// Reports whether a response has what an address in a style asks for. What a
+/// page may not see cannot be checked.
+pub fn fits(asks: &css::asks::Asks, response: &crate::fetching::Response) -> bool {
+    asks.integrity.as_ref().is_none_or(|expected| {
+        expected.is_empty()
+            || response.tainting != crate::fetching::Tainting::Opaque
+                && is_intact(expected, &response.body)
+    })
+}
+
 /// Reports whether content has one of the hashes a text names. A text without
 /// any known hash fits everything.
 pub fn is_intact(expected: &str, content: &[u8]) -> bool {

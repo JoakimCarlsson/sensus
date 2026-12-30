@@ -229,6 +229,15 @@ impl PseudoElement {
                 out.push(')');
                 return;
             }
+            PseudoElement::Highlight(name) => {
+                out.push_str("::highlight(");
+                match name {
+                    Some(name) => write_name(out, name.as_str()),
+                    None => out.push('*'),
+                }
+                out.push(')');
+                return;
+            }
             PseudoElement::Other(name) => name.as_str(),
         };
         out.push_str("::");

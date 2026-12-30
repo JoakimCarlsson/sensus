@@ -5,6 +5,7 @@ use crate::object::{Obj, Object};
 use crate::string::{JsStr, Str};
 use crate::value::{Kind, Result, Value};
 use crate::vm::{Args, Proto, Vm};
+use ::locale::negotiate::Service;
 use std::cell::Cell;
 
 /// What text is divided into.
@@ -121,7 +122,9 @@ fn construct(vm: &Vm, args: &Args) -> Result {
     let usual = Some(Granularity::Grapheme);
     let granularity = vm.choice(options, "granularity", &GRANULARITIES, usual)?;
     let data = Segmenter {
-        tag: resolve(vm, &requested, &[]).tag.to_string(),
+        tag: resolve(vm, Service::Segments, &requested, &[])
+            .tag
+            .to_string(),
         granularity,
     };
     vm.new_intl(args, Proto::Segmenter, data).map(Into::into)

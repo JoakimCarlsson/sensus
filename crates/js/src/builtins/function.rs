@@ -133,7 +133,7 @@ fn from_text(vm: &Vm, args: &Args, prefix: &str, proto: Proto) -> Result {
         args.new_target
     };
     let proto = vm.proto_for(new_target, proto)?;
-    let function = vm.new_function_from(&source.to_wtf8())?;
+    let function = vm.new_function_from(&source.to_wtf8(), &vm.text_mark())?;
     if let Some(function) = function.as_object()
         && function.proto() != Some(proto)
     {
@@ -163,7 +163,8 @@ fn construct_async_generator(vm: &Vm, args: &Args) -> Result {
 }
 
 /// Fails, for `callee` and the like in strict mode. For `caller` of functions
-/// that are not strict it returns the function that called them.
+/// that are not strict it returns the function that called them, and for
+/// `arguments` what they were called with.
 fn throw_type_error(vm: &Vm, args: &Args) -> Result {
     if let Some(function) = args.this.as_object()
         && let Some(data) = function.data::<FunctionData>()
@@ -172,7 +173,11 @@ fn throw_type_error(vm: &Vm, args: &Args) -> Result {
         && !data.template.is_async
         && !data.template.is_generator
     {
-        return Ok(vm.caller_of(function));
+        let is_arguments = vm.asked_key() == Some(vm.key("arguments"));
+        return Ok(match is_arguments {
+            true => vm.arguments_of(function),
+            false => vm.caller_of(function),
+        });
     }
     let message = "'caller', 'callee', and 'arguments' properties may not be accessed on strict \
                    mode functions or the arguments objects for calls to them";

@@ -118,6 +118,11 @@ struct Room {
     results: [Vec<i32>; 2],
 }
 
+thread_local! {
+    /// The room of a thread that restores nothing now.
+    static ROOM: threads::Home<Room> = const { threads::Home::new(None) };
+}
+
 /// Applies a Wiener filter to a part of a stripe.
 fn wiener(
     source: (&[u16], usize),
@@ -463,12 +468,15 @@ pub(super) fn restore(
     threads::each(
         jobs,
         threads,
-        || Room {
-            source: vec![0; width * ROWS],
-            middle: vec![0; width * ROWS],
-            sums: vec![0; width * (ROWS + 1)],
-            boxes: std::array::from_fn(|_| vec![0; width * ROWS]),
-            results: std::array::from_fn(|_| vec![0; width * ROWS]),
+        || {
+            let is_fit = |room: &Room| room.source.len() == width * ROWS;
+            threads::kept(&ROOM, is_fit, || Room {
+                source: vec![0; width * ROWS],
+                middle: vec![0; width * ROWS],
+                sums: vec![0; width * (ROWS + 1)],
+                boxes: std::array::from_fn(|_| vec![0; width * ROWS]),
+                results: std::array::from_fn(|_| vec![0; width * ROWS]),
+            })
         },
         |room, (plane, start, part)| plane.restore(start, part, room),
     );

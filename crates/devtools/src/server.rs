@@ -101,6 +101,13 @@ pub fn serve_request(
             );
             return None;
         }
+        if !["/devtools/browser", "/devtools/page/"]
+            .iter()
+            .any(|start| path.starts_with(start))
+        {
+            respond(&mut stream, "404 Not Found", JSON, "");
+            return None;
+        }
         talk(browser, Socket::accept(stream, head)?, path, &rest);
         return None;
     }

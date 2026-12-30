@@ -177,7 +177,7 @@ pub static SYSTEM: [(&str, u32, u32); 46] = [
     ("fieldtext", 0x000000, 0xffffff),
     ("graytext", 0x808080, 0x808080),
     ("highlight", 0xb5d5ff, 0x3a5b7d),
-    ("highlighttext", 0x000000, 0xffffff),
+    ("highlighttext", 0xffffff, 0xffffff),
     ("inactiveborder", 0x000000, 0xffffff),
     ("inactivecaption", 0xffffff, 0x121212),
     ("inactivecaptiontext", 0x808080, 0x808080),

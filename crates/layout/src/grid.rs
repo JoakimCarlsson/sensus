@@ -1,11 +1,13 @@
 //! Boxes whose items are in rows and columns.
 
 use crate::align::{self, Placement, Spread};
+use crate::baseline::{Baseline, Offers};
 use crate::engine::{Builder, Engine, Range, Space, length, size_names};
 use crate::flex::gap;
 use crate::fragment::{Edge, Extra, Fragment, Rules};
 use crate::gaps::{Container, Gaps, between_tracks, has_rules};
 use crate::geometry::{Axes, Bounds, Len, Logical};
+use crate::paging::{Band, Piece};
 use crate::subgrid::{Lent, own_names};
 use crate::tree::{BoxId, flag};
 use css::style::Style;
@@ -1151,6 +1153,9 @@ fn size_tracks(
     if let (true, Some(most)) = (is_open(given), limits.1)
         && sum(&sized) > most
         && given == Given::Max
+        && tracks
+            .iter()
+            .any(|track| matches!(track.max, Limit::Flex(_)))
     {
         for (track, own) in sized.iter_mut().zip(size_tracks(
             tracks,
@@ -1579,9 +1584,10 @@ impl Engine<'_> {
 
     /// Returns what the items of a grid need from its columns. The items of
     /// grids that borrow columns stand in for those grids.
-    fn column_needs(&self, plan: &Plan, axes: Axes, gap: Len) -> Vec<Need> {
+    fn column_needs(&self, id: BoxId, plan: &Plan, axes: Axes, gap: Len) -> Vec<Need> {
+        let shims = self.column_shims(id, plan, axes, None);
         let mut made = Vec::new();
-        for item in &plan.items {
+        for (item, (_, shim)) in plan.items.iter().zip(shims) {
             if !self.is_subgrid(item.id, true, axes) {
                 let tall = match plan.rows[item.rows.clone()] {
                     [
@@ -1592,14 +1598,18 @@ impl Engine<'_> {
                     ] if min == max => Some(min),
                     _ => None,
                 };
-                made.push(self.column_need(item, axes, &plan.columns, tall));
+                let mut need = self.column_need(item, axes, &plan.columns, tall);
+                need.least += shim;
+                need.min += shim;
+                need.max += shim;
+                made.push(need);
                 continue;
             }
             let none = Logical::new(None, None);
             let gaps = self.grid_gaps(item.id, none);
             let mut inner = self.grid_plan(item.id, none, Logical::new(None, None), gaps);
             inner.columns = plan.columns[item.columns.clone()].to_vec();
-            let mut needs = self.column_needs(&inner, self.axes(item.id), gaps.inline);
+            let mut needs = self.column_needs(item.id, &inner, self.axes(item.id), gaps.inline);
             if self.axes(item.id).is_reversed != axes.is_reversed {
                 let count = item.columns.len();
                 for need in &mut needs {
@@ -1617,20 +1627,124 @@ impl Engine<'_> {
         made
     }
 
+    /// Returns the side each item is aligned at by its base line along columns,
+    /// and how far it is moved from there. The columns may not be sized yet.
+    fn column_shims(
+        &self,
+        id: BoxId,
+        plan: &Plan,
+        axes: Axes,
+        columns: Option<&Tracks>,
+    ) -> Vec<(Option<bool>, Len)> {
+        let line = |item: &Item| {
+            let place = self.item_places(id, item.id).inline;
+            if place.word != Word::BASELINE
+                || self.is_subgrid(item.id, true, axes)
+                || self.is_cyclic(item.id, axes, true, &plan.columns[item.columns.clone()])
+            {
+                return None;
+            }
+            let base = columns.map(|columns| columns.area(&item.columns).1);
+            let margins = self.margins(item.id, axes, base);
+            let (before, after) = if axes.is_reversed {
+                (margins.right?, margins.left?)
+            } else {
+                (margins.left?, margins.right?)
+            };
+            let room = self.area_space(id, item.id, axes, Logical::new(base, None));
+            let fragment = self.layout(item.id, &room);
+            let is_far = axes.is_rising != axes.is_reversed;
+            let mut own = self.item_baseline(id, &fragment, false, is_far, place.is_last);
+            own.line += if own.is_end { after } else { before };
+            Some(own)
+        };
+        let lines: Vec<Option<Baseline>> = plan.items.iter().map(line).collect();
+        if lines.iter().all(Option::is_none) {
+            return vec![(None, Len::ZERO); lines.len()];
+        }
+        let spans = || plan.items.iter().map(|item| &item.columns);
+        let shared = shared_lines(spans(), &lines, plan.columns.len());
+        spans()
+            .zip(&lines)
+            .map(|(span, line)| {
+                let shim = line.map(|line| {
+                    shared[line_track(span, line)][usize::from(line.is_end)] - line.line
+                });
+                (line.map(|line| line.is_end), shim.unwrap_or_default())
+            })
+            .collect()
+    }
+
+    /// Reports whether the size of an item follows that of tracks that follow
+    /// the size of their items, so that it cannot be aligned by its base line.
+    fn is_cyclic(&self, item: BoxId, axes: Axes, is_column: bool, tracks: &[Track]) -> bool {
+        let (along, across) = size_names(axes);
+        let (size, least, most) = if is_column { along } else { across };
+        let style = self.style(item);
+        [size, least, most]
+            .into_iter()
+            .any(|name| style.get(name).has_percent())
+            && tracks
+                .iter()
+                .any(|track| !matches!((track.min, track.max), (Limit::Fixed(_), Limit::Fixed(_))))
+    }
+
+    /// Returns the borders and paddings of an item along or across the lines of
+    /// the box around it.
+    fn frame_along(&self, item: BoxId, axes: Axes, is_inline: bool, base: Option<Len>) -> Len {
+        let frame = self.frame(item, base);
+        if self.axes(item).is_parallel(axes) == is_inline {
+            frame.inline()
+        } else {
+            frame.block()
+        }
+    }
+
+    /// Returns the smallest height with margins an item of a height with margins
+    /// asks of its rows, which depends on what they are.
+    fn smallest_row(&self, id: BoxId, axes: Axes, base: Len, span: &[Track], whole: Len) -> Len {
+        let style = self.style(id);
+        let (_, (size, least, _)) = size_names(axes);
+        if !style.get(size).is(Word::AUTO) && !style.get(size).has_percent() {
+            return whole;
+        }
+        let margins = self.plain_margins(id, axes, Some(base)).block();
+        let frame = self.frame_along(id, axes, false, Some(base));
+        if !style.get(least).is(Word::AUTO) {
+            let given = length(style.get(least), None).unwrap_or_default();
+            let given = if style.word(Property::BOX_SIZING) == Word::BORDER_BOX {
+                given.max(frame)
+            } else {
+                given + frame
+            };
+            return margins + given;
+        }
+        let is_flexible = span.iter().any(|track| matches!(track.max, Limit::Flex(_)));
+        let has_auto = span.iter().any(|track| matches!(track.min, Limit::Auto));
+        if self.tree[id].is(flag::CLIPS) || !has_auto || is_flexible && span.len() > 1 {
+            return margins + frame;
+        }
+        let limit = span
+            .iter()
+            .try_fold(Len::ZERO, |sum, track| match track.max {
+                Limit::Fixed(own) => Some(sum + own),
+                _ => None,
+            });
+        limit.map_or(whole, |limit| whole.min(limit.max(margins + frame)))
+    }
+
     /// Returns what the items of a grid need from its rows, with its columns
-    /// sized, and the first base line of each of its items that is aligned by
-    /// it.
+    /// sized, and the base line of each of its items that is aligned by it.
     fn row_needs(
         &self,
         id: BoxId,
         plan: &Plan,
         columns: &Tracks,
         gaps: Logical,
-    ) -> (Vec<Need>, Vec<Option<Len>>) {
+    ) -> (Vec<Need>, Vec<Option<Baseline>>) {
         let axes = self.axes(id);
         let mut needs = Vec::with_capacity(plan.items.len());
-        let mut baselines: Vec<Option<Len>> = Vec::with_capacity(plan.items.len());
-        let mut lines = vec![Len::ZERO; plan.rows.len()];
+        let mut baselines: Vec<Option<Baseline>> = Vec::with_capacity(plan.items.len());
         let mut borrowed = Vec::new();
         for item in &plan.items {
             let (_, own) = columns.area(&item.columns);
@@ -1648,39 +1762,38 @@ impl Engine<'_> {
             let margins = self.plain_margins(item.id, axes, area.inline);
             let size = fragment.logical(axes).block;
             let place = self.item_places(id, item.id).block;
-            let line = (place.word == Word::BASELINE && !place.is_last).then(|| {
-                let own = fragment
-                    .baseline
-                    .filter(|_| fragment.axes.is_parallel(axes));
-                margins.start + own.unwrap_or(size)
+            let auto = self.margins(item.id, axes, area.inline);
+            let span = &plan.rows[item.rows.clone()];
+            let is_aligned =
+                place.word == Word::BASELINE && !self.is_cyclic(item.id, axes, false, span);
+            let is_aligned = is_aligned && auto.start.is_some() && auto.end.is_some();
+            let line = is_aligned.then(|| {
+                let is_far = axes.is_flipped;
+                let mut own = self.item_baseline(id, &fragment, true, is_far, place.is_last);
+                own.line += if own.is_end {
+                    margins.end
+                } else {
+                    margins.start
+                };
+                own
             });
-            if let Some(line) = line {
-                lines[item.rows.start] = lines[item.rows.start].max(line);
-            }
             baselines.push(line);
             let whole = size + margins.block();
-            let (_, (_, least, _)) = size_names(axes);
-            let is_free = self.tree[item.id].is(flag::CLIPS)
-                && self.style(item.id).get(least).is(Word::AUTO)
-                && self
-                    .known_block(item.id, &room, &self.frame(item.id, area.inline))
-                    .is_none();
             needs.push(Need {
                 span: item.rows.clone(),
-                least: if is_free {
-                    margins.block() + self.frame(item.id, area.inline).block()
-                } else {
-                    whole
-                },
+                least: self.smallest_row(item.id, axes, own, span, whole),
                 min: whole,
                 max: whole,
             });
         }
+        let spans = plan.items.iter().map(|item| &item.rows);
+        let lines = shared_lines(spans, &baselines, plan.rows.len());
         let aligned = baselines.iter().enumerate();
         let aligned = aligned.filter(|(at, _)| !self.is_subgrid(plan.items[*at].id, false, axes));
         for (need, (_, line)) in needs.iter_mut().zip(aligned) {
             if let Some(line) = line {
-                let more = lines[need.span.start] - *line;
+                let more =
+                    lines[line_track(&need.span, *line)][usize::from(line.is_end)] - line.line;
                 need.least += more;
                 need.min += more;
                 need.max += more;
@@ -1768,7 +1881,7 @@ impl Engine<'_> {
         }
         let axes = self.axes(id);
         let justify = align::read(self.style(id).get(Property::JUSTIFY_CONTENT));
-        let needs = self.column_needs(plan, axes, gap);
+        let needs = self.column_needs(id, plan, axes, gap);
         let shown = plan.gone_columns.iter().filter(|gone| !**gone).count();
         let hidden = Len(gap.0 * (plan.gone_columns.len() - shown) as i32);
         let sizes = size_tracks(
@@ -1816,7 +1929,7 @@ impl Engine<'_> {
             let is_free =
                 self.tree[id].is(flag::CLIPS) || !has_auto || is_flexible && item.columns.len() > 1;
             if is_free {
-                margins + self.frame(id, None).inline()
+                margins + self.frame_along(id, axes, true, None)
             } else {
                 let limit = span
                     .iter()
@@ -1827,13 +1940,13 @@ impl Engine<'_> {
                 limit.map_or(own.min, |limit| own.min.min(limit))
             }
         } else {
-            let frame = self.frame(id, None);
+            let frame = self.frame_along(id, axes, true, None);
             let given = length(style.get(least), None);
             let given = given.unwrap_or_default();
             let given = if style.word(Property::BOX_SIZING) == Word::BORDER_BOX {
-                given.max(frame.inline())
+                given.max(frame)
             } else {
-                given + frame.inline()
+                given + frame
             };
             (margins + given).min(own.max.max(margins + given))
         };
@@ -1851,7 +1964,7 @@ impl Engine<'_> {
         let none = Logical::new(None, None);
         let gaps = self.grid_gaps(id, none);
         let plan = self.grid_plan(id, none, Logical::new(None, None), gaps);
-        let needs = self.column_needs(&plan, axes, gaps.inline);
+        let needs = self.column_needs(id, &plan, axes, gaps.inline);
         let count = plan.gone_columns.iter().filter(|gone| !**gone).count() as i32;
         let all = Len(gaps.inline.0 * (count - 1).max(0));
         let sum = |given: Given| {
@@ -1988,12 +2101,8 @@ impl Engine<'_> {
         };
         let columns = self.grid_columns(id, &plan, width, gaps.inline);
         let (needs, baselines) = self.row_needs(id, &plan, &columns, gaps);
-        let mut lines = vec![Len::ZERO; plan.rows.len()];
-        for (item, line) in plan.items.iter().zip(&baselines) {
-            if let Some(line) = line {
-                lines[item.rows.start] = lines[item.rows.start].max(*line);
-            }
-        }
+        let spans = plan.items.iter().map(|item| &item.rows);
+        let lines = shared_lines(spans, &baselines, plan.rows.len());
         let lent_rows = self
             .borrowed(id)
             .block
@@ -2049,6 +2158,7 @@ impl Engine<'_> {
         };
         let used = sum(&row_sizes, &plan.gone_rows, row_gap);
         let spread = align::spread(align, inner - used, shown(&plan.gone_rows), false, None);
+        let is_lent = lent_rows.is_some();
         let rows =
             lent_rows.unwrap_or_else(|| Tracks::place(row_sizes, row_gap, spread, &plan.gone_rows));
         for item in &plan.items {
@@ -2060,17 +2170,78 @@ impl Engine<'_> {
         let mut builder = Builder::new(id, axes, frame);
         builder.is_definite = height.is_some();
         let (left, start) = (frame.left(), frame.start());
+        let (mut rows, mut block, mut inner) = (rows, block, inner);
+        if let Some(pages) = space.pages.filter(|_| !is_lent) {
+            let pieces: Vec<Piece> = plan
+                .items
+                .iter()
+                .map(|item| {
+                    let (top, height) = rows.area(&item.rows);
+                    let width = columns.area(&item.columns).1;
+                    let area = Logical::new(Some(width), Some(height));
+                    let space = self.area_space(id, item.id, axes, area);
+                    Piece {
+                        id: item.id,
+                        first: item.rows.start,
+                        last: item.rows.end.max(item.rows.start + 1) - 1,
+                        top,
+                        height: self.layout(item.id, &space).logical(axes).block,
+                        grows: plan.rows[item.rows.clone()]
+                            .iter()
+                            .any(|track| !matches!(track.min, Limit::Fixed(_))),
+                        is_whole: false,
+                        space,
+                    }
+                })
+                .collect();
+            let spans = rows.starts.iter().zip(&rows.sizes);
+            let spans: Vec<Band> = spans
+                .map(|(start, size)| Band {
+                    start: *start,
+                    size: *size,
+                    before: Len::ZERO,
+                    after: Len::ZERO,
+                    ..Band::default()
+                })
+                .collect();
+            let pages = self.pages_inside(id, &frame, pages).from(start);
+            let moved = self.page_rows(pages, axes, &spans, &pieces);
+            for (at, down) in moved.rows.iter().enumerate() {
+                rows.starts[at] += *down;
+                rows.sizes[at] += moved.grown[at];
+            }
+            if height.is_some() && space.fixed.block.is_none() {
+                block = self.paged_block(id, &frame, space.pages, Len::ZERO, block);
+            }
+            if height.is_none() {
+                block += moved.all;
+                inner += moved.all;
+            }
+        }
         let first_row = plan.items.iter().map(|item| item.rows.start).min();
         let last_row = plan.items.iter().map(|item| item.rows.end).max();
-        for (item, line) in plan.items.iter().zip(&baselines) {
+        let mut offers = [Offers::default(); 2];
+        let shims = self.column_shims(id, &plan, axes, Some(&columns));
+        for ((item, line), shim) in plan.items.iter().zip(&baselines).zip(shims) {
             let (from, own_width) = columns.area(&item.columns);
             let (top, own_height) = rows.area(&item.rows);
             let area = Logical::new(Some(own_width), Some(own_height));
             let room = self.area_space(id, item.id, axes, area);
+            let mut room = room;
+            if let Some(pages) = space.pages {
+                let pages = self.pages_inside(id, &frame, pages).from(start + top);
+                room.pages = self.pages_of(item.id, axes, pages, Len::ZERO);
+            }
             let fragment = self.layout(item.id, &room);
             let size = fragment.logical(axes);
             let margins = self.margins(item.id, axes, area.inline);
-            let places = self.item_places(id, item.id);
+            let mut places = self.item_places(id, item.id);
+            if let Some(line) = line {
+                places.block.is_last = line.is_end;
+            }
+            if let Some(is_end) = shim.0 {
+                places.inline.is_last = is_end;
+            }
             let own = self.axes(item.id);
             let (before, after) = if axes.is_reversed {
                 (margins.right, margins.left)
@@ -2082,19 +2253,26 @@ impl Engine<'_> {
                 own_width,
                 size.inline,
                 (before, after),
-                own.is_reversed != axes.is_reversed,
+                axes.is_against(own, true),
                 Some(!axes.is_reversed),
             );
+            let along = if places.inline.is_last {
+                along - shim.1
+            } else {
+                along + shim.1
+            };
             let mut down = place_in(
                 places.block,
                 own_height,
                 size.block,
                 (margins.start, margins.end),
-                false,
+                axes.is_against(own, false),
                 None,
             );
             if let Some(line) = line {
-                down += lines[item.rows.start] - *line;
+                let more =
+                    lines[line_track(&item.rows, *line)][usize::from(line.is_end)] - line.line;
+                down += if line.is_end { -more } else { more };
             }
             let along = from + along;
             let along = if axes.is_reversed {
@@ -2103,16 +2281,21 @@ impl Engine<'_> {
                 along
             };
             let at = Logical::new(left + along, start + top + down);
-            if Some(item.rows.start) == first_row && builder.baseline.is_none() {
-                let own = fragment.baseline.filter(|_| own.is_parallel(axes));
-                builder.baseline = Some(at.block + own.unwrap_or(size.block));
-            }
-            if Some(item.rows.end) == last_row {
-                let own = fragment.last_baseline.filter(|_| own.is_parallel(axes));
-                builder.last_baseline = Some(at.block + own.unwrap_or(size.block));
+            let edges = [
+                Some(item.rows.start) == first_row,
+                Some(item.rows.end) == last_row,
+            ];
+            for (is_last, offers) in [false, true].into_iter().zip(&mut offers) {
+                if edges[usize::from(is_last)] {
+                    let own = self.item_baseline(id, &fragment, true, axes.is_flipped, is_last);
+                    let place = at.block + own.from_start(size.block);
+                    offers.add(place, line.map(|line| line.is_end), is_last);
+                }
             }
             builder.add(at, fragment);
         }
+        builder.baseline = offers[0].best();
+        builder.last_baseline = offers[1].best();
         let outer = axes.physical(Logical::new(inline, block));
         let padding = frame.padding;
         let (before, after) = if axes.is_reversed {
@@ -2136,12 +2319,14 @@ impl Engine<'_> {
                 from
             };
             let places = self.item_places(id, out.id);
-            let is_turned = self.axes(out.id).is_reversed != axes.is_reversed;
+            let own = self.axes(out.id);
+            let is_turned = axes.is_against(own, true);
             let two = Len(2);
             let none = (Some(Len::ZERO), Some(Len::ZERO));
             let is_left = Some(!axes.is_reversed);
             let along = place_in(places.inline, two, Len::ZERO, none, is_turned, is_left);
-            let down = place_in(places.block, two, Len::ZERO, none, false, None);
+            let is_turned = axes.is_against(own, false);
+            let down = place_in(places.block, two, Len::ZERO, none, is_turned, None);
             let pick = |own: Len, whole: Len, is_turned: bool| match (own.0, is_turned) {
                 (1, _) => (whole.half(), Edge::Center),
                 (0, false) | (2, true) => (Len::ZERO, Edge::Start),
@@ -2217,11 +2402,38 @@ impl Engine<'_> {
                 width,
                 columns: between_tracks(&across, &down, &areas),
                 rows: between_tracks(&down, &across, &turned),
+                seen: Gaps::WHOLE,
             }
         });
         builder.extra = Some(Box::new(Extra::Grid(rules, gaps)));
         self.finish(builder, Logical::new(inline, block), space)
     }
+}
+
+/// Returns the row whose items an item with a base line is aligned with.
+fn line_track(rows: &Span<usize>, line: Baseline) -> usize {
+    if line.is_end {
+        rows.end - 1
+    } else {
+        rows.start
+    }
+}
+
+/// Returns how far the shared base lines of each row are from its start and its
+/// end.
+fn shared_lines<'a>(
+    spans: impl Iterator<Item = &'a Span<usize>>,
+    lines: &[Option<Baseline>],
+    count: usize,
+) -> Vec<[Len; 2]> {
+    let mut made = vec![[Len::ZERO; 2]; count];
+    for (span, line) in spans.zip(lines) {
+        if let Some(line) = line {
+            let own = &mut made[line_track(span, *line)][usize::from(line.is_end)];
+            *own = (*own).max(line.line);
+        }
+    }
+    made
 }
 
 /// Returns where something of a size is in an area, from the start of it.

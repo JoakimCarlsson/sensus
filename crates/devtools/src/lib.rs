@@ -2,6 +2,7 @@
 
 pub mod accessibility;
 pub mod agent;
+pub mod apart;
 pub mod browser;
 pub mod capture;
 pub mod certificate;

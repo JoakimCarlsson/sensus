@@ -304,6 +304,9 @@ pub struct Document {
     pub quirks: Cell<Quirks>,
     /// Grows with every change to the tree, attributes or text.
     pub version: Cell<u64>,
+    /// How many of these changes were only to what elements show, such as a
+    /// picture that arrived, which no style depends on.
+    pub shown: Cell<u64>,
     /// The document that owns the contents of this one's templates.
     templates: Cell<Option<NodeRef>>,
     /// What the host knows about the document.
@@ -343,6 +346,7 @@ impl Node {
             mode: Cell::new(mode),
             quirks: Cell::new(Quirks::No),
             version: Cell::new(0),
+            shown: Cell::new(0),
             templates: Cell::new(None),
             info: Cell::new(None),
             language: RefCell::default(),
@@ -569,6 +573,14 @@ impl Node {
     pub fn any_shadow(&self) -> Option<NodeRef> {
         let inner = self.as_element()?.inner.get()?;
         (inner.kind == Kind::Shadow).then_some(inner)
+    }
+
+    /// Reports whether the node belongs to the document that holds what is
+    /// inside of templates.
+    pub fn is_template_contents(&self) -> bool {
+        let owner = self.owner();
+        let own = owner.as_document();
+        own.is_some_and(|own| own.templates.get() == Some(owner))
     }
 
     /// Returns the element whose browser-made shadow tree the node is in, if it
@@ -821,6 +833,17 @@ impl Node {
             && let Some(document) = document.as_document()
         {
             document.version.set(document.version.get() + 1);
+        }
+    }
+
+    /// Records that something else is shown for an element, such as a picture
+    /// that arrived. Styles stay as they are.
+    pub fn touch_shown(&self) {
+        if let Some(document) = self.document.get()
+            && let Some(document) = document.as_document()
+        {
+            document.version.set(document.version.get() + 1);
+            document.shown.set(document.shown.get() + 1);
         }
     }
 }

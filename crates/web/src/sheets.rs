@@ -8,12 +8,13 @@ use crate::form::attribute;
 use crate::node::{is_connected, root};
 use crate::state::Live;
 use crate::web::Web;
+use css::asks::Asks;
 use css::block::{Block, LazyBlock, Source};
 use css::cascade::{PseudoKey, Styles};
 use css::media::{Device, MediaList};
 use css::sheet::{Rule, RuleKind, Sheet};
 use css::style::Style;
-use dom::{Atom, FastMap, NodeRef, Quirks, Tree, name};
+use dom::{FastMap, NodeRef, Quirks, Tree, name};
 use encoding::Encoding;
 use gc::Gc;
 use js::object::Obj;
@@ -299,7 +300,8 @@ impl Web {
         });
         let _ = self.clock(document);
         let motion = crate::motion::version();
-        let version = crate::document::document_of(document).version.get();
+        let own = crate::document::document_of(document);
+        let version = own.version.get() - own.shown.get();
         let states = crate::info::version();
         let mut device = self.device_for(info.global.get());
         device.scheme = self.page_scheme(document);
@@ -392,7 +394,11 @@ impl Web {
     /// Returns the style of a pseudo-element, if rules are for it.
     pub fn pseudo_style(&self, node: NodeRef, key: PseudoKey) -> Option<Rc<Style>> {
         self.read_style(node.owner(), |styles| {
-            styles.pseudo(node, key, &Live::new(self, node))
+            let live = Live::new(self, node);
+            if key.is_highlight() {
+                return styles.highlight(node, key, &live).map(|own| own.style);
+            }
+            styles.pseudo(node, key, &live)
         })
     }
 
@@ -429,6 +435,19 @@ impl Web {
         self.find_sheet(document, &|sheet| sheet.source.borrow().text.contains(name))
     }
 
+    /// Names the style sheet that asks for something as what refers to it, if
+    /// that is a file of its own.
+    pub fn refer_to_sheet(&self, request: &mut crate::fetching::Request, document: NodeRef) {
+        let own = request.sheet.as_deref();
+        let own = own.and_then(|own| Url::parse(own, None));
+        let is_file = |url: &Url| matches!(url.scheme(), "http" | "https");
+        if let Some(url) = own.filter(is_file)
+            && url.to_string() != self.base_url(document).to_string()
+        {
+            request.referrer = Some(url);
+        }
+    }
+
     /// Returns the first style sheet of a document that fits.
     pub fn find_sheet(
         &self,
@@ -443,11 +462,7 @@ impl Web {
     /// is there: it says so in the head or while there is no body yet, or it is
     /// of a kind for which that is so and comes before the body.
     pub fn holds_picture(&self, node: NodeRef, is_usual: bool) -> bool {
-        let wishes = || {
-            let named = attribute(node, Atom::new("blocking")).unwrap_or_default();
-            let mut named = named.split_ascii_whitespace();
-            named.any(|word| word.eq_ignore_ascii_case("render"))
-        };
+        let wishes = || crate::holding::wishes_to_hold(node);
         let body = crate::document::body_of(node.owner());
         let is_in_head = || {
             node.parent()
@@ -463,6 +478,9 @@ impl Web {
         let is_link = node.is_html(name::link);
         if !is_link && !is_style(node) {
             return;
+        }
+        if is_link {
+            self.follow_expectation(node);
         }
         let document = node.owner();
         let had_sheet = crate::info::info(node)
@@ -545,6 +563,9 @@ impl Web {
         let is_followed = info(document).is_some_and(|info| info.is_following.get());
         let is_blocking = is_used && !is_alternate && self.holds_picture(node, is_followed);
         own.is_blocking.set(is_blocking);
+        if is_blocking {
+            self.hold_frames(node);
+        }
         let mut request = self
             .request(document, url, "style")
             .made_by("link")
@@ -679,7 +700,8 @@ impl Web {
             };
             let is_there = import.sheet.borrow().is_some();
             let is_unsupported = import.supports.as_ref().is_some_and(|(_, holds)| !holds);
-            let url = Url::parse(&import.address, None);
+            let (address, asks) = Asks::of(&import.address);
+            let url = Url::parse(address, None);
             let (Some(url), false, false, true) = (url, is_there, is_unsupported, depth < 16)
             else {
                 continue;
@@ -692,7 +714,7 @@ impl Web {
                     self.hold_scripts(node);
                 }
             }
-            let mut request = self.request(document, url, "style");
+            let mut request = self.request(document, url, "style").asking(&asks);
             if let Some(base) = Url::parse(&sheet.source.borrow().base, None) {
                 request.referrer = Some(base);
             }
@@ -704,7 +726,14 @@ impl Web {
                 if web.info(node).ticket.get() != ticket {
                     return;
                 }
-                let found = web.read_sheet(node.owner(), outcome, None);
+                let is_intact = outcome
+                    .as_ref()
+                    .is_ok_and(|response| crate::integrity::fits(&asks, response));
+                let found = if is_intact {
+                    web.read_sheet(node.owner(), outcome, None)
+                } else {
+                    None
+                };
                 let is_there = found.is_some();
                 if let Some((sheet, _, _)) = found
                     && let RuleKind::Import(import) = &rule.kind
@@ -768,6 +797,7 @@ impl Web {
     fn release_sheet(&self, node: NodeRef) {
         let document = node.owner();
         let own = self.info(node);
+        self.release_frames(document, node);
         if own.holds_scripts.replace(false)
             && let Some(info) = info(document)
         {

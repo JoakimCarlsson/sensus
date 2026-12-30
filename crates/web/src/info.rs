@@ -97,6 +97,14 @@ pub struct ElementInfo {
     pub checked: Noted<Option<bool>>,
     /// The number of the last time a form was sent.
     pub sending: Cell<u32>,
+    /// Whether a list is about to copy what is in its chosen option.
+    pub is_copying: Cell<bool>,
+    /// Whether a form is asking its controls and listeners if it may be sent.
+    pub is_asking: Cell<bool>,
+    /// The form the parser gave a control that is not inside of it.
+    pub parsed_form: Cell<Option<NodeRef>>,
+    /// The controls the parser gave a form that are not inside of it.
+    pub parsed_controls: RefCell<Vec<NodeRef>>,
     /// Whether the user or a program changed that.
     pub is_dirty: Cell<bool>,
     /// Whether a box is neither checked nor unchecked.
@@ -121,16 +129,25 @@ pub struct ElementInfo {
     pub is_modal: Noted<bool>,
     /// Whether a popover is shown.
     pub is_popover_open: Noted<bool>,
+    /// How a popover that is shown behaved when it was opened.
+    pub opened_as: Cell<&'static str>,
+    /// Whether a popover is just being shown or hidden.
+    pub is_toggling: Cell<bool>,
+    /// Whether a dialog is just being asked whether it may close.
+    pub is_closing: Cell<bool>,
+    /// A number that grows with each element that was last put in front of the
+    /// page, or 0 if this never was.
+    pub front: Noted<u32>,
     /// The element that had the focus before a dialog or popover.
     pub focus_before: Cell<Option<NodeRef>>,
     /// The element a program set as what a button opens or closes.
     pub invoked: Cell<Option<NodeRef>>,
     /// The attribute of the button it was set for.
     pub invoked_by: Cell<Option<dom::Atom>>,
-    /// How many `toggle` events wait.
-    pub toggles: Cell<u32>,
+    /// How many `toggle` events wait, for a dialog and for a popover.
+    pub toggles: [Cell<u32>; 3],
     /// Whether it was open before the first of those.
-    pub was_open: Cell<bool>,
+    pub was_open: [Cell<bool>; 3],
     /// Whether what a form sends is being collected.
     pub is_collecting: Cell<bool>,
     /// What a custom element adds to what a form sends.
@@ -145,6 +162,15 @@ pub struct ElementInfo {
     pub is_parsed: Cell<bool>,
     /// Whether a script made by a program waits for its turn.
     pub is_ordered: Cell<bool>,
+    /// The document a script was in when it was prepared.
+    pub prepared_in: Cell<Option<NodeRef>>,
+    /// What reads the stream a script came from.
+    pub flow: Cell<Option<Obj>>,
+    /// How much the server of a frame is told about the page, as it was said
+    /// when the frame was to be loaded.
+    pub frame_policy: RefCell<String>,
+    /// The address of a frame that waits for the view.
+    pub frame_url: RefCell<Option<url::Url>>,
     /// The text of a script element as it was set through a trusted sink or
     /// read by the parser.
     pub script_text: RefCell<Option<String>>,
@@ -182,6 +208,13 @@ pub struct ElementInfo {
     pub track: Cell<Option<Obj>>,
     /// The declarations in the `style` attribute.
     pub style: RefCell<Option<Rc<LazyBlock>>>,
+    /// Whether it is near the view, once that was found out for an element with
+    /// `content-visibility: auto`.
+    pub is_near: Noted<Option<bool>>,
+    /// Whether its content was skipped when programs were told last.
+    pub was_skipping: Cell<Option<bool>>,
+    /// The width and height its content had when it was seen last.
+    pub remembered: Cell<(Option<f64>, Option<f64>)>,
 }
 
 unsafe impl Trace for ElementInfo {
@@ -197,7 +230,11 @@ unsafe impl Trace for ElementInfo {
         }
         self.assigned.borrow().trace(marker);
         self.manual_slot.trace(marker);
+        self.parsed_form.trace(marker);
+        self.parsed_controls.borrow().trace(marker);
         self.window.trace(marker);
+        self.prepared_in.trace(marker);
+        self.flow.trace(marker);
         self.focus_before.trace(marker);
         self.invoked.trace(marker);
         self.submission.trace(marker);

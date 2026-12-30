@@ -1,6 +1,8 @@
 //! What the speech layer plays in place of lost frames: the last sound goes on
-//! and fades, with noise like that of the background.
+//! and fades, with noise like that of the background. It is computed with whole
+//! numbers, as libopus does it.
 
+use super::fixed::{self, times};
 use super::lsf::{self, Filter, MOST};
 use super::symbols::{Kind, Pitch};
 use super::{Channel, LONGEST, PAST};
@@ -8,68 +10,63 @@ use super::{Channel, LONGEST, PAST};
 /// How many samples of the last excitation noise is taken from.
 const NOISE: usize = 128;
 
-/// Turns the coefficients of a filter around, so that the last one goes with
-/// the last sample.
-fn taps(filter: &Filter) -> [f32; MOST] {
-    std::array::from_fn(|n| f32::from(filter[MOST - 1 - n]) / 4096.0)
-}
-
-/// Predicts the sample after the `MOST` samples given.
-fn predict(taps: &[f32; MOST], samples: &[f32]) -> f32 {
-    taps.iter().zip(samples).map(|(tap, x)| tap * x).sum()
-}
-
 /// The next number of the generator of the speech layer.
 fn random(seed: &mut u32) -> usize {
     *seed = seed.wrapping_mul(196_314_165).wrapping_add(907_633_515);
     *seed as usize
 }
 
-/// Returns the sum of the squares.
-fn energy(samples: &[f32]) -> f32 {
-    samples.iter().map(|x| x * x).sum()
+/// Multiplies numbers of 16 bits, of which more is left out.
+fn short(a: i32, b: i32) -> i32 {
+    i32::from(a as i16) * i32::from(b as i16)
+}
+
+/// Returns the lag in samples for one in 1/256 of them.
+fn whole(lag: i32) -> usize {
+    (((lag >> 7) + 1) >> 1) as usize
 }
 
 /// What is known of the last frame.
 #[derive(Clone, Debug)]
 pub struct Memory {
-    /// Its excitation before gains.
-    excitation: [f32; LONGEST],
+    /// Its excitation before gains, in 1/16384.
+    excitation: [i32; LONGEST],
     /// How long it was.
     length: usize,
     /// How long its subframes were.
     subframe: usize,
-    /// The gains of its last two subframes.
-    gains: [f32; 2],
+    /// The gains of its last two subframes, in 1/65536.
+    gains: [i32; 2],
     /// Its last filter.
     filter: Filter,
-    /// How much of the last period goes on.
-    voice: f32,
-    /// How long the period is.
-    lag: f32,
-    /// How much of the past its pitch filter took.
-    scale: f32,
-    /// How loud the noise is.
-    noise: f32,
+    /// How much of the last period goes on, in 1/16384.
+    voice: i32,
+    /// How long the period is, in 1/256 samples.
+    lag: i32,
+    /// How much of the past its pitch filter took, in 1/16384.
+    scale: i32,
+    /// How loud the noise is, in 1/16384.
+    noise: i32,
     /// The state of the random numbers.
     seed: u32,
-    /// How loud the last replaced frame was, if the last one was replaced.
-    replaced: Option<f32>,
+    /// How loud the last replaced frame was, as [`fixed::energy`] tells it, if
+    /// the last one was replaced.
+    replaced: Option<(i32, i32)>,
 }
 
 impl Memory {
     /// Starts with silence at `rate` thousand samples a second.
     pub fn new(rate: usize) -> Self {
         Memory {
-            excitation: [0.0; LONGEST],
+            excitation: [0; LONGEST],
             length: 10 * rate,
             subframe: 5 * rate,
-            gains: [1.0; 2],
+            gains: [65536; 2],
             filter: [0; MOST],
-            voice: 0.0,
-            lag: 10.0 * rate as f32,
-            scale: 0.0,
-            noise: 0.0,
+            voice: 0,
+            lag: (10 * rate as i32) << 8,
+            scale: 0,
+            noise: 0,
             seed: 0,
             replaced: None,
         }
@@ -80,52 +77,64 @@ impl Memory {
         &mut self,
         kind: Kind,
         pitch: &Pitch,
-        excitation: &[f32; LONGEST],
-        gains: &[f32],
+        excitation: &[i32; LONGEST],
+        gains: &[i32],
         filter: &Filter,
         subframe: usize,
     ) {
+        const VOICES: (i32, i32) = (11469, 15565);
         let count = gains.len();
-        self.excitation = *excitation;
         self.subframe = subframe;
         self.length = subframe * count;
+        self.excitation[..self.length].copy_from_slice(&excitation[..self.length]);
         self.gains = [gains[count - 2], gains[count - 1]];
         self.filter = *filter;
-        self.scale = pitch.scale as f32 / 16384.0;
-        if kind == Kind::Voiced {
-            self.voice = 0.0;
-            let last = pitch.lags[count - 1];
-            for (back, n) in (0..count).rev().enumerate() {
-                if back * subframe >= last {
-                    break;
-                }
-                let gain = pitch.taps[n].iter().sum::<i32>() as f32 / 16384.0;
-                if gain > self.voice {
-                    self.voice = gain;
-                    self.lag = pitch.lags[n] as f32;
-                }
+        self.scale = pitch.scale;
+        self.voice = 0;
+        if kind != Kind::Voiced {
+            self.lag = (18 * subframe as i32 / 5) << 8;
+            return;
+        }
+        let last = pitch.lags[count - 1];
+        for (back, n) in (0..count).rev().enumerate() {
+            if back * subframe >= last {
+                break;
             }
-            self.voice = self.voice.clamp(0.7, 0.95);
-        } else {
-            self.voice = 0.0;
-            self.lag = 3.6 * subframe as f32;
+            let gain = pitch.taps[n].iter().sum::<i32>();
+            if gain > self.voice {
+                self.voice = gain;
+                self.lag = (pitch.lags[n] as i32) << 8;
+            }
+        }
+        if self.voice < VOICES.0 {
+            let scale = (VOICES.0 << 10) / self.voice.max(1);
+            self.voice = short(self.voice, scale) >> 10;
+        } else if self.voice > VOICES.1 {
+            let scale = (VOICES.1 << 14) / self.voice;
+            self.voice = short(self.voice, scale) >> 14;
         }
     }
 
-    /// Finds the noise in the quieter one of the last two subframes.
-    fn noise(&self) -> [f32; NOISE] {
-        let end = self.length;
-        let level = |back: usize, gain: f32| {
-            let start = end - back * self.subframe;
-            energy(&self.excitation[start..start + self.subframe]) * gain * gain
+    /// Finds the noise in the quieter one of two subframes: the last ones that a
+    /// frame of `count` subframes has.
+    fn noise(&self, count: usize) -> [i32; NOISE] {
+        let level = |back: usize, gain: i32| {
+            let start = (count - back) * self.subframe;
+            let mut samples = [0; LONGEST / 4];
+            let own = &self.excitation[start..start + self.subframe];
+            for (sample, value) in samples.iter_mut().zip(own) {
+                *sample = (times(*value, gain >> 6) >> 8).clamp(-32768, 32767) as i16;
+            }
+            fixed::energy(&samples[..self.subframe])
         };
-        let end = if level(2, self.gains[0]) < level(1, self.gains[1]) {
-            end - self.subframe
+        let (before, last) = (level(2, self.gains[0]), level(1, self.gains[1]));
+        let end = if before.0 >> last.1 < last.0 >> before.1 {
+            self.length - self.subframe
         } else {
-            end
+            self.length
         };
         let start = end.saturating_sub(NOISE);
-        let mut noise = [0.0; NOISE];
+        let mut noise = [0; NOISE];
         noise.copy_from_slice(&self.excitation[start..start + NOISE]);
         noise
     }
@@ -136,12 +145,12 @@ impl Memory {
 pub struct Background {
     /// Its frequencies.
     frequencies: [i32; MOST],
-    /// Its excitation, the latest first.
-    excitation: [f32; LONGEST],
-    /// How loud it is.
-    gain: f32,
-    /// The last samples made.
-    past: [f32; MOST],
+    /// Its excitation in 1/16384, the latest first.
+    excitation: [i32; LONGEST],
+    /// How loud it is, in 1/65536.
+    gain: i32,
+    /// The last samples made, in 1/16384 before the gain.
+    past: [i32; MOST],
     /// The state of the random numbers.
     seed: u32,
 }
@@ -152,9 +161,9 @@ impl Background {
         let step = 32767 / (order as i32 + 1);
         Background {
             frequencies: std::array::from_fn(|n| step * (n as i32 + 1)),
-            excitation: [0.0; LONGEST],
-            gain: 0.0,
-            past: [0.0; MOST],
+            excitation: [0; LONGEST],
+            gain: 0,
+            past: [0; MOST],
             seed: 3_176_576,
         }
     }
@@ -162,13 +171,13 @@ impl Background {
     /// Learns from a frame without voice.
     pub fn learn(
         &mut self,
-        excitation: &[f32; LONGEST],
-        gains: &[f32],
+        excitation: &[i32; LONGEST],
+        gains: &[i32],
         frequencies: &[i32; MOST],
         subframe: usize,
     ) {
         for (slow, now) in self.frequencies.iter_mut().zip(frequencies) {
-            *slow += ((now - *slow) * 16348) >> 16;
+            *slow += times(now - *slow, 16348);
         }
         let loudest = (0..gains.len())
             .reduce(|a, b| if gains[b] > gains[a] { b } else { a })
@@ -177,34 +186,52 @@ impl Background {
             .copy_within(..(gains.len() - 1) * subframe, subframe);
         self.excitation[..subframe].copy_from_slice(&excitation[loudest * subframe..][..subframe]);
         for gain in gains {
-            self.gain += (gain - self.gain) * (4634.0 / 65536.0);
+            self.gain += times(gain - self.gain, 4634);
+            if times(self.gain, 46396) > *gain {
+                self.gain = *gain;
+            }
         }
     }
 
     /// Forgets the last samples made, as nothing was lost.
     pub fn rest(&mut self) {
-        self.past = [0.0; MOST];
+        self.past = [0; MOST];
+    }
+
+    /// Returns how loud the noise of a replaced frame has to be, in 1/65536, if
+    /// its own noise was made with the gain `own`, in 1/16384.
+    fn lack(&self, own: i32) -> i32 {
+        let rest = |all: i32, own: i32| all.wrapping_sub(own.wrapping_shl(5));
+        if own >= 1 << 21 || self.gain > 1 << 23 {
+            let (own, all) = (own >> 16, self.gain >> 16);
+            fixed::root(rest(all * all, own * own)) << 16
+        } else {
+            fixed::root(rest(times(self.gain, self.gain), times(own, own))) << 8
+        }
     }
 
     /// Adds noise to a replaced frame, as much as it lacks if its own noise was
-    /// made with the gain `own`.
-    fn add(&mut self, order: usize, own: f32, samples: &mut [f32]) {
-        let gain = (self.gain * self.gain - 2.0 * own * own).max(0.0).sqrt();
-        let filter = taps(&lsf::filter(&self.frequencies[..order]));
+    /// made with the gain `own`, in 1/16384.
+    fn add(&mut self, order: usize, own: i32, samples: &mut [i16]) {
+        let gain = self.lack(own);
+        let taps = fixed::turn(&lsf::filter(&self.frequencies[..order]));
         let mut mask = 255;
         while mask > samples.len() {
             mask >>= 1;
         }
-        let mut made = [0.0; MOST + LONGEST];
-        made[..MOST].copy_from_slice(&self.past);
-        for (n, sample) in samples.iter_mut().enumerate() {
-            let place = (random(&mut self.seed) >> 24) & mask;
-            let noise = self.excitation[place] * gain + predict(&filter, &made[n..n + MOST]);
-            made[MOST + n] = noise;
-            *sample = (*sample + noise).clamp(-1.0, 1.0);
+        let length = samples.len();
+        let (mut residual, mut noise) = ([0; LONGEST], [0; LONGEST]);
+        for value in &mut residual[..length] {
+            *value = self.excitation[(random(&mut self.seed) >> 24) & mask];
         }
-        self.past
-            .copy_from_slice(&made[samples.len()..samples.len() + MOST]);
+        let mut made = [0; MOST + LONGEST];
+        made[..MOST].copy_from_slice(&self.past);
+        let noise = &mut noise[..length];
+        fixed::shape(&taps, order, gain, &residual[..length], &mut made, noise);
+        for (sample, noise) in samples.iter_mut().zip(noise) {
+            *sample = sample.saturating_add(*noise);
+        }
+        self.past.copy_from_slice(&made[length..length + MOST]);
     }
 }
 
@@ -217,85 +244,85 @@ impl Channel {
         if self.fresh {
             memory.filter = [0; MOST];
         }
-        let noise = memory.noise();
-        let gain = memory.gains[1];
-        let voice_fade = if first { 0.99 } else { 0.95 };
+        let subframe = 5 * self.rate;
+        let noise = memory.noise(length / subframe);
+        let voice_fade = if first { 32440 } else { 31130 };
         let mut noise_fade = match (voiced, first) {
-            (true, true) => 0.95,
-            (true, false) => 0.8,
-            (false, true) => 0.99,
-            (false, false) => 0.9,
+            (true, true) => 31130,
+            (true, false) => 26214,
+            (false, true) => 32440,
+            (false, false) => 29491,
         };
         lsf::soften(&mut memory.filter[..self.order], 64881);
         if first {
-            memory.noise = 1.0;
+            memory.noise = 1 << 14;
             if voiced {
-                memory.noise = (1.0 - memory.voice).max(0.2) * memory.scale;
+                memory.noise = ((1 << 14) - memory.voice).max(3277) * memory.scale >> 14;
             } else {
-                let inverse = lsf::inverse_gain(&memory.filter[..self.order]).unwrap_or(0);
-                noise_fade *= (inverse as f32 / (1 << 27) as f32).clamp(1.0 / 32.0, 1.0);
+                let inverse = lsf::inverse_gain(&memory.filter[..self.order]).unwrap_or(0) as i32;
+                let scale = inverse.clamp(1 << 22, 1 << 27) << 3;
+                noise_fade = times(scale, noise_fade) >> 14;
             }
         }
-        let filter = taps(&memory.filter);
-        let most = 18.0 * self.rate as f32;
-        let mut residual = [0.0; PAST + LONGEST];
-        let lag = (memory.lag + 0.5) as usize;
-        let past: [f32; PAST] = std::array::from_fn(|n| f32::from(self.signal[n]) / 32768.0);
-        for n in PAST - lag - 2..PAST {
-            let expected = predict(&filter, &past[n - MOST..n]);
-            residual[n] = (past[n] - expected).clamp(-1.0, 1.0);
+        let taps = fixed::turn(&memory.filter);
+        let most = (18 * self.rate as i32) << 8;
+        let gain = memory.gains[1];
+        let unit = (fixed::inverse(gain) >> 1).min(i32::MAX >> 1);
+        let mut residual = [0i32; PAST + LONGEST];
+        for at in PAST - whole(memory.lag) - 2..PAST {
+            let rest = fixed::whiten(&taps, &self.signal[at - MOST..=at]);
+            residual[at] = times(unit, rest);
         }
-        let subframe = 5 * self.rate;
         for start in (PAST..PAST + length).step_by(subframe) {
-            let lag = (memory.lag + 0.5) as usize;
+            let lag = whole(memory.lag);
             for n in start..start + subframe {
                 let noise = noise[(random(&mut memory.seed) >> 25) & (NOISE - 1)];
-                residual[n] = noise * memory.noise * gain + residual[n - lag] * memory.voice;
+                let voice = times(residual[n - lag], memory.voice).wrapping_add(2);
+                let value = voice.wrapping_add(times(noise, memory.noise));
+                residual[n] = value.wrapping_shl(2);
             }
-            memory.voice *= voice_fade;
-            memory.noise *= noise_fade;
-            memory.lag = (memory.lag * 1.01).min(most);
+            memory.voice = (memory.voice * voice_fade) >> 15;
+            memory.noise = (memory.noise * noise_fade) >> 15;
+            memory.lag = (memory.lag + times(memory.lag, 655)).min(most);
         }
-        self.lag = (memory.lag + 0.5) as usize;
-        let unit = self.level as f32 / (1u64 << 45) as f32;
-        let mut shaped = [0.0; MOST + LONGEST];
-        for (shaped, &tail) in shaped.iter_mut().zip(&self.tail) {
-            *shaped = tail as f32 * unit;
-        }
-        for (n, value) in residual[PAST..PAST + length].iter().enumerate() {
-            let sample = value + predict(&filter, &shaped[n..n + MOST]);
-            shaped[n + MOST] = sample;
-            self.signal[PAST + n] = (sample * 32768.0).round_ties_even() as i16;
-        }
-        for (tail, &shaped) in self.tail.iter_mut().zip(&shaped[length..]) {
-            *tail = (shaped / unit) as i32;
-        }
+        self.lag = whole(memory.lag);
+        let mut shaped = [0; MOST + LONGEST];
+        shaped[..MOST].copy_from_slice(&self.tail);
+        let residual = &residual[PAST..PAST + length];
+        let signal = &mut self.signal[PAST..PAST + length];
+        fixed::shape(&taps, self.order, gain, residual, &mut shaped, signal);
+        self.tail.copy_from_slice(&shaped[length..length + MOST]);
         self.lost += 1;
     }
 
     /// Blends the last frame with the ones before it if some were lost, and adds
     /// the noise of the background to it if it was.
-    pub(super) fn blend(&mut self, samples: &mut [f32]) {
+    pub(super) fn blend(&mut self, samples: &mut [i16]) {
         if self.lost > 0 {
-            self.memory.replaced = Some(energy(samples));
-            let own = self.memory.noise * self.memory.gains[1];
+            let own = times(self.memory.noise, self.memory.gains[1]);
             self.background.add(self.order, own, samples);
+            self.memory.replaced = Some(fixed::energy(samples));
             return;
         }
         self.background.rest();
-        let Some(before) = self.memory.replaced.take() else {
+        let Some((mut before, places)) = self.memory.replaced.take() else {
             return;
         };
-        let now = energy(samples);
-        if now > before {
-            let mut gain = (before / now).sqrt();
-            let step = (1.0 - gain) / samples.len() as f32 * 4.0;
-            for sample in samples {
-                *sample *= gain;
-                gain += step;
-                if gain > 1.0 {
-                    break;
-                }
+        let (mut now, own_places) = fixed::energy(samples);
+        before >>= (own_places - places).max(0);
+        now >>= (places - own_places).max(0);
+        if now <= before {
+            return;
+        }
+        let free = before.leading_zeros().cast_signed() - 1;
+        let part = (before << free) / (now >> (24 - free).max(0)).max(1);
+        let mut gain = fixed::root(part) << 4;
+        let step = (((1 << 16) - gain) / samples.len() as i32) << 2;
+        for sample in samples {
+            *sample = times(gain, (*sample).into()) as i16;
+            gain += step;
+            if gain > 1 << 16 {
+                break;
             }
         }
     }

@@ -173,7 +173,18 @@ fn head_scan(bytes: &[u8]) -> Option<Encoding> {
             let name = rest[1..length].to_ascii_lowercase();
             if !matches!(
                 name.as_slice(),
-                b"html" | b"head" | b"link" | b"base" | b"title" | b"script" | b"style"
+                b"html"
+                    | b"head"
+                    | b"link"
+                    | b"base"
+                    | b"title"
+                    | b"/title"
+                    | b"script"
+                    | b"/script"
+                    | b"noscript"
+                    | b"/noscript"
+                    | b"style"
+                    | b"/style"
             ) {
                 return None;
             }

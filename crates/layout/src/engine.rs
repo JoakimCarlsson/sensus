@@ -20,8 +20,16 @@ use std::rc::Rc;
 pub struct Pages {
     /// How high one is.
     pub height: Len,
+    /// How high the first ones are, and how far down the last of those ends.
+    pub first: (Len, Len),
+    /// How far down the first of the last ones starts, and how high those are.
+    pub last: (Len, Len),
     /// How far down in all of them the box starts.
     pub at: Len,
+    /// How much at the start of each the frames of boxes take that are not cut.
+    pub before: Len,
+    /// How much they take at the end of each.
+    pub after: Len,
 }
 
 /// The room a box is given, by how its own lines run.
@@ -150,6 +158,9 @@ impl Range {
     }
 }
 
+/// How far the letters of a box go up and down, and how far a line goes for it.
+pub type LetterSizes = (Len, Len, Len, Len);
+
 /// What was found out about a box.
 #[derive(Default)]
 struct Known {
@@ -159,6 +170,9 @@ struct Known {
     plan: Option<Rc<Plan>>,
     /// The sizes its content asks for.
     range: Option<Range>,
+    /// How far its letters go up and down, and how far lines go for it, unless
+    /// the style is that of a first line.
+    letters: Option<LetterSizes>,
     /// How it was laid out for some rooms.
     layouts: Vec<(Space, Rc<Fragment>)>,
 }
@@ -333,10 +347,12 @@ impl<'a> Engine<'a> {
     pub fn new(tree: &'a Tree, page: &'a dyn Page) -> Engine<'a> {
         let mut known = Vec::new();
         known.resize_with(tree.boxes.len(), Known::default);
+        let book = page.book();
+        book.runs.turn();
         Engine {
             tree,
             page,
-            book: page.book(),
+            book,
             device: page.device(),
             is_first: Cell::new(false),
             known: RefCell::new(known),
@@ -367,6 +383,20 @@ impl<'a> Engine<'a> {
         }
         let made = Rc::new(self.prepare(id));
         self.known.borrow_mut()[id.0 as usize].paragraph = Some(made.clone());
+        made
+    }
+
+    /// Returns how far the letters of a box go, which is worked out once for its
+    /// usual style.
+    pub fn letter_sizes(&self, id: BoxId) -> LetterSizes {
+        if self.is_first.get() {
+            return self.find_letter_sizes(id);
+        }
+        if let Some(known) = self.known.borrow()[id.0 as usize].letters {
+            return known;
+        }
+        let made = self.find_letter_sizes(id);
+        self.known.borrow_mut()[id.0 as usize].letters = Some(made);
         made
     }
 
@@ -720,12 +750,22 @@ impl<'a> Engine<'a> {
     /// Returns the size of the content of a box whose content must not matter.
     pub fn contained_size(&self, id: BoxId, is_inline: bool) -> Len {
         let axes = self.axes(id);
-        let property = if is_inline != axes.is_vertical {
-            Property::CONTAIN_INTRINSIC_WIDTH
-        } else {
-            Property::CONTAIN_INTRINSIC_HEIGHT
+        let is_across = is_inline != axes.is_vertical;
+        let property = match is_across {
+            true => Property::CONTAIN_INTRINSIC_WIDTH,
+            false => Property::CONTAIN_INTRINSIC_HEIGHT,
         };
         let value = self.style(id).get(property);
+        let own = &self.tree[id];
+        if own.is(flag::SKIPS)
+            && value.items().iter().any(|item| item.is(Word::AUTO))
+            && let Some(node) = own.node
+        {
+            let (width, height) = self.page.remembered(node);
+            if let Some(size) = if is_across { width } else { height } {
+                return Len::px(size);
+            }
+        }
         let size = value.items().iter().find_map(|item| length(item, None));
         size.unwrap_or_default()
     }

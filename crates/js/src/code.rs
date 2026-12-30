@@ -65,6 +65,8 @@ operations! {
     /// `r[a]` = the global variable of cache `wide`; with `x` a missing one
     /// is `undefined`
     GetGlobal,
+    /// `r[a]` = whether there is the global variable of cache `wide`
+    HasGlobal,
     /// The global variable of cache `wide` = `r[a]`; `x` is strict mode
     SetGlobal,
     /// Gives the global variable constant `wide` its first value `r[a]`; `x` is
@@ -284,7 +286,7 @@ operations! {
     /// next instruction if there is one
     Next,
     /// `r[a]` = the result of calling `next` of the iterator `r[b]`,
-    /// `r[b+1]` with `r[c]`
+    /// `r[b+1]` with `r[c]`, if there is one
     CallNext,
     /// Skips the next instruction if the result `r[b]` says that the iterator
     /// goes on. `r[a]` = its value, for `x` = 1 only when it is finished and for
@@ -441,6 +443,19 @@ pub struct Handler {
     pub register: u16,
 }
 
+/// What a host knows of a script, which holds for the modules it asks for too.
+#[derive(Clone, Debug, Default)]
+pub struct Mark {
+    /// The nonce policies know it by.
+    pub nonce: String,
+    /// How much servers are told about it, or nothing if the page decides.
+    pub policy: String,
+    /// Whether cookies go to other origins.
+    pub sends_all: bool,
+    /// The address that relative names start from, if not that of the script.
+    pub base: Option<String>,
+}
+
 /// The source of functions and what they have in common.
 pub struct Script {
     /// The source as WTF-8.
@@ -453,13 +468,26 @@ pub struct Script {
     pub first_line: u32,
     /// Offsets at which lines start, found when needed.
     pub lines: OnceCell<Vec<u32>>,
+    /// Whether something in it may ask functions for their `arguments`, found
+    /// when needed.
+    pub asks_arguments: OnceCell<bool>,
     /// What the host wants to know when it asks for modules.
-    pub mark: String,
+    pub mark: Rc<Mark>,
     /// A number different from that of all other scripts.
     pub id: u32,
 }
 
 impl Script {
+    /// Reports whether something in it may ask functions for their
+    /// `arguments`.
+    pub fn asks_arguments(&self) -> bool {
+        const MARK: &[u8] = b".arguments";
+        *self.asks_arguments.get_or_init(|| {
+            let mut parts = self.source.split(|byte| *byte == MARK[0]).skip(1);
+            parts.any(|part| part.starts_with(&MARK[1..]))
+        })
+    }
+
     /// Returns the name programs and users see.
     pub fn shown_name(&self) -> &str {
         self.alias.as_deref().unwrap_or(&self.name)

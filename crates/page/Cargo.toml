@@ -6,6 +6,7 @@ license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
+ipc.workspace = true
 encoding = { workspace = true }
 net = { workspace = true }
 url = { workspace = true }

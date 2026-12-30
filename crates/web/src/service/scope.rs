@@ -193,6 +193,17 @@ fn is_unchanged(web: &Web, version: &Version, body: &[u8]) -> bool {
             })
 }
 
+/// Returns the script of the service worker that runs if it served in another
+/// process before.
+pub fn known_script(web: &Web) -> Option<Response> {
+    let own = web.scope().worker().service.as_ref()?;
+    let version = &own.version;
+    let is_known = version.state() >= State::Activated;
+    let scripts = lock(&version.scripts);
+    let found = scripts.get(&version.url.to_string());
+    found.filter(|_| is_known).cloned()
+}
+
 /// Checks the script of a service worker. Returns it if it is to be run.
 pub fn check_script(web: &Web, outcome: Outcome) -> Option<Response> {
     let version = &own(web).version;
@@ -201,6 +212,9 @@ pub fn check_script(web: &Web, outcome: Outcome) -> Option<Response> {
         refuse(web, "TypeError", why);
         return None;
     };
+    if version.state() >= State::Activated {
+        return Some(response);
+    }
     if response.tainting == Tainting::Redirect {
         let why = "The script resource is behind a redirect, which is disallowed.";
         refuse(web, "SecurityError", why);
@@ -239,6 +253,9 @@ pub fn check_script(web: &Web, outcome: Outcome) -> Option<Response> {
 /// Goes on once the script of a service worker ran.
 pub fn evaluated(web: &Web) {
     let version = &own(web).version;
+    if version.state() >= State::Activated {
+        return;
+    }
     let key = web.key("fetch");
     let listens = head(&web.scope().global())
         .and_then(|head| Some(head.listeners()?.iter().any(|own| own.kind == key)));

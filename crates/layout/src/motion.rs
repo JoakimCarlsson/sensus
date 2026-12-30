@@ -1,5 +1,6 @@
 //! Motion paths: where `offset-path` and the properties like it put a box.
 
+use crate::corners::Corners;
 use crate::fragment::Fragment;
 use crate::geometry::Offset;
 use crate::shape;
@@ -122,17 +123,13 @@ fn on_path(
         None if box_word.is_none() => return Some((at, 0.0)),
         None => {
             let mut outline = Outline::default();
-            let corners = shape::radii(around.style, &border);
-            let inner = shape::inner_radii(
-                &corners,
-                [
-                    rect.y - border.y,
-                    border.right() - rect.right(),
-                    border.bottom() - rect.bottom(),
-                    rect.x - border.x,
-                ],
-            );
-            shape::add(&mut outline, &rect, &inner);
+            let inner = Corners::of(around.style, &border).inside([
+                rect.y - border.y,
+                border.right() - rect.right(),
+                border.bottom() - rect.bottom(),
+                rect.x - border.x,
+            ]);
+            inner.add(&mut outline, &rect);
             start_after_corner(&mut outline);
             (outline, true)
         }

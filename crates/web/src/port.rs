@@ -407,6 +407,7 @@ fn post_to_channel(web: &Web, this: Obj, args: &[Value]) -> Result {
             near.push(other.number);
         }
     }
+    web.shared.cast(&key, &own.name, &message, &origin);
     for number in near {
         notify_channel(web, number, Arc::clone(&message), Arc::clone(&origin));
     }

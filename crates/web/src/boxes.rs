@@ -80,7 +80,7 @@ fn shown_rects(scene: &Scene, view: &View, node: NodeRef) -> Vec<Rect> {
 }
 
 /// Returns the rectangles of a part of a text in the window.
-fn text_rects(scene: &Scene, view: &View, node: NodeRef, from: u32, to: u32) -> Vec<Rect> {
+pub fn text_rects(scene: &Scene, view: &View, node: NodeRef, from: u32, to: u32) -> Vec<Rect> {
     let Some(text) = node.as_text() else {
         return Vec::new();
     };
@@ -308,9 +308,19 @@ pub fn limits(view: &View, number: u32) -> [(f64, f64); 2] {
             high.to_f64().max(0.0).round(),
         )
     };
+    let is_cut =
+        |property: Property| number != 0 && view.style(number).word(property) == Word::CLIP;
     [
-        range(spill.at.x - port.at.x, spill.right() - port.right()),
-        range(spill.at.y - port.at.y, spill.bottom() - port.bottom()),
+        if is_cut(Property::OVERFLOW_X) {
+            (0.0, 0.0)
+        } else {
+            range(spill.at.x - port.at.x, spill.right() - port.right())
+        },
+        if is_cut(Property::OVERFLOW_Y) {
+            (0.0, 0.0)
+        } else {
+            range(spill.at.y - port.at.y, spill.bottom() - port.bottom())
+        },
     ]
 }
 
@@ -414,8 +424,17 @@ impl Web {
 
     /// Notes how far something is scrolled now. Returns how far it was.
     pub fn put_scroll(&self, what: Scroller, to: (f64, f64)) -> (f64, f64) {
+        let note = |document: NodeRef, before: (f64, f64)| {
+            if let Some(info) = info(document).filter(|_| before != to) {
+                info.scrolls.set(info.scrolls.get() + 1);
+            }
+        };
         match what {
-            Scroller::Window(document) => info(document).map_or(to, |info| info.scroll.replace(to)),
+            Scroller::Window(document) => {
+                let before = info(document).map_or(to, |info| info.scroll.replace(to));
+                note(document, before);
+                before
+            }
             Scroller::Element(node) => {
                 if let Some(info) = info(node.owner()) {
                     let mut scrolled = info.scrolled.borrow_mut();
@@ -423,7 +442,9 @@ impl Web {
                         scrolled.push(node);
                     }
                 }
-                self.info(node).scroll.replace(to)
+                let before = self.info(node).scroll.replace(to);
+                note(node.owner(), before);
+                before
             }
         }
     }
@@ -562,6 +583,7 @@ impl Web {
             name.is_empty() || name.eq_ignore_ascii_case(b"top")
         });
         if let Some(target) = own.target.get() {
+            crate::details::open_around(self, target);
             self.show_element(target, Position::Nearest, Position::Start);
         } else if is_top && let Some((scene, view)) = self.view_of(document) {
             let what = Scroller::Window(document);
@@ -573,6 +595,9 @@ impl Web {
     /// say where it should be along lines and along blocks, as each scroll
     /// container writes them.
     pub fn show_element(&self, node: NodeRef, inline: Position, block: Position) {
+        if !self.unskip_around(node) {
+            return;
+        }
         let document = node.owner();
         let Some((scene, view)) = self.view_of(document) else {
             return;
@@ -980,7 +1005,7 @@ fn seen_offset_parent(web: &Web, view: &View, node: NodeRef) -> Option<NodeRef> 
 /// Returns the rectangle of an element in the one it is placed in.
 fn offset_rect(web: &Web, this: Obj) -> Rect {
     let node = web.node(this);
-    let Some((_, view)) = web.view_of(node.owner()) else {
+    let Some((scene, view)) = web.view_of(node.owner()) else {
         return [0.0; 4];
     };
     let Some(id) = view.box_of(node) else {
@@ -990,10 +1015,10 @@ fn offset_rect(web: &Web, this: Obj) -> Rect {
     for number in view.spots_of(id) {
         let fragment = &view.spot(number).fragment;
         if matches!(fragment.shape, Shape::Block | Shape::Inline(..)) {
-            let at = view.page_place(number);
+            let (x, y) = view.held_place(&scene, number);
             rects.push([
-                at.x.to_f64(),
-                at.y.to_f64(),
+                x,
+                y,
                 fragment.size.width.to_f64(),
                 fragment.size.height.to_f64(),
             ]);
@@ -1008,8 +1033,8 @@ fn offset_rect(web: &Web, this: Obj) -> Rect {
             && view.style(number).word(Property::POSITION) == Word::STATIC;
         if !is_plain_body {
             let border = view.spot(number).fragment.padding_box().at;
-            let place = view.page_place(number) + border;
-            start = (place.x.to_f64(), place.y.to_f64());
+            let (x, y) = view.held_place(&scene, number);
+            start = (x + border.x.to_f64(), y + border.y.to_f64());
         }
     }
     let snap = |own: f64| (own + 0.5).floor();
@@ -1065,6 +1090,12 @@ fn check_visibility(web: &Web, this: Obj, args: &[Value]) -> Result {
     };
     if view.box_of(node).is_none() && crate::shapes::traced(&scene, &view, node).is_none() {
         return Ok(Value::FALSE);
+    }
+    if let Some(around) = web.skipper_around(node) {
+        let is_hidden = scene.style(around).word(Property::CONTENT_VISIBILITY) == Word::HIDDEN;
+        if is_hidden || web.flag(args[0], "contentVisibilityAuto") {
+            return Ok(Value::FALSE);
+        }
     }
     let is = |names: [&str; 2]| names.iter().any(|name| web.flag(args[0], name));
     let checks_visibility = is(["visibilityProperty", "checkVisibilityCSS"]);

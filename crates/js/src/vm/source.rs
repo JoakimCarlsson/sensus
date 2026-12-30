@@ -1,7 +1,7 @@
 //! Running source text: scripts, `eval` and functions made from text.
 
 use super::{Args, ErrorKind, Lexical, Vm};
-use crate::code::{Compiled, Env, ScopeInfo, Script, Surroundings};
+use crate::code::{Compiled, Env, Mark, ScopeInfo, Script, Surroundings};
 use crate::compiler::{Globals, Goal, Top, compile_program};
 use crate::object::Obj;
 use crate::shape::Attributes;
@@ -46,8 +46,30 @@ impl Vm {
             name: name.to_owned(),
             first_line,
             lines: OnceCell::new(),
+            asks_arguments: OnceCell::new(),
             id: self.next_script.replace(self.next_script.get() + 1),
         })
+    }
+
+    /// Returns the mark of text the program that runs now makes a script of:
+    /// its own, starting from the same address.
+    pub fn text_mark(&self) -> Rc<Mark> {
+        let Some(frame) = self.state.stack.frames().last() else {
+            return self.mark.borrow().clone();
+        };
+        let script = &frame.code.template.script;
+        if script.mark.base.is_some() {
+            return Rc::clone(&script.mark);
+        }
+        Rc::new(Mark {
+            base: Some(script.name.clone()),
+            ..Mark::clone(&script.mark)
+        })
+    }
+
+    /// Returns text a program made as a script with a mark.
+    fn new_text_script(&self, source: &[u8], mark: &Rc<Mark>) -> Rc<Script> {
+        self.marked(mark, || self.new_script(source.to_vec(), "<anonymous>", 1))
     }
 
     /// Fails because a source is not valid.
@@ -70,8 +92,8 @@ impl Vm {
 
     /// Calls a function; the scripts that are read meanwhile carry a mark for
     /// the host.
-    pub fn marked<R>(&self, mark: &str, body: impl FnOnce() -> R) -> R {
-        let before = self.mark.replace(mark.to_owned());
+    pub fn marked<R>(&self, mark: &Rc<Mark>, body: impl FnOnce() -> R) -> R {
+        let before = self.mark.replace(Rc::clone(mark));
         let done = body();
         self.mark.replace(before);
         done
@@ -200,7 +222,7 @@ impl Vm {
             stack_limit: self.stack_limit,
             ..Options::default()
         };
-        let script = self.new_script(source.to_vec(), "<anonymous>", 1);
+        let script = self.new_text_script(source, &self.text_mark());
         let top = self.compile_source(&script, options, Goal::Eval, scope, false)?;
         self.declare_eval(&top.globals)?;
         let function = self.new_function(top.template, env);
@@ -283,8 +305,8 @@ impl Vm {
     /// # Errors
     ///
     /// Fails when the source is something else.
-    pub fn new_function_from(&self, source: &[u8]) -> Result {
-        let script = self.new_script(source.to_vec(), "<anonymous>", 1);
+    pub fn new_function_from(&self, source: &[u8], mark: &Rc<Mark>) -> Result {
+        let script = self.new_text_script(source, mark);
         let options = Options {
             stack_limit: self.stack_limit,
             ..Options::default()

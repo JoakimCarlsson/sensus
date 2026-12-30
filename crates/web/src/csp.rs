@@ -1,5 +1,6 @@
 //! Content Security Policy: reading policies and enforcing them.
 
+use crate::confines::Confines;
 use crate::document::info;
 use crate::event;
 use crate::fetching::{Request, Response};
@@ -386,6 +387,27 @@ impl Web {
         }
     }
 
+    /// Notes how much a `meta` element says others are told about its
+    /// document.
+    pub fn follow_referrer(&self, node: NodeRef) {
+        let is_named = crate::form::attribute(node, name::name)
+            .is_some_and(|name| name.eq_ignore_ascii_case("referrer"));
+        let content = crate::form::attribute(node, name::content).filter(|_| is_named);
+        let content = content.unwrap_or_default().to_ascii_lowercase();
+        let policy = match content.as_str() {
+            "never" => "no-referrer",
+            "default" => "strict-origin-when-cross-origin",
+            "always" => "unsafe-url",
+            "origin-when-crossorigin" => "origin-when-cross-origin",
+            other => other,
+        };
+        if crate::fetching::is_policy(policy)
+            && let Some(info) = info(node.owner())
+        {
+            policy.clone_into(&mut info.policy.borrow_mut());
+        }
+    }
+
     /// Notes why a request of a document must not be sent, if it asks for
     /// something in the clear for a page that came safely, or if the policies
     /// of the document forbid it.
@@ -613,24 +635,14 @@ impl Web {
     /// Reports whether a document is in a sandbox without scripts, where nothing
     /// happens by itself.
     pub fn is_without_scripts(&self, document: NodeRef) -> bool {
-        let allows = |mut words: std::str::SplitAsciiWhitespace| {
-            words.any(|word| word.eq_ignore_ascii_case("allow-scripts"))
+        let window = self
+            .global_for(document)
+            .and_then(|global| self.scope_of(global)?.window.as_ref());
+        let confines = match window.filter(|window| window.document() == document) {
+            Some(window) => window.confines.get(),
+            None => Confines::declared(&self.policies(document)),
         };
-        let is_forbidden = self.policies(document).iter().any(|policy| {
-            let words = policy.get("sandbox").filter(|_| !policy.reports_only);
-            words.is_some_and(|words| !allows(words.join(" ").split_ascii_whitespace()))
-        });
-        let mut global = info(document).and_then(|own| own.global.get());
-        let mut is_framed_out = false;
-        while let Some(at) = global {
-            let frame = self
-                .scope_of(at)
-                .and_then(|scope| scope.window.as_ref()?.frame.get());
-            let words = frame.and_then(|frame| crate::form::attribute(frame, name::sandbox));
-            is_framed_out |= words.is_some_and(|words| !allows(words.split_ascii_whitespace()));
-            global = self.parent_of(at);
-        }
-        is_forbidden || is_framed_out
+        confines.has(Confines::SCRIPTS)
     }
 
     /// Tells the console of a document something the browser found.

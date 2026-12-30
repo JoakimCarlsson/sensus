@@ -1,10 +1,12 @@
 //! Windows, frames and what programs find in them.
 
 use crate::bind::{Class, both, call};
+use crate::confines::Confines;
 use crate::custom::Registry;
 use crate::document::{Moment, blank, document_of, info};
 use crate::exotic::Rules;
 use crate::idl::Interface;
+use crate::idl::MemberKind;
 use crate::navigation::{How, Place, Source};
 use crate::object::Platform;
 use crate::origin::Origin;
@@ -17,6 +19,7 @@ use js::value::{Kind as ValueKind, Result, Value};
 use js::vm::{Descriptor, OuterData, Realm};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::OnceLock;
 use std::time::Duration;
 use url::{Part, Url};
 
@@ -49,6 +52,10 @@ pub struct Window {
     pub is_keyed: Cell<bool>,
     /// The global objects of worlds of their own.
     pub worlds: RefCell<Vec<Obj>>,
+    /// What its document is kept from.
+    pub confines: Cell<Confines>,
+    /// The part of that its server asked for.
+    pub declared: Cell<Confines>,
 }
 
 unsafe impl Trace for Window {
@@ -80,6 +87,8 @@ impl Window {
             state: Cell::new(Value::NULL),
             is_keyed: Cell::new(false),
             worlds: RefCell::default(),
+            confines: Cell::default(),
+            declared: Cell::default(),
         }
     }
 
@@ -216,7 +225,9 @@ impl Web {
         source: Option<&Source>,
         is_broken: bool,
     ) -> Origin {
-        if is_broken || self.is_apart(global) {
+        let declared = self.confines_declared(global, url, source);
+        let confines = self.confines_around(global).and(declared);
+        if is_broken || confines.has(Confines::ORIGIN) {
             return Origin::opaque();
         }
         let own = Origin::of(url);
@@ -227,6 +238,10 @@ impl Web {
     /// Gives a window a new empty document.
     fn give_document(&self, global: Obj, url: Url, source: Option<&Source>) {
         let scope = self.scope_of(global).expect("the object is a window");
+        let declared = self.confines_declared(global, &url, source);
+        scope.window().declared.set(declared);
+        let confines = self.confines_around(global).and(declared);
+        scope.window().confines.set(confines);
         if url.scheme() == "about"
             && let Some(parent) = scope.window().parent.get()
             && let Some(above) = self.scope_of(parent)
@@ -258,6 +273,7 @@ impl Web {
         for frame in self.frames(document) {
             self.destroy_window(frame);
         }
+        self.fail_flows(document);
         if let Some(own) = info(document) {
             own.parser.borrow_mut().take();
             own.global.set(None);
@@ -351,6 +367,7 @@ impl Web {
         for frame in self.frames(document) {
             self.destroy_window(frame);
         }
+        self.fail_flows(document);
         if let Some(info) = info(document) {
             info.parser.borrow_mut().take();
             info.deferred.borrow_mut().clear();
@@ -390,13 +407,20 @@ impl Web {
         }
     }
 
-    /// Returns the windows in the frames of a document.
+    /// Returns the windows in the frames of a document, in the order they were
+    /// made in.
     pub fn frames(&self, document: NodeRef) -> Vec<Obj> {
-        let nodes = crate::node::with_shadows(document);
-        nodes
-            .filter(|node| node.is_html(name::iframe) || node.is_html(name::frame))
+        let is_frame = |node: &NodeRef| {
+            [name::iframe, name::frame, name::object, name::embed]
+                .iter()
+                .any(|local| node.is_html(*local))
+        };
+        let nodes = crate::node::with_shadows(document).filter(is_frame);
+        let mut found: Vec<Obj> = nodes
             .filter_map(|node| crate::info::info(node)?.window.get())
-            .collect()
+            .collect();
+        found.sort_by_key(|global| self.place_number(*global));
+        found
     }
 
     /// Gives an empty window the elements all documents have.
@@ -440,12 +464,14 @@ impl Web {
     /// Fails if a member cannot be read or removed.
     fn fix_location(&self, location: Obj) -> Result<()> {
         let (text, value) = (self.key("toString"), self.key("valueOf"));
-        let shown = self.get(location, text)?;
-        let plain = self.get(location, value)?;
-        if let Some(proto) = location.proto() {
-            self.delete(proto, text)?;
+        let interface = crate::origin::LOCATION;
+        let mut members = interface.members();
+        if let Some(member) = members.find(|own| own.kind() == MemberKind::Stringifier) {
+            self.add_member(location, interface, member, text);
+            let shown = self.get(location, text)?;
+            self.put(location, text, shown, Attributes::ENUMERABLE);
         }
-        self.put(location, text, shown, Attributes::ENUMERABLE);
+        let plain = self.get(location, value)?;
         self.put(location, value, plain, Attributes::NONE);
         let primitive = self.state.keys.to_primitive;
         self.put(location, primitive, Value::UNDEFINED, Attributes::NONE);
@@ -521,6 +547,7 @@ fn start_timer(
     let held = vec![global.erase(), holder.erase()];
     let shared = std::rc::Rc::new(own);
     let inner = shared.clone();
+    let mark = web.text_mark();
     let made = web.queue_timer(wait, number, held, move |web, held| {
         let global: Obj = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
         let holder: Obj = unsafe { Gc::from_ptr(held[1].as_ptr().cast()) };
@@ -563,7 +590,7 @@ fn start_timer(
                 }
                 let source = web.string(handler);
                 web.check_evaluation()?;
-                web.run_script(source.as_bytes(), "")
+                web.marked(&mark, || web.run_script(source.as_bytes(), ""))
             });
         }
         scope.nesting.set(0);
@@ -609,15 +636,31 @@ fn location(web: &Web, this: Obj) -> Url {
 }
 
 /// Takes a window to another address for the running program.
-fn go(web: &Web, global: Obj, url: Url) {
+///
+/// # Errors
+///
+/// Fails if a sandbox forbids it.
+fn go(web: &Web, global: Obj, url: Url) -> Result<()> {
     let from = web.running_realm().unwrap_or_else(|| web.realm()).global;
     let is_over = info(window(web, global).document()).is_some_and(|info| info.is_over.get());
-    web.go(
-        global,
-        from,
-        url,
-        if is_over { How::Push } else { How::Replace },
-    );
+    let how = if is_over { How::Push } else { How::Replace };
+    steer(web, global, from, url, how)
+}
+
+/// Takes a window to another address on behalf of a second one.
+///
+/// # Errors
+///
+/// Fails if a sandbox forbids it.
+fn steer(web: &Web, global: Obj, from: Obj, url: Url, how: How) -> Result<()> {
+    if !web.may_steer(from, global) {
+        let message = format!(
+            "The current window does not have permission to navigate the target frame to '{url}'."
+        );
+        return Err(web.fail_dom("SecurityError", &message));
+    }
+    web.go(global, from, url, how);
+    Ok(())
 }
 
 /// Changes a part of the address.
@@ -625,6 +668,18 @@ fn set_part(web: &Web, this: Obj, part: Part, args: &[Value]) -> Result {
     let old = location(web, this);
     let mut url = old.clone();
     let mut text = web.string(args[0]);
+    if part == Part::Protocol {
+        let clean = text.replace(['\t', '\n', '\r'], "");
+        let scheme = clean.split(':').next().unwrap_or_default();
+        let is_valid = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
+        if !is_valid {
+            let message = format!("'{text}' is an invalid protocol.");
+            return Err(web.fail_dom("SyntaxError", &message));
+        }
+    }
     if part == Part::Hash && text.is_empty() {
         text = "#".to_owned();
     }
@@ -632,7 +687,7 @@ fn set_part(web: &Web, this: Obj, part: Part, args: &[Value]) -> Result {
     if part == Part::Hash && url.fragment().unwrap_or("") == old.fragment().unwrap_or("") {
         return Ok(Value::UNDEFINED);
     }
-    go(web, owner(this), url);
+    go(web, owner(this), url)?;
     Ok(Value::UNDEFINED)
 }
 
@@ -683,12 +738,29 @@ fn single(web: &Web, this: Obj, name: &'static str, interface: Interface) -> Res
     })
 }
 
+/// Returns how many processors there are for this process, as they were when
+/// this was asked first.
+pub fn processors() -> u32 {
+    static COUNT: OnceLock<u32> = OnceLock::new();
+    let count = || std::thread::available_parallelism().map_or(1, |count| count.get() as u32);
+    *COUNT.get_or_init(count)
+}
+
 /// Returns the document inside a frame or object if a program may reach it,
 /// or null.
 fn content_document(web: &Web, this: Obj) -> Result {
     let inner = crate::info::info(web.node(this)).and_then(|info| info.window.get());
     let Some(inner) = inner else {
-        return Ok(Value::NULL);
+        let own = web.origin_of(web.realm().global);
+        let is_ours = |drawing: &NodeRef| {
+            let shown = info(*drawing).map(|info| info.url.borrow().clone());
+            shown.is_some_and(|url| url.scheme() == "blob" || url.origin() == own)
+        };
+        let drawing = crate::picture::drawing_of(web.node(this));
+        return Ok(match drawing.filter(is_ours) {
+            Some(own) => web.wrap(own),
+            None => Value::NULL,
+        });
     };
     if !web.is_near(inner, web.realm().global) {
         return Ok(Value::NULL);
@@ -764,9 +836,18 @@ pub const CLASSES: &[Class] = &[
             ),
             both(
                 "name",
-                |web, this, _| Ok(web.text(&window(web, this).name.borrow())),
+                |web, this, _| {
+                    let own = window(web, this);
+                    let is_closed = own.is_closed.get();
+                    let name = own.name.borrow();
+                    Ok(web.text(if is_closed { "" } else { &name }))
+                },
                 |web, this, args| {
-                    *window(web, this).name.borrow_mut() = web.string(args[0]);
+                    let own = window(web, this);
+                    let name = web.string(args[0]);
+                    if !own.is_closed.get() {
+                        *own.name.borrow_mut() = name;
+                    }
                     Ok(Value::UNDEFINED)
                 },
             ),
@@ -777,6 +858,19 @@ pub const CLASSES: &[Class] = &[
                 }
                 Ok((web.frames(own.document()).len() as u32).into())
             }),
+            both(
+                "status",
+                |web, this, _| {
+                    let head = crate::object::head(&this).and_then(|head| head.kept("status"));
+                    Ok(head.unwrap_or_else(|| web.text("")))
+                },
+                |web, this, args| {
+                    if let Some(head) = crate::object::head(&this) {
+                        head.keep("status", web.text(&web.string(args[0])));
+                    }
+                    Ok(Value::UNDEFINED)
+                },
+            ),
             call("focus", |_, _, _| Ok(Value::UNDEFINED)),
             call("blur", |_, _, _| Ok(Value::UNDEFINED)),
             call("event", |web, this, _| Ok(window(web, this).event.get())),
@@ -973,10 +1067,7 @@ pub const CLASSES: &[Class] = &[
             call("maxTouchPoints", |web, _, _| {
                 Ok(web.device.get().touches.into())
             }),
-            call("hardwareConcurrency", |_, _, _| {
-                let count = std::thread::available_parallelism().map_or(1, |count| count.get());
-                Ok((count as u32).into())
-            }),
+            call("hardwareConcurrency", |_, _, _| Ok(processors().into())),
             call("javaEnabled", |_, _, _| Ok(Value::FALSE)),
         ],
     ),
@@ -987,7 +1078,7 @@ pub const CLASSES: &[Class] = &[
                 "href",
                 |web, this, _| Ok(web.text(&location(web, this).to_string())),
                 |web, this, args| {
-                    go(web, owner(this), read_url(web, args[0])?);
+                    go(web, owner(this), read_url(web, args[0])?)?;
                     Ok(Value::UNDEFINED)
                 },
             ),
@@ -1041,13 +1132,13 @@ pub const CLASSES: &[Class] = &[
                 |web, this, args| set_part(web, this, Part::Hash, args),
             ),
             call("assign", |web, this, args| {
-                go(web, owner(this), read_url(web, args[0])?);
+                go(web, owner(this), read_url(web, args[0])?)?;
                 Ok(Value::UNDEFINED)
             }),
             call("replace", |web, this, args| {
                 let url = read_url(web, args[0])?;
                 let from = web.running_realm().unwrap_or_else(|| web.realm()).global;
-                web.go(owner(this), from, url, How::Replace);
+                steer(web, owner(this), from, url, How::Replace)?;
                 Ok(Value::UNDEFINED)
             }),
             call("reload", |web, this, _| {

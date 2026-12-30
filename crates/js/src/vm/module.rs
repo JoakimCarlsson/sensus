@@ -218,7 +218,7 @@ pub struct Loading {
     pending: Cell<u32>,
     /// Why one of them cannot run. Those that cannot be had at all matter
     /// more, so this one waits for the others.
-    failure: Cell<Option<Value>>,
+    failures: RefCell<Vec<(Gc<Module>, usize, Value)>>,
     /// Modules that were seen.
     visited: RefCell<Vec<Gc<Module>>>,
 }
@@ -227,7 +227,9 @@ unsafe impl Trace for Loading {
     fn trace(&self, marker: &mut Marker) {
         self.promise.trace(marker);
         self.visited.borrow().trace(marker);
-        self.failure.trace(marker);
+        for (_, _, error) in &*self.failures.borrow() {
+            error.trace(marker);
+        }
     }
 }
 
@@ -292,43 +294,39 @@ fn on_rejected(vm: &Vm, args: &Args) -> Result {
 /// Links and evaluates a module for `import()` once its graph is loaded.
 fn on_loaded(vm: &Vm, args: &Args) -> Result {
     let module = captured(args);
-    vm.link(module)?;
-    if args.capture(1) == Value::TRUE {
-        let mut waiting = Vec::new();
-        Module::gather_waiting(module, &mut Vec::new(), &mut waiting);
-        let namespace = vm.module_namespace(module, true);
-        let promises = vm.new_array(&[]);
-        for module in waiting {
-            vm.push(promises, vm.evaluate(module).into());
-        }
-        if promises.dense().is_empty() {
-            return Ok(namespace.into());
-        }
-        let promise = vm.new_promise();
-        let left = vm.new_array(&[Value::from(promises.dense().len())]);
-        let captures = vec![left.into(), promise.into(), namespace.into()];
-        let done = vm.new_native(vm.key(""), 1, on_one_of_all, captures);
-        let fail = vm.new_native(vm.key(""), 1, on_any_failed, vec![promise.into()]);
-        for one in promises.dense() {
-            if let Some(one) = one.as_object() {
-                vm.when(one, done, fail);
-            }
-        }
-        return Ok(promise.into());
+    let Some(promise) = args.capture(2).as_object() else {
+        return Ok(Value::UNDEFINED);
+    };
+    if vm.link(module).is_err() {
+        vm.reject_promise(promise, vm.take_exception());
+        return Ok(Value::UNDEFINED);
     }
-    let promise = vm.evaluate(module);
-    let captures = vec![Value::cell(module)];
-    let done = vm.new_native(vm.key(""), 1, on_evaluated, captures);
-    let next = vm.own_capability();
-    vm.add_reaction(
-        promise,
-        Reaction::Call {
-            fulfilled: done.into(),
-            rejected: Value::UNDEFINED,
-            next: Some(next),
-        },
-    );
-    Ok(next.promise)
+    let is_deferred = args.capture(1) == Value::TRUE;
+    let mut waiting = Vec::new();
+    if is_deferred {
+        Module::gather_waiting(module, &mut Vec::new(), &mut waiting);
+    } else {
+        waiting.push(module);
+    }
+    let namespace = vm.module_namespace(module, is_deferred);
+    let promises = vm.new_array(&[]);
+    for module in waiting {
+        vm.push(promises, vm.evaluate(module).into());
+    }
+    if promises.dense().is_empty() {
+        vm.resolve_promise(promise, namespace.into());
+        return Ok(Value::UNDEFINED);
+    }
+    let left = vm.new_array(&[Value::from(promises.dense().len())]);
+    let captures = vec![left.into(), promise.into(), namespace.into()];
+    let done = vm.new_native(vm.key(""), 1, on_one_of_all, captures);
+    let fail = vm.new_native(vm.key(""), 1, on_any_failed, vec![promise.into()]);
+    for one in promises.dense() {
+        if let Some(one) = one.as_object() {
+            vm.when(one, done, fail);
+        }
+    }
+    Ok(Value::UNDEFINED)
 }
 
 /// Counts evaluated modules and resolves a promise after the last one.
@@ -352,15 +350,16 @@ fn on_any_failed(vm: &Vm, args: &Args) -> Result {
     Ok(Value::UNDEFINED)
 }
 
-/// Returns the namespace of an evaluated module.
-fn on_evaluated(vm: &Vm, args: &Args) -> Result {
-    Ok(vm.module_namespace(captured(args), false).into())
-}
-
 impl Module {
     /// Returns its source.
     pub fn script(&self) -> Option<&Script> {
         self.script.as_deref()
+    }
+
+    /// Returns the names and attributes of the modules it asks for.
+    pub fn wanted(&self) -> impl Iterator<Item = (&JsStr, &[(JsStr, JsStr)])> {
+        let requests = self.requests.iter();
+        requests.map(|request| (&request.specifier, &request.attributes[..]))
     }
 
     /// Returns the module of a request, which must be loaded.
@@ -437,8 +436,7 @@ impl Module {
             return;
         }
         seen.push(this);
-        if !this.is_cyclic() || matches!(this.status.get(), Status::Evaluating | Status::Evaluated)
-        {
+        if !this.is_cyclic() || this.status.get() == Status::Evaluating || this.is_done() {
             return;
         }
         if this.has_await {
@@ -452,16 +450,20 @@ impl Module {
         }
     }
 
+    /// Reports whether it and all that need each other with it were evaluated.
+    fn is_done(&self) -> bool {
+        let status = |root: Gc<Module>| root.status.get();
+        self.cycle_root.get().map_or(self.status.get(), status) == Status::Evaluated
+    }
+
     /// Reports whether it can be evaluated without waiting.
     fn is_ready(this: Gc<Module>, seen: &mut Vec<Gc<Module>>) -> bool {
-        if seen.contains(&this) || !this.is_cyclic() {
+        if seen.contains(&this) || !this.is_cyclic() || this.is_done() {
             return true;
         }
         seen.push(this);
-        match this.status.get() {
-            Status::Evaluated => return true,
-            Status::Evaluating | Status::Waiting => return false,
-            _ => {}
+        if !matches!(this.status.get(), Status::Linked) {
+            return false;
         }
         !this.has_await
             && (0..this.requests.len()).all(|at| Module::is_ready(this.requested(at), seen))
@@ -677,8 +679,8 @@ impl Vm {
                         self.load_graph(loading, found);
                     }
                     Err(error) if self.is_syntax_error(error) => {
-                        let first = loading.failure.get().unwrap_or(error);
-                        loading.failure.set(Some(first));
+                        let failure = (module, request, error);
+                        loading.failures.borrow_mut().push(failure);
                         self.count_loaded(loading);
                     }
                     Err(error) => {
@@ -713,16 +715,10 @@ impl Vm {
             return self.reject_promise(promise, error.into());
         }
         let is_deferred = phase == ImportPhase::Defer;
-        let captures = vec![Value::cell(module), is_deferred.into()];
+        let captures = vec![Value::cell(module), is_deferred.into(), promise.into()];
         let done = self.new_native(self.key(""), 1, on_loaded, captures);
-        self.add_reaction(
-            self.load_requests(module),
-            Reaction::Call {
-                fulfilled: done.into(),
-                rejected: Value::UNDEFINED,
-                next: Some(capability),
-            },
-        );
+        let fail = self.new_native(self.key(""), 1, on_any_failed, vec![promise.into()]);
+        self.when(self.load_requests(module), done, fail);
     }
 
     /// Evaluates `import()`.
@@ -805,7 +801,7 @@ impl Vm {
             promise,
             is_active: Cell::new(true),
             pending: Cell::new(1),
-            failure: Cell::new(None),
+            failures: RefCell::default(),
             visited: RefCell::default(),
         });
         self.load_graph(loading, module);
@@ -841,6 +837,34 @@ impl Vm {
         proto == Some(self.proto(Proto::SyntaxError))
     }
 
+    /// Returns the error of the module that comes first in the order modules
+    /// run in among those that could not be read, whichever was there first.
+    fn first_failure(&self, loading: Gc<Loading>) -> Option<Value> {
+        let failures = loading.failures.borrow();
+        if failures.is_empty() {
+            return None;
+        }
+        let root = *loading.visited.borrow().first()?;
+        let mut seen = vec![root];
+        let mut path = vec![(root, 0)];
+        while let Some((module, at)) = path.pop() {
+            let Some(request) = module.requests.get(at) else {
+                continue;
+            };
+            let is_here =
+                |failure: &&(Gc<Module>, usize, Value)| failure.0 == module && failure.1 == at;
+            if let Some((_, _, error)) = failures.iter().find(is_here) {
+                return Some(*error);
+            }
+            path.push((module, at + 1));
+            if let Some(next) = request.module.get().filter(|next| !seen.contains(next)) {
+                seen.push(next);
+                path.push((next, 0));
+            }
+        }
+        failures.first().map(|(_, _, error)| *error)
+    }
+
     /// Counts a module of a graph that needs nothing more, and settles the
     /// promise after the last one.
     fn count_loaded(&self, loading: Gc<Loading>) {
@@ -849,7 +873,7 @@ impl Vm {
             return;
         }
         loading.is_active.set(false);
-        if let Some(error) = loading.failure.get() {
+        if let Some(error) = self.first_failure(loading) {
             return self.reject_promise(loading.promise, error);
         }
         for module in &*loading.visited.borrow() {

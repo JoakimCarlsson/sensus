@@ -13,8 +13,8 @@ use js::vm::{Args, ErrorKind, Proto, Vm};
 use std::cell::Cell;
 
 /// Names of methods that may exist without being members.
-pub const NAMES: [&str; 10] = [
-    "entries", "keys", "values", "forEach", "has", "get", "size", "add", "delete", "clear",
+pub const NAMES: [&str; 11] = [
+    "entries", "keys", "values", "forEach", "has", "get", "size", "add", "delete", "clear", "set",
 ];
 /// The name under which a function is described that returns the pair at an
 /// index as an array, or `undefined` behind the last.
@@ -161,19 +161,40 @@ pub fn store_of(web: &Web, this: Obj, interface: Interface) -> Result<Obj> {
     web.to_object(store(web, this, &[])?)
 }
 
-/// Calls the method with the same name of the map or set behind an object.
+/// Calls the method with the same name of the map or set behind an object, with
+/// keys and values of the types the interface asks for.
 fn forward(vm: &Vm, args: &Args) -> Result {
     let web = Web::of(vm);
     let (this, interface, at) = receiver(web, args)?;
     let store = store_of(web, this, interface)?;
     let name = NAMES[at];
-    let key = web.key(name);
-    if name == "size" {
-        return web.get(store, key);
+    let mut list = args.list.to_vec();
+    if let "has" | "get" | "delete" | "add" | "set" = name {
+        let member = interface
+            .member_of(MemberKind::Maplike)
+            .or_else(|| interface.member_of(MemberKind::Setlike));
+        let mut reader = member.expect("it has entries").attribute_type();
+        reader.byte();
+        let count = if name == "set" { 2 } else { 1 };
+        if list.len() < count {
+            let message = format!(
+                "{count} arguments required, but only {} present.",
+                list.len()
+            );
+            return Err(web.fail(ErrorKind::Type, &message));
+        }
+        for value in &mut list[..count] {
+            *value = web.convert(&mut reader, *value)?;
+        }
     }
-    let function = web.get(store, key)?;
-    let result = web.call(function, store.into(), args.list)?;
-    Ok(if name == "add" { args.this } else { result })
+    let result = web.call_collection(store, name, args.this, args.callee, &list)?;
+    if at > 6 && crate::highlight::is_part(interface) {
+        crate::highlight::touch(web);
+    }
+    Ok(match name {
+        "add" | "set" => args.this,
+        _ => result,
+    })
 }
 
 /// Returns what loops over an object of an interface go over, if they can.
@@ -226,13 +247,17 @@ pub fn resolve(web: &Web, target: Obj, interface: Interface, name: &[u8], key: K
             let is_readonly = interface
                 .member_of(kind)
                 .is_some_and(|member| member.flags().readonly());
-            let is_other = (kind == MemberKind::Setlike && NAMES[at] == "get")
+            let is_other = (kind == MemberKind::Setlike && matches!(NAMES[at], "get" | "set"))
                 || (kind == MemberKind::Maplike && NAMES[at] == "add")
                 || (is_readonly && at > 6);
             if is_other || find_part(interface, STORE).is_none() {
                 return;
             }
-            let length = u32::from(["forEach", "has", "get", "add", "delete"].contains(&NAMES[at]));
+            let length = match NAMES[at] {
+                "forEach" | "has" | "get" | "add" | "delete" => 1,
+                "set" => 2,
+                _ => 0,
+            };
             if NAMES[at] == "size" {
                 let getter = web.new_host_native(web.key("get size"), 0, forward, Vec::new(), host);
                 let pair = js::object::Accessor::new(web, getter.into(), Value::UNDEFINED);

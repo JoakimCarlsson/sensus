@@ -4,12 +4,15 @@ pub mod cache;
 mod loader;
 pub mod tap;
 
-pub use loader::{Loader, Overrides, Settings, add_package, fits, remove_package};
+pub use loader::{
+    Console, Loader, Overrides, Settings, add_package, fits, packages, remove_package,
+};
 pub use tap::Tap;
 
+use ipc::Store;
 use net::{Client, Jar};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use url::Url;
 use web::Web;
@@ -42,7 +45,7 @@ impl Page {
     pub fn with(
         settings: Settings,
         client: Arc<Client>,
-        jar: Arc<Mutex<Jar>>,
+        jar: Arc<Store<Jar>>,
         shared: Arc<Shared>,
     ) -> Page {
         let loader = Rc::new(Loader::with(settings, client, jar));

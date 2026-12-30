@@ -210,7 +210,7 @@ impl Web {
         if self.type_line(document, keys & held::SHIFT != 0) {
             return;
         }
-        let is_link = target.is_html(name::a) && attribute(target, name::href).is_some();
+        let is_link = activation::address_of(target).is_some();
         let kind = control_type(target);
         let is_button = target.is_html(name::button)
             || target.is_html(name::summary)
@@ -230,17 +230,13 @@ impl Web {
         let Some(form) = form::owner_of(target) else {
             return;
         };
-        let controls = form::controls(form);
-        let mut buttons = controls.iter().copied().filter(|node| {
-            matches!(control_type(*node).as_str(), "submit" | "image")
-                && (node.is_html(name::button) || node.is_html(name::input))
-        });
-        if let Some(button) = buttons.next() {
+        if let Some(button) = form::default_button(form) {
             if !css::is_disabled(button) {
                 activation::press(self, button);
             }
             return;
         }
+        let controls = form::controls(form);
         let fields = controls.iter().filter(|node| is_field(**node)).count();
         if fields <= 1 {
             form::submit(self, form, None);
@@ -332,19 +328,7 @@ impl Web {
         if self.leave_fullscreen(document) {
             return;
         }
-        let open = crate::node::with_shadows(document).filter(|node| {
-            let own = info(*node);
-            own.is_some_and(|info| info.is_popover_open.get() || info.is_modal.get())
-                && crate::html::popover_kind(*node) != Some("manual")
-        });
-        let Some(last) = open.last() else { return };
-        if info(last).is_some_and(|info| info.is_popover_open.get()) {
-            if crate::html::hide_popover(self, last, true).is_err() {
-                self.take_exception();
-            }
-        } else if event::fire_at(self, last, "cancel", flag::CANCELABLE) {
-            crate::html::close_dialog(self, last, None);
-        }
+        self.close_front(document);
     }
 
     /// Moves the focus to the next element, or the one before.

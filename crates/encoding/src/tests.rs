@@ -88,7 +88,7 @@ fn heads_declare_late() {
     let fallback = named("windows-1252");
     let pad = "\n".repeat(1100);
     let head = format!(
-        "<!DOCTYPE html>\n<head>\n<link rel=match href=x>{pad}<meta charset=\"windows-1251\">\n</head>"
+        "<!DOCTYPE html>\n<head>\n<title>x</title><script></script>\n<link rel=match href=x>{pad}<meta charset=\"windows-1251\">\n</head>"
     );
     assert_eq!(
         sniff(head.as_bytes(), None, fallback).name(),

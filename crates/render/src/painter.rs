@@ -12,10 +12,11 @@ use layout::effects;
 use layout::fragment::Shape;
 use layout::shape::{self, border_box};
 use layout::tree::flag;
-use layout::{Place, Spot, Step, View};
+use layout::{Corners, Place, Spot, Step, View};
 use paint::{Area, Blend, Clip, Filter, Matrix, Outline, Paint, Rect, Rule, Smoothing, Source};
 use paint::{Surface, Tile};
 use std::collections::HashSet;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -125,7 +126,7 @@ impl<'a> Painter<'a> {
         while at < steps.len() {
             match steps[at] {
                 Step::Enter(spot) => {
-                    if !self.enter(spot) {
+                    if !self.enter(spot, &steps[at..]) {
                         at += steps[at..]
                             .iter()
                             .position(|step| *step == Step::Leave(spot))
@@ -366,11 +367,26 @@ impl<'a> Painter<'a> {
         )
     }
 
-    /// Returns the pixels a spot and all in it may change.
-    fn ink(&self, spot: u32, map: &Plane) -> Rect {
-        let end = self.view.spot(spot).end;
+    /// Returns the spots that are painted with one: those in it, and those
+    /// that are placed elsewhere. The steps begin with the one that starts it.
+    fn painted_with(&self, spot: u32, steps: &[Step]) -> Vec<Range<u32>> {
+        let mut all = vec![spot..self.spot(spot).end];
+        for step in steps {
+            match step {
+                Step::Leave(own) if *own == spot => break,
+                Step::Decor(own) if !all.iter().any(|known| known.contains(own)) => {
+                    all.push(*own..self.spot(*own).end);
+                }
+                _ => {}
+            }
+        }
+        all
+    }
+
+    /// Returns the pixels some spots may change.
+    fn ink(&self, spots: Vec<Range<u32>>, map: &Plane) -> Rect {
         let mut all: Option<Rect> = None;
-        for number in spot..end {
+        for number in spots.into_iter().flatten() {
             let fragment = &self.spot(number).fragment;
             let style = self.style(number);
             let size = fragment.size;
@@ -379,6 +395,7 @@ impl<'a> Painter<'a> {
             match &fragment.shape {
                 Shape::Text(_) => {
                     reach(style.font_size() as f32);
+                    reach(self.text_reach(number));
                     for shadow in crate::decor::shadows(style.get(Property::TEXT_SHADOW)) {
                         let own = shadow.blur * 1.5 + style.font_size() as f32;
                         reach(own + shadow.x.abs().max(shadow.y.abs()));
@@ -418,8 +435,8 @@ impl<'a> Painter<'a> {
     }
 
     /// Starts something painted as a whole and reports whether any of it can be
-    /// seen.
-    fn enter(&mut self, spot: u32) -> bool {
+    /// seen. The steps begin with the one that starts it.
+    fn enter(&mut self, spot: u32, steps: &[Step]) -> bool {
         if spot == 0 {
             self.opens.push(Open::Plain);
             return true;
@@ -522,7 +539,7 @@ impl<'a> Painter<'a> {
                 area.bottom.saturating_add(by[3] as i32),
             )
         };
-        let ink = Area::around(&self.ink(spot, &map));
+        let ink = Area::around(&self.ink(self.painted_with(spot, steps), &map));
         let mut area = grow(ink, far);
         if flat.is_some() {
             let back = [far[2], far[3], far[0], far[1]];
@@ -625,7 +642,7 @@ impl<'a> Painter<'a> {
     fn change_backdrop(&mut self, spot: u32, matrix: &Matrix, filters: &[Filter], opacity: f32) {
         let fragment = &self.spot(spot).fragment;
         let rect = self.snap(&border_box(fragment).to_rect(), matrix);
-        let corners = shape::radii(self.style(spot), &rect);
+        let corners = Corners::of(self.style(spot), &rect);
         let area = Area::around(&rect.mapped(matrix)).shared(&self.clip_area());
         if area.is_empty() || filters.is_empty() || self.layer().surface.record.is_some() {
             return;
@@ -638,7 +655,7 @@ impl<'a> Painter<'a> {
         }
         paint::apply_filter(&mut below, filters);
         let mut outline = Outline::default();
-        shape::add(&mut outline, &rect, &corners);
+        corners.add(&mut outline, &rect);
         self.within(&outline, matrix, Rule::NonZero, |painter| {
             painter.draw(below, (area.left, area.top), opacity, Blend::Over);
         });
@@ -666,7 +683,7 @@ impl<'a> Painter<'a> {
         let border = self.snap(&border_box(fragment).to_rect(), matrix);
         let sides = shape::sides(&fragment.border);
         let mut rect = self.snap(&fragment.padding_box().to_rect(), matrix);
-        let mut corners = shape::inner_radii(&shape::radii(style, &border), sides);
+        let mut corners = Corners::of(style, &border).inside(sides);
         let is_contained = layout::tree::contains(style, Word::PAINT);
         let is_open = |property: Property| match style.word(property) {
             Word::VISIBLE => is_contained,
@@ -691,10 +708,7 @@ impl<'a> Painter<'a> {
                 }
             }
             rect = rect.grown(by);
-            let within = inset.map(|own| (own - by).max(0.0));
-            let inner = shape::inner_radii(&shape::radii(style, &border), within);
-            let beyond = by - inset.into_iter().fold(0.0, f32::max);
-            corners = shape::outer_radii(&inner, beyond.max(0.0));
+            corners = Corners::of(style, &border).inside(inset.map(|own| own - by));
         }
         let far = 1e6;
         if !is_open_x && style.word(Property::OVERFLOW_X) == Word::VISIBLE && is_open_y {
@@ -706,7 +720,7 @@ impl<'a> Painter<'a> {
             corners = Default::default();
         }
         let mut outline = Outline::default();
-        shape::add(&mut outline, &rect, &corners);
+        corners.add(&mut outline, &rect);
         outline
     }
 }

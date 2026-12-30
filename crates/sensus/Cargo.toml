@@ -9,7 +9,11 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+heap.workspace = true
+ipc.workspace = true
+sandbox.workspace = true
 devtools.workspace = true
+font.workspace = true
 job.workspace = true
 js.workspace = true
 json.workspace = true

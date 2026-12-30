@@ -133,8 +133,13 @@ pub struct Transform {
     seed: u32,
     /// The pitch filters of the last frame and the one before.
     combs: [Comb; 2],
-    /// How many frames were lost in a row.
+    /// How long the last frames were lost, in the shortest frames.
     lost: usize,
+    /// Whether fewer than two frames in a row came since the last lost ones.
+    is_unsure: bool,
+    /// Whether the samples after the last ones just go on, not made for the
+    /// next frame yet.
+    is_open: bool,
     /// The pitch lag that lost frames are made with.
     lag: usize,
     /// The window over shared samples.
@@ -161,6 +166,8 @@ impl Transform {
             seed: 0,
             combs: Default::default(),
             lost: 0,
+            is_unsure: true,
+            is_open: false,
             lag: 0,
             window: window(),
             transforms: std::array::from_fn(|size| Imdct::new(OVERLAP << size, 1.0)),
@@ -180,6 +187,8 @@ impl Transform {
         self.seed = 0;
         self.combs = Default::default();
         self.lost = 0;
+        self.is_unsure = true;
+        self.is_open = false;
     }
 
     /// Decodes a frame of `samples` samples with `channels` coded channels and
@@ -198,6 +207,7 @@ impl Transform {
             channels,
             size: (samples / OVERLAP).ilog2() as usize,
         };
+        self.is_unsure &= self.lost > 0;
         if channels == 1 {
             let [first, second] = &mut self.energies;
             for (first, second) in first.iter_mut().zip(second) {
@@ -215,6 +225,9 @@ impl Transform {
         }
         let transient = shape.size > 0 && range.used() + 3 <= total && range.flag(3, false);
         let alone = range.used() + 3 <= total && range.flag(3, false);
+        if !alone {
+            self.calm(bands.clone(), shape.size);
+        }
         let energies = &mut self.energies;
         let none = &[[0.0; BANDS]; 2];
         energy::coarse(
@@ -268,6 +281,7 @@ impl Transform {
             let energies = self.energies;
             self.scale(shape, &energies);
         }
+        self.close();
         self.synthesize(channels, shape.size, transient);
         self.combine(comb, samples);
         if channels == 1 {
@@ -384,8 +398,10 @@ impl Transform {
         };
     }
 
-    /// Keeps energies for the frames that follow.
+    /// Keeps energies for the frames that follow. The background may rise by
+    /// 2.4 dB a second, also for the time that was lost.
     fn remember(&mut self, shape: Shape, transient: bool) {
+        let rise = (self.lost + (1 << shape.size)).min(160) as f32 * 0.001;
         for channel in 0..2 {
             for band in 0..BANDS {
                 let energy = &mut self.energies[channel][band];
@@ -396,9 +412,9 @@ impl Transform {
                 } else {
                     *before = *last;
                     *last = *energy;
-                    let background = &mut self.background[channel][band];
-                    *background = (*background + 0.001 * (1 << shape.size) as f32).min(*energy);
                 }
+                let background = &mut self.background[channel][band];
+                *background = (*background + rise).min(*energy);
                 if !(shape.start..shape.end).contains(&band) {
                     *energy = 0.0;
                     *last = SILENT;

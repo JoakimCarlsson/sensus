@@ -34,6 +34,7 @@ Options:
       --html HTML          show this markup; the URL sets its address
       --json               wrap results in JSON that tells more about the page
       --timings            tell how long parts took, in microseconds
+      --isolate            run each page in a sandboxed process of its own
 
 Reading:
       --selector CSS       only the first element that matches
@@ -110,6 +111,9 @@ pub struct Arguments {
     pub output: Option<String>,
     /// How many pages to read at the same time.
     pub concurrency: usize,
+    /// Whether each page runs in a process of its own, which can do little
+    /// else.
+    pub is_apart: bool,
     /// The file for cookies.
     pub jar: Option<String>,
     /// The rest, as a job for the HTTP service.
@@ -229,6 +233,7 @@ impl Arguments {
             pages: Vec::new(),
             output: None,
             concurrency: 4,
+            is_apart: false,
             jar: None,
             job: Json::Object(Vec::new()),
         };
@@ -298,6 +303,7 @@ impl Arguments {
                         let count = count.filter(|count| (1..=64).contains(count));
                         arguments.concurrency = count.ok_or_else(|| bad("needs 1 to 64"))?;
                     }
+                    "--isolate" => arguments.is_apart = true,
                     "--viewport" => {
                         let text = value()?;
                         let sides = text.split_once('x').and_then(|(wide, high)| {

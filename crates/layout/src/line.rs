@@ -2,7 +2,7 @@
 //! lines and aligned to a side.
 
 use crate::block::Room;
-use crate::engine::{Engine, length};
+use crate::engine::{Engine, LetterSizes, length};
 use crate::fragment::{Child, Edge, Fragment, Out, Shape, TextPart};
 use crate::geometry::{Axes, Edges, Len, Logical};
 use crate::inline::{ItemKind, Line, LineItem, Paragraph, is_central, other_fonts};
@@ -152,7 +152,7 @@ struct Placing<'p> {
 type Seen = (Logical, Rc<Fragment>);
 
 /// Reports whether the first line is at the side letters go down to.
-fn is_under_first(axes: Axes) -> bool {
+pub fn is_under_first(axes: Axes) -> bool {
     axes.is_vertical && !axes.is_flipped && !axes.is_rising
 }
 
@@ -183,9 +183,9 @@ fn lead(ascent: Len, descent: Len, height: Len) -> (Len, Len) {
 }
 
 impl Engine<'_> {
-    /// Returns how far the letters of a box go up and down, and how far a line
+    /// Finds out how far the letters of a box go up and down, and how far a line
     /// goes for it.
-    fn letter_sizes(&self, id: BoxId) -> (Len, Len, Len, Len) {
+    pub fn find_letter_sizes(&self, id: BoxId) -> LetterSizes {
         let style = self.style(id);
         let set = self.book.set(style);
         let first = set.first();
@@ -431,7 +431,14 @@ impl Engine<'_> {
             let (left, edge) = self.static_place(id, item.id, bounds.0 + before, room);
             let is_below = has_content && !self.tree[item.id].is(flag::WAS_INLINE);
             let down = if is_below { placing.height } else { Len::ZERO };
-            let edges = Logical::new(edge, Edge::Start);
+            let side = self.static_side(id, item.id);
+            let down = down
+                + match side {
+                    Edge::Start => Len::ZERO,
+                    Edge::Center => placing.height.half(),
+                    Edge::End => placing.height,
+                };
+            let edges = Logical::new(edge, side);
             outs.push((item.id, Logical::new(left, down), edges));
         }
         let size = Logical::new(bounds.1 - bounds.0, placing.height);
@@ -457,7 +464,7 @@ impl Engine<'_> {
         let (line, paragraph) = (placing.line, placing.paragraph);
         let axes = placing.axes;
         let mut open = 0;
-        for id in &line.open {
+        for id in line.open.iter() {
             open = self.open_span(*id, open, false, placing, base);
         }
         let mut is_used = vec![false; placing.spans.len()];
@@ -731,7 +738,8 @@ impl Engine<'_> {
                 if !has_right {
                     (margin.right, border.right, padding.right) = Default::default();
                 }
-                let (id, ascent, descent) = (span.id, span.ascent, span.descent);
+                let id = span.id;
+                let (ascent, descent) = self.trimmed_edges(id, (span.ascent, span.descent));
                 let line = span.shift + placing.groups[span.group].shift + placing.baseline;
                 *at += margin.left;
                 let left = *at;
@@ -751,7 +759,12 @@ impl Engine<'_> {
                 if matches!(self.tree[id].kind, Kind::WordBreak) {
                     return;
                 }
-                let shape = Shape::Inline(has_left, has_right);
+                let baseline = if is_under_first(axes) {
+                    bottom - line
+                } else {
+                    line - top
+                };
+                let shape = Shape::Inline(has_left, has_right, baseline);
                 let mut fragment = Fragment::new(id, shape, size, axes);
                 fragment.border = axes.from_edges(&border);
                 fragment.padding = axes.from_edges(&padding);

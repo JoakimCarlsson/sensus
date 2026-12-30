@@ -11,6 +11,26 @@ pub struct Failure {
     pub message: String,
 }
 
+/// The codes there are.
+const CODES: &[&str] = &[
+    "bad_request",
+    "bad_url",
+    "blocked",
+    "busy",
+    "connect_failed",
+    "dns_failed",
+    "io",
+    "load_failed",
+    "no_such_element",
+    "protocol_error",
+    "proxy_failed",
+    "script_error",
+    "timeout",
+    "tls_failed",
+    "too_large",
+    "unsupported",
+];
+
 impl Failure {
     /// Creates a failure.
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
@@ -18,6 +38,12 @@ impl Failure {
             code,
             message: message.into(),
         }
+    }
+
+    /// Creates a failure from what another process says about it.
+    pub fn named(code: &str, message: String) -> Self {
+        let known = CODES.iter().find(|known| **known == code);
+        Failure::new(known.copied().unwrap_or("internal"), message)
     }
 
     /// Creates a failure for a file that cannot be read or written.

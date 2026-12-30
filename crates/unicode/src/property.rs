@@ -28,6 +28,36 @@ fn lookup(table: &[u8], c: char) -> u8 {
     word(table, at) as u8
 }
 
+/// Returns the values a table of ranges has for the characters of ASCII.
+const fn ascii_of(table: &[u8]) -> [u8; 128] {
+    let mut values = [0; 128];
+    let (mut c, mut at) = (0, 0);
+    while c < values.len() {
+        while at * 4 + 7 < table.len()
+            && u32::from_le_bytes([table[at * 4 + 5], table[at * 4 + 6], table[at * 4 + 7], 0])
+                <= c as u32
+        {
+            at += 1;
+        }
+        values[c] = table[at * 4];
+        c += 1;
+    }
+    values
+}
+
+/// Looks up the value of a character in the table of a file, for ASCII without
+/// a search.
+macro_rules! lookup {
+    ($file:literal, $c:expr) => {{
+        static ASCII: [u8; 128] = ascii_of(include_bytes!($file));
+        let c: char = $c;
+        match ASCII.get(c as usize) {
+            Some(value) => *value,
+            None => lookup(include_bytes!($file), c),
+        }
+    }};
+}
+
 /// Declares an enumeration whose variants are numbered as in the tables.
 macro_rules! values {
     ($(#[$doc:meta])* $name:ident { $($variant:ident $text:literal),* $(,)? }) => {
@@ -167,47 +197,47 @@ impl Category {
 
 /// Returns the general category of a character.
 pub fn category(c: char) -> Category {
-    Category::ALL[usize::from(lookup(include_bytes!("data/category.bin"), c))]
+    Category::ALL[usize::from(lookup!("data/category.bin", c))]
 }
 
 /// Returns the bidirectional class of a character.
 pub fn bidi_class(c: char) -> BidiClass {
-    BidiClass::ALL[usize::from(lookup(include_bytes!("data/bidi.bin"), c))]
+    BidiClass::ALL[usize::from(lookup!("data/bidi.bin", c))]
 }
 
 /// Returns the joining type of a character.
 pub fn joining_type(c: char) -> JoiningType {
-    JoiningType::ALL[usize::from(lookup(include_bytes!("data/joining.bin"), c))]
+    JoiningType::ALL[usize::from(lookup!("data/joining.bin", c))]
 }
 
 /// Returns how lines can be broken at a character.
 pub fn line_class(c: char) -> LineClass {
-    LineClass::ALL[usize::from(lookup(include_bytes!("data/line.bin"), c))]
+    LineClass::ALL[usize::from(lookup!("data/line.bin", c))]
 }
 
 /// Returns how a character stands in vertical text.
 pub fn orientation(c: char) -> Orientation {
-    Orientation::ALL[usize::from(lookup(include_bytes!("data/vertical.bin"), c))]
+    Orientation::ALL[usize::from(lookup!("data/vertical.bin", c))]
 }
 
 /// Returns how a character takes part in what readers see as one.
 pub fn grapheme_class(c: char) -> GraphemeClass {
-    GraphemeClass::ALL[usize::from(lookup(include_bytes!("data/grapheme.bin"), c))]
+    GraphemeClass::ALL[usize::from(lookup!("data/grapheme.bin", c))]
 }
 
 /// Returns how a character takes part in words.
 pub fn word_class(c: char) -> WordClass {
-    WordClass::ALL[usize::from(lookup(include_bytes!("data/word.bin"), c))]
+    WordClass::ALL[usize::from(lookup!("data/word.bin", c))]
 }
 
 /// Returns how a character takes part in sentences.
 pub fn sentence_class(c: char) -> SentenceClass {
-    SentenceClass::ALL[usize::from(lookup(include_bytes!("data/sentence.bin"), c))]
+    SentenceClass::ALL[usize::from(lookup!("data/sentence.bin", c))]
 }
 
 /// Returns how a character takes part in conjuncts.
 pub fn conjunct(c: char) -> Conjunct {
-    Conjunct::ALL[usize::from(lookup(include_bytes!("data/conjunct.bin"), c))]
+    Conjunct::ALL[usize::from(lookup!("data/conjunct.bin", c))]
 }
 
 /// Returns the script of a character.
@@ -215,28 +245,28 @@ pub fn script(c: char) -> Script {
     if c.is_ascii() {
         let is_letter = c.is_ascii_alphabetic();
         return if is_letter {
-            Script(lookup(include_bytes!("data/script.bin"), 'a'))
+            Script(lookup!("data/script.bin", 'a'))
         } else {
             Script::COMMON
         };
     }
-    Script(lookup(include_bytes!("data/script.bin"), c))
+    Script(lookup!("data/script.bin", c))
 }
 
 /// Reports whether a character is as wide as an ideograph, or half as wide
 /// but used with them.
 pub fn is_east_asian(c: char) -> bool {
-    c >= '\u{1100}' && lookup(include_bytes!("data/wide.bin"), c) != 0
+    c >= '\u{1100}' && lookup!("data/wide.bin", c) != 0
 }
 
 /// Reports whether a character is a picture or is kept for one.
 pub fn is_pictographic(c: char) -> bool {
-    c >= '\u{a9}' && lookup(include_bytes!("data/pictures.bin"), c) & 1 != 0
+    c >= '\u{a9}' && lookup!("data/pictures.bin", c) & 1 != 0
 }
 
 /// Reports whether a character is shown as a coloured picture by default.
 pub fn is_emoji_presentation(c: char) -> bool {
-    c >= '\u{231a}' && lookup(include_bytes!("data/pictures.bin"), c) & 2 != 0
+    c >= '\u{231a}' && lookup!("data/pictures.bin", c) & 2 != 0
 }
 
 /// Finds a character in a table of pairs.
@@ -262,5 +292,5 @@ pub fn combining_class(c: char) -> u8 {
     if c < '\u{300}' {
         return 0;
     }
-    lookup(include_bytes!("data/combining.bin"), c)
+    lookup!("data/combining.bin", c)
 }

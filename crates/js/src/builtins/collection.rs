@@ -250,6 +250,65 @@ impl Vm {
         }
     }
 
+    /// Calls a method of maps or sets on one that stands behind an object of the
+    /// host, whatever programs did to the methods they see.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a function that is called does, or without such a method.
+    pub fn call_collection(
+        &self,
+        store: Obj,
+        name: &str,
+        owner: Value,
+        callee: Obj,
+        list: &[Value],
+    ) -> Result {
+        let is_map = store.data::<TableData>().is_some_and(|data| data.is_map);
+        let method: NativeFn = match (name, is_map) {
+            ("entries", true) => map_entries,
+            ("entries", false) => set_entries,
+            ("keys", true) => map_keys,
+            ("keys", false) => set_values,
+            ("values", true) => map_values,
+            ("values", false) => set_values,
+            ("has", true) => map_has,
+            ("has", false) => set_has,
+            ("size", true) => map_size,
+            ("size", false) => set_size,
+            ("delete", true) => map_delete,
+            ("delete", false) => set_delete,
+            ("clear", true) => map_clear,
+            ("clear", false) => set_clear,
+            ("get", true) => map_get,
+            ("set", true) => map_set,
+            ("add", false) => set_add,
+            ("forEach", _) => {
+                let first = list.first().copied().unwrap_or(Value::UNDEFINED);
+                let function = self.to_function(first)?;
+                let this = list.get(1).copied().unwrap_or(Value::UNDEFINED);
+                let store = table(self, store.into(), is_map)?;
+                let mut cursor = Cursor::default();
+                loop {
+                    let entry = entries(&store).borrow().next(&mut cursor);
+                    let Some(entry) = entry else { break };
+                    self.call(function, this, &[entry.value, entry.key, owner])?;
+                }
+                return Ok(Value::UNDEFINED);
+            }
+            _ => return Err(self.fail(ErrorKind::Type, "There is no such method")),
+        };
+        method(
+            self,
+            &Args {
+                this: store.into(),
+                new_target: Value::UNDEFINED,
+                callee,
+                list,
+            },
+        )
+    }
+
     /// Fails because a method was called on something else.
     pub(super) fn fail_receiver(&self, class: &str, method: &str) -> crate::value::Thrown {
         let message = format!("Method {class}.prototype.{method} called on incompatible receiver");
@@ -703,7 +762,7 @@ fn difference(vm: &Vm, args: &Args) -> Result {
         entries(&result).borrow_mut().delete(hashed);
     };
     if size(set) <= other.size {
-        each_value(set, |value| {
+        each_value(result, |value| {
             if other.contains(vm, value)? {
                 remove(value);
             }
@@ -808,9 +867,14 @@ impl Weak for WeakTable {
     fn propagate(&self, marker: &mut Marker) -> bool {
         let mut found = false;
         for (key, value) in &*self.0.borrow() {
-            if is_marked(marker, *key) && !is_marked(marker, *value) {
+            if is_marked(marker, *value) {
+                continue;
+            }
+            if is_marked(marker, *key) {
                 value.trace(marker);
                 found = true;
+            } else if let (Some(key), Some(value)) = (key.as_cell(), value.as_cell()) {
+                marker.mark_with(key, value);
             }
         }
         found

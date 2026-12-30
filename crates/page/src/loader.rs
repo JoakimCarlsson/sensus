@@ -2,6 +2,7 @@
 
 use crate::cache::{Cache, Entry, Found};
 use crate::tap::{Login, Tap};
+use ipc::Store;
 use net::websocket::{Frame, Reader, check_answer, opening_headers, to_base64};
 use net::{
     ACCEPT_ENCODING, Client, Config, Cookie, Event, Handle, Head, Headers, Jar, Partition, Proxy,
@@ -31,7 +32,7 @@ const MOST_RESERVED: usize = 8 * 1024 * 1024;
 /// The size of the stack of a worker.
 const STACK_SIZE: usize = 8 * 1024 * 1024;
 /// What is written to the console, by level.
-type Console = Arc<dyn Fn(&str, &str) + Send + Sync>;
+pub type Console = Arc<dyn Fn(&str, &str) + Send + Sync>;
 /// Answers requests before the network is asked.
 type Answer = Arc<dyn Fn(&Request) -> Option<Outcome> + Send + Sync>;
 /// The names and folders of the extensions whose files have addresses.
@@ -41,6 +42,11 @@ static PACKAGES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 pub fn add_package(name: &str, folder: &str) {
     remove_package(name);
     lock(&PACKAGES).push((name.to_owned(), folder.to_owned()));
+}
+
+/// Returns the names and folders of the extensions whose files have addresses.
+pub fn packages() -> Vec<(String, String)> {
+    lock(&PACKAGES).clone()
 }
 
 /// Takes the addresses of the files of an extension away.
@@ -68,9 +74,12 @@ pub struct Settings {
     /// Whether pages may ask hosts in private networks.
     pub private: bool,
     /// What is told what a page writes to the console.
-    pub console: Console,
+    pub console: Option<Console>,
     /// Answers requests before the network is asked.
     pub answer: Option<Answer>,
+    /// The only origins pages may ask, which may not read files either; an
+    /// empty list stands for all.
+    pub origins: Option<Arc<Vec<String>>>,
 }
 
 /// What a tool changes about the network of a page.
@@ -246,7 +255,7 @@ pub struct Loader {
     /// Runs the connections.
     client: Arc<Client>,
     /// The cookies.
-    pub jar: Arc<Mutex<Jar>>,
+    pub jar: Arc<Store<Jar>>,
     /// Where the network thread puts what happens.
     sender: Sender<News>,
     /// The other end.
@@ -280,7 +289,7 @@ impl Loader {
     }
 
     /// Makes a loader that shares connections and cookies with others.
-    pub fn with(settings: Settings, client: Arc<Client>, jar: Arc<Mutex<Jar>>) -> Loader {
+    pub fn with(settings: Settings, client: Arc<Client>, jar: Arc<Store<Jar>>) -> Loader {
         let (sender, receiver) = channel();
         Loader {
             client,
@@ -541,7 +550,7 @@ impl Loader {
                         Cookie::parse(text, &socket.opening.url, false, context)
                     {
                         cookie.partition_as(&socket_partition(&socket.opening));
-                        lock(&self.jar).store(cookie, false);
+                        self.jar.lock().store(cookie, false);
                     }
                 }
                 if let Some(tap) = self.tap() {
@@ -646,7 +655,9 @@ impl Loader {
                 && transfer.request.url.scheme() == "https"
                 && has_checked
             {
-                lock(&self.jar).note_strict(&transfer.request.url.hostname(), text);
+                self.jar
+                    .lock()
+                    .note_strict(&transfer.request.url.hostname(), text);
             }
         }
         if let Some(parked) = &mut transfer.parked {
@@ -872,7 +883,16 @@ impl Loader {
                         if let Some(tap) = &tap {
                             tap.failed(ticket, &transfer.request, error.name());
                         }
-                        return fail(error.name());
+                        if !transfer.request.in_pieces {
+                            return fail(error.name());
+                        }
+                        let mut response = start_of(&transfer.request, &head, Vec::new());
+                        response.is_partial = true;
+                        response.trip = trip;
+                        let start = Delivery::Outcome(Ok(response));
+                        self.ready.borrow_mut().push_back((ticket, start));
+                        let failed = Piece::Failed(error.name().to_owned());
+                        return Some(Delivery::Piece(failed));
                     }
                 };
                 if let Some(tap) = &tap {
@@ -899,7 +919,7 @@ impl Loader {
             return Vec::new();
         }
         let (context, partition) = Self::context(request);
-        let jar = lock(&self.jar);
+        let jar = self.jar.lock();
         let found = jar.matching(&request.url, false, context, &partition);
         found.into_iter().cloned().collect()
     }
@@ -939,7 +959,7 @@ impl Loader {
         };
         if let Some(mut cookie) = Cookie::parse(text, &request.url, false, context) {
             cookie.partition_as(&partition);
-            lock(&self.jar).store(cookie, false);
+            self.jar.lock().store(cookie, false);
         }
     }
 
@@ -949,7 +969,9 @@ impl Loader {
             return String::new();
         }
         let (context, partition) = Loader::context(request);
-        lock(&self.jar).header(&request.url, false, context, &partition)
+        self.jar
+            .lock()
+            .header(&request.url, false, context, &partition)
     }
 
     /// Returns where responses are kept, if some are.
@@ -986,16 +1008,32 @@ impl Loader {
         self.asks_anew.set(true);
     }
 
-    /// Returns why [`Settings::answer`] refuses a web socket, if it does.
+    /// Returns what the settings answer a request with, if they do.
+    fn given(&self, request: &Request) -> Option<Outcome> {
+        if let Some(origins) = &self.settings.origins {
+            let is_refused = match request.url.scheme() {
+                "http" | "https" | "ws" | "wss" => {
+                    !origins.is_empty() && !origins.contains(&request.url.origin())
+                }
+                "file" => true,
+                _ => false,
+            };
+            if is_refused {
+                return Some(Err("net::ERR_BLOCKED_BY_CLIENT".to_owned()));
+            }
+        }
+        self.settings.answer.as_ref()?(request)
+    }
+
+    /// Returns why the settings refuse a web socket, if they do.
     fn refusal(&self, url: &Url) -> Option<String> {
         let asked = Request::get(url.clone(), "websocket");
-        self.settings.answer.as_ref()?(&asked)?.err()
+        self.given(&asked)?.err()
     }
 
     /// Asks for something, whatever tools think of it.
     fn start(&self, ticket: u32, request: Request) {
-        let given = self.settings.answer.as_ref();
-        if let Some(outcome) = given.and_then(|answer| answer(&request)) {
+        if let Some(outcome) = self.given(&request) {
             if let (Some(tap), Err(why)) = (self.tap(), &outcome) {
                 tap.failed(ticket, &request, why);
             }
@@ -1050,7 +1088,7 @@ impl Loader {
             _ => Found::Nothing,
         };
         let is_strict =
-            request.url.scheme() == "http" && lock(&self.jar).is_strict(&request.url.hostname());
+            request.url.scheme() == "http" && self.jar.lock().is_strict(&request.url.hostname());
         let (stale, fresh) = match found {
             _ if is_strict => (None, Some((upgrade(&request.url), Vec::new()))),
             Found::Fresh(entry) => (None, Some((entry.head, entry.body.to_vec()))),
@@ -1355,7 +1393,9 @@ fn kind_of(path: &str) -> &'static str {
 
 impl web::Client for Loader {
     fn console(&self, level: &str, text: &str) {
-        (self.settings.console)(level, text);
+        if let Some(console) = &self.settings.console {
+            console(level, text);
+        }
     }
 
     fn fetch(&self, ticket: u32, request: Request) {
@@ -1382,7 +1422,10 @@ impl web::Client for Loader {
         let page = Url::parse(&opening.origin, None);
         let context = SiteContext::new(page.as_ref(), &opening.url, false);
         let partition = socket_partition(&opening);
-        let cookies = lock(&self.jar).header(&opening.url, false, context, &partition);
+        let cookies = self
+            .jar
+            .lock()
+            .header(&opening.url, false, context, &partition);
         if !cookies.is_empty() {
             headers.push("Cookie", cookies);
         }
@@ -1489,7 +1532,7 @@ impl web::Client for Loader {
     fn cookies(&self, url: &Url, site: Option<&Site>) -> String {
         let partition = partition_of(site, url);
         let context = script_context(&partition);
-        lock(&self.jar).header(url, true, context, &partition)
+        self.jar.lock().header(url, true, context, &partition)
     }
 
     fn set_cookie(&self, url: &Url, text: &str, site: Option<&Site>) {
@@ -1497,7 +1540,7 @@ impl web::Client for Loader {
         let context = script_context(&partition);
         if let Some(mut cookie) = Cookie::parse(text, url, true, context) {
             cookie.partition_as(&partition);
-            lock(&self.jar).store(cookie, true);
+            self.jar.lock().store(cookie, true);
         }
     }
 

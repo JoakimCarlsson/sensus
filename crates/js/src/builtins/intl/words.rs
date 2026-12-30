@@ -5,6 +5,7 @@ use crate::object::Obj;
 use crate::shape::Attributes;
 use crate::value::{Result, Value};
 use crate::vm::{Args, ErrorKind, Proto, Vm};
+use ::locale::negotiate::Service;
 use ::locale::number::Width;
 use ::locale::part::{Part, join};
 use ::locale::words::{ListFormatter, RelativeFormatter};
@@ -52,7 +53,7 @@ fn construct_list(vm: &Vm, args: &Args) -> Result {
     vm.matcher_option(options)?;
     let kind = vm.choice(options, "type", &KINDS, Some("standard"))?;
     let width = vm.choice(options, "style", &WIDTHS, Some(Width::Long))?;
-    let tag = resolve(vm, &requested, &[]).tag;
+    let tag = resolve(vm, Service::Lists, &requested, &[]).tag;
     let data = ListFormat {
         tag: tag.to_string(),
         kind: name_of(&KINDS, &kind),

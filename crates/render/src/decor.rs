@@ -8,8 +8,9 @@ use css::style::Style;
 use css::value::{Function, Value, function_name};
 use css::{Property, Word};
 use dom::NodeRef;
+use layout::Corners;
 use layout::fragment::{Extra, Shape};
-use layout::shape::{self, Corners, border_box};
+use layout::shape::{self, border_box};
 use layout::tree::{Natural, flag};
 use paint::{Area, Blend, Filter, Matrix, Outline, Paint, Projection, Rect, Rule, Smoothing};
 use paint::{Source, Surface, Tile};
@@ -82,10 +83,10 @@ impl Boxes {
     /// Returns the outline of the part a word such as `padding-box` names.
     fn part(&self, word: Word) -> (Rect, Corners) {
         match word {
-            Word::PADDING_BOX => (self.padding, shape::inner_radii(&self.corners, self.sides)),
+            Word::PADDING_BOX => (self.padding, self.corners.inside(self.sides)),
             Word::CONTENT_BOX | Word::FILL_BOX => {
                 let both = std::array::from_fn(|at| self.sides[at] + self.paddings[at]);
-                (self.content, shape::inner_radii(&self.corners, both))
+                (self.content, self.corners.inside(both))
             }
             _ => (self.border, self.corners),
         }
@@ -346,14 +347,15 @@ impl<'a> Painter<'a> {
             self.snap(&made, matrix)
         };
         let padding = inside(&border, sides);
-        let mut corners = shape::radii(self.style(spot), &border);
-        if let Shape::Inline(starts, ends) = fragment.shape {
-            let none = (0.0, 0.0);
+        let mut corners = Corners::of(self.style(spot), &border);
+        if let Shape::Inline(starts, ends, _) = fragment.shape {
             if !starts {
-                (corners[0], corners[3]) = (none, none);
+                corners.cut(0);
+                corners.cut(3);
             }
             if !ends {
-                (corners[1], corners[2]) = (none, none);
+                corners.cut(1);
+                corners.cut(2);
             }
         }
         Boxes {
@@ -529,11 +531,11 @@ impl<'a> Painter<'a> {
             return;
         }
         let mut outline = Outline::default();
-        shape::add(&mut outline, &rect, &shape::outer_radii(&boxes.corners, by));
+        boxes.corners.inside([-by; 4]).add(&mut outline, &rect);
         let mut around = Outline::default();
         let far = shadow.blur * 2.0 + 2.0;
         paint::add_rect(&mut around, &rect.joined(own).grown(far));
-        shape::add(&mut around, own, &boxes.corners);
+        boxes.corners.add(&mut around, own);
         self.within(&around, matrix, Rule::EvenOdd, |painter| {
             painter.blurred(&outline, Rule::NonZero, matrix, shadow.blur, &paint);
         });
@@ -555,15 +557,10 @@ impl<'a> Painter<'a> {
         let mut outline = Outline::default();
         paint::add_rect(&mut outline, &own.grown(shadow.blur * 3.0 + 2.0));
         if !hole.is_empty() {
-            let corners = if by >= 0.0 {
-                shape::inner_radii(&corners, [by; 4])
-            } else {
-                shape::outer_radii(&corners, -by)
-            };
-            shape::add(&mut outline, &hole, &corners);
+            corners.inside([by; 4]).add(&mut outline, &hole);
         }
         let mut around = Outline::default();
-        shape::add(&mut around, &own, &corners);
+        corners.add(&mut around, &own);
         self.within(&around, matrix, Rule::NonZero, |painter| {
             painter.blurred(&outline, Rule::EvenOdd, matrix, shadow.blur, &paint);
         });
@@ -664,7 +661,7 @@ impl<'a> Painter<'a> {
             return;
         }
         let mut outline = Outline::default();
-        shape::add(&mut outline, &rect, &corners);
+        corners.add(&mut outline, &rect);
         if clip != Word::TEXT || all.is_some() {
             return paint(self, &outline, &rect, matrix);
         }

@@ -507,6 +507,27 @@ impl Face {
     }
 }
 
+impl System {
+    /// Returns the folders the fonts of the system are in, and the file with
+    /// what is known of them.
+    pub fn places() -> Vec<PathBuf> {
+        let mut places = roots();
+        places.extend(cache_path());
+        places
+    }
+
+    /// Keeps what is known of the fonts for processes that cannot write files,
+    /// unless that was done and nothing changed.
+    pub fn prepare() {
+        let Some(path) = cache_path() else { return };
+        let kept = fs::read(&path).ok().and_then(|bytes| recall(&bytes));
+        if kept.is_none() {
+            let (folders, entries) = scan();
+            keep(&path, &folders, &entries);
+        }
+    }
+}
+
 /// Returns the folders fonts are in.
 #[cfg(not(any(windows, target_os = "macos")))]
 fn roots() -> Vec<PathBuf> {

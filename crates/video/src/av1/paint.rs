@@ -140,6 +140,11 @@ pub(super) struct Tools {
     mask: Vec<u8>,
 }
 
+thread_local! {
+    /// The tools of a thread that computes no pixels now.
+    static TOOLS: threads::Home<Tools> = const { threads::Home::new(None) };
+}
+
 impl Tools {
     /// Makes room.
     pub fn new() -> Tools {
@@ -490,7 +495,8 @@ pub(super) fn run(
             edge: &edges[at],
         }
     });
-    threads::each(jobs.collect(), threads, Tools::new, |tools, band| {
+    let start = || threads::kept(&TOOLS, |_| true, Tools::new);
+    threads::each(jobs.collect(), threads, start, |tools, band| {
         band.run(frame, cells, tools);
     });
 }

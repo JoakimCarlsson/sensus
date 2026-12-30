@@ -5,10 +5,11 @@ use crate::painter::Painter;
 use css::style::Style;
 use css::value::Value;
 use css::{Property, Word};
+use layout::Corners;
 use layout::fragment::{Extra, Fragment, Lattice, Stroke as Line};
 use layout::geometry::Len;
+use layout::shape::border_box;
 use layout::shape::four;
-use layout::shape::{self, Corners, border_box};
 use layout::tree::flag;
 use paint::{Blend, Cap, Matrix, Outline, Paint, Point, Projection, Rect, Rule, Segment, Source};
 use paint::{Stroke, Tile};
@@ -90,7 +91,7 @@ fn inside(rect: &Rect, corners: &Corners, by: [f32; 4]) -> (Rect, Corners) {
         (rect.width - left - right).max(0.0),
         (rect.height - top - bottom).max(0.0),
     );
-    (made, shape::inner_radii(corners, by))
+    (made, corners.inside(by))
 }
 
 /// Returns the part of a border that belongs to a side: up to the lines
@@ -105,7 +106,7 @@ fn wedge(outer: &Rect, corners: &Corners, sides: [f32; 4], side: usize, outline:
     ];
     let deep = |at: usize| {
         let ((x, y), (across, down)) = ends[at];
-        let radius = corners[at];
+        let radius = corners.radii[at];
         let far = |own: f32, by: f32| if by == 0.0 { 1.0 } else { own / by.abs() };
         let by = far(radius.0, across).max(far(radius.1, down)).max(1.0);
         Point::new(x + across * by, y + down * by)
@@ -273,9 +274,9 @@ impl<'a> Painter<'a> {
         let mut ring = Outline::default();
         let (outer, outer_corners) = inside(rect, corners, pass.from);
         let (inner, inner_corners) = inside(rect, corners, pass.to);
-        shape::add(&mut ring, &outer, &outer_corners);
+        outer_corners.add(&mut ring, &outer);
         if !inner.is_empty() {
-            shape::add(&mut ring, &inner, &inner_corners);
+            inner_corners.add(&mut ring, &inner);
         }
         let mut done = [false; 4];
         for side in 0..4 {
@@ -292,7 +293,7 @@ impl<'a> Painter<'a> {
                 self.fill(&ring, matrix, Rule::EvenOdd, &paint);
                 continue;
             }
-            let is_round = corners.iter().any(|own| *own != (0.0, 0.0));
+            let is_round = !corners.is_square();
             if same.iter().filter(|own| **own).count() == 1
                 && !is_round
                 && self.lone_side(rect, widths, pass, side, &paint, matrix)
@@ -345,7 +346,7 @@ impl<'a> Painter<'a> {
         matrix: &Matrix,
     ) {
         let scale = matrix.xx.hypot(matrix.yx).max(1e-3);
-        let is_round = corners.iter().any(|own| *own != (0.0, 0.0));
+        let is_round = !corners.is_square();
         let half = widths.map(|width| width / 2.0);
         let (middle, middle_corners) = inside(rect, corners, half);
         for side in 0..4 {
@@ -359,7 +360,7 @@ impl<'a> Painter<'a> {
             let mut ring = Outline::default();
             wedge(rect, corners, widths, side, &mut ring);
             if is_round {
-                shape::add(&mut line, &middle, &middle_corners);
+                middle_corners.add(&mut line, &middle);
                 let length = (middle.width + middle.height) * 2.0;
                 let pen = dashes(length, width, is_dotted);
                 let made = paint::stroke(&line, &pen, scale);
@@ -436,7 +437,7 @@ impl<'a> Painter<'a> {
         };
         let by = self.px(spot, Property::OUTLINE_OFFSET) + width;
         let border = self.snap(&border_box(fragment).to_rect(), &matrix);
-        let corners = shape::radii(style, &border);
+        let corners = Corners::of(style, &border);
         let by = by.max(width - border.width.min(border.height) / 2.0);
         let rect = Rect::new(
             border.x - by,
@@ -444,7 +445,7 @@ impl<'a> Painter<'a> {
             border.width + by * 2.0,
             border.height + by * 2.0,
         );
-        let corners = shape::outer_radii(&corners, by);
+        let corners = corners.inside([-by; 4]);
         self.sides(&rect, &corners, [width; 4], [look; 4], [color; 4], &matrix);
     }
 

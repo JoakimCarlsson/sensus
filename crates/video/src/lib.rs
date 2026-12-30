@@ -26,6 +26,7 @@ mod color;
 mod crew;
 pub mod encode;
 pub mod h264;
+mod help;
 mod light;
 pub mod vp8;
 pub mod vp9;

@@ -105,7 +105,7 @@ fn frame(agent: &Agent, session: &Session, cast: &mut Cast) -> Option<Json> {
         return None;
     }
     let bytes = if cast.is_jpeg {
-        image::write_jpeg(&bitmap, cast.quality)
+        image::write_jpeg(&bitmap, cast.quality, false)
     } else {
         image::write_png(&bitmap)
     };
@@ -183,13 +183,15 @@ pub fn metrics(agent: &Agent, session: &Session) -> Answer {
 pub fn screenshot(agent: &Agent, session: &Session, params: &Json) -> Answer {
     let document = agent.document_of(session)?;
     let web = agent.web();
+    let is_beyond = is_set(params, "captureBeyondViewport");
+    web.shows_all.set(is_beyond);
     web.run_frame();
     let device = web.device_for(agent.window_at(session.place));
     let scroll = web.scrolled(document);
     let clip = params.get("clip");
     let read = |name: &str, missing: f64| clip.get(name).as_f64().unwrap_or(missing);
     let (area, scale) = if clip.is_null() {
-        let (size, scale) = match is_set(params, "captureBeyondViewport") {
+        let (size, scale) = match is_beyond {
             true => (web.content_size(document), 1.0),
             false => {
                 let scale = seen_size(agent, session).0 / device.width.max(1.0);
@@ -208,6 +210,7 @@ pub fn screenshot(agent: &Agent, session: &Session, params: &Json) -> Answer {
     };
     let scale = scale * device.ratio;
     if area[2] <= 0.0 || area[3] <= 0.0 {
+        web.shows_all.set(false);
         return fail("Unable to capture screenshot");
     }
     let most = MOST_PIXELS / area[2].max(area[3]);
@@ -216,7 +219,9 @@ pub fn screenshot(agent: &Agent, session: &Session, params: &Json) -> Answer {
         scale: scale.min(most),
         base: agent.pretence.borrow().base.unwrap_or([255; 4]),
     };
-    let Some(mut surface) = web.shoot(document, &shot) else {
+    let shot = web.shoot(document, &shot);
+    web.shows_all.set(false);
+    let Some(mut surface) = shot else {
         return fail("Unable to capture screenshot");
     };
     surface.see_as(&agent.pretence.borrow().vision);
@@ -224,7 +229,7 @@ pub fn screenshot(agent: &Agent, session: &Session, params: &Json) -> Answer {
     let bytes = match params.get("format").as_str() {
         Some("jpeg") => {
             let quality = params.get("quality").as_i64().unwrap_or(80);
-            image::write_jpeg(&bitmap, quality.clamp(0, 100) as u8)
+            image::write_jpeg(&bitmap, quality.clamp(0, 100) as u8, false)
         }
         Some("webp") => {
             let quality = params.get("quality").as_i64();

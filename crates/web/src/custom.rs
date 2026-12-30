@@ -518,6 +518,7 @@ impl Web {
         let Some(element) = node.as_element() else {
             return;
         };
+        self.note_is(node);
         let is_told = element.namespace == Namespace::Html
             && element
                 .attribute(Atom::new("customelementregistry"))
@@ -525,6 +526,42 @@ impl Web {
         if is_told || node.parent().is_some_and(|parent| self.withholds(parent)) {
             self.bind(node, None);
         }
+    }
+
+    /// Notes what customized element the markup of an element says it is.
+    fn note_is(&self, node: NodeRef) {
+        let own = node.as_element();
+        let own = own.filter(|own| own.namespace == Namespace::Html);
+        if let Some(is) = own.and_then(|own| own.attribute(dom::name::is)) {
+            self.info(node).is.set(Atom::new(&is));
+        }
+        crate::details::note_parsed(self, node);
+    }
+
+    /// Gives an element that was read right into a page the registry of the
+    /// node around it, unless its markup says otherwise.
+    pub fn bind_flowing(&self, node: NodeRef) {
+        let Some(element) = node.as_element() else {
+            return;
+        };
+        self.note_is(node);
+        if node.is_template_contents() {
+            return;
+        }
+        let is_told = element.namespace == Namespace::Html
+            && element
+                .attribute(Atom::new("customelementregistry"))
+                .is_some();
+        let around = node.parent().and_then(|parent| self.registry_of(parent));
+        self.bind(node, around.filter(|_| !is_told));
+        let shadow = node.shadow().filter(|root| {
+            root.as_shadow()
+                .is_some_and(|shadow| !shadow.options.get().null_registry)
+        });
+        if let Some(root) = shadow {
+            self.bind_shadow(root, None);
+        }
+        self.try_upgrade(node);
     }
 
     /// Gives the elements of markup parsed inside of a node their registries
@@ -546,6 +583,7 @@ impl Web {
             let Some(element) = node.as_element() else {
                 continue;
             };
+            self.note_is(node);
             let is_told = element.namespace == Namespace::Html
                 && element
                     .attribute(Atom::new("customelementregistry"))

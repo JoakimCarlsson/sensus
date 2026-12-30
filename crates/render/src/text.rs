@@ -1,6 +1,6 @@
 //! Text with its shadows, lines and marks.
 
-use crate::decor::shadows;
+use crate::decor::{Shadow, shadows};
 use crate::painter::Painter;
 use css::style::Style;
 use css::value::Value;
@@ -35,6 +35,8 @@ struct Ready {
     letters: Vec<Letters>,
     /// The middles of letters along the line, for marks.
     middles: Vec<f32>,
+    /// Where it starts along the line.
+    from: f32,
     /// How long it is.
     width: f32,
     /// How far letters go up.
@@ -64,6 +66,30 @@ struct Lines {
     middle: f32,
     /// Whether they leave room for letters.
     skips: bool,
+    /// How far below the base line of the text that of their element is.
+    down: f32,
+    /// How far letters of their element go up.
+    ascent: f32,
+    /// Where they start and end along the text, if not with it.
+    span: Option<(f32, f32)>,
+    /// Whether base lines go through the middle of letters.
+    is_central: bool,
+    /// Whether the one under the text is on the other side.
+    is_over: bool,
+}
+
+/// A part of a text all of which is highlighted the same way.
+struct Lit {
+    /// The room it takes in the text.
+    rect: Rect,
+    /// Its glyphs.
+    ready: Ready,
+    /// The color of letters, if a highlight asks for one.
+    color: Option<[u8; 4]>,
+    /// The lines highlights ask for.
+    lines_through: Vec<Lines>,
+    /// The styles of highlights, those further down first.
+    styles: Vec<Rc<Style>>,
 }
 
 /// Reports whether a character gets a mark beside it: spaces, controls and
@@ -110,7 +136,8 @@ fn takes_mark(c: char) -> bool {
 
 /// Adds the glyphs of a shaped text whose bytes are wanted. `text` is what was
 /// shaped, if it is to be known what each glyph stands for. The last function
-/// tells which letters get marks.
+/// says which of them are kept, though the others take their room, and which
+/// letters get marks.
 fn collect(
     ready: &mut Ready,
     shaped: &Shaped,
@@ -118,6 +145,7 @@ fn collect(
     at: &mut f32,
     text: Option<&str>,
     is_wanted: impl Fn(u32) -> bool,
+    is_kept: impl Fn(u32) -> bool,
     more: impl Fn(u32) -> f32,
     is_marked: impl Fn(u32) -> bool,
 ) {
@@ -128,6 +156,12 @@ fn collect(
         let mut texts = Vec::new();
         for (number, glyph) in piece.glyphs.iter().enumerate() {
             if !is_wanted(glyph.cluster) {
+                continue;
+            }
+            if !is_kept(glyph.cluster) {
+                let next = piece.glyphs.get(number + 1);
+                let is_end = next.is_none_or(|next| next.cluster != glyph.cluster);
+                *at += glyph.advance + if is_end { more(glyph.cluster) } else { 0.0 };
                 continue;
             }
             if let (Some(text), Some(starts)) = (text, &starts) {
@@ -264,8 +298,14 @@ fn crossings(outline: &Outline, at: Point, low: f32, high: f32) -> Option<(f32, 
 }
 
 impl Painter<'_> {
-    /// Gets the glyphs of a text ready.
-    fn ready(&self, fragment: &Fragment, part: &TextPart, style: &Rc<Style>) -> Ready {
+    /// Gets the glyphs of a text ready, or those of the bytes in `within`.
+    fn ready(
+        &self,
+        fragment: &Fragment,
+        part: &TextPart,
+        style: &Rc<Style>,
+        within: Option<(u32, u32)>,
+    ) -> Ready {
         let axes = fragment.axes;
         let (width, height) = (fragment.size.width.to_f32(), fragment.size.height.to_f32());
         let baseline = part.baseline.to_f32();
@@ -297,6 +337,7 @@ impl Painter<'_> {
         let mut ready = Ready {
             letters: Vec::new(),
             middles: Vec::new(),
+            from: 0.0,
             width: if axes.is_vertical { height } else { width },
             ascent: if axes.is_rising {
                 baseline
@@ -325,6 +366,9 @@ impl Painter<'_> {
             if is_space { part.stretch } else { 0.0 }
         };
         let is_wanted = |cluster: u32| cluster >= from && cluster < to;
+        let is_kept = |cluster: u32| {
+            within.is_none_or(|(start, end)| (start..end).contains(&(cluster + item.start)))
+        };
         let said = self.is_noting().then_some(text);
         let is_marked =
             |cluster: u32| text[cluster as usize..].starts_with(|c: char| takes_mark(c));
@@ -335,10 +379,12 @@ impl Painter<'_> {
             &mut at,
             said,
             is_wanted,
+            is_kept,
             more,
             is_marked,
         );
-        if part.has_hyphen {
+        let is_last = within.is_none_or(|(_, end)| end == part.end);
+        if part.has_hyphen && is_last {
             let set = self.book.set(style);
             let has = |c: char| set.first().font.glyph(c) != 0;
             let text = match style.get(Property::HYPHENATE_CHARACTER) {
@@ -358,6 +404,7 @@ impl Painter<'_> {
                 &mut at,
                 said,
                 |_| true,
+                |_| true,
                 |_| 0.0,
                 |_| false,
             );
@@ -366,7 +413,7 @@ impl Painter<'_> {
             let first = self.book.set(style).first();
             ready.line.dx -= (first.ascent - first.descent) / 2.0;
         }
-        let block = part.cut.and_then(|(_, block)| block);
+        let block = part.cut.and_then(|(_, block)| block).filter(|_| is_last);
         if let Some(block) = block.map(|id| &self.view.tree[id].style)
             && block.word(Property::VISIBILITY) == Word::VISIBLE
         {
@@ -391,6 +438,7 @@ impl Painter<'_> {
                 &mut at,
                 self.is_noting().then_some("\u{2026}"),
                 |_| true,
+                |_| true,
                 |_| 0.0,
                 |_| false,
             );
@@ -400,25 +448,50 @@ impl Painter<'_> {
         ready
     }
 
-    /// Returns the lines that go with a text, those of elements further out
-    /// first.
-    fn lines(&self, id: BoxId, is_first: bool) -> Vec<Lines> {
+    /// Returns the lines that go with the text of a spot, those of elements
+    /// further out first.
+    fn lines(&self, spot: u32, is_first: bool) -> Vec<Lines> {
         let tree = &self.view.tree;
         let mut found = Vec::new();
-        let mut at = tree[id].parent;
+        let mut holder = spot;
+        let mut at = tree[self.spot(spot).fragment.id].parent;
         while at != BoxId::VIEW {
             let own = &tree[at];
-            if let Some(style) = own.first_line.as_ref().filter(|_| is_first)
-                && !own.is_inline_box()
-            {
+            let is_inline = own.is_inline_box();
+            if is_inline {
+                let mut near = self.spot(holder).parent;
+                while self.spot(near).fragment.id != at
+                    && !matches!(self.spot(near).fragment.shape, Shape::Line(_))
+                    && near > 0
+                {
+                    near = self.spot(near).parent;
+                }
+                holder = near;
+            }
+            let mut add = |style: &Rc<Style>| {
                 let value = style.get(Property::TEXT_DECORATION_LINE);
                 if !value.is(Word::NONE) {
-                    found.push(self.lines_of(style, value));
+                    let mut made = self.lines_of(style, value);
+                    if made.is_central
+                        && let Some(node) = own.node
+                    {
+                        let position = style.get(Property::TEXT_UNDERLINE_POSITION);
+                        let is_left = position.items().iter().any(|item| item.is(Word::LEFT));
+                        let language = css::language(node);
+                        let is_eastern = ["ja", "ko"].iter().any(|own| language.starts_with(own));
+                        made.is_over |= is_eastern && !is_left;
+                    }
+                    self.fit_lines(&mut made, spot, holder, is_inline, style);
+                    found.push(made);
                 }
+            };
+            if let Some(style) = own.first_line.as_ref().filter(|_| is_first)
+                && !is_inline
+            {
+                add(style);
             }
-            let value = own.style.get(Property::TEXT_DECORATION_LINE);
-            if !value.is(Word::NONE) && !own.is(flag::ANONYMOUS) {
-                found.push(self.lines_of(&own.style, value));
+            if !own.is(flag::ANONYMOUS) {
+                add(&own.style);
             }
             let is_apart =
                 own.is(flag::FLOATS | flag::OUT) || own.is_inline_level() && !own.is_inline_box();
@@ -429,6 +502,153 @@ impl Painter<'_> {
         }
         found.reverse();
         found
+    }
+
+    /// Puts lines where the element that asks for them has them: at its base
+    /// line, and between its ends if they are moved. `holder` is its part of the
+    /// line, or something in the line if it is a block.
+    fn fit_lines(
+        &self,
+        lines: &mut Lines,
+        spot: u32,
+        holder: u32,
+        is_inline: bool,
+        style: &Rc<Style>,
+    ) {
+        let mut whole = holder;
+        if !is_inline {
+            while !matches!(self.spot(whole).fragment.shape, Shape::Line(_)) {
+                if whole == 0 {
+                    return;
+                }
+                whole = self.spot(whole).parent;
+            }
+        }
+        let (mut x, mut y) = (0.0, 0.0);
+        let mut at = spot;
+        while at != whole {
+            let own = self.spot(at);
+            (x, y) = (x + own.at.x.to_f32(), y + own.at.y.to_f32());
+            if at == 0 {
+                return;
+            }
+            at = own.parent;
+        }
+        let text = &self.spot(spot).fragment;
+        let around = &self.spot(whole).fragment;
+        let (Shape::Text(part), axes) = (&text.shape, text.axes) else {
+            return;
+        };
+        let (starts, ends, base) = match around.shape {
+            Shape::Inline(starts, ends, base) => (starts, ends, base.to_f32()),
+            Shape::Line(base) => (true, true, base.to_f32()),
+            _ => return,
+        };
+        let own = part.baseline.to_f32();
+        lines.down = if !axes.is_vertical {
+            base - (y + text.size.height.to_f32() - own)
+        } else {
+            let there = if axes.is_flipped {
+                around.size.width.to_f32() - base
+            } else {
+                base
+            };
+            if axes.is_rising {
+                there - (x + own)
+            } else {
+                x + own - there
+            }
+        };
+        if lines.down.abs() < 0.02 {
+            lines.down = 0.0;
+        }
+        let inset = style.get(Property::TEXT_DECORATION_INSET);
+        if *inset == Property::TEXT_DECORATION_INSET.initial() {
+            return;
+        }
+        let (length, before) = match (axes.is_vertical, axes.is_rising) {
+            (false, _) => (text.size.width.to_f32(), x),
+            (true, false) => (text.size.height.to_f32(), y),
+            (true, true) => {
+                let height = text.size.height.to_f32();
+                (height, around.size.height.to_f32() - y - height)
+            }
+        };
+        let (padding, border) = (&around.padding, &around.border);
+        let edge = |side: usize| (padding[side] + border[side]).to_f32();
+        let (left, right) = if is_inline {
+            let (whole, first, last) = match (axes.is_vertical, axes.is_rising) {
+                (false, _) => (around.size.width, 3, 1),
+                (true, false) => (around.size.height, 0, 2),
+                (true, true) => (around.size.height, 2, 0),
+            };
+            (edge(first), whole.to_f32() - edge(last))
+        } else {
+            self.reach_of_line(whole)
+        };
+        let all = if is_inline {
+            let parts = self.view.spots_of(around.id);
+            parts.map(|part| self.inner_length(part)).sum()
+        } else {
+            right - left
+        };
+        let share = |at: usize| {
+            let items = inset.items();
+            let own = items.get(at).or(items.first());
+            let own = own.and_then(|own| own.resolve(f64::from(all)));
+            own.map_or(lines.width, |own| own as f32)
+        };
+        let (mut first, mut last) = (share(0), share(1));
+        if self.view.tree[around.id].style.flow().is_reversed {
+            (first, last) = (last, first);
+        }
+        let is_whole = !is_inline || style.word(Property::BOX_DECORATION_BREAK) == Word::CLONE;
+        let first = if starts || is_whole { first } else { 0.0 };
+        let last = if ends || is_whole { last } else { 0.0 };
+        let from = if before <= left + 0.05 {
+            left + first
+        } else {
+            before.max(left + first)
+        };
+        let to = if before + length >= right - 0.05 {
+            right - last
+        } else {
+            (before + length).min(right - last)
+        };
+        lines.span = Some((from - before, to - before));
+    }
+
+    /// Returns how long the content of a part of an inline box is along its line.
+    fn inner_length(&self, part: u32) -> f32 {
+        let own = &self.spot(part).fragment;
+        let (size, first, last) = if own.axes.is_vertical {
+            (own.size.height, 0, 2)
+        } else {
+            (own.size.width, 3, 1)
+        };
+        let edge = |side: usize| own.padding[side] + own.border[side];
+        (size - edge(first) - edge(last)).to_f32()
+    }
+
+    /// Returns where the first text or box of a line starts and the last one
+    /// ends, along the line.
+    fn reach_of_line(&self, line: u32) -> (f32, f32) {
+        let around = &self.spot(line).fragment;
+        let axes = around.axes;
+        let (mut low, mut high) = (f32::MAX, f32::MIN);
+        for child in &around.children {
+            let (at, size) = (child.at, child.fragment.size);
+            let (from, length) = match (axes.is_vertical, axes.is_rising) {
+                (false, _) => (at.x, size.width),
+                (true, false) => (at.y, size.height),
+                (true, true) => (around.size.height - at.y - size.height, size.height),
+            };
+            if length > layout::Len::ZERO {
+                low = low.min(from.to_f32());
+                high = high.max((from + length).to_f32());
+            }
+        }
+        (low, high.max(low))
     }
 
     /// Reads the lines a style asks for.
@@ -444,12 +664,13 @@ impl Painter<'_> {
             other => other.resolve(f64::from(size)).unwrap_or(1.0) as f32,
         };
         let grows = self.scale as f32;
-        let width = (width * grows).round().max(1.0) / grows;
+        let width = (width * grows).floor().max(1.0) / grows;
         let position = style.get(Property::TEXT_UNDERLINE_POSITION).items();
         let is_at = |word: Word| position.iter().any(|item| item.is(word));
         let offset = style.get(Property::TEXT_UNDERLINE_OFFSET);
         let offset = offset.resolve(f64::from(size)).map(|own| own as f32);
-        let below = if is_at(Word::UNDER) {
+        let is_central = layout::inline::is_central(style);
+        let below = if is_at(Word::UNDER) || is_central {
             used.descent + offset.unwrap_or(0.0)
         } else if is_at(Word::FROM_FONT) {
             -used.metrics.underline_position * scale - width / 2.0 + offset.unwrap_or(0.0)
@@ -468,7 +689,30 @@ impl Painter<'_> {
             below,
             middle: used.ascent / 3.0,
             skips: style.word(Property::TEXT_DECORATION_SKIP_INK) != Word::NONE,
+            down: 0.0,
+            ascent: used.ascent.round(),
+            span: None,
+            is_central,
+            is_over: is_central && is_at(Word::RIGHT),
         }
+    }
+
+    /// Returns how far the lines of a text go beyond it, if a spot is one.
+    pub(crate) fn text_reach(&self, spot: u32) -> f32 {
+        match &self.spot(spot).fragment.shape {
+            Shape::Text(part) => self.lines_reach(&self.lines(spot, part.paragraph.is_first)),
+            _ => 0.0,
+        }
+    }
+
+    /// Returns how far lines go beyond a text.
+    fn lines_reach(&self, lines: &[Lines]) -> f32 {
+        let far = lines.iter().map(|own| {
+            let (from, to) = own.span.unwrap_or_default();
+            let away = own.down.abs() + own.width * 4.0 + own.below.abs() + own.ascent;
+            away.max(-from).max(to.abs())
+        });
+        far.fold(0.0, f32::max)
     }
 
     /// Paints glyphs.
@@ -537,11 +781,19 @@ impl Painter<'_> {
         let paint = Paint::color(color.unwrap_or(own.color));
         let line = matrix.after(&ready.line);
         let width = own.width;
+        let ascent = if own.down == 0.0 && !own.is_central {
+            ready.ascent
+        } else {
+            own.ascent
+        };
         let top = match which {
-            0 => own.below,
-            1 => -ready.ascent - width,
+            0 if own.is_over => own.down - ascent - width,
+            0 => own.down + own.below,
+            1 => own.down - ascent - width,
             _ => -own.middle - width / 2.0,
         };
+        let whole = (ready.from, ready.from + ready.width);
+        let (from, to) = own.span.unwrap_or(whole);
         let rows: &[f32] = if own.look == Word::DOUBLE {
             match which {
                 1 => &[0.0, -2.0],
@@ -552,7 +804,7 @@ impl Painter<'_> {
         };
         for row in rows {
             let top = top + row * width;
-            let rect = Rect::new(0.0, top, ready.width, width);
+            let rect = Rect::new(from, top, (to - from).max(0.0), width);
             let rect = self.snap(&rect, &line);
             match own.look {
                 Word::DOTTED | Word::DASHED | Word::WAVY => {
@@ -707,6 +959,123 @@ impl Painter<'_> {
         }
     }
 
+    /// Paints one shadow of a text with its lines. `around` is the room the text
+    /// takes.
+    fn shadow(
+        &mut self,
+        ready: &Ready,
+        lines: &[Lines],
+        style: &Rc<Style>,
+        shadow: &Shadow,
+        around: &Rect,
+        matrix: &Matrix,
+    ) {
+        let color = css::color::resolve(shadow.color, &self.around(style));
+        let color = color.map_or([0; 4], |own| own.to_rgba().0);
+        if color[3] == 0 {
+            return;
+        }
+        let moved = matrix.after(&Matrix {
+            dx: shadow.x,
+            dy: shadow.y,
+            ..Matrix::IDENTITY
+        });
+        let deviation = shadow.blur * matrix.xx.hypot(matrix.yx) / 2.0;
+        if deviation < 0.05 {
+            self.whole_text(ready, lines, &moved, color);
+            return;
+        }
+        let reach = deviation * 3.0;
+        let own = Area::around(&around.mapped(&moved).grown(reach));
+        let clip = self.clip_area();
+        let far = reach.ceil() as i32;
+        let clip = Area::new(
+            clip.left - far,
+            clip.top - far,
+            clip.right + far,
+            clip.bottom + far,
+        );
+        let own = own.shared(&clip);
+        let made = self.apart(own, |painter| {
+            let moved = Matrix {
+                dx: moved.dx - own.left as f32,
+                dy: moved.dy - own.top as f32,
+                ..moved
+            };
+            painter.whole_text(ready, lines, &moved, color);
+        });
+        if let Some((mut surface, at)) = made {
+            paint::apply_filter(&mut surface, &[Filter::Blur(deviation, deviation)]);
+            self.draw(surface, at, 1.0, Blend::Over);
+        }
+    }
+
+    /// Splits a text where highlights start and end. Returns nothing if none is
+    /// on it.
+    fn lit(&self, fragment: &Fragment, part: &TextPart, style: &Rc<Style>) -> Vec<Lit> {
+        let mut parts = Vec::new();
+        for origin in &part.paragraph.origins {
+            if origin.end <= part.start || origin.start >= part.end {
+                continue;
+            }
+            let length = origin.end - origin.start;
+            for own in self.stage.highlights(origin.node) {
+                let place = |byte: u32| {
+                    let byte = byte.saturating_sub(origin.first).min(length);
+                    (origin.start + byte).clamp(part.start, part.end)
+                };
+                let (from, to) = (place(own.from), place(own.to));
+                if from < to {
+                    parts.push((from, to, own.overlay));
+                }
+            }
+        }
+        if parts.is_empty() {
+            return Vec::new();
+        }
+        let mut edges = vec![part.start, part.end];
+        edges.extend(parts.iter().flat_map(|(from, to, _)| [*from, *to]));
+        edges.sort_unstable();
+        edges.dedup();
+        let (width, height) = (fragment.size.width.to_f32(), fragment.size.height.to_f32());
+        let axes = fragment.axes;
+        let whole = if axes.is_vertical { height } else { width };
+        let is_reversed = part.paragraph.items[part.item as usize].level % 2 == 1;
+        let pieces = edges.windows(2).map(|edge| {
+            let (from, to) = (edge[0], edge[1]);
+            let end = if to == part.end {
+                whole
+            } else {
+                part.reach(to)
+            };
+            let (mut first, mut last) = (part.reach(from), end);
+            if is_reversed {
+                (first, last) = (whole - last, whole - first);
+            }
+            let rect = match (axes.is_vertical, axes.is_rising) {
+                (false, _) => Rect::new(first, 0.0, last - first, height),
+                (true, false) => Rect::new(0.0, first, width, last - first),
+                (true, true) => Rect::new(0.0, height - last, width, last - first),
+            };
+            let mut ready = self.ready(fragment, part, style, Some((from, to)));
+            (ready.from, ready.width) = (first, last - first);
+            let on = parts.iter().filter(|own| own.0 <= from && to <= own.1);
+            let styles: Vec<Rc<Style>> = on.clone().map(|own| own.2.style.clone()).collect();
+            let lines = styles.iter().filter_map(|style| {
+                let value = style.get(Property::TEXT_DECORATION_LINE);
+                (!value.is(Word::NONE)).then(|| self.lines_of(style, value))
+            });
+            Lit {
+                rect,
+                ready,
+                color: on.filter_map(|own| own.2.letters()).last(),
+                lines_through: lines.collect(),
+                styles,
+            }
+        });
+        pieces.collect()
+    }
+
     /// Paints a text.
     pub(crate) fn text(&mut self, spot: u32) {
         let Some(matrix) = self.matrix(spot) else {
@@ -718,59 +1087,43 @@ impl Painter<'_> {
         };
         let (width, height) = (fragment.size.width.to_f32(), fragment.size.height.to_f32());
         let style = self.style(spot);
-        let far = style.font_size() as f32;
+        let lines = self.lines(spot, part.paragraph.is_first);
+        let far = (style.font_size() as f32).max(self.lines_reach(&lines));
         let around = Rect::new(0.0, 0.0, width, height).grown(far);
         let value = style.get(Property::TEXT_SHADOW);
         let area = Area::around(&around.mapped(&matrix));
         if value.is(Word::NONE) && area.shared(&self.clip_area()).is_empty() {
             return;
         }
-        let ready = self.ready(fragment, part, style);
-        let lines = self.lines(fragment.id, part.paragraph.is_first);
-        let grows = matrix.xx.hypot(matrix.yx);
+        let ready = self.ready(fragment, part, style, None);
+        let lit = self.lit(fragment, part, style);
+        for own in &lit {
+            for style in &own.styles {
+                let paint = Paint::color(style.rgba(Property::BACKGROUND_COLOR).0);
+                let rect = self.snap(&own.rect, &matrix);
+                self.fill_rect(&rect, &matrix, &paint);
+            }
+        }
         for shadow in shadows(value).rev() {
-            let color = css::color::resolve(shadow.color, &self.around(style));
-            let color = color.map_or([0; 4], |own| own.to_rgba().0);
-            if color[3] == 0 {
-                continue;
-            }
-            let moved = matrix.after(&Matrix {
-                dx: shadow.x,
-                dy: shadow.y,
-                ..Matrix::IDENTITY
-            });
-            let deviation = shadow.blur * grows / 2.0;
-            if deviation < 0.05 {
-                self.whole_text(&ready, &lines, &moved, color);
-                continue;
-            }
-            let reach = deviation * 3.0;
-            let own = Area::around(&around.mapped(&moved).grown(reach));
-            let clip = self.clip_area();
-            let far = reach.ceil() as i32;
-            let clip = Area::new(
-                clip.left - far,
-                clip.top - far,
-                clip.right + far,
-                clip.bottom + far,
-            );
-            let own = own.shared(&clip);
-            let made = self.apart(own, |painter| {
-                let moved = Matrix {
-                    dx: moved.dx - own.left as f32,
-                    dy: moved.dy - own.top as f32,
-                    ..moved
-                };
-                painter.whole_text(&ready, &lines, &moved, color);
-            });
-            if let Some((mut surface, at)) = made {
-                paint::apply_filter(&mut surface, &[Filter::Blur(deviation, deviation)]);
-                self.draw(surface, at, 1.0, Blend::Over);
+            self.shadow(&ready, &lines, style, &shadow, &around, &matrix);
+        }
+        for own in &lit {
+            for (style, shadow) in own.styles.iter().flat_map(|style| {
+                let all = shadows(style.get(Property::TEXT_SHADOW)).rev();
+                all.map(move |shadow| (style, shadow))
+            }) {
+                self.shadow(&own.ready, &[], style, &shadow, &around, &matrix);
             }
         }
         for which in [0, 1] {
             for own in &lines {
                 self.text_line(&ready, own, which, &matrix, None);
+            }
+        }
+        for own in &lit {
+            for which in [0, 1] {
+                let over = own.lines_through.iter();
+                over.for_each(|line| self.text_line(&own.ready, line, which, &matrix, None));
             }
         }
         let color = style.rgba(Property::WEBKIT_TEXT_FILL_COLOR).0;
@@ -783,8 +1136,14 @@ impl Painter<'_> {
         if has_edge && is_edge_first {
             self.edges(&ready, &matrix, edge, &Paint::color(edge_color));
         }
-        if color[3] > 0 {
+        if lit.is_empty() && color[3] > 0 {
             self.letters(&ready, &matrix, &Paint::color(color));
+        }
+        for own in &lit {
+            let color = own.color.unwrap_or(color);
+            if color[3] > 0 {
+                self.letters(&own.ready, &matrix, &Paint::color(color));
+            }
         }
         if has_edge && !is_edge_first {
             self.edges(&ready, &matrix, edge, &Paint::color(edge_color));
@@ -795,6 +1154,10 @@ impl Painter<'_> {
         self.marks(&ready, style, fragment.axes.is_vertical, &matrix, None);
         for own in &lines {
             self.text_line(&ready, own, 2, &matrix, None);
+        }
+        for own in &lit {
+            let over = own.lines_through.iter();
+            over.for_each(|line| self.text_line(&own.ready, line, 2, &matrix, None));
         }
     }
 
@@ -811,8 +1174,8 @@ impl Painter<'_> {
         let Some(matrix) = self.matrix(spot) else {
             return;
         };
-        let ready = self.ready(fragment, part, style);
-        let lines = self.lines(fragment.id, part.paragraph.is_first);
+        let ready = self.ready(fragment, part, style, None);
+        let lines = self.lines(spot, part.paragraph.is_first);
         self.whole_text(&ready, &lines, &matrix, [0, 0, 0, 255]);
         let black = Some([0, 0, 0, 255]);
         self.marks(&ready, style, fragment.axes.is_vertical, &matrix, black);

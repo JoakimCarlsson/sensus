@@ -959,7 +959,10 @@ impl Color {
         match self {
             Color::Exact(color) | Color::Legacy(color) => Some(*color),
             Color::System(place) => {
-                let (_, light, dark) = SYSTEM[*place];
+                let (name, light, dark) = SYSTEM[*place];
+                if name == "highlight" {
+                    return Some(Rgba([0, 65, 198, 204]).into());
+                }
                 Some(Rgba::opaque(if around.is_dark { dark } else { light }).into())
             }
             Color::LightDark(light, dark) => {

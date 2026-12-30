@@ -10,7 +10,6 @@ use crate::bind::{Class, both, call};
 use crate::clone::{Message, Reach};
 use crate::idl::Interface;
 use crate::object::data;
-use crate::shared::lock;
 use crate::web::Web;
 use gc::{Marker, Trace};
 use js::object::Obj;
@@ -116,7 +115,7 @@ pub fn delete(object: Obj) {
 /// Reads the state of a store and its indexes again after a change was undone.
 pub fn refresh(base: &Shared, object: Obj) {
     let own = store(&object);
-    let base = lock(base);
+    let base = base.lock();
     let found = base.store(own.id);
     own.is_gone.set(found.is_none());
     *own.names.borrow_mut() = found.map_or_else(Vec::new, |found| found.index_names());
@@ -241,7 +240,7 @@ fn put(web: &Web, this: Obj, args: &[Value], may_replace: bool) -> Result {
             }
         }
     }
-    let indexes = indexes_of(&lock(base_of(&change)), own.id);
+    let indexes = indexes_of(&base_of(&change).lock(), own.id);
     let keys = match inside {
         Some(_) => Vec::new(),
         None => index_keys(web, value, &indexes)?,
@@ -410,7 +409,7 @@ pub fn step(web: &Web, base: &Shared, object: Obj) -> Result {
     let target = own.target.take();
     let mut at = own.at.borrow().clone();
     let value = {
-        let base = lock(base);
+        let base = base.lock();
         for _ in 0..own.steps.get() {
             at = base.step(
                 place,
@@ -578,7 +577,7 @@ fn update(web: &Web, this: Obj, args: &[Value]) -> Result {
             return Err(bad_key(web, message));
         }
     }
-    let indexes = indexes_of(&lock(base_of(&change)), around.id);
+    let indexes = indexes_of(&base_of(&change).lock(), around.id);
     let work = Work::Put {
         store: around.id,
         value: packed,
@@ -630,7 +629,7 @@ fn index_object(web: &Web, this: Obj, id: u32) -> Option<Obj> {
         return Some(object);
     }
     let made = {
-        let base = lock(base_of(&own.transaction));
+        let base = base_of(&own.transaction).lock();
         let found = base.store(own.id)?.index(id)?;
         IndexData {
             store: this,
@@ -662,7 +661,7 @@ fn create_index(web: &Web, this: Obj, args: &[Value]) -> Result {
         return Err(web.fail_dom("InvalidAccessError", message));
     }
     let id = {
-        let mut base = lock(base_of(&change));
+        let mut base = base_of(&change).lock();
         let id = base.add_index(transaction(&change).id, own.id, (name, path), how);
         let store = base.store(own.id);
         *own.names.borrow_mut() = store.map_or_else(Vec::new, |store| store.index_names());
@@ -689,7 +688,9 @@ fn delete_index(web: &Web, this: Obj, args: &[Value]) -> Result {
     let own = store(&this);
     let change = changing(web, own)?;
     let id = find_index(web, own, args[0])?;
-    lock(base_of(&change)).drop_index(transaction(&change).id, own.id, id);
+    base_of(&change)
+        .lock()
+        .drop_index(transaction(&change).id, own.id, id);
     own.names.borrow_mut().retain(|(_, known)| *known != id);
     if let Some((_, one)) = own.indexes.borrow().iter().find(|(known, _)| *known == id) {
         index(one).is_gone.set(true);
@@ -725,7 +726,9 @@ fn rename_store(web: &Web, this: Obj, args: &[Value]) -> Result {
     if names.borrow().iter().any(|(known, _)| *known == name) {
         return Err(taken(web));
     }
-    lock(base_of(&change)).name_store(transaction(&change).id, own.id, name.clone());
+    base_of(&change)
+        .lock()
+        .name_store(transaction(&change).id, own.id, name.clone());
     *own.name.borrow_mut() = name;
     refresh_names(owner);
     Ok(Value::UNDEFINED)
@@ -752,7 +755,9 @@ fn rename_index(web: &Web, this: Obj, args: &[Value]) -> Result {
         return Err(taken(web));
     }
     let id = transaction(&change).id;
-    lock(base_of(&change)).name_index(id, around.id, own.id, name.clone());
+    base_of(&change)
+        .lock()
+        .name_index(id, around.id, own.id, name.clone());
     let mut names = around.names.borrow_mut();
     names.retain(|(_, known)| *known != own.id);
     names.push((name.clone(), own.id));

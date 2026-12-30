@@ -7,8 +7,9 @@ use crate::event::{self, Target, flag};
 use crate::fetching::{Credentials, Response};
 use crate::idl::Interface;
 use crate::object::data;
+use crate::sanitizer::{Asked, Wish};
 use crate::web::Web;
-use dom::{Atom, NodeRef, name};
+use dom::{Atom, Mode, NodeRef, name};
 use gc::{Marker, Trace};
 use js::object::Obj;
 use js::value::{Result, Value};
@@ -162,6 +163,17 @@ unsafe impl Trace for PolicyData {
     }
 }
 
+/// The name of the method of a policy that makes options for the parser, and of
+/// its function for that.
+const PARSER_OPTIONS: &str = "createParserOptions";
+
+/// The data of `TrustedHTMLParserOptions`.
+struct WishData(Wish);
+
+unsafe impl Trace for WishData {
+    fn trace(&self, _: &mut Marker) {}
+}
+
 /// Returns the text of a value that is a `TrustedScript`.
 pub(crate) fn script_of(value: Value) -> Option<Value> {
     let (trust, text) = trusted(value)?;
@@ -230,17 +242,19 @@ fn attribute_sink(
     Some((trust, sink.to_owned()))
 }
 
+/// The interfaces of elements with attributes for event handlers.
+const OWNERS: [&str; 6] = [
+    "HTMLElement",
+    "HTMLBodyElement",
+    "HTMLMediaElement",
+    "SVGElement",
+    "SVGAnimationElement",
+    "MathMLElement",
+];
+
 /// Reports whether an attribute holds the program of an event handler on some
 /// element.
 fn is_handler(name: &str) -> bool {
-    const OWNERS: [&str; 6] = [
-        "HTMLElement",
-        "HTMLBodyElement",
-        "HTMLMediaElement",
-        "SVGElement",
-        "SVGAnimationElement",
-        "MathMLElement",
-    ];
     name.starts_with("on")
         && OWNERS.iter().any(|owner| {
             let mut next = Interface::find(owner.as_bytes());
@@ -252,6 +266,22 @@ fn is_handler(name: &str) -> bool {
             }
             false
         })
+}
+
+/// Returns the names of all attributes that hold programs of event handlers.
+pub(crate) fn handlers() -> Vec<Atom> {
+    let mut found: Vec<Atom> = Vec::new();
+    for owner in OWNERS {
+        let mut next = Interface::find(owner.as_bytes());
+        while let Some(interface) = next {
+            let names = interface.members().map(|member| member.name());
+            found.extend(names.filter(|name| name.starts_with("on")).map(Atom::new));
+            next = interface.parent();
+        }
+    }
+    found.sort_by_key(|name| name.as_str());
+    found.dedup();
+    found
 }
 
 impl Web {
@@ -331,6 +361,117 @@ impl Web {
             return Err(self.fail(ErrorKind::Type, &message));
         }
         Ok(text)
+    }
+
+    /// Returns what the options of a method ask of the parser that puts
+    /// something into a page without cleaning it, and whether a policy agreed
+    /// to that, so that nothing else has to be trusted. `runs` says whether
+    /// scripts run anyway, and `is_stream` whether the markup comes later, so
+    /// that a policy always has to agree.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a policy has to agree and does not.
+    pub fn compliant_wish(
+        &self,
+        options: Value,
+        sink: &str,
+        (runs, is_stream): (bool, bool),
+    ) -> Result<(Asked, bool)> {
+        let given = options.as_object();
+        if let Some(wish) = given.as_ref().and_then(data::<WishData>) {
+            return Ok((Asked::Wish(wish.0.clone()), true));
+        }
+        let asked = Asked::Options(options, Some(runs));
+        if !self.requires_trust() {
+            return Ok((asked, false));
+        }
+        let policy = self.scope().trusted.default.get();
+        let own = policy.as_ref().and_then(data::<PolicyData>);
+        let function = own.map(|own| self.field(own.options, PARSER_OPTIONS));
+        let function = function.filter(|function| !function.is_undefined());
+        if let Some(function) = function {
+            let copy = self.copy_wish(options, runs)?;
+            let kind = self.text("TrustedHTMLParserOptions");
+            let list = [copy, kind, self.text(sink)];
+            if let Some(wish) = self.ask_for_wish(function, &list)? {
+                return Ok((Asked::Wish(wish), true));
+            }
+        } else if !is_stream && !self.needs_vetting(options) {
+            return Ok((asked, false));
+        }
+        if self.sink_violated(sink, "") {
+            let message = "This document requires 'TrustedHTMLParserOptions'.";
+            return Err(self.fail(ErrorKind::Type, message));
+        }
+        Ok((asked, false))
+    }
+
+    /// Calls the function of a policy that decides what the parser is asked.
+    /// Returns nothing if the function does not.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the function does or returns something else than options.
+    fn ask_for_wish(&self, function: Value, args: &[Value]) -> Result<Option<Wish>> {
+        let made = self.call(function, Value::UNDEFINED, args)?;
+        if made.is_nullish() {
+            return Ok(None);
+        }
+        let interface = Interface::named("TrustedTypePolicy");
+        let options = self.options_of(interface, PARSER_OPTIONS, made)?;
+        self.read_wish(options, false).map(Some)
+    }
+
+    /// Returns the markup that may go into a node and what is asked of its
+    /// parser, given the options of the method. `runs` says whether scripts run
+    /// anyway.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a trusted value is required and there is none.
+    pub fn compliant_markup(
+        &self,
+        node: NodeRef,
+        markup: Value,
+        options: Value,
+        sink: &str,
+        runs: bool,
+    ) -> Result<(String, Asked)> {
+        self.in_realm(self.realm_for(node), || {
+            let (asked, is_vetted) = self.compliant_wish(options, sink, (runs, false))?;
+            let text = match (is_vetted, trusted(markup)) {
+                (false, _) => self.compliant(markup, Trust::Html, sink)?,
+                (true, Some((_, text))) => text,
+                (true, None) => markup,
+            };
+            Ok((self.to_str(text)?.to_string(), asked))
+        })
+    }
+
+    /// Does what [`Web::compliant_markup`] does for the old ways to put markup
+    /// into a page, which have no options and read XML in XML documents.
+    ///
+    /// # Errors
+    ///
+    /// Fails when [`Web::compliant_markup`] does.
+    pub fn compliant_old_markup(
+        &self,
+        node: NodeRef,
+        markup: Value,
+        sink: &str,
+        runs: bool,
+    ) -> Result<(String, Wish)> {
+        let owner = node.owner();
+        let is_xml = owner
+            .as_document()
+            .is_some_and(|document| document.mode.get() == Mode::Xml);
+        if is_xml {
+            let text = self.compliant_for(node, markup, Trust::Html, sink)?;
+            return Ok((text, Wish { runs, filter: None }));
+        }
+        let (text, asked) = self.compliant_markup(node, markup, Value::UNDEFINED, sink, runs)?;
+        Ok((text, asked.settle(self)?))
     }
 
     /// Returns the program a `javascript:` address of a navigation may run,
@@ -757,6 +898,7 @@ pub const CLASSES: &[Class] = &[
         })],
     ),
     ("SVGScriptElement", &[]),
+    ("TrustedHTMLParserOptions", &[]),
     (
         "TrustedTypePolicyFactory",
         &[
@@ -791,6 +933,22 @@ pub const CLASSES: &[Class] = &[
             }),
             call("createScriptURL", |web, this, args| {
                 create(web, this, args, Trust::ScriptUrl)
+            }),
+            call(PARSER_OPTIONS, |web, this, args| {
+                let own = data::<PolicyData>(&this).expect("the interface was checked");
+                let function = web.field(own.options, PARSER_OPTIONS);
+                if function.is_undefined() {
+                    let message = format!("Policy {} makes no options for the parser.", own.name);
+                    return Err(web.fail(ErrorKind::Type, &message));
+                }
+                let mut list = args.to_vec();
+                list[0] = web.copy_wish(args[0], false)?;
+                let Some(wish) = web.ask_for_wish(function, &list)? else {
+                    let message = "The policy did not return options for the parser.";
+                    return Err(web.fail(ErrorKind::Type, message));
+                };
+                let interface = Interface::named("TrustedHTMLParserOptions");
+                Ok(web.new_platform(interface, WishData(wish)).into())
             }),
         ],
     ),

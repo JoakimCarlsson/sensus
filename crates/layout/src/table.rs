@@ -3,6 +3,7 @@
 use crate::engine::{Builder, Engine, Frame, Pages, Range, Space, length, size_names};
 use crate::fragment::{Extra, Fragment, Lattice, Stroke};
 use crate::geometry::{Axes, Bounds, Edges, Len, Logical};
+use crate::paging::{Band, Piece};
 use crate::tree::{BoxId, Kind, Section, flag};
 use css::value::Value;
 use css::{Property, Word};
@@ -57,6 +58,22 @@ pub struct Plan {
     border: Edges,
     /// The halves that are in cells.
     cell_borders: Vec<Edges>,
+}
+
+/// How the rows of a table are cut into columns or pages.
+struct Paged {
+    /// The header if it is shown in each.
+    header: Option<BoxId>,
+    /// How many rows that header has.
+    head: usize,
+    /// Where they end, for those rows.
+    pages: Pages,
+    /// Where they end for the others, which leave room for the header.
+    body: Pages,
+    /// How much higher the rows are together.
+    added: Len,
+    /// Where the header is shown again.
+    repeats: Vec<Len>,
 }
 
 /// What a column asks for.
@@ -775,22 +792,28 @@ impl Engine<'_> {
         let (mut top, mut bottom) = (Vec::new(), Vec::new());
         let (mut above, mut below) = (Len::ZERO, Len::ZERO);
         for caption in self.captions(id) {
-            let own = self.space_in(caption, axes, Logical::new(Some(inline), None));
-            let margins = self.plain_margins(caption, axes, own.base);
-            let mut own = own;
-            own.is_tight = false;
-            let fragment = self.layout(caption, &own);
-            let height = fragment.logical(axes).block + margins.block();
             let is_below = matches!(
                 self.style(caption).word(Property::CAPTION_SIDE),
                 Word::BOTTOM | Word::BLOCK_END
             );
+            let own = self.space_in(caption, axes, Logical::new(Some(inline), None));
+            let margins = self.plain_margins(caption, axes, own.base);
+            let mut own = own;
+            own.is_tight = false;
+            let mut fragment = self.layout(caption, &own);
+            if let Some(pages) = space.pages.filter(|_| !is_below) {
+                own.pages = self.pages_of(caption, axes, pages, above + margins.start);
+                fragment = self.layout(caption, &own);
+            }
+            let height = fragment.logical(axes).block + margins.block();
+
             let (list, sum) = if is_below {
                 (&mut bottom, &mut below)
             } else {
                 (&mut top, &mut above)
             };
-            list.push((Logical::new(margins.left, *sum + margins.start), fragment));
+            let at = Logical::new(margins.left, *sum + margins.start);
+            list.push((at, fragment, caption, own));
             *sum += height;
         }
         let mut own_space = *space;
@@ -801,7 +824,7 @@ impl Engine<'_> {
         let known = self
             .known_block(id, &own_space, &frame)
             .filter(|_| !is_open);
-        let rows = self.row_heights(id, &plan, axes, &width_of, known, &frame, gap.block);
+        let mut rows = self.row_heights(id, &plan, axes, &width_of, known, &frame, gap.block);
         let start = above + frame.start();
         let mut tops = Vec::with_capacity(rows.len());
         let mut at = gap.block;
@@ -809,14 +832,16 @@ impl Engine<'_> {
             tops.push(at);
             at += *height + gap.block;
         }
-        let (header, added, repeats) = match space.pages {
-            Some(mut pages) => {
-                pages.at += start;
-                self.paged_rows(&plan, pages, &rows, &mut tops)
-            }
-            None => (None, Len::ZERO, Vec::new()),
-        };
-        let content = rows.iter().map(|row| row.0).sum::<Len>() + added;
+        let natural = rows.iter().map(|row| row.0).sum::<Len>();
+        let paged = space.pages.map(|pages| {
+            let space_of = |cell: &Cell, height: Len| {
+                self.cell_space(cell, axes, width_of(cell), Some(height))
+            };
+            let pages = pages.from(start);
+            self.page_table(&plan, pages, axes, &mut rows, &mut tops, &space_of)
+        });
+        let added = paged.as_ref().map_or(Len::ZERO, |paged| paged.added);
+        let content = natural + added;
         let count = rows.len() as i32;
         let down = if count > 0 {
             Len(gap.block.0 * (count + 1))
@@ -829,7 +854,7 @@ impl Engine<'_> {
         let block = block.max(least);
         let is_definite = known.is_some();
         let mut builder = Builder::new(id, axes, frame);
-        for (at, fragment) in top {
+        for (at, fragment, ..) in top {
             builder.add(at, fragment);
         }
         let left = frame.left();
@@ -852,6 +877,18 @@ impl Engine<'_> {
             let at = Logical::new(left + from, start + first);
             builder.add(at, Rc::new(fragment));
         });
+        let inside = |down: Len, row: usize| {
+            let mut own = *space;
+            own.pages = paged.as_ref().map(|paged| {
+                let pages = if row < paged.head {
+                    paged.pages
+                } else {
+                    paged.body
+                };
+                pages.from(down)
+            });
+            own
+        };
         let across = (inner - gap.inline - gap.inline).or_zero();
         let mut next = 0;
         for (part, range) in &plan.parts {
@@ -874,6 +911,9 @@ impl Engine<'_> {
                         || self.asked_height(cell.id, axes, None).is_some()
                         || self.asked_height(plan.rows[row].id, axes, None).is_some();
                     room.baseline = line;
+                    room.pages = inside(tops[row], row)
+                        .pages
+                        .filter(|_| !self.is_unbroken(cell.id, axes));
                     let fragment = self.layout(cell.id, &room);
                     let from = place(lefts[cell.column], width) - gap.inline;
                     own.add(Logical::new(from, Len::ZERO), fragment);
@@ -883,28 +923,38 @@ impl Engine<'_> {
                         own.add_out(*child, Logical::default(), Logical::default());
                     }
                 }
-                let fragment = self.finish(own, Logical::new(across, height), space);
+                let space = inside(tops[row], row);
+                let fragment = self.finish(own, Logical::new(across, height), &space);
                 let at = Logical::new(Len::ZERO, tops[row] - first);
                 section.add_with_baseline(at, Rc::new(fragment));
                 high = at.block + height;
             }
             let line = section.baseline.is_some();
-            let fragment = Rc::new(self.finish(section, Logical::new(across, high), space));
+            let space = inside(first, range.start);
+            let fragment = Rc::new(self.finish(section, Logical::new(across, high), &space));
             let at = Logical::new(left + gap.inline, start + first);
             if line {
                 builder.add_with_baseline(at, fragment.clone());
             } else {
                 builder.add(at, fragment.clone());
             }
-            if header == Some(*part) {
-                for top in &repeats {
+            if paged.as_ref().is_some_and(|own| own.header == Some(*part)) {
+                let mut again = (*fragment).clone();
+                again.outs.clear();
+                let again = Rc::new(again);
+                for top in paged.iter().flat_map(|own| &own.repeats) {
                     let at = Logical::new(left + gap.inline, start + *top);
-                    builder.add(at, fragment.clone());
+                    builder.add(at, again.clone());
                 }
             }
         }
-        for (at, fragment) in bottom {
+        for (at, mut fragment, caption, own) in bottom {
             let at = Logical::new(at.inline, at.block + above + block);
+            if let Some(pages) = space.pages {
+                let mut own = own;
+                own.pages = self.pages_of(caption, axes, pages, at.block);
+                fragment = self.layout(caption, &own);
+            }
             builder.add(at, fragment);
         }
         for child in &self.tree[id].children {
@@ -938,53 +988,98 @@ impl Engine<'_> {
         self.finish(builder, size, space)
     }
 
-    /// Moves rows that would be cut by the end of a page to the next one, where
-    /// the header of the table is shown again. `pages` tells where the rows
-    /// start, and `tops` where each of them does. Returns the box of the
-    /// header, how much higher the rows became, and where the header is
-    /// repeated.
-    fn paged_rows(
+    /// Moves rows that would be cut by the end of a column or page to the next
+    /// one, where the header of the table is shown again, and makes them higher
+    /// where their cells become that. `pages` tells where the rows start, `tops`
+    /// where each of them does, and `space_of` the room of a cell of a height.
+    fn page_table(
         &self,
         plan: &Plan,
         pages: Pages,
-        rows: &[(Len, Option<Len>)],
+        axes: Axes,
+        rows: &mut [(Len, Option<Len>)],
         tops: &mut [Len],
-    ) -> (Option<BoxId>, Len, Vec<Len>) {
-        let height = pages.height.0.max(1);
+        space_of: &dyn Fn(&Cell, Len) -> Space,
+    ) -> Paged {
         let header = plan.parts.iter().find(|(part, _)| {
             self.style(*part).word(Property::DISPLAY) == Word::TABLE_HEADER_GROUP
         });
         let range = header.map_or(0..0, |(_, range)| range.clone());
         let head: Len = rows[range.clone()].iter().map(|row| row.0).sum();
-        let is_repeated = head > Len::ZERO && head.0 <= height / 4;
-        let mut added = Len::ZERO;
-        let mut repeats = Vec::new();
-        for row in 0..rows.len() {
-            let top = tops[row] + added;
-            let into = Len((pages.at + top).0.rem_euclid(height));
-            let breaks = |property: Property| {
-                matches!(
-                    self.style(plan.rows[row].id).word(property),
-                    Word::PAGE | Word::ALWAYS | Word::LEFT | Word::RIGHT
-                )
-            };
-            let is_forced = breaks(Property::BREAK_BEFORE);
-            let shown = if is_repeated && row >= range.end {
-                head
-            } else {
-                Len::ZERO
-            };
-            let is_cut = into + rows[row].0 > pages.height && rows[row].0 + shown <= pages.height;
-            if into > Len::ZERO && !range.contains(&row) && (is_forced || is_cut) {
-                added += pages.height - into;
-                if shown > Len::ZERO {
-                    repeats.push(top + pages.height - into);
-                    added += shown;
-                }
+        let is_repeated = head > Len::ZERO
+            && head.0 <= pages.height_at(Len::ZERO).0 / 4
+            && range.end < rows.len();
+        let body = Pages {
+            before: pages.before + if is_repeated { head } else { Len::ZERO },
+            ..pages
+        };
+        let mut paged = Paged {
+            header: header.map(|(part, _)| *part).filter(|_| is_repeated),
+            head: if is_repeated { range.end } else { 0 },
+            pages,
+            body,
+            added: Len::ZERO,
+            repeats: Vec::new(),
+        };
+        for (span, pages) in [(0..paged.head, pages), (paged.head..rows.len(), body)] {
+            if span.is_empty() {
+                continue;
             }
-            tops[row] += added;
+            let bands: Vec<Band> = span
+                .clone()
+                .map(|row| {
+                    let own = &plan.rows[row];
+                    let (part, inner) = &plan.parts[own.part];
+                    Band {
+                        start: tops[row] + paged.added,
+                        size: rows[row].0,
+                        asks: Some((
+                            if inner.start == row { *part } else { own.id },
+                            if inner.end == row + 1 { *part } else { own.id },
+                        )),
+                        is_joined: row > inner.start && self.avoids_break(*part),
+                        ..Band::default()
+                    }
+                })
+                .collect();
+            let cells = plan.cells.iter().filter(|cell| span.contains(&cell.row));
+            let pieces: Vec<Piece> = cells
+                .map(|cell| {
+                    let last = (cell.row + cell.rows - 1).max(cell.row);
+                    let height = tops[last] + rows[last].0 - tops[cell.row];
+                    let own = &plan.rows[cell.row];
+                    Piece {
+                        id: cell.id,
+                        first: cell.row - span.start,
+                        last: last - span.start,
+                        top: tops[cell.row] + paged.added,
+                        height,
+                        grows: true,
+                        is_whole: self.avoids_break(own.id)
+                            || self.avoids_break(plan.parts[own.part].0),
+                        space: space_of(cell, height),
+                    }
+                })
+                .collect();
+            let moved = self.page_rows(pages, axes, &bands, &pieces);
+            for (at, row) in span.enumerate() {
+                tops[row] += paged.added + moved.rows[at];
+                rows[row].0 += moved.grown[at];
+            }
+            paged.added += moved.all;
         }
-        (header.map(|(part, _)| *part), added, repeats)
+        if let Some((top, row)) = tops.last().zip(rows.last()).filter(|_| is_repeated) {
+            let end = *top + row.0;
+            let mut at = tops[0] + head;
+            loop {
+                at += pages.height - pages.into(at);
+                if at >= end {
+                    break;
+                }
+                paged.repeats.push(at + pages.before);
+            }
+        }
+        paged
     }
 
     /// Calls a function for the boxes of columns and groups of them, with where

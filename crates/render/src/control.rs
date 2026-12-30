@@ -2,11 +2,12 @@
 
 use crate::painter::Painter;
 use css::{Property, Value, Word};
+use layout::Corners;
 use layout::fragment::{Extra, Shape};
-use layout::shape;
 use layout::tree::{Control, Kind, flag};
-use paint::{Blend, Cap, Join, Smoothing, Stroke, Tile};
+use paint::{Blend, Cap, Extend, Gradient, Join, Smoothing, Stroke, Tile};
 use paint::{Matrix, Outline, Paint, Point, Projection, Rect, Rule, Segment, Source};
+use std::sync::Arc;
 
 /// The color of controls that are on.
 const ACCENT: [u8; 4] = [0, 117, 255, 255];
@@ -138,12 +139,12 @@ impl Painter<'_> {
             border.border.bottom() - content.bottom(),
             content.x - border.border.x,
         ];
-        let corners = shape::inner_radii(&border.corners, sides);
+        let corners = border.corners.inside(sides);
         let mut outline = Outline::default();
-        if corners == shape::Corners::default() {
+        if corners.is_square() {
             return self.fill_rect(&seen, &matrix, &paint);
         }
-        shape::add(&mut outline, &content, &corners);
+        corners.add(&mut outline, &content);
         self.within(&outline, &matrix, Rule::NonZero, |painter| {
             painter.fill_rect(&seen, &matrix, &paint);
         });
@@ -152,8 +153,8 @@ impl Painter<'_> {
     /// Fills a rectangle with round corners.
     fn round(&mut self, rect: &Rect, radius: f32, matrix: &Matrix, color: [u8; 4]) {
         let mut outline = Outline::default();
-        let corners = paint::round_corners(rect, [(radius, radius); 4]);
-        shape::add(&mut outline, rect, &corners);
+        let corners = Corners::round(rect, [(radius, radius); 4]);
+        corners.add(&mut outline, rect);
         self.fill(&outline, matrix, Rule::NonZero, &Paint::color(color));
     }
 
@@ -184,9 +185,8 @@ impl Painter<'_> {
             return;
         };
         let style = self.style(spot);
-        if style.word(Property::APPEARANCE) == Word::NONE {
-            return;
-        }
+        let is_bare = style.word(Property::APPEARANCE) == Word::NONE;
+        let is_plain = is_bare || style.is_dressed;
         let boxes = self.boxes(spot, &matrix);
         let accent = match style.get(Property::ACCENT_COLOR).word() {
             Some(Word::AUTO) => ACCENT,
@@ -195,6 +195,14 @@ impl Painter<'_> {
         let white = [255; 4];
         let content = boxes.content;
         let middle = content.y + content.height / 2.0;
+        if is_bare
+            && !matches!(
+                control,
+                Control::Color(_) | Control::Progress(_) | Control::Meter(..)
+            )
+        {
+            return;
+        }
         match control {
             Control::Check(state) => {
                 let size = content.width.min(content.height);
@@ -241,6 +249,25 @@ impl Painter<'_> {
                 self.fill_rect(&own.grown(1.0), &matrix, &Paint::color(EDGE));
                 self.fill_rect(&own, &matrix, &Paint::color(*color));
             }
+            Control::Progress(share) if is_plain => {
+                self.fill_rect(&content, &matrix, &Paint::color([128, 128, 128, 255]));
+                let width = content.width * share.unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+                let filled = Rect::new(content.x, content.y, width, content.height);
+                self.fill_rect(&filled, &matrix, &Paint::color([0, 128, 0, 255]));
+            }
+            Control::Meter(share, distance) if is_plain => {
+                let high = content.height / 2.0;
+                let bar = Rect::new(content.x, content.y + high / 2.0, content.width, high);
+                self.shaded(&bar, &matrix, [0xdd_dddd, 0xee_eeee, 0xcc_cccc]);
+                let colors = match distance {
+                    0 => [0xaa_dd77, 0xcc_eeaa, 0x77_aa33],
+                    1 => [0xff_ee77, 0xff_ffcc, 0xdd_bb33],
+                    _ => [0xff_7777, 0xff_cccc, 0xdd_4444],
+                };
+                let width = bar.width * share.clamp(0.0, 1.0) as f32;
+                let filled = Rect::new(bar.x, bar.y, width, bar.height);
+                self.shaded(&filled, &matrix, colors);
+            }
             Control::Progress(share) => {
                 self.bar(&content, share.unwrap_or(0.0), accent, &matrix);
             }
@@ -267,6 +294,33 @@ impl Painter<'_> {
         }
     }
 
+    /// Fills a rectangle with a shine from top to bottom: a color at its edges,
+    /// one near the top and one in the middle.
+    fn shaded(&mut self, rect: &Rect, matrix: &Matrix, colors: [u32; 3]) {
+        let [edge, light, dark] = colors.map(|color| {
+            let part = |shift: u32| (color >> shift & 255) as f32 / 255.0;
+            [part(16), part(8), part(0), 1.0]
+        });
+        let gradient = Gradient {
+            shape: paint::Shape::Line(
+                Point::new(rect.x, rect.y),
+                Point::new(rect.x, rect.bottom()),
+            ),
+            stops: vec![
+                (0.0, edge),
+                (0.2, light),
+                (0.45, dark),
+                (0.55, dark),
+                (1.0, edge),
+            ],
+            is_premultiplied: true,
+            extend: Extend::Pad,
+            matrix: *matrix,
+        };
+        let paint = Paint::new(Source::Gradient(Arc::new(gradient)));
+        self.fill_rect(rect, matrix, &paint);
+    }
+
     /// Paints a bar that is filled by a share.
     fn bar(&mut self, content: &Rect, share: f64, color: [u8; 4], matrix: &Matrix) {
         let high = content.height * 0.5;
@@ -278,8 +332,8 @@ impl Painter<'_> {
             return;
         }
         let mut outline = Outline::default();
-        let corners = paint::round_corners(&track, [(high / 2.0, high / 2.0); 4]);
-        shape::add(&mut outline, &track, &corners);
+        let corners = Corners::round(&track, [(high / 2.0, high / 2.0); 4]);
+        corners.add(&mut outline, &track);
         self.within(&outline, matrix, Rule::NonZero, |painter| {
             let filled = Rect::new(track.x, track.y, track.width * share, track.height);
             painter.fill_rect(&filled, matrix, &Paint::color(color));

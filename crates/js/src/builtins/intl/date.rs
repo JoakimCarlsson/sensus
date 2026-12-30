@@ -6,6 +6,7 @@ use crate::object::Obj;
 use crate::value::{Result, Value};
 use crate::vm::{Args, ErrorKind, Proto, Vm};
 use ::locale::dates::{Cycle, DateFormatter, Moment, Pattern, Skeleton, usual_calendar};
+use ::locale::negotiate::Service;
 use ::locale::number::{figures, usual_system};
 use ::locale::part::{Part, join};
 use time::calendar::Calendar;
@@ -285,6 +286,7 @@ impl Vm {
         let cycle = self.checked_option(options, "hourCycle", is_cycle)?;
         let resolved = resolve(
             self,
+            Service::Common,
             &requested,
             &[
                 Keyword {

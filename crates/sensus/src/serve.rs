@@ -1,9 +1,12 @@
 //! The HTTP service: several jobs at a time for programs that ask.
 
+use crate::worker::{self, Worker};
 use crate::wrap;
-use job::{Failure, Job, Output};
+use ipc::Store;
+use job::{Done, Failure, Job, Output, Wrap};
 use json::{Json, object};
 use net::{Client, Config, Jar};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -28,6 +31,7 @@ sensus serve [OPTIONS]
   --token-file FILE           read it from a file
   --allow-private-networks    let jobs ask hosts in private networks even if
                               there is a token
+  --single-process            run pages in this process instead of sandboxed ones
 
 POST or GET /v1/{markdown,html,text,links,metadata,tables,extract,evaluate,
 screenshot,pdf,render} with a job as JSON; /health, /openapi.json
@@ -64,7 +68,7 @@ const PATHS: [(&str, Option<Output>); 12] = [
 /// Cookies that are kept between jobs.
 struct Session {
     /// The cookies.
-    jar: Arc<Mutex<Jar>>,
+    jar: Arc<Store<Jar>>,
     /// Whether a job uses them.
     is_busy: bool,
     /// When they were used last.
@@ -98,15 +102,17 @@ struct Reply {
     /// The status.
     status: u16,
     /// The type of the body.
-    kind: &'static str,
+    kind: Cow<'static, str>,
     /// The body.
     body: Vec<u8>,
     /// What people are told.
-    notes: Vec<&'static str>,
+    notes: Vec<Cow<'static, str>>,
 }
 
 /// The service.
 struct Service {
+    /// The processes that wait for jobs, or nothing if jobs run in this one.
+    workers: Option<Mutex<Vec<Worker>>>,
     /// The connections of all pages.
     client: Arc<Client>,
     /// What clients must know.
@@ -279,7 +285,7 @@ impl Reply {
     fn json(status: u16, json: &Json) -> Reply {
         Reply {
             status,
-            kind: "application/json",
+            kind: "application/json".into(),
             body: json.to_string().into_bytes(),
             notes: Vec::new(),
         }
@@ -352,7 +358,7 @@ impl Service {
     }
 
     /// Returns the cookies of a session and marks it as used.
-    fn enter(&self, name: &str) -> Result<Arc<Mutex<Jar>>, Failure> {
+    fn enter(&self, name: &str) -> Result<Arc<Store<Jar>>, Failure> {
         let mut sessions = lock(&self.sessions);
         sessions.retain(|_, own| own.is_busy || own.used.elapsed() < SESSION_LIFE);
         if !sessions.contains_key(name) && sessions.len() >= MOST_SESSIONS {
@@ -405,25 +411,68 @@ impl Service {
             Some(name) => self.enter(name)?,
             None => Arc::default(),
         };
-        let done = self.admit().and_then(|_permit| job.run(&self.client, &jar));
+        let done = match &self.workers {
+            Some(workers) => self.admit().and_then(|_permit| {
+                let request = worker::Request {
+                    output: output.map(|output| output.name().to_owned()),
+                    job: json,
+                    timeout: job.timeout,
+                    is_private: job.private,
+                    is_wrapped: how.is_wrapped,
+                    number,
+                    jar: std::mem::take(&mut *jar.lock()),
+                };
+                Service::delegate(workers, &request, &jar)
+            }),
+            None => self
+                .admit()
+                .and_then(|_permit| job.run(&self.client, &jar))
+                .map(|done| Service::present(output, done, &how, number)),
+        };
         if let Some(name) = &how.session {
             self.leave(name);
         }
-        let done = done?;
-        let notes = done.notes.clone();
-        if how.is_wrapped {
-            return Ok(Reply::json(
-                200,
-                &wrap::envelope(output, done, &how, number),
-            ));
+        done
+    }
+
+    /// Lets another process run a job.
+    fn delegate(
+        workers: &Mutex<Vec<Worker>>,
+        request: &worker::Request,
+        jar: &Store<Jar>,
+    ) -> Result<Reply, Failure> {
+        let idle = lock(workers).pop();
+        let mut worker = idle.map_or_else(|| Worker::start(false), Ok)?;
+        let (after, done) = worker.run(request);
+        *jar.lock() = after.unwrap_or_else(|| request.jar.clone());
+        if worker.is_good() {
+            lock(workers).push(worker);
         }
-        let (kind, body) = wrap::plain(output, done);
+        let answer = done?;
         Ok(Reply {
             status: 200,
-            kind,
+            kind: answer.kind.into(),
+            body: answer.body.0,
+            notes: answer.notes.into_iter().map(Cow::Owned).collect(),
+        })
+    }
+
+    /// Makes an answer of what a job gave.
+    fn present(output: Option<Output>, done: Done, how: &Wrap, number: u64) -> Reply {
+        let notes = done.notes.iter().map(|note| Cow::Borrowed(*note)).collect();
+        let (kind, body) = match how.is_wrapped {
+            true => {
+                let made = wrap::envelope(output, done, how, number);
+                ("application/json", made.to_string().into_bytes())
+            }
+            false => wrap::plain(output, done),
+        };
+        Reply {
+            status: 200,
+            kind: kind.into(),
             body,
             notes,
-        })
+        }
     }
 
     /// Answers a request.
@@ -511,6 +560,7 @@ fn parse(words: &[String]) -> Result<Option<Options>, Failure> {
     let mut timeout = Duration::from_secs(30);
     let mut token = std::env::var("SENSUS_TOKEN").ok();
     let mut allows_private = false;
+    let mut is_apart = true;
     let mut words = words.iter();
     while let Some(word) = words.next() {
         let (name, given) = match word.split_once('=') {
@@ -549,6 +599,7 @@ fn parse(words: &[String]) -> Result<Option<Options>, Failure> {
                 token = Some(text.map_err(|error| Failure::io(&error))?.trim().to_owned());
             }
             "--allow-private-networks" => allows_private = true,
+            "--single-process" => is_apart = false,
             _ => return Err(bad(format!("unknown option {name}"))),
         }
     }
@@ -560,6 +611,7 @@ fn parse(words: &[String]) -> Result<Option<Options>, Failure> {
         at: SocketAddr::new(host, port),
         connections,
         service: Service {
+            workers: is_apart.then(Mutex::default),
             client: Arc::new(Client::new(Config::default())),
             is_open: token.is_none() || allows_private,
             token,
@@ -586,6 +638,10 @@ pub fn run(words: &[String]) -> ExitCode {
     let at = listener.local_addr().unwrap_or(options.at);
     eprintln!("sensus: listening at http://{at}");
     let service = Arc::new(options.service);
+    if let Some(workers) = &service.workers {
+        font::System::prepare();
+        lock(workers).extend(Worker::start(false));
+    }
     let count = Arc::new(AtomicUsize::new(0));
     for mut stream in listener.incoming().flatten() {
         if count.fetch_add(1, Ordering::Relaxed) >= options.connections {

@@ -1,8 +1,9 @@
 //! The part of the protocol that runs next to a page: it takes commands of
 //! clients between the tasks of the page and tells them what happens.
 
+use crate::apart::Process;
 use crate::extensions::Program;
-use crate::message::{self, Answer, Sink, fail, frame_name, invalid, loader_name, unknown};
+use crate::message::{self, Answer, Line, fail, frame_name, invalid, loader_name, unknown};
 use crate::remote::Handles;
 use dom::NodeRef;
 use gc::{Gc, Marker, Trace};
@@ -66,7 +67,7 @@ pub enum Note {
         /// The place.
         place: u32,
         /// Where its messages go.
-        sink: Sink,
+        line: Line,
         /// Whether it follows the page around a worker and only holds
         /// requests.
         is_shadow: bool,
@@ -108,6 +109,50 @@ pub enum Note {
     Quit,
 }
 
+ipc::pack_struct!(Command {
+    id,
+    session,
+    method,
+    params
+});
+
+/// The words for how a window is shown.
+const SHOWN: [&str; 4] = ["normal", "minimized", "maximized", "fullscreen"];
+
+impl ipc::Pack for Shape {
+    fn pack(&self, out: &mut Vec<u8>) {
+        let place = SHOWN.iter().position(|own| *own == self.state);
+        let sides = (self.left, self.top, self.width, self.height);
+        (sides, place.unwrap_or(0)).pack(out);
+    }
+
+    fn unpack(input: &mut ipc::Input) -> Option<Self> {
+        let ((left, top, width, height), place) = ipc::Pack::unpack(input)?;
+        Some(Shape {
+            left,
+            top,
+            width,
+            height,
+            state: SHOWN.get::<usize>(place)?,
+        })
+    }
+}
+
+ipc::pack_enum!(Note {
+    0 => Attach { session, place, line, is_shadow },
+    1 => Detach(session),
+    2 => Command(command),
+    3 => Release(place),
+    4 => Close(place),
+    5 => Granted,
+    6 => Trust(is_insecure),
+    7 => Standalone,
+    8 => Settle(zone, locale),
+    9 => Resize { shape, content },
+    10 => Shown { place, is_shown, is_used },
+    11 => Quit,
+});
+
 /// The number of a command nobody waits for an answer to.
 pub const SILENT: i64 = i64::MIN;
 /// How long clients of a new window have to say something.
@@ -122,11 +167,47 @@ pub struct Link {
     news: Condvar,
     /// Ends the wait of the page for the network.
     waker: Mutex<Option<Waker>>,
+    /// The process the page is in and its number, if it is not this one.
+    far: Option<(Arc<Process>, u32)>,
 }
 
 impl Link {
+    /// Leads to a page in another process.
+    pub fn far(process: Arc<Process>, engine: u32) -> Link {
+        Link {
+            far: Some((process, engine)),
+            ..Link::default()
+        }
+    }
+
+    /// Reports whether it leads into a process.
+    pub fn is_in(&self, process: &Process) -> bool {
+        let mut far = self.far.iter();
+        far.any(|(own, _)| std::ptr::eq(&raw const **own, process))
+    }
+
+    /// Reports whether the process it leads to is gone.
+    pub fn is_dead(&self) -> bool {
+        self.far.as_ref().is_some_and(|(own, _)| own.is_gone())
+    }
+
+    /// Returns the process it leads to.
+    pub fn process(&self) -> Option<&Arc<Process>> {
+        self.far.as_ref().map(|(own, _)| own)
+    }
+
+    /// Reports whether the page did not notice yet that it is to end.
+    pub fn is_stuck(&self) -> bool {
+        let notes = lock(&self.notes);
+        let mut notes = notes.iter();
+        notes.any(|note| matches!(note, Note::Close(_) | Note::Quit))
+    }
+
     /// Leaves something for the page.
     pub fn put(&self, note: Note) {
+        if let Some((process, engine)) = &self.far {
+            return process.put(*engine, note);
+        }
         lock(&self.notes).push_back(note);
         self.news.notify_all();
         if let Some(wake) = &*lock(&self.waker) {
@@ -255,7 +336,7 @@ pub struct Session {
     /// The place of the window.
     pub place: u32,
     /// Where messages go.
-    sink: Sink,
+    line: Line,
     /// What it is told about.
     topics: RefCell<HashSet<Topic>>,
     /// Functions of the client by name, with the world they are for.
@@ -285,7 +366,7 @@ pub struct Session {
 impl Session {
     /// Sends an event.
     pub fn send(&self, method: &str, params: Json) {
-        (self.sink)(message::write_event(method, params, &self.name));
+        (self.line.send)(message::write_event(method, params, &self.name));
     }
 
     /// Reports whether it wants to be told about something.
@@ -680,7 +761,7 @@ impl Agent {
         if id == SILENT {
             return;
         }
-        (session.sink)(message::write_answer(id, answer, &session.name));
+        (session.line.send)(message::write_answer(id, answer, &session.name));
     }
 
     /// Returns the session with a name.
@@ -756,14 +837,14 @@ impl Agent {
             Note::Attach {
                 session,
                 place,
-                sink,
+                line,
                 is_shadow,
             } => {
                 let session = Rc::new(Session {
                     name: session,
                     number: self.next(),
                     place,
-                    sink,
+                    line,
                     topics: RefCell::default(),
                     bindings: RefCell::default(),
                     scripts: RefCell::default(),

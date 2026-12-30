@@ -5,14 +5,15 @@ use crate::exotic::Rules;
 use crate::fetching::Site;
 use crate::idl::Interface;
 use crate::object::data;
-use crate::shared::lock;
+use crate::shared::{Shared, lock};
 use crate::web::Web;
 use gc::{Gc, Marker, Trace};
+use ipc::Store;
 use js::object::Obj;
 use js::value::{Result, Value};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 /// Whether what an origin stores is kept apart by the site of the page around
 /// it, as it is unless the browser is told otherwise.
@@ -29,8 +30,10 @@ pub struct Texts {
     size: usize,
 }
 
+ipc::pack_struct!(Texts { texts, size });
+
 /// What is shared by all that see the same texts.
-pub type Area = Arc<Mutex<Texts>>;
+pub type Area = Arc<Store<Texts>>;
 
 /// Areas by origin.
 pub type Areas = dom::FastMap<String, Area>;
@@ -43,8 +46,8 @@ fn area_of(areas: &mut Areas, key: String) -> Area {
 /// Returns a copy of areas that changes on its own.
 pub fn copy_areas(areas: &Areas) -> Areas {
     let copy = |area: &Area| {
-        let texts = lock(area);
-        Arc::new(Mutex::new(Texts {
+        let texts = area.lock();
+        Arc::new(Store::new(Texts {
             texts: texts.texts.clone(),
             size: texts.size,
         }))
@@ -53,25 +56,27 @@ pub fn copy_areas(areas: &Areas) -> Areas {
     areas.map(|(key, area)| (key.clone(), copy(area))).collect()
 }
 
-/// Returns the texts of all areas by origin.
-pub fn list_areas(areas: &Areas) -> Vec<(String, Vec<(String, String)>)> {
+/// Returns the texts of all known areas by origin.
+pub fn list_areas(shared: &Shared) -> Vec<(String, Vec<(String, String)>)> {
     let list = |area: &Area| {
-        let own = lock(area);
+        let own = area.lock();
         let texts = own.texts.iter();
         texts
             .map(|(name, text)| (name.clone(), text.clone()))
             .collect()
     };
+    let areas = lock(&shared.areas).clone();
     let areas = areas.iter();
     areas.map(|(key, area)| (key.clone(), list(area))).collect()
 }
 
-/// Makes an area of texts by name.
-pub fn new_area(texts: impl Iterator<Item = (String, String)>) -> Area {
-    let texts: BTreeMap<String, String> = texts.collect();
-    let sizes = texts.iter().map(|(name, text)| name.len() + text.len());
-    let size = sizes.sum();
-    Arc::new(Mutex::new(Texts { texts, size }))
+impl Texts {
+    /// Replaces all texts.
+    pub fn fill(&mut self, texts: impl Iterator<Item = (String, String)>) {
+        self.texts = texts.collect();
+        let sizes = self.texts.iter();
+        self.size = sizes.map(|(name, text)| name.len() + text.len()).sum();
+    }
 }
 
 /// The data of a storage object.
@@ -147,7 +152,7 @@ fn tell(web: &Web, object: Obj, change: &Change) {
 /// Stores a text.
 fn put(web: &Web, object: Obj, name: &str, text: String) -> Result<()> {
     let old = {
-        let mut area = lock(&storage(&object).area);
+        let mut area = storage(&object).area.lock();
         let old = area.texts.get(name).cloned();
         if old.as_ref() == Some(&text) {
             return Ok(());
@@ -171,7 +176,7 @@ fn put(web: &Web, object: Obj, name: &str, text: String) -> Result<()> {
 /// Forgets a text.
 fn remove(web: &Web, object: Obj, name: &str) {
     let old = {
-        let mut area = lock(&storage(&object).area);
+        let mut area = storage(&object).area.lock();
         let Some(old) = area.texts.remove(name) else {
             return;
         };
@@ -184,10 +189,10 @@ fn remove(web: &Web, object: Obj, name: &str) {
 /// The properties of a storage object.
 static RULES: Rules = Rules {
     named: Some(|web, object, name| {
-        let area = lock(&storage(&object).area);
+        let area = storage(&object).area.lock();
         area.texts.get(name).map(|text| web.text(text))
     }),
-    names: Some(|_, object| lock(&storage(&object).area).texts.keys().cloned().collect()),
+    names: Some(|_, object| storage(&object).area.lock().texts.keys().cloned().collect()),
     set_named: Some(|web, object, name, value| {
         let text = web.to_str(value)?.to_string();
         put(web, object, name, text)
@@ -210,7 +215,7 @@ fn open(web: &Web, this: Obj, name: &'static str) -> Result {
     web.kept(this, name, || {
         let key = web.storage_key(this);
         let area = if name == "localStorage" {
-            area_of(&mut lock(&web.shared.areas), key)
+            web.shared.area(&key)
         } else {
             area_of(&mut scope.window().place.session().areas.borrow_mut(), key)
         };
@@ -308,16 +313,16 @@ pub const CLASSES: &[Class] = &[
         "Storage",
         &[
             call("length", |_, this, _| {
-                Ok((lock(&storage(&this).area).texts.len() as u32).into())
+                Ok((storage(&this).area.lock().texts.len() as u32).into())
             }),
             call("key", |web, this, args| {
                 let index = args[0].as_number().unwrap_or(0.0) as usize;
-                let area = lock(&storage(&this).area);
+                let area = storage(&this).area.lock();
                 let name = area.texts.keys().nth(index);
                 Ok(web.optional(name.map(String::as_str)))
             }),
             call("getItem", |web, this, args| {
-                let area = lock(&storage(&this).area);
+                let area = storage(&this).area.lock();
                 let text = area.texts.get(&web.string(args[0]));
                 Ok(web.optional(text.map(String::as_str)))
             }),
@@ -331,7 +336,7 @@ pub const CLASSES: &[Class] = &[
             }),
             call("clear", |web, this, _| {
                 let had_some = {
-                    let mut area = lock(&storage(&this).area);
+                    let mut area = storage(&this).area.lock();
                     area.size = 0;
                     !std::mem::take(&mut area.texts).is_empty()
                 };

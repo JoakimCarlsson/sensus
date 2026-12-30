@@ -1208,16 +1208,13 @@ impl Web {
         {
             return across.clone();
         }
-        let name = property.name();
-        if name.ends_with("color") || name.ends_with("shadow") {
-            return settle_color(value, style);
-        }
-        value.clone()
+        settle_value(value, style)
     }
 }
 
-/// Puts the colour of the text where a value asks for it.
-pub fn settle_color(value: &css::Value, style: &css::style::Style) -> css::Value {
+/// Puts the colour of the text where a value asks for it and whole addresses
+/// where they were written in part.
+pub fn settle_value(value: &css::Value, style: &css::style::Style) -> css::Value {
     use css::color::{Surroundings, resolve};
     match value {
         css::Value::Word(css::Word::CURRENTCOLOR) => style.get(Property::COLOR).clone(),
@@ -1232,15 +1229,21 @@ pub fn settle_color(value: &css::Value, style: &css::style::Style) -> css::Value
                 None => value.clone(),
             }
         }
-        css::Value::Function(repeat) if repeat.name == css::Word::REPEAT => {
-            let items = repeat.items.iter();
+        css::Value::Url(address) if address.text != css::asks::Asks::of(&address.full).0 => {
+            css::Value::Url(Rc::new(css::value::Address {
+                text: css::asks::Asks::of(&address.full).0.to_owned(),
+                full: address.full.clone(),
+            }))
+        }
+        css::Value::Function(function) => {
+            let items = function.items.iter();
             css::Value::function(
-                repeat.name,
-                items.map(|item| settle_color(item, style)).collect(),
+                function.name,
+                items.map(|item| settle_value(item, style)).collect(),
             )
         }
         css::Value::List(items) => css::Value::List(Rc::new(
-            items.iter().map(|item| settle_color(item, style)).collect(),
+            items.iter().map(|item| settle_value(item, style)).collect(),
         )),
         _ => value.clone(),
     }
@@ -1251,7 +1254,11 @@ fn computed_style(web: &Web, args: &[Value]) -> Result {
     let node = web.as_node(args[0]).expect("the interface was checked");
     let name = web.string(args[1]);
     let made = if name.starts_with(':') {
-        match PseudoKey::find(&name).filter(|_| !name.contains('*')) {
+        let is_one = |key: &PseudoKey| match key {
+            PseudoKey::Highlight(name) => name.is_some(),
+            _ => !name.contains('*'),
+        };
+        match PseudoKey::find(&name).filter(is_one) {
             Some(key) => StyleData::Computed(node, Some(key)),
             None => StyleData::None,
         }

@@ -12,6 +12,7 @@ use crate::streams::{self, readable::Source};
 use crate::web::Web;
 use encoding::Encoding;
 use gc::{Gc, Marker, Trace};
+use ipc::{Input, Pack};
 use js::object::Obj;
 use js::value::{Result, Value};
 use std::cell::Cell;
@@ -55,6 +56,25 @@ impl Blob {
     /// Returns the bytes.
     pub fn bytes(&self) -> &[u8] {
         &self.bytes[self.start..self.end]
+    }
+}
+
+impl Pack for Blob {
+    fn pack(&self, out: &mut Vec<u8>) {
+        self.kind.pack(out);
+        self.is_gone.pack(out);
+        self.bytes().len().pack(out);
+        out.extend_from_slice(self.bytes());
+    }
+
+    fn unpack(input: &mut Input) -> Option<Self> {
+        let kind = String::unpack(input)?;
+        let is_gone = bool::unpack(input)?;
+        let bytes = Vec::unpack(input)?;
+        Some(Blob {
+            is_gone,
+            ..Blob::new(bytes, &kind)
+        })
     }
 }
 

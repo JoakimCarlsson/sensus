@@ -127,6 +127,10 @@ impl Painter<'_> {
     /// Predicts a part of a block from one or two references and writes it.
     fn predict_part(&mut self, own: &Block, part: &Part) {
         let is_pair = own.cell.is_pair();
+        if !is_pair && self.warp_of(own, 0, part.size).is_none() && self.copy_whole(&own.cell, part)
+        {
+            return;
+        }
         for list in 0..1 + usize::from(is_pair) {
             let warp = self.warp_of(own, list, part.size);
             self.predict_from(&own.cell, list, part, warp, is_pair);
@@ -271,6 +275,61 @@ impl Painter<'_> {
         );
     }
 
+    /// Returns what is predicted from where, given how much larger the reference
+    /// is.
+    fn wanted(
+        &self,
+        cell: &Cell,
+        list: usize,
+        part: &Part,
+        scale: [i64; 2],
+        rounding: Rounding,
+    ) -> Wanted {
+        let shifts = self.frame.shifts(part.plane);
+        let motion = cell.motion[list];
+        let start = |place: usize, motion: i16, shift: u32, scale: i64| {
+            let place = 16 * place as i64 + ((2 * i64::from(motion)) >> shift);
+            scaled_start(place, scale)
+        };
+        Wanted {
+            start: [
+                start(part.place[0], motion.right, shifts.0, scale[0]),
+                start(part.place[1], motion.down, shifts.1, scale[1]),
+            ],
+            step: scale.map(|scale| ((scale + 8) >> 4) as i32),
+            size: part.size,
+            filters: cell.filters,
+            rounding,
+        }
+    }
+
+    /// Copies a part from another frame if it is there as it is wanted, and
+    /// reports whether that is so.
+    fn copy_whole(&mut self, cell: &Cell, part: &Part) -> bool {
+        let frame = self.frame;
+        let at = cell.references[0].max(0) as usize;
+        let Some((reference, picture)) = frame.references[at].as_ref().zip(frame.pictures[at])
+        else {
+            return false;
+        };
+        let rounding = Rounding::new(frame.sequence.depth, false);
+        let wanted = self.wanted(cell, 0, part, reference.scale, rounding);
+        let pixels = (&*picture.planes[part.plane], picture.strides[part.plane]);
+        let size = &reference.stored.size;
+        let shifts = frame.shifts(part.plane);
+        let limits = [
+            size.full_width.div_ceil(1 << shifts.0) as usize,
+            size.height.div_ceil(1 << shifts.1) as usize,
+        ];
+        inter::copy(
+            &wanted,
+            pixels,
+            limits,
+            part.place,
+            &mut self.planes[part.plane],
+        )
+    }
+
     /// Predicts a part from one reference of a block and leaves the result in
     /// the room.
     fn predict_from(
@@ -321,21 +380,7 @@ impl Painter<'_> {
             inter::predict_warped(&warp, &source, &to, self.room, list);
             return;
         }
-        let motion = cell.motion[list];
-        let start = |place: usize, motion: i16, shift: u32, scale: i64| {
-            let place = 16 * place as i64 + ((2 * i64::from(motion)) >> shift);
-            scaled_start(place, scale)
-        };
-        let wanted = Wanted {
-            start: [
-                start(part.place[0], motion.right, shifts.0, scale[0]),
-                start(part.place[1], motion.down, shifts.1, scale[1]),
-            ],
-            step: scale.map(|scale| ((scale + 8) >> 4) as i32),
-            size: part.size,
-            filters: cell.filters,
-            rounding,
-        };
+        let wanted = self.wanted(cell, list, part, scale, rounding);
         inter::predict(&wanted, &source, self.room, list);
     }
 }

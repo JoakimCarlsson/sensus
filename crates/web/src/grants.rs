@@ -4,7 +4,6 @@ use crate::bind::{Class, call};
 use crate::event::{self, Target};
 use crate::idl::Interface;
 use crate::object::{data, head};
-use crate::shared::lock;
 use crate::web::Web;
 use dom::NodeRef;
 use gc::{Gc, Marker, Trace};
@@ -59,6 +58,8 @@ pub struct Grants {
     /// Single answers for an origin.
     single: Vec<(Option<String>, String, String)>,
 }
+
+ipc::pack_struct!(Grants { given, single });
 
 impl Grants {
     /// Allows an origin, or all if there is none, only these things.
@@ -291,7 +292,7 @@ impl Web {
                 origin = inside(&around, &origin);
             }
         }
-        lock(&self.shared.grants).state(&origin, name).to_owned()
+        self.shared.grants.lock().state(&origin, name).to_owned()
     }
 
     /// Returns what `Notification.permission` says of the current page.
@@ -404,6 +405,15 @@ fn request_storage_access(web: &Web, this: Obj, _: &[Value]) -> Result {
 }
 
 impl Web {
+    /// Notes that an element is shown in front of the page and of all that is
+    /// there already.
+    pub fn put_in_front(&self, node: NodeRef) {
+        let number = crate::motion::Motion::next_number();
+        self.info(node)
+            .front
+            .set(u32::try_from(number).unwrap_or(u32::MAX));
+    }
+
     /// Returns the element of a document that fills the screen.
     pub fn fullscreen_in(&self, document: NodeRef) -> Option<NodeRef> {
         let shown = crate::document::info(document)?.fullscreen.get();
@@ -445,6 +455,9 @@ impl Web {
         };
         let before = info.fullscreen.get();
         info.fullscreen.set(node);
+        if let Some(node) = node {
+            self.put_in_front(node);
+        }
         document.touch();
         if let Some(changed) = node.or(before) {
             event::fire_at(self, changed, "fullscreenchange", event::flag::BUBBLES);

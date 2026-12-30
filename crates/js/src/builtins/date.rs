@@ -293,6 +293,13 @@ fn skip(text: &mut &[u8], wanted: u8) -> bool {
     is_next
 }
 
+/// Reports whether text starts with a year of six digits, which a sign comes
+/// before.
+fn starts_with_year(text: &[u8]) -> bool {
+    let count = text.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    count == 6
+}
+
 /// Reads the format of `toISOString` and its shorter forms. Returns the parts
 /// and the minutes from universal time, or nothing for local time.
 fn parse_iso(text: &str) -> Option<(Parts, Option<f64>)> {
@@ -421,7 +428,6 @@ impl Legacy {
         match word.as_str() {
             "am" => self.is_afternoon = Some(false),
             "pm" => self.is_afternoon = Some(true),
-            "t" => return !self.numbers.is_empty(),
             _ => return DAYS.iter().any(is) || self.numbers.is_empty(),
         }
         true
@@ -472,6 +478,12 @@ impl Legacy {
                         this.numbers.push((value, at - from));
                     }
                 }
+                sign @ (b'+' | b'-') if from == 0 && starts_with_year(&bytes[1..]) => {
+                    let value: f64 = text[1..7].parse().ok()?;
+                    this.numbers
+                        .push((if sign == b'-' { -value } else { value }, 6));
+                    at = 7;
+                }
                 sign @ (b'+' | b'-') => {
                     at += 1;
                     let has_clock = !this.time.is_empty() || this.offset.is_some();
@@ -491,7 +503,7 @@ impl Legacy {
                             at += 3;
                         }
                         this.offset = Some(if sign == b'-' { -minutes } else { minutes });
-                    } else if sign == b'+' {
+                    } else if sign == b'+' && !this.numbers.is_empty() {
                         return None;
                     }
                 }
@@ -517,7 +529,7 @@ impl Legacy {
         let (year, month, day) = match (self.month, &self.numbers[..]) {
             (Some(month), [first]) if is_year(*first) => (*first, month, 1.0),
             (Some(month), [day]) => (missing, month, day.0),
-            (Some(month), [first, second]) => {
+            (Some(month), [first, second, ..]) => {
                 if is_year(*first) {
                     (*first, month, second.0)
                 } else {

@@ -1,6 +1,7 @@
 //! Questions a page asks the user, random numbers and lists of texts.
 
 use crate::bind::{Class, call};
+use crate::confines::Confines;
 use crate::database::key::{Units, show_units, units};
 use crate::exotic::Rules;
 use crate::idl::Interface;
@@ -26,6 +27,10 @@ pub enum Question {
 
 /// Asks the user something. Returns the answer, or nothing for no.
 fn ask(web: &Web, window: Obj, kind: Question, text: &str, given: &str) -> Option<String> {
+    let document = web.scope_of(window)?.document();
+    if !web.is_free(document, Confines::MODALS, "a dialog") {
+        return None;
+    }
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     web.in_realm(web.realm_of_window(window), || {
         web.client.ask(kind, &text, given)
@@ -98,6 +103,24 @@ fn fill(web: &Web, _: Obj, args: &[Value]) -> Result {
     Ok(args[0])
 }
 
+/// `crypto.subtle.digest`
+fn digest(web: &Web, _: Obj, args: &[Value]) -> Result {
+    let name = match args[0].as_object() {
+        Some(object) => web.get(object, web.key("name"))?,
+        None => args[0],
+    };
+    let name = web.to_str(name)?.to_string();
+    let algorithm = match name.to_ascii_uppercase().as_str() {
+        "SHA-1" => &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+        "SHA-256" => &ring::digest::SHA256,
+        "SHA-384" => &ring::digest::SHA384,
+        "SHA-512" => &ring::digest::SHA512,
+        _ => return Err(web.fail_dom("NotSupportedError", "Algorithm: Unrecognized name")),
+    };
+    let bytes = web.copy_bytes(args[1]).unwrap_or_default();
+    web.new_bytes(ring::digest::digest(algorithm, &bytes).as_ref())
+}
+
 /// The members.
 pub const CLASSES: &[Class] = &[
     (
@@ -136,12 +159,18 @@ pub const CLASSES: &[Class] = &[
             })
         })],
     ),
+    ("SubtleCrypto", &[call("digest", digest)]),
     (
         "Crypto",
         &[
             call("getRandomValues", fill),
             call("randomUUID", |web, _, _| {
                 Ok(web.text(&crate::random::uuid()))
+            }),
+            call("subtle", |web, this, _| {
+                web.kept(this, "subtle", || {
+                    Ok(web.new_platform(Interface::named("SubtleCrypto"), ()))
+                })
             }),
         ],
     ),

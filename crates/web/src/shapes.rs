@@ -88,16 +88,21 @@ pub fn rect_of(scene: &Scene, view: &View, node: NodeRef) -> Option<[f64; 4]> {
 /// Returns the nodes at a place in the window, the one in front first, with
 /// those of drawings.
 pub fn nodes_at(scene: &Scene, view: &View, x: f64, y: f64) -> Vec<NodeRef> {
-    let nodes = view.nodes_at(scene, x, y);
+    let mut nodes = view.nodes_at(scene, x, y);
+    nodes.retain(|node| !scene.web.is_inert(*node));
     let is_drawing = |node: &NodeRef| {
         node.as_element()
             .is_some_and(|own| own.namespace == Namespace::Svg)
     };
-    if !nodes.iter().any(is_drawing) {
+    let has_areas = |node: &NodeRef| {
+        node.is_html(dom::name::img) && crate::form::attribute(*node, dom::name::usemap).is_some()
+    };
+    if !nodes.iter().any(|node| is_drawing(node) || has_areas(node)) {
         return nodes;
     }
     let mut found = Vec::with_capacity(nodes.len() + 1);
     for node in nodes {
+        found.extend(crate::areas::area_at(scene, view, node, x, y));
         if is_drawing(&node)
             && let Some(number) = view.first_spot(node)
             && let Some((x, y)) = View::point_in(&view.place(scene, number), x, y)

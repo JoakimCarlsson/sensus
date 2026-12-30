@@ -6,6 +6,7 @@ use crate::object::Obj;
 use crate::value::{Result, Value};
 use crate::vm::{Args, ErrorKind, Hint, Proto, Vm};
 use ::locale::Decimal;
+use ::locale::negotiate::Service;
 use ::locale::number::{
     Amount, CurrencyDisplay, Digits, Formatter, Grouping, Kind, Notation, Options, Priority,
     SignDisplay, Width, currency_digits, figures, usual_system,
@@ -104,7 +105,7 @@ impl Vm {
             option,
             allows: &|name, _| figures(name).is_some(),
         };
-        let mut resolved = resolve(self, requested, &[system]);
+        let mut resolved = resolve(self, Service::Common, requested, &[system]);
         let system = resolved.values.remove(0);
         let system = system.unwrap_or_else(|| usual_system(&resolved.tag));
         (resolved, system)

@@ -28,9 +28,6 @@ const TINT: [(usize, u8); 14] = [
     (19, 99),
 ];
 
-/// The largest number below a half, which rounds others when it is added.
-const HALF: f32 = 0.499_999_97;
-
 /// How often each symbol occurs in the parts of a picture.
 type Counts = [u32; 257];
 
@@ -206,57 +203,68 @@ fn send(block: &[i16; 64], before: &mut i32, sink: &mut impl Sink) {
     }
 }
 
-/// Returns how strong eight waves are in eight samples.
+/// Moves the points of fixed numbers back by some digits and rounds.
 #[inline(always)]
-fn waves(own: [f32; 8]) -> [f32; 8] {
-    let sum = |at: usize| own[at] + own[7 - at];
-    let gap = |at: usize| own[at] - own[7 - at];
-    let (a, b, c, d) = (
-        sum(0) + sum(3),
-        sum(1) + sum(2),
-        sum(1) - sum(2),
-        sum(0) - sum(3),
+fn settle(value: [i32; 8], digits: u32) -> [i32; 8] {
+    value.map(|value| (value + (1 << (digits - 1))) >> digits)
+}
+
+/// Adds multiples of values, eight at a time.
+#[inline(always)]
+fn mix<const N: usize>(parts: [(&[i32; 8], i32); N]) -> [i32; 8] {
+    std::array::from_fn(|at| parts.iter().map(|(own, times)| own[at] * times).sum())
+}
+
+/// Turns eight times eight samples into how strong eight waves are in them. The
+/// numbers have 13 binary digits, as in the slow transform all others are
+/// compared with. `digits` are how many too many the results of products have,
+/// and `even` turns the sums into results.
+#[inline(always)]
+fn waves(own: &[[i32; 8]; 8], digits: u32, even: impl Fn([i32; 8]) -> [i32; 8]) -> [[i32; 8]; 8] {
+    let sum: [[i32; 8]; 4] = std::array::from_fn(|at| mix([(&own[at], 1), (&own[7 - at], 1)]));
+    let gap: [[i32; 8]; 4] = std::array::from_fn(|at| mix([(&own[at], 1), (&own[7 - at], -1)]));
+    let (a, d) = (
+        mix([(&sum[0], 1), (&sum[3], 1)]),
+        mix([(&sum[0], 1), (&sum[3], -1)]),
     );
-    let turn = (c + d) * std::f32::consts::FRAC_1_SQRT_2;
-    let (e, f, g) = (gap(3) + gap(2), gap(2) + gap(1), gap(1) + gap(0));
-    let five = (e - g) * 0.382_683_43;
-    let (two, four) = (0.541_196_1 * e + five, 1.306_563 * g + five);
-    let three = f * std::f32::consts::FRAC_1_SQRT_2;
-    let (high, low) = (gap(0) + three, gap(0) - three);
+    let (b, c) = (
+        mix([(&sum[1], 1), (&sum[2], 1)]),
+        mix([(&sum[1], 1), (&sum[2], -1)]),
+    );
+    let [e, f, g, h] = &gap;
+    let odd = |times: [i32; 4]| {
+        settle(
+            mix([(e, times[0]), (f, times[1]), (g, times[2]), (h, times[3])]),
+            digits,
+        )
+    };
     [
-        a + b,
-        high + four,
-        d + turn,
-        low - two,
-        a - b,
-        low + two,
-        d - turn,
-        high - four,
+        even(mix([(&a, 1), (&b, 1)])),
+        odd([11363, 9633, 6437, 2260]),
+        settle(mix([(&d, 10703), (&c, 4433)]), digits),
+        odd([9633, -2259, -11362, -6436]),
+        even(mix([(&a, 1), (&b, -1)])),
+        odd([6437, -11362, 2261, 9633]),
+        settle(mix([(&d, 4433), (&c, -10704)]), digits),
+        odd([2260, -6436, 9633, -11363]),
     ]
+}
+
+/// Swaps rows and columns.
+#[inline(always)]
+fn turned(own: &[[i32; 8]; 8]) -> [[i32; 8]; 8] {
+    std::array::from_fn(|y| std::array::from_fn(|x| own[x][y]))
 }
 
 /// Turns samples into divided coefficients, in the order they are written.
 #[inline(always)]
-fn transform(samples: &[f32; 64], divisors: &[f32; 64]) -> [i16; 64] {
-    let mut middle = [0.0; 64];
-    for (row, out) in samples.as_chunks().0.iter().zip(middle.as_chunks_mut().0) {
-        *out = waves(*row);
-    }
-    let mut own = [0.0; 64];
-    for x in 0..8 {
-        let mut column = [0.0; 8];
-        for y in 0..8 {
-            column[y] = middle[y * 8 + x];
-        }
-        column = waves(column);
-        for y in 0..8 {
-            own[y * 8 + x] = column[y];
-        }
-    }
+fn transform(samples: &[[i32; 8]; 8], divisors: &[f32; 64]) -> [i16; 64] {
+    let rows = waves(&turned(samples), 11, |value| value.map(|value| value << 2));
+    let own = waves(&turned(&rows), 15, |value| settle(value, 2));
     let mut whole = [0i32; 64];
-    for ((out, value), divisor) in whole.iter_mut().zip(own).zip(divisors) {
-        let value = value / divisor;
-        *out = (value + HALF.copysign(value)) as i32;
+    for ((out, value), divisor) in whole.iter_mut().zip(own.as_flattened()).zip(divisors) {
+        let size = ((value.abs() as f32 + divisor / 2.0) / divisor) as i32;
+        *out = if *value < 0 { -size } else { size };
     }
     let mut out = [0; 64];
     for (out, at) in out.iter_mut().zip(ORDER) {
@@ -271,18 +279,20 @@ struct Plane {
     width: usize,
     /// Rows.
     height: usize,
-    /// The samples, around 0.
-    samples: Vec<f32>,
+    /// The samples.
+    samples: Vec<u8>,
 }
 
 impl Plane {
-    /// Computes samples from the pixels of a bitmap.
+    /// Computes samples from the pixels of a bitmap. `mix` are the shares of the
+    /// colors with 16 binary digits, `base` is added.
     #[inline(always)]
-    fn new(bitmap: &Bitmap, mix: [f32; 3], shift: f32) -> Plane {
-        let mut samples = vec![0.0; bitmap.pixels.len()];
+    fn new(bitmap: &Bitmap, mix: [i32; 3], base: i32) -> Plane {
+        let mut samples = vec![0; bitmap.pixels.len()];
         for (out, &[red, green, blue, alpha]) in samples.iter_mut().zip(&bitmap.pixels) {
-            let sum = mix[0] * f32::from(red) + mix[1] * f32::from(green);
-            *out = (sum + mix[2] * f32::from(blue)) * f32::from(alpha) / 255.0 - shift;
+            let [red, green, blue] =
+                [red, green, blue].map(|part| (i32::from(part) * i32::from(alpha) + 127) / 255);
+            *out = ((mix[0] * red + mix[1] * green + mix[2] * blue + base) >> 16) as u8;
         }
         Plane {
             width: bitmap.width as usize,
@@ -291,19 +301,24 @@ impl Plane {
         }
     }
 
-    /// Returns a plane of half the size.
+    /// Returns a plane of half the size, with the edge repeated until the last
+    /// block is full. Halves are rounded down and up in turn.
     #[inline(always)]
     fn half(&self) -> Plane {
-        let (width, height) = (self.width.div_ceil(2), self.height.div_ceil(2));
+        let (own, height) = (self.width.div_ceil(2), self.height.div_ceil(2));
+        let width = own.next_multiple_of(8);
         let mut samples = Vec::with_capacity(width * height);
         for y in 0..height {
             let row = |y: usize| &self.samples[y * self.width..][..self.width];
             let (above, below) = (row(y * 2), row((y * 2 + 1).min(self.height - 1)));
-            let ends = |pair: &[f32]| (pair[0], pair[pair.len() - 1]);
-            samples.extend(above.chunks(2).zip(below.chunks(2)).map(|(above, below)| {
-                let (above, below) = (ends(above), ends(below));
-                (above.0 + above.1 + below.0 + below.1) / 4.0
-            }));
+            let ends = |pair: &[u8]| u16::from(pair[0]) + u16::from(pair[pair.len() - 1]);
+            let pairs = above.chunks(2).zip(below.chunks(2));
+            let sums = pairs.map(|(above, below)| ends(above) + ends(below));
+            let edge = 2 * (u16::from(above[self.width - 1]) + u16::from(below[self.width - 1]));
+            let all = sums
+                .chain(std::iter::repeat_n(edge, width - own))
+                .enumerate();
+            samples.extend(all.map(|(x, sum)| ((sum + 1 + (x as u16 & 1)) >> 2) as u8));
         }
         Plane {
             width,
@@ -312,22 +327,25 @@ impl Plane {
         }
     }
 
-    /// Returns a block. What is outside repeats the edge.
+    /// Returns a block. What is outside repeats the edge, and blocks that are
+    /// outside as a whole have only the first coefficient of the one before.
     #[inline(always)]
-    fn block(&self, x: usize, y: usize, divisors: &[f32; 64]) -> [i16; 64] {
-        let mut samples = [0.0; 64];
-        for (at, out) in samples.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+    fn block(&self, x: usize, y: usize, divisors: &[f32; 64], before: i16) -> [i16; 64] {
+        if x * 8 >= self.width || y * 8 >= self.height {
+            let mut block = [0; 64];
+            block[0] = before;
+            return block;
+        }
+        let samples = std::array::from_fn(|at| {
             let row = (y * 8 + at).min(self.height - 1) * self.width;
             let row = &self.samples[row..row + self.width];
-            match row.get(x * 8..x * 8 + 8) {
-                Some(row) => out.copy_from_slice(row),
+            match row[x * 8..].first_chunk::<8>() {
+                Some(row) => row.map(|value| i32::from(value) - 128),
                 None => {
-                    for (at, out) in out.iter_mut().enumerate() {
-                        *out = row[(x * 8 + at).min(self.width - 1)];
-                    }
+                    std::array::from_fn(|at| i32::from(row[(x * 8 + at).min(self.width - 1)]) - 128)
                 }
             }
-        }
+        });
         transform(&samples, divisors)
     }
 }
@@ -344,9 +362,10 @@ fn write_part(out: &mut Vec<u8>, mark: u8, body: &[u8]) {
 /// down.
 #[inline(always)]
 fn blocks_of(bitmap: &Bitmap, unit: usize, divisors: &[[f32; 64]; 2]) -> Vec<(usize, [i16; 64])> {
-    let bright = Plane::new(bitmap, [0.299, 0.587, 0.114], 128.0);
-    let mut blue = Plane::new(bitmap, [-0.168_735_9, -0.331_264_1, 0.5], 0.0);
-    let mut red = Plane::new(bitmap, [0.5, -0.418_687_6, -0.081_312_4], 0.0);
+    let middle = (128 << 16) + (1 << 15) - 1;
+    let bright = Plane::new(bitmap, [19595, 38470, 7471], 1 << 15);
+    let mut blue = Plane::new(bitmap, [-11059, -21709, 32768], middle);
+    let mut red = Plane::new(bitmap, [32768, -27439, -5329], middle);
     if unit == 2 {
         (blue, red) = (blue.half(), red.half());
     }
@@ -355,19 +374,23 @@ fn blocks_of(bitmap: &Bitmap, unit: usize, divisors: &[[f32; 64]; 2]) -> Vec<(us
     let mut blocks = Vec::with_capacity(across * down * (unit * unit + 2));
     for at in 0..across * down {
         let (x, y) = (at % across, at / across);
+        let mut before = 0;
         for part in 0..unit * unit {
             let (x, y) = (x * unit + part % unit, y * unit + part / unit);
-            blocks.push((0, bright.block(x, y, &divisors[0])));
+            let block = bright.block(x, y, &divisors[0], before);
+            before = block[0];
+            blocks.push((0, block));
         }
-        blocks.push((1, blue.block(x, y, &divisors[1])));
-        blocks.push((2, red.block(x, y, &divisors[1])));
+        blocks.push((1, blue.block(x, y, &divisors[1], 0)));
+        blocks.push((2, red.block(x, y, &divisors[1], 0)));
     }
     blocks
 }
 
 /// Writes a bitmap as a JPEG file with a quality from 0 to 100. What is
-/// transparent is put on black.
-pub fn write_jpeg(bitmap: &Bitmap, quality: u8) -> Vec<u8> {
+/// transparent is put on black. With `is_full` colors are as fine as brightness,
+/// otherwise half as fine.
+pub fn write_jpeg(bitmap: &Bitmap, quality: u8, is_full: bool) -> Vec<u8> {
     let quality = u32::from(quality.clamp(1, 100));
     let scale = if quality < 50 {
         5000 / quality
@@ -378,22 +401,10 @@ pub fn write_jpeg(bitmap: &Bitmap, quality: u8) -> Vec<u8> {
     TINT.iter().for_each(|(at, value)| tint[*at] = *value);
     let tables = [BRIGHT, tint]
         .map(|table| table.map(|value| ((u32::from(value) * scale + 50) / 100).clamp(1, 255)));
-    let spread: [f32; 8] = [
-        1.0,
-        1.387_039_8,
-        1.306_563,
-        1.175_875_6,
-        1.0,
-        0.785_694_96,
-        0.541_196_1,
-        0.275_899_38,
-    ];
-    let divisors = tables.map(|table| {
-        std::array::from_fn(|at| table[at] as f32 * spread[at / 8] * spread[at % 8] * 8.0)
-    });
+    let divisors = tables.map(|table| table.map(|value| value as f32 * 8.0));
 
     let (width, height) = (bitmap.width as usize, bitmap.height as usize);
-    let unit = if quality < 90 { 2 } else { 1 };
+    let unit = if is_full { 1 } else { 2 };
     let blocks = wide(
         #[inline(always)]
         || blocks_of(bitmap, unit, &divisors),

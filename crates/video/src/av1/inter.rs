@@ -529,6 +529,33 @@ fn mask_row(mask: &[u8], stride: usize, line: usize, shifts: (u32, u32), out: &m
     }
 }
 
+/// Copies a block of a frame that is whole pixels away and inside of it, whose
+/// width and height are given. Reports whether it is, and else does nothing.
+pub(super) fn copy(
+    wanted: &Wanted,
+    (pixels, stride): (&[u16], usize),
+    limits: [usize; 2],
+    [x, y]: [usize; 2],
+    out: &mut Area,
+) -> bool {
+    let is_whole = wanted.start.iter().all(|start| start >> 6 & 15 == 0);
+    if wanted.step != [1024; 2] || !is_whole {
+        return false;
+    }
+    let [width, height] = wanted.size;
+    let [Ok(from_x), Ok(from_y)] = wanted.start.map(|start| usize::try_from(start >> 10)) else {
+        return false;
+    };
+    if from_x + width > limits[0] || from_y + height > limits[1] {
+        return false;
+    }
+    for line in 0..height {
+        let row = &pixels[(from_y + line) * stride + from_x..][..width];
+        out.row_mut(x, y + line, width).copy_from_slice(row);
+    }
+    true
+}
+
 /// Writes a prediction that is not mixed.
 pub(super) fn write_one(
     room: &Room,

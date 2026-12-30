@@ -1,14 +1,19 @@
 //! Boxes whose items grow and shrink to fill lines.
 
 use crate::align::{self, Placement, Spread};
-use crate::engine::{Builder, Engine, Frame, Range, Space, length, size_names};
+use crate::baseline::{Baseline, Offers};
+use crate::engine::{Builder, Engine, Frame, Pages, Range, Space, length, size_names};
 use crate::fragment::{Edge, Extra, Fragment};
 use crate::gaps::{Container, FlexLine, Gap, Gaps, between_items, has_rules};
 use crate::geometry::{Axes, Edges, Len, Logical};
+use crate::paging::{Band, Piece};
 use crate::tree::{BoxId, flag};
 use css::value::Value;
 use css::{Property, Word};
 use std::rc::Rc;
+
+/// How many steps finding out where balanced lines end may take.
+const MOST_BALANCING: usize = 50_000_000;
 
 /// An item.
 struct Item {
@@ -40,8 +45,9 @@ struct Item {
     align: Placement,
     /// How it was laid out.
     fragment: Option<Rc<Fragment>>,
-    /// Where its base line is, from the first edge of its margins.
-    baseline: Len,
+    /// Where its base line is, from the edge of its margins, if it is aligned
+    /// by that.
+    baseline: Option<Baseline>,
 }
 
 /// A line of items.
@@ -50,8 +56,8 @@ struct Row {
     items: std::ops::Range<usize>,
     /// Its size across the items.
     cross: Len,
-    /// Where its base line is.
-    baseline: Len,
+    /// Where the base lines of its items are, from its start and its end.
+    baselines: [Len; 2],
     /// Where it starts.
     start: Len,
 }
@@ -68,6 +74,8 @@ struct Way {
     is_reversed: bool,
     /// Whether there may be several lines.
     wraps: bool,
+    /// How many lines there are at least, if items are spread evenly over them.
+    balance: Option<usize>,
     /// Whether lines of items start at the end.
     is_cross_turned: bool,
     /// Whether that is against the writing direction.
@@ -145,10 +153,11 @@ impl Engine<'_> {
         let axes = self.axes(id);
         let style = self.style(id);
         let direction = style.word(Property::FLEX_DIRECTION);
-        let wrap = style.word(Property::FLEX_WRAP);
+        let given = style.get(Property::FLEX_WRAP);
+        let wrap = |word: Word| given.is(word) || given.items().iter().any(|own| own.is(word));
         let is_row = matches!(direction, Word::ROW | Word::ROW_REVERSE);
         let is_reversed = matches!(direction, Word::ROW_REVERSE | Word::COLUMN_REVERSE);
-        let is_wrap_reversed = wrap == Word::WRAP_REVERSE;
+        let is_wrap_reversed = wrap(Word::WRAP_REVERSE);
         let gaps = (
             gap(style.get(Property::COLUMN_GAP), content.inline),
             gap(style.get(Property::ROW_GAP), content.block),
@@ -158,7 +167,9 @@ impl Engine<'_> {
             is_row,
             is_turned: is_reversed != (is_row && axes.is_reversed),
             is_reversed,
-            wraps: wrap != Word::NOWRAP,
+            wraps: !wrap(Word::NOWRAP),
+            balance: wrap(Word::BALANCE)
+                .then(|| (style.number(Property::FLEX_LINE_COUNT) as usize).max(1)),
             is_cross_turned: is_wrap_reversed != (!is_row && axes.is_reversed),
             is_wrap_reversed,
             gap: if is_row { gaps.0 } else { gaps.1 },
@@ -169,31 +180,111 @@ impl Engine<'_> {
     /// Returns the sizes a box with flexible items asks for.
     pub fn flex_range(&self, id: BoxId) -> Range {
         let way = self.way(id, Logical::new(None, None));
-        let (items, _) = self.ordered_items(id);
-        let mut range = Range::default();
-        let count = items.len() as i32;
-        for child in items {
-            let own = self.outer_range(child, way.axes);
-            if way.is_row {
-                range.max += own.max;
-                range.min = if way.wraps {
-                    range.min.max(own.min)
-                } else {
-                    range.min + own.min
-                };
-            } else {
-                range = range.joined(own);
+        let (children, _) = self.ordered_items(id);
+        if !way.is_row {
+            let own = children
+                .iter()
+                .map(|child| self.outer_range(*child, way.axes));
+            let mut range = own.fold(Range::default(), Range::joined);
+            if way.wraps
+                && let Some(wrapped) = self.wrapped_size(id, &way, &children)
+            {
+                range.max = wrapped;
             }
+            range.max = range.max.max(range.min);
+            return range;
         }
-        if way.is_row && count > 1 {
-            let gaps = Len(way.gap.0 * (count - 1));
+        let mut range = Range::default();
+        let mut sizes = Vec::with_capacity(children.len());
+        for child in children {
+            let own = self.item_range(id, child, &way);
+            sizes.push(own.max.or_zero());
+            range.max += own.max;
+            range.min = if way.wraps {
+                range.min.max(own.min)
+            } else {
+                range.min + own.min
+            };
+        }
+        if sizes.len() > 1 {
+            let gaps = Len(way.gap.0.saturating_mul(sizes.len() as i32 - 1));
             range.max += gaps;
             if !way.wraps {
                 range.min += gaps;
             }
         }
+        if let Some(lines) = way.balance.filter(|lines| *lines > 1)
+            && !sizes.is_empty()
+        {
+            range.max = least_room(&sizes, way.gap, lines);
+        }
         range.max = range.max.max(range.min);
         range
+    }
+
+    /// Returns the sizes with margins an item asks for along the line it is in.
+    /// One that starts with a size of its own that it cannot leave asks for that.
+    fn item_range(&self, id: BoxId, child: BoxId, way: &Way) -> Range {
+        let mut range = self.outer_range(child, way.axes);
+        let basis = self.style(child).get(Property::FLEX_BASIS);
+        if basis.is(Word::AUTO) {
+            return range;
+        }
+        let item = self.flex_item(id, child, way, Logical::new(None, None), None);
+        let margins = way.main_margins(&item);
+        let is_stuck = |size: Len| {
+            size - margins > item.base && item.grow == 0.0
+                || size - margins < item.base && item.shrink == 0.0
+        };
+        if is_stuck(range.max) {
+            range.max = item.main + margins;
+        }
+        if !way.wraps && length(basis, None).is_some() && is_stuck(range.min) {
+            range.min = item.main + margins;
+        }
+        range
+    }
+
+    /// Returns the size along its lines a box with columns of items asks for, if
+    /// that is not the one of the widest item.
+    fn wrapped_size(&self, id: BoxId, way: &Way, children: &[BoxId]) -> Option<Len> {
+        let frame = self.frame(id, None);
+        let mut space = Space::of(Len::MAX, None);
+        space.percent.inline = None;
+        space.base = None;
+        let known = self.known_block(id, &space, &frame);
+        let known = known.or_else(|| self.block_limits(id, &space, &frame, Len::MAX).1);
+        let names = (Property::ALIGN_SELF, Property::ALIGN_ITEMS);
+        let is_simple = known.is_none()
+            && way.balance.is_none()
+            && children.iter().all(|child| {
+                let place = align::of_item(self.style(*child), self.style(id), names);
+                place.word != Word::BASELINE
+            });
+        if is_simple || children.is_empty() {
+            return None;
+        }
+        let limit = known.map_or(Len::MAX, |known| (known - frame.block()).or_zero());
+        let mut items: Vec<Item> = children
+            .iter()
+            .map(|child| {
+                let outer = self.outer_range(*child, way.axes).max;
+                let content = Logical::new(Some(outer), None);
+                let mut item = self.flex_item(id, *child, way, content, None);
+                item.cross = outer - way.cross_margins(&item);
+                if item.align.word == Word::BASELINE {
+                    let own = self.item_space(way, &item, content, None, Some(item.cross));
+                    item.fragment = Some(self.layout(item.id, &own));
+                }
+                item
+            })
+            .collect();
+        let mut rows = split(way, &items, limit);
+        for row in &mut rows {
+            self.find_cross(id, way, row, &mut items);
+        }
+        let gaps = Len(way.cross_gap.0.saturating_mul(rows.len() as i32 - 1));
+        Some(rows.iter().map(|row| row.cross).sum::<Len>() + gaps)
     }
 
     /// Returns the room for an item whose sizes along and across the items may
@@ -213,6 +304,18 @@ impl Engine<'_> {
         } else {
             Logical::new(cross, main)
         };
+        if let Some(lines) = way.balance.filter(|lines| *lines > 1)
+            && !item.is_along
+            && let Some(cross) = if way.is_row {
+                content.block
+            } else {
+                content.inline
+            }
+        {
+            let lines = i32::try_from(lines).unwrap_or(i32::MAX);
+            let gaps = Len(way.cross_gap.0.saturating_mul(lines - 1));
+            space.available = Len((cross - gaps).or_zero().0 / lines);
+        }
         space
     }
 
@@ -245,7 +348,7 @@ impl Engine<'_> {
             shrink: style.number(Property::FLEX_SHRINK),
             align: align::of_item(style, self.style(id), names),
             fragment: None,
-            baseline: Len::ZERO,
+            baseline: None,
         };
         if item.align.word == Word::NORMAL {
             item.align.word = Word::STRETCH;
@@ -521,6 +624,120 @@ impl Engine<'_> {
         }
     }
 
+    /// Moves lines of items, or items in a column, that would be cut by the end
+    /// of a column or page of what is around the box. `space_of` returns the
+    /// room an item was laid out in, and `main` is the size of the box along the
+    /// items. Returns how much higher all became.
+    fn page_flex(
+        &self,
+        way: &Way,
+        (rows, items, made): (&mut [Row], &mut [Item], &mut [(usize, Logical)]),
+        pages: Pages,
+        main: Len,
+        space_of: impl Fn(&Item) -> Space,
+    ) -> Len {
+        let axes = way.axes;
+        let mut all = None;
+        let height = |item: &Item| if way.is_row { item.cross } else { item.main };
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut first = 0;
+        for row in rows.iter() {
+            groups.push((first..first + row.items.len()).collect());
+            first += row.items.len();
+        }
+        if way.is_row {
+            groups = vec![groups.concat()];
+        }
+        for mut group in groups {
+            let extent = if way.is_row {
+                Len::ZERO
+            } else {
+                let own = group.first().zip(group.last());
+                own.map_or(Len::ZERO, |(first, last)| {
+                    main_sum(way, &items[*first..=*last])
+                }) - main
+            };
+            group.sort_by_key(|at| made[*at].1.block);
+            let mut spans: Vec<Band> = Vec::new();
+            let mut places = Vec::with_capacity(group.len());
+            let mut order: Vec<usize> = (0..rows.len()).collect();
+            if way.is_row {
+                order.sort_by_key(|at| rows[*at].start);
+                if way.is_cross_turned {
+                    order.reverse();
+                }
+                for at in &order {
+                    let tops = made.iter().filter(|own| rows[*at].items.contains(&own.0));
+                    let top = tops.map(|own| own.1.block).min().unwrap_or_default();
+                    let top = if way.is_cross_turned {
+                        top.or_zero()
+                    } else {
+                        rows[*at].start
+                    };
+                    spans.push(Band {
+                        start: top,
+                        size: rows[*at].cross,
+                        before: Len::ZERO,
+                        after: Len::ZERO,
+                        ..Band::default()
+                    });
+                }
+            }
+            for at in &group {
+                let (number, place) = made[*at];
+                let item = &items[number];
+                let row = if way.is_row {
+                    let row = order
+                        .iter()
+                        .position(|row| rows[*row].items.contains(&number));
+                    row.unwrap_or(0)
+                } else {
+                    let margins = self.plain_margins(item.id, axes, space_of(item).base);
+                    spans.push(Band {
+                        start: place.block,
+                        size: item.main,
+                        before: margins.start,
+                        after: margins.end,
+                        ..Band::default()
+                    });
+                    spans.len() - 1
+                };
+                places.push(Piece {
+                    id: item.id,
+                    first: row,
+                    last: row,
+                    top: place.block,
+                    height: height(item),
+                    grows: true,
+                    is_whole: false,
+                    space: space_of(item),
+                });
+            }
+            let moved = self.page_rows(pages, axes, &spans, &places);
+            for ((at, piece), grown) in group.iter().zip(&places).zip(&moved.pieces) {
+                let down = piece.top + moved.rows[piece.first];
+                made[*at].1.block = down;
+                let own = self.pages_of(piece.id, axes, pages, down);
+                let item = &mut items[made[*at].0];
+                item.fragment = Some(self.repaged(piece.id, &piece.space, axes, own, *grown));
+                if way.is_row {
+                    item.cross += *grown;
+                } else {
+                    item.main += *grown;
+                }
+            }
+            if way.is_row {
+                for (place, at) in order.iter().enumerate() {
+                    rows[*at].start += moved.rows[place];
+                    rows[*at].cross += moved.grown[place];
+                }
+            }
+            let end = extent + moved.all;
+            all = Some(all.map_or(end, |all: Len| all.max(end)));
+        }
+        all.unwrap_or_default()
+    }
+
     /// Lays out a box with flexible items.
     pub fn layout_flex(&self, id: BoxId, space: &Space) -> Fragment {
         let axes = self.axes(id);
@@ -578,7 +795,7 @@ impl Engine<'_> {
             item.fragment = Some(fragment);
         }
         for row in &mut rows {
-            self.find_cross(&way, row, &mut items);
+            self.find_cross(id, &way, row, &mut items);
         }
         let count = rows.len();
         let gaps = Len(way.cross_gap.0 * (count as i32 - 1).max(0));
@@ -599,19 +816,60 @@ impl Engine<'_> {
         let mut made: Vec<(usize, Logical)> = Vec::with_capacity(items.len());
         for (number, row) in rows.iter().enumerate() {
             self.place_row(id, &way, row, &items, main, inner_cross, &mut made);
-            if number == 0 {
-                builder.baseline = self.flex_baseline(&way, row, &items, &made, false);
+            let (is_first, is_final) = (number == 0, number + 1 == count);
+            let edges = if way.is_wrap_reversed {
+                (is_final, is_first)
+            } else {
+                (is_first, is_final)
+            };
+            if edges.0 {
+                builder.baseline = self.flex_baseline(id, &way, row, &items, &made, false);
             }
-            if number + 1 == count {
+            if edges.1 {
                 let first = made.len() - row.items.len();
-                builder.last_baseline = self.flex_baseline(&way, row, &items, &made[first..], true);
+                builder.last_baseline =
+                    self.flex_baseline(id, &way, row, &items, &made[first..], true);
             }
         }
         let (left, start) = (frame.left(), frame.start());
         builder.baseline = builder.baseline.map(|line| line + start);
         builder.last_baseline = builder.last_baseline.map(|line| line + start);
+        let mut higher = Len::ZERO;
+        let mut block = block;
+        if let Some(pages) = space.pages {
+            let pages = self.pages_inside(id, &frame, pages).from(start);
+            let more = self.page_flex(
+                &way,
+                (&mut rows, &mut items, &mut made),
+                pages,
+                main,
+                |item| {
+                    let mut own = self.item_space(&way, item, content, Some(item.main), None);
+                    own.is_definite = true;
+                    let cross = Some(item.cross).filter(|_| self.stretches(&way, item));
+                    if item.is_along {
+                        own.fixed.block = cross;
+                    } else {
+                        own.fixed.inline = cross.or(own.fixed.inline);
+                    }
+                    own
+                },
+            );
+            higher = more;
+            block = if height.is_none() {
+                block + more
+            } else if space.fixed.block.is_some() {
+                block
+            } else {
+                self.paged_block(id, &frame, space.pages, Len::ZERO, block)
+            };
+        }
         if has_rules(self.style(id)) {
-            let size = (main, inner_cross);
+            let size = if way.is_row {
+                (main, inner_cross + higher)
+            } else {
+                (main + higher, inner_cross)
+            };
             let gaps = self.flex_gaps(&way, &rows, &items, &made, size);
             builder.extra = Some(Box::new(Extra::Gaps(Gaps {
                 container: Container::Flex,
@@ -623,6 +881,7 @@ impl Engine<'_> {
                     gaps.1.clone()
                 },
                 rows: if way.is_row { gaps.1 } else { gaps.0 },
+                seen: Gaps::WHOLE,
             })));
         }
         for (number, at) in made {
@@ -683,50 +942,49 @@ impl Engine<'_> {
         between_items(&lines, size, way.is_reversed)
     }
 
-    /// Finds the size of a line across its items, and its base line.
-    fn find_cross(&self, way: &Way, row: &mut Row, items: &mut [Item]) {
-        let (mut above, mut below, mut whole) = (Len::ZERO, Len::ZERO, Len::ZERO);
-        let mut has_line = false;
+    /// Finds the size of a line across its items, and its base lines.
+    fn find_cross(&self, id: BoxId, way: &Way, row: &mut Row, items: &mut [Item]) {
+        let mut whole = Len::ZERO;
+        let mut sides: [Option<(Len, Len)>; 2] = [None; 2];
         for item in &mut items[row.items.clone()] {
-            let margins = way.margins(item);
             let outer = item.cross + way.cross_margins(item);
-            let is_auto = margins[2].is_none() || margins[3].is_none();
-            if item.align.word == Word::BASELINE && !is_auto {
-                let line = self.item_baseline(way, item);
-                item.baseline = line;
-                if has_line {
-                    above = above.max(line);
-                    below = below.max(outer - line);
-                } else {
-                    (above, below) = (line, outer - line);
-                    has_line = true;
-                }
-            } else {
+            item.baseline = self.flex_item_baseline(id, way, item);
+            let Some(Baseline { line, is_end }) = item.baseline else {
                 whole = whole.max(outer);
-            }
+                continue;
+            };
+            let side = sides[usize::from(is_end)].get_or_insert((line, outer - line));
+            *side = (side.0.max(line), side.1.max(outer - line));
         }
-        row.cross = whole.max(above + below).or_zero();
-        row.baseline = above;
+        for (at, side) in sides.into_iter().enumerate() {
+            let (near, far) = side.unwrap_or_default();
+            whole = whole.max(near + far);
+            row.baselines[at] = near;
+        }
+        row.cross = whole.or_zero();
     }
 
-    /// Returns where the base line of an item is, from the first edge of its
-    /// margins across the items.
-    fn item_baseline(&self, way: &Way, item: &Item) -> Len {
-        let fragment = item.fragment.as_ref().expect("it was laid out");
-        let margins = way.margins(item);
-        let before = margins[2].unwrap_or_default();
-        let own = if item.align.is_last {
-            fragment.last_baseline
-        } else {
-            fragment.baseline
+    /// Returns where the base line of an item is, from the edge of its margins
+    /// across the items, if it is aligned by that.
+    fn flex_item_baseline(&self, id: BoxId, way: &Way, item: &Item) -> Option<Baseline> {
+        let [_, _, Some(before), Some(after)] = way.margins(item) else {
+            return None;
         };
-        let usable = way.is_row && fragment.axes.is_parallel(way.axes);
-        let line = own.filter(|_| usable).unwrap_or(item.cross);
-        if way.is_cross_turned {
-            before + item.cross - line
-        } else {
-            before + line
+        if item.align.word != Word::BASELINE {
+            return None;
         }
+        let fragment = item.fragment.as_ref()?;
+        let is_far = if way.is_row {
+            way.axes.is_flipped
+        } else {
+            way.axes.is_rising != way.axes.is_reversed
+        };
+        let mut made = self.item_baseline(id, fragment, way.is_row, is_far, item.align.is_last);
+        if way.is_wrap_reversed {
+            made.line = item.cross - made.line;
+        }
+        made.line += if made.is_end { after } else { before };
+        Some(made)
     }
 
     /// Puts lines of items across the box.
@@ -858,11 +1116,9 @@ impl Engine<'_> {
         }
         let shift = match item.align.word {
             Word::BASELINE => {
-                if item.align.is_last {
-                    free.min(row.baseline - item.baseline).max(Len::ZERO)
-                } else {
-                    row.baseline - item.baseline
-                }
+                let own = item.baseline.unwrap_or_default();
+                let more = row.baselines[usize::from(own.is_end)] - own.line;
+                if own.is_end { free - more } else { more }
             }
             word => {
                 let own = self.axes(item.id);
@@ -900,26 +1156,30 @@ impl Engine<'_> {
     /// Returns the base line of a box with flexible items, from its content.
     fn flex_baseline(
         &self,
+        id: BoxId,
         way: &Way,
         row: &Row,
         items: &[Item],
         made: &[(usize, Logical)],
         is_last: bool,
     ) -> Option<Len> {
-        let own = made.iter().filter(|(number, _)| row.items.contains(number));
-        let aligned = own
-            .clone()
-            .find(|(number, _)| way.is_row && items[*number].align.word == Word::BASELINE);
-        let mut own = own;
-        let (number, at) = aligned.or_else(|| if is_last { own.last() } else { own.next() })?;
-        let fragment = items[*number].fragment.as_ref()?;
-        let line = if is_last {
-            fragment.last_baseline
-        } else {
-            fragment.baseline
-        };
-        let line = line.filter(|_| fragment.axes.is_parallel(way.axes));
-        Some(at.block + line.unwrap_or(fragment.logical(way.axes).block))
+        let mut offers = Offers::default();
+        let mut made: Vec<&(usize, Logical)> = made.iter().collect();
+        if !way.is_row && way.is_reversed {
+            made.reverse();
+        }
+        for (number, at) in made {
+            if !row.items.contains(number) {
+                continue;
+            }
+            let item = &items[*number];
+            let fragment = item.fragment.as_ref()?;
+            let size = fragment.logical(way.axes).block;
+            let own = self.item_baseline(id, fragment, true, way.axes.is_flipped, is_last);
+            let side = item.baseline.filter(|_| way.is_row).map(|own| own.is_end);
+            offers.add(at.block + own.from_start(size), side, is_last);
+        }
+        offers.best()
     }
 
     /// Returns where something would be that is placed, if it was the only
@@ -949,7 +1209,12 @@ impl Engine<'_> {
             is_last: false,
         };
         let along = align::spread(justify, two, 1, way.is_reversed, is_left).before;
-        let across = self.item_shift(align.word, two, way, self.axes(child));
+        let word = match align.word {
+            Word::BASELINE if align.is_last => Word::END,
+            Word::BASELINE => Word::START,
+            other => other,
+        };
+        let across = self.item_shift(word, two, way, self.axes(child));
         let edge = |shift: Len, is_turned: bool, whole: Len| match (shift.0, is_turned) {
             (1, _) => (whole.half(), Edge::Center),
             (0, false) | (2, true) => (Len::ZERO, Edge::Start),
@@ -981,28 +1246,126 @@ fn main_sum(way: &Way, items: &[Item]) -> Len {
     used + gaps
 }
 
+/// Returns the room each item takes along its line, for finding where lines
+/// end. Those of balanced lines take no less than nothing.
+fn extents(way: &Way, items: &[Item]) -> Vec<Len> {
+    let own = items
+        .iter()
+        .map(|item| item.main + way.main_margins(item))
+        .map(|own| {
+            if way.balance.is_some() {
+                own.or_zero()
+            } else {
+                own
+            }
+        });
+    own.collect()
+}
+
+/// Returns where lines start that take as much as fits into some room.
+fn greedy(sizes: &[Len], gap: Len, room: Len) -> Vec<usize> {
+    let mut starts = vec![0];
+    let mut used = Len::ZERO;
+    for (at, own) in sizes.iter().copied().enumerate() {
+        let start = starts[starts.len() - 1];
+        if at > start && used + gap + own > room {
+            starts.push(at);
+            used = own;
+        } else {
+            used += own + if at > start { gap } else { Len::ZERO };
+        }
+    }
+    starts
+}
+
+/// Returns the least room in which items fit into a number of lines.
+fn least_room(sizes: &[Len], gap: Len, lines: usize) -> Len {
+    let mut low = sizes.iter().copied().max().unwrap_or_default().0;
+    let all: i64 = sizes.iter().map(|own| i64::from((*own + gap).0)).sum();
+    let mut high = (all - i64::from(gap.0)).clamp(low.into(), Len::MAX.0.into()) as i32;
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if greedy(sizes, gap, Len(middle)).len() <= lines {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    Len(high)
+}
+
+/// Returns where a number of lines start that leave as evenly much room as can
+/// be: the sum of the squares of what they leave is the least there is. If
+/// several ways are as good, the first lines get the most items.
+fn balanced(sizes: &[Len], gap: Len, room: Len, lines: usize) -> Option<Vec<usize>> {
+    let count = sizes.len();
+    if count.saturating_mul(count).saturating_mul(lines) > MOST_BALANCING {
+        return None;
+    }
+    let mut costs = vec![f64::INFINITY; count + 1];
+    costs[count] = 0.0;
+    let mut ends = vec![0; lines * (count + 1)];
+    for line in (0..lines).rev() {
+        let mut own = vec![f64::INFINITY; count + 1];
+        for start in 0..count {
+            let mut used = Len::ZERO;
+            for end in start + 1..=count {
+                used += sizes[end - 1] + if end > start + 1 { gap } else { Len::ZERO };
+                if used > room && end > start + 1 {
+                    break;
+                }
+                let left = f64::from((room - used).or_zero().0);
+                let cost = left * left + costs[end];
+                if cost < f64::INFINITY && cost <= own[start] {
+                    own[start] = cost;
+                    ends[line * (count + 1) + start] = end;
+                }
+            }
+        }
+        costs = own;
+    }
+    if costs[0] == f64::INFINITY {
+        return None;
+    }
+    let mut starts = Vec::with_capacity(lines);
+    let mut at = 0;
+    for line in 0..lines {
+        starts.push(at);
+        at = ends[line * (count + 1) + at];
+    }
+    Some(starts)
+}
+
 /// Splits items into lines that fit into some room.
 fn split(way: &Way, items: &[Item], room: Len) -> Vec<Row> {
     let row = |items: std::ops::Range<usize>| Row {
         items,
         cross: Len::ZERO,
-        baseline: Len::ZERO,
+        baselines: [Len::ZERO; 2],
         start: Len::ZERO,
     };
     if !way.wraps || items.is_empty() {
         return vec![row(0..items.len())];
     }
-    let mut rows = Vec::new();
-    let (mut start, mut used) = (0, Len::ZERO);
-    for (at, item) in items.iter().enumerate() {
-        let own = item.main + way.main_margins(item);
-        if at > start && used + way.gap + own > room {
-            rows.push(row(start..at));
-            (start, used) = (at, own);
-        } else {
-            used += own + if at > start { way.gap } else { Len::ZERO };
+    let sizes = extents(way, items);
+    let starts = match way.balance {
+        Some(least) => {
+            let least = least.min(items.len());
+            let room = if room == Len::MAX {
+                least_room(&sizes, way.gap, least)
+            } else {
+                room
+            };
+            let starts = greedy(&sizes, way.gap, room);
+            let lines = starts.len().max(least);
+            balanced(&sizes, way.gap, room, lines).unwrap_or(starts)
         }
-    }
-    rows.push(row(start..items.len()));
-    rows
+        None => greedy(&sizes, way.gap, room),
+    };
+    let ends = starts.iter().skip(1).copied().chain([items.len()]);
+    starts
+        .iter()
+        .zip(ends)
+        .map(|(start, end)| row(*start..end))
+        .collect()
 }
