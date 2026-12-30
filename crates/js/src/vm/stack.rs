@@ -1,7 +1,8 @@
 //! The registers and frames of running functions.
 
-use crate::code::{Compiled, Env};
+use crate::code::{Code, Compiled, Env};
 use crate::object::Obj;
+use crate::syntax::ast::FunctionKind;
 use crate::value::Value;
 use gc::{Gc, Marker, Trace};
 use std::cell::{Cell, UnsafeCell};
@@ -39,6 +40,52 @@ pub(super) struct Frame {
     pub to: u16,
     /// Whether native code called the function.
     pub is_entry: bool,
+}
+
+/// Where a function that is about to be added has its registers and where its
+/// result goes.
+#[derive(Clone, Copy)]
+pub(super) struct Landing {
+    /// The register of `this`, which the arguments follow.
+    pub base: usize,
+    /// The top of the registers before the call.
+    pub old_top: usize,
+    /// The register of the caller for the result.
+    pub to: u16,
+}
+
+impl Frame {
+    /// Reports whether all that is left to do is to return what register
+    /// `result` gets from the function that was called last.
+    fn is_over(&self, mut result: u16) -> bool {
+        const FAR: usize = 64;
+        let template = self.code.template;
+        let is_plain = template.strict
+            && !template.is_async
+            && !template.is_generator
+            && template.kind != FunctionKind::DerivedConstructor
+            && self.instance.is_empty();
+        let at = self.next.saturating_sub(1) as u32;
+        let mut handlers = self.code.handlers.iter();
+        if !is_plain || handlers.any(|own| own.start <= at && at < own.end) {
+            return false;
+        }
+        let mut next = self.next;
+        for _ in 0..FAR {
+            let Some(op) = self.code.ops.get(next) else {
+                return false;
+            };
+            next += 1;
+            match op.code {
+                Code::Jump if op.get_wide() >= 0 => next += op.get_wide() as usize,
+                Code::Move if op.b == result => result = op.a,
+                Code::Move if op.a != result => {}
+                Code::Return => return op.x == 0 && op.a == result,
+                _ => return false,
+            }
+        }
+        false
+    }
 }
 
 unsafe impl Trace for Frame {
@@ -124,6 +171,57 @@ impl Stack {
         let frame = unsafe { (*self.frames.get()).pop().unwrap_unchecked() };
         self.top.set(frame.old_top);
         frame
+    }
+
+    /// Makes room for a function that an instruction calls with `count`
+    /// arguments: removes the functions native code did not call since that only
+    /// wait for the result of another one to return it. Returns where the new
+    /// function goes.
+    #[cold]
+    pub(super) fn collapse(&self, landing: Landing, count: usize) -> Landing {
+        let frames = unsafe { &mut *self.frames.get() };
+        let first = frames.iter().rposition(|own| own.is_entry).unwrap_or(0);
+        let old = frames.split_off(first);
+        let mut gone: Option<Landing> = None;
+        let mut shift = 0;
+        let mut rest = old.into_iter().peekable();
+        while let Some(mut frame) = rest.next() {
+            let next = rest.peek().map(|own| (own.base, own.to));
+            let (end, to) = next.unwrap_or((landing.base, landing.to));
+            let start = frame.base;
+            if let Some(gone) = gone.take() {
+                shift = start - gone.base;
+                frame.to = gone.to;
+                frame.old_top = gone.old_top;
+            } else if !frame.is_entry {
+                frame.old_top -= shift;
+            }
+            frame.base = start - shift;
+            if !frame.is_entry && frame.is_over(to) {
+                gone = Some(Landing {
+                    base: frame.base,
+                    old_top: frame.old_top,
+                    to: frame.to,
+                });
+                continue;
+            }
+            self.pull(start, end - start, shift);
+            frames.push(frame);
+        }
+        let place = gone.unwrap_or(Landing {
+            base: landing.base - shift,
+            old_top: landing.old_top - shift,
+            to: landing.to,
+        });
+        self.pull(landing.base, count + 1, landing.base - place.base);
+        self.set_top(place.old_top);
+        place
+    }
+
+    /// Moves registers down.
+    fn pull(&self, start: usize, count: usize, by: usize) {
+        let from = self.register(start);
+        unsafe { from.sub(by).copy_from(from, count) };
     }
 }
 

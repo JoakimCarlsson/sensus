@@ -21,7 +21,7 @@ use crate::symbol::{Key, Symbol, SymbolUse};
 use crate::value::{Kind, Result, Value};
 use crate::vm::{Args, ErrorKind, NativeFn, Proto, Vm};
 use ::locale::data::shared;
-use ::locale::negotiate::{DEFAULT, available, is_supported};
+use ::locale::negotiate::{DEFAULT, Service};
 use ::locale::part::Part;
 use ::locale::tag::{Tag, canonical_type, is_type};
 use std::cell::Cell;
@@ -292,7 +292,17 @@ impl Vm {
         self.put(space, self.key(&name), class.into(), Attributes::HIDDEN);
         self.add_tag(object, &format!("Intl.{name}"));
         if proto != Proto::Locale {
-            self.add_methods(class, &[("supportedLocalesOf", 1, supported_locales_of)]);
+            let service = match proto {
+                Proto::PluralRules => Service::Plurals,
+                Proto::Segmenter => Service::Segments,
+                Proto::Collator => Service::Sorting,
+                Proto::ListFormat => Service::Lists,
+                _ => Service::Common,
+            };
+            let key = self.key("supportedLocalesOf");
+            let host = (service as usize, 0);
+            let method = self.new_host_native(key, 1, supported_locales_of, Vec::new(), host);
+            self.put(class, key, method.into(), Attributes::HIDDEN);
         }
         (class, object)
     }
@@ -300,14 +310,15 @@ impl Vm {
 
 /// Finds the language to use and the types of keys: those of options, then those
 /// of the tag. The language of the browser is used if none is asked for.
-fn resolve(vm: &Vm, requested: &[Tag], keywords: &[Keyword]) -> Resolved {
+fn resolve(vm: &Vm, service: Service, requested: &[Tag], keywords: &[Keyword]) -> Resolved {
     let found = requested
         .iter()
-        .find_map(|tag| Some((available(tag)?, tag)));
+        .find_map(|tag| Some((service.available(tag)?, tag)));
     let (mut tag, wanted) = match found {
         Some((name, wanted)) => (Tag::parse(&name).unwrap_or_default(), Some(wanted)),
         None => {
-            let usual = Tag::parse(&vm.language.borrow()).and_then(|tag| available(&tag));
+            let usual = Tag::parse(&vm.language.borrow());
+            let usual = usual.and_then(|tag| service.available(&tag));
             let usual = usual.as_deref().unwrap_or(DEFAULT);
             (Tag::parse(usual).unwrap_or_default(), None)
         }
@@ -339,7 +350,8 @@ fn supported_locales_of(vm: &Vm, args: &Args) -> Result {
     let tags = vm.read_tags(args.get(0))?;
     let options = vm.coerce_options(args.get(1))?;
     vm.matcher_option(options)?;
-    let tags = tags.iter().filter(|tag| is_supported(tag));
+    let service = Service::of(args.host().0);
+    let tags = tags.iter().filter(|tag| service.available(tag).is_some());
     let texts: Vec<String> = tags.map(ToString::to_string).collect();
     Ok(vm.text_array(texts.iter().map(String::as_str)).into())
 }

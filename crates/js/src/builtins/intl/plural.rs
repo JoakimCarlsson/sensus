@@ -4,6 +4,7 @@ use super::{Stored, resolve};
 use crate::object::Obj;
 use crate::value::Result;
 use crate::vm::{Args, Proto, Vm};
+use ::locale::negotiate::Service;
 use ::locale::number::{Digits, Formatter, Grouping, Kind, Notation, Options, SignDisplay};
 use ::locale::plural::Rules;
 
@@ -37,7 +38,7 @@ fn construct(vm: &Vm, args: &Args) -> Result {
     let notation = vm.compact_option(options, notation)?;
     let is_compact = matches!(notation, Notation::Compact { .. });
     let digits = vm.digit_options(options, (0, 3), is_compact)?;
-    let tag = resolve(vm, &requested, &[]).tag;
+    let tag = resolve(vm, Service::Plurals, &requested, &[]).tag;
     let options = Options {
         kind: Kind::Plain,
         notation,

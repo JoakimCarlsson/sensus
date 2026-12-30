@@ -689,11 +689,14 @@ impl<'a> Lexer<'a> {
             }
             '0'..='7' => {
                 *old = true;
+                let most = if c <= 51 { 3 } else { 2 };
                 let mut value = c - 48;
+                let mut count = 1;
                 while let digit @ b'0'..=b'7' = self.byte(0)
-                    && value * 8 + u32::from(digit - b'0') < 256
+                    && count < most
                 {
                     value = value * 8 + u32::from(digit - b'0');
+                    count += 1;
                     self.at += 1;
                 }
                 value

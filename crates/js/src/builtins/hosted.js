@@ -42,7 +42,9 @@
         result.length = index;
         return result;
       }
-      const [list, length] = sized(items);
+      const pair = sized(items);
+      const list = pair[0];
+      const length = pair[1];
       const result = isConstructor(this) ? new this(length) : arrayOf(length);
       for (; index < length; index++) {
         const item = await list[index];

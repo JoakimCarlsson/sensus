@@ -12,6 +12,16 @@ use crate::syntax::names::{Name, decode_wtf8, known};
 /// The message for something that cannot be assigned to.
 const BAD_TARGET: &str = "Invalid left-hand side in assignment";
 
+/// Fails if a part of a pattern is a call.
+fn refuse_call(pattern: &Pattern) -> Result<()> {
+    match pattern {
+        Pattern::Target(expr) if matches!(bare(expr).kind, ExprKind::Call { .. }) => {
+            error(expr.at as usize, "Invalid destructuring assignment target")
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The meaning of an operator between two operands.
 #[derive(Clone, Copy)]
 enum Infix {
@@ -224,6 +234,7 @@ impl<'a> Parser<'a> {
                                 );
                             }
                             let inner = self.pattern_of(expr, declares)?;
+                            refuse_call(&inner)?;
                             rest = Some(self.arena.add(inner));
                         }
                     }
@@ -256,7 +267,7 @@ impl<'a> Parser<'a> {
                             let inner = if declares {
                                 self.pattern_of(expr, true)?
                             } else {
-                                self.simple_target(expr, false, "`...` must be followed by an assignable reference in assignment contexts")?
+                                self.simple_target(expr, true, "`...` must be followed by an assignable reference in assignment contexts")?
                             };
                             if declares && !matches!(inner, Pattern::Ident(..)) {
                                 return error(
@@ -297,13 +308,16 @@ impl<'a> Parser<'a> {
             if declares {
                 self.check_declares(target)?;
             }
+            refuse_call(target)?;
             return Ok(Element {
                 pattern: *target,
                 default: Some(value),
             });
         }
+        let pattern = self.pattern_of(expr, declares)?;
+        refuse_call(&pattern)?;
         Ok(Element {
-            pattern: self.pattern_of(expr, declares)?,
+            pattern,
             default: None,
         })
     }

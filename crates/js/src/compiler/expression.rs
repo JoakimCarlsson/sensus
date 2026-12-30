@@ -13,6 +13,22 @@ use crate::value::Value;
 use crate::vm::ErrorKind;
 use std::cell::Cell;
 
+/// Reports whether evaluating an expression surely runs nothing else.
+fn is_still(expr: &Expr) -> bool {
+    matches!(
+        bare(expr).kind,
+        ExprKind::Number(_)
+            | ExprKind::String(_)
+            | ExprKind::BigInt(_)
+            | ExprKind::Boolean(_)
+            | ExprKind::Null
+            | ExprKind::This
+            | ExprKind::Ident(_)
+            | ExprKind::Regex(..)
+            | ExprKind::Function(_)
+    )
+}
+
 /// Something that can be read and assigned to, whose parts are evaluated.
 pub(super) enum Reference {
     /// A variable. If a register is given, it holds the object of a `with` that
@@ -1122,6 +1138,18 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
             _ => None,
         };
         let naming = self.naming(target);
+        let known = match &reference {
+            Reference::Variable(_, found, None)
+                if op == AssignOp::Plain
+                    && self.strict
+                    && matches!(found.place, Place::Global)
+                    && found.objects.is_empty()
+                    && !is_still(value) =>
+            {
+                self.note_global(target)?
+            }
+            _ => None,
+        };
         match op {
             AssignOp::Plain => {
                 if let Some(own) = own.filter(|_| writes_last(value)) {
@@ -1137,6 +1165,9 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
                     }
                 };
                 self.at = at;
+                if let Some((name, known)) = known {
+                    self.check_global(name, known)?;
+                }
                 self.write_reference(&reference, register)?;
                 Ok(register)
             }
@@ -1179,6 +1210,27 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
                 Ok(result)
             }
         }
+    }
+
+    /// Notes in a register whether there is the global variable something is
+    /// about to be assigned to.
+    fn note_global(&mut self, target: &Pattern<'a>) -> Result<Option<(Name, Reg)>> {
+        let Pattern::Ident(name, _) = target else {
+            return Ok(None);
+        };
+        let known = self.temp();
+        let key = self.unit.key(*name);
+        let cache = self.cache(key)?;
+        self.emit_wide(Code::HasGlobal, 0, known, cache.into());
+        Ok(Some((*name, known)))
+    }
+
+    /// Fails unless there was a global variable, as a register says.
+    fn check_global(&mut self, name: Name, known: Reg) -> Result {
+        let skip = self.jump(Code::JumpIf, known);
+        let message = format!("{} is not defined", self.unit.display(name));
+        self.throw(crate::vm::ErrorKind::Reference, &message);
+        self.land(skip)
     }
 
     /// Turns the key of a reference into one that can be used twice.

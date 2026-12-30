@@ -588,9 +588,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
                 self.emit(Code::Next, 0, value, iterator, 0);
             }
             ForKind::AwaitOf => {
-                let nothing = self.temp();
-                self.load(nothing, Value::UNDEFINED);
-                self.emit(Code::CallNext, 0, value, iterator, nothing);
+                self.emit(Code::CallNext, 0, value, iterator, super::NONE);
                 self.emit(Code::Await, 0, value, value, 0);
                 self.emit(Code::Unpack, 2, value, value, 0);
             }

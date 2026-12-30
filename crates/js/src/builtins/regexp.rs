@@ -741,8 +741,9 @@ pub(super) fn expand(
 
 /// Replaces matches of a regular expression nobody changed.
 fn replace_own(vm: &Vm, object: Obj, text: JsStr, replacement: Value, is_function: bool) -> Result {
-    let regex = data(&object).regex.borrow().clone();
-    let flags = regex.flags();
+    let mut regex = data(&object).regex.borrow().clone();
+    let mut flags = regex.flags();
+    let is_global = flags.global;
     let key = vm.state.keys.last_index;
     let mut output = Builder::with_capacity(text.len());
     let template = if is_function {
@@ -754,20 +755,25 @@ fn replace_own(vm: &Vm, object: Obj, text: JsStr, replacement: Value, is_functio
         template.is_some_and(|template| template.chars().find(Chars::Latin1(b"$"), 0).is_none());
     let mut done = 0;
     let mut start = 0;
-    if flags.global {
+    if is_global {
         vm.set_value(object.into(), key, Value::ZERO, true)?;
-    } else if flags.sticky {
+    } else {
         let last = vm.to_length(vm.get(object, key)?)?;
-        if last > text.len() as f64 {
-            vm.set_value(object.into(), key, Value::ZERO, true)?;
-            return Ok(text.into());
+        regex = data(&object).regex.borrow().clone();
+        flags = regex.flags();
+        if flags.global || flags.sticky {
+            if last > text.len() as f64 {
+                vm.set_value(object.into(), key, Value::ZERO, true)?;
+                return Ok(text.into());
+            }
+            start = last as usize;
         }
-        start = last as usize;
     }
+    let keeps_place = !is_global && (flags.global || flags.sticky);
     let mut last = None;
     while start <= text.len() {
         let Some(captures) = vm.find_match(&regex, text, start, flags.sticky)? else {
-            if !flags.global && flags.sticky {
+            if keeps_place {
                 vm.set_value(object.into(), key, Value::ZERO, true)?;
             }
             break;
@@ -803,8 +809,8 @@ fn replace_own(vm: &Vm, object: Obj, text: JsStr, replacement: Value, is_functio
         }
         done = to;
         last = Some(captures);
-        if !flags.global {
-            if flags.sticky {
+        if !is_global {
+            if keeps_place {
                 vm.set_value(object.into(), key, to.into(), true)?;
             }
             break;

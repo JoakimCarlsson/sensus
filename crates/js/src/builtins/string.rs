@@ -590,6 +590,15 @@ fn is_final_sigma(before: &[char], after: &[char]) -> bool {
         && !is_letter(after.iter().find(|c| !is_ignored(c)))
 }
 
+/// Returns what a character changes to, or the character itself where that is
+/// newer than the rest of what is known about characters.
+fn assigned(c: char, changed: impl Iterator<Item = char> + Clone) -> impl Iterator<Item = char> {
+    let is_new = |c: char| unicode::category(c) == unicode::Category::Unassigned;
+    let own = (is_new(c) || changed.clone().any(is_new)).then_some(c);
+    let changed = own.is_none().then_some(changed);
+    own.into_iter().chain(changed.into_iter().flatten())
+}
+
 /// Returns text in lower or upper case.
 fn change_case(vm: &Vm, text: JsStr, upper: bool) -> Value {
     if let Chars::Latin1(bytes) = text.chars()
@@ -616,7 +625,7 @@ fn change_case(vm: &Vm, text: JsStr, upper: bool) -> Value {
     each_part(text.chars(), |part| match part {
         Ok(part) if upper => part
             .chars()
-            .flat_map(char::to_uppercase)
+            .flat_map(|c| assigned(c, c.to_uppercase()))
             .for_each(|c| result.push_code_point(c.into())),
         Ok(part) => {
             let chars: Vec<char> = part.chars().collect();
@@ -626,8 +635,7 @@ fn change_case(vm: &Vm, text: JsStr, upper: bool) -> Value {
                     result.push(if is_final { 0x3c2 } else { 0x3c3 });
                     continue;
                 }
-                c.to_lowercase()
-                    .for_each(|c| result.push_code_point(c.into()));
+                assigned(*c, c.to_lowercase()).for_each(|c| result.push_code_point(c.into()));
             }
         }
         Err(lone) => result.push(lone),

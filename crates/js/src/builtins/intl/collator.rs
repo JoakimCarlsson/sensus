@@ -4,7 +4,7 @@ use super::{Keyword, Stored, is_type, number::name_of, resolve};
 use crate::object::Obj;
 use crate::value::{Result, Value};
 use crate::vm::{Args, Proto, Vm};
-use ::locale::negotiate::DEFAULT;
+use ::locale::negotiate::{DEFAULT, Service};
 use ::locale::sort::{self, CaseFirst, Sensitivity, Settings};
 use std::cmp::Ordering;
 
@@ -54,6 +54,7 @@ impl Vm {
         let case = self.checked_option(options, "caseFirst", is_case)?;
         let resolved = resolve(
             self,
+            Service::Sorting,
             &requested,
             &[
                 Keyword {

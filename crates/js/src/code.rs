@@ -65,6 +65,8 @@ operations! {
     /// `r[a]` = the global variable of cache `wide`; with `x` a missing one
     /// is `undefined`
     GetGlobal,
+    /// `r[a]` = whether there is the global variable of cache `wide`
+    HasGlobal,
     /// The global variable of cache `wide` = `r[a]`; `x` is strict mode
     SetGlobal,
     /// Gives the global variable constant `wide` its first value `r[a]`; `x` is
@@ -284,7 +286,7 @@ operations! {
     /// next instruction if there is one
     Next,
     /// `r[a]` = the result of calling `next` of the iterator `r[b]`,
-    /// `r[b+1]` with `r[c]`
+    /// `r[b+1]` with `r[c]`, if there is one
     CallNext,
     /// Skips the next instruction if the result `r[b]` says that the iterator
     /// goes on. `r[a]` = its value, for `x` = 1 only when it is finished and for
@@ -453,6 +455,9 @@ pub struct Script {
     pub first_line: u32,
     /// Offsets at which lines start, found when needed.
     pub lines: OnceCell<Vec<u32>>,
+    /// Whether something in it may ask functions for their `arguments`, found
+    /// when needed.
+    pub asks_arguments: OnceCell<bool>,
     /// What the host wants to know when it asks for modules.
     pub mark: String,
     /// A number different from that of all other scripts.
@@ -460,6 +465,16 @@ pub struct Script {
 }
 
 impl Script {
+    /// Reports whether something in it may ask functions for their
+    /// `arguments`.
+    pub fn asks_arguments(&self) -> bool {
+        const MARK: &[u8] = b".arguments";
+        *self.asks_arguments.get_or_init(|| {
+            let mut parts = self.source.split(|byte| *byte == MARK[0]).skip(1);
+            parts.any(|part| part.starts_with(&MARK[1..]))
+        })
+    }
+
     /// Returns the name programs and users see.
     pub fn shown_name(&self) -> &str {
         self.alias.as_deref().unwrap_or(&self.name)

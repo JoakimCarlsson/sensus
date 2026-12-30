@@ -199,6 +199,13 @@ impl Vm {
         Err(self.fail(ErrorKind::Reference, &message))
     }
 
+    /// Reports whether there is a global variable.
+    pub(super) fn has_global(&self, key: Key) -> Result<bool> {
+        let realm = self.realm();
+        let is_lexical = realm.lexicals.borrow().contains_key(&key);
+        Ok(is_lexical || self.has_property(realm.global, key)?)
+    }
+
     /// Assigns to a global variable.
     pub(super) fn set_global(&self, key: Key, value: Value, strict: bool) -> Result<()> {
         let realm = self.realm();

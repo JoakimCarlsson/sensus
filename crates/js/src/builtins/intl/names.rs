@@ -5,6 +5,7 @@ use crate::object::Obj;
 use crate::value::{Result, Value};
 use crate::vm::{Args, ErrorKind, Proto, Vm};
 use ::locale::names::{Names, Subject};
+use ::locale::negotiate::Service;
 use ::locale::number::Width;
 use ::locale::tag::{Tag, canonical_type, is_region, is_script};
 
@@ -74,7 +75,7 @@ fn construct(vm: &Vm, args: &Args) -> Result {
     let has_codes = vm.choice(options, "fallback", &choices, Some(true))?;
     let choices = [("dialect", true), ("standard", false)];
     let has_dialects = vm.choice(options, "languageDisplay", &choices, Some(true))?;
-    let tag = resolve(vm, &requested, &[]).tag;
+    let tag = resolve(vm, Service::Common, &requested, &[]).tag;
     let data = DisplayNames {
         tag: tag.to_string(),
         subject,

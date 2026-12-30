@@ -206,7 +206,10 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
         let needs_arguments = self
             .ops
             .iter()
-            .any(|op| matches!(op.code, Code::NewArguments | Code::RestArguments));
+            .any(|op| matches!(op.code, Code::NewArguments | Code::RestArguments))
+            || template.kind == FunctionKind::Normal
+                && !template.strict
+                && template.script.asks_arguments();
         let external = self.ops.len() * 8 + self.caches.len() * 48 + self.constants.len() * 8;
         self.unit.vm.heap.add_external(external);
         Ok(self.unit.vm.heap.alloc(Compiled {
@@ -590,7 +593,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
             }
             let free = self.next;
             let register = self.temp();
-            let mut found: Found = self.resolve_from(variable.name, outside);
+            let mut found: Found = self.resolve_from(variable.name, outside, false);
             found.objects.clear();
             self.read_place(variable.name, &found, register, false)?;
             self.initialize(variable.name, register)?;
@@ -760,7 +763,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
             .iter()
             .rposition(|scope| matches!(scope.usage, ScopeUse::Function | ScopeUse::Vars));
         let count = count.map_or(1, |at| at + 1);
-        let found = self.resolve_from(name, count);
+        let found = self.resolve_from(name, count, true);
         if found.objects.is_empty() && matches!(found.place, Place::Global) {
             self.init_global(name, register, 3);
         } else {

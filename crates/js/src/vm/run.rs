@@ -2,7 +2,7 @@
 
 use super::generator::Phase;
 use super::operate::function_data;
-use super::stack::{FRAMES, Frame, REGISTERS};
+use super::stack::{FRAMES, Frame, Landing, REGISTERS};
 use super::{ArgumentsData, Descriptor, ErrorKind, Proto, Vm};
 use crate::buffer::ViewData;
 use crate::code::{Code, Compiled, Env, Op, Template};
@@ -63,18 +63,35 @@ impl Vm {
     fn enter(
         &self,
         function: Obj,
-        base: usize,
+        mut base: usize,
         count: usize,
         new_target: Value,
         instance: Value,
-        to: Option<u16>,
+        mut to: Option<u16>,
     ) -> Result<()> {
         let stack = &self.state.stack;
         let data = function_data(&function);
         let code = self.code_of(data.template)?;
         let registers = code.registers as usize;
-        if base + registers + count + 1 > REGISTERS || stack.depth() + 1 > FRAMES - 8 {
-            return Err(self.fail(ErrorKind::Range, "Maximum call stack size exceeded"));
+        let is_full = |base: usize| {
+            base + registers + count + 1 > REGISTERS || stack.depth() + 1 > FRAMES - 8
+        };
+        let mut old_top = stack.top();
+        if is_full(base) {
+            if let Some(own) = to
+                && !self.is_interrupted()
+            {
+                let place = Landing {
+                    base,
+                    old_top,
+                    to: own,
+                };
+                let place = stack.collapse(place, count);
+                (base, old_top, to) = (place.base, place.old_top, Some(place.to));
+            }
+            if is_full(base) {
+                return Err(self.fail(ErrorKind::Range, "Maximum call stack size exceeded"));
+            }
         }
         let args = if code.needs_arguments {
             unsafe { std::slice::from_raw_parts(stack.register(base + 1), count) }.to_vec()
@@ -93,7 +110,7 @@ impl Vm {
             generator: None,
             args,
             base,
-            old_top: stack.top(),
+            old_top,
             next: 0,
             to: to.unwrap_or(0),
             is_entry: to.is_none(),
@@ -449,6 +466,10 @@ impl Vm {
                             tri!(self.get_global(cache, op.x != 0))
                         };
                         set!(op.a, value);
+                    }
+                    Code::HasGlobal => {
+                        let key = cache!(op.get_wide()).key;
+                        set!(op.a, tri!(self.has_global(key)).into());
                     }
                     Code::SetGlobal => {
                         let key = cache!(op.get_wide()).key;
@@ -954,12 +975,12 @@ impl Vm {
                         if !value.is_undefined() {
                             let message =
                                 "Derived constructors may only return object or undefined";
-                            tri!(Err(self.fail(ErrorKind::Type, message)))
+                            tri!(Err(self.fail_outside(ErrorKind::Type, message)))
                         }
                         if this.is_empty() {
                             let message = "Must call super constructor in derived class before \
                                            accessing 'this' or returning from derived constructor";
-                            tri!(Err(self.fail(ErrorKind::Reference, message)))
+                            tri!(Err(self.fail_outside(ErrorKind::Reference, message)))
                         }
                         finish!(this);
                     }
@@ -1208,7 +1229,11 @@ impl Vm {
                         }
                     }
                     Code::CallNext => {
-                        let value = tri!(self.call(r!(op.b + 1), r!(op.b), &[r!(op.c)]));
+                        let value = if op.c == NONE {
+                            tri!(self.call(r!(op.b + 1), r!(op.b), &[]))
+                        } else {
+                            tri!(self.call(r!(op.b + 1), r!(op.b), &[r!(op.c)]))
+                        };
                         set!(op.a, value);
                     }
                     Code::Unpack => {

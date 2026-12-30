@@ -46,6 +46,7 @@ impl Vm {
             name: name.to_owned(),
             first_line,
             lines: OnceCell::new(),
+            asks_arguments: OnceCell::new(),
             id: self.next_script.replace(self.next_script.get() + 1),
         })
     }
