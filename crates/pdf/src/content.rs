@@ -132,7 +132,7 @@ impl Shared {
         let packed = compress::zlib(&rows);
         let id = self.file.reserve();
         if width * height > 4096 {
-            let photo = image::write_jpeg(&surface.to_bitmap(), 92);
+            let photo = image::write_jpeg(&surface.to_bitmap(), 92, true);
             if photo.len() * 2 < packed.len() {
                 self.file
                     .set_stream(id, &format!("{own} /Filter /DCTDecode"), &photo);

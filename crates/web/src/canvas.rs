@@ -457,7 +457,10 @@ fn write(own: &Written, kind: &str, quality: Value) -> (Vec<u8>, &'static str) {
                 *pixel = [own[0], own[1], own[2], 255];
             }
             let quality = (quality.unwrap_or(0.92) * 100.0).round() as u8;
-            (image::write_jpeg(&bitmap, quality), "image/jpeg")
+            (
+                image::write_jpeg(&bitmap, quality, quality >= 100),
+                "image/jpeg",
+            )
         }
         "image/webp" => {
             let quality = quality.unwrap_or(0.8);

@@ -105,7 +105,7 @@ fn frame(agent: &Agent, session: &Session, cast: &mut Cast) -> Option<Json> {
         return None;
     }
     let bytes = if cast.is_jpeg {
-        image::write_jpeg(&bitmap, cast.quality)
+        image::write_jpeg(&bitmap, cast.quality, false)
     } else {
         image::write_png(&bitmap)
     };
@@ -224,7 +224,7 @@ pub fn screenshot(agent: &Agent, session: &Session, params: &Json) -> Answer {
     let bytes = match params.get("format").as_str() {
         Some("jpeg") => {
             let quality = params.get("quality").as_i64().unwrap_or(80);
-            image::write_jpeg(&bitmap, quality.clamp(0, 100) as u8)
+            image::write_jpeg(&bitmap, quality.clamp(0, 100) as u8, false)
         }
         Some("webp") => {
             let quality = params.get("quality").as_i64();

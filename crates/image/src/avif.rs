@@ -244,6 +244,49 @@ fn read_properties<'d>(body: &'d [u8], items: &mut [Item<'d>]) -> Result<(), Bro
     Ok(())
 }
 
+/// Fails if a group of items has more in it than their numbers.
+fn check_groups(body: &[u8]) -> Result<(), Broken> {
+    for (_, body) in Boxes(body) {
+        let mut reader = Reader(body);
+        reader.take(8)?;
+        let count = reader.small(4)? as usize;
+        if count.checked_mul(4) != Some(reader.0.len()) {
+            return Err(Broken("a group is not as long as it says"));
+        }
+    }
+    Ok(())
+}
+
+/// Fails if what says how a picture is made brighter for better displays cannot
+/// be right. That is not a reason if it is of a newer version.
+fn check_gains(data: &[u8]) -> Result<(), Broken> {
+    const WRONG: Broken = Broken("how to make a picture brighter is wrong");
+    let mut reader = Reader(data);
+    if reader.small(1)? != 0 || reader.small(2)? != 0 {
+        return Ok(());
+    }
+    let writer = reader.small(2)?;
+    let channels = if reader.small(1)? >> 7 == 1 { 3 } else { 1 };
+    let mut part = || Ok::<_, Broken>((reader.small(4)?, reader.small(4)?));
+    for _ in 0..2 {
+        if part()?.1 == 0 {
+            return Err(WRONG);
+        }
+    }
+    for _ in 0..channels {
+        for at in 0..5 {
+            let (above, below) = part()?;
+            if below == 0 || at == 2 && above == 0 {
+                return Err(WRONG);
+            }
+        }
+    }
+    match writer == 0 && !reader.0.is_empty() {
+        true => Err(WRONG),
+        false => Ok(()),
+    }
+}
+
 impl<'d> Items<'d> {
     /// Reads what a file says about its items.
     fn read(file: &'d [u8]) -> Result<Items<'d>, Broken> {
@@ -278,6 +321,7 @@ impl<'d> Items<'d> {
             });
         }
         read_properties(find(meta, b"iprp").ok_or(ENDS)?, &mut all)?;
+        find(meta, b"grpl").map_or(Ok(()), check_groups)?;
         let links = find(meta, b"iref").map_or(Ok(Vec::new()), read_links)?;
         Ok(Items {
             primary,
@@ -346,6 +390,29 @@ impl<'d> Items<'d> {
             return Ok(None);
         };
         decode_grid(&Grid::read(&item.data)?, &cells).map(Some)
+    }
+
+    /// Fails if what a file says about its items cannot be right.
+    fn check(&self) -> Result<(), Broken> {
+        let check_kind = |item: &Item| match &item.kind {
+            b"av01" => Ok(()),
+            b"grid" => Grid::read(&item.data)
+                .and_then(|_| self.cells(item.id))
+                .map(drop),
+            _ => Err(Broken("an item is not known")),
+        };
+        check_kind(self.item(self.primary)?)?;
+        if let Some(alpha) = self.alpha_of(self.primary) {
+            size_of(&alpha.properties).ok_or(Broken("an item has no size"))?;
+            check_kind(alpha)?;
+        }
+        let mut maps = self.links.iter().filter(|link| {
+            let of = self.item(link.from);
+            link.kind == *b"dimg"
+                && link.to.first() == Some(&self.primary)
+                && of.is_ok_and(|item| item.kind == *b"tmap")
+        });
+        maps.try_for_each(|link| check_gains(&self.item(link.from)?.data))
     }
 }
 
@@ -1137,6 +1204,7 @@ impl<'d> Still<'d> {
     /// Reads what a file says.
     fn read(data: &'d [u8]) -> Result<Still<'d>, Broken> {
         let items = Items::read(data)?;
+        items.check()?;
         let mut all = items.all.iter();
         let shown = all.position(|item| item.id == items.primary);
         Ok(Still {
@@ -1210,6 +1278,7 @@ pub fn measure(data: &[u8]) -> Option<(u32, u32)> {
         Some(tracks) => (tracks.color.properties, tracks.color.size),
         None => {
             let mut items = Items::read(data).ok()?;
+            items.check().ok()?;
             let primary = items.primary;
             let item = items.all.iter_mut().find(|item| item.id == primary)?;
             let properties = std::mem::take(&mut item.properties);
