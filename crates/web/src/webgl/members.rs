@@ -709,10 +709,8 @@ fn precision(web: &Web, this: Obj, args: &[Value]) -> Result {
     let found = with(web, this, |gl| {
         let is_stage = matches!(uint(args, 0), VERTEX_SHADER | FRAGMENT_SHADER);
         let found = match uint(args, 1) {
-            LOW_FLOAT | MEDIUM_FLOAT => Some([15, 15, 10]),
-            HIGH_FLOAT => Some([127, 127, 23]),
-            LOW_INT | MEDIUM_INT => Some([15, 14, 0]),
-            HIGH_INT => Some([31, 30, 0]),
+            LOW_FLOAT | MEDIUM_FLOAT | HIGH_FLOAT => Some([127, 127, 23]),
+            LOW_INT | MEDIUM_INT | HIGH_INT => Some([31, 30, 0]),
             _ => None,
         };
         let found = found.filter(|_| is_stage);

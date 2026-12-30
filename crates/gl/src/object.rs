@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 /// The most color pictures a framebuffer has.
-pub const COLORS: usize = 6;
+pub const COLORS: usize = crate::shader::limits::DRAW_BUFFERS as usize;
 /// The most attributes vertices have.
 pub const ATTRIBUTES: usize = 16;
 /// The most outputs that are written to buffers of their own.
