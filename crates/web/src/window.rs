@@ -19,6 +19,7 @@ use js::value::{Kind as ValueKind, Result, Value};
 use js::vm::{Descriptor, OuterData, Realm};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::OnceLock;
 use std::time::Duration;
 use url::{Part, Url};
 
@@ -737,6 +738,14 @@ fn single(web: &Web, this: Obj, name: &'static str, interface: Interface) -> Res
     })
 }
 
+/// Returns how many processors there are for this process, as they were when
+/// this was asked first.
+pub fn processors() -> u32 {
+    static COUNT: OnceLock<u32> = OnceLock::new();
+    let count = || std::thread::available_parallelism().map_or(1, |count| count.get() as u32);
+    *COUNT.get_or_init(count)
+}
+
 /// Returns the document inside a frame or object if a program may reach it,
 /// or null.
 fn content_document(web: &Web, this: Obj) -> Result {
@@ -1058,10 +1067,7 @@ pub const CLASSES: &[Class] = &[
             call("maxTouchPoints", |web, _, _| {
                 Ok(web.device.get().touches.into())
             }),
-            call("hardwareConcurrency", |_, _, _| {
-                let count = std::thread::available_parallelism().map_or(1, |count| count.get());
-                Ok((count as u32).into())
-            }),
+            call("hardwareConcurrency", |_, _, _| Ok(processors().into())),
             call("javaEnabled", |_, _, _| Ok(Value::FALSE)),
         ],
     ),
