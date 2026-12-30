@@ -2,6 +2,7 @@
 
 use crate::heap::{BLOCK, Block};
 use crate::{AnyGc, Gc, HEADER, Info, Trace};
+use std::collections::HashMap;
 use std::ptr::NonNull;
 
 /// A container that holds some of its cells weakly, such as a `WeakMap`.
@@ -23,6 +24,8 @@ pub struct Marker {
     pending: Vec<NonNull<u8>>,
     /// Weak containers found alive.
     weak: Vec<NonNull<dyn Weak>>,
+    /// Cells that are marked once the cell at an address is.
+    waiting: HashMap<usize, Vec<AnyGc>>,
 }
 
 impl Marker {
@@ -31,6 +34,7 @@ impl Marker {
         Marker {
             pending: Vec::with_capacity(256),
             weak: Vec::new(),
+            waiting: HashMap::new(),
         }
     }
 
@@ -67,6 +71,13 @@ impl Marker {
         self.weak.push(unsafe { NonNull::new_unchecked(ptr) });
     }
 
+    /// Marks a cell as soon as another one is, which was not found yet. This
+    /// counts until all containers are asked to propagate again.
+    pub fn mark_with(&mut self, key: AnyGc, value: AnyGc) {
+        let place = key.as_ptr() as usize;
+        self.waiting.entry(place).or_default().push(value);
+    }
+
     /// Marks the cell whose value starts at `value`.
     #[inline]
     pub(crate) fn mark_address(&mut self, value: *mut u8) {
@@ -85,6 +96,11 @@ impl Marker {
                 let info = &**value.sub(HEADER).cast::<*const Info>();
                 (info.trace)(value, self);
             }
+            if !self.waiting.is_empty()
+                && let Some(cells) = self.waiting.remove(&(value as usize))
+            {
+                cells.into_iter().for_each(|cell| self.mark_any(cell));
+            }
         }
     }
 
@@ -92,6 +108,7 @@ impl Marker {
     pub(crate) fn finish(&mut self) {
         loop {
             self.drain();
+            self.waiting.clear();
             let mut found = false;
             let mut index = 0;
             while index < self.weak.len() {

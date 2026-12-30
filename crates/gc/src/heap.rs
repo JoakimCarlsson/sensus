@@ -12,6 +12,9 @@ pub(crate) const BLOCK: usize = 64 * 1024;
 const RESERVE: usize = 16 << 30;
 /// Number of blocks in the reservation.
 const BLOCKS: usize = RESERVE / BLOCK;
+/// The fewest and most blocks memory is asked for at once if more are needed.
+const LEAST_STEP: usize = 16;
+const MOST_STEP: usize = 256;
 /// Cells are multiples of this size.
 const GRAIN: usize = 16;
 /// Words in a block's mark bitmap.
@@ -156,6 +159,8 @@ pub struct Heap {
     mapping: *mut u8,
     /// First block, aligned to [`BLOCK`].
     base: usize,
+    /// How many blocks from the start were asked for.
+    ready: Cell<usize>,
     /// How each block touched so far is used.
     uses: RefCell<Vec<Use>>,
     /// Single blocks that were emptied and can be used again.
@@ -198,6 +203,7 @@ impl Heap {
         Heap {
             mapping,
             base: (mapping as usize).next_multiple_of(BLOCK),
+            ready: Cell::new(0),
             uses: RefCell::default(),
             spare: RefCell::default(),
             classes: std::array::from_fn(|_| Class {
@@ -386,9 +392,21 @@ impl Heap {
     /// Panics when the reservation or the memory is used up.
     fn take_blocks(&self, count: usize) -> u32 {
         let first = self.find_blocks(count);
-        let start = self.address(first) as *mut u8;
-        let is_there = unsafe { sys::commit(start, count * BLOCK) };
+        let end = first as usize + count;
+        let ready = self.ready.get();
+        let (from, to) = match end > ready {
+            true => (
+                ready,
+                end.max(ready + ready.clamp(LEAST_STEP, MOST_STEP))
+                    .min(BLOCKS),
+            ),
+            false if sys::KEEPS_DISCARDED => return first,
+            false => (first as usize, end),
+        };
+        let start = self.address(from as u32) as *mut u8;
+        let is_there = unsafe { sys::commit(start, (to - from) * BLOCK) };
         assert!(is_there, "heap is out of memory");
+        self.ready.set(ready.max(to));
         first
     }
 
