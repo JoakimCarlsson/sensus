@@ -35,6 +35,15 @@ pub trait Environment {
         false
     }
 
+    /// Returns the value of a control whose direction follows from what is
+    /// written in it, or nothing if its direction does not.
+    fn directed_value(&self, node: NodeRef) -> Option<String> {
+        if node.is_html(name::textarea) {
+            return Some(node.text_content());
+        }
+        Some(node.as_element()?.attribute(name::value)?.to_string())
+    }
+
     /// Reports whether an element has a view transition with one of the types.
     fn has_transition_type(&self, _node: NodeRef, _types: &[Atom]) -> bool {
         false
@@ -414,7 +423,9 @@ impl<'e> Matcher<'e> {
             }
             Simple::Heading(levels) => heading_level(node)
                 .is_some_and(|level| levels.is_empty() || levels.contains(&level)),
-            Simple::Dir(rtl) => is_right_to_left(node) == *rtl,
+            Simple::Dir(rtl) => {
+                is_right_to_left(node, &|node| self.environment.directed_value(node)) == *rtl
+            }
             Simple::DirOther(_) => false,
             Simple::Host(list) => {
                 self.host == Some(node)
@@ -712,8 +723,9 @@ fn matches_language(range: &str, language: &str) -> bool {
 }
 
 /// Reports whether the text of an element runs from right to left by its
-/// `dir` attributes.
-pub fn is_right_to_left(node: NodeRef) -> bool {
+/// `dir` attributes. The function returns what is written in a control whose
+/// direction follows from that.
+pub fn is_right_to_left(node: NodeRef, value_of: &dyn Fn(NodeRef) -> Option<String>) -> bool {
     for node in inclusive_ancestors(node) {
         let Some(element) = node.as_element() else {
             continue;
@@ -731,6 +743,9 @@ pub fn is_right_to_left(node: NodeRef) -> bool {
         match value.as_deref() {
             Some("rtl") => return true,
             Some("ltr") => return false,
+            Some("auto") if node.is_html(name::input) || node.is_html(name::textarea) => {
+                return value_of(node).is_some_and(|value| starts_right_to_left(&value));
+            }
             Some("auto") => return starts_right_to_left(&auto_text(node)),
             _ if element.local == name::bdi => return starts_right_to_left(&auto_text(node)),
             _ => {}
@@ -813,9 +828,7 @@ pub fn is_disabled(node: NodeRef) -> bool {
         return true;
     }
     if node.is_html(name::option) {
-        return node
-            .parent()
-            .is_some_and(|parent| parent.is_html(name::optgroup) && has(parent));
+        return option_owner(node).is_some_and(|owner| owner.is_html(name::optgroup) && has(owner));
     }
     if node.is_html(name::optgroup) {
         return false;
@@ -833,6 +846,34 @@ pub fn is_disabled(node: NodeRef) -> bool {
         below = ancestor;
     }
     false
+}
+
+/// Returns the list or group an option belongs to, or the list of a group.
+/// Those inside of another option or anything else that cannot have them belong
+/// to nothing.
+fn option_owner(node: NodeRef) -> Option<NodeRef> {
+    let around = node.ancestors().find(|node| {
+        [
+            name::select,
+            name::optgroup,
+            name::option,
+            name::datalist,
+            name::hr,
+        ]
+        .iter()
+        .any(|local| node.is_html(*local))
+    });
+    let may_be_group = node.is_html(name::option);
+    around.filter(|around| {
+        around.is_html(name::select) || may_be_group && around.is_html(name::optgroup)
+    })
+}
+
+/// Reports whether an element is shown as disabled. Options and their groups
+/// are also if the list around them is.
+fn looks_disabled(node: NodeRef) -> bool {
+    let is_part = node.is_html(name::option) || node.is_html(name::optgroup);
+    is_disabled(node) || is_part && option_owner(node).is_some_and(looks_disabled)
 }
 
 /// Works out a state from the attributes of an element.
@@ -872,7 +913,10 @@ fn usual_state(node: NodeRef, element: &Element, state: State) -> bool {
     };
     match state {
         State::AnyLink | State::Link => {
-            (node.is_html(name::a) || node.is_html(name::area)) && has(name::href)
+            let is_html = node.is_html(name::a) || node.is_html(name::area);
+            let is_svg = element.namespace == Namespace::Svg && element.local == name::a;
+            (is_html || is_svg) && has(name::href)
+                || is_svg && element.attribute_ns(Namespace::XLink, name::href).is_some()
         }
         State::Checked => {
             (is_input && has(name::checked) && matches!(kind().as_str(), "checkbox" | "radio"))
@@ -885,14 +929,21 @@ fn usual_state(node: NodeRef, element: &Element, state: State) -> bool {
         State::Defined => {
             element.namespace != Namespace::Html || !element.local.as_str().contains('-')
         }
-        State::Disabled => is_disabled(node),
-        State::Enabled => can_be_disabled(node) && !is_disabled(node),
+        State::Disabled => looks_disabled(node),
+        State::Enabled => can_be_disabled(node) && !looks_disabled(node),
+        State::Indeterminate => node.is_html(name::progress) && !has(name::value),
         State::Open => {
             (node.is_html(name::details) || node.is_html(name::dialog)) && has(name::open)
         }
         State::Required | State::Optional => {
             let control = is_input || node.is_html(name::select) || node.is_html(name::textarea);
-            control && has(name::required) == (state == State::Required)
+            let is_required = has(name::required)
+                && !(is_input
+                    && matches!(
+                        kind().as_str(),
+                        "hidden" | "range" | "color" | "submit" | "image" | "reset" | "button"
+                    ));
+            control && is_required == (state == State::Required)
         }
         State::PlaceholderShown => {
             let empty = if is_input {

@@ -22,7 +22,7 @@ border-limit border-right-clip border-top-clip border-shape box-shadow-
 box-snap caret-animation caret-shape$ caret$ column-wrap copy-into
 cue environment fill-break fill-color fill-image fill-origin fill-position fill-repeat fill-size
 float-defer float-offset float-reference flow- footnote- front-limit
-image-animation initial-letter-align initial-letter-wrap inline-sizing input-security interactivity
+image-animation initial-letter-align initial-letter-wrap inline-sizing input-security
 interest-delay line-fit-edge line-grid line-height-step line-padding line-snap link-parameters margin-break
 marker-side max-size min-intrinsic-sizing min-size nav- pause portal- position-context region-fragment rest
 scroll-group shape-inside shape-padding slider-orientation spatial speak string-set stroke-align
@@ -34,7 +34,7 @@ size$ hyphenate-limit-last hyphenate-limit-lines
 hyphenate-limit-zone inset-front inset-back
 display-visibility overscroll-container-type animation-delay- animation-range-center animation-trigger
 event-trigger pointer-timeline timeline-trigger trigger-scope column-height inset-top inset-right inset-bottom$
-inset-left overflow-clip-margin- path-length text-decoration-inset reading- math-shift$ view-transition-scope
+inset-left overflow-clip-margin- path-length reading- math-shift$ view-transition-scope
 glyph-orientation hanging-punctuation hyphenate-limit-chars line-clamp
 scroll-initial-target baseline-source -webkit-user-select`.split(/\s+/);
 

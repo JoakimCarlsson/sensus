@@ -659,6 +659,26 @@ pub fn is_valid(node: NodeRef) -> Option<bool> {
     is_checked_at_all(node).then(|| problems(node) == 0)
 }
 
+/// Returns the value of a control whose direction follows from what is written
+/// in it, or nothing if its direction does not.
+pub fn directed_value(node: NodeRef) -> Option<String> {
+    let is_text = node.is_html(name::textarea)
+        || matches!(
+            control_type(node).as_str(),
+            "hidden"
+                | "text"
+                | "search"
+                | "tel"
+                | "url"
+                | "email"
+                | "password"
+                | "submit"
+                | "reset"
+                | "button"
+        );
+    is_text.then(|| value_of(node))
+}
+
 /// Checks a control and tells it if something is wrong.
 fn check(web: &Web, node: NodeRef) -> bool {
     if is_checked_at_all(node) && problems(node) != 0 {

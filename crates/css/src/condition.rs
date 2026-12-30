@@ -264,6 +264,10 @@ pub fn read_supports(input: &mut Input, namespaces: &Namespaces) -> Option<Condi
                         let name = argument.trim_start_matches('@').to_ascii_lowercase();
                         crate::sheet::is_known_rule(&name)
                     }
+                    "named-feature" => matches!(
+                        argument.to_ascii_lowercase().as_str(),
+                        "single-axis-scroll-container" | "anchor-position-follows-transforms"
+                    ),
                     _ => return None,
                 };
                 let text = input.source(start).trim().to_owned();

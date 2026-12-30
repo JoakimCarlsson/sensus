@@ -105,7 +105,8 @@ impl Measure {
 pub struct Address {
     /// What was written.
     pub text: String,
-    /// The whole address, or what was written if there is none.
+    /// The whole address, or what was written if there is none, with what it
+    /// asks of the request as `Asks::join` puts it.
     pub full: String,
 }
 
@@ -449,6 +450,9 @@ impl Value {
             Value::Url(url) => {
                 out.push_str("url(");
                 write_text(out, &url.text);
+                if url.full.contains('\n') {
+                    crate::asks::Asks::of(&url.full).1.write(out);
+                }
                 out.push(')');
             }
             Value::Mark(mark) => out.push(*mark),

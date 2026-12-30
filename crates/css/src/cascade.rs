@@ -21,7 +21,7 @@ use crate::substitute::{Values, substitute};
 use crate::value::{Raw, Value};
 use crate::word::Word;
 use dom::{Atom, FastMap, Kind, Namespace, NodeRef, Quirks, Tree};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
@@ -39,6 +39,7 @@ pub enum PseudoKey {
     Backdrop,
     FileSelectorButton,
     DetailsContent,
+    Highlight(Option<Atom>),
     Other(Atom),
 }
 
@@ -56,6 +57,7 @@ impl PseudoKey {
             PseudoElement::Backdrop => PseudoKey::Backdrop,
             PseudoElement::FileSelectorButton => PseudoKey::FileSelectorButton,
             PseudoElement::DetailsContent => PseudoKey::DetailsContent,
+            PseudoElement::Highlight(name) => PseudoKey::Highlight(*name),
             PseudoElement::Other(name) => PseudoKey::Other(*name),
             PseudoElement::Cue(_) => {
                 let mut name = String::new();
@@ -66,6 +68,18 @@ impl PseudoKey {
         })
     }
 
+    /// Reports whether it stands for a highlighted part of a text.
+    pub fn is_highlight(self) -> bool {
+        match self {
+            PseudoKey::Selection | PseudoKey::Highlight(_) => true,
+            PseudoKey::Other(name) => matches!(
+                name.as_str(),
+                "target-text" | "search-text" | "spelling-error" | "grammar-error"
+            ),
+            _ => false,
+        }
+    }
+
     /// Returns the pseudo-element with a name such as `::before`.
     pub fn find(name: &str) -> Option<PseudoKey> {
         let list = SelectorList::parse(name)?;
@@ -73,6 +87,71 @@ impl PseudoKey {
             return None;
         };
         PseudoKey::of(selector.pseudo.as_ref()?)
+    }
+}
+
+/// The properties that change how highlighted text looks.
+const HIGHLIT: [Property; 11] = [
+    Property::COLOR,
+    Property::BACKGROUND_COLOR,
+    Property::TEXT_DECORATION_LINE,
+    Property::TEXT_DECORATION_STYLE,
+    Property::TEXT_DECORATION_COLOR,
+    Property::TEXT_DECORATION_THICKNESS,
+    Property::TEXT_UNDERLINE_OFFSET,
+    Property::TEXT_SHADOW,
+    Property::WEBKIT_TEXT_FILL_COLOR,
+    Property::WEBKIT_TEXT_STROKE_COLOR,
+    Property::WEBKIT_TEXT_STROKE_WIDTH,
+];
+
+/// How a highlighted part of a text looks.
+#[derive(Clone, Debug)]
+pub struct Overlay {
+    /// The values.
+    pub style: Rc<Style>,
+    /// Which of [`HIGHLIT`] are asked for, as bits.
+    has: u16,
+    /// Whether its color is that of what it is on.
+    is_current: bool,
+}
+
+impl Overlay {
+    /// Makes one that asks for nothing.
+    pub fn plain(base: &Rc<Style>) -> Overlay {
+        Overlay {
+            style: Rc::new(Style::child_of(base)),
+            has: 0,
+            is_current: false,
+        }
+    }
+
+    /// Reports whether it asks for a color of its own, for letters or behind
+    /// them.
+    pub fn has_colors(&self) -> bool {
+        self.has & 0b11 != 0
+    }
+
+    /// Adds a color behind letters and one for them.
+    pub fn colored(mut self, behind: Value, letters: Value) -> Overlay {
+        let style = Rc::make_mut(&mut self.style);
+        style.set(Property::BACKGROUND_COLOR, behind);
+        style.set(Property::COLOR, letters);
+        self.has |= 0b11;
+        self.is_current = false;
+        self
+    }
+
+    /// Returns the color letters get, if it asks for one.
+    pub fn letters(&self) -> Option<[u8; 4]> {
+        let has = |property: Property| {
+            let at = HIGHLIT.iter().position(|own| *own == property);
+            at.is_some_and(|at| self.has & 1 << at != 0)
+        };
+        if has(Property::WEBKIT_TEXT_FILL_COLOR) {
+            return Some(self.style.rgba(Property::WEBKIT_TEXT_FILL_COLOR).0);
+        }
+        (has(Property::COLOR) && !self.is_current).then(|| self.style.rgba(Property::COLOR).0)
     }
 }
 
@@ -690,6 +769,8 @@ fn has_host(compound: &Compound) -> bool {
 /// What a style that several elements share is found by.
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct ShareKey {
+    /// The pseudo-element it is for, if it is for one.
+    key: Option<PseudoKey>,
     /// The style of the parent.
     parent: usize,
     /// The blocks that match, with where they come from.
@@ -698,6 +779,7 @@ struct ShareKey {
 
 impl Hash for ShareKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key.hash(state);
         state.write_usize(self.parent);
         for (block, level) in &self.blocks {
             state.write_usize(*block);
@@ -716,6 +798,8 @@ pub struct Styles {
     scopes: RefCell<FastMap<NodeRef, Rc<RuleSet>>>,
     /// Styles that were worked out.
     cache: RefCell<FastMap<NodeRef, Rc<Style>>>,
+    /// How highlighted parts of elements look.
+    overlays: RefCell<FastMap<(NodeRef, PseudoKey), Option<Overlay>>>,
     /// Those of pseudo-elements.
     pseudos: RefCell<FastMap<(NodeRef, PseudoKey), Option<Rc<Style>>>>,
     /// Styles by what they were made from, with the parent to keep it alive.
@@ -799,10 +883,12 @@ struct Resolver<'a> {
     node: NodeRef,
     /// The declared properties of the page, not worked out yet.
     declared: FastMap<Atom, Value>,
-    /// Those being worked out, to find circles.
-    open: Vec<Atom>,
-    /// Those in a circle.
-    broken: Vec<Atom>,
+    /// Those being worked out, each with the place of the first one here that
+    /// it is in a circle with.
+    open: Vec<(Atom, Option<usize>)>,
+    /// Those that were worked out in a circle, with the first one of it that
+    /// was open then.
+    circles: FastMap<Atom, Atom>,
     /// Those that were worked out.
     done: FastMap<Atom, Option<Rc<str>>>,
     /// Those of the parent.
@@ -835,22 +921,45 @@ impl Resolver<'_> {
             None => self.parent.get(name),
         }
     }
+
+    /// Returns the place of the first open property that one that was worked
+    /// out shares a circle with, if there is one.
+    fn circle_start(&self, name: Atom) -> Option<usize> {
+        let mut start = self.circles.get(&name)?;
+        loop {
+            let at = self.open.iter().position(|(open, _)| open == start);
+            if at.is_some() {
+                return at;
+            }
+            start = self.circles.get(start)?;
+        }
+    }
+
+    /// Notes that the last open property is in a circle with the one at a
+    /// place and all in between.
+    fn close_circle(&mut self, at: usize) {
+        if let Some((_, reach)) = self.open.last_mut() {
+            *reach = Some(reach.map_or(at, |reach| reach.min(at)));
+        }
+    }
 }
 
 impl Values for Resolver<'_> {
     fn custom(&mut self, name: Atom) -> Option<Rc<str>> {
-        if let Some(value) = self.done.get(&name) {
-            return value.clone();
+        if let Some(value) = self.done.get(&name).cloned() {
+            if let Some(at) = self.circle_start(name) {
+                self.close_circle(at);
+            }
+            return value;
         }
-        if let Some(at) = self.open.iter().position(|open| *open == name) {
-            let circle = self.open[at..].to_vec();
-            self.broken.extend(circle);
+        if let Some(at) = self.open.iter().position(|(open, _)| *open == name) {
+            self.close_circle(at);
             return None;
         }
         let Some(declared) = self.declared.get(&name).cloned() else {
             return self.undeclared(name);
         };
-        self.open.push(name);
+        self.open.push((name, None));
         let mut value = match &declared {
             Value::Raw(raw) => {
                 let pieces = parse::split(&raw.text);
@@ -862,10 +971,13 @@ impl Values for Resolver<'_> {
             }
             _ => None,
         };
-        self.open.pop();
-        let is_broken = self.broken.contains(&name);
-        if is_broken {
+        let reach = self.open.pop().and_then(|(_, reach)| reach);
+        if let Some(reach) = reach {
             value = None;
+            if reach < self.open.len() {
+                self.circles.insert(name, self.open[reach].0);
+                self.close_circle(reach);
+            }
         }
         let word = match (&declared, &value) {
             (Value::Word(word), _) => Some(*word),
@@ -1147,6 +1259,7 @@ impl Default for Styles {
             quirks,
             scopes: RefCell::default(),
             cache: RefCell::default(),
+            overlays: RefCell::default(),
             pseudos: RefCell::default(),
             shared: RefCell::default(),
             hints: RefCell::default(),
@@ -1167,6 +1280,7 @@ impl Styles {
     /// Forgets all styles, but not the rules.
     pub fn clear(&self) {
         self.cache.borrow_mut().clear();
+        self.overlays.borrow_mut().clear();
         self.pseudos.borrow_mut().clear();
         self.shared.borrow_mut().clear();
         self.hints.borrow_mut().clear();
@@ -1179,6 +1293,7 @@ impl Styles {
     /// of it must have one yet.
     pub fn forget(&self, node: NodeRef) {
         self.cache.borrow_mut().remove(&node);
+        self.overlays.borrow_mut().clear();
         self.pseudos
             .borrow_mut()
             .retain(|(known, _), _| *known != node);
@@ -1347,6 +1462,94 @@ impl Styles {
         style
     }
 
+    /// Returns how a highlighted part of an element looks, or nothing if no rule
+    /// is for it. What the rules do not say is taken from the element around it.
+    pub fn highlight(
+        &self,
+        node: NodeRef,
+        key: PseudoKey,
+        environment: &dyn Environment,
+    ) -> Option<Overlay> {
+        let mut open = vec![node];
+        let mut around: Option<Overlay> = None;
+        loop {
+            let last = *open.last().expect("there is one");
+            if let Some(known) = self.overlays.borrow().get(&(last, key)) {
+                around = known.clone();
+                open.pop();
+                break;
+            }
+            match shown_parent(last, environment) {
+                Some(parent) => open.push(parent),
+                None => break,
+            }
+        }
+        while let Some(node) = open.pop() {
+            around = self.overlay(node, key, around.as_ref(), environment);
+            self.overlays
+                .borrow_mut()
+                .insert((node, key), around.clone());
+        }
+        around
+    }
+
+    /// Works out how a highlighted part of an element looks from how it looks in
+    /// the element around it.
+    fn overlay(
+        &self,
+        node: NodeRef,
+        key: PseudoKey,
+        around: Option<&Overlay>,
+        environment: &dyn Environment,
+    ) -> Option<Overlay> {
+        let mut matches = self.matches(node, Some(key), environment);
+        let base = self.style(node, environment);
+        let made = self.compute(node, Some(key), Some(&base), environment);
+        let mut style = made.unwrap_or_else(|| Rc::new(Style::child_of(&base)));
+        matches.sort_by_key(|each| (each.level, each.specificity, each.nearness, each.order));
+        let (mut has, mut is_current) = (0, false);
+        for each in &matches {
+            for declaration in &each.block.get().list {
+                let Target::Known(property) = declaration.target else {
+                    continue;
+                };
+                let Some(at) = HIGHLIT.iter().position(|own| *own == property) else {
+                    continue;
+                };
+                let word = declaration.value.word();
+                if word.is_some_and(|word| word != Word::INITIAL && word.is_global()) {
+                    has &= !(1 << at);
+                    continue;
+                }
+                has |= 1 << at;
+                if property == Property::COLOR {
+                    is_current = word == Some(Word::CURRENTCOLOR);
+                }
+            }
+        }
+        if let Some(around) = around {
+            let own = Rc::make_mut(&mut style);
+            for (at, property) in HIGHLIT.into_iter().enumerate() {
+                if has & 1 << at != 0 || around.has & 1 << at == 0 {
+                    continue;
+                }
+                has |= 1 << at;
+                if property == Property::COLOR {
+                    is_current = around.is_current;
+                    if is_current {
+                        continue;
+                    }
+                }
+                own.set(property, around.style.get(property).clone());
+            }
+        }
+        (has != 0 || !matches.is_empty()).then_some(Overlay {
+            style,
+            has,
+            is_current,
+        })
+    }
+
     /// Returns what an element and all around it have, hosts of shadow trees
     /// included.
     fn marks(&self, node: NodeRef) -> Marks {
@@ -1371,12 +1574,16 @@ impl Styles {
         rules: &RuleSet,
         buckets: &Buckets,
         node: NodeRef,
+        seen: &OnceCell<(Marks, Marks)>,
         matcher: &Matcher,
         base: Level,
         environment: &dyn Environment,
         out: &mut Vec<Match>,
     ) {
-        let (own, all) = (Marks::of(node), self.marks(node));
+        if buckets.is_empty() {
+            return;
+        }
+        let (own, all) = *seen.get_or_init(|| (Marks::of(node), self.marks(node)));
         buckets.each(node, |entry| {
             if own.have(entry.wanted.0) && all.have(entry.wanted.1) {
                 self.check(rules, entry, node, None, matcher, base, environment, out);
@@ -1550,7 +1757,7 @@ impl Styles {
                 node: found,
                 declared: FastMap::default(),
                 open: Vec::new(),
-                broken: Vec::new(),
+                circles: FastMap::default(),
                 done: FastMap::default(),
                 parent: around.unwrap_or_default(),
                 registry: &lists,
@@ -1611,7 +1818,23 @@ impl Styles {
     }
 
     /// Returns the declarations that match an element or its pseudo-element.
+    /// Those for a highlight with a name are also those for all names.
     fn matches(
+        &self,
+        node: NodeRef,
+        key: Option<PseudoKey>,
+        environment: &dyn Environment,
+    ) -> Vec<Match> {
+        let mut found = self.matches_for(node, key, environment);
+        if let Some(PseudoKey::Highlight(Some(_))) = key {
+            found.extend(self.matches_for(node, Some(PseudoKey::Highlight(None)), environment));
+        }
+        found
+    }
+
+    /// Returns the declarations of the rules that are for an element or for
+    /// exactly one pseudo-element of it.
+    fn matches_for(
         &self,
         node: NodeRef,
         key: Option<PseudoKey>,
@@ -1620,6 +1843,7 @@ impl Styles {
         let was_inside = self.is_inside.replace(key.is_some());
         let mut out = Vec::with_capacity(16);
         let matcher = Matcher::new(environment);
+        let seen = OnceCell::new();
         let level = |origin, context| Level {
             origin,
             context,
@@ -1646,9 +1870,16 @@ impl Styles {
             .flatten()
         {
             let found = unsafe { &*buckets(rules) };
-            if !found.is_empty() {
-                self.collect(rules, found, node, &matcher, browser, environment, &mut out);
-            }
+            self.collect(
+                rules,
+                found,
+                node,
+                &seen,
+                &matcher,
+                browser,
+                environment,
+                &mut out,
+            );
         }
         let scopes = self.scopes.borrow();
         let root = root_of(node);
@@ -1670,7 +1901,16 @@ impl Styles {
                 context: browser.context + 1,
                 ..browser
             };
-            self.collect(&rules, found, node, &matcher, own, environment, &mut out);
+            self.collect(
+                &rules,
+                found,
+                node,
+                &seen,
+                &matcher,
+                own,
+                environment,
+                &mut out,
+            );
             if key.is_none() {
                 let outer = level(Origin::Page, context(depth - 1));
                 self.collect_named(node, shadow.host, outer, &scopes, environment, &mut out);
@@ -1680,7 +1920,16 @@ impl Styles {
             let matcher = matcher.with_host(host);
             let found = unsafe { &*buckets(rules) };
             let base = level(Origin::Page, context(depth));
-            self.collect(rules, found, node, &matcher, base, environment, &mut out);
+            self.collect(
+                rules,
+                found,
+                node,
+                &seen,
+                &matcher,
+                base,
+                environment,
+                &mut out,
+            );
         }
         if let Some(shadow) = node.shadow()
             && let Some(rules) = scopes.get(&shadow)
@@ -1931,7 +2180,7 @@ impl Styles {
     ) -> Option<Rc<Style>> {
         let mut matches = self.matches(node, key, environment);
         let is_empty = matches.is_empty();
-        let mut can_share = key.is_none() && parent.is_some();
+        let mut can_share = parent.is_some();
         if key.is_none() {
             let inline = Level {
                 origin: Origin::Page,
@@ -1980,6 +2229,7 @@ impl Styles {
             });
         }
         let share = can_share.then(|| ShareKey {
+            key,
             parent: parent.map_or(0, |parent| Rc::as_ptr(parent) as usize),
             blocks: matches
                 .iter()
@@ -2215,6 +2465,7 @@ impl Styles {
         let has_letters = units & units::FONT != 0;
         if units & units::CONTAINER != 0 {
             basis.container = self.container_sizes(node, key.is_some(), environment);
+            is_own = true;
         }
         if has_letters && !is_root {
             (basis.root_size, basis.root_font, basis.root_line) =
@@ -2238,7 +2489,9 @@ impl Styles {
         }
         let outer_rules = self.function_rules(node);
         let functions: Vec<_> = outer_rules.iter().map(|rules| &rules.functions).collect();
+        let asked = Cell::new(false);
         let containers = |queries: &[ContainerQuery]| {
+            asked.set(true);
             queries
                 .iter()
                 .any(|query| self.fits_query(query, node, environment))
@@ -2250,7 +2503,7 @@ impl Styles {
                 .filter_map(|(name, pick)| Some((name, pick.value?)))
                 .collect(),
             open: Vec::new(),
-            broken: Vec::new(),
+            circles: FastMap::default(),
             done: FastMap::default(),
             parent: parent.custom.clone(),
             registry: &lists,
@@ -2421,7 +2674,7 @@ impl Styles {
 
         if needs_custom {
             resolver.done.clear();
-            resolver.broken.clear();
+            resolver.circles.clear();
             resolver.basis = Some(basis);
             let names: Vec<Atom> = resolver.declared.keys().copied().collect();
             for name in names {
@@ -2491,7 +2744,10 @@ impl Styles {
             style.set(property, made);
         }
         adjust(&mut style, parent, is_root, node, key);
-        (style, is_own)
+        style.is_dressed = key.is_none()
+            && style.word(Property::APPEARANCE) != Word::NONE
+            && matches.iter().any(dresses);
+        (style, is_own || asked.get())
     }
 }
 
@@ -2687,6 +2943,10 @@ fn pick_values(
                         return;
                     }
                     let property = property.physical(flow);
+                    let is_of_page = level.origin == Origin::Page && number != usize::MAX;
+                    if property == Property::OVERLAY && is_of_page {
+                        return;
+                    }
                     let place = &mut picked.values[property.0 as usize];
                     if place.is_none() {
                         picked.touched.push(property.0);
@@ -2772,7 +3032,7 @@ fn pick_values(
     }
     if let Some(block) = &moved.animations {
         for each in block.get().list.iter().rev() {
-            offer(each.target, &each.value, strongest, false, usize::MAX);
+            offer(each.target, &each.value, strongest, false, usize::MAX - 1);
         }
     }
     for (at, each) in matches.iter().enumerate().rev() {
@@ -2798,6 +3058,27 @@ fn pick_values(
     for pick in custom.values_mut() {
         pick.value.get_or_insert(Word::UNSET.into());
     }
+}
+
+/// Reports whether declarations of a page give a control a background or border.
+fn dresses(each: &Match) -> bool {
+    let is_dress = |property: Property| {
+        let name = property.name();
+        let is_other = matches!(
+            name,
+            "background-repeat"
+                | "background-blend-mode"
+                | "border-collapse"
+                | "border-spacing"
+                | "border-shape"
+        );
+        !is_other && (name.starts_with("background-") || name.starts_with("border-"))
+    };
+    each.level.origin == Origin::Page
+        && each.block.get().list.iter().any(|declaration| {
+            !declaration.value.is(Word::REVERT)
+                && matches!(declaration.target, Target::Known(property) if is_dress(property))
+        })
 }
 
 /// The kinds of lines with their widths.
@@ -2895,6 +3176,18 @@ fn adjust(style: &mut Style, parent: &Style, is_root: bool, node: NodeRef, key: 
             style.set(width, Value::ZERO);
         }
     }
+    let is_in_front = match key {
+        None => style.word(Property::OVERLAY) == Word::AUTO,
+        other => other == Some(PseudoKey::Backdrop),
+    };
+    if is_in_front {
+        if !matches!(style.word(Property::POSITION), Word::ABSOLUTE | Word::FIXED) {
+            style.set(Property::POSITION, Word::ABSOLUTE.into());
+        }
+        if style.get(Property::DISPLAY).is(Word::CONTENTS) {
+            style.set(Property::DISPLAY, Word::BLOCK.into());
+        }
+    }
     let display = style.get(Property::DISPLAY).clone();
     style.original_display = display.word().unwrap_or(Word::BLOCK);
     let position = style.word(Property::POSITION);
@@ -2937,15 +3230,30 @@ fn adjust(style: &mut Style, parent: &Style, is_root: bool, node: NodeRef, key: 
             style.word(Property::OVERFLOW_X),
             style.word(Property::OVERFLOW_Y),
         );
-        let is_open = |word: Word| matches!(word, Word::VISIBLE | Word::CLIP);
-        let close = |word: Word| match word {
-            Word::VISIBLE => Word::AUTO,
-            Word::CLIP => Word::HIDDEN,
-            other => other,
+        let scrolls = |word: Word| !matches!(word, Word::VISIBLE | Word::CLIP);
+        let close = |word: Word| {
+            if word == Word::VISIBLE {
+                Word::AUTO
+            } else {
+                word
+            }
         };
-        if is_open(across) != is_open(down) {
+        if scrolls(across) || scrolls(down) {
             style.set(Property::OVERFLOW_X, close(across).into());
             style.set(Property::OVERFLOW_Y, close(down).into());
+        }
+    }
+    if style.word(Property::CONTENT_VISIBILITY) == Word::AUTO {
+        for property in [
+            Property::CONTAIN_INTRINSIC_WIDTH,
+            Property::CONTAIN_INTRINSIC_HEIGHT,
+        ] {
+            let items = style.get(property).items();
+            if !items.iter().any(|item| item.is(Word::AUTO)) {
+                let mut made = vec![Value::Word(Word::AUTO)];
+                made.extend(items.iter().cloned());
+                style.set(property, Value::List(Rc::new(made)));
+            }
         }
     }
     if style.get(Property::TEXT_ALIGN).is(Word::MATCH_PARENT) {

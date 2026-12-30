@@ -59,6 +59,9 @@ pub struct Style {
     pub custom: Rc<Custom>,
     /// `display` before it was changed because of `position` or `float`.
     pub original_display: Word,
+    /// Whether it is a control the page gives a background or border, which is
+    /// then not drawn as the browser likes.
+    pub is_dressed: bool,
     /// How many times as large as written the lengths of the element are:
     /// its own `zoom` times those of the elements around it.
     pub zoom: f64,
@@ -185,6 +188,7 @@ impl Style {
             groups,
             custom: Rc::default(),
             original_display: Word::INLINE,
+            is_dressed: false,
             zoom: 1.0,
             tried: None,
         }
@@ -243,6 +247,7 @@ impl Style {
             }),
             custom: parent.custom.clone(),
             original_display: Word::INLINE,
+            is_dressed: false,
             zoom: parent.zoom,
             tried: None,
         }

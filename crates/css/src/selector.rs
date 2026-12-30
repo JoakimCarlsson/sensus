@@ -315,6 +315,8 @@ pub enum PseudoElement {
     Part(Box<[Atom]>),
     /// `::cue()`
     Cue(Box<[Compound]>),
+    /// `::highlight()` with the name programs gave it, or for all names.
+    Highlight(Option<Atom>),
     /// One that is valid but never rendered here.
     Other(Atom),
 }
@@ -782,6 +784,20 @@ impl<'t, 'a> Parser<'t, 'a> {
             if is_function {
                 return None;
             }
+            let is_plain = match element {
+                PseudoElement::Highlight(_) => true,
+                PseudoElement::Selection => name != "window-inactive",
+                PseudoElement::Other(own) => {
+                    matches!(
+                        own.as_str(),
+                        "target-text" | "spelling-error" | "grammar-error"
+                    )
+                }
+                _ => false,
+            };
+            if is_plain {
+                return None;
+            }
             let state = State::from_name(&name)?;
             let fits = match element.transition_part() {
                 Some(has_argument) => has_argument && state == State::OnlyChild,
@@ -843,7 +859,8 @@ impl<'t, 'a> Parser<'t, 'a> {
                 }
                 (!names.is_empty()).then(|| PseudoElement::Part(names.into()))
             }
-            "highlight" => Some(PseudoElement::Other(Atom::new(self.ident()?))),
+            "highlight" if self.eat(&Token::Delim('*')) => Some(PseudoElement::Highlight(None)),
+            "highlight" => Some(PseudoElement::Highlight(Some(Atom::new(self.ident()?)))),
             "view-transition-group"
             | "view-transition-image-pair"
             | "view-transition-old"

@@ -1,5 +1,6 @@
 //! Reading the values of properties.
 
+use crate::asks::Asks;
 use crate::calc::{self, Calc, Shape};
 use crate::color::{self, Color};
 use crate::generated::TYPES;
@@ -248,10 +249,22 @@ pub fn address(text: &str, base: &str) -> Value {
         let base = url::Url::parse(base, None);
         url::Url::parse(text, base.as_ref()).map_or_else(|| text.to_owned(), |url| url.to_string())
     };
+    let full = full.replace('\n', "");
     Value::Url(Rc::new(Address {
         text: text.to_owned(),
         full,
     }))
+}
+
+/// Returns an address together with what it asks of the request.
+pub fn asking(address: Value, asks: &Asks) -> Value {
+    match address {
+        Value::Url(own) if *asks != Asks::default() => Value::Url(Rc::new(Address {
+            text: own.text.clone(),
+            full: asks.join(&own.full),
+        })),
+        own => own,
+    }
 }
 
 /// Returns which functions for anchors the lengths of a property can use:
@@ -697,9 +710,8 @@ impl Reader<'_, '_> {
                 let Some(Token::String(text)) = self.input.next() else {
                     return None;
                 };
-                self.input.skip_space();
-                let is_closed = self.input.is_done() || self.input.eat(&Token::ParenClose);
-                is_closed.then(|| address(text, self.context.base))
+                let asks = Asks::read(|| self.input.next().cloned())?;
+                Some(asking(address(text, self.context.base), &asks))
             }
             _ => None,
         }
@@ -1479,6 +1491,9 @@ fn tidy(property: Property, mut items: Vec<Value>) -> Value {
             });
             items = join_layers(layers.collect());
         }
+        Property::TEXT_DECORATION_INSET if items.len() == 2 && items[0] == items[1] => {
+            items.pop();
+        }
         Property::TEXT_EMPHASIS_STYLE if items.len() == 2 => {
             items.retain(|item| !item.is(Word::FILLED));
         }
@@ -1531,6 +1546,7 @@ fn tidy(property: Property, mut items: Vec<Value>) -> Value {
         {
             drop_empty_names(&mut items);
         }
+        Property::MARGIN_TRIM if items.len() == 2 => items = vec![Word::BLOCK.into()],
         Property::FLEX_WRAP
             if items.len() == 2 && items.iter().any(|item| item.is(Word::BALANCE)) =>
         {
@@ -1929,6 +1945,53 @@ pub fn parse_longhand(property: Property, text: &str) -> Option<Value> {
     found.pop().map(|(_, value)| value)
 }
 
+thread_local! {
+    /// Whether a value was read that lets content be skipped while nobody sees
+    /// it, or its size be remembered.
+    static SKIPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Reports whether a style on this thread may let content be skipped while
+/// nobody sees it, or its size be remembered.
+pub fn may_skip() -> bool {
+    SKIPS.get()
+}
+
+/// Notes whether a sheet has values that let content be skipped, before they are
+/// read.
+pub(crate) fn note_skips_in(text: &str) {
+    let has = |name: &str, fits: fn(&str) -> bool| {
+        text.match_indices(name).any(|(at, _)| {
+            let rest = text[at..].split([';', '}']).next().unwrap_or_default();
+            rest.split_once(':')
+                .is_some_and(|(_, value)| fits(value.trim()))
+        })
+    };
+    let is_other = |value: &str| !matches!(value, "hidden" | "visible");
+    if !may_skip()
+        && (has("content-visibility", is_other)
+            || has("contain-intrinsic-", |value| value.contains("auto")))
+    {
+        SKIPS.set(true);
+    }
+}
+
+/// Notes a value that lets content be skipped.
+fn note_skips(property: Property, text: &str) {
+    let may = match property {
+        Property::CONTENT_VISIBILITY => !matches!(text.trim(), "hidden" | "visible"),
+        Property::CONTAIN_INTRINSIC_SIZE
+        | Property::CONTAIN_INTRINSIC_WIDTH
+        | Property::CONTAIN_INTRINSIC_HEIGHT
+        | Property::CONTAIN_INTRINSIC_INLINE_SIZE
+        | Property::CONTAIN_INTRINSIC_BLOCK_SIZE => text.contains("auto"),
+        _ => return,
+    };
+    if may {
+        SKIPS.set(true);
+    }
+}
+
 /// Reads a value and adds what it sets to `out`. Reports whether it is
 /// valid.
 pub fn parse(
@@ -1937,6 +2000,7 @@ pub fn parse(
     context: Context,
     out: &mut Vec<(Property, Value)>,
 ) -> bool {
+    note_skips(property, text);
     let pieces = split(text);
     let mut input = Input::new(text, &pieces);
     input.skip_space();

@@ -1041,6 +1041,11 @@
       "no-autospace",
       "normal | no-autospace"
     ],
+    "text-decoration-inset": [
+      false,
+      "0px",
+      "auto | <length-percentage>{1,2}"
+    ],
     "text-decoration-thickness": [
       false,
       "auto",

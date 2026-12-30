@@ -64,7 +64,7 @@ names! {
     crossorigin "crossorigin" datetime "datetime" declare "declare" default "default"
     defer "defer" direction "direction" dirname "dirname" disabled "disabled"
     download "download" draggable "draggable" enctype "enctype" encoding "encoding"
-    face "face" fetchpriority "fetchpriority" for_ "for" formaction "formaction"
+    event "event" face "face" fetchpriority "fetchpriority" for_ "for" formaction "formaction"
     formenctype "formenctype" formmethod "formmethod" formnovalidate "formnovalidate"
     formtarget "formtarget" headers "headers" height "height" hidden "hidden" high "high"
     href "href" hreflang "hreflang" hspace "hspace" http_equiv "http-equiv" id "id"

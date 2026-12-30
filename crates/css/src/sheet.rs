@@ -1,5 +1,6 @@
 //! Style sheets and their rules.
 
+use crate::asks::Asks;
 use crate::block::{Block, LazyBlock, Source};
 use crate::condition::{self, Condition, Support};
 use crate::container::{ContainerQuery, read_containers};
@@ -102,7 +103,8 @@ pub enum RuleKind {
 pub struct Import {
     /// The address as it was written.
     pub text: String,
-    /// The whole address.
+    /// The whole address, with what it asks of the request as `Asks::join` puts
+    /// it.
     pub address: String,
     /// The layer: nothing, or a name that can be empty.
     pub layer: Option<String>,
@@ -870,6 +872,7 @@ impl Rules<'_> {
         let pieces = split(prelude);
         let mut input = Input::new(prelude, &pieces);
         input.skip_space();
+        let mut asks = Asks::default();
         let text = match input.next()? {
             Token::String(text) | Token::Url(text) => text.to_string(),
             Token::Function(name) if name.eq_ignore_ascii_case("url") => {
@@ -877,8 +880,7 @@ impl Rules<'_> {
                 let Token::String(text) = input.next()? else {
                     return None;
                 };
-                input.skip_space();
-                input.eat(&Token::ParenClose);
+                asks = Asks::read(|| input.next().cloned())?;
                 text.to_string()
             }
             _ => return None,
@@ -949,7 +951,7 @@ impl Rules<'_> {
         let media = MediaList::parse(&prelude[input.offset()..]);
         let import = Import {
             text,
-            address: full.full.clone(),
+            address: asks.join(&full.full),
             layer,
             supports,
             media: RefCell::new(media),
@@ -1250,6 +1252,7 @@ impl Sheet {
 
     /// Reads other rules in place of the old ones.
     pub fn replace(&self, source: Source) {
+        crate::parse::note_skips_in(&source.text);
         let source = Rc::new(source);
         let mut reader = Rules {
             source: &source,
@@ -1614,6 +1617,7 @@ impl Rule {
             RuleKind::Import(import) => {
                 out.push_str("@import url(");
                 write_text(&mut out, &import.text);
+                crate::asks::Asks::of(&import.address).1.write(&mut out);
                 out.push(')');
                 match import.layer.as_deref() {
                     None => {}

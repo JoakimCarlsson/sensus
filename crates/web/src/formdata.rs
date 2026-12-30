@@ -209,7 +209,7 @@ impl Web {
             push(
                 &wanted,
                 Entry::Text(
-                    if css::is_right_to_left(node) {
+                    if css::is_right_to_left(node, &crate::control::directed_value) {
                         "rtl"
                     } else {
                         "ltr"
@@ -231,7 +231,7 @@ fn full_lines(text: &str) -> String {
 pub fn flatten(entries: &[(String, Entry)]) -> Vec<(String, String)> {
     let plain = |entry: &Entry| match entry {
         Entry::Text(text) => full_lines(text),
-        Entry::File(file) => blob_of(file).map_or(String::new(), |file| file.name.clone()),
+        Entry::File(file) => blob_of(file).map_or(String::new(), |file| full_lines(&file.name)),
     };
     let pairs = entries.iter();
     pairs
