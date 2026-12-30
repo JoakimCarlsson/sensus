@@ -130,37 +130,92 @@ pub fn pipes() -> std::io::Result<(File, File)> {
 /// Gives up what pages have no use for, then runs the one the browser asks for.
 /// `words` are those after [`super::WORD`].
 pub fn run(words: &[String]) -> ExitCode {
-    let has_files = words.first().is_none_or(|word| word != NO_FILES);
-    let done = sandbox::enter(&super::limits(has_files))
-        .and_then(|()| pipes())
-        .and_then(|(input, output)| Ok((input, Wire::new(output)?)));
-    match done {
-        Ok((input, wire)) => {
-            let den = Arc::new_cyclic(|this| Den {
-                this: Weak::clone(this),
-                wire,
-                links: Mutex::default(),
-                last: AtomicU32::new(0),
-                waiting: Mutex::default(),
-                running: AtomicUsize::new(0),
-                crew: Crew::default(),
-                kit: OnceLock::new(),
-                saver: OnceLock::new(),
-                is_changed: AtomicBool::new(false),
-            });
-            den.obey(BufReader::with_capacity(64 * 1024, input));
-            std::process::exit(0)
-        }
-        Err(error) => {
-            eprintln!("sensus: the process of a page cannot be made safe: {error}");
-            ExitCode::FAILURE
-        }
+    match Den::new(words.first().is_none_or(|word| word != NO_FILES)) {
+        Ok((den, input)) => den.obey(input),
+        Err(error) => fail(&error),
     }
 }
 
+/// Tells why a page cannot run here.
+fn fail(error: &std::io::Error) -> ExitCode {
+    eprintln!("sensus: the process of a page cannot be made safe: {error}");
+    ExitCode::FAILURE
+}
+
+/// Prepares for pages, then runs one in each copy of this process that the
+/// browser asks for.
+#[cfg(target_os = "linux")]
+pub fn tend() -> ExitCode {
+    let work = || {
+        warm_up();
+        web::window::processors();
+        let _ = sandbox::gather(0);
+        let den = match sandbox::nursery::tend() {
+            Ok(None) => return ExitCode::SUCCESS,
+            Ok(Some(word)) => Den::new(word != 0),
+            Err(error) => Err(error),
+        };
+        let done = den.and_then(|(den, input)| {
+            let lead = den.crew.enlist();
+            let thread = std::thread::Builder::new().name("orders".to_owned());
+            let orders = thread.spawn(move || den.obey(input))?;
+            lead();
+            let _ = orders.join();
+            Ok(())
+        });
+        let code = done.map_or_else(|error| fail(&error), |()| ExitCode::SUCCESS);
+        std::process::exit(i32::from(code != ExitCode::SUCCESS))
+    };
+    let thread = std::thread::Builder::new().name("page".to_owned());
+    let thread = thread.stack_size(crate::crew::STACK_SIZE).spawn(work);
+    match thread.map(std::thread::JoinHandle::join) {
+        Ok(Ok(code)) => code,
+        _ => ExitCode::FAILURE,
+    }
+}
+
+/// Shows a page of our own, so that this thread knows the style sheets, names
+/// and fonts all pages need.
+#[cfg(target_os = "linux")]
+fn warm_up() {
+    let Some(url) = Url::parse("http://warm.invalid/", None) else {
+        return;
+    };
+    let mut job = job::Job::new(url, "");
+    job.html = Some(include_str!("warm.html").to_owned());
+    job.outputs = vec![job::Output::Screenshot];
+    job.timeout = PATIENCE;
+    let _ = job.run(&Arc::new(Client::new(Config::default())), &Arc::default());
+}
+
 impl Den {
-    /// Does what the browser says until it is gone.
-    fn obey(&self, mut input: impl Read) {
+    /// Gives up what pages have no use for. Returns the process with what the
+    /// browser says.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the system refuses.
+    fn new(has_files: bool) -> std::io::Result<(Arc<Den>, impl Read + Send)> {
+        sandbox::enter(&super::limits(has_files))?;
+        let (input, output) = pipes()?;
+        let wire = Wire::new(output)?;
+        let den = Arc::new_cyclic(|this| Den {
+            this: Weak::clone(this),
+            wire,
+            links: Mutex::default(),
+            last: AtomicU32::new(0),
+            waiting: Mutex::default(),
+            running: AtomicUsize::new(0),
+            crew: Crew::default(),
+            kit: OnceLock::new(),
+            saver: OnceLock::new(),
+            is_changed: AtomicBool::new(false),
+        });
+        Ok((den, BufReader::with_capacity(64 * 1024, input)))
+    }
+
+    /// Does what the browser says until it is gone, then ends the process.
+    fn obey(&self, mut input: impl Read) -> ! {
         while let Some(order) = ipc::read::<Order>(&mut input) {
             match order {
                 Order::Begin(setup) => self.begin(setup),
@@ -215,10 +270,19 @@ impl Den {
                 }
             }
         }
+        std::process::exit(0)
     }
 
     /// Prepares what pages are made with.
     fn begin(&self, setup: Setup) {
+        web::window::processors();
+        if let Some(release) = sandbox::gather(setup.group as usize) {
+            let thread = std::thread::Builder::new().name("release".to_owned());
+            let _ = thread.stack_size(128 * 1024).spawn(move || {
+                std::thread::sleep(super::GATHERED);
+                release();
+            });
+        }
         let wire = self.wire.clone();
         let far = move |to, word: Option<Vec<u8>>| {
             let word = word.map(Bytes);

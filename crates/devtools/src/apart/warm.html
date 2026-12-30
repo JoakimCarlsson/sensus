@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width">
+  <title>Warm</title>
+  <style>
+    :root {
+      --space: 8px
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0
+    }
+
+    body {
+      font: 16px/1.5 Arial, sans-serif;
+      color: #333;
+      background: #fff
+    }
+
+    .row {
+      display: flex;
+      gap: var(--space);
+      padding: calc(var(--space) * 2)
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr)
+    }
+
+    a:hover,
+    li:first-child {
+      color: rgb(200 0 0 / 80%);
+      transition: color .1s
+    }
+
+    .card::before {
+      content: "x";
+      position: absolute;
+      transform: translate(1px, 1px)
+    }
+
+    button {
+      border: 1px solid #ccc;
+      border-radius: 4px;
+      box-shadow: 0 1px 2px #0003
+    }
+
+    @media (max-width: 600px) {
+      .row {
+        display: block
+      }
+    }
+  </style>
+</head>
+
+<body>
+  <header class="row"><a href="#top">Link</a>
+    <nav>
+      <ul>
+        <li>One</li>
+        <li>Two</li>
+      </ul>
+    </nav>
+  </header>
+  <main id="main" class="grid">
+    <div class="card">
+      <h1>Title</h1>
+      <h2>Second</h2>
+      <p>Some <b>bold</b>, <i>slanted</i> and <code>fixed</code> text.</p>
+    </div>
+    <table>
+      <tr>
+        <th>Name</th>
+        <td>1</td>
+      </tr>
+    </table>
+    <form><label>Name <input name="a" value="b"></label><select>
+        <option>c</option>
+      </select><textarea></textarea><button>Send</button></form>
+    <img alt="" width="1" height="1"
+      src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">
+  </main>
+  <script>
+    class Item {
+      #count = 0;
+      constructor(name) {this.name = name}
+      get count() {return ++this.#count}
+    }
+    const byId = (id) => document.getElementById(id);
+    const all = new Map([["a", new Item("a")]]), some = new Set([1, 2, 3]);
+    const {a, ...rest} = JSON.parse(JSON.stringify({a: 1, b: [1, 2, {c: "d"}], e: null}));
+    const words = "one two three".split(" ").map((word) => word.toUpperCase()).filter(Boolean).sort();
+    words.join("-").replace(/(\w+)-(\w+)/g, (_, one, two) => `${two} ${one}`).match(/T\w+/i);
+    Object.assign({}, rest, {now: new Date(0).toISOString(), sum: Math.max(...some) + all.get("a").count});
+    const box = document.createElement("div");
+    box.className = "card";
+    box.innerHTML = "<span data-x='1'>text</span><p>more</p>";
+    box.querySelector("span").textContent = "changed";
+    box.setAttribute("aria-label", "box");
+    box.classList.add("row");
+    box.style.color = "red";
+    document.body.append(box);
+    byId("main").addEventListener("click", (event) => event.preventDefault());
+    document.querySelectorAll("li, .card > p").forEach((node) => node.dataset.seen = "1");
+    byId("main").click();
+    box.getBoundingClientRect();
+    getComputedStyle(box).color;
+    history.replaceState(null, "", location.href);
+    (async () => {
+      try {
+        const answer = await fetch("data:application/json,{}", {headers: {accept: "application/json"}});
+        await answer.json();
+        await Promise.all([new Promise((done) => setTimeout(done, 0)), new Promise(requestAnimationFrame)]);
+        throw new TypeError(new URL("/a?b=c", "https://example.com").searchParams.get("b"));
+      } catch (error) {
+        box.title = String(error.message);
+      }
+    })();
+    const request = new XMLHttpRequest();
+    request.open("GET", "data:application/json,{}");
+    request.responseType = "json";
+    request.onload = () => box.remove();
+    request.send();
+  </script>
+</body>
+
+</html>

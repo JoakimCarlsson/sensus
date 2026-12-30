@@ -1,12 +1,12 @@
 //! Threads for pages. They are used again, since what a thread learns about
 //! style sheets, names and letters serves the next page as well.
 
-use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, Weak};
 use web::shared::lock;
 
 /// The size of the stack of a page.
-const STACK_SIZE: usize = 16 * 1024 * 1024;
+pub const STACK_SIZE: usize = 16 * 1024 * 1024;
 /// How many threads wait for more work.
 const MOST_IDLE: usize = 4;
 
@@ -34,26 +34,47 @@ impl Crew {
                 Err(back) => work = back.0,
             }
         }
-        let idle = Arc::downgrade(&self.idle);
         let (sender, receiver) = channel::<Work>();
+        let idle = Arc::downgrade(&self.idle);
         let follow = move || {
             work();
-            loop {
-                time::clock::reset();
-                let Some(idle) = idle.upgrade() else { return };
-                {
-                    let mut idle = lock(&idle);
-                    if idle.len() >= MOST_IDLE {
-                        return;
-                    }
-                    idle.push(sender.clone());
-                }
-                drop(idle);
-                let Ok(work) = receiver.recv() else { return };
-                work();
-            }
+            follow(&idle, &sender, &receiver);
         };
         let thread = std::thread::Builder::new().name("page".to_owned());
         thread.stack_size(STACK_SIZE).spawn(follow).map(drop)
+    }
+
+    /// Counts the calling thread among those that have nothing to do. It has to
+    /// call what this returns, which works until there are enough others.
+    #[cfg(target_os = "linux")]
+    pub fn enlist(&self) -> impl FnOnce() + use<> {
+        let (sender, receiver) = channel::<Work>();
+        lock(&self.idle).push(sender.clone());
+        let idle = Arc::downgrade(&self.idle);
+        move || {
+            if let Ok(work) = receiver.recv() {
+                work();
+                follow(&idle, &sender, &receiver);
+            }
+        }
+    }
+}
+
+/// Does more work whenever there is some, until the crew is gone or enough
+/// threads wait. `sender` leads to `receiver`, where this thread gets its work.
+fn follow(idle: &Weak<Mutex<Vec<Sender<Work>>>>, sender: &Sender<Work>, receiver: &Receiver<Work>) {
+    loop {
+        time::clock::reset();
+        let Some(idle) = idle.upgrade() else { return };
+        {
+            let mut idle = lock(&idle);
+            if idle.len() >= MOST_IDLE {
+                return;
+            }
+            idle.push(sender.clone());
+        }
+        drop(idle);
+        let Ok(work) = receiver.recv() else { return };
+        work();
     }
 }

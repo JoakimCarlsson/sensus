@@ -5,8 +5,10 @@
 mod inner;
 mod outer;
 
+#[cfg(target_os = "linux")]
+pub use inner::tend;
 pub use inner::{pipes, run};
-pub use outer::{Bank, Process};
+pub use outer::{Bank, Nest, Process};
 
 use crate::agent::Note;
 use crate::extensions::Program;
@@ -18,13 +20,19 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// The first word of a process that runs a page.
 pub const WORD: &str = "run-page";
+/// The first word of a process that is copied for each page.
+#[cfg(target_os = "linux")]
+pub const NURSERY: &str = "tend-pages";
 /// The word after it if the page may not read files.
 const NO_FILES: &str = "no-files";
 /// How many bytes of memory the process of a page may have.
 const MOST_MEMORY: u64 = 4 << 30;
+/// How long a new page keeps to a few processors.
+const GATHERED: Duration = Duration::from_millis(100);
 /// What a process that may not read files still reads: libraries, how names are
 /// looked up, time zones, certificates, itself and how many processors it has.
 const SYSTEM: &[&str] = &[
@@ -86,6 +94,8 @@ struct Setup {
     switches: Vec<bool>,
     /// The names and folders of extensions.
     packages: Vec<(String, String)>,
+    /// The group of processors to keep to at first.
+    group: u32,
 }
 
 pack_struct!(Setup {
@@ -104,6 +114,7 @@ pack_struct!(Setup {
     is_whole,
     switches,
     packages,
+    group,
 });
 
 /// Returns what flags of the program can turn on or off.
@@ -119,8 +130,9 @@ fn switches() -> [&'static AtomicBool; 6] {
 }
 
 impl Setup {
-    /// Describes settings for another process.
-    fn new(number: u32, settings: &Settings, is_whole: bool) -> Setup {
+    /// Describes settings for another process, which keeps to a `group` of
+    /// processors at first.
+    fn new(number: u32, settings: &Settings, is_whole: bool, group: u32) -> Setup {
         let switches = switches();
         let switches = switches.iter();
         Setup {
@@ -139,6 +151,7 @@ impl Setup {
             is_whole,
             switches: switches.map(|own| own.load(Ordering::Relaxed)).collect(),
             packages: page::packages(),
+            group,
         }
     }
 }

@@ -34,6 +34,13 @@ fn main() -> ExitCode {
     {
         return devtools::apart::run(&words[1..]);
     }
+    #[cfg(target_os = "linux")]
+    if words
+        .first()
+        .is_some_and(|word| word == devtools::apart::NURSERY)
+    {
+        return devtools::apart::tend();
+    }
     if words.first().is_some_and(|word| word == worker::WORD) {
         return worker::run(&words[1..]);
     }

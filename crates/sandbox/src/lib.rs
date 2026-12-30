@@ -5,12 +5,29 @@
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "linux")]
+mod near;
+#[cfg(target_os = "linux")]
+pub mod nursery;
 #[cfg(windows)]
 mod windows;
 
 use std::io;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+
+/// Keeps this process to a small group of processors, which has a number, until
+/// what this returns is called. Returns nothing if there is no such group or if
+/// the system has no way to do that.
+pub fn gather(number: usize) -> Option<impl FnOnce() + Send + use<>> {
+    #[cfg(target_os = "linux")]
+    return near::gather(number);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = number;
+        None::<fn()>
+    }
+}
 
 /// What of the environment pages need: where fonts and sound are, the language
 /// and the time zone. The rest may be secret.

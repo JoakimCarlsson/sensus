@@ -1,6 +1,8 @@
 //! The side of the browser: starts processes for pages, listens to them and
 //! keeps what they share.
 
+#[cfg(target_os = "linux")]
+use super::NURSERY;
 use super::{Hatch, JAR, NO_FILES, News, Order, Programs, Question, Setup, WORD};
 use crate::agent::{Host, Note};
 use crate::browser::Browser;
@@ -9,11 +11,19 @@ use ipc::{Bytes, Ledger, Lender, Lending, Store, Wire, to_bytes};
 use json::Json;
 use net::Jar;
 use page::Settings;
+#[cfg(target_os = "linux")]
+use sandbox::nursery::{Handle, Nursery};
 use std::collections::HashMap;
-use std::process::{Child, ChildStdout};
+use std::fs::File;
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+#[cfg(windows)]
+use std::os::windows::io::OwnedHandle;
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Instant;
 use url::Url;
 use web::shared::{AREA, Shared, lock};
 
@@ -21,6 +31,20 @@ use web::shared::{AREA, Shared, lock};
 const OWN: u32 = 0;
 /// The size of the stack of a thread that listens.
 const STACK_SIZE: usize = 512 * 1024;
+/// The groups of processors that new pages keep to, with the process of the page
+/// and when it began.
+static GROUPS: Mutex<Vec<(u32, u32, Instant)>> = Mutex::new(Vec::new());
+
+/// Returns the first group of processors that no other new page keeps to, since
+/// that one was used last and runs at full speed.
+fn take_group(process: u32) -> u32 {
+    let mut groups = lock(&GROUPS);
+    groups.retain(|(.., start)| start.elapsed() < super::GATHERED);
+    let is_free = |group: &u32| groups.iter().all(|(own, ..)| own != group);
+    let group = (0..).find(is_free).unwrap_or_default();
+    groups.push((group, process, Instant::now()));
+    group
+}
 
 /// A shared value for the browser, or nothing if it is wanted back.
 type Lent = (String, Option<Vec<u8>>);
@@ -181,12 +205,92 @@ impl Lender for Bank {
     }
 }
 
+/// A process as the system knows it.
+enum Body {
+    /// One that was started.
+    Started(Child),
+    /// A copy of the nursery, which looks after it.
+    #[cfg(target_os = "linux")]
+    Copied(Handle),
+}
+
+impl Body {
+    /// Ends the process, if it still runs.
+    fn kill(&mut self) {
+        match self {
+            Body::Started(child) => {
+                let _ = child.kill();
+            }
+            #[cfg(target_os = "linux")]
+            Body::Copied(handle) => handle.kill(),
+        }
+    }
+
+    /// Waits until it ended, so that the system forgets it.
+    fn wait(&mut self) {
+        match self {
+            Body::Started(child) => {
+                let _ = child.wait();
+            }
+            #[cfg(target_os = "linux")]
+            Body::Copied(_) => {}
+        }
+    }
+}
+
+/// Starts the processes of pages.
+#[derive(Default)]
+pub struct Nest {
+    /// How many it started.
+    count: usize,
+    /// What is copied from the third one on. Whoever has a single page does not
+    /// pay for it.
+    #[cfg(target_os = "linux")]
+    nursery: Option<Nursery>,
+}
+
+impl Nest {
+    /// Starts a process. Returns it with its input and output.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the system does not start it.
+    fn start(&mut self, has_files: bool) -> std::io::Result<(Body, File, File)> {
+        self.count += 1;
+        #[cfg(target_os = "linux")]
+        {
+            if self.count == 3 {
+                self.nursery = Nursery::start(&[NURSERY]).ok();
+            }
+            if let Some(nursery) = &self.nursery {
+                if let Ok(copy) = nursery.copy(has_files.into()) {
+                    return Ok((Body::Copied(copy.handle), copy.input, copy.output));
+                }
+                self.nursery = None;
+            }
+        }
+        let words = match has_files {
+            true => &[WORD][..],
+            false => &[WORD, NO_FILES],
+        };
+        let mut child = sandbox::command(words)?.spawn()?;
+        let gone = || std::io::Error::other("the process has no pipes");
+        let input = child.stdin.take().ok_or_else(gone)?;
+        let output = child.stdout.take().ok_or_else(gone)?;
+        #[cfg(unix)]
+        let (input, output) = (OwnedFd::from(input), OwnedFd::from(output));
+        #[cfg(windows)]
+        let (input, output) = (OwnedHandle::from(input), OwnedHandle::from(output));
+        Ok((Body::Started(child), input.into(), output.into()))
+    }
+}
+
 /// A process that runs a page.
 pub struct Process {
     /// Its number.
     number: u32,
     /// The process, which ends with this.
-    child: Arc<Mutex<Child>>,
+    child: Arc<Mutex<Body>>,
     /// Leads to it.
     wire: Wire,
     /// Where messages for clients go, by their numbers.
@@ -201,7 +305,7 @@ pub struct Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        let _ = lock(&self.child).kill();
+        lock(&self.child).kill();
     }
 }
 
@@ -211,16 +315,13 @@ impl Process {
     /// # Errors
     ///
     /// Fails when the system does not start it.
-    pub fn start(browser: Weak<Browser>, settings: &Settings) -> std::io::Result<Arc<Process>> {
+    pub fn start(
+        nest: &mut Nest,
+        browser: Weak<Browser>,
+        settings: &Settings,
+    ) -> std::io::Result<Arc<Process>> {
         static LAST: AtomicU32 = AtomicU32::new(OWN);
-        let words = match settings.origins {
-            Some(_) => &[WORD, NO_FILES][..],
-            None => &[WORD],
-        };
-        let mut child = sandbox::command(words)?.spawn()?;
-        let gone = || std::io::Error::other("the process has no pipes");
-        let input = child.stdin.take().ok_or_else(gone)?;
-        let output = child.stdout.take().ok_or_else(gone)?;
+        let (child, input, output) = nest.start(settings.origins.is_none())?;
         let process = Arc::new(Process {
             number: LAST.fetch_add(1, Ordering::Relaxed) + 1,
             child: Arc::new(Mutex::new(child)),
@@ -253,7 +354,7 @@ impl Process {
     /// Tells it how its pages are made and what they share.
     fn begin(&self, settings: &Settings, bank: &Arc<Bank>, is_whole: bool) {
         let _ = self.bank.set(Arc::clone(bank));
-        let setup = Setup::new(self.number, settings, is_whole);
+        let setup = Setup::new(self.number, settings, is_whole, take_group(self.number));
         self.wire.send(&Order::Begin(setup));
         bank.join(self.number, &self.wire);
     }
@@ -320,7 +421,7 @@ struct Listener {
     /// Is told what pages write to the console.
     console: Option<page::Console>,
     /// The process as the system knows it.
-    child: Arc<Mutex<Child>>,
+    child: Arc<Mutex<Body>>,
     /// The process, unless nobody needs it anymore.
     process: Weak<Process>,
     /// Its number.
@@ -331,7 +432,7 @@ struct Listener {
 
 impl Listener {
     /// Takes care of what the process says until it ends.
-    fn listen(self, output: ChildStdout) {
+    fn listen(self, output: File) {
         let mut output = std::io::BufReader::with_capacity(64 * 1024, output);
         while let Some(news) = ipc::read::<News>(&mut output) {
             let (Some(browser), Some(process)) = (self.browser.upgrade(), self.process.upgrade())
@@ -351,8 +452,8 @@ impl Listener {
             }
         }
         let mut child = lock(&self.child);
-        let _ = child.kill();
-        let _ = child.wait();
+        child.kill();
+        child.wait();
     }
 
     /// Takes care of one thing the process says. Numbers of pages it does not
@@ -449,7 +550,10 @@ impl Listener {
                 browser.downloaded(engine, place, &url, &name, &body.0);
             }
             News::Joined((engine, place)) => browser.joined(engine, place),
-            News::Closed((engine, place)) => browser.closed(engine, place),
+            News::Closed((engine, place)) => {
+                lock(&GROUPS).retain(|(_, owner, _)| *owner != process.number);
+                browser.closed(engine, place);
+            }
             News::Crashed((engine, place)) => browser.crashed(engine, place),
             News::Activated((engine, place)) => browser.activated(engine, place),
             News::Ended(engine) => browser.ended(engine),

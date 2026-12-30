@@ -2,7 +2,7 @@
 //! follows which page.
 
 use crate::agent::{Agent, Command, Host, Link, Note, SILENT, Shape};
-use crate::apart::{Bank, Hatch, Process};
+use crate::apart::{Bank, Hatch, Nest, Process};
 use crate::crew::Crew;
 use crate::extensions::{Extension, Program};
 use crate::frames::Eyes;
@@ -431,6 +431,8 @@ pub struct Browser {
     devices: Mutex<Vec<(String, Json)>>,
     /// A process that waits for a page.
     spare: Mutex<Option<Arc<Process>>>,
+    /// Starts processes.
+    nest: Mutex<Nest>,
 }
 
 impl State {
@@ -966,6 +968,7 @@ impl Browser {
             is_apart,
             devices: Mutex::default(),
             spare: Mutex::default(),
+            nest: Mutex::default(),
         });
         if is_apart {
             font::System::prepare();
@@ -979,7 +982,8 @@ impl Browser {
         let settings = lock(&self.state).groups[0].settings.clone();
         let mut spare = lock(&self.spare);
         if spare.is_none() {
-            *spare = Process::start(Weak::clone(&self.this), &settings).ok();
+            let mut nest = lock(&self.nest);
+            *spare = Process::start(&mut nest, Weak::clone(&self.this), &settings).ok();
         }
     }
 
@@ -988,7 +992,7 @@ impl Browser {
         let waiting = lock(&self.spare).take().filter(|own| !own.is_gone());
         let process = match waiting {
             Some(process) => process,
-            None => Process::start(Weak::clone(&self.this), settings)?,
+            None => Process::start(&mut lock(&self.nest), Weak::clone(&self.this), settings)?,
         };
         for (name, params) in lock(&self.devices).iter() {
             process.emulate(name, params);
