@@ -17,6 +17,7 @@ font = { path = "crates/font" }
 extract = { path = "crates/extract" }
 gc = { path = "crates/gc" }
 gl = { path = "crates/gl" }
+heap = { path = "crates/heap" }
 html = { path = "crates/html" }
 ipc = { path = "crates/ipc" }
 image = { path = "crates/image" }

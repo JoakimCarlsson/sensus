@@ -123,6 +123,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "heap"
+version = "0.1.0"
+
+[[package]]
 name = "html"
 version = "0.1.0"
 dependencies = [
@@ -343,6 +347,7 @@ version = "0.1.0"
 dependencies = [
  "devtools",
  "font",
+ "heap",
  "ipc",
  "job",
  "js",

@@ -19,6 +19,10 @@ mod wrap;
 use arguments::{Arguments, Command};
 use std::process::ExitCode;
 
+/// Where all memory comes from.
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
+
 /// Runs the command and returns its exit code.
 fn main() -> ExitCode {
     #[cfg(all(target_env = "gnu", target_feature = "crt-static", unix))]
