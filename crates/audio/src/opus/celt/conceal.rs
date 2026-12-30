@@ -14,8 +14,11 @@ const SEEN: usize = 1024;
 /// The longest and the shortest period that are looked for.
 const PERIODS: std::ops::RangeInclusive<usize> = 100..=720;
 
-/// How many losses in a row are filled with the last period.
-const REPEATED: usize = 5;
+/// How long a loss is filled with the last period, in the shortest frames.
+const REPEATED: usize = 40;
+
+/// The longest loss that is told from longer ones, in the shortest frames.
+const LONGEST_LOSS: usize = 10_000;
 
 /// Returns the sum of the products.
 fn correlate(a: &[f32], b: &[f32]) -> f32 {
@@ -147,13 +150,37 @@ impl Transform {
     /// Makes `samples` samples in place of a lost frame, for which the last one
     /// had `bands`.
     pub fn conceal(&mut self, bands: Bands, samples: usize, out: &mut [Vec<f32>; 2]) {
-        if self.lost >= REPEATED || bands.start != 0 {
+        if self.lost >= REPEATED || bands.start != 0 || self.is_unsure {
             self.noise(bands, samples);
         } else {
             self.repeat(samples);
         }
         self.emit(samples, out);
-        self.lost += 1;
+        self.lost = (self.lost + samples / OVERLAP).min(LONGEST_LOSS);
+    }
+
+    /// Makes the energies of the last frame, which the next one is told from,
+    /// safe to go on with if frames of `size` were lost before it: they go on
+    /// to fall if they did so, and are the least of the last ones otherwise.
+    pub fn calm(&mut self, bands: Bands, size: usize) {
+        if self.lost == 0 {
+            return;
+        }
+        let missing = (self.lost >> size).min(10) as f32;
+        let safety = [1.5, 0.5, 0.0, 0.0][size];
+        for (channel, energies) in self.energies.iter_mut().enumerate() {
+            for band in bands.clone() {
+                let (now, last) = (energies[band], self.last[0][channel][band]);
+                let before = self.last[1][channel][band];
+                let next = if now < last.max(before) {
+                    let slope = (last - now).max(0.5 * (before - now));
+                    (now - ((1.0 + missing) * slope).max(0.0)).max(-20.0)
+                } else {
+                    now.min(last).min(before)
+                };
+                energies[band] = next - safety;
+            }
+        }
     }
 
     /// Makes noise with the energies of the background or of the last frame.
@@ -164,17 +191,15 @@ impl Transform {
             channels: self.tracks.len(),
             size: (samples / OVERLAP).ilog2() as usize,
         };
-        let energies = if self.lost >= REPEATED {
-            self.background
-        } else {
-            let decay = if self.lost == 0 { 1.5 } else { 0.5 };
-            for energies in &mut self.energies[..shape.channels] {
-                for energy in &mut energies[bands.clone()] {
-                    *energy -= decay;
-                }
+        self.close();
+        let decay = if self.lost == 0 { 1.5 } else { 0.5 };
+        let kept = self.energies.iter_mut().zip(&self.background);
+        for (energies, background) in kept.take(shape.channels) {
+            for band in bands.clone() {
+                energies[band] = background[band].max(energies[band] - decay);
             }
-            self.energies
-        };
+        }
+        let energies = self.energies;
         for values in &mut self.values[..shape.channels] {
             for band in bands.start..bands.end.min(BANDS) {
                 let start = EDGES[band] << shape.size;
@@ -187,6 +212,7 @@ impl Transform {
         }
         self.scale(shape, &energies);
         self.synthesize(shape.channels, shape.size, false);
+        self.is_unsure = true;
     }
 
     /// Plays the last period again and lets it fade.
@@ -203,7 +229,6 @@ impl Transform {
         }
         let lag = self.lag;
         let fade = if first { 1.0 } else { 0.8 };
-        let comb = self.combs[0];
         for track in &mut self.tracks {
             if first {
                 let mut seen = [0.0; SEEN];
@@ -249,19 +274,33 @@ impl Transform {
                 1.0
             };
             for sample in made.iter_mut() {
-                *sample = if sane { *sample * ratio } else { 0.0 };
+                *sample = if sane { *sample } else { 0.0 };
+            }
+            let steps = self.window.iter().copied().chain(std::iter::repeat(1.0));
+            for (sample, step) in made.iter_mut().zip(steps) {
+                *sample *= 1.0 - step * (1.0 - ratio);
             }
             track.samples.copy_within(samples.., 0);
-            track.samples[PAST - samples..PAST].copy_from_slice(&made[..samples]);
-            let shared = &made[samples..];
+            track.samples[PAST - samples..].copy_from_slice(made);
+        }
+        self.is_open = true;
+    }
+
+    /// Turns the end of a replaced frame into what a coded one leaves for the
+    /// next, if the last frame was replaced by its last period.
+    pub fn close(&mut self) {
+        if !std::mem::take(&mut self.is_open) {
+            return;
+        }
+        let comb = self.combs[0];
+        for track in &mut self.tracks {
+            let mut shared = [0.0; OVERLAP];
+            comb::invert(&track.samples, PAST, comb, &mut shared);
             for n in 0..OVERLAP {
                 let mirrored = OVERLAP - 1 - n;
                 let folded = self.window[n] * shared[mirrored] + self.window[mirrored] * shared[n];
                 track.samples[PAST + n] = self.window[mirrored] * folded;
             }
-            let mut shared = [0.0; OVERLAP];
-            comb::invert(&track.samples, PAST, comb, &mut shared);
-            track.samples[PAST..].copy_from_slice(&shared);
         }
     }
 }

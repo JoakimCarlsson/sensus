@@ -219,13 +219,11 @@ impl Channel {
             fixed::shape(&taps, self.order, gain, residual, shaped, signal);
         }
         self.tail.copy_from_slice(&shaped[length..length + MOST]);
-        let excitation = symbols.excitation.map(|x| x as f32 / (1 << 29) as f32);
-        let gains = gains.map(|gain| gain as f32 / 65536.0);
         let (gains, pitch) = (&gains[..count], &symbols.pitch);
         self.memory.learn(
             symbols.kind,
             pitch,
-            &excitation,
+            &symbols.excitation,
             gains,
             &filters[1],
             subframe,
@@ -236,18 +234,21 @@ impl Channel {
         self.fresh = false;
         if self.kind == Kind::Inactive {
             self.background
-                .learn(&excitation, gains, &frequencies, subframe);
+                .learn(&symbols.excitation, gains, &frequencies, subframe);
         }
     }
 
     /// Ends a frame: copies its samples to `out` and moves them to the past.
     fn finish(&mut self, out: &mut [f32]) {
         let length = out.len();
-        for (out, &sample) in out.iter_mut().zip(&self.signal[PAST..]) {
-            *out = f32::from(sample) / 32768.0;
-        }
+        let mut samples = [0; LONGEST];
+        let samples = &mut samples[..length];
+        samples.copy_from_slice(&self.signal[PAST..PAST + length]);
         self.signal.copy_within(length..PAST + length, 0);
-        self.blend(out);
+        self.blend(samples);
+        for (out, sample) in out.iter_mut().zip(samples) {
+            *out = f32::from(*sample) / 32768.0;
+        }
     }
 }
 

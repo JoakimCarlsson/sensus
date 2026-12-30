@@ -88,6 +88,9 @@ impl Stream {
 
     /// Makes `samples` samples in place of ones that were lost.
     pub fn conceal(&mut self, samples: usize, out: &mut Samples) {
+        if self.prepared {
+            self.mode = Some(Mode::Transform);
+        }
         let mut left = samples;
         while left > 0 {
             let start = out[0].len();
@@ -129,7 +132,6 @@ impl Stream {
     /// Decodes a frame, or the copies in it of the one before, and adds its
     /// samples to `out`.
     fn frame(&mut self, data: &[u8], config: Config, copies: bool, out: &mut Samples) {
-        self.bands = config.bands;
         if data.len() <= 1 {
             self.conceal(config.samples, out);
             return;
@@ -179,6 +181,7 @@ impl Stream {
         if jumps && !is_transform {
             self.conceal(samples.min(EXTRA), &mut bridge);
         }
+        self.bands = bands;
         let mut state = 0;
         if let Some((data, true)) = extra {
             state = self.extra(data, bands, channels, &mut bridge);
@@ -216,7 +219,7 @@ impl Stream {
                 fade(&out[from..], &mut end);
                 out[from..].copy_from_slice(&end);
             }
-        } else if jumps || extra.is_some() {
+        } else if jumps || extra.is_some() && (before != Some(Mode::Speech) || self.prepared) {
             for (out, bridge) in out.iter_mut().zip(&bridge).take(self.outputs) {
                 let samples = &mut out[start..];
                 if bridge.len() >= EXTRA {

@@ -82,6 +82,33 @@ pub fn shape(
     }
 }
 
+/// Returns roughly the square root, which is 0 for negative numbers.
+pub fn root(number: i32) -> i32 {
+    if number <= 0 {
+        return 0;
+    }
+    let zeros = number.leading_zeros();
+    let part = number.cast_unsigned().rotate_left(zeros + 8) & 0x7f;
+    let rough = if zeros & 1 == 1 { 32768 } else { 46214 } >> (zeros >> 1);
+    rough + times(rough, 213 * part.cast_signed())
+}
+
+/// Returns the sum of the squares without its last places, and how many those
+/// are, so that two places are free.
+pub fn energy(samples: &[i16]) -> (i32, i32) {
+    let sum = |start: u32, places: u32| {
+        samples.chunks(2).fold(start, |sum, pair| {
+            let square = |own: &i16| i32::from(*own).pow(2).cast_unsigned();
+            sum.wrapping_add(pair.iter().map(square).fold(0, u32::wrapping_add) >> places)
+        })
+    };
+    let count = samples.len() as u32;
+    let places = 31 - count.leading_zeros();
+    let rough = sum(count, places);
+    let places = (places + 3).saturating_sub(rough.leading_zeros());
+    (sum(0, places).cast_signed(), places.cast_signed())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
