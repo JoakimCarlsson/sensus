@@ -417,6 +417,9 @@ impl Context<'_> {
                     _ => *found = Some((id, bounds)),
                 }
             }
+            if self.tree[id].is(flag::SKIPS) && !self.is_inside(self.id, id) {
+                continue;
+            }
             let scroll = match self.tree[id].node {
                 Some(node) if is_box && self.tree[id].is(flag::CLIPS) => self.page.scroll(node),
                 _ => (0.0, 0.0),
@@ -425,6 +428,17 @@ impl Context<'_> {
             place.y -= scroll.1;
             self.find(own, place, name, scope, found);
         }
+    }
+
+    /// Reports whether a box is inside of another one.
+    fn is_inside(&self, mut id: BoxId, around: BoxId) -> bool {
+        while id != BoxId::VIEW {
+            id = self.tree[id].parent;
+            if id == around {
+                return true;
+            }
+        }
+        false
     }
 
     /// Returns the nearest box around another one, or itself, that limits

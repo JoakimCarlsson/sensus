@@ -2,7 +2,7 @@
 //! now.
 
 use crate::document::{DocumentInfo, info};
-use crate::form::{attribute, control_type, is_checked, is_selected, value_of};
+use crate::form::{attribute, control_type, is_checked, value_of};
 use crate::info::info as element_info;
 use crate::picture::{Loaded, Progress, with_picture};
 use crate::sheets::{Looks, each_rule, is_quirky};
@@ -15,7 +15,7 @@ use css::sheet::{RuleKind, Sheet};
 use css::style::Style;
 use css::value::Value;
 use css::{Property, Word};
-use dom::{Atom, FastMap, Kind, Namespace, NodeRef, Tree, name};
+use dom::{Atom, FastMap, Kind, Namespace, NodeRef, name};
 use gc::Gc;
 use layout::View;
 use layout::counters::CounterStyles;
@@ -23,7 +23,7 @@ use layout::tree::{Content, Control, Natural, Page, Picture};
 use paint::{Clip, Matrix, Outline, Paint, Rect, Rule, Source, Surface};
 use render::Stage;
 use render::trace::Traced;
-use std::cell::RefCell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -44,6 +44,8 @@ pub struct Kept {
     motion: u64,
     /// What it is shown on.
     device: Device,
+    /// How often something was scrolled, if the boxes depend on that.
+    scrolls: Option<u64>,
     /// The boxes.
     view: Rc<View>,
     /// The shapes of its drawings that were asked for.
@@ -62,6 +64,10 @@ pub struct Scene<'w> {
     pub looks: Rc<Looks>,
     /// Its fonts.
     book: Rc<layout::Book>,
+    /// What is highlighted in it, once that is needed.
+    pub(crate) lit: OnceCell<crate::highlight::Lit>,
+    /// Whether something asked how far things are scrolled.
+    has_read_scroll: Cell<bool>,
 }
 
 impl Scene<'_> {
@@ -162,13 +168,10 @@ fn select_content(node: NodeRef) -> Control {
     if is_multiple || size.is_some_and(|size| size > 1.0) {
         return Control::List(size.unwrap_or(4.0) as u32);
     }
-    let options = node.descendants().filter(|node| node.is_html(name::option));
-    let options: Vec<NodeRef> = options.collect();
-    let chosen = options.iter().find(|option| is_selected(**option));
+    let options = crate::select::options_of(node);
+    let chosen = crate::select::chosen_of(node);
     Control::Menu(
-        chosen
-            .map(|option| option_label(*option))
-            .unwrap_or_default(),
+        chosen.map(option_label).unwrap_or_default(),
         options.into_iter().map(option_label).collect(),
     )
 }
@@ -277,8 +280,25 @@ impl Page for Scene<'_> {
         drawn_children(self.web, node)
     }
 
-    fn is_on_top(&self, node: NodeRef) -> bool {
-        self.info.fullscreen.get() == Some(node) || self.web.open_menu() == Some(node)
+    fn front(&self, node: NodeRef, style: &Style) -> Option<u32> {
+        if self.web.open_menu() == Some(node) {
+            return Some(u32::MAX);
+        }
+        let is_shown = style.word(Property::OVERLAY) == Word::AUTO;
+        let number = element_info(node).map_or(0, |own| own.front.get());
+        (is_shown && number > 0).then_some(number)
+    }
+
+    fn is_skipping(&self, node: NodeRef, style: &Style) -> bool {
+        self.web.is_skipping(node, style)
+    }
+
+    fn is_stacking(&self, node: NodeRef, style: &Style) -> bool {
+        self.web.is_stacking(node, style)
+    }
+
+    fn remembered(&self, node: NodeRef) -> (Option<f64>, Option<f64>) {
+        element_info(node).map_or((None, None), |own| own.remembered.get())
     }
 
     fn content(&self, node: NodeRef) -> Content {
@@ -377,8 +397,6 @@ impl Page for Scene<'_> {
                 Control::Check(_)
                     | Control::Radio(_)
                     | Control::Range(_)
-                    | Control::Progress(_)
-                    | Control::Meter(..)
             )
         ) && self.style(node).word(Property::APPEARANCE) == Word::NONE;
         if is_plain {
@@ -449,10 +467,12 @@ impl Page for Scene<'_> {
     }
 
     fn scroll(&self, node: NodeRef) -> (f64, f64) {
+        self.has_read_scroll.set(true);
         element_info(node).map_or((0.0, 0.0), |info| info.scroll.get())
     }
 
     fn window_scroll(&self) -> (f64, f64) {
+        self.has_read_scroll.set(true);
         self.info.scroll.get()
     }
 
@@ -523,7 +543,7 @@ pub fn counter_styles(sheets: &[Rc<Sheet>]) -> CounterStyles {
 }
 
 /// Loads the pictures the styles of boxes name.
-fn ask_for_pictures(scene: &Scene<'_>, view: &View) {
+fn ask_for_pictures(scene: &Scene<'_>, tree: &layout::tree::Tree) {
     const NAMES: [Property; 5] = [
         Property::BACKGROUND_IMAGE,
         Property::BORDER_IMAGE_SOURCE,
@@ -532,7 +552,7 @@ fn ask_for_pictures(scene: &Scene<'_>, view: &View) {
         Property::SHAPE_OUTSIDE,
     ];
     let mut last = [std::ptr::null(); NAMES.len()];
-    for own in &view.tree.boxes {
+    for own in &tree.boxes {
         for (last, property) in last.iter_mut().zip(NAMES) {
             let value = own.style.get(property);
             if !std::ptr::eq(*last, value) && !value.is(Word::NONE) {
@@ -571,6 +591,8 @@ impl Web {
             document,
             looks: self.looks(document),
             book,
+            lit: OnceCell::new(),
+            has_read_scroll: Cell::new(false),
         }
     }
 
@@ -584,6 +606,8 @@ impl Web {
             document,
             looks: self.looks(document),
             book: scope.book.clone(),
+            lit: OnceCell::new(),
+            has_read_scroll: Cell::new(false),
         })
     }
 
@@ -641,18 +665,22 @@ impl Web {
         let version = crate::document::document_of(document).version.get();
         let states = crate::info::version();
         let device = scene.device();
+        let scrolls = scene.info.scrolls.get();
         let known = scene.info.view.borrow().as_ref().and_then(|kept| {
             let is_same = kept.version == version
                 && kept.states == states
                 && kept.motion == motion
-                && kept.device == device;
+                && kept.device == device
+                && kept.scrolls.is_none_or(|own| own == scrolls);
             is_same.then(|| kept.view.clone())
         });
         if let Some(view) = known {
             return Some((scene, view));
         }
         let root = crate::document::root_element(document);
-        let view = Rc::new(View::new(&scene, root));
+        let tree = layout::tree::build(&scene, root);
+        ask_for_pictures(&scene, &tree);
+        let view = Rc::new(View::of(tree, &scene, None));
         let before = scene
             .info
             .view
@@ -672,13 +700,13 @@ impl Web {
             device,
             view: view.clone(),
             traces: RefCell::default(),
+            scrolls: scene.has_read_scroll.get().then_some(scrolls),
         });
         if let Some(before) = before {
             self.anchor_scrolls(&scene, &before, &view);
         }
         self.limit_scrolls(&scene, &view);
         self.snap_again(&scene, &view);
-        ask_for_pictures(&scene, &view);
         if let Some(scope) = scene
             .info
             .global

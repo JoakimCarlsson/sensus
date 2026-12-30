@@ -3,6 +3,7 @@
 use crate::painter::Painter;
 use css::value::Value;
 use css::{Property, Word};
+use layout::Corners;
 use layout::shape::{self, basic};
 use paint::{Matrix, Outline, Rect, Rule};
 
@@ -67,20 +68,14 @@ impl Painter<'_> {
         if function.is_none() && box_word.is_none() {
             return None;
         }
-        let own = shape::radii(style, &border);
+        let own = Corners::of(style, &border);
         let sides = shape::sides(&fragment.border);
         let paddings = shape::sides(&fragment.padding);
         let (around, corners) = match box_word {
-            Some(Word::PADDING_BOX) => (
-                fragment.padding_box().to_rect(),
-                shape::inner_radii(&own, sides),
-            ),
+            Some(Word::PADDING_BOX) => (fragment.padding_box().to_rect(), own.inside(sides)),
             Some(Word::CONTENT_BOX | Word::FILL_BOX) => {
                 let both = std::array::from_fn(|at| sides[at] + paddings[at]);
-                (
-                    fragment.content_box().to_rect(),
-                    shape::inner_radii(&own, both),
-                )
+                (fragment.content_box().to_rect(), own.inside(both))
             }
             Some(Word::MARGIN_BOX) => {
                 let margins = shape::sides(&fragment.margin);
@@ -91,7 +86,7 @@ impl Painter<'_> {
                     border.width + left + right,
                     border.height + top + bottom,
                 );
-                (rect, shape::outer_radii(&own, top.max(0.0)))
+                (rect, own.inside(margins.map(|own| -own)))
             }
             Some(Word::VIEW_BOX) => (border, own),
             _ => (border, own),
@@ -100,7 +95,7 @@ impl Painter<'_> {
             Some(function) => basic(function, &around, None),
             None => {
                 let mut outline = Outline::default();
-                shape::add(&mut outline, &around, &corners);
+                corners.add(&mut outline, &around);
                 Some((outline, Rule::NonZero))
             }
         }

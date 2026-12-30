@@ -340,6 +340,9 @@ impl Web {
             return look;
         }
         look.target = crate::boxes::union(&rects);
+        if view.tree.has_skipped && self.skipper_around(target).is_some() {
+            return look;
+        }
         look.seen = self.clipped(own, root_node, root, target, &view, look.target);
         look
     }

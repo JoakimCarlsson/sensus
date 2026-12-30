@@ -432,6 +432,24 @@ impl Axes {
         }
     }
 
+    /// Reports whether text or lines start at the right, or at the bottom for
+    /// what runs down the page.
+    pub fn is_reversed_on(self, is_x: bool) -> bool {
+        match (self.is_vertical, is_x) {
+            (true, true) => self.is_flipped,
+            (false, true) => self.is_reversed,
+            (true, false) => self.is_reversed != self.is_rising,
+            (false, false) => false,
+        }
+    }
+
+    /// Reports whether something with axes of its own starts at the side where
+    /// this ends, along lines if `is_inline` is set and else across them.
+    pub fn is_against(self, own: Axes, is_inline: bool) -> bool {
+        let is_x = self.is_vertical != is_inline;
+        self.is_reversed_on(is_x) != own.is_reversed_on(is_x)
+    }
+
     /// Returns which sides of the page are left, right, start and end.
     pub fn sides(self) -> Edges<usize> {
         let (left, right, start, end) = match self {

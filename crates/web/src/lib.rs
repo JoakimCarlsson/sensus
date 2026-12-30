@@ -6,6 +6,7 @@ pub mod activation;
 pub mod address;
 pub mod anchor;
 pub mod animation;
+pub mod areas;
 pub mod attributes;
 pub mod audio;
 pub mod beacon;
@@ -51,6 +52,7 @@ pub mod frame;
 pub mod front;
 pub mod geometry;
 pub mod grants;
+pub mod highlight;
 pub mod hints;
 pub mod holding;
 pub mod html;
@@ -163,6 +165,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     beacon::CLASSES,
     attributes::CLASSES,
     dialog::CLASSES,
+    highlight::CLASSES,
     grants::CLASSES,
     identity::CLASSES,
     passkeys::CLASSES,

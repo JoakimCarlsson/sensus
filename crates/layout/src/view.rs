@@ -5,7 +5,7 @@ use crate::engine::{Engine, INSETS, Pages, Space, length};
 use crate::fragment::{Fragment, Shape};
 use crate::geometry::{Bounds, Len, Offset, Size};
 use crate::motion;
-use crate::tree::{BoxId, Page, Tree, build, flag, is_transformed};
+use crate::tree::{BoxId, Kind, Page, Tree, build, flag, is_transformed};
 use css::style::Style;
 use css::transform::Matrix;
 use css::value::Value;
@@ -201,6 +201,12 @@ pub fn own_transform(style: &Style, size: (f64, f64), offset: Option<&Matrix>) -
     own
 }
 
+/// The `z-index` from which on is what is shown in front of the page.
+const FRONT: i64 = 1 << 40;
+
+/// How many boxes with `position: sticky` around another one move it too.
+const STICKY_DEPTH: usize = 8;
+
 /// Reports whether a box is painted as a whole.
 fn is_context(tree: &Tree, id: BoxId) -> bool {
     let own = &tree[id];
@@ -248,8 +254,18 @@ struct Order<'v> {
     view: &'v View,
     /// What was written.
     steps: Vec<Step>,
-    /// Where each box stands as written.
-    order: FastMap<BoxId, usize>,
+    /// Where each box stands as written, by its number. Those that are not among
+    /// the children of others have 0.
+    order: Vec<u32>,
+    /// Which spots have their own turn.
+    apart: Vec<bool>,
+    /// Which spots float or have something in them that does.
+    floating: Vec<bool>,
+    /// What is placed in a box around the one it is painted with, for each spot
+    /// that is painted as a whole.
+    strays: FastMap<u32, Vec<u32>>,
+    /// Which spots are among those.
+    is_stray: Vec<bool>,
 }
 
 /// Something that is painted at its own turn.
@@ -265,12 +281,15 @@ struct Layer {
 /// Returns where each box stands among all of them as they are written, flex
 /// and grid items as `order` puts them. The legend of a group comes first in
 /// it.
-fn written_order(tree: &Tree) -> FastMap<BoxId, usize> {
-    let mut order = FastMap::default();
+fn written_order(tree: &Tree) -> Vec<u32> {
+    let mut order = vec![0; tree.boxes.len()];
+    let mut count = 0;
     let mut open = vec![BoxId::VIEW];
+    let mut children = Vec::new();
     while let Some(id) = open.pop() {
-        order.insert(id, order.len());
-        let mut children = tree[id].children.clone();
+        count += 1;
+        order[id.0 as usize] = count;
+        children.clone_from(&tree[id].children);
         children.sort_by_key(|child| {
             let own = &tree[*child];
             let is_item = own.is(flag::ITEM) && own.is_in_flow();
@@ -280,25 +299,50 @@ fn written_order(tree: &Tree) -> FastMap<BoxId, usize> {
                 0
             }
         });
-        open.extend(children.into_iter().rev());
+        open.extend(children.drain(..).rev());
         let own = &tree[id];
         open.extend(own.marker.filter(|_| own.is(flag::FIELDSET)));
     }
     order
 }
 
-impl Order<'_> {
+impl<'v> Order<'v> {
+    /// Finds out what painting a page depends on.
+    fn new(view: &'v View) -> Order<'v> {
+        let mut order = Order {
+            view,
+            steps: Vec::with_capacity(view.spots.len() * 2),
+            order: written_order(&view.tree),
+            apart: Vec::new(),
+            floating: vec![false; view.spots.len()],
+            strays: FastMap::default(),
+            is_stray: vec![false; view.spots.len()],
+        };
+        let numbers = 0..view.spots.len() as u32;
+        order.apart = numbers
+            .clone()
+            .map(|spot| order.has_own_turn(spot))
+            .collect();
+        for spot in numbers.rev() {
+            let is_float = order.is_box(spot) && view.tree[order.id(spot)].is(flag::FLOATS);
+            if is_float || order.floating[spot as usize] {
+                order.floating[spot as usize] = true;
+                order.floating[view.spots[spot as usize].parent as usize] = true;
+            }
+        }
+        order.find_strays();
+        order
+    }
+
     /// Returns the numbers of the spots directly in another one.
-    fn children(&self, spot: u32) -> Vec<u32> {
+    fn children(&self, spot: u32) -> impl Iterator<Item = u32> + use<'v> {
         let spots = &self.view.spots;
         let end = spots[spot as usize].end;
-        let mut at = spot + 1;
-        let mut found = Vec::new();
-        while at < end {
-            found.push(at);
-            at = spots[at as usize].end;
-        }
-        found
+        let is_skipping = self.view.tree[self.id(spot)].is(flag::SKIPS);
+        let first = Some(spot + 1).filter(|at| *at < end && !is_skipping);
+        std::iter::successors(first, move |at| {
+            Some(spots[*at as usize].end).filter(|at| *at < end)
+        })
     }
 
     /// Returns the box of a spot.
@@ -314,8 +358,13 @@ impl Order<'_> {
         )
     }
 
-    /// Reports whether a box has its own turn.
+    /// Reports whether a spot has its own turn.
     fn is_apart(&self, spot: u32) -> bool {
+        self.apart[spot as usize]
+    }
+
+    /// Finds out whether a box has its own turn.
+    fn has_own_turn(&self, spot: u32) -> bool {
         if !self.is_box(spot) {
             return false;
         }
@@ -327,32 +376,83 @@ impl Order<'_> {
         is_placed || is_context(&self.view.tree, id)
     }
 
-    /// Collects what has its own turn in a box painted as a whole.
+    /// Finds what is placed in a box around the one it is painted with, as an
+    /// absolute box in one that is only transparent is.
+    fn find_strays(&mut self) {
+        let tree = &self.view.tree;
+        let mut wholes: FastMap<BoxId, u32> = FastMap::default();
+        for spot in 0..self.view.spots.len() as u32 {
+            if self.is_box(spot) && is_context(tree, self.id(spot)) {
+                wholes.insert(self.id(spot), spot);
+            }
+        }
+        for spot in 1..self.view.spots.len() as u32 {
+            let own = &tree[self.id(spot)];
+            if !self.is_apart(spot) || !own.is(flag::OUT) || own.is(flag::TOP) {
+                continue;
+            }
+            let mut whole = own.parent;
+            while whole != BoxId::VIEW && !wholes.contains_key(&whole) {
+                whole = tree[whole].parent;
+            }
+            let mut around = self.view.spots[spot as usize].parent;
+            while around != 0 && self.id(around) != whole {
+                around = self.view.spots[around as usize].parent;
+            }
+            if self.id(around) != whole {
+                self.is_stray[spot as usize] = true;
+                let last = wholes.get(&whole).copied().unwrap_or(0);
+                self.strays.entry(last).or_default().push(spot);
+            }
+        }
+    }
+
+    /// Reports whether what is in a box never mixes with what is around, as the
+    /// controls of a video do not.
+    fn is_sealed(&self, spot: u32) -> bool {
+        self.is_box(spot) && self.view.tree[self.id(spot)].is_replaced()
+    }
+
+    /// Collects what has its own turn in a box, unless that is painted with the
+    /// content of the box.
     fn gather(&self, spot: u32, layers: &mut Vec<Layer>) {
+        if !self.is_sealed(spot) {
+            self.gather_in(spot, layers);
+        }
+    }
+
+    /// Collects what has its own turn in a box, whatever that is.
+    fn gather_in(&self, spot: u32, layers: &mut Vec<Layer>) {
         for child in self.children(spot) {
             if !self.is_apart(child) {
                 self.gather(child, layers);
-                continue;
+            } else if !self.is_stray[child as usize] {
+                self.gather_one(child, layers);
             }
-            let id = self.id(child);
-            let own = &self.view.tree[id];
-            let is_whole = is_context(&self.view.tree, id);
-            let is_placed = own.style.word(Property::POSITION) != Word::STATIC;
-            let index = if own.is(flag::TOP) {
-                i64::MAX
-            } else if is_placed || own.is(flag::ITEM) {
-                own.style.number(Property::Z_INDEX) as i64
-            } else {
-                0
-            };
-            layers.push(Layer {
-                spot: child,
-                index,
-                is_whole,
-            });
-            if !is_whole {
-                self.gather(child, layers);
-            }
+        }
+    }
+
+    /// Collects something that has its own turn, with what is in it.
+    fn gather_one(&self, child: u32, layers: &mut Vec<Layer>) {
+        let id = self.id(child);
+        let own = &self.view.tree[id];
+        let is_whole = is_context(&self.view.tree, id);
+        let is_placed = own.style.word(Property::POSITION) != Word::STATIC;
+        let index = if own.is(flag::TOP) {
+            let front = self.view.tree.fronts.get(&id).copied();
+            FRONT + i64::from(front.unwrap_or(0))
+        } else if is_placed || own.is(flag::ITEM) {
+            own.style.number(Property::Z_INDEX) as i64
+        } else {
+            0
+        };
+        layers.push(Layer {
+            spot: child,
+            index,
+            is_whole,
+        });
+        if !is_whole {
+            self.gather(child, layers);
         }
     }
 
@@ -361,7 +461,7 @@ impl Order<'_> {
     fn open_clips(&mut self, spot: u32, whole: u32) -> usize {
         let mut chain = Vec::new();
         let mut at = self.view.spots[spot as usize].parent;
-        while at != whole {
+        while at != whole && at != 0 {
             if self.view.is_clipping(at) {
                 chain.push(at);
             }
@@ -391,28 +491,52 @@ impl Order<'_> {
         self.close_clips(count);
     }
 
+    /// Paints layers of a box, those that are placed in it with its clip.
+    fn layers(&mut self, layers: &[Layer], whole: u32, is_open: &mut bool) {
+        let is_clipping = self.view.is_clipping(whole);
+        for layer in layers {
+            let is_cut = is_clipping && !self.is_stray[layer.spot as usize];
+            self.set_clip(whole, is_open, is_cut);
+            self.layer(layer, whole);
+        }
+    }
+
+    /// Starts or ends the clip of a box, unless it is as wanted.
+    fn set_clip(&mut self, spot: u32, is_open: &mut bool, is_wanted: bool) {
+        if *is_open != is_wanted {
+            let step = if is_wanted {
+                Step::Clip(spot)
+            } else {
+                Step::Unclip
+            };
+            self.steps.push(step);
+            *is_open = is_wanted;
+        }
+    }
+
+    /// Puts layers in the order they are painted in.
+    fn sort(&self, layers: &mut [Layer]) {
+        layers.sort_by_key(|layer| (layer.index, self.order[self.id(layer.spot).0 as usize]));
+    }
+
     /// Paints a box as a whole, with everything in it.
     fn whole(&mut self, spot: u32) {
         self.steps.push(Step::Enter(spot));
         self.steps.push(Step::Decor(spot));
         let mut layers = Vec::new();
         self.gather(spot, &mut layers);
-        layers.sort_by_key(|layer| (layer.index, self.order.get(&self.id(layer.spot)).copied()));
+        for stray in self.strays.remove(&spot).unwrap_or_default() {
+            self.gather_one(stray, &mut layers);
+        }
+        self.sort(&mut layers);
         let is_clipping = self.view.is_clipping(spot);
-        if is_clipping {
-            self.steps.push(Step::Clip(spot));
-        }
         let first = layers.partition_point(|layer| layer.index < 0);
-        for layer in &layers[..first] {
-            self.layer(layer, spot);
-        }
+        let mut is_open = false;
+        self.layers(&layers[..first], spot, &mut is_open);
+        self.set_clip(spot, &mut is_open, is_clipping);
         self.inside(spot);
-        for layer in &layers[first..] {
-            self.layer(layer, spot);
-        }
-        if is_clipping {
-            self.steps.push(Step::Unclip);
-        }
+        self.layers(&layers[first..], spot, &mut is_open);
+        self.set_clip(spot, &mut is_open, false);
         self.steps.push(Step::Outline(spot));
         self.steps.push(Step::Leave(spot));
     }
@@ -484,6 +608,9 @@ impl Order<'_> {
 
     /// Paints what floats.
     fn floats(&mut self, spot: u32) {
+        if !self.floating[spot as usize] {
+            return;
+        }
         for child in self.children(spot) {
             if self.is_apart(child) || self.is_box(child) && self.is_atom(child) {
                 continue;
@@ -528,6 +655,14 @@ impl Order<'_> {
                 }
             }
         }
+        if self.is_sealed(spot) {
+            let mut layers = Vec::new();
+            self.gather_in(spot, &mut layers);
+            self.sort(&mut layers);
+            for layer in &layers {
+                self.layer(layer, spot);
+            }
+        }
     }
 }
 
@@ -540,7 +675,11 @@ impl View {
     /// Lays out a page, whose content is not cut by the ends of printed pages
     /// of a height, if there is one.
     pub fn paged(page: &dyn Page, root: Option<NodeRef>, pages: Option<Len>) -> View {
-        let tree = build(page, root);
+        View::of(build(page, root), page, pages)
+    }
+
+    /// Lays out boxes that were made before.
+    pub fn of(tree: Tree, page: &dyn Page, pages: Option<Len>) -> View {
         let device = page.device();
         let size = Size::new(Len::px(device.width), Len::px(device.height));
         let mut spots = Vec::new();
@@ -552,10 +691,7 @@ impl View {
             space.fixed.inline = Some(logical.inline);
             space.fixed.block = Some(logical.block);
             space.is_definite = true;
-            space.pages = pages.map(|height| Pages {
-                height,
-                at: Len::ZERO,
-            });
+            space.pages = pages.map(Pages::even);
             let fragment = engine.layout(BoxId::VIEW, &space);
             add_spots(&mut spots, &fragment, Offset::default(), 0);
         }
@@ -933,87 +1069,168 @@ impl View {
         [y > 0.0, x < 0.0, y < 0.0, x > 0.0]
     }
 
+    /// Returns where a spot is on the page if nothing is turned, with how far
+    /// boxes with `position: sticky` moved.
+    pub fn held_place(&self, page: &dyn Page, number: u32) -> (f64, f64) {
+        let place = self.page_place(number);
+        let mut place = (place.x.to_f64(), place.y.to_f64());
+        let mut at = number;
+        while at != 0 {
+            let shift = self.sticky_shift(page, at);
+            place = (place.0 + shift.0, place.1 + shift.1);
+            at = self.spot(at).parent;
+        }
+        place
+    }
+
     /// Returns how far a box with `position: sticky` moves to stay in view.
     fn sticky_shift(&self, page: &dyn Page, number: u32) -> (f64, f64) {
-        let none = (0.0, 0.0);
-        let spot = self.spot(number);
-        let own = &self.tree[spot.fragment.id];
-        let is_sticky = own.style.word(Property::POSITION) == Word::STICKY
-            && !own.is(flag::ANONYMOUS)
-            && matches!(spot.fragment.shape, Shape::Block);
-        if !is_sticky {
-            return none;
+        if !self.is_sticky(number) {
+            return (0.0, 0.0);
         }
-        let mut place = spot.at;
+        (
+            self.sticky_along(page, number, true, STICKY_DEPTH),
+            self.sticky_along(page, number, false, STICKY_DEPTH),
+        )
+    }
+
+    /// Reports whether a spot is of a box with `position: sticky`.
+    fn is_sticky(&self, number: u32) -> bool {
+        let fragment = &self.spot(number).fragment;
+        if !matches!(fragment.shape, Shape::Block | Shape::Inline(..)) {
+            return false;
+        }
+        let own = &self.tree[fragment.id];
+        own.style.word(Property::POSITION) == Word::STICKY && !own.is(flag::ANONYMOUS)
+    }
+
+    /// Reports whether the content of a spot can be scrolled across the page, or
+    /// down.
+    fn scrolls_along(&self, number: u32, is_x: bool) -> bool {
+        let property = if is_x {
+            Property::OVERFLOW_X
+        } else {
+            Property::OVERFLOW_Y
+        };
+        self.is_scroller(number)
+            && !matches!(
+                self.style(number).word(property),
+                Word::CLIP | Word::VISIBLE
+            )
+    }
+
+    /// Returns the box a box with `position: sticky` stays in: the block around
+    /// it, or the table if it is a part of one.
+    fn sticky_holder(&self, number: u32) -> u32 {
+        let own = &self.tree[self.spot(number).fragment.id];
+        let is_part = matches!(own.kind, Kind::Cell | Kind::Row | Kind::Rows(_));
+        let mut at = self.spot(number).parent;
+        while at != 0 {
+            let fragment = &self.spot(at).fragment;
+            let around = &self.tree[fragment.id];
+            let is_holder = if is_part {
+                matches!(around.kind, Kind::Table)
+            } else {
+                matches!(fragment.shape, Shape::Block) && !around.is(flag::ANONYMOUS)
+            };
+            if is_holder {
+                break;
+            }
+            at = self.spot(at).parent;
+        }
+        at
+    }
+
+    /// Returns how far a box with `position: sticky` moves across the page, or
+    /// down. `depth` is how many such boxes around it are still looked at.
+    fn sticky_along(&self, page: &dyn Page, number: u32, is_x: bool, depth: usize) -> f64 {
+        let (first, last) = if is_x { (3, 1) } else { (0, 2) };
+        let along = |at: Offset| if is_x { at.x } else { at.y }.to_f64();
+        let span = |own: Bounds| {
+            let size = if is_x {
+                own.size.width
+            } else {
+                own.size.height
+            };
+            (along(own.at), along(own.at) + size.to_f64())
+        };
+        let spot = self.spot(number);
+        let holder = self.sticky_holder(number);
+        let mut at = along(spot.at);
+        let mut inner = at;
         let mut scroller = spot.parent;
-        while scroller != 0 && !self.is_scroller(scroller) {
-            place += self.spot(scroller).at;
+        let mut passed_holder = false;
+        let mut is_loose = self.is_fixed(number);
+        while scroller != 0 && !self.scrolls_along(scroller, is_x) {
+            passed_holder |= scroller == holder;
+            let shift = if depth > 0 && self.is_sticky(scroller) {
+                self.sticky_along(page, scroller, is_x, depth - 1)
+            } else {
+                0.0
+            };
+            let step = along(self.spot(scroller).at) + shift;
+            if !passed_holder {
+                inner += step;
+            }
+            at += step;
+            is_loose |= self.is_fixed(scroller);
             scroller = self.spot(scroller).parent;
         }
-        let view = &self.spot(scroller).fragment;
-        let port = view.padding_box();
-        let scroll = self.scroll(page, scroller);
-        let holder = &self.spot(spot.parent).fragment;
-        let room = holder.content_box();
-        let shift = |sides: (usize, usize),
-                     at: Len,
-                     size: Len,
-                     port: (Len, Len),
-                     scroll: f64,
-                     own: Len,
-                     room: (Len, Len)| {
-            let whole = Some(port.1 - port.0);
-            let inset = |side: usize| length(own_style(self, number).get(INSETS[side]), whole);
-            let at = at.to_f64() - scroll;
-            let (low, high) = (port.0.to_f64(), port.1.to_f64());
-            let mut move_by = 0.0;
-            if let Some(last) = inset(sides.1) {
-                let limit = high - last.to_f64() - size.to_f64();
-                if at > limit {
-                    let most = (own - room.0).to_f64().max(0.0);
-                    move_by = (limit - at).max(-most);
+        let scroll = match self.scroll(page, scroller) {
+            _ if scroller == 0 && is_loose => 0.0,
+            (x, y) => {
+                if is_x {
+                    x
+                } else {
+                    y
                 }
             }
-            if let Some(first) = inset(sides.0) {
-                let limit = low + first.to_f64();
-                if at < limit {
-                    let most = (room.1 - own - size).to_f64().max(0.0);
-                    move_by = (limit - at).min(most);
-                }
-            }
-            move_by
         };
-        let size = spot.fragment.size;
-        (
-            shift(
-                (3, 1),
-                place.x,
-                size.width,
-                (port.at.x, port.right()),
-                scroll.0,
-                spot.at.x,
-                (room.at.x, room.right()),
-            ),
-            shift(
-                (0, 2),
-                place.y,
-                size.height,
-                (port.at.y, port.bottom()),
-                scroll.1,
-                spot.at.y,
-                (room.at.y, room.bottom()),
-            ),
-        )
+        let (low, high) = span(self.spot(scroller).fragment.content_box());
+        let around = &self.spot(holder).fragment;
+        let mut room = span(around.content_box());
+        if holder == scroller {
+            let reach = span(around.spill).1 - around.padding[last].to_f64();
+            room.1 = room.1.max(reach);
+        }
+        let (own, margin) = (&spot.fragment, &spot.fragment.margin);
+        let size = if is_x {
+            own.size.width
+        } else {
+            own.size.height
+        }
+        .to_f64();
+        let whole = Some(Len::px(high - low));
+        let inset = |side: usize| {
+            let own = length(own_style(self, number).get(INSETS[side]), whole);
+            own.map(Len::to_f64)
+        };
+        let from = at - scroll;
+        let toward_start = |shift: f64| match inset(last) {
+            Some(end) if from + shift > high - end - size => {
+                let most = (inner - room.0 - margin[first].to_f64()).max(0.0);
+                (high - end - size - from).max(-most)
+            }
+            _ => shift,
+        };
+        let toward_end = |shift: f64| match inset(first) {
+            Some(start) if from + shift < low + start => {
+                let most = (room.1 - inner - size - margin[last].to_f64()).max(0.0);
+                (low + start - from).min(most)
+            }
+            _ => shift,
+        };
+        if around.axes.is_reversed_on(is_x) {
+            toward_start(toward_end(0.0))
+        } else {
+            toward_end(toward_start(0.0))
+        }
     }
 
     /// Returns the steps of painting.
     pub fn steps(&self) -> &[Step] {
         self.steps.get_or_init(|| {
-            let mut order = Order {
-                view: self,
-                steps: Vec::with_capacity(self.spots.len() * 2),
-                order: written_order(&self.tree),
-            };
+            let mut order = Order::new(self);
             order.whole(0);
             order.steps
         })

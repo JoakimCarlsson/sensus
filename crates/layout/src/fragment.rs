@@ -100,8 +100,9 @@ pub enum Shape {
     Block,
     /// A line, with where its base line is.
     Line(Len),
-    /// The part of an element in a line, with whether it starts and ends there.
-    Inline(bool, bool),
+    /// The part of an element in a line, with whether it starts and ends there
+    /// and where its base line is.
+    Inline(bool, bool, Len),
     /// A text.
     Text(TextPart),
 }

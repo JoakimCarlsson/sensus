@@ -10,11 +10,15 @@ use dom::{NodeRef, Tree, name};
 use layout::tree::Page;
 use paint::Surface;
 pub use render::Shot;
-use render::Stage;
+use render::{Highlighted, Stage};
 use std::rc::Rc;
 use std::sync::Arc;
 
 impl Stage for Scene<'_> {
+    fn highlights(&self, node: NodeRef) -> Vec<Highlighted> {
+        self.highlighted(node)
+    }
+
     fn shown(&self, node: NodeRef, size: (u32, u32), is_smooth: bool) -> Option<Arc<Surface>> {
         let is_looking = self.web.plays.is_looking();
         if node.is_html(name::canvas) {

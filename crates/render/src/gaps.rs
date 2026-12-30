@@ -145,6 +145,8 @@ struct Direction<'a> {
     visibility: Word,
     /// Next to what those that cross are drawn.
     crossing_visibility: Word,
+    /// The part of the box that is seen along them.
+    seen: (Len, Len),
 }
 
 impl<'a> Direction<'a> {
@@ -172,6 +174,7 @@ impl<'a> Direction<'a> {
             breaks,
             visibility: visibility(names, is_column),
             crossing_visibility: visibility(crossing_names, !is_column),
+            seen: if is_column { gaps.seen } else { Gaps::WHOLE },
         }
     }
 
@@ -242,6 +245,13 @@ impl<'a> Direction<'a> {
         Len::px(value.resolve(f64::from(space.to_f32())).unwrap_or(0.0))
     }
 
+    /// Returns how far lines are kept from where the box is cut, at their start
+    /// or end.
+    fn cap(&self, side: usize) -> Len {
+        let value = self.style.get(self.names.cap[side]);
+        Len::px(value.resolve(0.0).unwrap_or(0.0))
+    }
+
     /// Returns where the lines of the gap with a number start and end.
     fn segments(&self, gap: &Gap, number: usize) -> Vec<(Len, Len)> {
         let count = gap.stretches.len();
@@ -256,8 +266,14 @@ impl<'a> Direction<'a> {
             while end < count && self.goes_on(gap, number, end) {
                 end += 1;
             }
-            let from = gap.joints[start].far + self.inset(gap, number, start, 0);
-            let to = gap.joints[end].near - self.inset(gap, number, end, 1);
+            let mut from = gap.joints[start].far + self.inset(gap, number, start, 0);
+            let mut to = gap.joints[end].near - self.inset(gap, number, end, 1);
+            if gap.joints[start].far < self.seen.0 {
+                from = from.max(self.seen.0 + self.cap(0));
+            }
+            if gap.joints[end].near > self.seen.1 {
+                to = to.min(self.seen.1 - self.cap(1));
+            }
             let is_one = self.container == Container::Flex;
             match found.last_mut() {
                 Some((first, last)) if is_one && from < *last => {
@@ -324,6 +340,9 @@ impl Painter<'_> {
             let look = look.word().unwrap_or(Word::NONE);
             let color = assigned(style.get(direction.names.color), number, own.len());
             let color = style.rgba_of(color).0;
+            if !is_column && !gaps.shows_row(gap) {
+                continue;
+            }
             for (from, to) in direction.segments(gap, number) {
                 let (from, to) = (place(gap.at, from), place(gap.at, to));
                 let (from, to) = if from.x > to.x || from.y > to.y {
