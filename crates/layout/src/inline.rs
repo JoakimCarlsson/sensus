@@ -1518,12 +1518,15 @@ impl Engine<'_> {
         let usual = rules_of(&own, &language);
         unicode::line_breaks(&made.text, usual, |at, _| breaks[at] = true);
         let mut others: Vec<(LineRules, Vec<bool>)> = Vec::new();
+        let mut last_rules: Option<(u32, LineRules)> = None;
         for item in &made.items {
             let (start, end) = (item.start as usize, item.end as usize);
             let style = self.style(item.id);
             match item.kind {
                 ItemKind::Text(_) => {
                     let rules = rules_of(style, &language);
+                    let is_shared = last_rules == Some((item.start, rules));
+                    last_rules = Some((item.end, rules));
                     if rules != usual {
                         let known = others.iter().position(|(own, _)| *own == rules);
                         let known = known.unwrap_or_else(|| {
@@ -1532,7 +1535,10 @@ impl Engine<'_> {
                             others.push((rules, found));
                             others.len() - 1
                         });
-                        breaks[start + 1..end].copy_from_slice(&others[known].1[start + 1..end]);
+                        let from = if is_shared { start } else { start + 1 };
+                        if from < end {
+                            breaks[from..end].copy_from_slice(&others[known].1[from..end]);
+                        }
                     }
                     let spaces = spaces_of(style);
                     if !spaces.wraps {
