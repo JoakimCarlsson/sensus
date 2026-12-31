@@ -2254,17 +2254,33 @@ fn has_own_mark(pieces: &[Piece]) -> bool {
 
 /// Reports whether the pieces after the opening parenthesis of `var()` have
 /// arguments that are allowed: up to the parenthesis that closes the call,
-/// brackets match and there is no `!` or `;` outside of them.
+/// brackets match, there is no `!` or `;` outside of them, and curly brackets
+/// outside of others hold the whole of an argument.
 fn is_fallback(pieces: &[Piece]) -> bool {
     let mut open = Vec::new();
+    let (mut commas, mut held, mut is_block) = (0, false, false);
     for piece in pieces {
+        if open.is_empty() {
+            match &piece.token {
+                Token::Whitespace => continue,
+                Token::ParenClose => return true,
+                Token::Comma if commas == 0 => {
+                    (commas, held, is_block) = (1, false, false);
+                    continue;
+                }
+                Token::CurlyOpen if held => return false,
+                Token::CurlyOpen => is_block = true,
+                _ if is_block => return false,
+                _ => {}
+            }
+            held = true;
+        }
         match &piece.token {
             Token::BadString | Token::BadUrl => return false,
             Token::Semicolon | Token::Delim('!') if open.is_empty() => return false,
             Token::Function(_) | Token::ParenOpen => open.push(Token::ParenClose),
             Token::SquareOpen => open.push(Token::SquareClose),
             Token::CurlyOpen => open.push(Token::CurlyClose),
-            Token::ParenClose if open.is_empty() => return true,
             token @ (Token::ParenClose | Token::SquareClose | Token::CurlyClose) => {
                 if open.pop().as_ref() != Some(token) {
                     return false;
