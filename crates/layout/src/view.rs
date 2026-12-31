@@ -524,7 +524,7 @@ impl Plan {
         let id = |spot: u32| view.spots[spot as usize].fragment.id;
         let mut wholes: FastMap<BoxId, u32> = FastMap::default();
         for spot in 0..view.spots.len() as u32 {
-            if is_box(view, spot) && is_context(tree, id(spot)) {
+            if self.apart[spot as usize] && is_context(tree, id(spot)) {
                 wholes.insert(id(spot), spot);
             }
         }

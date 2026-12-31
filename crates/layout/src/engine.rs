@@ -503,7 +503,8 @@ impl<'a> Engine<'a> {
         Axes::of(&self.tree[id].style)
     }
 
-    /// Returns the language of a node, empty if it is unknown.
+    /// Returns the language of a node, empty if it is unknown. It is remembered
+    /// for the nodes that say it and for those around the one asked for.
     pub fn language(&self, node: NodeRef) -> Rc<str> {
         let mut known = self.languages.borrow_mut();
         let mut open = Vec::new();
@@ -512,8 +513,10 @@ impl<'a> Engine<'a> {
         while let Some(at) = next.filter(|_| found.is_none()) {
             found = known.get(&at).cloned();
             if found.is_none() {
-                open.push(at);
                 found = css::own_language(at).map(Rc::from);
+                if at != node || found.is_some() {
+                    open.push(at);
+                }
             }
             next = css::language_parent(at);
         }
@@ -2208,15 +2211,18 @@ impl<'a> Engine<'a> {
         if is_scroller {
             spill = fragment.padding_box();
         }
+        let starts = match is_scroller {
+            true => self.starts(id, fragment.axes),
+            false => Default::default(),
+        };
         let axes = fragment.axes;
-        let starts = self.starts(id, axes);
         let mut flow: Option<Bounds> = None;
         let mut is_turned = false;
         for child in fragment.children.iter().filter(|child| !child.is_hidden) {
             let inner = &self.tree[child.fragment.id];
             let is_fixed =
-                inner.is(flag::OUT) && inner.style.word(Property::POSITION) == Word::FIXED;
-            if id == BoxId::VIEW && is_fixed {
+                || inner.is(flag::OUT) && inner.style.word(Property::POSITION) == Word::FIXED;
+            if id == BoxId::VIEW && is_fixed() {
                 continue;
             }
             let place = child.place();
