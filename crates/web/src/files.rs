@@ -314,6 +314,27 @@ fn package(web: &Web, blob: &Blob, wanted: &Wanted) -> Result {
     }
 }
 
+/// Reads a blob at once, as `FileReaderSync` does.
+///
+/// # Errors
+///
+/// Fails with a `NotFoundError` for a blob whose bytes cannot be read.
+fn read_now(web: &Web, value: Value, wanted: &Wanted) -> Result {
+    let object = value.as_object().expect("the argument was converted");
+    let blob = &known(&object).blob;
+    if blob.is_gone {
+        return Err(fail_gone(web));
+    }
+    package(web, blob, wanted)
+}
+
+/// Fails because the bytes of a blob cannot be read.
+fn fail_gone(web: &Web) -> js::value::Thrown {
+    let message = "A requested file or directory could not be found at the time an operation was \
+                   processed.";
+    web.fail_dom("NotFoundError", message)
+}
+
 /// Tells an object how far something has come.
 pub fn fire_progress(web: &Web, target: Obj, kind: &str, loaded: usize, total: Option<usize>) {
     let fields = [
@@ -364,9 +385,7 @@ fn read(web: &Web, this: Obj, value: Value, wanted: Wanted) -> Result {
             web.in_realm(realm, || {
                 own.state.set(2);
                 let made = if blob.is_gone {
-                    let message = "A requested file or directory could not be found at the time \
-                                   an operation was processed.";
-                    Err(web.fail_dom("NotFoundError", message))
+                    Err(fail_gone(web))
                 } else {
                     package(web, &blob, &wanted)
                 };
@@ -523,6 +542,28 @@ pub const CLASSES: &[Class] = &[
                 read(web, this, args[0], Wanted::Address)
             }),
             call("abort", abort),
+        ],
+    ),
+    (
+        "FileReaderSync",
+        &[
+            call(NEW, |web, proto, _| {
+                let interface = Interface::named("FileReaderSync");
+                Ok(web.new_platform_with(proto, interface, ()).into())
+            }),
+            call("readAsArrayBuffer", |web, _, args| {
+                read_now(web, args[0], &Wanted::Buffer)
+            }),
+            call("readAsBinaryString", |web, _, args| {
+                read_now(web, args[0], &Wanted::Binary)
+            }),
+            call("readAsText", |web, _, args| {
+                let label = args[1].as_string().map(|label| label.to_string());
+                read_now(web, args[0], &Wanted::Text(label))
+            }),
+            call("readAsDataURL", |web, _, args| {
+                read_now(web, args[0], &Wanted::Address)
+            }),
         ],
     ),
     (
