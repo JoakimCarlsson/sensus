@@ -2311,7 +2311,7 @@ impl Engine<'_> {
                 let wide = self.layout(item.id, &space).logical(axes).inline;
                 Range::just(wide + self.plain_margins(item.id, axes, None).inline())
             }
-            None => self.outer_range(item.id, axes),
+            None => self.with_whole(axes, tall, || self.outer_range(item.id, axes)),
         };
         let own = own.plus(shim);
         let span = (&tracks[item.columns.clone()], gap);
@@ -2365,7 +2365,12 @@ impl Engine<'_> {
     fn has_row_followers(&self, id: BoxId, plan: &Plan) -> bool {
         let axes = self.axes(id);
         let mut items = plan.items.iter();
-        items.any(|item| self.follows_rows(id, item.id, axes))
+        items.any(|item| {
+            let is_led = self.axes(item.id).is_parallel(axes)
+                && self.style(item.id).get(size_names(axes).1.0).has_percent()
+                && self.is_height_led(item.id);
+            is_led || self.follows_rows(id, item.id, axes)
+        })
     }
 
     /// Reports whether a grid has rows of its own that decide how wide some of
@@ -2471,22 +2476,12 @@ impl Engine<'_> {
         has_limits && columns.iter().any(is_open)
     }
 
-    /// Returns the sizes a grid asks for.
-    pub fn grid_range(&self, id: BoxId) -> Range {
-        self.grid_range_in(id, None)
-    }
-
     /// Returns the sizes a grid asks for if the percentages of its limits along
-    /// lines are of `base`.
-    pub fn grid_range_in(&self, id: BoxId, base: Option<Len>) -> Range {
+    /// lines are of `base`. `height` is that of its content, if it is known.
+    pub fn grid_range(&self, id: BoxId, base: Option<Len>, height: Option<Len>) -> Range {
         let axes = self.axes(id);
         let none = Logical::new(None, None);
         let frame = self.frame(id, None);
-        let mut space = Space::of(Len::MAX, None);
-        space.percent.inline = None;
-        space.percent.block = self.styled_whole(id);
-        let height = self.known_block(id, &space, &frame);
-        let height = height.map(|height| (height - frame.block()).or_zero());
         let gaps = self.grid_gaps(id, none);
         let ((_, least, most), (_, lowest, highest)) = size_names(axes);
         let shared = |room: Option<(Len, bool)>, is_inline: bool| {
@@ -2598,11 +2593,20 @@ impl Engine<'_> {
         let is_parallel = own.is_parallel(axes);
         let mut fixed = Logical::new(None, None);
         let is_open = area.inline.is_none() || self.lanes_axis(id) == Some(false);
+        let is_cyclic = is_parallel
+            && area.block.is_none()
+            && style.get(height).has_percent()
+            && self.asked_ratio(item).is_some()
+            && !self.tree[item].is_replaced()
+            && {
+                let names = (Property::JUSTIFY_SELF, Property::JUSTIFY_ITEMS);
+                align::of_item(style, self.style(id), names).word == Word::NORMAL
+            };
         let is_borrowing = |is_column: bool| {
             self.is_subgrid(item, is_column, axes) && self.lent_to(item, is_column, axes).is_some()
         };
         if stretches.inline
-            && places.inline.word == Word::STRETCH
+            && (places.inline.word == Word::STRETCH || is_cyclic)
             && style.get(width).is(Word::AUTO)
             && margins.left.is_some()
             && margins.right.is_some()

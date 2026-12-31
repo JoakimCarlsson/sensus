@@ -170,11 +170,22 @@ struct Known {
     plan: Option<Rc<Plan>>,
     /// The sizes its content asks for.
     range: Option<Range>,
+    /// Those that depend on how high its content is, by that height.
+    ranges: Vec<(Option<Len>, Range)>,
     /// How far its letters go up and down, and how far lines go for it, unless
     /// the style is that of a first line.
     letters: Option<LetterSizes>,
     /// How it was laid out for some rooms.
     layouts: Vec<(Space, Rc<Fragment>)>,
+}
+
+/// What percentages of sizes across the lines of a box are of.
+#[derive(Clone, Copy)]
+struct Whole {
+    /// The size, if it is known.
+    size: Option<Len>,
+    /// Whether the lines of the box run down.
+    is_vertical: bool,
 }
 
 /// Lays out the boxes of a page.
@@ -196,6 +207,11 @@ pub struct Engine<'a> {
     pub lent: RefCell<HashMap<u32, Logical<Option<Lent>>>>,
     /// The parts of grids that boxes further in are placed in, by box.
     pub areas: RefCell<HashMap<u32, Bounds>>,
+    /// What percentages of heights are of in the box that is asked for its
+    /// sizes, if one is. That may not be known.
+    whole: Cell<Option<Whole>>,
+    /// Whether something asked for that.
+    asked: Cell<bool>,
 }
 
 /// Reports whether a value asks for the size of the content.
@@ -376,6 +392,8 @@ impl<'a> Engine<'a> {
             known: RefCell::new(known),
             lent: RefCell::default(),
             areas: RefCell::default(),
+            whole: Cell::new(None),
+            asked: Cell::new(false),
         }
     }
 
@@ -566,7 +584,9 @@ impl<'a> Engine<'a> {
     /// that of a picture is preferred.
     pub fn asked_ratio(&self, id: BoxId) -> Option<(f64, bool)> {
         let value = self.style(id).get(Property::ASPECT_RATIO);
-        if value.is(Word::AUTO) {
+        let own = &self.tree[id];
+        let is_cell = matches!(own.kind, Kind::Cell) && own.control.is_none();
+        if value.is(Word::AUTO) || own.is_table_part() || is_cell {
             return None;
         }
         let numbers: Vec<f64> = value.items().iter().filter_map(Value::number).collect();
@@ -640,8 +660,8 @@ impl<'a> Engine<'a> {
             }
             Value::Function(function) if function.name == Word::FIT_CONTENT => {
                 let limit = length(function.items.first()?, space.percent.inline)?;
-                let limit = self.with_frame(id, limit, frame.inline());
-                Some(content().fit(limit))
+                let margins = self.plain_margins(id, self.axes(id), space.base);
+                Some(content().fit((limit - margins.inline()).max(frame.inline())))
             }
             Value::Function(function) if function.name == Word::STRETCH => {
                 let size = length(function.items.first()?, space.percent.inline)?;
@@ -662,10 +682,123 @@ impl<'a> Engine<'a> {
             return Range::just(inline - frame.inline());
         }
         let base = space.percent.inline;
+        let height = self.height_inside(id, space, frame);
         if base.is_some() && self.has_open_columns(id) {
-            return self.grid_range_in(id, base);
+            return self.grid_range(id, base, height);
         }
-        self.range(id)
+        let was_asked = self.asked.replace(false);
+        let range = self.range(id, height);
+        let passes = self.asked.get() && self.passes_height(id);
+        self.asked.set(was_asked || passes);
+        range
+    }
+
+    /// Reports whether percentages of heights in a box are of what those of the
+    /// box itself are of.
+    fn passes_height(&self, id: BoxId) -> bool {
+        let own = &self.tree[id];
+        if !matches!(own.kind, Kind::Block) || own.control.is_some() {
+            return false;
+        }
+        let (_, (size, ..)) = size_names(self.axes(id));
+        own.is(flag::ANONYMOUS)
+            || self.tree.is_quirky
+                && !own.is(flag::OUT)
+                && own.style.get(size).is(Word::AUTO)
+                && self.asked_ratio(id).is_none()
+    }
+
+    /// Returns the height of the content of a box, as far as it is known without
+    /// looking at the content.
+    pub fn height_inside(&self, id: BoxId, space: &Space, frame: &Frame) -> Option<Len> {
+        if self.tree[id].is(flag::ANONYMOUS) && self.passes_height(id) {
+            return space.percent.block;
+        }
+        let known = if space.fixed.block.is_some() && !space.is_definite {
+            let mut free = *space;
+            free.fixed.block = None;
+            self.known_block(id, &free, frame).and(space.fixed.block)
+        } else {
+            self.known_block(id, space, frame)
+        };
+        match known {
+            Some(known) => Some((known - frame.block()).or_zero()),
+            None if space.fixed.block.is_none() && self.passes_height(id) => space.percent.block,
+            None => None,
+        }
+    }
+
+    /// Runs something while percentages of sizes across the lines of a box, that
+    /// run as `axes`, are of `size`.
+    pub fn with_whole<T>(&self, axes: Axes, size: Option<Len>, run: impl FnOnce() -> T) -> T {
+        let is_vertical = axes.is_vertical;
+        let before = self.whole.replace(Some(Whole { size, is_vertical }));
+        let was_asked = self.asked.get();
+        let made = run();
+        self.whole.set(before);
+        self.asked.set(was_asked);
+        made
+    }
+
+    /// Reports whether the sizes a box asks for, as far as they are known, depend
+    /// on how high it is.
+    pub fn is_height_led(&self, id: BoxId) -> bool {
+        !self.known.borrow()[id.0 as usize].ranges.is_empty()
+    }
+
+    /// Returns what percentages of the size of a box across its lines are of
+    /// while the sizes it asks for are found. Nothing is returned for boxes whose
+    /// lines do not run as those of the box around it.
+    fn whole_of(&self, id: BoxId) -> Option<Len> {
+        match self.whole.get() {
+            Some(whole) if whole.is_vertical != self.axes(id).is_vertical => None,
+            Some(whole) => {
+                self.asked.set(true);
+                whole.size
+            }
+            None => self.styled_base(id),
+        }
+    }
+
+    /// Returns the smallest size with borders along lines of a box that does not
+    /// ask for one: that of its content if its height decides how wide it is.
+    fn automatic_least(&self, id: BoxId, space: &Space, frame: &Frame) -> Len {
+        let size = size_names(self.axes(id)).0.0;
+        let is_flexible = self.asked_ratio(id).is_some()
+            && !self.tree[id].is_replaced()
+            && !self.scrolls_along(id, size)
+            && !space.is_item
+            && (self.style(id).get(size).is(Word::AUTO)
+                || is_content_size(self.style(id).get(size)))
+            && self.known_block(id, space, frame).is_some();
+        if !is_flexible {
+            return frame.inline();
+        }
+        self.range(id, self.height_inside(id, space, frame)).min + frame.inline()
+    }
+
+    /// Returns the smallest and largest size with borders along lines that a box
+    /// that keeps a ratio has because of its limits across them.
+    pub fn shared_limits(
+        &self,
+        id: BoxId,
+        space: &Space,
+        frame: &Frame,
+    ) -> (Option<Len>, Option<Len>) {
+        if self.asked_ratio(id).is_none() || self.tree[id].is_replaced() {
+            return (None, None);
+        }
+        let ((size, ..), (_, least, most)) = size_names(self.axes(id));
+        let style = self.style(id);
+        let is_sized = length(style.get(size), space.percent.inline).is_some();
+        if is_sized || self.known_block(id, space, frame).is_some() {
+            return (None, None);
+        }
+        let read = |name: Property| {
+            let block = self.block_of(id, style.get(name), space, frame)?;
+            self.from_block(id, frame, block)
+        };
+        (read(least), read(most))
     }
 
     /// Returns the smallest and largest size with borders along lines.
@@ -681,26 +814,22 @@ impl<'a> Engine<'a> {
         let max = self.inline_of(id, style.get(most), space, frame, room);
         let value = style.get(least);
         let min = if value.is(Word::AUTO) {
-            let is_replaced = self.tree[id].is_replaced();
-            let is_flexible = self.asked_ratio(id).is_some()
-                && !is_replaced
-                && !self.scrolls_along(id, size_names(self.axes(id)).0.0)
-                && !space.is_item
-                && self
-                    .style(id)
-                    .get(size_names(self.axes(id)).0.0)
-                    .is(Word::AUTO)
-                && self.known_block(id, space, frame).is_some();
-            if is_flexible {
-                self.range(id).min + frame.inline()
-            } else {
-                frame.inline()
-            }
+            let least = self.automatic_least(id, space, frame);
+            max.map_or(least, |max| least.min(max))
         } else {
             self.inline_of(id, value, space, frame, room)
                 .unwrap_or(frame.inline())
         };
-        (min.max(frame.inline()), max)
+        let min = min.max(frame.inline());
+        let (shared_min, shared_max) = self.shared_limits(id, space, frame);
+        let max = match (max, shared_max.map(|shared| shared.max(min))) {
+            (Some(max), Some(shared)) => Some(max.min(shared)),
+            (max, shared) => max.or(shared),
+        };
+        let min = shared_min.map_or(min, |shared| {
+            min.max(max.map_or(shared, |max| shared.min(max)))
+        });
+        (min, max)
     }
 
     /// Returns the size with borders across lines that is known without looking
@@ -763,7 +892,12 @@ impl<'a> Engine<'a> {
             })
         };
         let max = read(style.get(most));
-        let min = read(style.get(least)).unwrap_or(frame.block());
+        let cyclic = || {
+            let least = length(style.get(least), Some(Len::ZERO))?;
+            Some(self.with_frame(id, least, frame.block()))
+        };
+        let min = read(style.get(least)).or_else(cyclic);
+        let min = min.unwrap_or(frame.block());
         (min.max(frame.block()), max)
     }
 
@@ -806,7 +940,12 @@ impl<'a> Engine<'a> {
         } else {
             content
         };
-        let (min, max) = self.block_limits(id, space, frame, content);
+        let own = Some(id).filter(|id| {
+            let is_open = is_content_size(value) || value.is(Word::AUTO);
+            is_open && self.asked_ratio(*id).is_some() && !self.tree[*id].is_replaced()
+        });
+        let shared = own.and_then(|id| self.from_inline(id, frame, inline));
+        let (min, max) = self.block_limits(id, space, frame, shared.unwrap_or(content));
         let size = known.unwrap_or(content);
         max.map_or(size, |max| size.min(max)).max(min)
     }
@@ -896,23 +1035,50 @@ impl<'a> Engine<'a> {
         max.map_or(size, |max| size.min(max)).max(min)
     }
 
-    /// Returns the sizes the content of a box asks for along lines.
-    pub fn range(&self, id: BoxId) -> Range {
-        if let Some(range) = self.known.borrow()[id.0 as usize].range {
-            return range;
+    /// Returns the sizes the content of a box asks for along lines. `height` is
+    /// that of the content, if it is known.
+    pub fn range(&self, id: BoxId, height: Option<Len>) -> Range {
+        let place = id.0 as usize;
+        {
+            let known = &self.known.borrow()[place];
+            if let Some(range) = known.range {
+                return range;
+            }
+            if let Some((_, range)) = known.ranges.iter().find(|own| own.0 == height) {
+                self.asked.set(true);
+                return *range;
+            }
         }
         let own = &self.tree[id];
+        let is_grid = matches!(own.kind, Kind::Grid);
+        let whole = self.whole.replace(Some(Whole {
+            size: height.filter(|_| !is_grid),
+            is_vertical: self.axes(id).is_vertical,
+        }));
+        let was_asked = self.asked.replace(is_grid);
         let range = if own.is(flag::SIZED_INLINE) {
+            self.asked.set(false);
             Range::just(self.contained_size(id, true))
         } else {
-            self.find_range(id)
+            self.find_range(id, height)
         };
-        self.known.borrow_mut()[id.0 as usize].range = Some(range);
+        self.whole.set(whole);
+        let is_asked = self.asked.get();
+        self.asked.set(was_asked || is_asked);
+        let known = &mut self.known.borrow_mut()[place];
+        if is_asked {
+            if known.ranges.len() >= 4 {
+                known.ranges.remove(0);
+            }
+            known.ranges.push((height, range));
+        } else {
+            known.range = Some(range);
+        }
         range
     }
 
     /// Works out the sizes the content of a box asks for.
-    fn find_range(&self, id: BoxId) -> Range {
+    fn find_range(&self, id: BoxId, height: Option<Len>) -> Range {
         let own = &self.tree[id];
         if let Some(control) = &own.control
             && let Some(range) = self.control_range(id, control)
@@ -925,7 +1091,7 @@ impl<'a> Engine<'a> {
                 Range::just(self.axes(id).size(self.natural_size(&natural)).inline)
             }
             Kind::Flex => self.flex_range(id),
-            Kind::Grid => self.grid_range(id),
+            Kind::Grid => self.grid_range(id, None, height),
             Kind::Table => self.table_range(id),
             _ if own.is(flag::COLUMNS) => self.columns_range(id),
             _ => self.flow_range(id),
@@ -1036,14 +1202,14 @@ impl<'a> Engine<'a> {
     /// Returns what a height that is a percentage is of, as far as styles alone
     /// tell it. Nothing is returned for other heights and for boxes whose lines
     /// run down.
-    pub fn styled_whole(&self, id: BoxId) -> Option<Len> {
+    fn styled_whole(&self, id: BoxId) -> Option<Len> {
         let is_percent = self.style(id).get(HEIGHTS.0).has_percent();
         is_percent.then(|| self.styled_base(id)).flatten()
     }
 
     /// Returns the height of the content of a box as far as styles alone tell
     /// it, for percentages of what is in it.
-    fn styled_height(&self, id: BoxId) -> Option<Len> {
+    pub fn styled_height(&self, id: BoxId) -> Option<Len> {
         if id == BoxId::VIEW {
             return Some(Len::px(self.device.height));
         }
@@ -1092,11 +1258,11 @@ impl<'a> Engine<'a> {
         }
         let frame = self.frame(id, None);
         let style = self.style(id);
-        let ((size, least, most), (across, ..)) = size_names(axes);
+        let ((size, least, most), across) = size_names(axes);
         let own = &self.tree[id];
-        let has_ratio = own.is_replaced() || self.asked_ratio(id).is_some();
-        if has_ratio && !axes.is_vertical && style.get(across).has_percent() {
-            space.percent.block = self.styled_whole(id);
+        let mut heights = [across.0, across.1, across.2].into_iter();
+        if heights.any(|name| style.get(name).has_percent()) || self.passes_height(id) {
+            space.percent.block = self.whole_of(id);
         }
         let value = style.get(size);
         let is_replaced = own.is_replaced();
@@ -1108,8 +1274,8 @@ impl<'a> Engine<'a> {
                 min: frame.inline(),
                 max: size,
             },
-            Some(size) => Range::just(size),
-            None if is_replaced => {
+            Some(size) if !is_replaced || !is_content_size(value) => Range::just(size),
+            _ if is_replaced => {
                 let size = self.replaced_size(id, &space, &frame);
                 let mut range = Range::just(size.inline);
                 if value.has_percent() || style.get(most).has_percent() {
@@ -1117,10 +1283,10 @@ impl<'a> Engine<'a> {
                 }
                 range
             }
-            None => self.sized_range(id, &space, &frame).plus(frame.inline()),
+            _ => self.sized_range(id, &space, &frame).plus(frame.inline()),
         };
         if matches!(own.kind, Kind::Table) {
-            let content = self.range(id).min + frame.inline();
+            let content = self.range(id, None).min + frame.inline();
             range = range.joined(Range::just(content));
         }
         let limit = |value: &Value| {
@@ -1130,12 +1296,45 @@ impl<'a> Engine<'a> {
             let size = self.inline_of(id, value, &space, &frame, Len::MAX);
             size.map(Range::just)
         };
-        if let Some(most) = limit(style.get(most)) {
+        let is_open = |value: &Value| {
+            value
+                .as_function()
+                .is_some_and(|own| own.name == Word::FIT_CONTENT)
+        };
+        let wide = |value: &Value| {
+            let size = limit(value);
+            size.or_else(|| {
+                let range = || self.sized_range(id, &space, &frame).plus(frame.inline());
+                is_open(value).then(|| Range::just(range().max))
+            })
+        };
+        if let Some(most) = wide(style.get(most)) {
             range.min = range.min.min(most.min);
             range.max = range.max.min(most.max);
         }
-        if let Some(least) = limit(style.get(least)) {
+        let (shared_min, shared_max) = self.shared_limits(id, &space, &frame);
+        if let Some(shared) = shared_max {
+            range.min = range.min.min(shared);
+            range.max = range.max.min(shared);
+        }
+        if let Some(shared) = shared_min {
+            let most = Some(style.get(most)).filter(|value| length(value, None).is_some());
+            let most = most.and_then(limit);
+            let shared = most.map_or(shared, |most| shared.min(most.max));
+            range = range.joined(Range::just(shared));
+        }
+        let value = style.get(least);
+        if value.is(Word::AUTO) {
+            let least = self.automatic_least(id, &space, &frame);
+            let most = limit(style.get(most)).map_or(least, |most| least.min(most.max));
+            range = range.joined(Range::just(most));
+        } else if let Some(least) = limit(value) {
             range = range.joined(least);
+        } else if is_open(value) {
+            let own = self.sized_range(id, &space, &frame).plus(frame.inline());
+            range = range.joined(Range::just(own.min));
+        } else if let Some(least) = length(value, Some(Len::ZERO)) {
+            range = range.joined(Range::just(self.with_frame(id, least, frame.inline())));
         }
         range
     }
@@ -1149,19 +1348,23 @@ impl<'a> Engine<'a> {
         let (inline_names, block_names) = size_names(axes);
         let margins = self.plain_margins(id, axes, space.base);
         let room = (space.available - margins.inline()).or_zero();
-        let inline = space
-            .fixed
-            .inline
-            .or_else(|| self.inline_of(id, style.get(inline_names.0), space, frame, room));
+        let inline = space.fixed.inline.or_else(|| {
+            let value = Some(style.get(inline_names.0)).filter(|own| !is_content_size(own));
+            self.inline_of(id, value?, space, frame, room)
+        });
         let block = space
             .fixed
             .block
             .or_else(|| self.block_of(id, style.get(block_names.0), space, frame));
-        let least = self.inline_of(id, style.get(inline_names.1), space, frame, room);
-        let most = self.inline_of(id, style.get(inline_names.2), space, frame, room);
+        let is_free = inline.is_none() && block.is_none();
+        let read_inline = |name: Property| {
+            let value = Some(style.get(name)).filter(|own| !is_free || !is_content_size(own));
+            self.inline_of(id, value?, space, frame, room)
+        };
+        let (least, most) = (read_inline(inline_names.1), read_inline(inline_names.2));
         let read_limit = |value: &Value| {
             self.block_of(id, value, space, frame).or_else(|| {
-                let is_content = is_content_size(value) && !own.is(flag::SIZED_INLINE);
+                let is_content = is_content_size(value) && !own.is(flag::SIZED_INLINE) && !is_free;
                 is_content.then(|| {
                     let shared = inline.and_then(|inline| self.from_inline(id, frame, inline));
                     let natural = axes.size(self.natural_size(&natural)).block;
@@ -1335,6 +1538,7 @@ impl<'a> Engine<'a> {
         known.layouts.clear();
         if !is_column {
             known.range = None;
+            known.ranges.clear();
         }
     }
 
@@ -1349,7 +1553,9 @@ impl<'a> Engine<'a> {
             }
         }
         let was_first = self.is_first.replace(false);
+        let whole = self.whole.replace(None);
         let fragment = Rc::new(self.make_layout(id, space));
+        self.whole.set(whole);
         self.is_first.set(was_first);
         let mut known = self.known.borrow_mut();
         let layouts = &mut known[place].layouts;
