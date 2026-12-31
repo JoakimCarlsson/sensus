@@ -3215,6 +3215,25 @@ impl Styles {
             resolver.done.clear();
             resolver.circles.clear();
             resolver.basis = Some(basis);
+        }
+        if let Some(value) = picked.take(Property::ACCENT_COLOR) {
+            let made = settle(Property::ACCENT_COLOR, value, &mut resolver);
+            let made = match made {
+                None => unset(Property::ACCENT_COLOR),
+                Some(Value::Word(word)) if word.is_global() => global(Property::ACCENT_COLOR, word),
+                Some(value) => {
+                    let above = parent.get(Property::ACCENT_COLOR);
+                    let outer = crate::color::set_accent(accent_of(above, parent.color()));
+                    let made = compute(Property::ACCENT_COLOR, &value, &basis);
+                    crate::color::set_accent(outer);
+                    made
+                }
+            };
+            style.set(Property::ACCENT_COLOR, made);
+        }
+        let accent = style.get(Property::ACCENT_COLOR).clone();
+        let outer_accent = crate::color::set_accent(accent_of(&accent, parent.color()));
+        if needs_custom {
             let names: Vec<Atom> = resolver.declared.keys().copied().collect();
             for name in names {
                 resolver.custom(name);
@@ -3261,6 +3280,7 @@ impl Styles {
         } else if is_root && basis.is_dark {
             style.set(Property::COLOR, Value::Rgba(crate::color::Rgba::WHITE));
         }
+        crate::color::set_accent(accent_of(&accent, style.color()));
         for (line, width) in LINES {
             if picked.values[line.0 as usize].is_some() {
                 style.set(width, Value::px(3.0 * zoom));
@@ -3282,12 +3302,24 @@ impl Styles {
             };
             style.set(property, made);
         }
+        crate::color::set_accent(outer_accent);
         adjust(&mut style, parent, is_root, node, key);
         style.is_dressed = key.is_none()
             && style.word(Property::APPEARANCE) != Word::NONE
             && matches.iter().any(dresses);
         (style, is_own || asked.get())
     }
+}
+
+/// Returns the color `accent-color` asks for, if it does not leave it to the
+/// system. `current` is the color of the text.
+fn accent_of(value: &Value, current: crate::color::Exact) -> Option<crate::color::Rgba> {
+    let around = crate::color::Surroundings {
+        basis: None,
+        current,
+        is_dark: false,
+    };
+    crate::color::resolve(value, &around).map(|color| color.to_rgba())
 }
 
 /// Reports whether a container with a size is what a feature asks for.

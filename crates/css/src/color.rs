@@ -7,6 +7,7 @@ use crate::style::Basis;
 use crate::token::Token;
 use crate::value::{Unit, Value, write_number};
 use crate::word::Word;
+use std::cell::Cell;
 use std::fmt::Write;
 
 /// A colour of sRGB with 8 bits each for red, green, blue and opacity.
@@ -979,6 +980,29 @@ pub fn mix(one: Exact, other: Exact, share: f64, space: Space, way: HueWay) -> E
     }
 }
 
+thread_local! {
+    /// The accent of the element whose values are being computed, unless
+    /// `accent-color` leaves it to the system.
+    static ACCENT: Cell<Option<Rgba>> = const { Cell::new(None) };
+}
+
+/// Sets what the system colors of the accent stand for while values are
+/// computed, and returns what they stood for.
+pub fn set_accent(accent: Option<Rgba>) -> Option<Rgba> {
+    ACCENT.replace(accent)
+}
+
+/// Returns black or white, whichever is easier to read on an accent.
+fn on_accent(accent: Rgba) -> Rgba {
+    let [red, green, blue, _] = accent.0.map(f64::from);
+    let brightness = 0.299 * red + 0.587 * green + 0.114 * blue;
+    if brightness > 150.0 {
+        Rgba::BLACK
+    } else {
+        Rgba::WHITE
+    }
+}
+
 /// What colours are worked out with.
 #[derive(Clone, Copy, Debug)]
 pub struct Surroundings<'a> {
@@ -1037,6 +1061,12 @@ impl Color {
                 let (name, light, dark) = SYSTEM[*place];
                 if name == "highlight" {
                     return Some(Rgba([0, 65, 198, 204]).into());
+                }
+                if let Some(accent) = ACCENT.get().filter(|_| name.starts_with("accentcolor")) {
+                    return Some(match name {
+                        "accentcolor" => accent.into(),
+                        _ => on_accent(accent).into(),
+                    });
                 }
                 Some(Rgba::opaque(if around.is_dark { dark } else { light }).into())
             }
