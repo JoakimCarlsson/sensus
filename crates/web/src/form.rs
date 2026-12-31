@@ -47,9 +47,7 @@ pub fn is_listed(node: NodeRef) -> bool {
     ]
     .iter()
     .any(|local| node.is_html(*local))
-        || info(node)
-            .and_then(|info| info.definition.get())
-            .is_some_and(|definition| definition.is_form)
+        || is_face(node)
 }
 
 /// Returns the form a control belongs to.
@@ -612,7 +610,7 @@ pub fn named_controls(web: &Web, object: Obj, wanted: &str) -> Option<Value> {
         [one] => Some(web.wrap(one)),
         _ => {
             let root = collection::root_of(object)?;
-            let filter = Filter::Goes(collection::has_name, Atom::new(wanted));
+            let filter = Filter::ListedNamed(listed, Atom::new(wanted));
             let interface = Interface::named("RadioNodeList");
             Some(elements_as(web, interface, root, filter).into())
         }
@@ -632,7 +630,8 @@ fn form_named(web: &Web, object: Obj, wanted: &str) -> Option<Value> {
     let form = web.node(object);
     let mut nodes = shown(object, web);
     nodes.retain(|node| collection::has_name(*node, wanted));
-    if nodes.is_empty() {
+    let are_images = nodes.is_empty();
+    if are_images {
         let images = root(form).descendants();
         nodes = images
             .filter(|node| node.is_html(name::img) && owner_of(*node) == Some(form))
@@ -643,7 +642,11 @@ fn form_named(web: &Web, object: Obj, wanted: &str) -> Option<Value> {
         [] => None,
         [one] => Some(web.wrap(one)),
         _ => {
-            let filter = Filter::Goes(collection::has_name, Atom::new(wanted));
+            let filter = if are_images {
+                Filter::Goes(collection::has_name, Atom::new(wanted))
+            } else {
+                Filter::ListedNamed(listed, Atom::new(wanted))
+            };
             let interface = Interface::named("RadioNodeList");
             Some(elements_as(web, interface, form, filter).into())
         }

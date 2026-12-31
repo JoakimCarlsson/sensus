@@ -639,7 +639,7 @@ input {
   overflow: clip
 }
 
-input:is([type=checkbox i], [type=radio i], [type=range i]) {
+input:is([type=checkbox i], [type=radio i]) {
   overflow: visible
 }
 

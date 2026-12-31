@@ -689,6 +689,7 @@ impl Web {
         }
         info.custom.set(CustomState::Custom);
         if definition.is_form {
+            node.touch();
             self.watch_face(node);
         }
         Ok(())
