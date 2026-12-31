@@ -697,6 +697,14 @@ fn is_document_at_hand(url: &Url) -> bool {
     url.scheme() == "about" || url.scheme() == "data" && is_document_type(kind.trim())
 }
 
+/// Reports whether an element is in a video or a sound, which show nothing
+/// that is written in them.
+fn is_in_media(node: NodeRef) -> bool {
+    let around = std::iter::successors(node.parent(), |at| at.parent());
+    let mut media = around.filter(|at| at.is_html(name::video) || at.is_html(name::audio));
+    media.next().is_some()
+}
+
 /// Reports whether an element is in an object that shows something else than
 /// what is in it, or may do so once it is loaded.
 fn is_in_object(node: NodeRef) -> bool {
@@ -931,8 +939,11 @@ impl Web {
             return;
         };
         let kind = attribute(node, name::type_).unwrap_or_default();
-        let is_other = !kind.is_empty() && !is_shown_type(&kind);
-        if is_holder(node) && (is_other || !crate::node::is_connected(node)) {
+        let essence = kind.split(';').next().unwrap_or_default().trim();
+        let is_other = !kind.is_empty()
+            && !is_shown_type(&kind)
+            && !is_document_type(&essence.to_ascii_lowercase());
+        if is_holder(node) && (is_other || !crate::node::is_connected(node) || is_in_media(node)) {
             return;
         }
         if is_holder(node) && is_in_object(node) {
