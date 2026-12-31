@@ -458,14 +458,20 @@ pub struct Values<'a> {
 }
 impl Values<'_> {
     /// Returns two values of a property as they are mixed, which for sizes
-    /// depends on `interpolate-size`.
+    /// depends on `interpolate-size`: without it a keyword only goes with a
+    /// `calc-size()`.
     fn paired(
         &self,
         property: Property,
         one: &css::Value,
         other: &css::Value,
     ) -> (css::Value, css::Value) {
-        if self.sizes_keywords {
+        let is_calc_size = |value: &css::Value| {
+            value
+                .as_function()
+                .is_some_and(|own| own.name == css::Word::CALC_SIZE)
+        };
+        if self.sizes_keywords || is_calc_size(one) || is_calc_size(other) {
             css::animate::with_keyword_sizes(property, one, other)
         } else {
             (one.clone(), other.clone())

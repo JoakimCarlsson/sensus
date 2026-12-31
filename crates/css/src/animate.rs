@@ -110,6 +110,22 @@ fn is_size_keyword(word: Word) -> bool {
     )
 }
 
+/// Returns what a `calc-size()` based on a length works out: its calculation
+/// with that length wherever `size` stands.
+fn with_size(calc: &Value, length: &Value) -> Value {
+    let put = |leaf: &Value| {
+        if leaf.is(Word::SIZE) {
+            length.clone()
+        } else {
+            leaf.clone()
+        }
+    };
+    match calc {
+        Value::Calc(calc) => Value::Calc(Rc::new(calc.map(&put))),
+        leaf => put(leaf),
+    }
+}
+
 /// Reports whether a value is a `calc-size()`.
 fn is_calc_size(value: &Value) -> bool {
     value
@@ -334,7 +350,11 @@ impl Mixer {
     fn calc_sizes(&self, one: &Value, other: &Value) -> Option<Value> {
         let split = |value: &Value| match value {
             Value::Function(own) if own.name == Word::CALC_SIZE => {
-                Some((own.items.first()?.clone(), own.items.last()?.clone()))
+                let (basis, calc) = (own.items.first()?, own.items.last()?);
+                Some(match basis {
+                    Value::Word(_) | Value::Function(_) => (basis.clone(), calc.clone()),
+                    length => (Word::ANY.into(), with_size(calc, length)),
+                })
             }
             Value::Word(word) if is_size_keyword(*word) => Some((value.clone(), Word::SIZE.into())),
             _ if is_length(value) => Some((Word::ANY.into(), value.clone())),
