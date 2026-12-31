@@ -473,14 +473,15 @@ impl<'a> Painter<'a> {
         let by = self.px(spot, Property::OUTLINE_OFFSET) + width;
         let border = self.snap(&border_box(fragment).to_rect(), &matrix);
         let corners = Corners::of(style, &border);
-        let by = by.max(width - border.width.min(border.height) / 2.0);
+        let across = by.max(width - border.width / 2.0);
+        let down = by.max(width - border.height / 2.0);
         let rect = Rect::new(
-            border.x - by,
-            border.y - by,
-            border.width + by * 2.0,
-            border.height + by * 2.0,
+            border.x - across,
+            border.y - down,
+            border.width + across * 2.0,
+            border.height + down * 2.0,
         );
-        let corners = corners.inside([-by; 4]);
+        let corners = corners.inside([-down, -across, -down, -across]);
         self.sides(&rect, &corners, [width; 4], [look; 4], [color; 4], &matrix);
     }
 
