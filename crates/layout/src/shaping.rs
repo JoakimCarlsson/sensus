@@ -243,11 +243,11 @@ impl FontSet {
         if let Some(known) = self.kerns.borrow().get(&(tail, lead)) {
             return *known;
         }
-        let shape = |text: &str| self.shape(text, "", Direction::Right, Spacing::default());
-        let pair = shape(&String::from_iter([tail, lead]));
+        let pair = String::from_iter([tail, lead]);
+        let pair = self.shape(&pair, "", Direction::Right, Spacing::default());
         let count: usize = pair.pieces.iter().map(|piece| piece.glyphs.len()).sum();
         let kern = match count {
-            2 => pair.width - shape(&tail.to_string()).width - shape(&lead.to_string()).width,
+            2 => pair.width - self.letter_width(tail) - self.letter_width(lead),
             _ => 0.0,
         };
         let mut kerns = self.kerns.borrow_mut();
@@ -256,6 +256,22 @@ impl FontSet {
         }
         kerns.insert((tail, lead), kern);
         kern
+    }
+
+    /// Returns how wide a letter is on its own in a text that runs to the right.
+    fn letter_width(&self, letter: char) -> f32 {
+        if let Some(known) = self.letters.borrow().get(&letter) {
+            return *known;
+        }
+        let mut text = [0; 4];
+        let text = letter.encode_utf8(&mut text);
+        let shaped = self.shape(text, "", Direction::Right, Spacing::default());
+        let mut letters = self.letters.borrow_mut();
+        if letters.len() >= MOST_KERNS {
+            letters.clear();
+        }
+        letters.insert(letter, shaped.width);
+        shaped.width
     }
 
     /// Shapes a text that runs in one direction.

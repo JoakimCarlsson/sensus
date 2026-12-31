@@ -1119,7 +1119,12 @@ impl Engine<'_> {
         }
         self.find_breaks(id, &mut made);
         let axes = self.axes(id);
-        let unspaced: Vec<usize> = (0..made.items.len())
+        let count = if axes.is_vertical {
+            made.items.len()
+        } else {
+            0
+        };
+        let unspaced: Vec<usize> = (0..count)
             .filter(|at| {
                 let style = self.style(made.items[*at].id);
                 matches!(made.items[*at].kind, ItemKind::Text(_))
@@ -1272,18 +1277,19 @@ impl Engine<'_> {
                         self.kern_pair(made, first, at);
                     }
                 }
-                ItemKind::Open | ItemKind::Close => {
-                    let style = self.style(item.id);
-                    let has_margin = [Property::MARGIN_LEFT, Property::MARGIN_RIGHT]
-                        .iter()
-                        .any(|side| style.px(*side) != 0.0);
-                    if has_margin || self.frame(item.id, None).inline() != Len::ZERO {
-                        before = None;
-                    }
-                }
+                ItemKind::Open | ItemKind::Close => {}
                 _ => before = None,
             }
         }
+    }
+
+    /// Reports whether the element an item starts or ends has margins, borders or
+    /// padding along lines.
+    fn has_edges(&self, item: &Item) -> bool {
+        let style = self.style(item.id);
+        let sides = [Property::MARGIN_LEFT, Property::MARGIN_RIGHT];
+        sides.iter().any(|side| style.px(*side) != 0.0)
+            || self.frame(item.id, None).inline() != Len::ZERO
     }
 
     /// Adds the kerning between the texts of two items to the last glyph of the
@@ -1323,7 +1329,8 @@ impl Engine<'_> {
             return;
         }
         let kern = set.kern((tail, lead));
-        if kern == 0.0 {
+        let mut between = made.items[first + 1..second].iter();
+        if kern == 0.0 || between.any(|item| self.has_edges(item)) {
             return;
         }
         let mut shaped = run.shaped.clone();

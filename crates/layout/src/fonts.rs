@@ -192,6 +192,8 @@ pub struct FontSet {
     found: RefCell<FastMap<(char, bool), Rc<Used>>>,
     /// How much closer pairs of letters of different texts are.
     pub(crate) kerns: RefCell<FastMap<(char, char), f32>>,
+    /// How wide letters are on their own.
+    pub(crate) letters: RefCell<FastMap<char, f32>>,
     /// The sizes units stand for, once the first font is certain.
     sizes: Cell<Option<FontSizes>>,
     /// The first font, which gives lines their height.
@@ -377,6 +379,7 @@ impl Book {
             used: RefCell::default(),
             found: RefCell::default(),
             kerns: RefCell::default(),
+            letters: RefCell::default(),
             sizes: Cell::default(),
             first: RefCell::default(),
             has_wishes: self.has_wishes.clone(),
