@@ -188,6 +188,68 @@ fn call(text: &str) -> Option<(String, &str, &str)> {
     None
 }
 
+/// Returns the types in the text of a descriptor of `@view-transition`, or
+/// nothing if it is wrong.
+pub fn transition_types(text: &str) -> Option<Vec<String>> {
+    let words = words(text);
+    if let [Token::Ident(word)] = &words[..]
+        && word.eq_ignore_ascii_case("none")
+    {
+        return Some(Vec::new());
+    }
+    let read = |token: &Token| match token {
+        Token::Ident(name) => {
+            let is_word = Word::find(name)
+                .is_some_and(|word| word.is_global() || matches!(word, Word::NONE | Word::DEFAULT));
+            (!is_word && !name.starts_with("-ua-")).then(|| name.to_string())
+        }
+        _ => None,
+    };
+    words.iter().map(read).collect()
+}
+
+/// Returns the types that a rule `@view-transition` with some descriptors gives
+/// the view transitions between documents, or nothing if it wants none.
+pub fn crossing(list: &[(Box<str>, Box<str>)]) -> Option<Vec<String>> {
+    let find = |name: &str| {
+        let found = list.iter().rfind(|(known, _)| **known == *name);
+        found.map(|(_, value)| &**value)
+    };
+    if find("navigation") != Some("auto") {
+        return None;
+    }
+    Some(find("types").and_then(transition_types).unwrap_or_default())
+}
+
+/// Returns the value of a descriptor of `@view-transition` as it is written,
+/// unless it is wrong.
+pub fn view_transition(name: &str, value: &str) -> Option<String> {
+    match name {
+        "navigation" => match &words(value)[..] {
+            [Token::Ident(word)] => {
+                let word = word.to_ascii_lowercase();
+                matches!(word.as_str(), "auto" | "none").then_some(word)
+            }
+            _ => None,
+        },
+        "types" => {
+            let types = transition_types(value)?;
+            if types.is_empty() {
+                return Some("none".to_owned());
+            }
+            let mut out = String::new();
+            for (at, kind) in types.iter().enumerate() {
+                if at > 0 {
+                    out.push(' ');
+                }
+                crate::value::write_name(&mut out, kind);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
 /// Returns the tokens of a text without the spaces.
 fn words(text: &str) -> Vec<Token<'_>> {
     split(text)

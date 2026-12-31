@@ -17,6 +17,7 @@ use css::block::{Block, LazyBlock, Target};
 use css::cascade::PseudoKey;
 use css::easing::Easing;
 use css::sheet::{Rule, RuleKind};
+use css::stage::Part;
 use css::style::Style;
 use css::{Moved, Property, Word};
 use dom::{Atom, FastMap, Kind, NodeRef};
@@ -167,10 +168,19 @@ fn compare(one: Obj, other: Obj) -> Ordering {
         Some(PseudoKey::Marker) => 1,
         Some(PseudoKey::Before) => 2,
         Some(PseudoKey::After) => 4,
+        Some(PseudoKey::Transition(..)) => 5,
         Some(_) => 3,
     };
     part(place.1)
         .cmp(&part(other_place.1))
+        .then_with(|| match (place.1, other_place.1) {
+            (
+                Some(PseudoKey::Transition(part, name)),
+                Some(PseudoKey::Transition(other, other_name)),
+            ) => crate::transition::rank(place.0, part, name)
+                .cmp(&crate::transition::rank(place.0, other, other_name)),
+            _ => Ordering::Equal,
+        })
         .then_with(|| match (&own.origin, &to.origin) {
             (Origin::Style { index, .. }, Origin::Style { index: other, .. }) => {
                 index.get().cmp(&other.get())
@@ -219,14 +229,33 @@ fn name_of(value: &css::Value) -> Option<Atom> {
     }
 }
 
-/// Returns the text of a pseudo-element.
-fn pseudo_text(key: PseudoKey) -> &'static str {
-    match key {
+/// Returns the text of a pseudo-element of an element. Names that a transition
+/// of a part of a page makes up are not told.
+fn pseudo_text(node: NodeRef, key: PseudoKey) -> String {
+    let text = match key {
         PseudoKey::Before => "::before",
         PseudoKey::After => "::after",
         PseudoKey::Marker => "::marker",
+        PseudoKey::Transition(part, name) => {
+            let mut text = format!("::{}", part.name());
+            if let Some(name) = name {
+                text.push('(');
+                let is_root = crate::document::root_element(node.owner()) == Some(node);
+                let is_own = !is_root
+                    && ["-ua-element-", "-ua-id-"]
+                        .iter()
+                        .any(|start| name.as_str().starts_with(start));
+                match is_own {
+                    true => text.push_str("match-element"),
+                    false => css::value::write_name(&mut text, name.as_str()),
+                }
+                text.push(')');
+            }
+            return text;
+        }
         _ => "",
-    }
+    };
+    text.to_owned()
 }
 
 /// Returns the timing styles ask for.
@@ -410,7 +439,10 @@ fn transits(style: &Style, before: &Style) -> Vec<(Target, Transit)> {
 fn is_generated(key: PseudoKey, style: &Style) -> bool {
     let content = style.get(Property::CONTENT);
     let is_empty = content.is(Word::NONE) || content.is(Word::NORMAL);
-    let is_plain = matches!(key, PseudoKey::Marker | PseudoKey::Backdrop);
+    let is_plain = matches!(
+        key,
+        PseudoKey::Marker | PseudoKey::Backdrop | PseudoKey::Transition(..)
+    );
     !style.get(Property::DISPLAY).is(Word::NONE) && (is_plain || !is_empty)
 }
 
@@ -502,6 +534,96 @@ impl Web {
         }
         let index = motion.index.borrow();
         index.get(&place).cloned().unwrap_or_default()
+    }
+
+    /// Returns the values that the keyframes of an animation of styles do not say
+    /// for their beginning or end, as the element has them without animations,
+    /// and how they change. Returns nothing for other animations.
+    pub fn missing_values(
+        &self,
+        what: &EffectData,
+        at: f64,
+    ) -> Option<(String, Vec<(Target, String)>)> {
+        let own = what.animation.get()?;
+        let Origin::Style { index, .. } = &animation(&own).origin else {
+            return None;
+        };
+        let mut missing: Vec<Target> = Vec::new();
+        let keyframes = what.keyframes.borrow();
+        for keyframe in &*keyframes {
+            for (target, _) in &keyframe.shown {
+                let has_it = |other: &Keyframe| {
+                    other.place == at && other.shown.iter().any(|(own, _)| own == target)
+                };
+                if !missing.contains(target) && !keyframes.iter().any(has_it) {
+                    missing.push(*target);
+                }
+            }
+        }
+        if missing.is_empty() {
+            return None;
+        }
+        let node = what.target.get()?;
+        let calm = Live {
+            web: self,
+            document: node.owner(),
+            is_calm: true,
+        };
+        let looks = self.looks(node.owner());
+        let style = match what.pseudo.get() {
+            Some(key) => looks.styles.calm_pseudo(node, key, &calm)?,
+            None => looks.styles.calm(node, &calm),
+        };
+        let easing = cycled(&style, Property::ANIMATION_TIMING_FUNCTION, index.get());
+        let values = missing.into_iter().map(|target| {
+            let text = match target {
+                Target::Known(property) => style.get(property).to_string(),
+                Target::Custom(name) => {
+                    let value = style.custom.get(name);
+                    value.map_or(String::new(), |value| value.to_string())
+                }
+            };
+            (target, text)
+        });
+        Some((easing.to_string(), values.collect()))
+    }
+
+    /// Reports whether the view transition of an element has pseudo-elements
+    /// with animations that are not over.
+    pub fn has_moving_parts(&self, node: NodeRef) -> bool {
+        let Some(info) = info(node.owner()) else {
+            return false;
+        };
+        let list = info.motion.list.borrow();
+        list.iter().any(|object| {
+            let own = animation(object);
+            let is_part = own.effect.get().is_some_and(|what| {
+                let what = effect(&what);
+                what.target.get() == Some(node)
+                    && matches!(what.pseudo.get(), Some(PseudoKey::Transition(..)))
+            });
+            is_part
+                && (own.pending.get() != Pending::None
+                    || matches!(self.play_state(*object), "running" | "paused"))
+        })
+    }
+
+    /// Returns the keyframes with a name for an element or pseudo-element.
+    fn keyframes_for(&self, place: Place, name: Atom, looks: &Looks) -> Option<Rc<Rule>> {
+        let (node, key) = place;
+        if let Some(PseudoKey::Transition(part, group)) = key {
+            let is_inner = part == Part::Children;
+            if (is_inner || part == Part::Group) && crate::capture::is_move(name, is_inner) {
+                let parts = self.parts_of(node)?;
+                let group = &parts.groups[parts.find(group?)?];
+                return match is_inner {
+                    true => group.inner_keyframes.clone(),
+                    false => group.keyframes.clone(),
+                };
+            }
+        }
+        let found = looks.styles.keyframes(node, name);
+        found.or_else(|| looks.styles.own_keyframes(name))
     }
 
     /// Reports whether an element or pseudo-element has animations.
@@ -745,7 +867,10 @@ impl Web {
             let fields = [
                 (name, self.text(what)),
                 ("elapsedTime", (elapsed / 1000.0).into()),
-                ("pseudoElement", self.text(key.map_or("", pseudo_text))),
+                (
+                    "pseudoElement",
+                    self.text(&key.map_or(String::new(), |key| pseudo_text(node, key))),
+                ),
                 ("animation", object.into()),
             ];
             let interface = Interface::find(interface.as_bytes()).expect("it exists");
@@ -1039,6 +1164,10 @@ impl Web {
                 continue;
             }
             let document = scope.document();
+            if self.wants_step(document) {
+                self.want_frame();
+                return;
+            }
             let is_new = info(document).is_some_and(|info| {
                 info.motion.is_used.get()
                     && info.ready.get() != crate::document::Ready::Loading
@@ -1084,6 +1213,7 @@ impl Web {
         let mut open: Vec<NodeRef> = crate::document::root_element(document)
             .into_iter()
             .collect();
+        let has_parts = self.has_transitions(document, true);
         while let Some(node) = open.pop() {
             let has_any = !motion.list.borrow().is_empty();
             let own = if has_any {
@@ -1146,6 +1276,12 @@ impl Web {
                 }
                 after.insert(place, own);
             }
+            if has_parts && let Some(parts) = self.parts_of(node) {
+                for (part, name) in &parts.all {
+                    let place = (node, Some(PseudoKey::Transition(*part, *name)));
+                    self.sync_part(place, &before, &mut after, looks);
+                }
+            }
             let inner = drawn_children(self, node).into_iter().rev();
             open.extend(inner.filter(|node| node.kind() == Kind::Element));
         }
@@ -1173,12 +1309,44 @@ impl Web {
         *motion.before.borrow_mut() = after;
     }
 
+    /// Starts and stops what the styles of a pseudo-element of a view
+    /// transition ask for.
+    fn sync_part(
+        &self,
+        place: Place,
+        before: &FastMap<Place, Rc<Style>>,
+        after: &mut FastMap<Place, Rc<Style>>,
+        looks: &Rc<Looks>,
+    ) {
+        let (node, Some(key)) = place else { return };
+        let Some(info) = info(node.owner()) else {
+            return;
+        };
+        let calm = Live {
+            web: self,
+            document: node.owner(),
+            is_calm: true,
+        };
+        let Some(own) = looks.styles.calm_pseudo(node, key, &calm) else {
+            return;
+        };
+        if !is_generated(key, &own) {
+            return;
+        }
+        let mut changed = self.sync_animations(place, &own, looks, &info.motion);
+        changed |= self.sync_transitions(place, before, &own, looks);
+        if changed {
+            looks.styles.forget(node);
+        }
+        after.insert(place, own);
+    }
+
     /// Makes an animation that belongs to the styles of an element.
     fn new_owned(&self, place: Place, name: &str, origin: Origin, what: EffectData) -> Obj {
         let (node, key) = place;
         what.target.set(Some(node));
         what.pseudo.set(key);
-        *what.pseudo_text.borrow_mut() = key.map(|key| pseudo_text(key).to_owned());
+        *what.pseudo_text.borrow_mut() = key.map(|key| pseudo_text(node, key));
         let what = self.new_platform(Interface::named("KeyframeEffect"), what);
         let interface = Interface::find(name.as_bytes()).expect("it exists");
         let proto = self.proto_of_interface(interface);
@@ -1208,7 +1376,7 @@ impl Web {
         let mut wanted: Vec<(usize, Atom, Rc<Rule>)> = Vec::new();
         for (number, name) in names.layers().enumerate() {
             let name = name.first().and_then(name_of);
-            let rule = name.and_then(|name| looks.styles.keyframes(place.0, name));
+            let rule = name.and_then(|name| self.keyframes_for(place, name, looks));
             if let Some((name, rule)) = name.zip(rule) {
                 wanted.push((number, name, rule));
             }
@@ -1530,6 +1698,18 @@ impl Web {
             let place = (node, key);
             motion.before.borrow_mut().remove(&place);
             motion.styled.borrow_mut().remove(&place);
+        }
+        let is_other =
+            |place: &Place| place.0 != node || !matches!(place.1, Some(PseudoKey::Transition(..)));
+        if self.is_scope(node) {
+            motion
+                .before
+                .borrow_mut()
+                .retain(|place, _| is_other(place));
+            motion
+                .styled
+                .borrow_mut()
+                .retain(|place, _| is_other(place));
         }
         let list = List::from_vec(&self.heap, motion.list.borrow().clone());
         for object in list.iter() {

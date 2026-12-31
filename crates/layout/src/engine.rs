@@ -1040,6 +1040,12 @@ impl<'a> Engine<'a> {
         };
         let value = self.style(id).get(property);
         let own = &self.tree[id];
+        if own.is(flag::HELD)
+            && let Some(node) = own.node
+            && let Some((width, height)) = self.page.held_size(node)
+        {
+            return Len::px(if is_across { width } else { height });
+        }
         if own.is(flag::SKIPS)
             && let Some(node) = own.node
         {
@@ -1712,6 +1718,12 @@ impl<'a> Engine<'a> {
         let content = size.inline - frame.inline();
         let content = Logical::new(content.or_zero(), (size.block - frame.block()).or_zero());
         for child in &self.tree[id].children {
+            if self.tree[*child].is(flag::OUT) {
+                let at = Logical::new(frame.left(), frame.start());
+                let edges = Logical::new(Edge::Start, Edge::Start);
+                builder.add_out(*child, at, edges);
+                continue;
+            }
             let around = Logical::new(Some(content.inline), Some(content.block));
             let mut space = self.space_in(*child, axes, around);
             space.is_definite = true;

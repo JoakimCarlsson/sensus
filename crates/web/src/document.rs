@@ -155,6 +155,12 @@ pub struct DocumentInfo {
     pub snaps: RefCell<Vec<crate::snap::Snap>>,
     /// The view transitions in it that are not over, as `ViewTransition`s.
     pub transitions: RefCell<Vec<Obj>>,
+    /// Whether it was told that it is shown.
+    pub is_revealed: Cell<bool>,
+    /// What the document before it left for a view transition to it.
+    pub crossing: RefCell<Option<crate::transition::Crossing>>,
+    /// How it came to be shown.
+    pub arrival: RefCell<Option<crate::crossing::Arrival>>,
     /// What reads the streams of markup that go into it.
     pub flows: RefCell<Vec<Obj>>,
     /// Elements with `content-visibility: auto` or a remembered size.
@@ -216,6 +222,9 @@ unsafe impl Trace for DocumentInfo {
             .for_each(|snap| snap.trace(marker));
         self.changes.trace(marker);
         self.transitions.borrow().trace(marker);
+        if let Some(crossing) = &*self.crossing.borrow() {
+            crossing.trace(marker);
+        }
         self.flows.borrow().trace(marker);
         self.skipping.borrow().trace(marker);
         self.album.trace(marker);
@@ -342,6 +351,9 @@ impl Web {
             scroll_events: RefCell::default(),
             snaps: RefCell::default(),
             transitions: RefCell::default(),
+            is_revealed: Cell::new(false),
+            crossing: RefCell::default(),
+            arrival: RefCell::default(),
             flows: RefCell::default(),
             skipping: RefCell::default(),
             changes: crate::changes::Changes::default(),

@@ -1290,7 +1290,7 @@ fn computed_style(web: &Web, args: &[Value]) -> Result {
     let made = if name.starts_with(':') {
         let is_one = |key: &PseudoKey| match key {
             PseudoKey::Highlight(name) => name.is_some(),
-            _ => !name.contains('*'),
+            _ => true,
         };
         match PseudoKey::find(&name).filter(is_one) {
             Some(key) => StyleData::Computed(node, Some(key)),
@@ -2191,9 +2191,11 @@ pub const CLASSES: &[Class] = &[
                 web.kept(this, "types", || {
                     let value = descriptor(web, this, "types")?;
                     let text = web.string(value);
-                    let words = text.split_ascii_whitespace().filter(|word| *word != "none");
-                    let words: Vec<Value> = words.map(|word| web.text(word)).collect();
-                    Ok(web.new_array(&words))
+                    let words = css::descriptor::transition_types(&text).unwrap_or_default();
+                    let words: Vec<Value> = words.iter().map(|word| web.text(word)).collect();
+                    let list = web.new_array(&words);
+                    web.freeze(list);
+                    Ok(list)
                 })
             }),
         ],

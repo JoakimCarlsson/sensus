@@ -1120,3 +1120,73 @@ math|mtext,
 math|ms {
   display: math
 }
+
+::view-transition {
+  position: absolute;
+  inset: 0
+}
+
+::view-transition-group(*) {
+  position: absolute;
+  top: 0;
+  left: 0;
+  animation-duration: 0.25s;
+  animation-fill-mode: both
+}
+
+::view-transition-group-children(*) {
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  border-style: solid;
+  border-width: 0;
+  border-color: transparent
+}
+
+::view-transition-image-pair(*) {
+  position: absolute;
+  inset: 0
+}
+
+::view-transition-old(*),
+::view-transition-new(*) {
+  position: absolute;
+  inset-block-start: 0;
+  inline-size: 100%;
+  block-size: auto
+}
+
+::view-transition-group-children(*),
+::view-transition-image-pair(*),
+::view-transition-old(*),
+::view-transition-new(*) {
+  animation-duration: inherit;
+  animation-fill-mode: inherit;
+  animation-delay: inherit;
+  animation-timing-function: inherit;
+  animation-iteration-count: inherit;
+  animation-direction: inherit;
+  animation-play-state: inherit
+}
+
+@keyframes -ua-view-transition-fade-out {
+  to {
+    opacity: 0
+  }
+}
+
+@keyframes -ua-view-transition-fade-in {
+  from {
+    opacity: 0
+  }
+}
+
+@keyframes -ua-mix-blend-mode-plus-lighter {
+  from {
+    mix-blend-mode: plus-lighter
+  }
+
+  to {
+    mix-blend-mode: plus-lighter
+  }
+}

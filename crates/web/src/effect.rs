@@ -1042,24 +1042,46 @@ impl Web {
         ])
     }
 
-    /// Returns the keyframes as programs see them.
+    /// Returns the keyframes as programs see them. Those of styles have the
+    /// values things begin and end with if they do not say them.
     fn shown_keyframes(&self, own: &EffectData) -> Value {
         let list = self.new_array(&[]);
-        for keyframe in &*own.keyframes.borrow() {
-            let composite = keyframe
-                .composite
-                .map_or("auto", |composite| name_in(&COMPOSITES, composite));
+        let add = |place: Option<f64>, at: f64, easing: &str, way: &str, shown: &[_]| {
             let made = self.object_with(&[
-                ("offset", keyframe.offset.map_or(Value::NULL, Value::from)),
-                ("computedOffset", keyframe.place.into()),
-                ("easing", self.text(&keyframe.easing.text)),
-                ("composite", self.text(composite)),
+                ("offset", place.map_or(Value::NULL, Value::from)),
+                ("computedOffset", at.into()),
+                ("easing", self.text(easing)),
+                ("composite", self.text(way)),
             ]);
-            for (target, text) in &keyframe.shown {
+            for (target, text) in shown {
+                let target: &Target = target;
+                let text: &String = text;
                 let key = self.key_from(&shown_name(*target));
                 self.put(made, key, self.text(text), Attributes::ALL);
             }
             self.push(list, made.into());
+        };
+        let edge = |at: f64| {
+            let (easing, shown) = self.missing_values(own, at)?;
+            (!shown.is_empty()).then_some((easing, shown))
+        };
+        if let Some((easing, shown)) = edge(0.0) {
+            add(Some(0.0), 0.0, &easing, "replace", &shown);
+        }
+        for keyframe in &*own.keyframes.borrow() {
+            let composite = keyframe
+                .composite
+                .map_or("auto", |composite| name_in(&COMPOSITES, composite));
+            add(
+                keyframe.offset,
+                keyframe.place,
+                &keyframe.easing.text,
+                composite,
+                &keyframe.shown,
+            );
+        }
+        if let Some((easing, shown)) = edge(1.0) {
+            add(Some(1.0), 1.0, &easing, "replace", &shown);
         }
         list.into()
     }

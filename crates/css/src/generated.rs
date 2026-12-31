@@ -6,16 +6,16 @@ use crate::property::{Definition, Property};
 use crate::word::Word;
 
 /// The number of properties that are no shorthands.
-pub const LONGHANDS: usize = 458;
+pub const LONGHANDS: usize = 459;
 
 /// The number of groups of values that are stored together.
 pub const GROUPS: usize = 11;
 
 /// Where each group starts.
-pub static BOUNDS: [usize; 12] = [0, 32, 103, 124, 163, 180, 217, 229, 261, 301, 327, 458];
+pub static BOUNDS: [usize; 12] = [0, 32, 103, 124, 163, 180, 217, 229, 261, 301, 328, 459];
 
 /// The properties by number.
-pub static PROPERTIES: [Definition; 598] = [
+pub static PROPERTIES: [Definition; 599] = [
     Definition {
         name: "-webkit-locale",
         is_inherited: true,
@@ -2302,7 +2302,14 @@ pub static PROPERTIES: [Definition; 598] = [
         name: "view-transition-name",
         is_inherited: false,
         initial: "none",
-        syntax: "none | <custom-ident>",
+        syntax: "none | auto | match-element | <custom-ident>",
+        longhands: &[],
+    },
+    Definition {
+        name: "view-transition-scope",
+        is_inherited: false,
+        initial: "none",
+        syntax: "none | all",
         longhands: &[],
     },
     Definition {
@@ -3227,7 +3234,7 @@ pub static PROPERTIES: [Definition; 598] = [
         is_inherited: false,
         initial: "none",
         syntax: "none | <integer [1,∞]>",
-        longhands: &[Property(148), Property(41), Property(357)],
+        longhands: &[Property(148), Property(41), Property(358)],
     },
     Definition {
         name: "-webkit-text-stroke",
@@ -3553,49 +3560,49 @@ pub static PROPERTIES: [Definition; 598] = [
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<gap-rule-list> | <gap-auto-rule-list>",
-        longhands: &[Property(351), Property(349), Property(344)],
+        longhands: &[Property(352), Property(350), Property(345)],
     },
     Definition {
         name: "column-rule-inset",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<'column-rule-inset-cap'> [ / <'column-rule-inset-junction'> ]?",
-        longhands: &[Property(346), Property(345), Property(348), Property(347)],
+        longhands: &[Property(347), Property(346), Property(349), Property(348)],
     },
     Definition {
         name: "column-rule-inset-cap",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<inset-value> <inset-value>?",
-        longhands: &[Property(346), Property(345)],
+        longhands: &[Property(347), Property(346)],
     },
     Definition {
         name: "column-rule-inset-end",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<inset-value>",
-        longhands: &[Property(345), Property(347)],
+        longhands: &[Property(346), Property(348)],
     },
     Definition {
         name: "column-rule-inset-junction",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<inset-value> <inset-value>?",
-        longhands: &[Property(348), Property(347)],
+        longhands: &[Property(349), Property(348)],
     },
     Definition {
         name: "column-rule-inset-start",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<inset-value>",
-        longhands: &[Property(346), Property(348)],
+        longhands: &[Property(347), Property(349)],
     },
     Definition {
         name: "columns",
         is_inherited: false,
         initial: "auto",
         syntax: "[ <'column-width'> || <'column-count'> ] [ / <'column-height'> ]?",
-        longhands: &[Property(353), Property(340), Property(342), Property(354)],
+        longhands: &[Property(354), Property(341), Property(343), Property(355)],
     },
     Definition {
         name: "contain-intrinsic-size",
@@ -3617,10 +3624,10 @@ pub static PROPERTIES: [Definition; 598] = [
         initial: "0",
         syntax: "<'corner-shape'> || <'border-radius'>",
         longhands: &[
-            Property(364),
             Property(365),
+            Property(366),
+            Property(360),
             Property(359),
-            Property(358),
             Property(213),
             Property(214),
             Property(188),
@@ -3632,175 +3639,175 @@ pub static PROPERTIES: [Definition; 598] = [
         is_inherited: false,
         initial: "0",
         syntax: "<'corner-top-shape'> || <'border-top-radius'>",
-        longhands: &[Property(361), Property(360), Property(192), Property(191)],
+        longhands: &[Property(362), Property(361), Property(192), Property(191)],
     },
     Definition {
         name: "corner-block-end-shape",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<'corner-top-left-shape'>{1,2}",
-        longhands: &[Property(361), Property(360)],
+        longhands: &[Property(362), Property(361)],
     },
     Definition {
         name: "corner-block-start",
         is_inherited: false,
         initial: "0",
         syntax: "<'corner-top-shape'> || <'border-top-radius'>",
-        longhands: &[Property(363), Property(362), Property(211), Property(210)],
+        longhands: &[Property(364), Property(363), Property(211), Property(210)],
     },
     Definition {
         name: "corner-block-start-shape",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<'corner-top-left-shape'>{1,2}",
-        longhands: &[Property(363), Property(362)],
+        longhands: &[Property(364), Property(363)],
     },
     Definition {
         name: "corner-bottom",
         is_inherited: false,
         initial: "0",
         syntax: "<'corner-top-shape'> || <'border-top-radius'>",
-        longhands: &[Property(358), Property(359), Property(187), Property(188)],
+        longhands: &[Property(359), Property(360), Property(187), Property(188)],
     },
     Definition {
         name: "corner-bottom-left",
         is_inherited: false,
         initial: "0",
         syntax: "<'corner-top-left-shape'> || <'border-top-left-radius'>",
-        longhands: &[Property(358), Property(187)],
+        longhands: &[Property(359), Property(187)],
     },
     Definition {
         name: "corner-bottom-right",
         is_inherited: false,
         initial: "0",
         syntax: "<'corner-top-left-shape'> || <'border-top-left-radius'>",
-        longhands: &[Property(359), Property(188)],
+        longhands: &[Property(360), Property(188)],
     },
     Definition {
         name: "corner-bottom-shape",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<'corner-top-left-shape'>{1,2}",
-        longhands: &[Property(358), Property(359)],
+        longhands: &[Property(359), Property(360)],
     },
     Definition {
         name: "corner-end-end",
         is_inherited: false,
         initial: "0",
         syntax: "<'corner-top-left-shape'> || <'border-top-left-radius'>",
-        longhands: &[Property(360), Property(191)],
+        longhands: &[Property(361), Property(191)],
     },
     Definition {
         name: "corner-end-start",
         is_inherited: false,
         initial: "0",
         syntax: "<'corner-top-left-shape'> || <'border-top-left-radius'>",
-        longhands: &[Property(361), Property(192)],
+        longhands: &[Property(362), Property(192)],
     },
     Definition {
         name: "corner-inline-end",
         is_inherited: false,
         initial: "0",
         syntax: "<'corner-top-shape'> || <'border-top-radius'>",
-        longhands: &[Property(362), Property(360), Property(210), Property(191)],
+        longhands: &[Property(363), Property(361), Property(210), Property(191)],
     },
     Definition {
         name: "corner-inline-end-shape",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<'corner-top-left-shape'>{1,2}",
-        longhands: &[Property(362), Property(360)],
+        longhands: &[Property(363), Property(361)],
     },
     Definition {
         name: "corner-inline-start",
         is_inherited: false,
         initial: "0",
         syntax: "<'corner-top-shape'> || <'border-top-radius'>",
-        longhands: &[Property(363), Property(361), Property(211), Property(192)],
+        longhands: &[Property(364), Property(362), Property(211), Property(192)],
     },
     Definition {
         name: "corner-inline-start-shape",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<'corner-top-left-shape'>{1,2}",
-        longhands: &[Property(363), Property(361)],
+        longhands: &[Property(364), Property(362)],
     },
     Definition {
         name: "corner-left",
         is_inherited: false,
         initial: "0",
         syntax: "<'corner-top-shape'> || <'border-top-radius'>",
-        longhands: &[Property(364), Property(358), Property(213), Property(187)],
+        longhands: &[Property(365), Property(359), Property(213), Property(187)],
     },
     Definition {
         name: "corner-left-shape",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<'corner-top-left-shape'>{1,2}",
-        longhands: &[Property(364), Property(358)],
+        longhands: &[Property(365), Property(359)],
     },
     Definition {
         name: "corner-right",
         is_inherited: false,
         initial: "0",
         syntax: "<'corner-top-shape'> || <'border-top-radius'>",
-        longhands: &[Property(365), Property(359), Property(214), Property(188)],
+        longhands: &[Property(366), Property(360), Property(214), Property(188)],
     },
     Definition {
         name: "corner-right-shape",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<'corner-top-left-shape'>{1,2}",
-        longhands: &[Property(365), Property(359)],
+        longhands: &[Property(366), Property(360)],
     },
     Definition {
         name: "corner-shape",
         is_inherited: false,
         initial: "round",
         syntax: "<'corner-top-left-shape'>{1,4}",
-        longhands: &[Property(364), Property(365), Property(359), Property(358)],
+        longhands: &[Property(365), Property(366), Property(360), Property(359)],
     },
     Definition {
         name: "corner-start-end",
         is_inherited: false,
         initial: "0",
         syntax: "<'corner-top-left-shape'> || <'border-top-left-radius'>",
-        longhands: &[Property(362), Property(210)],
+        longhands: &[Property(363), Property(210)],
     },
     Definition {
         name: "corner-start-start",
         is_inherited: false,
         initial: "0",
         syntax: "<'corner-top-left-shape'> || <'border-top-left-radius'>",
-        longhands: &[Property(363), Property(211)],
+        longhands: &[Property(364), Property(211)],
     },
     Definition {
         name: "corner-top",
         is_inherited: false,
         initial: "0",
         syntax: "<'corner-top-shape'> || <'border-top-radius'>",
-        longhands: &[Property(364), Property(365), Property(213), Property(214)],
+        longhands: &[Property(365), Property(366), Property(213), Property(214)],
     },
     Definition {
         name: "corner-top-left",
         is_inherited: false,
         initial: "0",
         syntax: "<'corner-top-left-shape'> || <'border-top-left-radius'>",
-        longhands: &[Property(364), Property(213)],
+        longhands: &[Property(365), Property(213)],
     },
     Definition {
         name: "corner-top-right",
         is_inherited: false,
         initial: "0",
         syntax: "<'corner-top-left-shape'> || <'border-top-left-radius'>",
-        longhands: &[Property(365), Property(214)],
+        longhands: &[Property(366), Property(214)],
     },
     Definition {
         name: "corner-top-shape",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<'corner-top-left-shape'>{1,2}",
-        longhands: &[Property(364), Property(365)],
+        longhands: &[Property(365), Property(366)],
     },
     Definition {
         name: "flex",
@@ -3940,7 +3947,7 @@ pub static PROPERTIES: [Definition; 598] = [
         is_inherited: false,
         initial: "none",
         syntax: "none | [ <integer [1,∞]> || auto || [ no-ellipsis | ellipsis | <string> ] ] -webkit-legacy?",
-        longhands: &[Property(148), Property(41), Property(357)],
+        longhands: &[Property(148), Property(41), Property(358)],
     },
     Definition {
         name: "list-style",
@@ -4025,7 +4032,7 @@ pub static PROPERTIES: [Definition; 598] = [
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<'outline-width'> || <'outline-style'> || <'outline-color'>",
-        longhands: &[Property(379), Property(381), Property(382)],
+        longhands: &[Property(380), Property(382), Property(383)],
     },
     Definition {
         name: "overflow",
@@ -4039,7 +4046,7 @@ pub static PROPERTIES: [Definition; 598] = [
         is_inherited: false,
         initial: "auto",
         syntax: "[ auto | contain | none | chain ]{1,2}",
-        longhands: &[Property(390), Property(391)],
+        longhands: &[Property(391), Property(392)],
     },
     Definition {
         name: "padding",
@@ -4067,21 +4074,21 @@ pub static PROPERTIES: [Definition; 598] = [
         is_inherited: false,
         initial: "auto",
         syntax: "auto | always | avoid | left | right",
-        longhands: &[Property(336)],
+        longhands: &[Property(337)],
     },
     Definition {
         name: "page-break-before",
         is_inherited: false,
         initial: "auto",
         syntax: "auto | always | avoid | left | right",
-        longhands: &[Property(337)],
+        longhands: &[Property(338)],
     },
     Definition {
         name: "page-break-inside",
         is_inherited: false,
         initial: "auto",
         syntax: "auto | avoid",
-        longhands: &[Property(338)],
+        longhands: &[Property(339)],
     },
     Definition {
         name: "place-content",
@@ -4109,49 +4116,49 @@ pub static PROPERTIES: [Definition; 598] = [
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<'position-try-order'>? <'position-try-fallbacks'>",
-        longhands: &[Property(396), Property(395)],
+        longhands: &[Property(397), Property(396)],
     },
     Definition {
         name: "row-rule",
         is_inherited: false,
         initial: "",
         syntax: "<line-width> || <line-style> || <color>",
-        longhands: &[Property(408), Property(406), Property(401)],
+        longhands: &[Property(409), Property(407), Property(402)],
     },
     Definition {
         name: "row-rule-inset",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<'column-rule-inset-cap'> [ / <'column-rule-inset-junction'> ]?",
-        longhands: &[Property(403), Property(402), Property(405), Property(404)],
+        longhands: &[Property(404), Property(403), Property(406), Property(405)],
     },
     Definition {
         name: "row-rule-inset-cap",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<inset-value> <inset-value>?",
-        longhands: &[Property(403), Property(402)],
+        longhands: &[Property(404), Property(403)],
     },
     Definition {
         name: "row-rule-inset-end",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<inset-value>",
-        longhands: &[Property(402), Property(404)],
+        longhands: &[Property(403), Property(405)],
     },
     Definition {
         name: "row-rule-inset-junction",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<inset-value> <inset-value>?",
-        longhands: &[Property(405), Property(404)],
+        longhands: &[Property(406), Property(405)],
     },
     Definition {
         name: "row-rule-inset-start",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<inset-value>",
-        longhands: &[Property(403), Property(405)],
+        longhands: &[Property(404), Property(406)],
     },
     Definition {
         name: "rule",
@@ -4159,12 +4166,12 @@ pub static PROPERTIES: [Definition; 598] = [
         initial: "",
         syntax: "<line-width> || <line-style> || <color>",
         longhands: &[
-            Property(351),
-            Property(349),
-            Property(344),
-            Property(408),
-            Property(406),
-            Property(401),
+            Property(352),
+            Property(350),
+            Property(345),
+            Property(409),
+            Property(407),
+            Property(402),
         ],
     },
     Definition {
@@ -4172,14 +4179,14 @@ pub static PROPERTIES: [Definition; 598] = [
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<'column-rule-break'>",
-        longhands: &[Property(343), Property(400)],
+        longhands: &[Property(344), Property(401)],
     },
     Definition {
         name: "rule-color",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<'column-rule-color'>",
-        longhands: &[Property(344), Property(401)],
+        longhands: &[Property(345), Property(402)],
     },
     Definition {
         name: "rule-inset",
@@ -4187,14 +4194,14 @@ pub static PROPERTIES: [Definition; 598] = [
         initial: "see individual properties",
         syntax: "<'column-rule-inset'>",
         longhands: &[
-            Property(346),
-            Property(345),
-            Property(348),
             Property(347),
-            Property(403),
-            Property(402),
-            Property(405),
+            Property(346),
+            Property(349),
+            Property(348),
             Property(404),
+            Property(403),
+            Property(406),
+            Property(405),
         ],
     },
     Definition {
@@ -4202,91 +4209,91 @@ pub static PROPERTIES: [Definition; 598] = [
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<'column-rule-inset-cap'>",
-        longhands: &[Property(346), Property(345), Property(403), Property(402)],
+        longhands: &[Property(347), Property(346), Property(404), Property(403)],
     },
     Definition {
         name: "rule-inset-end",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<'column-rule-inset-end'>",
-        longhands: &[Property(345), Property(347), Property(402), Property(404)],
+        longhands: &[Property(346), Property(348), Property(403), Property(405)],
     },
     Definition {
         name: "rule-inset-junction",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<'column-rule-inset-junction'>",
-        longhands: &[Property(348), Property(347), Property(405), Property(404)],
+        longhands: &[Property(349), Property(348), Property(406), Property(405)],
     },
     Definition {
         name: "rule-inset-start",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<'column-rule-inset-start'>",
-        longhands: &[Property(346), Property(348), Property(403), Property(405)],
+        longhands: &[Property(347), Property(349), Property(404), Property(406)],
     },
     Definition {
         name: "rule-style",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<'column-rule-style'>",
-        longhands: &[Property(349), Property(406)],
+        longhands: &[Property(350), Property(407)],
     },
     Definition {
         name: "rule-visibility-items",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<'column-rule-visibility-items'>",
-        longhands: &[Property(350), Property(407)],
+        longhands: &[Property(351), Property(408)],
     },
     Definition {
         name: "rule-width",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<'column-rule-width'>",
-        longhands: &[Property(351), Property(408)],
+        longhands: &[Property(352), Property(409)],
     },
     Definition {
         name: "scroll-margin",
         is_inherited: false,
         initial: "0",
         syntax: "<length>{1,4}",
-        longhands: &[Property(421), Property(420), Property(416), Property(419)],
+        longhands: &[Property(422), Property(421), Property(417), Property(420)],
     },
     Definition {
         name: "scroll-margin-block",
         is_inherited: false,
         initial: "0",
         syntax: "<length>{1,2}",
-        longhands: &[Property(415), Property(414)],
+        longhands: &[Property(416), Property(415)],
     },
     Definition {
         name: "scroll-margin-inline",
         is_inherited: false,
         initial: "0",
         syntax: "<length>{1,2}",
-        longhands: &[Property(418), Property(417)],
+        longhands: &[Property(419), Property(418)],
     },
     Definition {
         name: "scroll-padding",
         is_inherited: false,
         initial: "auto",
         syntax: "[ auto | <length-percentage [0,∞]> ]{1,4}",
-        longhands: &[Property(430), Property(429), Property(425), Property(428)],
+        longhands: &[Property(431), Property(430), Property(426), Property(429)],
     },
     Definition {
         name: "scroll-padding-block",
         is_inherited: false,
         initial: "auto",
         syntax: "[ auto | <length-percentage [0,∞]> ]{1,2}",
-        longhands: &[Property(424), Property(423)],
+        longhands: &[Property(425), Property(424)],
     },
     Definition {
         name: "scroll-padding-inline",
         is_inherited: false,
         initial: "auto",
         syntax: "[ auto | <length-percentage [0,∞]> ]{1,2}",
-        longhands: &[Property(427), Property(426)],
+        longhands: &[Property(428), Property(427)],
     },
     Definition {
         name: "scroll-timeline",
@@ -4300,14 +4307,14 @@ pub static PROPERTIES: [Definition; 598] = [
         is_inherited: false,
         initial: "normal",
         syntax: "normal | <'text-box-trim'> || <'text-box-edge'>",
-        longhands: &[Property(444), Property(79)],
+        longhands: &[Property(445), Property(79)],
     },
     Definition {
         name: "text-decoration",
         is_inherited: false,
         initial: "see individual properties",
         syntax: "<'text-decoration-line'> || <'text-decoration-thickness'> || <'text-decoration-style'> || <'text-decoration-color'>",
-        longhands: &[Property(447), Property(449), Property(448), Property(445)],
+        longhands: &[Property(448), Property(450), Property(449), Property(446)],
     },
     Definition {
         name: "text-emphasis",
@@ -4354,11 +4361,11 @@ pub static PROPERTIES: [Definition; 598] = [
 
 /// Other names of properties.
 pub static ALIASES: [(&str, Property); 65] = [
-    ("-webkit-user-select", Property(453)),
+    ("-webkit-user-select", Property(454)),
     ("-webkit-align-content", Property(236)),
     ("-webkit-align-items", Property(237)),
     ("-webkit-align-self", Property(238)),
-    ("-webkit-animation", Property(461)),
+    ("-webkit-animation", Property(462)),
     ("-webkit-animation-delay", Property(302)),
     ("-webkit-animation-direction", Property(303)),
     ("-webkit-animation-duration", Property(304)),
@@ -4367,29 +4374,29 @@ pub static ALIASES: [(&str, Property); 65] = [
     ("-webkit-animation-name", Property(307)),
     ("-webkit-animation-play-state", Property(308)),
     ("-webkit-animation-timing-function", Property(312)),
-    ("-webkit-appearance", Property(332)),
+    ("-webkit-appearance", Property(333)),
     ("-webkit-backface-visibility", Property(262)),
     ("-webkit-background-clip", Property(219)),
     ("-webkit-background-origin", Property(222)),
     ("-webkit-background-size", Property(228)),
     ("-webkit-border-bottom-left-radius", Property(187)),
     ("-webkit-border-bottom-right-radius", Property(188)),
-    ("-webkit-border-radius", Property(488)),
+    ("-webkit-border-radius", Property(489)),
     ("-webkit-border-top-left-radius", Property(213)),
     ("-webkit-border-top-right-radius", Property(214)),
-    ("-webkit-box-shadow", Property(335)),
+    ("-webkit-box-shadow", Property(336)),
     ("-webkit-box-sizing", Property(127)),
     ("-webkit-filter", Property(265)),
-    ("-webkit-flex", Property(531)),
+    ("-webkit-flex", Property(532)),
     ("-webkit-flex-basis", Property(240)),
     ("-webkit-flex-direction", Property(241)),
-    ("-webkit-flex-flow", Property(532)),
+    ("-webkit-flex-flow", Property(533)),
     ("-webkit-flex-grow", Property(242)),
     ("-webkit-flex-shrink", Property(244)),
     ("-webkit-flex-wrap", Property(245)),
     ("-webkit-justify-content", Property(256)),
-    ("-webkit-mask", Property(551)),
-    ("-webkit-mask-box-image", Property(552)),
+    ("-webkit-mask", Property(552)),
+    ("-webkit-mask-box-image", Property(553)),
     ("-webkit-mask-box-image-outset", Property(268)),
     ("-webkit-mask-box-image-repeat", Property(269)),
     ("-webkit-mask-box-image-slice", Property(270)),
@@ -4409,14 +4416,14 @@ pub static ALIASES: [(&str, Property); 65] = [
     ("-webkit-transform", Property(295)),
     ("-webkit-transform-origin", Property(297)),
     ("-webkit-transform-style", Property(298)),
-    ("-webkit-transition", Property(595)),
+    ("-webkit-transition", Property(596)),
     ("-webkit-transition-delay", Property(317)),
     ("-webkit-transition-duration", Property(318)),
     ("-webkit-transition-property", Property(319)),
     ("-webkit-transition-timing-function", Property(320)),
     ("font-stretch", Property(26)),
     ("grid-column-gap", Property(239)),
-    ("grid-gap", Property(536)),
+    ("grid-gap", Property(537)),
     ("grid-row-gap", Property(260)),
     ("word-wrap", Property(65)),
 ];
@@ -4604,84 +4611,84 @@ pub static LOGICAL: [(Property, u8, [Property; 4]); 52] = [
         [Property(213), Property(214), Property(188), Property(187)],
     ),
     (
-        Property(360),
-        9,
-        [Property(364), Property(365), Property(359), Property(358)],
-    ),
-    (
         Property(361),
-        8,
-        [Property(364), Property(365), Property(359), Property(358)],
+        9,
+        [Property(365), Property(366), Property(360), Property(359)],
     ),
     (
         Property(362),
-        7,
-        [Property(364), Property(365), Property(359), Property(358)],
+        8,
+        [Property(365), Property(366), Property(360), Property(359)],
     ),
     (
         Property(363),
-        6,
-        [Property(364), Property(365), Property(359), Property(358)],
+        7,
+        [Property(365), Property(366), Property(360), Property(359)],
     ),
     (
-        Property(384),
+        Property(364),
+        6,
+        [Property(365), Property(366), Property(360), Property(359)],
+    ),
+    (
+        Property(385),
         4,
         [Property(155), Property(156), Property(155), Property(156)],
     ),
     (
-        Property(386),
+        Property(387),
         5,
         [Property(155), Property(156), Property(155), Property(156)],
-    ),
-    (
-        Property(388),
-        4,
-        [Property(390), Property(391), Property(390), Property(391)],
     ),
     (
         Property(389),
-        5,
-        [Property(390), Property(391), Property(390), Property(391)],
+        4,
+        [Property(391), Property(392), Property(391), Property(392)],
     ),
     (
-        Property(414),
-        1,
-        [Property(421), Property(420), Property(416), Property(419)],
+        Property(390),
+        5,
+        [Property(391), Property(392), Property(391), Property(392)],
     ),
     (
         Property(415),
-        0,
-        [Property(421), Property(420), Property(416), Property(419)],
+        1,
+        [Property(422), Property(421), Property(417), Property(420)],
     ),
     (
-        Property(417),
-        3,
-        [Property(421), Property(420), Property(416), Property(419)],
+        Property(416),
+        0,
+        [Property(422), Property(421), Property(417), Property(420)],
     ),
     (
         Property(418),
-        2,
-        [Property(421), Property(420), Property(416), Property(419)],
+        3,
+        [Property(422), Property(421), Property(417), Property(420)],
     ),
     (
-        Property(423),
-        1,
-        [Property(430), Property(429), Property(425), Property(428)],
+        Property(419),
+        2,
+        [Property(422), Property(421), Property(417), Property(420)],
     ),
     (
         Property(424),
-        0,
-        [Property(430), Property(429), Property(425), Property(428)],
+        1,
+        [Property(431), Property(430), Property(426), Property(429)],
     ),
     (
-        Property(426),
-        3,
-        [Property(430), Property(429), Property(425), Property(428)],
+        Property(425),
+        0,
+        [Property(431), Property(430), Property(426), Property(429)],
     ),
     (
         Property(427),
+        3,
+        [Property(431), Property(430), Property(426), Property(429)],
+    ),
+    (
+        Property(428),
         2,
-        [Property(430), Property(429), Property(425), Property(428)],
+        [Property(431), Property(430), Property(426), Property(429)],
     ),
 ];
 
@@ -5305,7 +5312,7 @@ pub static TYPES: [(&str, &str); 234] = [
 ];
 
 /// The words by number.
-pub static WORDS: [&str; 787] = [
+pub static WORDS: [&str; 788] = [
     "-infinity",
     "-internal-center",
     "-webkit-body",
@@ -5680,6 +5687,7 @@ pub static WORDS: [&str; 787] = [
     "manual",
     "margin-box",
     "markers",
+    "match-element",
     "match-parent",
     "match-source",
     "math",
@@ -6423,277 +6431,278 @@ impl Property {
     pub const VIEW_TRANSITION_CLASS: Property = Property(324);
     pub const VIEW_TRANSITION_GROUP: Property = Property(325);
     pub const VIEW_TRANSITION_NAME: Property = Property(326);
-    pub const WEBKIT_USER_DRAG: Property = Property(327);
-    pub const ALIGNMENT_BASELINE: Property = Property(328);
-    pub const ANCHOR_NAME: Property = Property(329);
-    pub const ANCHOR_SCOPE: Property = Property(330);
-    pub const APP_REGION: Property = Property(331);
-    pub const APPEARANCE: Property = Property(332);
-    pub const BASELINE_SHIFT: Property = Property(333);
-    pub const BOX_DECORATION_BREAK: Property = Property(334);
-    pub const BOX_SHADOW: Property = Property(335);
-    pub const BREAK_AFTER: Property = Property(336);
-    pub const BREAK_BEFORE: Property = Property(337);
-    pub const BREAK_INSIDE: Property = Property(338);
-    pub const BUFFERED_RENDERING: Property = Property(339);
-    pub const COLUMN_COUNT: Property = Property(340);
-    pub const COLUMN_FILL: Property = Property(341);
-    pub const COLUMN_HEIGHT: Property = Property(342);
-    pub const COLUMN_RULE_BREAK: Property = Property(343);
-    pub const COLUMN_RULE_COLOR: Property = Property(344);
-    pub const COLUMN_RULE_INSET_CAP_END: Property = Property(345);
-    pub const COLUMN_RULE_INSET_CAP_START: Property = Property(346);
-    pub const COLUMN_RULE_INSET_JUNCTION_END: Property = Property(347);
-    pub const COLUMN_RULE_INSET_JUNCTION_START: Property = Property(348);
-    pub const COLUMN_RULE_STYLE: Property = Property(349);
-    pub const COLUMN_RULE_VISIBILITY_ITEMS: Property = Property(350);
-    pub const COLUMN_RULE_WIDTH: Property = Property(351);
-    pub const COLUMN_SPAN: Property = Property(352);
-    pub const COLUMN_WIDTH: Property = Property(353);
-    pub const COLUMN_WRAP: Property = Property(354);
-    pub const CONTENT: Property = Property(355);
-    pub const CONTENT_VISIBILITY: Property = Property(356);
-    pub const CONTINUE: Property = Property(357);
-    pub const CORNER_BOTTOM_LEFT_SHAPE: Property = Property(358);
-    pub const CORNER_BOTTOM_RIGHT_SHAPE: Property = Property(359);
-    pub const CORNER_END_END_SHAPE: Property = Property(360);
-    pub const CORNER_END_START_SHAPE: Property = Property(361);
-    pub const CORNER_START_END_SHAPE: Property = Property(362);
-    pub const CORNER_START_START_SHAPE: Property = Property(363);
-    pub const CORNER_TOP_LEFT_SHAPE: Property = Property(364);
-    pub const CORNER_TOP_RIGHT_SHAPE: Property = Property(365);
-    pub const COUNTER_INCREMENT: Property = Property(366);
-    pub const COUNTER_RESET: Property = Property(367);
-    pub const COUNTER_SET: Property = Property(368);
-    pub const CX: Property = Property(369);
-    pub const CY: Property = Property(370);
-    pub const D: Property = Property(371);
-    pub const FIELD_SIZING: Property = Property(372);
-    pub const FIT_TOLERANCE: Property = Property(373);
-    pub const FLOOD_COLOR: Property = Property(374);
-    pub const FLOOD_OPACITY: Property = Property(375);
-    pub const FRAME_SIZING: Property = Property(376);
-    pub const INITIAL_LETTER: Property = Property(377);
-    pub const LIGHTING_COLOR: Property = Property(378);
-    pub const OUTLINE_COLOR: Property = Property(379);
-    pub const OUTLINE_OFFSET: Property = Property(380);
-    pub const OUTLINE_STYLE: Property = Property(381);
-    pub const OUTLINE_WIDTH: Property = Property(382);
-    pub const OVERFLOW_ANCHOR: Property = Property(383);
-    pub const OVERFLOW_BLOCK: Property = Property(384);
-    pub const OVERFLOW_CLIP_MARGIN: Property = Property(385);
-    pub const OVERFLOW_INLINE: Property = Property(386);
-    pub const OVERLAY: Property = Property(387);
-    pub const OVERSCROLL_BEHAVIOR_BLOCK: Property = Property(388);
-    pub const OVERSCROLL_BEHAVIOR_INLINE: Property = Property(389);
-    pub const OVERSCROLL_BEHAVIOR_X: Property = Property(390);
-    pub const OVERSCROLL_BEHAVIOR_Y: Property = Property(391);
-    pub const PAGE: Property = Property(392);
-    pub const POSITION_ANCHOR: Property = Property(393);
-    pub const POSITION_AREA: Property = Property(394);
-    pub const POSITION_TRY_FALLBACKS: Property = Property(395);
-    pub const POSITION_TRY_ORDER: Property = Property(396);
-    pub const POSITION_VISIBILITY: Property = Property(397);
-    pub const R: Property = Property(398);
-    pub const RESIZE: Property = Property(399);
-    pub const ROW_RULE_BREAK: Property = Property(400);
-    pub const ROW_RULE_COLOR: Property = Property(401);
-    pub const ROW_RULE_INSET_CAP_END: Property = Property(402);
-    pub const ROW_RULE_INSET_CAP_START: Property = Property(403);
-    pub const ROW_RULE_INSET_JUNCTION_END: Property = Property(404);
-    pub const ROW_RULE_INSET_JUNCTION_START: Property = Property(405);
-    pub const ROW_RULE_STYLE: Property = Property(406);
-    pub const ROW_RULE_VISIBILITY_ITEMS: Property = Property(407);
-    pub const ROW_RULE_WIDTH: Property = Property(408);
-    pub const RULE_OVERLAP: Property = Property(409);
-    pub const RX: Property = Property(410);
-    pub const RY: Property = Property(411);
-    pub const SCROLL_AXIS_LOCK: Property = Property(412);
-    pub const SCROLL_BEHAVIOR: Property = Property(413);
-    pub const SCROLL_MARGIN_BLOCK_END: Property = Property(414);
-    pub const SCROLL_MARGIN_BLOCK_START: Property = Property(415);
-    pub const SCROLL_MARGIN_BOTTOM: Property = Property(416);
-    pub const SCROLL_MARGIN_INLINE_END: Property = Property(417);
-    pub const SCROLL_MARGIN_INLINE_START: Property = Property(418);
-    pub const SCROLL_MARGIN_LEFT: Property = Property(419);
-    pub const SCROLL_MARGIN_RIGHT: Property = Property(420);
-    pub const SCROLL_MARGIN_TOP: Property = Property(421);
-    pub const SCROLL_MARKER_GROUP: Property = Property(422);
-    pub const SCROLL_PADDING_BLOCK_END: Property = Property(423);
-    pub const SCROLL_PADDING_BLOCK_START: Property = Property(424);
-    pub const SCROLL_PADDING_BOTTOM: Property = Property(425);
-    pub const SCROLL_PADDING_INLINE_END: Property = Property(426);
-    pub const SCROLL_PADDING_INLINE_START: Property = Property(427);
-    pub const SCROLL_PADDING_LEFT: Property = Property(428);
-    pub const SCROLL_PADDING_RIGHT: Property = Property(429);
-    pub const SCROLL_PADDING_TOP: Property = Property(430);
-    pub const SCROLL_SNAP_ALIGN: Property = Property(431);
-    pub const SCROLL_SNAP_STOP: Property = Property(432);
-    pub const SCROLL_SNAP_TYPE: Property = Property(433);
-    pub const SCROLL_TARGET_GROUP: Property = Property(434);
-    pub const SCROLLBAR_GUTTER: Property = Property(435);
-    pub const SCROLLBAR_WIDTH: Property = Property(436);
-    pub const SHAPE_IMAGE_THRESHOLD: Property = Property(437);
-    pub const SHAPE_MARGIN: Property = Property(438);
-    pub const SHAPE_OUTSIDE: Property = Property(439);
-    pub const SIZE: Property = Property(440);
-    pub const STOP_COLOR: Property = Property(441);
-    pub const STOP_OPACITY: Property = Property(442);
-    pub const TABLE_LAYOUT: Property = Property(443);
-    pub const TEXT_BOX_TRIM: Property = Property(444);
-    pub const TEXT_DECORATION_COLOR: Property = Property(445);
-    pub const TEXT_DECORATION_INSET: Property = Property(446);
-    pub const TEXT_DECORATION_LINE: Property = Property(447);
-    pub const TEXT_DECORATION_STYLE: Property = Property(448);
-    pub const TEXT_DECORATION_THICKNESS: Property = Property(449);
-    pub const TEXT_OVERFLOW: Property = Property(450);
-    pub const TOUCH_ACTION: Property = Property(451);
-    pub const UNICODE_BIDI: Property = Property(452);
-    pub const USER_SELECT: Property = Property(453);
-    pub const VECTOR_EFFECT: Property = Property(454);
-    pub const X: Property = Property(455);
-    pub const Y: Property = Property(456);
-    pub const ZOOM: Property = Property(457);
-    pub const WEBKIT_LINE_CLAMP: Property = Property(458);
-    pub const WEBKIT_TEXT_STROKE: Property = Property(459);
-    pub const ALL: Property = Property(460);
-    pub const ANIMATION: Property = Property(461);
-    pub const ANIMATION_RANGE: Property = Property(462);
-    pub const BACKGROUND: Property = Property(463);
-    pub const BACKGROUND_POSITION: Property = Property(464);
-    pub const BORDER: Property = Property(465);
-    pub const BORDER_BLOCK: Property = Property(466);
-    pub const BORDER_BLOCK_COLOR: Property = Property(467);
-    pub const BORDER_BLOCK_END: Property = Property(468);
-    pub const BORDER_BLOCK_END_RADIUS: Property = Property(469);
-    pub const BORDER_BLOCK_START: Property = Property(470);
-    pub const BORDER_BLOCK_START_RADIUS: Property = Property(471);
-    pub const BORDER_BLOCK_STYLE: Property = Property(472);
-    pub const BORDER_BLOCK_WIDTH: Property = Property(473);
-    pub const BORDER_BOTTOM: Property = Property(474);
-    pub const BORDER_BOTTOM_RADIUS: Property = Property(475);
-    pub const BORDER_COLOR: Property = Property(476);
-    pub const BORDER_IMAGE: Property = Property(477);
-    pub const BORDER_INLINE: Property = Property(478);
-    pub const BORDER_INLINE_COLOR: Property = Property(479);
-    pub const BORDER_INLINE_END: Property = Property(480);
-    pub const BORDER_INLINE_END_RADIUS: Property = Property(481);
-    pub const BORDER_INLINE_START: Property = Property(482);
-    pub const BORDER_INLINE_START_RADIUS: Property = Property(483);
-    pub const BORDER_INLINE_STYLE: Property = Property(484);
-    pub const BORDER_INLINE_WIDTH: Property = Property(485);
-    pub const BORDER_LEFT: Property = Property(486);
-    pub const BORDER_LEFT_RADIUS: Property = Property(487);
-    pub const BORDER_RADIUS: Property = Property(488);
-    pub const BORDER_RIGHT: Property = Property(489);
-    pub const BORDER_RIGHT_RADIUS: Property = Property(490);
-    pub const BORDER_STYLE: Property = Property(491);
-    pub const BORDER_TOP: Property = Property(492);
-    pub const BORDER_TOP_RADIUS: Property = Property(493);
-    pub const BORDER_WIDTH: Property = Property(494);
-    pub const COLOR_ADJUST: Property = Property(495);
-    pub const COLUMN_RULE: Property = Property(496);
-    pub const COLUMN_RULE_INSET: Property = Property(497);
-    pub const COLUMN_RULE_INSET_CAP: Property = Property(498);
-    pub const COLUMN_RULE_INSET_END: Property = Property(499);
-    pub const COLUMN_RULE_INSET_JUNCTION: Property = Property(500);
-    pub const COLUMN_RULE_INSET_START: Property = Property(501);
-    pub const COLUMNS: Property = Property(502);
-    pub const CONTAIN_INTRINSIC_SIZE: Property = Property(503);
-    pub const CONTAINER: Property = Property(504);
-    pub const CORNER: Property = Property(505);
-    pub const CORNER_BLOCK_END: Property = Property(506);
-    pub const CORNER_BLOCK_END_SHAPE: Property = Property(507);
-    pub const CORNER_BLOCK_START: Property = Property(508);
-    pub const CORNER_BLOCK_START_SHAPE: Property = Property(509);
-    pub const CORNER_BOTTOM: Property = Property(510);
-    pub const CORNER_BOTTOM_LEFT: Property = Property(511);
-    pub const CORNER_BOTTOM_RIGHT: Property = Property(512);
-    pub const CORNER_BOTTOM_SHAPE: Property = Property(513);
-    pub const CORNER_END_END: Property = Property(514);
-    pub const CORNER_END_START: Property = Property(515);
-    pub const CORNER_INLINE_END: Property = Property(516);
-    pub const CORNER_INLINE_END_SHAPE: Property = Property(517);
-    pub const CORNER_INLINE_START: Property = Property(518);
-    pub const CORNER_INLINE_START_SHAPE: Property = Property(519);
-    pub const CORNER_LEFT: Property = Property(520);
-    pub const CORNER_LEFT_SHAPE: Property = Property(521);
-    pub const CORNER_RIGHT: Property = Property(522);
-    pub const CORNER_RIGHT_SHAPE: Property = Property(523);
-    pub const CORNER_SHAPE: Property = Property(524);
-    pub const CORNER_START_END: Property = Property(525);
-    pub const CORNER_START_START: Property = Property(526);
-    pub const CORNER_TOP: Property = Property(527);
-    pub const CORNER_TOP_LEFT: Property = Property(528);
-    pub const CORNER_TOP_RIGHT: Property = Property(529);
-    pub const CORNER_TOP_SHAPE: Property = Property(530);
-    pub const FLEX: Property = Property(531);
-    pub const FLEX_FLOW: Property = Property(532);
-    pub const FONT: Property = Property(533);
-    pub const FONT_SYNTHESIS: Property = Property(534);
-    pub const FONT_VARIANT: Property = Property(535);
-    pub const GAP: Property = Property(536);
-    pub const GRID: Property = Property(537);
-    pub const GRID_AREA: Property = Property(538);
-    pub const GRID_COLUMN: Property = Property(539);
-    pub const GRID_ROW: Property = Property(540);
-    pub const GRID_TEMPLATE: Property = Property(541);
-    pub const INSET: Property = Property(542);
-    pub const INSET_BLOCK: Property = Property(543);
-    pub const INSET_INLINE: Property = Property(544);
-    pub const LINE_CLAMP: Property = Property(545);
-    pub const LIST_STYLE: Property = Property(546);
-    pub const MARGIN: Property = Property(547);
-    pub const MARGIN_BLOCK: Property = Property(548);
-    pub const MARGIN_INLINE: Property = Property(549);
-    pub const MARKER: Property = Property(550);
-    pub const MASK: Property = Property(551);
-    pub const MASK_BORDER: Property = Property(552);
-    pub const OFFSET: Property = Property(553);
-    pub const OUTLINE: Property = Property(554);
-    pub const OVERFLOW: Property = Property(555);
-    pub const OVERSCROLL_BEHAVIOR: Property = Property(556);
-    pub const PADDING: Property = Property(557);
-    pub const PADDING_BLOCK: Property = Property(558);
-    pub const PADDING_INLINE: Property = Property(559);
-    pub const PAGE_BREAK_AFTER: Property = Property(560);
-    pub const PAGE_BREAK_BEFORE: Property = Property(561);
-    pub const PAGE_BREAK_INSIDE: Property = Property(562);
-    pub const PLACE_CONTENT: Property = Property(563);
-    pub const PLACE_ITEMS: Property = Property(564);
-    pub const PLACE_SELF: Property = Property(565);
-    pub const POSITION_TRY: Property = Property(566);
-    pub const ROW_RULE: Property = Property(567);
-    pub const ROW_RULE_INSET: Property = Property(568);
-    pub const ROW_RULE_INSET_CAP: Property = Property(569);
-    pub const ROW_RULE_INSET_END: Property = Property(570);
-    pub const ROW_RULE_INSET_JUNCTION: Property = Property(571);
-    pub const ROW_RULE_INSET_START: Property = Property(572);
-    pub const RULE: Property = Property(573);
-    pub const RULE_BREAK: Property = Property(574);
-    pub const RULE_COLOR: Property = Property(575);
-    pub const RULE_INSET: Property = Property(576);
-    pub const RULE_INSET_CAP: Property = Property(577);
-    pub const RULE_INSET_END: Property = Property(578);
-    pub const RULE_INSET_JUNCTION: Property = Property(579);
-    pub const RULE_INSET_START: Property = Property(580);
-    pub const RULE_STYLE: Property = Property(581);
-    pub const RULE_VISIBILITY_ITEMS: Property = Property(582);
-    pub const RULE_WIDTH: Property = Property(583);
-    pub const SCROLL_MARGIN: Property = Property(584);
-    pub const SCROLL_MARGIN_BLOCK: Property = Property(585);
-    pub const SCROLL_MARGIN_INLINE: Property = Property(586);
-    pub const SCROLL_PADDING: Property = Property(587);
-    pub const SCROLL_PADDING_BLOCK: Property = Property(588);
-    pub const SCROLL_PADDING_INLINE: Property = Property(589);
-    pub const SCROLL_TIMELINE: Property = Property(590);
-    pub const TEXT_BOX: Property = Property(591);
-    pub const TEXT_DECORATION: Property = Property(592);
-    pub const TEXT_EMPHASIS: Property = Property(593);
-    pub const TEXT_WRAP: Property = Property(594);
-    pub const TRANSITION: Property = Property(595);
-    pub const VIEW_TIMELINE: Property = Property(596);
-    pub const WHITE_SPACE: Property = Property(597);
+    pub const VIEW_TRANSITION_SCOPE: Property = Property(327);
+    pub const WEBKIT_USER_DRAG: Property = Property(328);
+    pub const ALIGNMENT_BASELINE: Property = Property(329);
+    pub const ANCHOR_NAME: Property = Property(330);
+    pub const ANCHOR_SCOPE: Property = Property(331);
+    pub const APP_REGION: Property = Property(332);
+    pub const APPEARANCE: Property = Property(333);
+    pub const BASELINE_SHIFT: Property = Property(334);
+    pub const BOX_DECORATION_BREAK: Property = Property(335);
+    pub const BOX_SHADOW: Property = Property(336);
+    pub const BREAK_AFTER: Property = Property(337);
+    pub const BREAK_BEFORE: Property = Property(338);
+    pub const BREAK_INSIDE: Property = Property(339);
+    pub const BUFFERED_RENDERING: Property = Property(340);
+    pub const COLUMN_COUNT: Property = Property(341);
+    pub const COLUMN_FILL: Property = Property(342);
+    pub const COLUMN_HEIGHT: Property = Property(343);
+    pub const COLUMN_RULE_BREAK: Property = Property(344);
+    pub const COLUMN_RULE_COLOR: Property = Property(345);
+    pub const COLUMN_RULE_INSET_CAP_END: Property = Property(346);
+    pub const COLUMN_RULE_INSET_CAP_START: Property = Property(347);
+    pub const COLUMN_RULE_INSET_JUNCTION_END: Property = Property(348);
+    pub const COLUMN_RULE_INSET_JUNCTION_START: Property = Property(349);
+    pub const COLUMN_RULE_STYLE: Property = Property(350);
+    pub const COLUMN_RULE_VISIBILITY_ITEMS: Property = Property(351);
+    pub const COLUMN_RULE_WIDTH: Property = Property(352);
+    pub const COLUMN_SPAN: Property = Property(353);
+    pub const COLUMN_WIDTH: Property = Property(354);
+    pub const COLUMN_WRAP: Property = Property(355);
+    pub const CONTENT: Property = Property(356);
+    pub const CONTENT_VISIBILITY: Property = Property(357);
+    pub const CONTINUE: Property = Property(358);
+    pub const CORNER_BOTTOM_LEFT_SHAPE: Property = Property(359);
+    pub const CORNER_BOTTOM_RIGHT_SHAPE: Property = Property(360);
+    pub const CORNER_END_END_SHAPE: Property = Property(361);
+    pub const CORNER_END_START_SHAPE: Property = Property(362);
+    pub const CORNER_START_END_SHAPE: Property = Property(363);
+    pub const CORNER_START_START_SHAPE: Property = Property(364);
+    pub const CORNER_TOP_LEFT_SHAPE: Property = Property(365);
+    pub const CORNER_TOP_RIGHT_SHAPE: Property = Property(366);
+    pub const COUNTER_INCREMENT: Property = Property(367);
+    pub const COUNTER_RESET: Property = Property(368);
+    pub const COUNTER_SET: Property = Property(369);
+    pub const CX: Property = Property(370);
+    pub const CY: Property = Property(371);
+    pub const D: Property = Property(372);
+    pub const FIELD_SIZING: Property = Property(373);
+    pub const FIT_TOLERANCE: Property = Property(374);
+    pub const FLOOD_COLOR: Property = Property(375);
+    pub const FLOOD_OPACITY: Property = Property(376);
+    pub const FRAME_SIZING: Property = Property(377);
+    pub const INITIAL_LETTER: Property = Property(378);
+    pub const LIGHTING_COLOR: Property = Property(379);
+    pub const OUTLINE_COLOR: Property = Property(380);
+    pub const OUTLINE_OFFSET: Property = Property(381);
+    pub const OUTLINE_STYLE: Property = Property(382);
+    pub const OUTLINE_WIDTH: Property = Property(383);
+    pub const OVERFLOW_ANCHOR: Property = Property(384);
+    pub const OVERFLOW_BLOCK: Property = Property(385);
+    pub const OVERFLOW_CLIP_MARGIN: Property = Property(386);
+    pub const OVERFLOW_INLINE: Property = Property(387);
+    pub const OVERLAY: Property = Property(388);
+    pub const OVERSCROLL_BEHAVIOR_BLOCK: Property = Property(389);
+    pub const OVERSCROLL_BEHAVIOR_INLINE: Property = Property(390);
+    pub const OVERSCROLL_BEHAVIOR_X: Property = Property(391);
+    pub const OVERSCROLL_BEHAVIOR_Y: Property = Property(392);
+    pub const PAGE: Property = Property(393);
+    pub const POSITION_ANCHOR: Property = Property(394);
+    pub const POSITION_AREA: Property = Property(395);
+    pub const POSITION_TRY_FALLBACKS: Property = Property(396);
+    pub const POSITION_TRY_ORDER: Property = Property(397);
+    pub const POSITION_VISIBILITY: Property = Property(398);
+    pub const R: Property = Property(399);
+    pub const RESIZE: Property = Property(400);
+    pub const ROW_RULE_BREAK: Property = Property(401);
+    pub const ROW_RULE_COLOR: Property = Property(402);
+    pub const ROW_RULE_INSET_CAP_END: Property = Property(403);
+    pub const ROW_RULE_INSET_CAP_START: Property = Property(404);
+    pub const ROW_RULE_INSET_JUNCTION_END: Property = Property(405);
+    pub const ROW_RULE_INSET_JUNCTION_START: Property = Property(406);
+    pub const ROW_RULE_STYLE: Property = Property(407);
+    pub const ROW_RULE_VISIBILITY_ITEMS: Property = Property(408);
+    pub const ROW_RULE_WIDTH: Property = Property(409);
+    pub const RULE_OVERLAP: Property = Property(410);
+    pub const RX: Property = Property(411);
+    pub const RY: Property = Property(412);
+    pub const SCROLL_AXIS_LOCK: Property = Property(413);
+    pub const SCROLL_BEHAVIOR: Property = Property(414);
+    pub const SCROLL_MARGIN_BLOCK_END: Property = Property(415);
+    pub const SCROLL_MARGIN_BLOCK_START: Property = Property(416);
+    pub const SCROLL_MARGIN_BOTTOM: Property = Property(417);
+    pub const SCROLL_MARGIN_INLINE_END: Property = Property(418);
+    pub const SCROLL_MARGIN_INLINE_START: Property = Property(419);
+    pub const SCROLL_MARGIN_LEFT: Property = Property(420);
+    pub const SCROLL_MARGIN_RIGHT: Property = Property(421);
+    pub const SCROLL_MARGIN_TOP: Property = Property(422);
+    pub const SCROLL_MARKER_GROUP: Property = Property(423);
+    pub const SCROLL_PADDING_BLOCK_END: Property = Property(424);
+    pub const SCROLL_PADDING_BLOCK_START: Property = Property(425);
+    pub const SCROLL_PADDING_BOTTOM: Property = Property(426);
+    pub const SCROLL_PADDING_INLINE_END: Property = Property(427);
+    pub const SCROLL_PADDING_INLINE_START: Property = Property(428);
+    pub const SCROLL_PADDING_LEFT: Property = Property(429);
+    pub const SCROLL_PADDING_RIGHT: Property = Property(430);
+    pub const SCROLL_PADDING_TOP: Property = Property(431);
+    pub const SCROLL_SNAP_ALIGN: Property = Property(432);
+    pub const SCROLL_SNAP_STOP: Property = Property(433);
+    pub const SCROLL_SNAP_TYPE: Property = Property(434);
+    pub const SCROLL_TARGET_GROUP: Property = Property(435);
+    pub const SCROLLBAR_GUTTER: Property = Property(436);
+    pub const SCROLLBAR_WIDTH: Property = Property(437);
+    pub const SHAPE_IMAGE_THRESHOLD: Property = Property(438);
+    pub const SHAPE_MARGIN: Property = Property(439);
+    pub const SHAPE_OUTSIDE: Property = Property(440);
+    pub const SIZE: Property = Property(441);
+    pub const STOP_COLOR: Property = Property(442);
+    pub const STOP_OPACITY: Property = Property(443);
+    pub const TABLE_LAYOUT: Property = Property(444);
+    pub const TEXT_BOX_TRIM: Property = Property(445);
+    pub const TEXT_DECORATION_COLOR: Property = Property(446);
+    pub const TEXT_DECORATION_INSET: Property = Property(447);
+    pub const TEXT_DECORATION_LINE: Property = Property(448);
+    pub const TEXT_DECORATION_STYLE: Property = Property(449);
+    pub const TEXT_DECORATION_THICKNESS: Property = Property(450);
+    pub const TEXT_OVERFLOW: Property = Property(451);
+    pub const TOUCH_ACTION: Property = Property(452);
+    pub const UNICODE_BIDI: Property = Property(453);
+    pub const USER_SELECT: Property = Property(454);
+    pub const VECTOR_EFFECT: Property = Property(455);
+    pub const X: Property = Property(456);
+    pub const Y: Property = Property(457);
+    pub const ZOOM: Property = Property(458);
+    pub const WEBKIT_LINE_CLAMP: Property = Property(459);
+    pub const WEBKIT_TEXT_STROKE: Property = Property(460);
+    pub const ALL: Property = Property(461);
+    pub const ANIMATION: Property = Property(462);
+    pub const ANIMATION_RANGE: Property = Property(463);
+    pub const BACKGROUND: Property = Property(464);
+    pub const BACKGROUND_POSITION: Property = Property(465);
+    pub const BORDER: Property = Property(466);
+    pub const BORDER_BLOCK: Property = Property(467);
+    pub const BORDER_BLOCK_COLOR: Property = Property(468);
+    pub const BORDER_BLOCK_END: Property = Property(469);
+    pub const BORDER_BLOCK_END_RADIUS: Property = Property(470);
+    pub const BORDER_BLOCK_START: Property = Property(471);
+    pub const BORDER_BLOCK_START_RADIUS: Property = Property(472);
+    pub const BORDER_BLOCK_STYLE: Property = Property(473);
+    pub const BORDER_BLOCK_WIDTH: Property = Property(474);
+    pub const BORDER_BOTTOM: Property = Property(475);
+    pub const BORDER_BOTTOM_RADIUS: Property = Property(476);
+    pub const BORDER_COLOR: Property = Property(477);
+    pub const BORDER_IMAGE: Property = Property(478);
+    pub const BORDER_INLINE: Property = Property(479);
+    pub const BORDER_INLINE_COLOR: Property = Property(480);
+    pub const BORDER_INLINE_END: Property = Property(481);
+    pub const BORDER_INLINE_END_RADIUS: Property = Property(482);
+    pub const BORDER_INLINE_START: Property = Property(483);
+    pub const BORDER_INLINE_START_RADIUS: Property = Property(484);
+    pub const BORDER_INLINE_STYLE: Property = Property(485);
+    pub const BORDER_INLINE_WIDTH: Property = Property(486);
+    pub const BORDER_LEFT: Property = Property(487);
+    pub const BORDER_LEFT_RADIUS: Property = Property(488);
+    pub const BORDER_RADIUS: Property = Property(489);
+    pub const BORDER_RIGHT: Property = Property(490);
+    pub const BORDER_RIGHT_RADIUS: Property = Property(491);
+    pub const BORDER_STYLE: Property = Property(492);
+    pub const BORDER_TOP: Property = Property(493);
+    pub const BORDER_TOP_RADIUS: Property = Property(494);
+    pub const BORDER_WIDTH: Property = Property(495);
+    pub const COLOR_ADJUST: Property = Property(496);
+    pub const COLUMN_RULE: Property = Property(497);
+    pub const COLUMN_RULE_INSET: Property = Property(498);
+    pub const COLUMN_RULE_INSET_CAP: Property = Property(499);
+    pub const COLUMN_RULE_INSET_END: Property = Property(500);
+    pub const COLUMN_RULE_INSET_JUNCTION: Property = Property(501);
+    pub const COLUMN_RULE_INSET_START: Property = Property(502);
+    pub const COLUMNS: Property = Property(503);
+    pub const CONTAIN_INTRINSIC_SIZE: Property = Property(504);
+    pub const CONTAINER: Property = Property(505);
+    pub const CORNER: Property = Property(506);
+    pub const CORNER_BLOCK_END: Property = Property(507);
+    pub const CORNER_BLOCK_END_SHAPE: Property = Property(508);
+    pub const CORNER_BLOCK_START: Property = Property(509);
+    pub const CORNER_BLOCK_START_SHAPE: Property = Property(510);
+    pub const CORNER_BOTTOM: Property = Property(511);
+    pub const CORNER_BOTTOM_LEFT: Property = Property(512);
+    pub const CORNER_BOTTOM_RIGHT: Property = Property(513);
+    pub const CORNER_BOTTOM_SHAPE: Property = Property(514);
+    pub const CORNER_END_END: Property = Property(515);
+    pub const CORNER_END_START: Property = Property(516);
+    pub const CORNER_INLINE_END: Property = Property(517);
+    pub const CORNER_INLINE_END_SHAPE: Property = Property(518);
+    pub const CORNER_INLINE_START: Property = Property(519);
+    pub const CORNER_INLINE_START_SHAPE: Property = Property(520);
+    pub const CORNER_LEFT: Property = Property(521);
+    pub const CORNER_LEFT_SHAPE: Property = Property(522);
+    pub const CORNER_RIGHT: Property = Property(523);
+    pub const CORNER_RIGHT_SHAPE: Property = Property(524);
+    pub const CORNER_SHAPE: Property = Property(525);
+    pub const CORNER_START_END: Property = Property(526);
+    pub const CORNER_START_START: Property = Property(527);
+    pub const CORNER_TOP: Property = Property(528);
+    pub const CORNER_TOP_LEFT: Property = Property(529);
+    pub const CORNER_TOP_RIGHT: Property = Property(530);
+    pub const CORNER_TOP_SHAPE: Property = Property(531);
+    pub const FLEX: Property = Property(532);
+    pub const FLEX_FLOW: Property = Property(533);
+    pub const FONT: Property = Property(534);
+    pub const FONT_SYNTHESIS: Property = Property(535);
+    pub const FONT_VARIANT: Property = Property(536);
+    pub const GAP: Property = Property(537);
+    pub const GRID: Property = Property(538);
+    pub const GRID_AREA: Property = Property(539);
+    pub const GRID_COLUMN: Property = Property(540);
+    pub const GRID_ROW: Property = Property(541);
+    pub const GRID_TEMPLATE: Property = Property(542);
+    pub const INSET: Property = Property(543);
+    pub const INSET_BLOCK: Property = Property(544);
+    pub const INSET_INLINE: Property = Property(545);
+    pub const LINE_CLAMP: Property = Property(546);
+    pub const LIST_STYLE: Property = Property(547);
+    pub const MARGIN: Property = Property(548);
+    pub const MARGIN_BLOCK: Property = Property(549);
+    pub const MARGIN_INLINE: Property = Property(550);
+    pub const MARKER: Property = Property(551);
+    pub const MASK: Property = Property(552);
+    pub const MASK_BORDER: Property = Property(553);
+    pub const OFFSET: Property = Property(554);
+    pub const OUTLINE: Property = Property(555);
+    pub const OVERFLOW: Property = Property(556);
+    pub const OVERSCROLL_BEHAVIOR: Property = Property(557);
+    pub const PADDING: Property = Property(558);
+    pub const PADDING_BLOCK: Property = Property(559);
+    pub const PADDING_INLINE: Property = Property(560);
+    pub const PAGE_BREAK_AFTER: Property = Property(561);
+    pub const PAGE_BREAK_BEFORE: Property = Property(562);
+    pub const PAGE_BREAK_INSIDE: Property = Property(563);
+    pub const PLACE_CONTENT: Property = Property(564);
+    pub const PLACE_ITEMS: Property = Property(565);
+    pub const PLACE_SELF: Property = Property(566);
+    pub const POSITION_TRY: Property = Property(567);
+    pub const ROW_RULE: Property = Property(568);
+    pub const ROW_RULE_INSET: Property = Property(569);
+    pub const ROW_RULE_INSET_CAP: Property = Property(570);
+    pub const ROW_RULE_INSET_END: Property = Property(571);
+    pub const ROW_RULE_INSET_JUNCTION: Property = Property(572);
+    pub const ROW_RULE_INSET_START: Property = Property(573);
+    pub const RULE: Property = Property(574);
+    pub const RULE_BREAK: Property = Property(575);
+    pub const RULE_COLOR: Property = Property(576);
+    pub const RULE_INSET: Property = Property(577);
+    pub const RULE_INSET_CAP: Property = Property(578);
+    pub const RULE_INSET_END: Property = Property(579);
+    pub const RULE_INSET_JUNCTION: Property = Property(580);
+    pub const RULE_INSET_START: Property = Property(581);
+    pub const RULE_STYLE: Property = Property(582);
+    pub const RULE_VISIBILITY_ITEMS: Property = Property(583);
+    pub const RULE_WIDTH: Property = Property(584);
+    pub const SCROLL_MARGIN: Property = Property(585);
+    pub const SCROLL_MARGIN_BLOCK: Property = Property(586);
+    pub const SCROLL_MARGIN_INLINE: Property = Property(587);
+    pub const SCROLL_PADDING: Property = Property(588);
+    pub const SCROLL_PADDING_BLOCK: Property = Property(589);
+    pub const SCROLL_PADDING_INLINE: Property = Property(590);
+    pub const SCROLL_TIMELINE: Property = Property(591);
+    pub const TEXT_BOX: Property = Property(592);
+    pub const TEXT_DECORATION: Property = Property(593);
+    pub const TEXT_EMPHASIS: Property = Property(594);
+    pub const TEXT_WRAP: Property = Property(595);
+    pub const TRANSITION: Property = Property(596);
+    pub const VIEW_TIMELINE: Property = Property(597);
+    pub const WHITE_SPACE: Property = Property(598);
 }
 
 impl Word {
@@ -7071,417 +7080,418 @@ impl Word {
     pub const MANUAL: Word = Word(371);
     pub const MARGIN_BOX: Word = Word(372);
     pub const MARKERS: Word = Word(373);
-    pub const MATCH_PARENT: Word = Word(374);
-    pub const MATCH_SOURCE: Word = Word(375);
-    pub const MATH: Word = Word(376);
-    pub const MATH_AUTO: Word = Word(377);
-    pub const MATHEMATICAL: Word = Word(378);
-    pub const MATRIX: Word = Word(379);
-    pub const MATRIX3D: Word = Word(380);
-    pub const MAX: Word = Word(381);
-    pub const MAX_CONTENT: Word = Word(382);
-    pub const MEDIUM: Word = Word(383);
-    pub const MENU: Word = Word(384);
-    pub const MENULIST: Word = Word(385);
-    pub const MENULIST_BUTTON: Word = Word(386);
-    pub const MERGE: Word = Word(387);
-    pub const MESSAGE_BOX: Word = Word(388);
-    pub const METER: Word = Word(389);
-    pub const MIDDLE: Word = Word(390);
-    pub const MIN: Word = Word(391);
-    pub const MIN_CONTENT: Word = Word(392);
-    pub const MINMAX: Word = Word(393);
-    pub const MITER: Word = Word(394);
-    pub const MIXED: Word = Word(395);
-    pub const MOD: Word = Word(396);
-    pub const MONOSPACE: Word = Word(397);
-    pub const MOST_BLOCK_SIZE: Word = Word(398);
-    pub const MOST_HEIGHT: Word = Word(399);
-    pub const MOST_INLINE_SIZE: Word = Word(400);
-    pub const MOST_WIDTH: Word = Word(401);
-    pub const MOVE: Word = Word(402);
-    pub const MULTIPLY: Word = Word(403);
-    pub const N_RESIZE: Word = Word(404);
-    pub const NAN: Word = Word(405);
-    pub const NE_RESIZE: Word = Word(406);
-    pub const NEAREST: Word = Word(407);
-    pub const NESW_RESIZE: Word = Word(408);
-    pub const NO_AUTOSPACE: Word = Word(409);
-    pub const NO_CHANGE: Word = Word(410);
-    pub const NO_CLIP: Word = Word(411);
-    pub const NO_CLOSE_QUOTE: Word = Word(412);
-    pub const NO_COMMON_LIGATURES: Word = Word(413);
-    pub const NO_CONTEXTUAL: Word = Word(414);
-    pub const NO_DISCRETIONARY_LIGATURES: Word = Word(415);
-    pub const NO_DRAG: Word = Word(416);
-    pub const NO_DROP: Word = Word(417);
-    pub const NO_ELLIPSIS: Word = Word(418);
-    pub const NO_HISTORICAL_LIGATURES: Word = Word(419);
-    pub const NO_LIMIT: Word = Word(420);
-    pub const NO_OPEN_QUOTE: Word = Word(421);
-    pub const NO_OVERFLOW: Word = Word(422);
-    pub const NO_PUNCTUATION: Word = Word(423);
-    pub const NO_REPEAT: Word = Word(424);
-    pub const NON_ROTATION: Word = Word(425);
-    pub const NON_SCALING_SIZE: Word = Word(426);
-    pub const NON_SCALING_STROKE: Word = Word(427);
-    pub const NONE: Word = Word(428);
-    pub const NONZERO: Word = Word(429);
-    pub const NORMAL: Word = Word(430);
-    pub const NOT_ALLOWED: Word = Word(431);
-    pub const NOTCH: Word = Word(432);
-    pub const NOWRAP: Word = Word(433);
-    pub const NS_RESIZE: Word = Word(434);
-    pub const NUMERIC: Word = Word(435);
-    pub const NUMERIC_ONLY: Word = Word(436);
-    pub const NW_RESIZE: Word = Word(437);
-    pub const NWSE_RESIZE: Word = Word(438);
-    pub const OBLIQUE: Word = Word(439);
-    pub const OBLIQUE_ONLY: Word = Word(440);
-    pub const OF: Word = Word(441);
-    pub const OFF: Word = Word(442);
-    pub const OKLAB: Word = Word(443);
-    pub const OKLCH: Word = Word(444);
-    pub const OLDSTYLE_NUMS: Word = Word(445);
-    pub const ON: Word = Word(446);
-    pub const ONLY: Word = Word(447);
-    pub const OPACITY: Word = Word(448);
-    pub const OPEN: Word = Word(449);
-    pub const OPEN_QUOTE: Word = Word(450);
-    pub const OPTIMIZELEGIBILITY: Word = Word(451);
-    pub const OPTIMIZESPEED: Word = Word(452);
-    pub const ORDINAL: Word = Word(453);
-    pub const ORIGIN: Word = Word(454);
-    pub const ORNAMENTS: Word = Word(455);
-    pub const OUTSET: Word = Word(456);
-    pub const OUTSIDE: Word = Word(457);
-    pub const OVER: Word = Word(458);
-    pub const OVERFLOW: Word = Word(459);
-    pub const OVERLAP_JOIN: Word = Word(460);
-    pub const OVERLAY: Word = Word(461);
-    pub const OVERLINE: Word = Word(462);
-    pub const PADDING_BOX: Word = Word(463);
-    pub const PAGE: Word = Word(464);
-    pub const PAGINATE: Word = Word(465);
-    pub const PAINT: Word = Word(466);
-    pub const PAINTED: Word = Word(467);
-    pub const PAIR: Word = Word(468);
-    pub const PALETTE_MIX: Word = Word(469);
-    pub const PAN_DOWN: Word = Word(470);
-    pub const PAN_LEFT: Word = Word(471);
-    pub const PAN_RIGHT: Word = Word(472);
-    pub const PAN_UP: Word = Word(473);
-    pub const PAN_X: Word = Word(474);
-    pub const PAN_Y: Word = Word(475);
-    pub const PATH: Word = Word(476);
-    pub const PAUSED: Word = Word(477);
-    pub const PERSPECTIVE: Word = Word(478);
-    pub const PETITE_CAPS: Word = Word(479);
-    pub const PI: Word = Word(480);
-    pub const PINCH_ZOOM: Word = Word(481);
-    pub const PIXELATED: Word = Word(482);
-    pub const PLAINTEXT: Word = Word(483);
-    pub const PLUS_LIGHTER: Word = Word(484);
-    pub const POINTER: Word = Word(485);
-    pub const POLYGON: Word = Word(486);
-    pub const PORTRAIT: Word = Word(487);
-    pub const POSITION: Word = Word(488);
-    pub const POW: Word = Word(489);
-    pub const PRE: Word = Word(490);
-    pub const PRE_LINE: Word = Word(491);
-    pub const PRE_WRAP: Word = Word(492);
-    pub const PRESERVE: Word = Word(493);
-    pub const PRESERVE_3D: Word = Word(494);
-    pub const PRESERVE_BREAKS: Word = Word(495);
-    pub const PRESERVE_PARENT_COLOR: Word = Word(496);
-    pub const PRESERVE_SPACES: Word = Word(497);
-    pub const PRETTY: Word = Word(498);
-    pub const PRINT: Word = Word(499);
-    pub const PROGRESS: Word = Word(500);
-    pub const PROGRESS_BAR: Word = Word(501);
-    pub const PROPHOTO_RGB: Word = Word(502);
-    pub const PROPORTIONAL_NUMS: Word = Word(503);
-    pub const PROPORTIONAL_WIDTH: Word = Word(504);
-    pub const PROXIMITY: Word = Word(505);
-    pub const PUSH_BUTTON: Word = Word(506);
-    pub const R: Word = Word(507);
-    pub const RADIAL_GRADIENT: Word = Word(508);
-    pub const RADIO: Word = Word(509);
-    pub const RAISE: Word = Word(510);
-    pub const RAY: Word = Word(511);
-    pub const READ_ONLY: Word = Word(512);
-    pub const READ_WRITE: Word = Word(513);
-    pub const READ_WRITE_PLAINTEXT_ONLY: Word = Word(514);
-    pub const REC2020: Word = Word(515);
-    pub const RECT: Word = Word(516);
-    pub const RECTO: Word = Word(517);
-    pub const REGION: Word = Word(518);
-    pub const RELATIVE: Word = Word(519);
-    pub const REM: Word = Word(520);
-    pub const REPEAT: Word = Word(521);
-    pub const REPEAT_X: Word = Word(522);
-    pub const REPEAT_Y: Word = Word(523);
-    pub const REPEATING_CONIC_GRADIENT: Word = Word(524);
-    pub const REPEATING_LINEAR_GRADIENT: Word = Word(525);
-    pub const REPEATING_RADIAL_GRADIENT: Word = Word(526);
-    pub const REPLACE: Word = Word(527);
-    pub const RESET_SIZE: Word = Word(528);
-    pub const REVERSE: Word = Word(529);
-    pub const REVERSED: Word = Word(530);
-    pub const REVERT: Word = Word(531);
-    pub const REVERT_LAYER: Word = Word(532);
-    pub const REVERT_RULE: Word = Word(533);
-    pub const RGB: Word = Word(534);
-    pub const RGBA: Word = Word(535);
-    pub const RIDGE: Word = Word(536);
-    pub const RIGHT: Word = Word(537);
-    pub const ROOT: Word = Word(538);
-    pub const ROTATE: Word = Word(539);
-    pub const ROTATE3D: Word = Word(540);
-    pub const ROTATEX: Word = Word(541);
-    pub const ROTATEY: Word = Word(542);
-    pub const ROTATEZ: Word = Word(543);
-    pub const ROUND: Word = Word(544);
-    pub const ROW: Word = Word(545);
-    pub const ROW_OVER_COLUMN: Word = Word(546);
-    pub const ROW_RESIZE: Word = Word(547);
-    pub const ROW_REVERSE: Word = Word(548);
-    pub const RTL: Word = Word(549);
-    pub const RUBY: Word = Word(550);
-    pub const RUBY_BASE: Word = Word(551);
-    pub const RUBY_BASE_CONTAINER: Word = Word(552);
-    pub const RUBY_TEXT: Word = Word(553);
-    pub const RUBY_TEXT_CONTAINER: Word = Word(554);
-    pub const RUN_IN: Word = Word(555);
-    pub const RUNNING: Word = Word(556);
-    pub const S: Word = Word(557);
-    pub const S_RESIZE: Word = Word(558);
-    pub const SAFE: Word = Word(559);
-    pub const SANS_SERIF: Word = Word(560);
-    pub const SATURATE: Word = Word(561);
-    pub const SATURATION: Word = Word(562);
-    pub const SCALE: Word = Word(563);
-    pub const SCALE_DOWN: Word = Word(564);
-    pub const SCALE3D: Word = Word(565);
-    pub const SCALEX: Word = Word(566);
-    pub const SCALEY: Word = Word(567);
-    pub const SCALEZ: Word = Word(568);
-    pub const SCOOP: Word = Word(569);
-    pub const SCREEN: Word = Word(570);
-    pub const SCROLL: Word = Word(571);
-    pub const SCROLL_POSITION: Word = Word(572);
-    pub const SCROLL_STATE: Word = Word(573);
-    pub const SE_RESIZE: Word = Word(574);
-    pub const SEARCHFIELD: Word = Word(575);
-    pub const SEARCHFIELD_CANCEL_BUTTON: Word = Word(576);
-    pub const SELF: Word = Word(577);
-    pub const SELF_BLOCK: Word = Word(578);
-    pub const SELF_BLOCK_END: Word = Word(579);
-    pub const SELF_BLOCK_START: Word = Word(580);
-    pub const SELF_END: Word = Word(581);
-    pub const SELF_INLINE: Word = Word(582);
-    pub const SELF_INLINE_END: Word = Word(583);
-    pub const SELF_INLINE_START: Word = Word(584);
-    pub const SELF_START: Word = Word(585);
-    pub const SELF_X_END: Word = Word(586);
-    pub const SELF_X_START: Word = Word(587);
-    pub const SELF_Y_END: Word = Word(588);
-    pub const SELF_Y_START: Word = Word(589);
-    pub const SEMI_CONDENSED: Word = Word(590);
-    pub const SEMI_EXPANDED: Word = Word(591);
-    pub const SEPARATE: Word = Word(592);
-    pub const SEPIA: Word = Word(593);
-    pub const SERIF: Word = Word(594);
-    pub const SESAME: Word = Word(595);
-    pub const SHAPE: Word = Word(596);
-    pub const SHORTER: Word = Word(597);
-    pub const SHOW: Word = Word(598);
-    pub const SIDES: Word = Word(599);
-    pub const SIDEWAYS: Word = Word(600);
-    pub const SIDEWAYS_LR: Word = Word(601);
-    pub const SIDEWAYS_RL: Word = Word(602);
-    pub const SIGN: Word = Word(603);
-    pub const SIMPLIFIED: Word = Word(604);
-    pub const SIN: Word = Word(605);
-    pub const SIZE: Word = Word(606);
-    pub const SKEW: Word = Word(607);
-    pub const SKEWX: Word = Word(608);
-    pub const SKEWY: Word = Word(609);
-    pub const SLASHED_ZERO: Word = Word(610);
-    pub const SLICE: Word = Word(611);
-    pub const SLIDER_HORIZONTAL: Word = Word(612);
-    pub const SLIDER_VERTICAL: Word = Word(613);
-    pub const SMALL: Word = Word(614);
-    pub const SMALL_CAPS: Word = Word(615);
-    pub const SMALL_CAPTION: Word = Word(616);
-    pub const SMALLER: Word = Word(617);
-    pub const SMOOTH: Word = Word(618);
-    pub const SNAP: Word = Word(619);
-    pub const SOFT_LIGHT: Word = Word(620);
-    pub const SOLID: Word = Word(621);
-    pub const SPACE: Word = Word(622);
-    pub const SPACE_ALL: Word = Word(623);
-    pub const SPACE_AROUND: Word = Word(624);
-    pub const SPACE_BETWEEN: Word = Word(625);
-    pub const SPACE_EVENLY: Word = Word(626);
-    pub const SPACE_FIRST: Word = Word(627);
-    pub const SPACES: Word = Word(628);
-    pub const SPAN: Word = Word(629);
-    pub const SPAN_ALL: Word = Word(630);
-    pub const SPAN_BLOCK_END: Word = Word(631);
-    pub const SPAN_BLOCK_START: Word = Word(632);
-    pub const SPAN_BOTTOM: Word = Word(633);
-    pub const SPAN_END: Word = Word(634);
-    pub const SPAN_INLINE_END: Word = Word(635);
-    pub const SPAN_INLINE_START: Word = Word(636);
-    pub const SPAN_LEFT: Word = Word(637);
-    pub const SPAN_RIGHT: Word = Word(638);
-    pub const SPAN_SELF_BLOCK_END: Word = Word(639);
-    pub const SPAN_SELF_BLOCK_START: Word = Word(640);
-    pub const SPAN_SELF_END: Word = Word(641);
-    pub const SPAN_SELF_INLINE_END: Word = Word(642);
-    pub const SPAN_SELF_INLINE_START: Word = Word(643);
-    pub const SPAN_SELF_START: Word = Word(644);
-    pub const SPAN_SELF_X_END: Word = Word(645);
-    pub const SPAN_SELF_X_START: Word = Word(646);
-    pub const SPAN_SELF_Y_END: Word = Word(647);
-    pub const SPAN_SELF_Y_START: Word = Word(648);
-    pub const SPAN_START: Word = Word(649);
-    pub const SPAN_TOP: Word = Word(650);
-    pub const SPAN_X_END: Word = Word(651);
-    pub const SPAN_X_START: Word = Word(652);
-    pub const SPAN_Y_END: Word = Word(653);
-    pub const SPAN_Y_START: Word = Word(654);
-    pub const SPELL_OUT: Word = Word(655);
-    pub const SPELLING_ERROR: Word = Word(656);
-    pub const SQRT: Word = Word(657);
-    pub const SQUARE: Word = Word(658);
-    pub const SQUARE_BUTTON: Word = Word(659);
-    pub const SQUIRCLE: Word = Word(660);
-    pub const SRC: Word = Word(661);
-    pub const SRGB: Word = Word(662);
-    pub const SRGB_LINEAR: Word = Word(663);
-    pub const STABLE: Word = Word(664);
-    pub const STACKED_FRACTIONS: Word = Word(665);
-    pub const STANDARD: Word = Word(666);
-    pub const START: Word = Word(667);
-    pub const STATIC: Word = Word(668);
-    pub const STATUS_BAR: Word = Word(669);
-    pub const STEP_END: Word = Word(670);
-    pub const STEP_START: Word = Word(671);
-    pub const STEPS: Word = Word(672);
-    pub const STICKY: Word = Word(673);
-    pub const STRETCH: Word = Word(674);
-    pub const STRICT: Word = Word(675);
-    pub const STROKE: Word = Word(676);
-    pub const STROKE_BOX: Word = Word(677);
-    pub const STYLE: Word = Word(678);
-    pub const STYLESET: Word = Word(679);
-    pub const STYLISTIC: Word = Word(680);
-    pub const SUB: Word = Word(681);
-    pub const SUBGRID: Word = Word(682);
-    pub const SUBPIXEL_ANTIALIASED: Word = Word(683);
-    pub const SUBTRACT: Word = Word(684);
-    pub const SUPER: Word = Word(685);
-    pub const SUPERELLIPSE: Word = Word(686);
-    pub const SW_RESIZE: Word = Word(687);
-    pub const SWASH: Word = Word(688);
-    pub const SYMBOLIC: Word = Word(689);
-    pub const SYMBOLS: Word = Word(690);
-    pub const SYSTEM_UI: Word = Word(691);
-    pub const TABLE: Word = Word(692);
-    pub const TABLE_CAPTION: Word = Word(693);
-    pub const TABLE_CELL: Word = Word(694);
-    pub const TABLE_COLUMN: Word = Word(695);
-    pub const TABLE_COLUMN_GROUP: Word = Word(696);
-    pub const TABLE_FOOTER_GROUP: Word = Word(697);
-    pub const TABLE_HEADER_GROUP: Word = Word(698);
-    pub const TABLE_ROW: Word = Word(699);
-    pub const TABLE_ROW_GROUP: Word = Word(700);
-    pub const TABS: Word = Word(701);
-    pub const TABULAR_NUMS: Word = Word(702);
-    pub const TAN: Word = Word(703);
-    pub const TEXT: Word = Word(704);
-    pub const TEXT_AFTER_EDGE: Word = Word(705);
-    pub const TEXT_BEFORE_EDGE: Word = Word(706);
-    pub const TEXT_BOTTOM: Word = Word(707);
-    pub const TEXT_TOP: Word = Word(708);
-    pub const TEXTAREA: Word = Word(709);
-    pub const TEXTFIELD: Word = Word(710);
-    pub const THICK: Word = Word(711);
-    pub const THIN: Word = Word(712);
-    pub const TITLING_CAPS: Word = Word(713);
-    pub const TO: Word = Word(714);
-    pub const TO_ZERO: Word = Word(715);
-    pub const TOP: Word = Word(716);
-    pub const TRADITIONAL: Word = Word(717);
-    pub const TRANSLATE: Word = Word(718);
-    pub const TRANSLATE3D: Word = Word(719);
-    pub const TRANSLATEX: Word = Word(720);
-    pub const TRANSLATEY: Word = Word(721);
-    pub const TRANSLATEZ: Word = Word(722);
-    pub const TRIANGLE: Word = Word(723);
-    pub const TRIM_BOTH: Word = Word(724);
-    pub const TRIM_END: Word = Word(725);
-    pub const TRIM_START: Word = Word(726);
-    pub const TYPE: Word = Word(727);
-    pub const UI_MONOSPACE: Word = Word(728);
-    pub const UI_ROUNDED: Word = Word(729);
-    pub const UI_SANS_SERIF: Word = Word(730);
-    pub const UI_SERIF: Word = Word(731);
-    pub const ULTRA_CONDENSED: Word = Word(732);
-    pub const ULTRA_EXPANDED: Word = Word(733);
-    pub const UNDER: Word = Word(734);
-    pub const UNDERLINE: Word = Word(735);
-    pub const UNDERSCORE: Word = Word(736);
-    pub const UNICASE: Word = Word(737);
-    pub const UNICODE: Word = Word(738);
-    pub const UNSAFE: Word = Word(739);
-    pub const UNSET: Word = Word(740);
-    pub const UP: Word = Word(741);
-    pub const UPPERCASE: Word = Word(742);
-    pub const UPRIGHT: Word = Word(743);
-    pub const URL: Word = Word(744);
-    pub const USE_SCRIPT: Word = Word(745);
-    pub const VAR: Word = Word(746);
-    pub const VERSO: Word = Word(747);
-    pub const VERTICAL: Word = Word(748);
-    pub const VERTICAL_LR: Word = Word(749);
-    pub const VERTICAL_RL: Word = Word(750);
-    pub const VERTICAL_TEXT: Word = Word(751);
-    pub const VIEW: Word = Word(752);
-    pub const VIEW_BOX: Word = Word(753);
-    pub const VISIBLE: Word = Word(754);
-    pub const VISIBLEFILL: Word = Word(755);
-    pub const VISIBLEPAINTED: Word = Word(756);
-    pub const VISIBLESTROKE: Word = Word(757);
-    pub const VISUAL: Word = Word(758);
-    pub const VLINE: Word = Word(759);
-    pub const W: Word = Word(760);
-    pub const W_RESIZE: Word = Word(761);
-    pub const WAIT: Word = Word(762);
-    pub const WAVY: Word = Word(763);
-    pub const WEIGHT: Word = Word(764);
-    pub const WIDTH: Word = Word(765);
-    pub const WITH: Word = Word(766);
-    pub const WRAP: Word = Word(767);
-    pub const WRAP_REVERSE: Word = Word(768);
-    pub const X: Word = Word(769);
-    pub const X_END: Word = Word(770);
-    pub const X_LARGE: Word = Word(771);
-    pub const X_SMALL: Word = Word(772);
-    pub const X_START: Word = Word(773);
-    pub const XX_LARGE: Word = Word(774);
-    pub const XX_SMALL: Word = Word(775);
-    pub const XXX_LARGE: Word = Word(776);
-    pub const XYWH: Word = Word(777);
-    pub const XYZ: Word = Word(778);
-    pub const XYZ_D50: Word = Word(779);
-    pub const XYZ_D65: Word = Word(780);
-    pub const Y: Word = Word(781);
-    pub const Y_END: Word = Word(782);
-    pub const Y_START: Word = Word(783);
-    pub const Z: Word = Word(784);
-    pub const ZOOM_IN: Word = Word(785);
-    pub const ZOOM_OUT: Word = Word(786);
+    pub const MATCH_ELEMENT: Word = Word(374);
+    pub const MATCH_PARENT: Word = Word(375);
+    pub const MATCH_SOURCE: Word = Word(376);
+    pub const MATH: Word = Word(377);
+    pub const MATH_AUTO: Word = Word(378);
+    pub const MATHEMATICAL: Word = Word(379);
+    pub const MATRIX: Word = Word(380);
+    pub const MATRIX3D: Word = Word(381);
+    pub const MAX: Word = Word(382);
+    pub const MAX_CONTENT: Word = Word(383);
+    pub const MEDIUM: Word = Word(384);
+    pub const MENU: Word = Word(385);
+    pub const MENULIST: Word = Word(386);
+    pub const MENULIST_BUTTON: Word = Word(387);
+    pub const MERGE: Word = Word(388);
+    pub const MESSAGE_BOX: Word = Word(389);
+    pub const METER: Word = Word(390);
+    pub const MIDDLE: Word = Word(391);
+    pub const MIN: Word = Word(392);
+    pub const MIN_CONTENT: Word = Word(393);
+    pub const MINMAX: Word = Word(394);
+    pub const MITER: Word = Word(395);
+    pub const MIXED: Word = Word(396);
+    pub const MOD: Word = Word(397);
+    pub const MONOSPACE: Word = Word(398);
+    pub const MOST_BLOCK_SIZE: Word = Word(399);
+    pub const MOST_HEIGHT: Word = Word(400);
+    pub const MOST_INLINE_SIZE: Word = Word(401);
+    pub const MOST_WIDTH: Word = Word(402);
+    pub const MOVE: Word = Word(403);
+    pub const MULTIPLY: Word = Word(404);
+    pub const N_RESIZE: Word = Word(405);
+    pub const NAN: Word = Word(406);
+    pub const NE_RESIZE: Word = Word(407);
+    pub const NEAREST: Word = Word(408);
+    pub const NESW_RESIZE: Word = Word(409);
+    pub const NO_AUTOSPACE: Word = Word(410);
+    pub const NO_CHANGE: Word = Word(411);
+    pub const NO_CLIP: Word = Word(412);
+    pub const NO_CLOSE_QUOTE: Word = Word(413);
+    pub const NO_COMMON_LIGATURES: Word = Word(414);
+    pub const NO_CONTEXTUAL: Word = Word(415);
+    pub const NO_DISCRETIONARY_LIGATURES: Word = Word(416);
+    pub const NO_DRAG: Word = Word(417);
+    pub const NO_DROP: Word = Word(418);
+    pub const NO_ELLIPSIS: Word = Word(419);
+    pub const NO_HISTORICAL_LIGATURES: Word = Word(420);
+    pub const NO_LIMIT: Word = Word(421);
+    pub const NO_OPEN_QUOTE: Word = Word(422);
+    pub const NO_OVERFLOW: Word = Word(423);
+    pub const NO_PUNCTUATION: Word = Word(424);
+    pub const NO_REPEAT: Word = Word(425);
+    pub const NON_ROTATION: Word = Word(426);
+    pub const NON_SCALING_SIZE: Word = Word(427);
+    pub const NON_SCALING_STROKE: Word = Word(428);
+    pub const NONE: Word = Word(429);
+    pub const NONZERO: Word = Word(430);
+    pub const NORMAL: Word = Word(431);
+    pub const NOT_ALLOWED: Word = Word(432);
+    pub const NOTCH: Word = Word(433);
+    pub const NOWRAP: Word = Word(434);
+    pub const NS_RESIZE: Word = Word(435);
+    pub const NUMERIC: Word = Word(436);
+    pub const NUMERIC_ONLY: Word = Word(437);
+    pub const NW_RESIZE: Word = Word(438);
+    pub const NWSE_RESIZE: Word = Word(439);
+    pub const OBLIQUE: Word = Word(440);
+    pub const OBLIQUE_ONLY: Word = Word(441);
+    pub const OF: Word = Word(442);
+    pub const OFF: Word = Word(443);
+    pub const OKLAB: Word = Word(444);
+    pub const OKLCH: Word = Word(445);
+    pub const OLDSTYLE_NUMS: Word = Word(446);
+    pub const ON: Word = Word(447);
+    pub const ONLY: Word = Word(448);
+    pub const OPACITY: Word = Word(449);
+    pub const OPEN: Word = Word(450);
+    pub const OPEN_QUOTE: Word = Word(451);
+    pub const OPTIMIZELEGIBILITY: Word = Word(452);
+    pub const OPTIMIZESPEED: Word = Word(453);
+    pub const ORDINAL: Word = Word(454);
+    pub const ORIGIN: Word = Word(455);
+    pub const ORNAMENTS: Word = Word(456);
+    pub const OUTSET: Word = Word(457);
+    pub const OUTSIDE: Word = Word(458);
+    pub const OVER: Word = Word(459);
+    pub const OVERFLOW: Word = Word(460);
+    pub const OVERLAP_JOIN: Word = Word(461);
+    pub const OVERLAY: Word = Word(462);
+    pub const OVERLINE: Word = Word(463);
+    pub const PADDING_BOX: Word = Word(464);
+    pub const PAGE: Word = Word(465);
+    pub const PAGINATE: Word = Word(466);
+    pub const PAINT: Word = Word(467);
+    pub const PAINTED: Word = Word(468);
+    pub const PAIR: Word = Word(469);
+    pub const PALETTE_MIX: Word = Word(470);
+    pub const PAN_DOWN: Word = Word(471);
+    pub const PAN_LEFT: Word = Word(472);
+    pub const PAN_RIGHT: Word = Word(473);
+    pub const PAN_UP: Word = Word(474);
+    pub const PAN_X: Word = Word(475);
+    pub const PAN_Y: Word = Word(476);
+    pub const PATH: Word = Word(477);
+    pub const PAUSED: Word = Word(478);
+    pub const PERSPECTIVE: Word = Word(479);
+    pub const PETITE_CAPS: Word = Word(480);
+    pub const PI: Word = Word(481);
+    pub const PINCH_ZOOM: Word = Word(482);
+    pub const PIXELATED: Word = Word(483);
+    pub const PLAINTEXT: Word = Word(484);
+    pub const PLUS_LIGHTER: Word = Word(485);
+    pub const POINTER: Word = Word(486);
+    pub const POLYGON: Word = Word(487);
+    pub const PORTRAIT: Word = Word(488);
+    pub const POSITION: Word = Word(489);
+    pub const POW: Word = Word(490);
+    pub const PRE: Word = Word(491);
+    pub const PRE_LINE: Word = Word(492);
+    pub const PRE_WRAP: Word = Word(493);
+    pub const PRESERVE: Word = Word(494);
+    pub const PRESERVE_3D: Word = Word(495);
+    pub const PRESERVE_BREAKS: Word = Word(496);
+    pub const PRESERVE_PARENT_COLOR: Word = Word(497);
+    pub const PRESERVE_SPACES: Word = Word(498);
+    pub const PRETTY: Word = Word(499);
+    pub const PRINT: Word = Word(500);
+    pub const PROGRESS: Word = Word(501);
+    pub const PROGRESS_BAR: Word = Word(502);
+    pub const PROPHOTO_RGB: Word = Word(503);
+    pub const PROPORTIONAL_NUMS: Word = Word(504);
+    pub const PROPORTIONAL_WIDTH: Word = Word(505);
+    pub const PROXIMITY: Word = Word(506);
+    pub const PUSH_BUTTON: Word = Word(507);
+    pub const R: Word = Word(508);
+    pub const RADIAL_GRADIENT: Word = Word(509);
+    pub const RADIO: Word = Word(510);
+    pub const RAISE: Word = Word(511);
+    pub const RAY: Word = Word(512);
+    pub const READ_ONLY: Word = Word(513);
+    pub const READ_WRITE: Word = Word(514);
+    pub const READ_WRITE_PLAINTEXT_ONLY: Word = Word(515);
+    pub const REC2020: Word = Word(516);
+    pub const RECT: Word = Word(517);
+    pub const RECTO: Word = Word(518);
+    pub const REGION: Word = Word(519);
+    pub const RELATIVE: Word = Word(520);
+    pub const REM: Word = Word(521);
+    pub const REPEAT: Word = Word(522);
+    pub const REPEAT_X: Word = Word(523);
+    pub const REPEAT_Y: Word = Word(524);
+    pub const REPEATING_CONIC_GRADIENT: Word = Word(525);
+    pub const REPEATING_LINEAR_GRADIENT: Word = Word(526);
+    pub const REPEATING_RADIAL_GRADIENT: Word = Word(527);
+    pub const REPLACE: Word = Word(528);
+    pub const RESET_SIZE: Word = Word(529);
+    pub const REVERSE: Word = Word(530);
+    pub const REVERSED: Word = Word(531);
+    pub const REVERT: Word = Word(532);
+    pub const REVERT_LAYER: Word = Word(533);
+    pub const REVERT_RULE: Word = Word(534);
+    pub const RGB: Word = Word(535);
+    pub const RGBA: Word = Word(536);
+    pub const RIDGE: Word = Word(537);
+    pub const RIGHT: Word = Word(538);
+    pub const ROOT: Word = Word(539);
+    pub const ROTATE: Word = Word(540);
+    pub const ROTATE3D: Word = Word(541);
+    pub const ROTATEX: Word = Word(542);
+    pub const ROTATEY: Word = Word(543);
+    pub const ROTATEZ: Word = Word(544);
+    pub const ROUND: Word = Word(545);
+    pub const ROW: Word = Word(546);
+    pub const ROW_OVER_COLUMN: Word = Word(547);
+    pub const ROW_RESIZE: Word = Word(548);
+    pub const ROW_REVERSE: Word = Word(549);
+    pub const RTL: Word = Word(550);
+    pub const RUBY: Word = Word(551);
+    pub const RUBY_BASE: Word = Word(552);
+    pub const RUBY_BASE_CONTAINER: Word = Word(553);
+    pub const RUBY_TEXT: Word = Word(554);
+    pub const RUBY_TEXT_CONTAINER: Word = Word(555);
+    pub const RUN_IN: Word = Word(556);
+    pub const RUNNING: Word = Word(557);
+    pub const S: Word = Word(558);
+    pub const S_RESIZE: Word = Word(559);
+    pub const SAFE: Word = Word(560);
+    pub const SANS_SERIF: Word = Word(561);
+    pub const SATURATE: Word = Word(562);
+    pub const SATURATION: Word = Word(563);
+    pub const SCALE: Word = Word(564);
+    pub const SCALE_DOWN: Word = Word(565);
+    pub const SCALE3D: Word = Word(566);
+    pub const SCALEX: Word = Word(567);
+    pub const SCALEY: Word = Word(568);
+    pub const SCALEZ: Word = Word(569);
+    pub const SCOOP: Word = Word(570);
+    pub const SCREEN: Word = Word(571);
+    pub const SCROLL: Word = Word(572);
+    pub const SCROLL_POSITION: Word = Word(573);
+    pub const SCROLL_STATE: Word = Word(574);
+    pub const SE_RESIZE: Word = Word(575);
+    pub const SEARCHFIELD: Word = Word(576);
+    pub const SEARCHFIELD_CANCEL_BUTTON: Word = Word(577);
+    pub const SELF: Word = Word(578);
+    pub const SELF_BLOCK: Word = Word(579);
+    pub const SELF_BLOCK_END: Word = Word(580);
+    pub const SELF_BLOCK_START: Word = Word(581);
+    pub const SELF_END: Word = Word(582);
+    pub const SELF_INLINE: Word = Word(583);
+    pub const SELF_INLINE_END: Word = Word(584);
+    pub const SELF_INLINE_START: Word = Word(585);
+    pub const SELF_START: Word = Word(586);
+    pub const SELF_X_END: Word = Word(587);
+    pub const SELF_X_START: Word = Word(588);
+    pub const SELF_Y_END: Word = Word(589);
+    pub const SELF_Y_START: Word = Word(590);
+    pub const SEMI_CONDENSED: Word = Word(591);
+    pub const SEMI_EXPANDED: Word = Word(592);
+    pub const SEPARATE: Word = Word(593);
+    pub const SEPIA: Word = Word(594);
+    pub const SERIF: Word = Word(595);
+    pub const SESAME: Word = Word(596);
+    pub const SHAPE: Word = Word(597);
+    pub const SHORTER: Word = Word(598);
+    pub const SHOW: Word = Word(599);
+    pub const SIDES: Word = Word(600);
+    pub const SIDEWAYS: Word = Word(601);
+    pub const SIDEWAYS_LR: Word = Word(602);
+    pub const SIDEWAYS_RL: Word = Word(603);
+    pub const SIGN: Word = Word(604);
+    pub const SIMPLIFIED: Word = Word(605);
+    pub const SIN: Word = Word(606);
+    pub const SIZE: Word = Word(607);
+    pub const SKEW: Word = Word(608);
+    pub const SKEWX: Word = Word(609);
+    pub const SKEWY: Word = Word(610);
+    pub const SLASHED_ZERO: Word = Word(611);
+    pub const SLICE: Word = Word(612);
+    pub const SLIDER_HORIZONTAL: Word = Word(613);
+    pub const SLIDER_VERTICAL: Word = Word(614);
+    pub const SMALL: Word = Word(615);
+    pub const SMALL_CAPS: Word = Word(616);
+    pub const SMALL_CAPTION: Word = Word(617);
+    pub const SMALLER: Word = Word(618);
+    pub const SMOOTH: Word = Word(619);
+    pub const SNAP: Word = Word(620);
+    pub const SOFT_LIGHT: Word = Word(621);
+    pub const SOLID: Word = Word(622);
+    pub const SPACE: Word = Word(623);
+    pub const SPACE_ALL: Word = Word(624);
+    pub const SPACE_AROUND: Word = Word(625);
+    pub const SPACE_BETWEEN: Word = Word(626);
+    pub const SPACE_EVENLY: Word = Word(627);
+    pub const SPACE_FIRST: Word = Word(628);
+    pub const SPACES: Word = Word(629);
+    pub const SPAN: Word = Word(630);
+    pub const SPAN_ALL: Word = Word(631);
+    pub const SPAN_BLOCK_END: Word = Word(632);
+    pub const SPAN_BLOCK_START: Word = Word(633);
+    pub const SPAN_BOTTOM: Word = Word(634);
+    pub const SPAN_END: Word = Word(635);
+    pub const SPAN_INLINE_END: Word = Word(636);
+    pub const SPAN_INLINE_START: Word = Word(637);
+    pub const SPAN_LEFT: Word = Word(638);
+    pub const SPAN_RIGHT: Word = Word(639);
+    pub const SPAN_SELF_BLOCK_END: Word = Word(640);
+    pub const SPAN_SELF_BLOCK_START: Word = Word(641);
+    pub const SPAN_SELF_END: Word = Word(642);
+    pub const SPAN_SELF_INLINE_END: Word = Word(643);
+    pub const SPAN_SELF_INLINE_START: Word = Word(644);
+    pub const SPAN_SELF_START: Word = Word(645);
+    pub const SPAN_SELF_X_END: Word = Word(646);
+    pub const SPAN_SELF_X_START: Word = Word(647);
+    pub const SPAN_SELF_Y_END: Word = Word(648);
+    pub const SPAN_SELF_Y_START: Word = Word(649);
+    pub const SPAN_START: Word = Word(650);
+    pub const SPAN_TOP: Word = Word(651);
+    pub const SPAN_X_END: Word = Word(652);
+    pub const SPAN_X_START: Word = Word(653);
+    pub const SPAN_Y_END: Word = Word(654);
+    pub const SPAN_Y_START: Word = Word(655);
+    pub const SPELL_OUT: Word = Word(656);
+    pub const SPELLING_ERROR: Word = Word(657);
+    pub const SQRT: Word = Word(658);
+    pub const SQUARE: Word = Word(659);
+    pub const SQUARE_BUTTON: Word = Word(660);
+    pub const SQUIRCLE: Word = Word(661);
+    pub const SRC: Word = Word(662);
+    pub const SRGB: Word = Word(663);
+    pub const SRGB_LINEAR: Word = Word(664);
+    pub const STABLE: Word = Word(665);
+    pub const STACKED_FRACTIONS: Word = Word(666);
+    pub const STANDARD: Word = Word(667);
+    pub const START: Word = Word(668);
+    pub const STATIC: Word = Word(669);
+    pub const STATUS_BAR: Word = Word(670);
+    pub const STEP_END: Word = Word(671);
+    pub const STEP_START: Word = Word(672);
+    pub const STEPS: Word = Word(673);
+    pub const STICKY: Word = Word(674);
+    pub const STRETCH: Word = Word(675);
+    pub const STRICT: Word = Word(676);
+    pub const STROKE: Word = Word(677);
+    pub const STROKE_BOX: Word = Word(678);
+    pub const STYLE: Word = Word(679);
+    pub const STYLESET: Word = Word(680);
+    pub const STYLISTIC: Word = Word(681);
+    pub const SUB: Word = Word(682);
+    pub const SUBGRID: Word = Word(683);
+    pub const SUBPIXEL_ANTIALIASED: Word = Word(684);
+    pub const SUBTRACT: Word = Word(685);
+    pub const SUPER: Word = Word(686);
+    pub const SUPERELLIPSE: Word = Word(687);
+    pub const SW_RESIZE: Word = Word(688);
+    pub const SWASH: Word = Word(689);
+    pub const SYMBOLIC: Word = Word(690);
+    pub const SYMBOLS: Word = Word(691);
+    pub const SYSTEM_UI: Word = Word(692);
+    pub const TABLE: Word = Word(693);
+    pub const TABLE_CAPTION: Word = Word(694);
+    pub const TABLE_CELL: Word = Word(695);
+    pub const TABLE_COLUMN: Word = Word(696);
+    pub const TABLE_COLUMN_GROUP: Word = Word(697);
+    pub const TABLE_FOOTER_GROUP: Word = Word(698);
+    pub const TABLE_HEADER_GROUP: Word = Word(699);
+    pub const TABLE_ROW: Word = Word(700);
+    pub const TABLE_ROW_GROUP: Word = Word(701);
+    pub const TABS: Word = Word(702);
+    pub const TABULAR_NUMS: Word = Word(703);
+    pub const TAN: Word = Word(704);
+    pub const TEXT: Word = Word(705);
+    pub const TEXT_AFTER_EDGE: Word = Word(706);
+    pub const TEXT_BEFORE_EDGE: Word = Word(707);
+    pub const TEXT_BOTTOM: Word = Word(708);
+    pub const TEXT_TOP: Word = Word(709);
+    pub const TEXTAREA: Word = Word(710);
+    pub const TEXTFIELD: Word = Word(711);
+    pub const THICK: Word = Word(712);
+    pub const THIN: Word = Word(713);
+    pub const TITLING_CAPS: Word = Word(714);
+    pub const TO: Word = Word(715);
+    pub const TO_ZERO: Word = Word(716);
+    pub const TOP: Word = Word(717);
+    pub const TRADITIONAL: Word = Word(718);
+    pub const TRANSLATE: Word = Word(719);
+    pub const TRANSLATE3D: Word = Word(720);
+    pub const TRANSLATEX: Word = Word(721);
+    pub const TRANSLATEY: Word = Word(722);
+    pub const TRANSLATEZ: Word = Word(723);
+    pub const TRIANGLE: Word = Word(724);
+    pub const TRIM_BOTH: Word = Word(725);
+    pub const TRIM_END: Word = Word(726);
+    pub const TRIM_START: Word = Word(727);
+    pub const TYPE: Word = Word(728);
+    pub const UI_MONOSPACE: Word = Word(729);
+    pub const UI_ROUNDED: Word = Word(730);
+    pub const UI_SANS_SERIF: Word = Word(731);
+    pub const UI_SERIF: Word = Word(732);
+    pub const ULTRA_CONDENSED: Word = Word(733);
+    pub const ULTRA_EXPANDED: Word = Word(734);
+    pub const UNDER: Word = Word(735);
+    pub const UNDERLINE: Word = Word(736);
+    pub const UNDERSCORE: Word = Word(737);
+    pub const UNICASE: Word = Word(738);
+    pub const UNICODE: Word = Word(739);
+    pub const UNSAFE: Word = Word(740);
+    pub const UNSET: Word = Word(741);
+    pub const UP: Word = Word(742);
+    pub const UPPERCASE: Word = Word(743);
+    pub const UPRIGHT: Word = Word(744);
+    pub const URL: Word = Word(745);
+    pub const USE_SCRIPT: Word = Word(746);
+    pub const VAR: Word = Word(747);
+    pub const VERSO: Word = Word(748);
+    pub const VERTICAL: Word = Word(749);
+    pub const VERTICAL_LR: Word = Word(750);
+    pub const VERTICAL_RL: Word = Word(751);
+    pub const VERTICAL_TEXT: Word = Word(752);
+    pub const VIEW: Word = Word(753);
+    pub const VIEW_BOX: Word = Word(754);
+    pub const VISIBLE: Word = Word(755);
+    pub const VISIBLEFILL: Word = Word(756);
+    pub const VISIBLEPAINTED: Word = Word(757);
+    pub const VISIBLESTROKE: Word = Word(758);
+    pub const VISUAL: Word = Word(759);
+    pub const VLINE: Word = Word(760);
+    pub const W: Word = Word(761);
+    pub const W_RESIZE: Word = Word(762);
+    pub const WAIT: Word = Word(763);
+    pub const WAVY: Word = Word(764);
+    pub const WEIGHT: Word = Word(765);
+    pub const WIDTH: Word = Word(766);
+    pub const WITH: Word = Word(767);
+    pub const WRAP: Word = Word(768);
+    pub const WRAP_REVERSE: Word = Word(769);
+    pub const X: Word = Word(770);
+    pub const X_END: Word = Word(771);
+    pub const X_LARGE: Word = Word(772);
+    pub const X_SMALL: Word = Word(773);
+    pub const X_START: Word = Word(774);
+    pub const XX_LARGE: Word = Word(775);
+    pub const XX_SMALL: Word = Word(776);
+    pub const XXX_LARGE: Word = Word(777);
+    pub const XYWH: Word = Word(778);
+    pub const XYZ: Word = Word(779);
+    pub const XYZ_D50: Word = Word(780);
+    pub const XYZ_D65: Word = Word(781);
+    pub const Y: Word = Word(782);
+    pub const Y_END: Word = Word(783);
+    pub const Y_START: Word = Word(784);
+    pub const Z: Word = Word(785);
+    pub const ZOOM_IN: Word = Word(786);
+    pub const ZOOM_OUT: Word = Word(787);
 }

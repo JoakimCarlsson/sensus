@@ -690,7 +690,9 @@ impl Reader<'_, '_> {
                     !is_line
                         && !matches!(
                             self.property,
-                            Property::FONT_FAMILY | Property::COLOR_SCHEME
+                            Property::FONT_FAMILY
+                                | Property::COLOR_SCHEME
+                                | Property::VIEW_TRANSITION_GROUP
                         )
                 }
                 _ if self.property == Property::FONT_FAMILY => false,

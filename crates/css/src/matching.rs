@@ -8,6 +8,7 @@ use crate::selector::{
     AttributeTest, CaseRule, Combinator, Comparison, Compound, NamespaceRule, Nth, Selector,
     SelectorList, Simple, State,
 };
+use crate::stage::Parts;
 use crate::style::{FontSizes, Style};
 use crate::token::preprocess;
 use dom::{Atom, Element, Kind, Mode, Namespace, NodeRef, Quirks, Tree, name};
@@ -53,6 +54,17 @@ pub trait Environment {
     /// Reports whether an element has a view transition with one of the types.
     fn has_transition_type(&self, _node: NodeRef, _types: &[Atom]) -> bool {
         false
+    }
+
+    /// Reports whether an element that is not the root has a view transition
+    /// of its own.
+    fn is_scope(&self, _node: NodeRef) -> bool {
+        false
+    }
+
+    /// Returns the view transition of an element while it is shown.
+    fn parts(&self, _node: NodeRef) -> Option<Rc<Parts>> {
+        None
     }
 
     /// Returns the whole address of a text in an attribute.

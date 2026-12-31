@@ -88,11 +88,14 @@ impl Web {
             let Some(scope) = self.scope_of(global) else {
                 continue;
             };
-            if scope.window.is_some() && self.is_holding_frames(scope.document()) {
+            if scope.window.is_some()
+                && (self.is_holding_frames(scope.document()) || self.is_paused(scope.document()))
+            {
                 is_held = true;
                 continue;
             }
             if scope.window.is_some() {
+                self.tell_reveal(global, scope.document());
                 self.enter(scope.realm(), || {
                     self.tell_scrolls(scope.document());
                     if crate::document::info(scope.document())

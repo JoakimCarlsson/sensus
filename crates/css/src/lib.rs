@@ -30,6 +30,7 @@ mod selector;
 mod serialize;
 pub mod sheet;
 pub mod shorthand;
+pub mod stage;
 pub mod style;
 pub mod substitute;
 mod token;

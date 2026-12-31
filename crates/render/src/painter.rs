@@ -13,18 +13,28 @@ use layout::effects;
 use layout::ellipsis::Elision;
 use layout::fragment::Shape;
 use layout::shape::{self, border_box};
-use layout::tree::flag;
+use layout::tree::{BoxId, Shown, flag};
 use layout::view::Clipping;
 use layout::{Corners, Place, Spot, Step, View};
 use paint::{Area, Blend, Clip, Filter, Matrix, Outline, Paint, Rect, Rule, Smoothing, Source};
 use paint::{Surface, Tile};
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
 /// The most pixels a side of a surface has.
 const MOST: i32 = 16_384;
+/// How many pixels something seen in perspective may have.
+const ROOM: f64 = 1e7;
+/// What part of a pixel is there only because numbers are not exact.
+const DUST: f32 = 1.0 / 256.0;
+/// How much finer than the page something is painted at most that is seen from
+/// close by.
+const FINEST: f64 = 16.0;
+/// How much larger something has to be seen to be painted finer.
+const CLOSE: f64 = 1.5;
 
 /// A surface that is painted on.
 pub(crate) struct Layer {
@@ -64,19 +74,6 @@ enum Open {
     Group(Box<Group>),
 }
 
-/// How many pixels around its box a layer in perspective may have.
-const FAR: f32 = 3072.0;
-
-/// Returns the rectangle of some pixels.
-fn rect_of(area: &Area) -> Rect {
-    Rect::new(
-        area.left as f32,
-        area.top as f32,
-        area.width() as f32,
-        area.height() as f32,
-    )
-}
-
 /// Paints a page.
 pub(crate) struct Painter<'a> {
     /// The page.
@@ -101,6 +98,12 @@ pub(crate) struct Painter<'a> {
     pub omits_backgrounds: bool,
     /// What is left out of lines that are too long.
     pub elision: Elision,
+    /// What pictures are being painted of, the innermost one last.
+    pub pictured: Vec<Shown>,
+    /// The colour behind the page.
+    pub base: [u8; 4],
+    /// How far pictures of view transitions reach out of their boxes.
+    pub(crate) reaches: RefCell<HashMap<BoxId, f32>>,
 }
 
 impl<'a> Painter<'a> {
@@ -134,6 +137,9 @@ impl<'a> Painter<'a> {
             is_dark: stage.device().is_dark,
             omits_backgrounds: false,
             elision: view.elided(stage, |node| stage.is_edited(node)),
+            pictured: Vec::new(),
+            base: shot.base,
+            reaches: RefCell::default(),
         }
     }
 
@@ -141,6 +147,12 @@ impl<'a> Painter<'a> {
     pub fn run(mut self) -> Surface {
         let steps = self.view.steps();
         self.find_isolated(steps);
+        self.walk(steps);
+        self.end()
+    }
+
+    /// Goes through steps of painting.
+    pub(crate) fn walk(&mut self, steps: &[Step]) {
         let mut at = 0;
         while at < steps.len() {
             match steps[at] {
@@ -161,11 +173,11 @@ impl<'a> Painter<'a> {
                 Step::Decor(spot) if self.is_seen(spot) => self.decor(spot),
                 Step::Content(spot) if self.is_seen(spot) => self.content(spot),
                 Step::Outline(spot) if self.is_seen(spot) => self.frame(spot),
+                Step::Frozen(spot) => self.frozen(spot),
                 _ => {}
             }
             at += 1;
         }
-        self.end()
     }
 
     /// Returns what was painted.
@@ -195,7 +207,7 @@ impl<'a> Painter<'a> {
     }
 
     /// Finds what is mixed with colors of something in it.
-    fn find_isolated(&mut self, steps: &[Step]) {
+    pub(crate) fn find_isolated(&mut self, steps: &[Step]) {
         let mut open: Vec<u32> = Vec::new();
         for step in steps {
             match step {
@@ -344,7 +356,7 @@ impl<'a> Painter<'a> {
     }
 
     /// Adds a layer for some pixels of the one a map leads to.
-    fn push_layer(&mut self, area: Area, map: Plane) {
+    pub(crate) fn push_layer(&mut self, area: Area, map: Plane) {
         let (width, height) = (area.width() as u32, area.height() as u32);
         let surface = self.layer().surface.sibling(width, height);
         let moved = Plane::translation(-f64::from(area.left), -f64::from(area.top));
@@ -418,10 +430,33 @@ impl<'a> Painter<'a> {
         all
     }
 
+    /// Reports whether nothing of an element is seen because it is transparent.
+    fn is_unseen(&self, spot: u32) -> bool {
+        let style = self.style(spot);
+        let own = &self.view.tree[self.spot(spot).fragment.id];
+        style.number(Property::OPACITY) <= 0.0
+            && !own.is(flag::ANONYMOUS)
+            && own.node.is_some()
+            && style.get(Property::BACKDROP_FILTER).is(Word::NONE)
+            && !matches!(
+                self.spot(spot).fragment.shape,
+                Shape::Text(_) | Shape::Line(_)
+            )
+            && !self.is_captured(spot)
+    }
+
     /// Returns the pixels some spots may change.
-    fn ink(&self, spots: Vec<Range<u32>>, map: &Plane) -> Rect {
+    pub(crate) fn ink(&self, spots: Vec<Range<u32>>, map: &Plane) -> Rect {
         let mut all: Option<Rect> = None;
+        let mut unseen = 0..0;
         for number in spots.into_iter().flatten() {
+            if unseen.contains(&number) {
+                continue;
+            }
+            if self.is_unseen(number) {
+                unseen = number..self.spot(number).end;
+                continue;
+            }
             let fragment = &self.spot(number).fragment;
             let style = self.style(number);
             let size = fragment.size;
@@ -438,6 +473,9 @@ impl<'a> Painter<'a> {
                 }
                 Shape::Line(_) => continue,
                 _ => {
+                    if let Some(own) = self.picture_reach(number) {
+                        reach(own);
+                    }
                     for shadow in crate::decor::shadows(style.get(Property::BOX_SHADOW)) {
                         let own = shadow.blur * 1.5 + shadow.spread.max(0.0);
                         reach(own + shadow.x.abs().max(shadow.y.abs()));
@@ -489,8 +527,17 @@ impl<'a> Painter<'a> {
         }
         let is_element = !own.is(flag::ANONYMOUS) && own.node.is_some();
         let flat = plane.flat();
-        let is = |property: Property, usual: Word| !is_element || style.get(property).is(usual);
-        let opacity = if is_element {
+        let is_pictured = self.pictured.last() == Some(&Shown::Box(self.spot(spot).fragment.id));
+        let is_covered = !is_pictured && !own.is(flag::ROOT) && self.is_captured(spot);
+        let is = |property: Property, usual: Word| {
+            let is_apart = is_pictured
+                && matches!(
+                    property,
+                    Property::MIX_BLEND_MODE | Property::BACKDROP_FILTER
+                );
+            !is_element || is_apart || is_covered || style.get(property).is(usual)
+        };
+        let opacity = if is_element && !is_covered {
             style.number(Property::OPACITY) as f32
         } else {
             1.0
@@ -560,7 +607,7 @@ impl<'a> Painter<'a> {
             return true;
         }
         let below = self.layer().map;
-        let map = if flat.is_some() {
+        let mut map = if flat.is_some() {
             below
         } else {
             let place = Plane::of_place(&self.places[spot as usize]);
@@ -577,16 +624,29 @@ impl<'a> Painter<'a> {
                 area.bottom.saturating_add(by[3] as i32),
             )
         };
-        let ink = Area::around(&self.ink(self.painted_with(spot, steps), &map));
+        let ink = self.ink(self.painted_with(spot, steps), &map);
+        let ink = match flat.is_some() {
+            true => Area::around(&ink),
+            false => Area::around(&ink.grown(-DUST)),
+        };
         let mut area = grow(ink, far);
         let back = [far[2], far[3], far[0], far[1]];
+        let mut change = 1.0;
         if flat.is_some() {
             area = area.shared(&grow(self.clip_area(), back));
-        } else if let Some(seen) = self.seen_through(&map) {
-            let own = border_box(&self.spot(spot).fragment).to_rect();
-            let place = Plane::of_place(&self.places[spot as usize]);
-            let near = map.after(&place).bounds(&own).grown(FAR);
-            area = area.shared(&grow(seen, back)).shared(&Area::around(&near));
+        } else {
+            let (Some(up), Some(down)) = (below.inverse(), map.inverse()) else {
+                return false;
+            };
+            let clip = self.clip_area();
+            let seen = map.after(&up).seen(&rect_of(&clip, 1.0));
+            area = area.shared(&grow(Area::around(&seen), back));
+            let nearest = below.after(&down).growth(&rect_of(&area, 1.0));
+            change = fineness(&area, &clip, nearest);
+            if change != 1.0 {
+                map = Plane::scaling(change).after(&map);
+                area = Area::around(&rect_of(&area, change as f32));
+            }
         }
         if area.is_empty() {
             return false;
@@ -603,21 +663,12 @@ impl<'a> Painter<'a> {
             spot,
             opacity,
             blend,
-            change: has_filter.then_some(grows),
+            change: has_filter.then_some(grows * change as f32),
             onto: below.after(&back),
             clip,
             has_mask,
         })));
         true
-    }
-
-    /// Returns the pixels of a layer that end up where painting has an effect,
-    /// for a layer in perspective that `map` leads to.
-    fn seen_through(&self, map: &Plane) -> Option<Area> {
-        let below = &self.layers.last()?.map;
-        let back = map.after(&below.inverse()?);
-        let seen = back.bounds(&rect_of(&self.clip_area()));
-        Some(Area::around(&seen))
     }
 
     /// Ends something painted as a whole.
@@ -783,6 +834,30 @@ impl<'a> Painter<'a> {
         corners.add(&mut outline, &rect);
         outline
     }
+}
+
+/// Returns the rectangle of an area that is made larger or smaller.
+fn rect_of(area: &Area, by: f32) -> Rect {
+    Rect::new(
+        area.left as f32 * by,
+        area.top as f32 * by,
+        area.width() as f32 * by,
+        area.height() as f32 * by,
+    )
+}
+
+/// Returns how much finer than the page an area in perspective is painted, or
+/// coarser if it has too many pixels, given what can be seen and how much larger
+/// its nearest part looks there.
+fn fineness(area: &Area, clip: &Area, nearest: f64) -> f64 {
+    let count = |area: &Area| f64::from(area.width()) * f64::from(area.height());
+    let pixels = count(area).max(1.0);
+    let most = (ROOM / pixels).sqrt();
+    if nearest < CLOSE || most < 1.0 {
+        return most.min(1.0);
+    }
+    let enough = (4.0 * count(clip) / pixels).sqrt().max(1.0);
+    nearest.min(FINEST).min(enough).min(most)
 }
 
 /// Returns a filter for a page with more pixels.

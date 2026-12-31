@@ -370,6 +370,8 @@ pub struct Response {
     pub tainting: Tainting,
     /// Whether the server named another address on the way.
     pub is_redirected: bool,
+    /// Whether an address on the way had another origin than who asked.
+    pub is_crossed: bool,
     /// Whether the body comes later, in pieces.
     pub is_partial: bool,
     /// Whether a service worker returned it.
@@ -475,6 +477,7 @@ impl Response {
             body,
             tainting: Tainting::Basic,
             is_redirected: false,
+            is_crossed: false,
             is_partial: false,
             is_served: false,
             trip: None,
@@ -1838,5 +1841,6 @@ fn judge(waiting: &mut Waiting, mut response: Response) -> Option<Outcome> {
     response.tainting = waiting.tainting;
     response.url = waiting.request.url.clone();
     response.is_redirected = waiting.hops > 0;
+    response.is_crossed = waiting.hops > 0 && waiting.left != Relation::SameOrigin;
     Some(Ok(response))
 }

@@ -311,6 +311,26 @@ impl Page for Scene<'_> {
         element_info(node).map_or((None, None), |own| own.remembered.get())
     }
 
+    fn has_parts(&self) -> bool {
+        self.web.has_transitions(self.document, true)
+    }
+
+    fn parts(&self, node: NodeRef) -> Option<Rc<css::stage::Parts>> {
+        self.web.parts_of(node)
+    }
+
+    fn has_scopes(&self) -> bool {
+        self.web.has_transitions(self.document, false)
+    }
+
+    fn is_scope(&self, node: NodeRef) -> bool {
+        self.web.is_scope(node)
+    }
+
+    fn held_size(&self, node: NodeRef) -> Option<(f64, f64)> {
+        self.web.held_size(node)
+    }
+
     fn forget(&self, node: NodeRef, is_inline: bool) {
         let Some(own) = element_info(node) else {
             return;

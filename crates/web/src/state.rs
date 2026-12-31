@@ -159,6 +159,14 @@ impl Environment for Live<'_> {
         self.web.has_transition(node, Some(types))
     }
 
+    fn is_scope(&self, node: NodeRef) -> bool {
+        self.web.is_scope(node)
+    }
+
+    fn parts(&self, node: NodeRef) -> Option<Rc<css::stage::Parts>> {
+        self.web.parts_of(node)
+    }
+
     fn slot(&self, node: NodeRef) -> Option<NodeRef> {
         if self.web.has_shadows.get() {
             crate::shadow::assigned_slot(node)

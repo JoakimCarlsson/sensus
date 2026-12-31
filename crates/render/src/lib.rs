@@ -11,10 +11,13 @@ mod outline;
 mod painter;
 pub mod plane;
 mod primitives;
+mod snapshot;
 mod source;
 pub mod svg;
 mod text;
 pub mod trace;
+
+pub use snapshot::{Grain, pictures};
 
 use css::Property;
 use css::style::Style;
@@ -34,6 +37,15 @@ pub struct Highlighted {
     pub to: u32,
     /// How it looks.
     pub overlay: css::cascade::Overlay,
+}
+
+/// The pixels of a part of a page.
+#[derive(Clone, Debug)]
+pub struct Picture {
+    /// The pixels.
+    pub surface: Arc<Surface>,
+    /// Where they are in the box they are of, as `x`, `y`, width and height.
+    pub rect: [f64; 4],
 }
 
 /// What painting asks about a page.
@@ -69,6 +81,18 @@ pub trait Stage: Page {
 
     /// Returns the element an address such as `#name` points to.
     fn target(&self, near: Option<NodeRef>, address: &str) -> Option<NodeRef>;
+
+    /// Returns the picture of an element as it was before the page is changed for
+    /// its view transition.
+    fn frozen_picture(&self, _node: NodeRef) -> Option<Picture> {
+        None
+    }
+
+    /// Returns the picture a view transition of an element has of something with
+    /// a name, as that was before.
+    fn old_picture(&self, _node: NodeRef, _name: dom::Atom) -> Option<Picture> {
+        None
+    }
 }
 
 /// What part of a page is painted, and how.

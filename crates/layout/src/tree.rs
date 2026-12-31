@@ -4,6 +4,7 @@ use crate::counters::{CounterStyles, Counters, Tally, pairs};
 use crate::fonts::Book;
 use css::cascade::{PseudoKey, as_block};
 use css::media::Device;
+use css::stage::{Named, Part, Parts};
 use css::style::Style;
 use css::value::{Unit, Value};
 use css::{Property, Word};
@@ -188,6 +189,33 @@ pub trait Page {
     /// when it was seen last, as far as they are remembered.
     fn remembered(&self, node: NodeRef) -> (Option<f64>, Option<f64>);
 
+    /// Reports whether a view transition of the page or an element is shown.
+    fn has_parts(&self) -> bool {
+        false
+    }
+
+    /// Returns the view transition of an element while it is shown.
+    fn parts(&self, _node: NodeRef) -> Option<Rc<Parts>> {
+        None
+    }
+    /// Reports whether elements that are not the root have view transitions of
+    /// their own.
+    fn has_scopes(&self) -> bool {
+        false
+    }
+
+    /// Reports whether an element that is not the root has a view transition
+    /// of its own.
+    fn is_scope(&self, _node: NodeRef) -> bool {
+        false
+    }
+
+    /// Returns the size of the content of an element that keeps it while its
+    /// view transition waits for a change of the page.
+    fn held_size(&self, _node: NodeRef) -> Option<(f64, f64)> {
+        None
+    }
+
     /// Forgets the size along lines, with `is_inline`, or across them that the
     /// content of an element had when it was seen last.
     fn forget(&self, node: NodeRef, is_inline: bool);
@@ -336,6 +364,10 @@ pub mod flag {
     pub const RUN_IN: u32 = 1 << 27;
     /// It ends after some of its content.
     pub const CLAMPS: u32 = 1 << 28;
+    /// It holds the pictures of a view transition.
+    pub const OVER: u32 = 1 << 29;
+    /// It keeps its size while the page is changed for a view transition.
+    pub const HELD: u32 = 1 << 30;
 }
 
 /// A box.
@@ -439,6 +471,42 @@ impl LayoutBox {
     }
 }
 
+/// What a picture of a view transition shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Shown {
+    /// The whole page.
+    Page,
+    /// The box of an element.
+    Box(BoxId),
+}
+
+/// The boxes that are shown as pictures and not where they are.
+#[derive(Clone, Debug, Default)]
+pub struct Captured {
+    /// The boxes of elements.
+    pub boxes: FastMap<BoxId, ()>,
+    /// Whether the page itself is.
+    pub has_page: bool,
+}
+
+impl Captured {
+    /// Adds an element with its box. `is_root` is whether it is the root
+    /// element, which stands for the page.
+    pub fn add(&mut self, id: BoxId, is_root: bool) -> Shown {
+        if is_root {
+            self.has_page = true;
+            return Shown::Page;
+        }
+        self.boxes.insert(id, ());
+        Shown::Box(id)
+    }
+
+    /// Reports whether nothing is.
+    pub fn is_empty(&self) -> bool {
+        !self.has_page && self.boxes.is_empty()
+    }
+}
+
 /// The boxes of a page.
 #[derive(Debug, Default)]
 pub struct Tree {
@@ -457,6 +525,10 @@ pub struct Tree {
     pub has_skipped: bool,
     /// Whether there is a box that ends after some of its content.
     pub has_clamps: bool,
+    /// What takes part in view transitions and is not painted where it is.
+    pub captured: Captured,
+    /// What the pictures of view transitions show as it is now.
+    pub shows: FastMap<BoxId, Shown>,
 }
 
 impl std::ops::Index<BoxId> for Tree {
@@ -759,6 +831,13 @@ struct Builder<'p> {
     /// The scroll containers around the current box that have scroll markers,
     /// with the boxes those go to.
     groups: Vec<(BoxId, BoxId)>,
+    /// Whether a view transition is shown.
+    has_parts: bool,
+    /// Whether elements have view transitions of their own.
+    has_scopes: bool,
+    /// The elements that view transitions show, with the boxes of the pictures
+    /// of them as they are now.
+    pictures: Vec<(Option<BoxId>, Named)>,
 }
 
 /// Builds the boxes of a page.
@@ -808,6 +887,9 @@ pub fn build(page: &dyn Page, root: Option<NodeRef>) -> Tree {
                 .has_rules_for(&|key| key.is_scroll_marker() && key != PseudoKey::scroll_marker()),
         },
         groups: Vec::new(),
+        has_parts: page.has_parts(),
+        has_scopes: page.has_scopes(),
+        pictures: Vec::new(),
     };
     builder.tree.boxes.push(LayoutBox {
         kind: Kind::Block,
@@ -828,7 +910,11 @@ pub fn build(page: &dyn Page, root: Option<NodeRef>) -> Tree {
     });
     if let Some(root) = root {
         builder.element(BoxId::VIEW, root);
+        if builder.has_parts {
+            builder.transition(BoxId::VIEW, root);
+        }
         builder.settle_block(BoxId::VIEW);
+        builder.note_captured();
         for id in std::mem::take(&mut builder.firsts).into_iter().rev() {
             builder.spread_first(id);
         }
@@ -1031,6 +1117,9 @@ impl Builder<'_> {
             self.tree[group].children.extend(marks);
             self.groups.pop();
         }
+        if self.has_parts && !self.tree[id].is(flag::ROOT) {
+            self.transition(id, node);
+        }
         self.counters.leave();
         self.skipped -= u32::from(is_skipping);
         self.tree[holder].children.extend(buttons);
@@ -1184,6 +1273,108 @@ impl Builder<'_> {
         self.generated(id, node, &style, content);
         self.counters.leave();
         self.settle(id);
+    }
+
+    /// Adds the view transition of an element to a box.
+    fn transition(&mut self, parent: BoxId, node: NodeRef) {
+        let Some(parts) = self.page.parts(node) else {
+            return;
+        };
+        let key = |part: Part, name: Option<Atom>| PseudoKey::Transition(part, name);
+        let first = self.pictures.len();
+        let nodes = parts.groups.iter().filter_map(|group| group.node);
+        self.pictures.extend(nodes.map(|node| (None, node)));
+        let Some(whole) = self.part(parent, node, key(Part::Whole, None), None) else {
+            return;
+        };
+        self.tree[whole].flags |= flag::OVER;
+        let mut next = first;
+        let mut inside: Vec<Option<BoxId>> = Vec::with_capacity(parts.groups.len());
+        for group in &parts.groups {
+            let name = Some(group.name);
+            let around = match group.around {
+                Some(around) => inside[around],
+                None => Some(whole),
+            };
+            let own =
+                around.and_then(|around| self.part(around, node, key(Part::Group, name), None));
+            let pair = own.and_then(|own| self.part(own, node, key(Part::Pair, name), None));
+            let picture = pair.and_then(|pair| self.pictures_of(pair, node, group));
+            if group.node.is_some() {
+                self.pictures[next].0 = picture;
+                next += 1;
+            }
+            inside.push(match own.filter(|_| group.has_inner) {
+                Some(own) => self.part(own, node, key(Part::Children, name), None),
+                None => None,
+            });
+        }
+        for id in (whole.0..self.tree.boxes.len() as u32).rev() {
+            self.settle(BoxId(id));
+        }
+    }
+
+    /// Adds the pictures of something in a view transition as it was and as it
+    /// is. Returns the box of the latter.
+    fn pictures_of(
+        &mut self,
+        pair: BoxId,
+        node: NodeRef,
+        group: &css::stage::Group,
+    ) -> Option<BoxId> {
+        let mut made = [(Part::Old, group.old), (Part::New, group.new)].map(|(part, size)| {
+            let (width, height) = size?;
+            let natural = Natural::sized(width, height);
+            let key = PseudoKey::Transition(part, Some(group.name));
+            self.part(pair, node, key, Some(natural))
+        });
+        made[1].take()
+    }
+
+    /// Adds a pseudo-element of a view transition, which is a picture if it has
+    /// a size of its own.
+    fn part(
+        &mut self,
+        parent: BoxId,
+        node: NodeRef,
+        key: PseudoKey,
+        natural: Option<Natural>,
+    ) -> Option<BoxId> {
+        let mut style = self.page.pseudo(node, key)?;
+        let is_placed = matches!(style.word(Property::POSITION), Word::ABSOLUTE | Word::FIXED);
+        if !is_placed && matches!(key, PseudoKey::Transition(Part::Whole, _)) {
+            let mut own = (*style).clone();
+            own.set(Property::POSITION, Word::ABSOLUTE.into());
+            style = Rc::new(own);
+        }
+        let display = read_display(style.get(Property::DISPLAY));
+        if matches!(display.outer, Outer::Nothing | Outer::Contents) {
+            return None;
+        }
+        let content = natural.map_or(Content::Children, Content::Replaced);
+        let id = self.make(parent, &style, display, &content);
+        self.tree[id].node = Some(node);
+        self.tree[id].pseudo = Some(key);
+        self.tree.by_pseudo.insert((node, key), id);
+        self.set_flags(id, None);
+        Some(id)
+    }
+
+    /// Notes which boxes view transitions show as pictures.
+    fn note_captured(&mut self) {
+        for (picture, (node, key)) in std::mem::take(&mut self.pictures) {
+            let id = match key {
+                Some(key) => self.tree.by_pseudo.get(&(node, key)),
+                None => self.tree.by_node.get(&node),
+            };
+            if let Some(id) = id.copied() {
+                let is_root = self.tree[id].is(flag::ROOT);
+                let shown = self.tree.captured.add(id, is_root);
+                if let Some(picture) = picture {
+                    self.tree.shows.insert(picture, shown);
+                }
+            }
+        }
     }
 
     /// Adds what is between the page and an element that is in front of it, at
@@ -1639,6 +1830,14 @@ impl Builder<'_> {
             || matches!(own.kind, Kind::Cell | Kind::Caption)
         {
             flags |= flag::CONTEXT;
+        }
+        if self.has_scopes
+            && let Some(node) = node.filter(|node| !is_line_part && self.page.is_scope(*node))
+        {
+            flags |= flag::HOLDS_OUT | flag::HOLDS_FIXED | flag::CONTEXT | flag::WILL_STACK;
+            if self.page.held_size(node).is_some() {
+                flags |= flag::HELD | flag::SIZED_INLINE | flag::SIZED_BLOCK;
+            }
         }
         if is_root {
             flags |= flag::ROOT | flag::CONTEXT;

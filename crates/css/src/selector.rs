@@ -1,5 +1,6 @@
 //! Selectors, Level 4: their parts and how they are parsed.
 
+use crate::stage::{Part, PartTest};
 use crate::token::{Token, Tokenizer, preprocess};
 use dom::{Atom, Namespace};
 use std::ops::{Add, AddAssign};
@@ -327,6 +328,9 @@ pub enum PseudoElement {
     Cue(Box<[Compound]>),
     /// `::highlight()` with the name programs gave it, or for all names.
     Highlight(Option<Atom>),
+    /// A part of a view transition, with the groups it is for unless it is
+    /// that around all of them.
+    Transition(Part, Option<Box<PartTest>>),
     /// One that is valid but never rendered here.
     Other(Atom),
 }
@@ -336,9 +340,7 @@ impl PseudoElement {
     /// transition, and else whether it takes an argument.
     fn transition_part(&self) -> Option<bool> {
         match self {
-            PseudoElement::Other(name) if name.as_str().starts_with("view-transition") => {
-                Some(name.as_str().ends_with(')'))
-            }
+            PseudoElement::Transition(_, test) => Some(test.is_some()),
             _ => None,
         }
     }
@@ -670,6 +672,9 @@ impl<'t, 'a> Parser<'t, 'a> {
                     inner.fold(Specificity::NAME, Specificity::add)
                 });
                 inner.max().unwrap_or(Specificity::NAME)
+            }
+            Some(PseudoElement::Transition(_, Some(test))) if test.is_universal() => {
+                Specificity::default()
             }
             Some(_) => Specificity::NAME,
         };
@@ -1038,18 +1043,17 @@ impl<'t, 'a> Parser<'t, 'a> {
                 let name = format!("scroll-button({side})");
                 is_known.then(|| PseudoElement::Other(Atom::new(&name)))
             }
-            "view-transition-group"
-            | "view-transition-image-pair"
-            | "view-transition-old"
-            | "view-transition-new"
-            | "view-transition-group-children" => self.transition_argument(name),
-            _ => None,
+            _ => {
+                let part = Part::with_argument(name)?;
+                let test = self.transition_argument()?;
+                Some(PseudoElement::Transition(part, Some(Box::new(test))))
+            }
         }
     }
 
     /// Reads which parts of a view transition a pseudo-element is for: a name
     /// or `*`, classes after periods, or both.
-    fn transition_argument(&mut self, function: &str) -> Option<PseudoElement> {
+    fn transition_argument(&mut self) -> Option<PartTest> {
         let reserved = [
             "default",
             "unset",
@@ -1059,25 +1063,26 @@ impl<'t, 'a> Parser<'t, 'a> {
             "revert-layer",
         ];
         let is_allowed = |name: &str| !reserved.iter().any(|own| own.eq_ignore_ascii_case(name));
-        let mut text = format!("{function}(");
-        let mut is_empty = true;
-        if self.eat(&Token::Delim('*')) {
-            text.push('*');
-            is_empty = false;
-        } else if let Some(name) = self.ident() {
+        let mut test = PartTest {
+            name: None,
+            has_star: self.eat(&Token::Delim('*')),
+            classes: Box::default(),
+        };
+        if !test.has_star
+            && let Some(name) = self.ident()
+        {
             is_allowed(name).then_some(())?;
-            text.push_str(name);
-            is_empty = false;
+            test.name = Some(Atom::new(name));
         }
+        let mut classes = Vec::new();
         while self.eat(&Token::Delim('.')) {
             let class = self.ident()?;
             is_allowed(class).then_some(())?;
-            text.push('.');
-            text.push_str(class);
-            is_empty = false;
+            classes.push(Atom::new(class));
         }
-        text.push(')');
-        (!is_empty).then(|| PseudoElement::Other(Atom::new(&text)))
+        test.classes = classes.into();
+        let is_empty = !test.has_star && test.is_universal();
+        (!is_empty).then_some(test)
     }
 
     /// Reads the arguments of a pseudo-class.
@@ -1314,11 +1319,11 @@ fn pseudo_element(name: &str) -> Option<PseudoElement> {
         "backdrop" => PseudoElement::Backdrop,
         "file-selector-button" | "-webkit-file-upload-button" => PseudoElement::FileSelectorButton,
         "details-content" => PseudoElement::DetailsContent,
+        "view-transition" => PseudoElement::Transition(Part::Whole, None),
         "cue"
         | "grammar-error"
         | "spelling-error"
         | "target-text"
-        | "view-transition"
         | "search-text"
         | "checkmark"
         | "picker-icon"

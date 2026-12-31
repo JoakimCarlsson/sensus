@@ -217,6 +217,8 @@ pub struct ElementInfo {
     pub was_skipping: Cell<Option<bool>>,
     /// The sizes along and across lines its content had when it was seen last.
     pub remembered: Cell<(Option<f64>, Option<f64>)>,
+    /// The number in the names view transitions make for it, or 0.
+    pub number: Cell<u32>,
 }
 
 unsafe impl Trace for ElementInfo {

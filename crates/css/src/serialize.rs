@@ -4,6 +4,7 @@ use crate::selector::{
     AttributeTest, CaseRule, Combinator, Comparison, Compound, Name, NamespaceRule, Nth,
     PseudoElement, Selector, SelectorList, Simple,
 };
+use crate::stage::PartTest;
 use crate::value::{write_name, write_text};
 use dom::Namespace;
 use std::fmt::{self, Display, Formatter, Write};
@@ -196,6 +197,21 @@ fn write_simple(out: &mut String, simple: &Simple) {
     };
 }
 
+/// Writes which groups of a view transition a pseudo-element is for.
+fn write_part_test(out: &mut String, test: &PartTest) {
+    out.push('(');
+    match test.name {
+        Some(name) => write_name(out, name.as_str()),
+        None if test.has_star => out.push('*'),
+        None => {}
+    }
+    for class in &test.classes {
+        out.push('.');
+        write_name(out, class.as_str());
+    }
+    out.push(')');
+}
+
 impl PseudoElement {
     /// Writes the pseudo-element with its colons.
     pub fn write(&self, out: &mut String) {
@@ -246,6 +262,13 @@ impl PseudoElement {
                     None => out.push('*'),
                 }
                 out.push(')');
+                return;
+            }
+            PseudoElement::Transition(part, test) => {
+                let _ = write!(out, "::{}", part.name());
+                if let Some(test) = test {
+                    write_part_test(out, test);
+                }
                 return;
             }
             PseudoElement::Other(name) => name.as_str(),

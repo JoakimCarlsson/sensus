@@ -5,7 +5,8 @@ use crate::engine::{Engine, INSETS, Pages, Space, length};
 use crate::fragment::{Fragment, Shape};
 use crate::geometry::{Bounds, Len, Offset, Size};
 use crate::motion;
-use crate::tree::{BoxId, Control, Kind, LayoutBox, Page, Tree, build, flag, is_transformed};
+use crate::tree::{BoxId, Captured, Control, Kind, LayoutBox, Page, Shown};
+use crate::tree::{Tree, build, flag, is_transformed};
 use css::style::Style;
 use css::transform::Matrix;
 use css::value::Value;
@@ -51,6 +52,9 @@ pub enum Step {
     Leave(u32),
     /// Paints the outline of a box.
     Outline(u32),
+    /// Paints a box as it was before the page is changed for a view
+    /// transition.
+    Frozen(u32),
 }
 
 /// A page that was laid out.
@@ -68,6 +72,8 @@ pub struct View {
     by_box: Vec<(BoxId, u32)>,
     /// The steps of painting.
     steps: OnceCell<Vec<Step>>,
+    /// What the order of painting depends on.
+    plan: OnceCell<Rc<Plan>>,
 }
 
 /// Where something is: a place, moved by a map if there is one.
@@ -308,6 +314,9 @@ impl Clipping {
 /// The `z-index` from which on is what is shown in front of the page.
 const FRONT: i64 = 1 << 40;
 
+/// The `z-index` of a view transition in the element it is for.
+const OVER: i64 = 1 << 50;
+
 /// How many boxes with `position: sticky` around another one move it too.
 const STICKY_DEPTH: usize = 8;
 
@@ -360,15 +369,30 @@ fn is_context(tree: &Tree, id: BoxId) -> bool {
         || !is(Property::CLIP_PATH, Word::NONE)
         || !is(Property::CLIP, Word::AUTO)
         || !is(Property::MASK_IMAGE, Word::NONE)
-        || own.is(flag::WILL_STACK)
+        || own.is(flag::WILL_STACK | flag::OVER)
 }
 
-/// Writes the steps of painting.
-struct Order<'v> {
-    /// The page.
-    view: &'v View,
-    /// What was written.
-    steps: Vec<Step>,
+/// Reports whether a style makes what is in a box one flat thing even if
+/// `transform-style` asks for depth.
+fn is_grouping(style: &Style) -> bool {
+    let is_open = |property: Property| matches!(style.word(property), Word::VISIBLE | Word::CLIP);
+    let has = |property: Property, usual: Word| !style.get(property).is(usual);
+    !is_open(Property::OVERFLOW_X)
+        || !is_open(Property::OVERFLOW_Y)
+        || style.number(Property::OPACITY) < 1.0
+        || has(Property::FILTER, Word::NONE)
+        || has(Property::BACKDROP_FILTER, Word::NONE)
+        || has(Property::CLIP, Word::AUTO)
+        || has(Property::CLIP_PATH, Word::NONE)
+        || has(Property::ISOLATION, Word::AUTO)
+        || has(Property::MASK_IMAGE, Word::NONE)
+        || has(Property::MIX_BLEND_MODE, Word::NORMAL)
+        || has(Property::VIEW_TRANSITION_NAME, Word::NONE)
+        || crate::tree::contains(style, Word::PAINT)
+}
+
+/// What the order of painting a page depends on.
+struct Plan {
     /// Where each box stands as written, by its number. Those that are not among
     /// the children of others have 0.
     order: Vec<u32>,
@@ -381,6 +405,20 @@ struct Order<'v> {
     strays: FastMap<u32, Vec<u32>>,
     /// Which spots are among those.
     is_stray: Vec<bool>,
+}
+
+/// Writes the steps of painting.
+struct Order<'v> {
+    /// The page.
+    view: &'v View,
+    /// What was written.
+    steps: Vec<Step>,
+    /// What the order depends on.
+    plan: Rc<Plan>,
+    /// What is shown as a picture and not where it is.
+    captured: &'v Captured,
+    /// What a picture is made of, if one is.
+    picture: Option<Shown>,
 }
 
 /// Something that is painted at its own turn.
@@ -421,32 +459,140 @@ fn written_order(tree: &Tree) -> Vec<u32> {
     order
 }
 
-impl<'v> Order<'v> {
+/// Reports whether a spot is that of a box, not a line or text.
+fn is_box(view: &View, spot: u32) -> bool {
+    !matches!(
+        view.spots[spot as usize].fragment.shape,
+        Shape::Text(_) | Shape::Line(_)
+    )
+}
+
+/// Finds out whether a box has its own turn.
+fn has_own_turn(view: &View, spot: u32) -> bool {
+    if !is_box(view, spot) {
+        return false;
+    }
+    let id = view.spots[spot as usize].fragment.id;
+    let own = &view.tree[id];
+    let is_placed = !own.is(flag::ANONYMOUS)
+        && own.node.is_some()
+        && own.style.word(Property::POSITION) != Word::STATIC;
+    is_placed || is_context(&view.tree, id)
+}
+
+impl Plan {
     /// Finds out what painting a page depends on.
-    fn new(view: &'v View) -> Order<'v> {
-        let mut order = Order {
-            view,
-            steps: Vec::with_capacity(view.spots.len() * 2),
+    fn new(view: &View) -> Plan {
+        let numbers = 0..view.spots.len() as u32;
+        let mut plan = Plan {
             order: written_order(&view.tree),
-            apart: Vec::new(),
+            apart: numbers
+                .clone()
+                .map(|spot| has_own_turn(view, spot))
+                .collect(),
             floating: vec![false; view.spots.len()],
             strays: FastMap::default(),
             is_stray: vec![false; view.spots.len()],
         };
-        let numbers = 0..view.spots.len() as u32;
-        order.apart = numbers
-            .clone()
-            .map(|spot| order.has_own_turn(spot))
-            .collect();
         for spot in numbers.rev() {
-            let is_float = order.is_box(spot) && view.tree[order.id(spot)].is(flag::FLOATS);
-            if is_float || order.floating[spot as usize] {
-                order.floating[spot as usize] = true;
-                order.floating[view.spots[spot as usize].parent as usize] = true;
+            let id = view.spots[spot as usize].fragment.id;
+            let is_float = is_box(view, spot) && view.tree[id].is(flag::FLOATS);
+            if is_float || plan.floating[spot as usize] {
+                plan.floating[spot as usize] = true;
+                plan.floating[view.spots[spot as usize].parent as usize] = true;
             }
         }
-        order.find_strays();
-        order
+        plan.find_strays(view);
+        plan
+    }
+
+    /// Finds what is placed in a box around the one it is painted with, as an
+    /// absolute box in one that is only transparent is.
+    fn find_strays(&mut self, view: &View) {
+        let tree = &view.tree;
+        let id = |spot: u32| view.spots[spot as usize].fragment.id;
+        let mut wholes: FastMap<BoxId, u32> = FastMap::default();
+        for spot in 0..view.spots.len() as u32 {
+            if is_box(view, spot) && is_context(tree, id(spot)) {
+                wholes.insert(id(spot), spot);
+            }
+        }
+        for spot in 1..view.spots.len() as u32 {
+            let own = &tree[id(spot)];
+            let is_out = own.is(flag::OUT) && !view.spots[spot as usize].fragment.is_hidden;
+            if !self.apart[spot as usize] || !is_out || own.is(flag::TOP) {
+                continue;
+            }
+            let mut whole = own.parent;
+            while whole != BoxId::VIEW && !wholes.contains_key(&whole) {
+                whole = tree[whole].parent;
+            }
+            let mut around = view.spots[spot as usize].parent;
+            while around != 0 && id(around) != whole {
+                around = view.spots[around as usize].parent;
+            }
+            if id(around) != whole {
+                self.is_stray[spot as usize] = true;
+                let last = wholes.get(&whole).copied().unwrap_or(0);
+                self.strays.entry(last).or_default().push(spot);
+            }
+        }
+    }
+}
+
+impl<'v> Order<'v> {
+    /// Starts to write the steps of painting a page, or a picture of a part of
+    /// it.
+    fn new(view: &'v View, captured: &'v Captured, picture: Option<Shown>) -> Order<'v> {
+        Order {
+            view,
+            steps: Vec::with_capacity(match picture {
+                Some(Shown::Box(_)) => 16,
+                _ => view.spots.len() * 2,
+            }),
+            plan: view.plan.get_or_init(|| Rc::new(Plan::new(view))).clone(),
+            captured,
+            picture,
+        }
+    }
+
+    /// Reports whether something with a turn of its own is not painted where
+    /// it is.
+    fn is_left_out(&self, spot: u32) -> bool {
+        let id = self.id(spot);
+        let own = &self.view.tree[id];
+        if own.is(flag::OVER) {
+            return match self.picture {
+                Some(Shown::Page) => own.parent == BoxId::VIEW,
+                Some(Shown::Box(around)) => own.parent == around,
+                None => false,
+            };
+        }
+        if own.is(flag::ROOT) {
+            return self.captured.has_page && self.picture != Some(Shown::Page);
+        }
+        self.captured.boxes.contains_key(&id) && !self.has_over(spot)
+    }
+
+    /// Reports whether an element shows a view transition of its own.
+    fn has_over(&self, spot: u32) -> bool {
+        let tree = &self.view.tree;
+        let last = tree[self.id(spot)].children.last();
+        last.is_some_and(|last| tree[*last].is(flag::OVER))
+    }
+
+    /// Reports whether only the view transition in a box is painted.
+    fn is_covered(&self, spot: u32) -> bool {
+        if self.captured.is_empty() {
+            return false;
+        }
+        if spot == 0 {
+            return self.captured.has_page && self.picture != Some(Shown::Page);
+        }
+        let id = self.id(spot);
+        self.captured.boxes.contains_key(&id)
+            && self.picture != Some(Shown::Box(id))
+            && self.has_over(spot)
     }
 
     /// Returns the numbers of the spots directly in another one.
@@ -468,63 +614,12 @@ impl<'v> Order<'v> {
 
     /// Reports whether a spot is that of a box, not a line or text.
     fn is_box(&self, spot: u32) -> bool {
-        !matches!(
-            self.view.spots[spot as usize].fragment.shape,
-            Shape::Text(_) | Shape::Line(_)
-        )
+        is_box(self.view, spot)
     }
 
     /// Reports whether a spot has its own turn.
     fn is_apart(&self, spot: u32) -> bool {
-        self.apart[spot as usize]
-    }
-
-    /// Finds out whether a box has its own turn.
-    fn has_own_turn(&self, spot: u32) -> bool {
-        if !self.is_box(spot) {
-            return false;
-        }
-        let id = self.id(spot);
-        let own = &self.view.tree[id];
-        let is_placed = !own.is(flag::ANONYMOUS)
-            && own.node.is_some()
-            && own.style.word(Property::POSITION) != Word::STATIC;
-        is_placed || is_context(&self.view.tree, id)
-    }
-
-    /// Finds what is placed in a box around the one it is painted with, as an
-    /// absolute box in one that is only transparent is.
-    fn find_strays(&mut self) {
-        let tree = &self.view.tree;
-        let mut wholes: FastMap<BoxId, u32> = FastMap::default();
-        for spot in 0..self.view.spots.len() as u32 {
-            if self.is_box(spot) && is_context(tree, self.id(spot)) {
-                wholes.insert(self.id(spot), spot);
-            }
-        }
-        for spot in 1..self.view.spots.len() as u32 {
-            let own = &tree[self.id(spot)];
-            if !self.is_apart(spot)
-                || !own.is(flag::OUT)
-                || own.is(flag::TOP)
-                || self.view.spots[spot as usize].fragment.is_hidden
-            {
-                continue;
-            }
-            let mut whole = own.parent;
-            while whole != BoxId::VIEW && !wholes.contains_key(&whole) {
-                whole = tree[whole].parent;
-            }
-            let mut around = self.view.spots[spot as usize].parent;
-            while around != 0 && self.id(around) != whole {
-                around = self.view.spots[around as usize].parent;
-            }
-            if self.id(around) != whole {
-                self.is_stray[spot as usize] = true;
-                let last = wholes.get(&whole).copied().unwrap_or(0);
-                self.strays.entry(last).or_default().push(spot);
-            }
-        }
+        self.plan.apart[spot as usize]
     }
 
     /// Reports whether what is in a box never mixes with what is around, as the
@@ -546,7 +641,7 @@ impl<'v> Order<'v> {
         for child in self.children(spot) {
             if !self.is_apart(child) {
                 self.gather(child, layers);
-            } else if !self.is_stray[child as usize] {
+            } else if !self.plan.is_stray[child as usize] {
                 self.gather_one(child, layers);
             }
         }
@@ -554,6 +649,9 @@ impl<'v> Order<'v> {
 
     /// Collects something that has its own turn, with what is in it.
     fn gather_one(&self, child: u32, layers: &mut Vec<Layer>) {
+        if self.is_left_out(child) {
+            return;
+        }
         let id = self.id(child);
         let own = &self.view.tree[id];
         let is_whole = is_context(&self.view.tree, id);
@@ -561,6 +659,8 @@ impl<'v> Order<'v> {
         let index = if own.is(flag::TOP) {
             let front = self.view.tree.fronts.get(&id).copied();
             FRONT + i64::from(front.unwrap_or(0))
+        } else if own.is(flag::OVER) {
+            OVER
         } else if is_placed || own.is(flag::ITEM) {
             own.style.number(Property::Z_INDEX) as i64
         } else {
@@ -633,7 +733,8 @@ impl<'v> Order<'v> {
     fn layers(&mut self, layers: &[Layer], whole: u32, is_open: &mut bool) {
         let is_clipping = self.view.is_clipping(whole);
         for layer in layers {
-            let is_cut = is_clipping && !self.is_stray[layer.spot as usize];
+            let is_over = self.view.tree[self.id(layer.spot)].is(flag::OVER);
+            let is_cut = is_clipping && !is_over && !self.plan.is_stray[layer.spot as usize];
             self.set_clip(whole, is_open, is_cut);
             self.layer(layer, whole);
         }
@@ -654,17 +755,31 @@ impl<'v> Order<'v> {
 
     /// Puts layers in the order they are painted in.
     fn sort(&self, layers: &mut [Layer]) {
-        layers.sort_by_key(|layer| (layer.index, self.order[self.id(layer.spot).0 as usize]));
+        layers.sort_by_key(|layer| {
+            let place = self.id(layer.spot).0 as usize;
+            (layer.index, self.plan.order[place])
+        });
     }
 
     /// Paints a box as a whole, with everything in it.
     fn whole(&mut self, spot: u32) {
+        let id = self.id(spot);
+        if spot != 0 && self.view.tree[id].is(flag::HELD) && self.picture != Some(Shown::Box(id)) {
+            self.steps.push(Step::Frozen(spot));
+            return;
+        }
         self.steps.push(Step::Enter(spot));
+        if self.is_covered(spot) {
+            self.over(spot);
+            self.steps.push(Step::Leave(spot));
+            return;
+        }
         self.steps.push(Step::Decor(spot));
         let mut layers = Vec::new();
         self.gather(spot, &mut layers);
-        for stray in self.strays.remove(&spot).unwrap_or_default() {
-            self.gather_one(stray, &mut layers);
+        let plan = self.plan.clone();
+        for stray in plan.strays.get(&spot).into_iter().flatten() {
+            self.gather_one(*stray, &mut layers);
         }
         self.sort(&mut layers);
         let is_clipping = self.view.is_clipping(spot);
@@ -677,6 +792,17 @@ impl<'v> Order<'v> {
         self.set_clip(spot, &mut is_open, false);
         self.steps.push(Step::Outline(spot));
         self.steps.push(Step::Leave(spot));
+    }
+
+    /// Paints only the view transition in a box.
+    fn over(&mut self, spot: u32) {
+        let tree = &self.view.tree;
+        let found = self
+            .children(spot)
+            .find(|child| tree[self.id(*child)].is(flag::OVER));
+        if let Some(over) = found {
+            self.whole(over);
+        }
     }
 
     /// Paints a box at once, but not what has its own turn.
@@ -746,7 +872,7 @@ impl<'v> Order<'v> {
 
     /// Paints what floats.
     fn floats(&mut self, spot: u32) {
-        if !self.floating[spot as usize] {
+        if !self.plan.floating[spot as usize] {
             return;
         }
         for child in self.children(spot) {
@@ -862,6 +988,7 @@ impl View {
             long_lines,
             by_box,
             steps: OnceCell::new(),
+            plan: OnceCell::new(),
         }
     }
 
@@ -871,6 +998,25 @@ impl View {
         let own = self.by_box[start..].iter();
         own.take_while(move |(own, _)| *own == id)
             .map(|(_, spot)| *spot)
+    }
+
+    /// Returns the box of something with a name, if it is shown.
+    pub fn named_box(&self, (node, key): css::stage::Named) -> Option<BoxId> {
+        match key {
+            Some(key) => self.tree.by_pseudo.get(&(node, key)).copied(),
+            None => self.box_of(node),
+        }
+    }
+
+    /// Returns the spots that make up what is seen of a box: its own without its
+    /// lines, and those of the blocks in it if it is a part of lines.
+    pub fn pieces_of(&self, id: BoxId) -> Vec<u32> {
+        let mut found: Vec<u32> = self
+            .spots_of(id)
+            .filter(|spot| is_box(self, *spot))
+            .collect();
+        found.extend(self.blocks_in(id));
+        found
     }
 
     /// Returns the spots of the blocks that are in a box in a line.
@@ -1107,10 +1253,14 @@ impl View {
         node.map_or((0.0, 0.0), |node| page.scroll(node))
     }
 
-    /// Reports whether a spot stays where it is when the window is scrolled.
+    /// Reports whether a spot stays where it is when what is around it is
+    /// scrolled.
     fn is_fixed(&self, number: u32) -> bool {
         let own = &self.tree[self.spot(number).fragment.id];
-        own.is(flag::OUT) && own.style.word(Property::POSITION) == Word::FIXED
+        own.is(flag::OVER)
+            || self.spot(number).parent == 0
+                && own.is(flag::OUT)
+                && own.style.word(Property::POSITION) == Word::FIXED
     }
 
     /// Returns the map of a box that is turned or made larger, with its origin.
@@ -1180,16 +1330,35 @@ impl View {
         Some(Matrix::translation(x, y, 0.0).after(&map).after(&back))
     }
 
+    /// Reports whether what is in a spot lies in its plane and not in the space
+    /// around it. Lines and boxes no element made leave that to others.
+    fn is_plane(&self, number: u32) -> bool {
+        let fragment = &self.spot(number).fragment;
+        let own = &self.tree[fragment.id];
+        let is_block = matches!(fragment.shape, Shape::Block) && !own.is_inline_box();
+        if !is_block || own.is(flag::ANONYMOUS) || own.node.is_none() {
+            return false;
+        }
+        let style = &own.style;
+        style.get(Property::TRANSFORM_STYLE).is(Word::FLAT) || is_grouping(style)
+    }
+
     /// Returns where a spot is in the window, given where the one around it is.
     fn step_down(&self, page: &dyn Page, number: u32, around: &Place) -> Place {
         let spot = self.spot(number);
         let mut place = *around;
         if number != 0 {
-            let scroll = if spot.parent == 0 && self.is_fixed(number) {
+            let scroll = if self.is_fixed(number) {
                 (0.0, 0.0)
             } else {
                 self.scroll(page, spot.parent)
             };
+            if let Some(map) = &mut place.map
+                && !map.is_flat()
+                && self.is_plane(spot.parent)
+            {
+                *map = map.flattened();
+            }
             if let Some(map) = self.perspective(spot.parent) {
                 place = Place {
                     x: 0.0,
@@ -1245,6 +1414,22 @@ impl View {
                 places[spot.parent as usize]
             };
             places.push(self.step_down(page, number as u32, &around));
+        }
+        places
+    }
+
+    /// Returns where a spot and all in it are when it lies at the corner of the
+    /// window, not moved or turned itself.
+    pub fn places_in(&self, page: &dyn Page, number: u32) -> Vec<Place> {
+        let end = self.spot(number).end;
+        let mut places: Vec<Place> = vec![Place {
+            x: 0.0,
+            y: 0.0,
+            map: None,
+        }];
+        for own in number + 1..end {
+            let around = places[(self.spot(own).parent - number) as usize];
+            places.push(self.step_down(page, own, &around));
         }
         places
     }
@@ -1431,10 +1616,24 @@ impl View {
     /// Returns the steps of painting.
     pub fn steps(&self) -> &[Step] {
         self.steps.get_or_init(|| {
-            let mut order = Order::new(self);
+            let mut order = Order::new(self, &self.tree.captured, None);
             order.whole(0);
             order.steps
         })
+    }
+
+    /// Returns the steps of painting a picture of the page or a box, without
+    /// what is shown in pictures of its own.
+    pub fn steps_of(&self, shown: Shown, captured: &Captured) -> Vec<Step> {
+        let mut order = Order::new(self, captured, Some(shown));
+        match shown {
+            Shown::Page => order.whole(0),
+            Shown::Box(id) => {
+                let pieces = self.pieces_of(id);
+                pieces.into_iter().for_each(|spot| order.whole(spot));
+            }
+        }
+        order.steps
     }
 
     /// Returns where a place in the window is in a spot that is somewhere.
@@ -1494,7 +1693,7 @@ impl View {
                 Step::Unclip => {
                     clips.pop();
                 }
-                Step::Decor(number) | Step::Content(number) => {
+                Step::Decor(number) | Step::Content(number) | Step::Frozen(number) => {
                     if !clips.last().copied().unwrap_or(true) || self.is_ellipsis(number) {
                         continue;
                     }

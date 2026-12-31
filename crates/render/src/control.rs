@@ -68,6 +68,7 @@ impl Painter<'_> {
         if content.is_empty() || place.is_empty() || own.is(flag::SKIPS) {
             return;
         }
+        let exact = place;
         let (content, place) = (self.snap(&content, &matrix), self.snap(&place, &matrix));
         let style = self.style(spot);
         let generated = style.get(Property::CONTENT);
@@ -77,6 +78,15 @@ impl Painter<'_> {
                 self.picture(spot, &image, &place, to, &matrix, Blend::Over);
             }
             return;
+        };
+        let part = own.view_part();
+        let place = part.map_or(place, |part| whole(&place, &part));
+        let exact = part.map_or(exact, |part| self.snap(&whole(&exact, &part), &matrix));
+        let transition = self.transition_picture(spot, &exact, &matrix);
+        let (transition, place) = match transition {
+            Some(Some((surface, place))) => (Some(surface), place),
+            Some(None) => return,
+            None => (None, place),
         };
         if matches!(own.kind, Kind::Shapes(_)) {
             let size = (f64::from(content.width), f64::from(content.height));
@@ -94,9 +104,8 @@ impl Painter<'_> {
                 painter.drawing(node, size, &moved);
             });
         }
-        let part = own.view_part();
-        let place = part.map_or(place, |part| whole(&place, &part));
-        let seen = if style.word(Property::OVERFLOW_X) == Word::VISIBLE {
+        let is_transition = transition.is_some();
+        let seen = if is_transition || style.word(Property::OVERFLOW_X) == Word::VISIBLE {
             place
         } else {
             place.shared(&content)
@@ -110,7 +119,8 @@ impl Painter<'_> {
         let size = (across.round().max(1.0) as u32, down.round().max(1.0) as u32);
         let smoothing = Self::smoothing(style);
         let is_smooth = smoothing == Smoothing::Smooth;
-        let Some(surface) = self.stage.shown(node, size, is_smooth) else {
+        let shown = transition.or_else(|| self.stage.shown(node, size, is_smooth));
+        let Some(surface) = shown else {
             return;
         };
         let (width, height) = (surface.width as f32, surface.height as f32);
@@ -132,6 +142,15 @@ impl Painter<'_> {
             repeats: (false, false),
             smoothing,
         }));
+        if is_transition {
+            if style.word(Property::OVERFLOW_X) == Word::VISIBLE {
+                return self.fill_rect(&place, &matrix, &paint);
+            }
+            let outline = self.clip_shape(spot, &matrix);
+            return self.within(&outline, &matrix, Rule::NonZero, |painter| {
+                painter.fill_rect(&place, &matrix, &paint);
+            });
+        }
         let border = self.boxes(spot, &matrix);
         let sides: [f32; 4] = [
             content.y - border.border.y,

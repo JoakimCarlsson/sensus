@@ -12,7 +12,7 @@ use crate::idl::Interface;
 use crate::isolation::{Embedding, OpenerPolicy, demands_consent};
 use crate::mime::Mime;
 use crate::origin::Origin;
-use crate::resource::Departure;
+use crate::resource::{Departure, Record};
 use crate::service::registry::{News, Reply, Seen, tell};
 use crate::web::Web;
 use dom::{NodeRef, Tree, name};
@@ -63,9 +63,43 @@ pub struct Entry {
     source: RefCell<Option<Source>>,
     /// Whether programs scroll themselves.
     is_manual: Cell<bool>,
+    /// Tells its place in the history from others, whatever is shown there.
+    key: RefCell<Rc<str>>,
+    /// Tells it from all others.
+    id: RefCell<Rc<str>>,
 }
 
 impl Entry {
+    /// Returns a name for an entry or its place.
+    fn new_name() -> RefCell<Rc<str>> {
+        RefCell::new(crate::random::uuid().into())
+    }
+
+    /// Returns the address as text.
+    pub fn address(&self) -> String {
+        self.url.to_string()
+    }
+
+    /// Returns what tells its place in the history from others.
+    pub fn key(&self) -> Rc<str> {
+        Rc::clone(&self.key.borrow())
+    }
+
+    /// Returns what tells it from all others.
+    pub fn id(&self) -> Rc<str> {
+        Rc::clone(&self.id.borrow())
+    }
+
+    /// Reports whether two are the same for programs.
+    pub fn is_same(&self, other: &Entry) -> bool {
+        *self.id.borrow() == *other.id.borrow()
+    }
+
+    /// Reports whether two show the same document.
+    pub fn shares_document(&self, other: &Entry) -> bool {
+        self.document == other.document
+    }
+
     /// Returns an entry for the same document with something else about it.
     fn with(&self, url: Url, state: Option<Rc<Message>>) -> Rc<Entry> {
         Rc::new(Entry {
@@ -76,7 +110,15 @@ impl Entry {
             document: self.document,
             source: self.source.clone(),
             is_manual: self.is_manual.clone(),
+            key: Entry::new_name(),
+            id: Entry::new_name(),
         })
+    }
+
+    /// Takes over what programs tell another one by.
+    fn take_names(&self, other: &Entry) {
+        self.key.replace(other.key());
+        self.id.replace(other.id());
     }
 }
 
@@ -150,6 +192,18 @@ impl Session {
         }
     }
 
+    /// Returns what a place shows in the steps, each once.
+    fn entries(&self, key: PlaceKey) -> Vec<Rc<Entry>> {
+        let steps = self.steps.borrow();
+        let mut all: Vec<Rc<Entry>> = Vec::new();
+        for (_, entry) in steps.iter().flatten().filter(|(known, _)| *known == key) {
+            if all.last().is_none_or(|last| !last.is_same(entry)) {
+                all.push(Rc::clone(entry));
+            }
+        }
+        all
+    }
+
     /// Returns how many steps there are.
     fn len(&self) -> usize {
         self.steps.borrow().len()
@@ -178,6 +232,16 @@ impl Place {
     /// Reports whether it still shows the empty document it began with.
     pub fn is_first(&self) -> bool {
         self.is_fresh.get()
+    }
+
+    /// Notes whether it is being left. Returns whether it was.
+    pub fn set_leaving(&self, is_leaving: bool) -> bool {
+        self.is_leaving.replace(is_leaving)
+    }
+
+    /// Notes that what a request returned is shown a little later.
+    pub fn await_landing(&self, ticket: u32) {
+        self.ticket.set(ticket);
     }
 }
 
@@ -235,6 +299,64 @@ pub struct Place {
     /// The place of the window that opened it and may take it elsewhere from
     /// inside a sandbox, or zero.
     pub opened_by: Cell<u32>,
+}
+
+/// What is about to be shown in a window.
+pub struct Landing {
+    /// The number of the request it came with.
+    ticket: u32,
+    /// What the server returned.
+    response: Response,
+    /// The address, with the part of the document it points at.
+    url: Url,
+    /// What was asked for.
+    asked: Rc<Entry>,
+    /// What becomes of the document that is shown.
+    how: How,
+    /// How it began.
+    departure: Departure,
+    /// What the document around the window has to be told.
+    owed: Option<Box<Record>>,
+    /// Why there is nothing to show.
+    failure: Option<String>,
+}
+
+impl Landing {
+    /// Returns the number of the request it came with.
+    pub fn ticket(&self) -> u32 {
+        self.ticket
+    }
+
+    /// Returns what becomes of the document that is shown.
+    pub fn how(&self) -> &How {
+        &self.how
+    }
+
+    /// Returns the entry of the history it is going to have.
+    pub fn entry(&self) -> Rc<Entry> {
+        let made = self.asked.with(self.url.clone(), self.asked.state.clone());
+        made.take_names(&self.asked);
+        made
+    }
+
+    /// Reports whether it is from an origin and came there on a way that did not
+    /// leave it.
+    pub fn stays_in(&self, origin: &str) -> bool {
+        origin != "null"
+            && self.failure.is_none()
+            && !self.response.is_crossed
+            && self.url.origin() == origin
+    }
+
+    /// Reports whether a view transition can lead there: not for the same
+    /// document again, or when the user typed an address.
+    pub fn may_be_shown(&self) -> bool {
+        match self.how {
+            How::Reload => false,
+            How::Traverse(_) => true,
+            _ => !self.departure.is_typed,
+        }
+    }
 }
 
 /// What a window that waits shows first: a request and the window it is from.
@@ -466,6 +588,8 @@ impl Web {
             document: self.number_of(global),
             source: RefCell::new(Some(self.source_of(global))),
             is_manual: Cell::new(false),
+            key: Entry::new_name(),
+            id: Entry::new_name(),
         });
         *place.entry.borrow_mut() = Some(Rc::clone(&entry));
         if place.session.find(place.key).is_none() {
@@ -717,7 +841,15 @@ impl Web {
         match how {
             How::Push => place.session.push(place.key, Rc::clone(entry)),
             How::Traverse(_) => {}
-            _ => place.session.replace(place.key, old.as_ref(), entry),
+            _ => {
+                if let Some(old) = &old {
+                    entry.key.replace(old.key());
+                    if matches!(how, How::Reload) {
+                        entry.take_names(old);
+                    }
+                }
+                place.session.replace(place.key, old.as_ref(), entry);
+            }
         }
     }
 
@@ -903,6 +1035,7 @@ impl Web {
         }
         let departure = Departure {
             owner,
+            is_typed: place.is_typed.get(),
             ..Departure::now()
         };
         place.is_typed.set(false);
@@ -938,6 +1071,8 @@ impl Web {
                     document: 0,
                     source: RefCell::new(Some(source)),
                     is_manual: Cell::new(false),
+                    key: Entry::new_name(),
+                    id: Entry::new_name(),
                 }),
             };
             if entry.text.is_some() {
@@ -1024,6 +1159,8 @@ impl Web {
                     document: 0,
                     source: RefCell::new(Some(web.source_of(from))),
                     is_manual: Cell::new(false),
+                    key: Entry::new_name(),
+                    id: Entry::new_name(),
                 });
                 let response = Response::new(url, 200, headers, body);
                 web.show(global, Ok(response), &entry, How::Replace, Departure::now());
@@ -1199,7 +1336,7 @@ impl Web {
         if let Some(message) = &failure {
             self.tell(|watcher| watcher.visit_ended(self, global, ticket, Some(message)));
         }
-        let mut response =
+        let response =
             outcome.unwrap_or_else(|_| Response::new(asked.url.clone(), 0, Vec::new(), Vec::new()));
         let mut url = response.url.clone();
         if url.fragment().is_none() {
@@ -1208,6 +1345,53 @@ impl Web {
         if matches!(&how, How::Traverse(_)) && response.url == asked.request.url {
             url.clone_from(&asked.url);
         }
+        let landing = Landing {
+            ticket,
+            response,
+            url,
+            asked: Rc::clone(asked),
+            how,
+            departure,
+            owed,
+            failure,
+        };
+        if let Some(landing) = self.swap(global, landing) {
+            self.take_place(global, landing, None);
+        }
+    }
+
+    /// Shows something in a window whose view transition looked at what is there.
+    /// Does nothing if the window is to show something else by now.
+    pub fn arrive_late(&self, global: Obj, landing: Landing, crossing: Obj) {
+        let place = self.place(global);
+        if place.ticket.get() != landing.ticket {
+            return self.give_up_crossing(crossing);
+        }
+        place.ticket.take();
+        self.take_place(global, landing, Some(crossing));
+    }
+
+    /// Replaces the document of a window, given the `ViewTransition` of that if
+    /// there is one.
+    fn take_place(&self, global: Obj, landing: Landing, crossing: Option<Obj>) {
+        let scope = self.scope_of(global).expect("the object is a window");
+        let place = self.place(global);
+        let frame = scope.window().frame.get();
+        if scope.window().is_closed.get() {
+            self.let_go(&place, frame);
+            return;
+        }
+        let Landing {
+            ticket: _,
+            mut response,
+            url,
+            asked,
+            how,
+            departure,
+            owed,
+            failure,
+        } = landing;
+        let from = self.shown_entry(global);
         let old_number = self.number_of(global);
         let old_origin = self.origin_of(global);
         let is_new = place.is_fresh.get();
@@ -1215,6 +1399,9 @@ impl Web {
         if scope.window().is_closed.get() {
             self.let_go(&place, frame);
             return;
+        }
+        if let Some(crossing) = crossing {
+            self.leave_crossing(crossing);
         }
         let mut source = asked.source.borrow().clone();
         if failure.is_some() {
@@ -1239,6 +1426,11 @@ impl Web {
             (severs, stays),
         );
         let own = info(document).expect("just made");
+        let is_near = old_origin != "null" && old_origin == self.origin_of(global);
+        self.note_way(document, from.filter(|_| is_near), &how);
+        if let Some(crossing) = crossing.filter(|_| is_near) {
+            self.hand_over(crossing, document);
+        }
         let visit = match &how {
             How::Reload => "reload",
             How::Traverse(_) => "back_forward",
@@ -1266,6 +1458,8 @@ impl Web {
             document: own.number.get(),
             source: RefCell::new(source),
             is_manual: asked.is_manual.clone(),
+            key: RefCell::new(asked.key()),
+            id: RefCell::new(asked.id()),
         });
         let is_kept = place.is_fresh.replace(false) && !matches!(how, How::Traverse(_));
         match how {
@@ -1277,7 +1471,7 @@ impl Web {
             _ => self.note(global, &entry, How::Replace),
         }
         self.describe(global, &response, &asked.request);
-        let left = left.filter(|_| old_origin != "null" && old_origin == self.origin_of(global));
+        let left = left.filter(|_| is_near);
         self.note_arrival(global, departure, &mut response, visit, left);
         self.owe_record(global, owed);
         let scope = self.scope_of(global).expect("just made");
@@ -2224,13 +2418,7 @@ pub const CLASSES: &[Class] = &[
         &[
             call("open", open),
             call("history", |web, this, _| new_history(web, this)),
-            call("navigation", |web, this, _| {
-                web.kept(this, "navigation", || {
-                    web.in_realm(web.realm_of_window(this), || {
-                        Ok(web.new_platform(Interface::named("Navigation"), ()))
-                    })
-                })
-            }),
+            call("navigation", |web, this, _| web.navigation(this)),
             call("close", |web, this, _| {
                 web.close_window(this);
                 Ok(Value::UNDEFINED)
@@ -2327,6 +2515,37 @@ pub const CLASSES: &[Class] = &[
 ];
 
 impl Web {
+    /// Returns what a window shows, unless nothing was loaded there so far or its
+    /// origin is its own.
+    pub fn shown_entry(&self, global: Obj) -> Option<Rc<Entry>> {
+        let place = self.place(global);
+        if place.is_first() || self.origin_of(global) == "null" {
+            return None;
+        }
+        let entry = place.entry.borrow();
+        entry.clone()
+    }
+
+    /// Returns what the history of a window has around what it shows, as far as
+    /// it is from the same origin.
+    pub fn near_entries(&self, global: Obj) -> Vec<Rc<Entry>> {
+        let Some(shown) = self.shown_entry(global) else {
+            return Vec::new();
+        };
+        let place = self.place(global);
+        let mut all = place.session.entries(place.key);
+        let origin = shown.url.origin();
+        let is_strange = |entry: &Rc<Entry>| entry.url.origin() != origin;
+        let Some(at) = all.iter().position(|entry| entry.is_same(&shown)) else {
+            return vec![shown];
+        };
+        if let Some(end) = all[at..].iter().position(is_strange) {
+            all.truncate(at + end);
+        }
+        let start = all[..at].iter().rposition(is_strange);
+        all.split_off(start.map_or(0, |start| start + 1))
+    }
+
     /// Tells a window that its document is complete.
     pub fn tell_loaded(&self, global: Obj) {
         let Some(scope) = self.scope_of(global) else {

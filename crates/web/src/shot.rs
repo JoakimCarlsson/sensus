@@ -65,6 +65,14 @@ impl Stage for Scene<'_> {
         Some(draw(document))
     }
 
+    fn old_picture(&self, node: NodeRef, name: dom::Atom) -> Option<render::Picture> {
+        self.web.old_picture(node, name)
+    }
+
+    fn frozen_picture(&self, node: NodeRef) -> Option<render::Picture> {
+        self.web.frozen_picture(node)
+    }
+
     fn pixels(&self, address: &str, style: &Rc<Style>) -> Option<Arc<Surface>> {
         let loaded = self.web.style_picture(self.document, address, None)?;
         let loaded = loaded.styled(|| style.clone());
@@ -143,7 +151,10 @@ impl Web {
 
     /// Paints a part of a document, if a window shows it.
     pub fn shoot(&self, document: NodeRef, shot: &Shot) -> Option<Surface> {
-        let (scene, view) = self.view_of(document)?;
+        let (scene, view) = match self.paused_view(document) {
+            Some(view) => (self.scene(document)?, view),
+            None => self.view_of(document)?,
+        };
         if self.plays.is_looking() {
             render::record(&view, &scene, shot, true);
             return None;

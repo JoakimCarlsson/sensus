@@ -5,6 +5,17 @@ use paint::{Matrix, Outline, Point, Projection, Rect, Segment};
 
 /// How small the distance of a point may get before it is behind the viewer.
 const NEAR: f64 = 1e-4;
+/// How much smaller than what is nearest something may be before it is given up,
+/// which only happens close to the horizon.
+const FARTHEST: f64 = 16.0;
+
+/// Returns the rectangle around an outline.
+fn around(outline: &Outline) -> Rect {
+    match outline.bounds() {
+        Some((low, high)) => Rect::new(low.x, low.y, high.x - low.x, high.y - low.y),
+        None => Rect::default(),
+    }
+}
 
 /// A map of the plane, as rows of a matrix.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -50,6 +61,20 @@ impl Plane {
                 .map(|step| self.0[row + step] * inner.0[step * 3 + column])
                 .sum()
         }))
+    }
+
+    /// Returns how many times as long as before a short line gets at the corner of
+    /// a rectangle where that is most, as far as those are before the viewer.
+    pub fn growth(&self, rect: &Rect) -> f64 {
+        let own = &self.0;
+        let (left, top) = (f64::from(rect.x), f64::from(rect.y));
+        let (right, bottom) = (f64::from(rect.right()), f64::from(rect.bottom()));
+        let size = self.size().abs();
+        [(left, top), (right, top), (right, bottom), (left, bottom)]
+            .into_iter()
+            .map(|(x, y)| own[6] * x + own[7] * y + own[8])
+            .map(|far| (size / far.max(NEAR).powi(3)).sqrt())
+            .fold(0.0, f64::max)
     }
 
     /// Returns how much larger areas get, less than 0 if they are seen from
@@ -110,6 +135,31 @@ impl Plane {
     /// Returns the outline of a rectangle after the map, without what is
     /// behind the viewer.
     pub fn outline(&self, rect: &Rect) -> Outline {
+        self.outline_from(rect, NEAR)
+    }
+
+    /// Returns the rectangle around what a rectangle of the screen shows, given
+    /// the map from there, without what is too far away.
+    pub fn seen(&self, rect: &Rect) -> Rect {
+        let own = &self.0;
+        let far = |x: f32, y: f32| own[6] * f64::from(x) + own[7] * f64::from(y) + own[8];
+        let (right, bottom) = (rect.right(), rect.bottom());
+        let corners = [
+            far(rect.x, rect.y),
+            far(right, rect.y),
+            far(right, bottom),
+            far(rect.x, bottom),
+        ];
+        let nearest = corners.into_iter().fold(0.0, f64::max);
+        if nearest <= 0.0 {
+            return Rect::default();
+        }
+        around(&self.outline_from(rect, nearest / FARTHEST))
+    }
+
+    /// Returns the outline of a rectangle after the map, without what is nearer
+    /// than a distance.
+    fn outline_from(&self, rect: &Rect, near: f64) -> Outline {
         let own = &self.0;
         let (left, top) = (f64::from(rect.x), f64::from(rect.y));
         let (right, bottom) = (f64::from(rect.right()), f64::from(rect.bottom()));
@@ -119,11 +169,11 @@ impl Plane {
         let mut kept: Vec<[f64; 3]> = Vec::with_capacity(6);
         for (at, one) in points.iter().enumerate() {
             let other = points[(at + 1) % 4];
-            if one[2] >= NEAR {
+            if one[2] >= near {
                 kept.push(*one);
             }
-            if (one[2] >= NEAR) != (other[2] >= NEAR) {
-                let share = (NEAR - one[2]) / (other[2] - one[2]);
+            if (one[2] >= near) != (other[2] >= near) {
+                let share = (near - one[2]) / (other[2] - one[2]);
                 kept.push(std::array::from_fn(|at| {
                     one[at] + (other[at] - one[at]) * share
                 }));
@@ -147,9 +197,6 @@ impl Plane {
 
     /// Returns the rectangle around one after the map.
     pub fn bounds(&self, rect: &Rect) -> Rect {
-        match self.outline(rect).bounds() {
-            Some((low, high)) => Rect::new(low.x, low.y, high.x - low.x, high.y - low.y),
-            None => Rect::default(),
-        }
+        around(&self.outline(rect))
     }
 }

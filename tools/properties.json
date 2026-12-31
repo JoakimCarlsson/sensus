@@ -728,6 +728,11 @@
     "all": []
   },
   "properties": {
+    "view-transition-name": [
+      false,
+      "none",
+      "none | auto | match-element | <custom-ident>"
+    ],
     "cursor": [
       true,
       "auto",

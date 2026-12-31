@@ -835,10 +835,13 @@ impl Rules<'_> {
                 let block = Rc::new(LazyBlock::fallback(self.source.clone(), inside));
                 Some(make(RuleKind::PositionTry(name, block), Vec::new()))
             }
-            "view-transition" => Some(make(
-                RuleKind::ViewTransition(self.descriptors(inside)),
-                Vec::new(),
-            )),
+            "view-transition" => {
+                if !prelude.is_empty() {
+                    return None;
+                }
+                let list = self.descriptors_as(inside, crate::descriptor::view_transition);
+                Some(make(RuleKind::ViewTransition(list), Vec::new()))
+            }
             _ => None,
         }
     }

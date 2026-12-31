@@ -18,6 +18,7 @@ use crate::selector::{
     BUTTON_SIDES, Combinator, Compound, PseudoElement, Selector, SelectorList, Simple, State,
 };
 use crate::sheet::{Rule, RuleKind, Sheet};
+use crate::stage::{Part, PartTest, Parts};
 use crate::style::{Basis, Custom, FontSizes, Style, compute, compute_font_size, magnified};
 use crate::substitute::{Values, substitute};
 use crate::value::{Raw, Value};
@@ -44,6 +45,7 @@ pub enum PseudoKey {
     Highlight(Option<Atom>),
     /// `::column::scroll-marker` of the column with a number.
     ColumnMarker(u32),
+    Transition(Part, Option<Atom>),
     Other(Atom),
 }
 
@@ -62,6 +64,14 @@ impl PseudoKey {
             PseudoElement::FileSelectorButton => PseudoKey::FileSelectorButton,
             PseudoElement::DetailsContent => PseudoKey::DetailsContent,
             PseudoElement::Highlight(name) => PseudoKey::Highlight(*name),
+            PseudoElement::Transition(part, test) => {
+                let name = match test {
+                    Some(test) if test.has_star || !test.classes.is_empty() => return None,
+                    Some(test) => test.name,
+                    None => None,
+                };
+                PseudoKey::Transition(*part, name)
+            }
             PseudoElement::Other(name) => PseudoKey::Other(*name),
             PseudoElement::Cue(_) => {
                 let mut name = String::new();
@@ -146,6 +156,45 @@ impl PseudoKey {
         let names = logical.chain(["*", BUTTON_SIDES[0][side]]);
         let keys = names.map(|name| PseudoKey::Other(Atom::new(&format!("scroll-button({name})"))));
         keys.filter(|key| *key != self).collect()
+    }
+
+    /// Returns the key that the rules for a pseudo-element are kept by.
+    fn of_rules(pseudo: &PseudoElement) -> Option<PseudoKey> {
+        match pseudo {
+            PseudoElement::Transition(part, _) => Some(PseudoKey::Transition(*part, None)),
+            _ => PseudoKey::of(pseudo),
+        }
+    }
+
+    /// Returns the key its rules are kept by.
+    fn for_rules(self) -> PseudoKey {
+        match self {
+            PseudoKey::Transition(part, _) => PseudoKey::Transition(part, None),
+            other => other,
+        }
+    }
+
+    /// Returns the pseudo-element around a part of a view transition.
+    fn around(self, parts: Option<&Parts>) -> Option<PseudoKey> {
+        let PseudoKey::Transition(part, name) = self else {
+            return None;
+        };
+        let (outer, name) = match part {
+            Part::Whole => return None,
+            Part::Old | Part::New => (Part::Pair, name),
+            Part::Pair | Part::Children => (Part::Group, name),
+            Part::Group => {
+                let around = parts.and_then(|parts| {
+                    let own = &parts.groups[parts.find(name?)?];
+                    Some(parts.groups[own.around?].name)
+                });
+                match around {
+                    Some(_) => (Part::Children, around),
+                    None => (Part::Whole, None),
+                }
+            }
+        };
+        Some(PseudoKey::Transition(outer, name))
     }
 
     /// Reports whether it stands for a highlighted part of a text.
@@ -483,6 +532,8 @@ pub struct RuleSet {
     pub registry: Registry,
     /// Rules for pages.
     pub pages: Vec<Rc<Rule>>,
+    /// The rule for view transitions from and to other documents.
+    pub crossing: Option<Rc<Rule>>,
     /// Palettes of fonts and places to try, by name.
     pub named: Vec<Rc<Rule>>,
     /// Functions by name.
@@ -626,7 +677,7 @@ impl RuleSet {
                     if matches!(pseudo, PseudoElement::Cue(_)) {
                         self.cues.push(entry.clone());
                     }
-                    let Some(key) = PseudoKey::of(pseudo) else {
+                    let Some(key) = PseudoKey::of_rules(pseudo) else {
                         continue;
                     };
                     let is_quirky = self.is_quirky;
@@ -809,6 +860,12 @@ impl RuleSet {
                 self.pages.push(rule.clone());
                 return;
             }
+            RuleKind::ViewTransition(_) => {
+                if self.wins(4, Atom::new(""), setting.layer) {
+                    self.crossing = Some(rule.clone());
+                }
+                return;
+            }
             RuleKind::Property(name, list) => {
                 if self.wins(2, *name, setting.layer)
                     && let Some(mut registration) = registration(&list.borrow())
@@ -945,6 +1002,8 @@ pub struct Styles {
     is_inside: Cell<bool>,
     /// The pseudo-element rules are tested for.
     tested: Cell<Option<PseudoKey>>,
+    /// Styles of pseudo-elements without what animations change.
+    calm_pseudos: RefCell<FastMap<(NodeRef, PseudoKey), Option<Rc<Style>>>>,
     /// Styles without what animations change.
     calm: RefCell<FastMap<NodeRef, Rc<Style>>>,
     /// What elements and all around them have.
@@ -959,6 +1018,14 @@ thread_local! {
         read_own(include_str!("quirks.css")),
     );
     static CONTROLS: Rc<RuleSet> = read_own(include_str!("controls.css"));
+    static PARTS: [Rc<LazyBlock>; 6] = [
+        "isolation: isolate",
+        "animation-name: -ua-view-transition-fade-out, -ua-mix-blend-mode-plus-lighter",
+        "animation-name: -ua-view-transition-fade-in, -ua-mix-blend-mode-plus-lighter",
+        "animation-name: -ua-view-transition-fade-out",
+        "animation-name: -ua-view-transition-fade-in",
+        "view-transition-name: root; view-transition-group: contain",
+    ].map(read_block);
 }
 
 /// Reads a style sheet of the browser.
@@ -1368,6 +1435,57 @@ impl Contained<'_> {
     }
 }
 
+/// The place of the rules of a document among those of shadow trees, whose
+/// places are lower the deeper they are.
+const OUTERMOST: u16 = 1000;
+
+/// Returns the place of the rules of the tree an element is in among those of
+/// all trees.
+fn context_of(node: NodeRef) -> u16 {
+    let mut depth = 0;
+    let mut root = root_of(node);
+    while let Some(shadow) = root.as_shadow() {
+        depth += 1;
+        root = root_of(shadow.host);
+    }
+    OUTERMOST.saturating_sub(depth)
+}
+
+/// Returns the declarations that a view transition has for one of its parts.
+fn own_block(parts: Option<&Parts>, part: Part, name: Atom) -> Option<Rc<LazyBlock>> {
+    let group = &parts?.groups[parts?.find(name)?];
+    match part {
+        Part::Group => return Some(group.block.clone()),
+        Part::Children => return Some(group.inner_block.clone()),
+        _ => {}
+    }
+    let has_both = group.old.is_some() && group.new.is_some();
+    PARTS.with(|blocks| match part {
+        Part::Pair if has_both => Some(blocks[0].clone()),
+        Part::Old if has_both => Some(blocks[1].clone()),
+        Part::New if has_both => Some(blocks[2].clone()),
+        Part::Old if group.old.is_some() => Some(blocks[3].clone()),
+        Part::New if group.new.is_some() => Some(blocks[4].clone()),
+        _ => None,
+    })
+}
+
+/// Reads a rule with keyframes of the browser.
+pub fn read_keyframes(text: &str) -> Option<Rc<Rule>> {
+    let sheet = Sheet::parse(crate::block::Source {
+        text: text.to_owned(),
+        ..Default::default()
+    });
+    let rules = sheet.rules.borrow();
+    rules.first().cloned()
+}
+
+/// Reads declarations of the browser.
+pub fn read_block(text: &str) -> Rc<LazyBlock> {
+    let block = crate::block::Block::parse(text, parse::Context::default());
+    Rc::new(block.into())
+}
+
 /// Returns the parent of a node in the tree that is shown: the slot it is in,
 /// or the host above a shadow tree.
 pub fn shown_parent(node: NodeRef, environment: &dyn Environment) -> Option<NodeRef> {
@@ -1428,6 +1546,7 @@ impl Default for Styles {
             marks: RefCell::default(),
             is_inside: Cell::new(false),
             tested: Cell::new(None),
+            calm_pseudos: RefCell::default(),
             cues: RefCell::default(),
         }
     }
@@ -1442,6 +1561,7 @@ impl Styles {
         self.shared.borrow_mut().clear();
         self.hints.borrow_mut().clear();
         self.calm.borrow_mut().clear();
+        self.calm_pseudos.borrow_mut().clear();
         self.marks.borrow_mut().clear();
         self.cues.borrow_mut().clear();
     }
@@ -1502,8 +1622,111 @@ impl Styles {
         key: PseudoKey,
         environment: &dyn Environment,
     ) -> Option<Rc<Style>> {
-        let around = self.calm(node, environment);
-        self.compute(node, Some(key), Some(&around), environment)
+        if !matches!(key, PseudoKey::Transition(..)) {
+            let around = self.calm(node, environment);
+            return self.compute(node, Some(key), Some(&around), environment);
+        }
+        let first = self.calm(node, environment);
+        self.nested(node, key, first, &self.calm_pseudos, environment)
+    }
+
+    /// Returns the style of a part of a view transition, which inherits from
+    /// the part around it, and that of the first one from `outer`. Styles are
+    /// kept in `cache`.
+    fn nested(
+        &self,
+        node: NodeRef,
+        key: PseudoKey,
+        outer: Rc<Style>,
+        cache: &RefCell<FastMap<(NodeRef, PseudoKey), Option<Rc<Style>>>>,
+        environment: &dyn Environment,
+    ) -> Option<Rc<Style>> {
+        let parts = environment.parts(node);
+        let mut open = vec![key];
+        let mut style = Some(outer.clone());
+        while let Some(next) = open[open.len() - 1].around(parts.as_deref()) {
+            if let Some(known) = cache.borrow().get(&(node, next)) {
+                style = known.clone();
+                break;
+            }
+            open.push(next);
+        }
+        while let Some(key) = open.pop() {
+            let around = style.unwrap_or_else(|| outer.clone());
+            style = self.compute(node, Some(key), Some(&around), environment);
+            cache.borrow_mut().insert((node, key), style.clone());
+        }
+        style
+    }
+
+    /// Returns the keyframes of the browser with a name.
+    pub fn own_keyframes(&self, name: Atom) -> Option<Rc<Rule>> {
+        self.browser.keyframes.get(&name).cloned()
+    }
+
+    /// Returns the root of the tree whose rules set a property of an element:
+    /// that of its document or of a shadow tree around it, in it, or with a
+    /// slot it is shown in.
+    pub fn source_tree(
+        &self,
+        node: NodeRef,
+        property: Property,
+        environment: &dyn Environment,
+    ) -> NodeRef {
+        let own = root_of(node);
+        let mut matches = self.matches(node, None, environment);
+        if let Some(block) = environment.inline(node) {
+            matches.push(Match {
+                level: Level {
+                    origin: Origin::Page,
+                    context: context_of(node),
+                    is_inline: true,
+                    layer: 0,
+                },
+                specificity: 0,
+                nearness: 0,
+                order: 0,
+                block,
+            });
+        }
+        let found = matches.iter().filter_map(|each| {
+            let block = each.block.get();
+            let mut list = block.list.iter();
+            let set = list.find(|one| one.target == Target::Known(property))?;
+            let level = each.level;
+            let context = match set.is_important {
+                true => u16::MAX - level.context,
+                false => level.context,
+            };
+            let order = (each.specificity, each.nearness, each.order);
+            let place = (level.origin, context, level.is_inline, level.layer);
+            Some(((set.is_important, place, order), level))
+        });
+        let Some((_, level)) = found.max_by_key(|(order, _)| *order) else {
+            return own;
+        };
+        if level.is_inline || level.origin != Origin::Page {
+            return own;
+        }
+        let mut hosts: Vec<NodeRef> = Vec::new();
+        let mut root = own;
+        while let Some(host) = root.as_shadow().map(|shadow| shadow.host) {
+            hosts.push(host);
+            root = root_of(host);
+        }
+        let depth = usize::from(OUTERMOST - level.context.min(OUTERMOST));
+        if depth <= hosts.len() {
+            let steps = hosts.len() - depth;
+            return steps
+                .checked_sub(1)
+                .map_or(own, |step| root_of(hosts[step]));
+        }
+        let mut slots =
+            std::iter::successors(environment.slot(node), |slot| environment.slot(*slot));
+        match slots.nth(depth - hosts.len() - 1) {
+            Some(slot) => root_of(slot),
+            None => node.shadow().unwrap_or(own),
+        }
     }
 
     /// Returns what is registered about a property of the page.
@@ -1628,6 +1851,10 @@ impl Styles {
     ) -> Option<Rc<Style>> {
         if let Some(style) = self.pseudos.borrow().get(&(node, key)) {
             return style.clone();
+        }
+        if matches!(key, PseudoKey::Transition(..)) {
+            let first = self.style(node, environment);
+            return self.nested(node, key, first, &self.pseudos, environment);
         }
         let parent = self.style(node, environment);
         let style = self.compute(node, Some(key), Some(&parent), environment);
@@ -1782,6 +2009,11 @@ impl Styles {
             return;
         }
         let selector = entry.selector();
+        if let Some(PseudoElement::Transition(_, Some(test))) = &selector.pseudo
+            && !self.fits_part(test, node, environment)
+        {
+            return;
+        }
         let mut nearness = 0;
         match &entry.setting.scope {
             None => {
@@ -1796,6 +2028,10 @@ impl Styles {
         }
         if !selector.pseudo_states.is_empty()
             && !selector.pseudo_states.iter().all(|state| {
+                if let Some(PseudoKey::Transition(own, name)) = self.tested.get() {
+                    let parts = environment.parts(node);
+                    return parts.is_some_and(|parts| parts.is_only(own, name));
+                }
                 let of_part = part.is_none().then(|| self.tested.get()).flatten();
                 let of_part = of_part.and_then(|key| environment.part_state(node, key, *state));
                 if let Some(own) = of_part {
@@ -1828,6 +2064,22 @@ impl Styles {
             order: entry.order,
             block: entry.block.clone(),
         });
+    }
+
+    /// Reports whether the part of a view transition whose rules are collected
+    /// is one that a selector asks for.
+    fn fits_part(&self, test: &PartTest, node: NodeRef, environment: &dyn Environment) -> bool {
+        let Some(PseudoKey::Transition(_, Some(name))) = self.tested.get() else {
+            return false;
+        };
+        if test.name.is_some_and(|wanted| wanted != name) {
+            return false;
+        }
+        test.classes.is_empty()
+            || environment.parts(node).is_some_and(|parts| {
+                let own = parts.find(name).map(|at| &parts.groups[at].classes);
+                own.is_some_and(|own| test.classes.iter().all(|class| own.contains(class)))
+            })
     }
 
     /// Returns the rules with functions that the element of a node can call:
@@ -2058,7 +2310,7 @@ impl Styles {
                 None => &rules.elements,
                 Some(key) => rules
                     .pseudos
-                    .get(&key)
+                    .get(&key.for_rules())
                     .map_or(&raw const empty, |found| found),
             }
         };
@@ -2083,6 +2335,25 @@ impl Styles {
                 &mut out,
             );
         }
+        let own = match key {
+            Some(PseudoKey::Transition(part, Some(name))) => {
+                own_block(environment.parts(node).as_deref(), part, name)
+            }
+            None if environment.is_scope(node) => Some(PARTS.with(|blocks| blocks[5].clone())),
+            _ => None,
+        };
+        if let Some(block) = own {
+            out.push(Match {
+                level: Level {
+                    layer: u32::MAX,
+                    ..browser
+                },
+                specificity: u32::MAX,
+                nearness: 0,
+                order: u32::MAX,
+                block,
+            });
+        }
         let scopes = self.scopes.borrow();
         let root = root_of(node);
         let mut depth = 0;
@@ -2091,7 +2362,7 @@ impl Styles {
             depth += 1;
             at = root_of(shadow.host);
         }
-        let context = |depth: u16| 1000_u16.saturating_sub(depth);
+        let context = |depth: u16| OUTERMOST.saturating_sub(depth);
         let browsers = root
             .as_shadow()
             .filter(|shadow| shadow.options.get().is_browsers);
@@ -2387,11 +2658,11 @@ impl Styles {
     ) -> Option<Rc<Style>> {
         let mut matches = self.matches(node, key, environment);
         let is_empty = matches.is_empty();
-        let mut can_share = parent.is_some();
+        let mut can_share = parent.is_some() && !matches!(key, Some(PseudoKey::Transition(..)));
         if key.is_none() {
             let inline = Level {
                 origin: Origin::Page,
-                context: u16::MAX,
+                context: 0,
                 is_inline: true,
                 layer: 0,
             };
@@ -2400,7 +2671,10 @@ impl Styles {
             {
                 can_share = false;
                 matches.push(Match {
-                    level: inline,
+                    level: Level {
+                        context: context_of(node),
+                        ..inline
+                    },
                     specificity: 0,
                     nearness: 0,
                     order: 0,

@@ -13,6 +13,7 @@ pub mod beacon;
 pub mod bind;
 pub mod boxes;
 pub mod canvas;
+mod capture;
 pub mod caret;
 pub mod carousel;
 pub mod changes;
@@ -25,6 +26,7 @@ pub mod console;
 pub mod control;
 pub mod convert;
 pub mod cookie_store;
+pub mod crossing;
 pub mod csp;
 pub mod cssom;
 pub mod custom;
@@ -210,6 +212,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     touch::CLASSES,
     transfer::CLASSES,
     transition::CLASSES,
+    crossing::CLASSES,
     geometry::CLASSES,
     picture::CLASSES,
     media::CLASSES,

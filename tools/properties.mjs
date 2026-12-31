@@ -34,7 +34,7 @@ size$ hyphenate-limit-last hyphenate-limit-lines
 hyphenate-limit-zone inset-front inset-back
 display-visibility overscroll-container-type animation-delay- animation-range-center animation-trigger
 event-trigger pointer-timeline timeline-trigger trigger-scope inset-top inset-right inset-bottom$
-inset-left overflow-clip-margin- path-length reading- math-shift$ view-transition-scope
+inset-left overflow-clip-margin- path-length reading- math-shift$
 glyph-orientation hanging-punctuation hyphenate-limit-chars line-clamp
 scroll-initial-target baseline-source -webkit-user-select`.split(/\s+/);
 
