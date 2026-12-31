@@ -202,6 +202,24 @@ impl Painter<'_> {
         }
     }
 
+    /// Returns a rectangle around the regions of the `filter` elements a
+    /// value of `filter` names, in the user space of an element with the box
+    /// `own`. What those make can reach there even where the element paints
+    /// nothing.
+    pub(crate) fn filter_regions(&self, node: NodeRef, value: &Value, own: &Rect) -> Option<Rect> {
+        let regions = value.items().iter().filter_map(|item| {
+            let Value::Url(address) = item else {
+                return None;
+            };
+            let filter = self.stage.target(Some(node), &address.text)?;
+            filter
+                .as_element()
+                .filter(|own| own.local.as_str() == "filter")?;
+            filter_region(filter, own, self.stage.style(filter).font_size())
+        });
+        regions.reduce(|one, other| one.joined(&other))
+    }
+
     /// Changes a surface by a `filter` element.
     fn change_by(
         &mut self,

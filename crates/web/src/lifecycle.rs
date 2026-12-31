@@ -78,6 +78,7 @@ impl Web {
                     }
                 });
             }
+            self.load_filter_picture(node);
             let is_new = info(node).is_none_or(|info| info.picture.borrow().is_none());
             if is_new && crate::picture::is_picture(node) {
                 self.update_picture(node);
@@ -311,6 +312,7 @@ impl Web {
             name::href | name::crossorigin if crate::picture::is_svg_image(node) => {
                 self.update_picture(node);
             }
+            name::href if crate::picture::is_filter_image(node) => self.load_filter_picture(node),
             name::src | name::type_
                 if crate::picture::is_picture(node) && !node.is_html(name::img) =>
             {

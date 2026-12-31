@@ -655,7 +655,16 @@ impl<'a> Painter<'a> {
                 area.bottom.saturating_add(by[3] as i32),
             )
         };
-        let ink = self.ink(self.painted_with(spot, steps), &map);
+        let mut ink = self.ink(self.painted_with(spot, steps), &map);
+        if has_filter && let Some(node) = own.node {
+            let fragment = &self.spot(spot).fragment;
+            let value = style.get(Property::FILTER);
+            let border = border_box(fragment).to_rect();
+            if let Some(region) = self.filter_regions(node, value, &border) {
+                let place = Plane::of_place(&self.places[spot as usize]);
+                ink = ink.joined(&map.after(&place).bounds(&region));
+            }
+        }
         let ink = match flat.is_some() {
             true => Area::around(&ink),
             false => Area::around(&ink.grown(-DUST)),

@@ -744,6 +744,21 @@ pub fn is_picture(node: NodeRef) -> bool {
     node.is_html(name::img) || is_svg_image(node) || is_holder(node) || is_image_button(node)
 }
 
+/// Returns what an element of a drawing links to.
+fn linked_from(node: NodeRef) -> Option<String> {
+    attribute(node, name::href).or_else(|| {
+        let linked = node.as_element()?;
+        let linked = linked.attribute_ns(dom::Namespace::XLink, name::href);
+        linked.map(|own| own.to_string())
+    })
+}
+
+/// Reports whether an element is the picture of a filter.
+pub fn is_filter_image(node: NodeRef) -> bool {
+    node.as_element()
+        .is_some_and(|own| own.namespace == dom::Namespace::Svg && own.local.as_str() == "feImage")
+}
+
 /// Returns the address an element names for its picture, as it was written.
 fn source_of(node: NodeRef) -> Option<String> {
     if !is_svg_image(node) {
@@ -752,11 +767,7 @@ fn source_of(node: NodeRef) -> Option<String> {
             false => attribute(node, name::src),
         };
     }
-    attribute(node, name::href).or_else(|| {
-        let linked = node.as_element()?;
-        let linked = linked.attribute_ns(dom::Namespace::XLink, name::href);
-        linked.map(|own| own.to_string())
-    })
+    linked_from(node)
 }
 
 /// Has a drawing that says how large it is but not what of it is shown grow and
@@ -1208,6 +1219,22 @@ impl Web {
             event::fire_at(web, node, "load", 0);
             web.release_picture(node, document);
         });
+    }
+
+    /// Starts to load the picture an `feImage` element shows, so that it is
+    /// there when the filter is painted and the document's load waits for it.
+    /// Other elements and links to elements of the page are left alone.
+    pub fn load_filter_picture(&self, node: NodeRef) {
+        if !is_filter_image(node) {
+            return;
+        }
+        let Some(link) = linked_from(node).filter(|link| !link.trim().starts_with('#')) else {
+            return;
+        };
+        let document = node.owner();
+        if let Some(url) = self.resolve_url(document, link.trim()) {
+            self.style_picture(document, &url.to_string(), None);
+        }
     }
 
     /// Returns the picture at an address a style names, or an element of a kind.
