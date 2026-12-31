@@ -898,6 +898,29 @@ impl Engine<'_> {
         }
     }
 
+    /// Returns where something that was placed along lines before it was
+    /// taken out would be in an empty line at `start`: the point between
+    /// floating boxes that `align` puts nothing at, and the edge it starts at.
+    fn static_in_line(
+        &self,
+        align: Word,
+        axes: Axes,
+        room: &Room,
+        start: Len,
+        flow: &Flow,
+    ) -> (Len, Edge) {
+        let (from, to) = flow.room(start, start, room.left, room.left + room.width);
+        let (point, _) = static_edge(align, axes, room);
+        let point = if point == room.left {
+            from
+        } else if point == room.left + room.width {
+            to
+        } else {
+            from + (to - from).half()
+        };
+        (point, static_edge(Word::START, axes, room).1)
+    }
+
     /// Lays out what is in a block.
     pub fn fill(&self, id: BoxId, room: &Room, flow: &mut Flow, filling: &mut Filling) {
         self.fill_trimmed(id, None, room, flow, filling);
@@ -1268,13 +1291,16 @@ impl Engine<'_> {
         }
         if own.is(flag::OUT) {
             let start = flow.place_now();
-            let align = if own.is(flag::WAS_INLINE) {
-                self.style(id).word(Property::TEXT_ALIGN)
+            let (left, edge) = if own.is(flag::WAS_INLINE) {
+                let text = self.style(id).word(Property::TEXT_ALIGN);
+                match self.static_word(child, Word::AUTO, axes) {
+                    Word::AUTO => self.static_in_line(text, axes, room, start, flow),
+                    align => static_edge(align, axes, room),
+                }
             } else {
-                Word::START
+                let align = self.static_word(child, Word::START, axes);
+                static_edge(align, axes, room)
             };
-            let align = self.static_word(child, align, axes);
-            let (left, edge) = static_edge(align, axes, room);
             let edges = Logical::new(edge, self.static_side(id, child));
             filling.add_out(left, start, child, edges);
             return;
