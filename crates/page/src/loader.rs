@@ -977,6 +977,31 @@ impl Loader {
             .header(&request.url, false, context, &partition)
     }
 
+    /// Asks the server for a newer form of a response that was just used past
+    /// its lifetime. Nothing waits for the answer but the cache.
+    fn refresh_kept(&self, request: &Request, mut sent: net::Request, entry: Entry) {
+        let Some(cache) = self.cache() else {
+            return;
+        };
+        for (name, value) in entry.conditions() {
+            sent.headers.set_default(name, value);
+        }
+        let request = request.clone();
+        let headers = sent.headers.clone();
+        let mut entry = Some(entry);
+        let (mut head, mut body) = (None, Vec::new());
+        self.client.start(sent, move |event| match event {
+            Event::Head(came) => head = Some(*came),
+            Event::Data(data) if body.len() <= MOST_BYTES => body.extend_from_slice(&data),
+            Event::End(_) if body.len() <= MOST_BYTES => {
+                if let (Some(head), Some(entry)) = (&head, entry.take()) {
+                    lock(&cache).revalidate(&request, &headers, entry, head, &body);
+                }
+            }
+            _ => {}
+        });
+    }
+
     /// Returns where responses are kept, if some are.
     fn cache(&self) -> Option<Arc<Mutex<Cache>>> {
         let overrides = self.overrides.borrow();
@@ -1103,6 +1128,11 @@ impl Loader {
         let (stale, fresh) = match found {
             _ if is_strict => (None, Some((upgrade(&request.url), Vec::new()))),
             Found::Fresh(entry) => (None, Some((entry.head, entry.body.to_vec()))),
+            Found::Aging(entry) => {
+                let kept = (entry.head.clone(), entry.body.to_vec());
+                self.refresh_kept(&request, sent.clone(), entry);
+                (None, Some(kept))
+            }
             Found::Stale(entry) => (Some(entry), None),
             Found::Nothing => (None, None),
         };
@@ -1332,6 +1362,7 @@ fn script_context(partition: &Partition) -> SiteContext {
 /// is packed, leads elsewhere or gives permission.
 fn needs_all(transfer: &Transfer, head: &Head) -> bool {
     transfer.request.asker.is_some()
+        || matches!(head.status, 204 | 205)
         || head.status == 304 && transfer.stale.is_some()
         || head.headers.contains("content-encoding")
         || (300..400).contains(&head.status) && head.headers.contains("location")

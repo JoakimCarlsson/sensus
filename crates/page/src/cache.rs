@@ -66,6 +66,16 @@ impl Entry {
         }
     }
 
+    /// Returns how many seconds past its lifetime it may still be used while
+    /// the server is asked for a newer one.
+    fn grace(&self) -> f64 {
+        let headers = &self.head.headers;
+        if has_word(headers, "no-cache") || has_word(headers, "must-revalidate") {
+            return 0.0;
+        }
+        seconds(headers, "stale-while-revalidate").unwrap_or(0.0)
+    }
+
     /// Returns the headers that ask a server whether it is still right.
     pub fn conditions(&self) -> Vec<(&'static str, String)> {
         let pairs = [
@@ -96,6 +106,8 @@ pub enum Found {
     Nothing,
     /// The answer.
     Fresh(Entry),
+    /// An answer that will do while the server is asked for a newer one.
+    Aging(Entry),
     /// An answer the server has to agree to.
     Stale(Entry),
 }
@@ -135,6 +147,9 @@ impl Cache {
             || seconds(sent, "max-age").is_some_and(|most| entry.age() >= most);
         if is_free || !is_checked && entry.age() < entry.lifetime() {
             return Found::Fresh(entry);
+        }
+        if !is_checked && !is_visit(request) && entry.age() < entry.lifetime() + entry.grace() {
+            return Found::Aging(entry);
         }
         match entry.conditions().is_empty() {
             true => Found::Nothing,
@@ -178,8 +193,27 @@ impl Cache {
             varies: varies.collect(),
             with_cookies: request.sends_cookies,
         };
-        if entry.lifetime() > 0.0 || !entry.conditions().is_empty() {
+        if entry.lifetime() + entry.grace() > 0.0 || !entry.conditions().is_empty() {
             self.put(entry);
+        }
+    }
+
+    /// Takes the answer a server gave when it was asked whether an entry it
+    /// was used from is still right.
+    pub fn revalidate(
+        &mut self,
+        request: &Request,
+        sent: &Headers,
+        mut entry: Entry,
+        head: &Head,
+        body: &[u8],
+    ) {
+        if head.status == 304 {
+            entry.renew(head);
+            self.put(entry);
+        } else if head.status < 500 {
+            self.forget(&entry.url);
+            self.keep(request, sent, head, body);
         }
     }
 
