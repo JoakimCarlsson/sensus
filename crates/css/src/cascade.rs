@@ -765,7 +765,7 @@ impl RuleSet {
                 }
                 return;
             }
-            RuleKind::FontFace(..) => {
+            RuleKind::FontFace(..) | RuleKind::FontFeatures(..) => {
                 self.fonts.push(rule.clone());
                 return;
             }
@@ -797,7 +797,12 @@ impl RuleSet {
                 }
                 return;
             }
-            RuleKind::FontPalette(..) | RuleKind::PositionTry(..) => {
+            RuleKind::FontPalette(..) => {
+                self.named.push(rule.clone());
+                self.fonts.push(rule.clone());
+                return;
+            }
+            RuleKind::PositionTry(..) => {
                 self.named.push(rule.clone());
                 return;
             }
@@ -2500,7 +2505,11 @@ impl Styles {
                 has_flow |= each.block.get().list.iter().any(|declaration| {
                     matches!(
                         declaration.target,
-                        Target::Known(Property::DIRECTION | Property::WRITING_MODE)
+                        Target::Known(
+                            Property::DIRECTION
+                                | Property::WRITING_MODE
+                                | Property::TEXT_ORIENTATION
+                        )
                     )
                 });
             }
@@ -2518,7 +2527,12 @@ impl Styles {
                 &mut none,
                 true,
             );
-            for property in [Property::DIRECTION, Property::WRITING_MODE] {
+            let early = [
+                Property::DIRECTION,
+                Property::WRITING_MODE,
+                Property::TEXT_ORIENTATION,
+            ];
+            for property in early {
                 if let Some(value) = first.take(property) {
                     let value = match value.word() {
                         Some(Word::INITIAL) => property.initial(),
@@ -2538,6 +2552,7 @@ impl Styles {
             &mut custom,
             false,
         );
+        picked.keep_applying(key);
         let zoom = picked.take(Property::ZOOM).map(|value| match value.word() {
             Some(Word::INHERIT) => parent.get(Property::ZOOM).clone(),
             _ => value,
@@ -3044,6 +3059,69 @@ impl Picked {
             .take()
             .and_then(|pick| pick.value)
     }
+
+    /// Forgets the values of properties that do not apply to a pseudo-element.
+    fn keep_applying(&mut self, key: Option<PseudoKey>) {
+        let Some(key @ (PseudoKey::Marker | PseudoKey::FirstLetter | PseudoKey::FirstLine)) = key
+        else {
+            return;
+        };
+        for &number in &self.touched {
+            if !applies_to(Property(number), key) {
+                self.values[number as usize] = None;
+            }
+        }
+    }
+}
+
+/// Reports whether declarations of a property apply to `::marker`,
+/// `::first-letter` or `::first-line`, which `key` names.
+fn applies_to(property: Property, key: PseudoKey) -> bool {
+    let name = property.name();
+    let starts = |all: &[&str]| all.iter().any(|start| name.starts_with(start));
+    if key == PseudoKey::Marker {
+        return starts(&[
+            "-webkit-text",
+            "animation",
+            "color",
+            "content",
+            "counter-",
+            "cursor",
+            "direction",
+            "font",
+            "hyphen",
+            "letter-spacing",
+            "line-break",
+            "line-height",
+            "overflow-wrap",
+            "quotes",
+            "ruby-",
+            "tab-size",
+            "text-align",
+            "text-indent",
+            "text-autospace",
+            "text-combine-upright",
+            "text-decoration",
+            "text-emphasis",
+            "text-rendering",
+            "text-shadow",
+            "text-spacing",
+            "text-transform",
+            "text-underline",
+            "text-wrap",
+            "transition",
+            "unicode-bidi",
+            "white-space",
+            "word-",
+        ]);
+    }
+    let is_never = matches!(
+        name,
+        "position" | "transform" | "translate" | "rotate" | "scale" | "word-break" | "display"
+    ) || starts(&["transition"]);
+    let is_of_line = key == PseudoKey::FirstLine
+        && (matches!(name, "float") || starts(&["border", "margin", "padding"]));
+    !is_never && !is_of_line
 }
 
 /// Picks values from the strongest declaration to the weakest.
@@ -3059,7 +3137,10 @@ fn pick_values(
         |target: Target, value: &Value, level: Level, is_important: bool, number: usize| {
             let pick = match target {
                 Target::Known(property) => {
-                    let is_flow = matches!(property, Property::DIRECTION | Property::WRITING_MODE);
+                    let is_flow = matches!(
+                        property,
+                        Property::DIRECTION | Property::WRITING_MODE | Property::TEXT_ORIENTATION
+                    );
                     if is_flow_only && !is_flow {
                         return;
                     }

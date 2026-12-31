@@ -123,11 +123,15 @@ impl<'a> Stream<'a> {
         })
     }
 
-    /// Reads a number of one to five bytes with seven bits each.
+    /// Reads a number of one to five bytes with seven bits each. A number
+    /// that starts with zeros or does not fit 32 bits is not one.
     fn long(&mut self) -> Option<usize> {
         let mut value = 0_u32;
-        for _ in 0..5 {
+        for place in 0..5 {
             let byte = self.byte()?;
+            if place == 0 && byte == 0x80 {
+                return None;
+            }
             value = value.checked_mul(128)? | u32::from(byte & 0x7f);
             if byte & 0x80 == 0 {
                 return Some(value as usize);
@@ -147,11 +151,39 @@ struct Entry {
     length: usize,
     /// Where its data starts.
     start: usize,
+    /// How long the table says it is when it is not packed.
+    whole: usize,
+}
+
+/// Reports whether the parts of a file of the second version follow each
+/// other as they must: the packed tables, which end at `end`, then what tells
+/// about the font and then private data, each at a multiple of four bytes,
+/// with nothing else than the bytes up to such a multiple between them or
+/// after the last.
+fn is_laid_out(data: &[u8], end: usize) -> bool {
+    let mut end = end;
+    for (offset, length) in [(28, 32), (40, 44)] {
+        let (at, length) = (offset_at(data, offset), offset_at(data, length));
+        if at == 0 && length == 0 {
+            continue;
+        }
+        if Some(at) != end.checked_next_multiple_of(4) {
+            return false;
+        }
+        let Some(next) = at.checked_add(length) else {
+            return false;
+        };
+        end = next;
+    }
+    data.len() >= end && Some(data.len()) <= end.checked_next_multiple_of(4)
 }
 
 /// Unpacks a font of the second version. Of a collection, the first font is
 /// taken.
 fn unpack_second(data: &[u8]) -> Option<Vec<u8>> {
+    if offset_at(data, 8) != data.len() {
+        return None;
+    }
     let mut kind = u32_at(data, 4);
     let mut stream = Stream::new(data);
     stream.at = 48;
@@ -166,20 +198,18 @@ fn unpack_second(data: &[u8]) -> Option<Vec<u8>> {
             &TAGS[at..at + 4]
         };
         let tag: [u8; 4] = tag.try_into().ok()?;
-        let version = flags >> 6;
-        let is_changed = if matches!(&tag, b"glyf" | b"loca") {
-            version != 3
-        } else {
-            version != 0
+        let is_changed = match (&tag, flags >> 6) {
+            (b"glyf" | b"loca", 0) | (b"hmtx", 1) => true,
+            (b"glyf" | b"loca", 3) | (_, 0) => false,
+            _ => return None,
         };
-        let mut length = stream.long()?;
-        if is_changed {
-            length = stream.long()?;
-        }
+        let whole = stream.long()?;
+        let length = if is_changed { stream.long()? } else { whole };
         entries.push(Entry {
             tag,
             is_changed,
             length,
+            whole,
             start,
         });
         start = start.checked_add(length)?;
@@ -195,7 +225,17 @@ fn unpack_second(data: &[u8]) -> Option<Vec<u8>> {
             let tables = stream.short()?;
             let flavor = stream.bytes(4)?;
             let numbers: Option<Vec<usize>> = (0..tables).map(|_| stream.short()).collect();
-            own = own.or(Some((u32_at(flavor, 0), numbers?)));
+            let numbers = numbers?;
+            let place = |tag: &[u8; 4]| {
+                numbers
+                    .iter()
+                    .copied()
+                    .find(|at| entries.get(*at).is_some_and(|entry| entry.tag == *tag))
+            };
+            if place(b"glyf").map(|at| at + 1) != place(b"loca") {
+                return None;
+            }
+            own = own.or(Some((u32_at(flavor, 0), numbers)));
         }
         let (flavor, numbers) = own?;
         kind = flavor;
@@ -206,12 +246,30 @@ fn unpack_second(data: &[u8]) -> Option<Vec<u8>> {
         });
     }
     let packed = stream.bytes(offset_at(data, 20))?;
+    if !is_laid_out(data, stream.at) {
+        return None;
+    }
     let whole = compress::brotli(packed, start).ok()?;
+    if whole.len() != start {
+        return None;
+    }
     let find = |tag: &[u8; 4]| {
         let entry = entries.iter().find(|entry| entry.tag == *tag)?;
         let data = whole.get(entry.start..entry.start + entry.length)?;
         Some((entry, data))
     };
+    let is_packed = |tag: &[u8; 4]| find(tag).map(|(entry, _)| entry.is_changed);
+    if is_packed(b"glyf") != is_packed(b"loca") {
+        return None;
+    }
+    if let (Some((glyf, outlines)), Some((loca, _))) = (find(b"glyf"), find(b"loca"))
+        && glyf.is_changed
+    {
+        let size = if u16_at(outlines, 6) == 0 { 2 } else { 4 };
+        if loca.length != 0 || loca.whole != (index_at(outlines, 4) + 1) * size {
+            return None;
+        }
+    }
     let mut tables = Vec::new();
     let mut lefts = Vec::new();
     for entry in &entries {
@@ -259,6 +317,9 @@ fn unpack_second(data: &[u8]) -> Option<Vec<u8>> {
 fn widths(data: &[u8], count: usize, lefts: &[i16]) -> Option<Vec<u8>> {
     let mut stream = Stream::new(data);
     let flags = stream.byte()?;
+    if flags & !3 != 0 || flags == 0 {
+        return None;
+    }
     let count = count.min(lefts.len());
     let advances: Option<Vec<u16>> = (0..count).map(|_| stream.word()).collect();
     let mut read = |is_left_out: bool, range: std::ops::Range<usize>| -> Option<Vec<i16>> {
@@ -320,6 +381,9 @@ impl Glyphs {
             let number = shapes.word()? as i16;
             let has_box = bitmap[glyph / 8] >> (7 - glyph % 8) & 1 != 0;
             if number == 0 {
+                if has_box {
+                    return None;
+                }
                 made.lefts.push(0);
                 continue;
             }

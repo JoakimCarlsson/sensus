@@ -17,6 +17,7 @@ use font::{Data, Face, Slant, System, Traits, Wish};
 use gc::{Gc, Marker, Trace};
 use js::object::Obj;
 use js::value::{Result, Value};
+use layout::font_values::FontValues;
 use layout::fonts::{Overrides, PageFace, Source};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -1051,6 +1052,7 @@ impl Web {
         if rules.is_empty() && known.is_none_or(|known| set(&known).ruled.borrow().is_empty()) {
             return;
         }
+        scope.book.set_values(FontValues::read(&rules));
         let holder = self.font_set(scope);
         let fonts = set(&holder);
         let before = web_list(self, &fonts.ruled);

@@ -316,14 +316,30 @@ fn palette_families(text: &str) -> Option<String> {
     (!has_generic).then(|| value.to_string())
 }
 
+/// Splits a pair of `override-colors` at the first space that is in no
+/// parentheses.
+pub fn split_index(pair: &str) -> Option<(&str, &str)> {
+    let mut depth = 0_u32;
+    let at = pair.find(|c: char| {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0 && c.is_whitespace()
+    })?;
+    Some((&pair[..at], &pair[at..]))
+}
+
 /// Returns the pairs of a color and the number of its place that
 /// `override-colors` takes.
 fn palette_colors(text: &str) -> Option<String> {
     let mut pairs = Vec::new();
     for pair in split_outside(text, |letter| letter == ',') {
         let pair = pair.trim();
-        let (index, color) = pair.split_once(char::is_whitespace)?;
-        if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) {
+        let (index, color) = split_index(pair)?;
+        let is_calc = index.to_ascii_lowercase().starts_with("calc(");
+        if !is_calc && (index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit())) {
             return None;
         }
         let color = color.trim();

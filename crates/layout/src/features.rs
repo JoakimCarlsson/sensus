@@ -150,6 +150,12 @@ pub fn features(style: &Style) -> Vec<Feature> {
         &mut out,
         &[(Word::SUB, "subs"), (Word::SUPER, "sups")],
     );
+    add_words(
+        style,
+        Property::FONT_VARIANT_ALTERNATES,
+        &mut out,
+        &[(Word::HISTORICAL_FORMS, "hist")],
+    );
     for (tag, value) in settings(style.get(Property::FONT_FEATURE_SETTINGS)) {
         let value = value.max(0.0) as u32;
         out.push(Feature { tag, value });

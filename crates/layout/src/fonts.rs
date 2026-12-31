@@ -1,6 +1,7 @@
 //! The fonts a style asks for, among those of the page and the system.
 
 use crate::features::{self, Caps};
+use crate::font_values::{Colors, FontValues, family_name, palette_of};
 use css::Property;
 use css::Word;
 use css::style::{FontSizes, Style};
@@ -125,8 +126,11 @@ impl Used {
 pub struct Book {
     /// Those it brought itself.
     faces: RefCell<Vec<Rc<PageFace>>>,
-    /// Sets by the address of the values they were made for, which are kept.
-    near: RefCell<FastMap<usize, (Rc<Style>, Rc<FontSet>)>>,
+    /// The names it gave to palettes and values of features.
+    values: RefCell<Rc<FontValues>>,
+    /// Sets by the address of the values they were made for, which are kept,
+    /// and the way of writing.
+    near: RefCell<FastMap<(usize, Word, Word), (Rc<Style>, Rc<FontSet>)>>,
     /// Sets by the text of all values that matter.
     sets: RefCell<FastMap<String, Rc<FontSet>>>,
     /// Whether some font of the page is wanted that is not there.
@@ -166,6 +170,9 @@ pub struct FontSet {
     adjust: Option<(Word, Option<f32>)>,
     /// Whether letters may start between pixels.
     pub is_exact: bool,
+    /// Whether lines go down the page with letters upright, so that letters
+    /// take up their height along them.
+    is_upright: bool,
     /// Whether pictures are preferred, or text, or neither.
     pub emoji: Option<bool>,
     /// The fonts by their face.
@@ -176,10 +183,16 @@ pub struct FontSet {
     first: RefCell<Option<Rc<Used>>>,
     /// Where to note that a font of the page is wanted.
     has_wishes: Rc<Cell<bool>>,
+    /// The colours asked of fonts with colours of their own.
+    colors: Colors,
+    /// The names the page gave to values of features.
+    values: Rc<FontValues>,
+    /// What `font-variant-alternates` says.
+    alternates: Value,
 }
 
 /// The properties fonts depend on.
-const PROPERTIES: [Property; 23] = [
+const PROPERTIES: [Property; 24] = [
     Property::FONT_FAMILY,
     Property::FONT_FEATURE_SETTINGS,
     Property::FONT_KERNING,
@@ -202,6 +215,7 @@ const PROPERTIES: [Property; 23] = [
     Property::FONT_WEIGHT,
     Property::FONT_WIDTH,
     Property::TEXT_RENDERING,
+    Property::TEXT_ORIENTATION,
     Property::WRITING_MODE,
 ];
 
@@ -215,6 +229,14 @@ impl Book {
     /// Returns the fonts the page brought.
     pub fn faces(&self) -> Vec<Rc<PageFace>> {
         self.faces.borrow().clone()
+    }
+
+    /// Replaces the names the page gave to palettes and values of features.
+    pub fn set_values(&self, values: FontValues) {
+        if **self.values.borrow() != values {
+            *self.values.borrow_mut() = Rc::new(values);
+            self.forget();
+        }
     }
 
     /// Forgets what was chosen, because a font came or left.
@@ -231,7 +253,11 @@ impl Book {
 
     /// Returns the fonts of a style.
     pub fn set(&self, style: &Rc<Style>) -> Rc<FontSet> {
-        let near = style.address(Property::FONT_FAMILY);
+        let near = (
+            style.address(Property::FONT_FAMILY),
+            style.word(Property::WRITING_MODE),
+            style.word(Property::TEXT_ORIENTATION),
+        );
         if let Some((_, set)) = self.near.borrow().get(&near) {
             return set.clone();
         }
@@ -282,11 +308,8 @@ impl Book {
         let system = System::get();
         let mut families = Vec::new();
         for item in style.get(Property::FONT_FAMILY).items() {
-            let name = match item {
-                Value::Word(word) => word.name().to_owned(),
-                Value::Name(name) | Value::Phrase(name) => name.as_str().to_lowercase(),
-                Value::Text(name) => name.to_lowercase(),
-                _ => continue,
+            let Some(name) = family_name(item) else {
+                continue;
             };
             let own = self.page_family(&name);
             if !own.is_empty() && item.word().is_none() {
@@ -321,11 +344,19 @@ impl Book {
             ),
             adjust,
             is_exact: style.word(Property::TEXT_RENDERING) == Word::GEOMETRICPRECISION,
+            is_upright: style.word(Property::TEXT_ORIENTATION) == Word::UPRIGHT
+                && style
+                    .word(Property::WRITING_MODE)
+                    .name()
+                    .starts_with("vertical"),
             emoji: match style.word(Property::FONT_VARIANT_EMOJI) {
                 Word::EMOJI => Some(true),
                 Word::TEXT => Some(false),
                 _ => None,
             },
+            colors: self.values.borrow().colors(style),
+            values: self.values.borrow().clone(),
+            alternates: style.get(Property::FONT_VARIANT_ALTERNATES).clone(),
             used: RefCell::default(),
             found: RefCell::default(),
             first: RefCell::default(),
@@ -388,7 +419,12 @@ impl FontSet {
         let scale = first.scale();
         let width = |used: &Used, c: char| {
             let glyph = used.font.glyph(c);
-            let width = f64::from(used.font.width(glyph) * used.scale());
+            let advance = if self.is_upright {
+                used.font.face.height(glyph, &used.font.places)
+            } else {
+                used.font.width(glyph)
+            };
+            let width = f64::from(advance * used.scale());
             (glyph != 0).then(|| if self.is_exact { width } else { width.round() })
         };
         let size = f64::from(self.size);
@@ -565,13 +601,22 @@ impl FontSet {
             } else {
                 0.0
             },
-            font: Font::new(face.clone(), places),
+            font: {
+                let mut font = Font::new(face.clone(), places);
+                let family = own.map_or("", |own| &own.family);
+                font.palette = palette_of(&self.colors, face, family);
+                font
+            },
             size,
             ascent: part(overrides.ascent, metrics.ascent).round(),
             descent: part(overrides.descent, metrics.descent).round(),
             line_gap: part(overrides.line_gap, metrics.line_gap).round(),
             metrics,
-            features: own.map_or_else(Vec::new, |own| own.features.clone()),
+            features: own.map_or_else(Vec::new, |own| {
+                let mut features = own.features.clone();
+                features.extend(self.values.features(&self.alternates, &own.family));
+                features
+            }),
         }
     }
 }

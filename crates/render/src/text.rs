@@ -27,6 +27,24 @@ struct Letters {
     texts: Vec<Box<str>>,
     /// Whether they stand in a line that runs down.
     is_upright: bool,
+    /// How much narrower they are drawn, and the place that stays where it
+    /// is.
+    squeeze: (f32, f32),
+}
+
+impl Letters {
+    /// Returns what draws them with a map for upright or sideways letters.
+    fn map(&self, upright: &Matrix, sideways: &Matrix) -> Matrix {
+        if !self.is_upright {
+            return *sideways;
+        }
+        let (scale, middle) = self.squeeze;
+        upright.after(&Matrix {
+            xx: scale,
+            dx: middle * (1.0 - scale),
+            ..Matrix::IDENTITY
+        })
+    }
 }
 
 /// A text ready to be painted.
@@ -211,6 +229,7 @@ fn collect(
                 glyphs,
                 texts,
                 is_upright: piece.is_upright,
+                squeeze: (piece.squeeze, base.dx),
             });
         }
     }
@@ -742,8 +761,8 @@ impl Painter<'_> {
                 glyphs: &own.glyphs,
                 text: &own.texts,
             };
-            let matrix = if own.is_upright { matrix } else { &line };
-            paint::draw_glyphs(&mut layer.surface, &run, matrix, paint, clip);
+            let matrix = own.map(matrix, &line);
+            paint::draw_glyphs(&mut layer.surface, &run, &matrix, paint, clip);
         }
     }
 
@@ -763,7 +782,7 @@ impl Painter<'_> {
                 glyphs: &own.glyphs,
                 text: &[],
             };
-            let matrix = if own.is_upright { matrix } else { &line };
+            let matrix = own.map(matrix, &line);
             let scale = matrix.xx.hypot(matrix.yx);
             for (glyph, point) in &own.glyphs {
                 let outline = paint::glyph_outline(&run, *glyph);
@@ -956,6 +975,7 @@ impl Painter<'_> {
                 glyphs,
                 texts: Vec::new(),
                 is_upright: piece.is_upright,
+                squeeze: (1.0, 0.0),
             });
         }
         let own = Ready {

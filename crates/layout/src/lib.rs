@@ -17,6 +17,7 @@ pub mod engine;
 mod exclusion;
 pub mod features;
 mod flex;
+pub mod font_values;
 pub mod fonts;
 pub mod fragment;
 pub mod gaps;

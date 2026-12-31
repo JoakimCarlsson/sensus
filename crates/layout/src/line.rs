@@ -268,16 +268,17 @@ impl Engine<'_> {
         }
     }
 
-    /// Returns how far down something is moved by `vertical-align`, or the side
-    /// of the line it is at. `top` and `bottom` are how far it goes from its
-    /// base line.
+    /// Returns how far down something is moved by `vertical-align`, its parts
+    /// `alignment-baseline` and `baseline-shift` among them, or the side of the
+    /// line it is at. `top` and `bottom` are how far it goes from its base
+    /// line.
     fn vertical_shift(&self, id: BoxId, parent: &Span, top: Len, bottom: Len) -> Result<Len, Word> {
         let style = self.style(id);
         let value = style.get(Property::VERTICAL_ALIGN);
         let around = self.style(parent.id);
         let size = Len::px(around.font_size());
-        Ok(match value {
-            Value::Word(Word::BASELINE) => Len::ZERO,
+        let aligned = match value {
+            Value::Word(Word::BASELINE) => self.baseline_shift_to(id, parent, (top, bottom)),
             Value::Word(word @ (Word::TOP | Word::BOTTOM)) => return Err(*word),
             Value::Word(Word::SUB) => Len((size.0 / 5 + 64) & !63),
             Value::Word(Word::SUPER) => -Len((size.0 / 3 + 64) & !63),
@@ -296,7 +297,95 @@ impl Engine<'_> {
                 let whole = self.line_height(style, id);
                 -length(value, Some(whole)).unwrap_or_default()
             }
-        })
+        };
+        let moved = match style.get(Property::BASELINE_SHIFT) {
+            Value::Word(word @ (Word::TOP | Word::BOTTOM)) => return Err(*word),
+            Value::Word(Word::SUB) => Len((size.0 / 5 + 64) & !63),
+            Value::Word(Word::SUPER) => -Len((size.0 / 3 + 64) & !63),
+            Value::Word(_) => Len::ZERO,
+            value => -length(value, Some(self.line_height(style, id))).unwrap_or_default(),
+        };
+        Ok(aligned + moved)
+    }
+
+    /// Returns how far down something is moved so that the base line
+    /// `alignment-baseline` names is at the same height in it as in what is
+    /// around it. `edges` are how far it goes up and down from its own base
+    /// line, which give the base lines of what has no letters.
+    fn baseline_shift_to(&self, id: BoxId, parent: &Span, edges: (Len, Len)) -> Len {
+        let named = self.style(id).word(Property::ALIGNMENT_BASELINE);
+        let around = self.style(parent.id);
+        let dominant = around.word(Property::DOMINANT_BASELINE);
+        let is_usual = named == Word::BASELINE && dominant == Word::AUTO;
+        if is_usual && !is_central(around) {
+            return Len::ZERO;
+        }
+        let wanted = match named {
+            Word::BASELINE if dominant != Word::AUTO => dominant,
+            Word::BASELINE if is_central(around) => Word::CENTRAL,
+            Word::BASELINE => Word::ALPHABETIC,
+            named => named,
+        };
+        let in_parent = self.baseline_from_origin(around, wanted, is_central(around));
+        let own = if matches!(self.tree[id].kind, Kind::Inline) {
+            self.baseline_from_origin(self.style(id), wanted, is_central(around))
+        } else if is_usual {
+            Len::ZERO
+        } else {
+            let (over, under) = edges;
+            match wanted {
+                Word::TEXT_TOP | Word::TEXT_BEFORE_EDGE | Word::BEFORE_EDGE | Word::HANGING => over,
+                Word::MIDDLE | Word::CENTRAL | Word::MATHEMATICAL => (over - under).half(),
+                _ => -under,
+            }
+        };
+        own - in_parent
+    }
+
+    /// Returns how far a base line of a style is above where letters are put:
+    /// half way between their ascent and descent where lines are central, and
+    /// on their own zero else.
+    fn baseline_from_origin(
+        &self,
+        style: &Rc<css::style::Style>,
+        name: Word,
+        is_middle: bool,
+    ) -> Len {
+        let height = self.baseline_height(style, name);
+        if !is_middle {
+            return height;
+        }
+        let set = self.book.set(style);
+        let used = set.first();
+        height - Len::px(((used.ascent - used.descent) / 2.0).into())
+    }
+
+    /// Returns how far above the base line of letters a base line of the first
+    /// font of a style is.
+    fn baseline_height(&self, style: &Rc<css::style::Style>, name: Word) -> Len {
+        let set = self.book.set(style);
+        let used = set.first();
+        let mark = |tag: &[u8; 4]| {
+            let found = used.font.face.baseline_mark(tag);
+            found.map(|at| at * used.scale())
+        };
+        let height = match name {
+            Word::TEXT_TOP | Word::TEXT_BEFORE_EDGE | Word::BEFORE_EDGE => used.ascent,
+            Word::TEXT_BOTTOM | Word::TEXT_AFTER_EDGE | Word::AFTER_EDGE => -used.descent,
+            Word::MIDDLE => {
+                let roman = mark(b"romn").unwrap_or(0.0);
+                (roman + used.metrics.x_height * used.scale()) / 2.0
+            }
+            Word::CENTRAL => match (mark(b"idtp"), mark(b"ideo")) {
+                (Some(over), Some(under)) => (over + under) / 2.0,
+                _ => (used.ascent - used.descent) / 2.0,
+            },
+            Word::IDEOGRAPHIC => mark(b"ideo").unwrap_or(-used.descent),
+            Word::MATHEMATICAL => mark(b"math").unwrap_or(used.ascent * 0.5),
+            Word::HANGING => mark(b"hang").unwrap_or(used.ascent * 0.8),
+            _ => mark(b"romn").unwrap_or(0.0),
+        };
+        Len::px(height.into())
     }
 
     /// Puts something on a line that goes up and down from its base line. Tells

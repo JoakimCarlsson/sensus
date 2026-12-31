@@ -5,7 +5,7 @@ use crate::fonts::Book;
 use css::cascade::{PseudoKey, as_block};
 use css::media::Device;
 use css::style::Style;
-use css::value::Value;
+use css::value::{Unit, Value};
 use css::{Property, Word};
 use dom::{Atom, FastMap, Kind as NodeKind, Namespace, NodeRef, name};
 use paint::{Rect, Surface};
@@ -641,6 +641,59 @@ pub fn contains(style: &Style, wanted: Word) -> bool {
     })
 }
 
+/// Returns how many bytes of a text `::first-letter` takes: the first letter
+/// with the punctuation before and after it, and the spaces between them.
+/// `is_dutch` text takes both letters of the digraph `ij`.
+fn first_letter_length(text: &str, is_dutch: bool) -> usize {
+    use unicode::Category::{
+        ClosePunctuation, ConnectorPunctuation, DashPunctuation, FinalPunctuation,
+        InitialPunctuation, OpenPunctuation, OtherPunctuation, SpaceSeparator,
+    };
+    let is_mark = |c: char| {
+        matches!(
+            unicode::category(c),
+            ClosePunctuation
+                | ConnectorPunctuation
+                | DashPunctuation
+                | FinalPunctuation
+                | InitialPunctuation
+                | OpenPunctuation
+                | OtherPunctuation
+        )
+    };
+    let is_space = |c: char| unicode::category(c) == SpaceSeparator && c != '\u{3000}';
+    let mut before = 0;
+    for (at, c) in text.char_indices() {
+        if is_mark(c) {
+            before = at + c.len_utf8();
+        } else if before == 0 || !is_space(c) {
+            break;
+        }
+    }
+    let spaced = text[before..].trim_start_matches(is_space);
+    let before = text.len() - spaced.len();
+    let mut end = text.len();
+    unicode::segment::graphemes(spaced, |at| {
+        if at > 0 && end == text.len() {
+            end = before + at;
+        }
+    });
+    if is_dutch && (spaced.starts_with("IJ") || spaced.starts_with("ij")) {
+        end = before + 2;
+    }
+    let mut length = end;
+    for (at, c) in text[end..].char_indices() {
+        let follows =
+            is_mark(c) && !matches!(unicode::category(c), OpenPunctuation | DashPunctuation);
+        if follows {
+            length = end + at + c.len_utf8();
+        } else if !is_space(c) || matches!(c, ' ' | '\u{a0}') {
+            break;
+        }
+    }
+    length
+}
+
 /// Reports whether only `white-space` characters that can go are in a text.
 fn is_blank(text: &str) -> bool {
     text.bytes()
@@ -865,9 +918,28 @@ impl Builder<'_> {
         }
     }
 
+    /// Returns the style the box of the root element has. It runs the way the
+    /// view does, which may be as `body` says, though the style of the element
+    /// itself and what inherits from it stay as they are.
+    fn runs_as_view(&self, style: Rc<Style>) -> Rc<Style> {
+        let view = &self.tree[BoxId::VIEW].style;
+        let ways = [Property::WRITING_MODE, Property::DIRECTION];
+        if ways.iter().all(|way| style.get(*way) == view.get(*way)) {
+            return style;
+        }
+        let mut own = (*style).clone();
+        for way in ways {
+            own.set(way, view.get(way).clone());
+        }
+        Rc::new(own)
+    }
+
     /// Adds the boxes of an element.
     fn element(&mut self, parent: BoxId, node: NodeRef) {
-        let style = self.page.style(node);
+        let mut style = self.page.style(node);
+        if parent == BoxId::VIEW {
+            style = self.runs_as_view(style);
+        }
         let display = read_display(style.get(Property::DISPLAY));
         if display.outer == Outer::Nothing {
             return;
@@ -1899,6 +1971,93 @@ impl Builder<'_> {
         self.settle(id);
     }
 
+    /// Returns the style of the box of a first letter. One with
+    /// `initial-letter` floats, as large as its capitals have to be to span
+    /// that many lines of the block, with its base line on that of the line it
+    /// sinks to. A letter that sinks fewer lines than it spans makes room
+    /// above the lines of the block.
+    fn initial_letter(&mut self, block: BoxId, style: &Rc<Style>) -> Rc<Style> {
+        let items = style.get(Property::INITIAL_LETTER).items();
+        let around = self.tree[block].style.clone();
+        let Some(size) = items.first().and_then(Value::number) else {
+            return style.clone();
+        };
+        let sink = match items.get(1) {
+            Some(value) if value.is(Word::RAISE) => 1.0,
+            Some(value) => value.number().unwrap_or(size.floor()),
+            None => size.floor(),
+        }
+        .max(1.0);
+        let book = self.page.book();
+        let body = book.set(&around).first();
+        let height = around
+            .line_height()
+            .unwrap_or_else(|| book.set(&around).sizes().line);
+        let (ascent, descent) = (f64::from(body.ascent), f64::from(body.descent));
+        let base = ((height - ascent - descent) / 2.0).floor() + ascent;
+        let cap = f64::from(body.metrics.cap_height * body.scale());
+        let letter = book.set(style).first();
+        let share = f64::from(letter.metrics.cap_height / letter.font.face.units);
+        if share <= 0.0 {
+            return style.clone();
+        }
+        let font_size = ((size - 1.0) * height + cap) / share;
+        let mut own = (**style).clone();
+        own.set(Property::FONT_SIZE, Value::Size(font_size, Unit::Px));
+        own.set(Property::LINE_HEIGHT, Word::NORMAL.into());
+        let own = Rc::new(own);
+        let large = f64::from(book.set(&own).first().ascent);
+        let mut own = (*own).clone();
+        let float = match around.word(Property::DIRECTION) {
+            Word::RTL => Word::RIGHT,
+            _ => Word::LEFT,
+        };
+        own.set(Property::FLOAT, float.into());
+        let is_trimmed = matches!(
+            around.word(Property::TEXT_BOX_TRIM),
+            Word::TRIM_START | Word::TRIM_BOTH
+        );
+        let above = (size - sink).max(0.0) * height;
+        let mode = around.word(Property::WRITING_MODE);
+        let (margin, padding) = match mode {
+            Word::VERTICAL_RL | Word::SIDEWAYS_RL => {
+                (Property::MARGIN_RIGHT, Property::PADDING_RIGHT)
+            }
+            Word::VERTICAL_LR | Word::SIDEWAYS_LR => {
+                (Property::MARGIN_LEFT, Property::PADDING_LEFT)
+            }
+            _ => (Property::MARGIN_TOP, Property::PADDING_TOP),
+        };
+        let px = |style: &Style, property: Property| match style.get(property) {
+            Value::Size(number, Unit::Px) => *number,
+            _ => 0.0,
+        };
+        let start = match mode {
+            Word::VERTICAL_RL | Word::VERTICAL_LR => {
+                (sink.min(size) - size / 2.0) * height - font_size / 2.0
+            }
+            _ => base + (sink.min(size) - 1.0) * height - large,
+        };
+        let start = start + px(style, margin);
+        own.set(margin, Value::Size(start, Unit::Px));
+        if sink > size {
+            let after = match mode {
+                Word::VERTICAL_RL | Word::SIDEWAYS_RL => Property::MARGIN_LEFT,
+                Word::VERTICAL_LR | Word::SIDEWAYS_LR => Property::MARGIN_RIGHT,
+                _ => Property::MARGIN_BOTTOM,
+            };
+            let rest = sink * height - start - font_size + px(style, after);
+            own.set(after, Value::Size(rest, Unit::Px));
+        }
+        if above > 0.0 && !is_trimmed {
+            let mut room = (*around).clone();
+            let added = px(&around, padding) + above;
+            room.set(padding, Value::Size(added, Unit::Px));
+            self.tree[block].style = Rc::new(room);
+        }
+        Rc::new(own)
+    }
+
     /// Splits off the first letter of a block.
     fn first_letter(&mut self, block: BoxId, node: NodeRef, style: &Rc<Style>) {
         let Some(text) = self.first_text(block) else {
@@ -1907,44 +2066,17 @@ impl Builder<'_> {
         let Kind::Text(source) = self.tree[text].kind.clone() else {
             return;
         };
+        let is_dutch = css::language(node)
+            .split('-')
+            .next()
+            .is_some_and(|first| first.eq_ignore_ascii_case("nl"));
         let (start, end, length) = source.read(|text, _| {
-            let is_mark = |c: char| {
-                use unicode::Category::{
-                    ClosePunctuation, DashPunctuation, FinalPunctuation, InitialPunctuation,
-                    OpenPunctuation, OtherPunctuation,
-                };
-                matches!(
-                    unicode::category(c),
-                    ClosePunctuation
-                        | DashPunctuation
-                        | FinalPunctuation
-                        | InitialPunctuation
-                        | OpenPunctuation
-                        | OtherPunctuation
-                )
-            };
             let start = text.len() - text.trim_start_matches([' ', '\t', '\n', '\r']).len();
-            let rest = &text[start..];
-            let before = rest.len() - rest.trim_start_matches(is_mark).len();
-            let mut end = rest.len();
-            unicode::segment::graphemes(&rest[before..], |at| {
-                if at > 0 && end == rest.len() {
-                    end = before + at;
-                }
-            });
-            let after = &rest[end..];
-            let after = after.len()
-                - after
-                    .trim_start_matches(|c| {
-                        is_mark(c)
-                            && !matches!(
-                                unicode::category(c),
-                                unicode::Category::OpenPunctuation
-                                    | unicode::Category::DashPunctuation
-                            )
-                    })
-                    .len();
-            (start, start + end + after, text.len())
+            (
+                start,
+                start + first_letter_length(&text[start..], is_dutch),
+                text.len(),
+            )
         });
         if start >= length {
             return;
@@ -1960,6 +2092,7 @@ impl Builder<'_> {
             .iter()
             .position(|child| *child == text)
             .expect("it is a child");
+        let style = &self.initial_letter(block, style);
         let floats = has(style, Property::FLOAT, Word::NONE);
         let own_flags = if floats {
             flag::FLOATS | flag::CONTEXT

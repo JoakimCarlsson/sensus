@@ -17,7 +17,7 @@ use css::value::Value;
 use css::{Property, Word};
 use dom::NodeRef;
 use std::rc::Rc;
-use unicode::{LineRules, Strictness, WordBreak, bidi};
+use unicode::{JoiningType, LineRules, Strictness, WordBreak, bidi, joining_type};
 
 /// Glyphs of a text with where each letter ends.
 #[derive(Debug)]
@@ -172,6 +172,80 @@ fn is_glue(c: char) -> bool {
     c != '\u{a0}' && matches!(unicode::line_class(c), GL | WJ | ZWJ)
 }
 
+/// Sets a text upright across a line that runs down, as one letter as high as
+/// the font size, narrower than the font makes it where it would be wider.
+/// `shape` shapes a text in a direction, which `is_reversed` turns around.
+fn combine(
+    text: &str,
+    em: f32,
+    is_reversed: bool,
+    shape: impl Fn(&str, Direction) -> Shaped,
+) -> Shaped {
+    let text = text.trim();
+    let own = if is_reversed {
+        Direction::Left
+    } else {
+        Direction::Right
+    };
+    let mut shaped = shape(text, own);
+    let first = text.chars().next().map(String::from).unwrap_or_default();
+    let upright = shape(&first, Direction::DownUpright);
+    let height = upright
+        .pieces
+        .first()
+        .and_then(|piece| piece.glyphs.first())
+        .map_or(0.0, |glyph| glyph.y);
+    let total = shaped.width;
+    let squeeze = if total > em { em / total } else { 1.0 };
+    let mut pen = -total / 2.0;
+    let last = shaped.pieces.len().saturating_sub(1);
+    for (number, piece) in shaped.pieces.iter_mut().enumerate() {
+        for glyph in &mut piece.glyphs {
+            glyph.x += pen;
+            glyph.y += height;
+            glyph.cluster = 0;
+            pen += std::mem::take(&mut glyph.advance);
+        }
+        piece.is_upright = true;
+        piece.squeeze = squeeze;
+        piece.width = 0.0;
+        if let Some(glyph) = piece.glyphs.last_mut().filter(|_| number == last) {
+            glyph.advance = em;
+            piece.width = em;
+        }
+    }
+    shaped.width = em;
+    shaped
+}
+
+/// Shapes a text as if a joiner were before it, after it or both, as `joins`
+/// says, so that its letters take the forms they have beside letters of other
+/// texts. `shape` shapes a text; the glyphs made for the joiners are dropped
+/// and clusters count from the start of `text` again.
+fn shape_joined(text: &str, joins: (bool, bool), shape: impl FnOnce(&str) -> Shaped) -> Shaped {
+    const JOINER: char = '\u{200d}';
+    let mut padded = String::with_capacity(text.len() + 2 * JOINER.len_utf8());
+    if joins.0 {
+        padded.push(JOINER);
+    }
+    let lead = padded.len() as u32;
+    padded.push_str(text);
+    let end = padded.len() as u32;
+    if joins.1 {
+        padded.push(JOINER);
+    }
+    let mut shaped = shape(&padded);
+    for piece in &mut shaped.pieces {
+        piece.glyphs.retain(|glyph| {
+            glyph.advance != 0.0 || !(glyph.cluster < lead || glyph.cluster >= end)
+        });
+        for glyph in &mut piece.glyphs {
+            glyph.cluster = glyph.cluster.saturating_sub(lead);
+        }
+    }
+    shaped
+}
+
 /// Reports whether a space at the end of a line sticks out of it: the space
 /// and the other separators of words that lines can end after.
 fn is_hanging_space(c: char) -> bool {
@@ -190,6 +264,44 @@ fn is_hanging_space(c: char) -> bool {
 /// room: the tab and the separators that stick out, but not those that glue.
 fn is_breaking_space(c: char) -> bool {
     c == '\t' || is_hanging_space(c) && !matches!(c, '\u{2007}' | '\u{202f}')
+}
+
+/// Returns the share of an em that is blank at the side of a character an
+/// annotation reaches it from: all of a space, the half of a full width
+/// bracket that has no ink and a quarter of a middle dot. `is_before` tells
+/// that the character is before the ruby.
+fn blank_share(c: char, is_before: bool) -> f64 {
+    match c {
+        '\u{3000}' => 1.0,
+        ' ' | '\t' | '・' | '：' | '；' => 0.25,
+        '）' | '」' | '』' | '】' | '〗' | '〕' | '〉' | '》' | '〙' | '〛' | '〞' | '〟'
+        | '］' | '｝' | '｠' | '、' | '。' | '，' | '．'
+            if is_before =>
+        {
+            0.5
+        }
+        '（' | '「' | '『' | '【' | '〖' | '〔' | '〈' | '《' | '〘' | '〚' | '〝' | '［'
+        | '｛' | '｟'
+            if !is_before =>
+        {
+            0.5
+        }
+        _ => 0.0,
+    }
+}
+
+/// Returns what `word-space-transform` puts where words may be parted
+/// without a space, or nothing if it leaves them as they are.
+fn word_space(style: &Style) -> Option<char> {
+    let items = style.get(Property::WORD_SPACE_TRANSFORM).items();
+    items
+        .iter()
+        .filter_map(Value::word)
+        .find_map(|word| match word {
+            Word::SPACE => Some(' '),
+            Word::IDEOGRAPHIC_SPACE => Some('\u{3000}'),
+            _ => None,
+        })
 }
 
 /// Reads how spaces of a text are treated.
@@ -582,9 +694,23 @@ impl Collector<'_, '_> {
                 self.last_letter = None;
             }
             Kind::WordBreak => {
-                self.made.text.push('\u{200b}');
+                let space = word_space(&own.style);
+                let is_dropped = space == Some(' ') && self.after_space;
                 self.item(ItemKind::Open, id, start);
-                self.item(ItemKind::Close, id, start + '\u{200b}'.len_utf8());
+                match space {
+                    Some(mark) if !is_dropped => {
+                        self.made.text.push(mark);
+                        self.text_item(id, start);
+                    }
+                    Some(_) => {}
+                    None => self.made.text.push('\u{200b}'),
+                }
+                self.item(ItemKind::Close, id, self.made.text.len());
+                let mark = space.unwrap_or('\u{200b}');
+                if space.is_some() {
+                    self.after_space = mark == ' ';
+                    self.last_letter = None;
+                }
             }
             Kind::Inline | Kind::Ruby | Kind::RubyText => {
                 let marks = marks_of(&own.style, true);
@@ -661,7 +787,12 @@ impl Collector<'_, '_> {
         let mut start = self.made.text.len();
         let mut chars = text.char_indices().peekable();
         let bytes = text.as_bytes();
+        let expanded = word_space(self.engine.style(id));
         while let Some((at, c)) = chars.next() {
+            let c = match expanded {
+                Some(space) if c == '\u{200b}' => space,
+                _ => c,
+            };
             let from = self.made.text.len();
             match c {
                 '\n' | ' ' | '\t' | '\r' | '\x0c' if spaces.collapses => {
@@ -1003,7 +1134,8 @@ impl Engine<'_> {
             let set = self.book.set(style);
             let spacing = spacing_of(style, &set);
             let mut places = Vec::new();
-            if style.word(Property::TEXT_AUTOSPACE) == Word::NORMAL && !unspaced.contains(&at) {
+            let is_spaced = unspaced.binary_search(&at).is_err();
+            if style.word(Property::TEXT_AUTOSPACE) == Word::NORMAL && is_spaced {
                 let (start, end) = (item.start as usize, item.end as usize);
                 places = autospace::places(&made.text, start, end, |at| {
                     unspaced.iter().any(|other| {
@@ -1012,8 +1144,21 @@ impl Engine<'_> {
                     })
                 });
             }
+            let joins = self.joins_across(&made, at);
             let shape = || set.shape(text, &languages.1, direction, spacing);
-            let run = if places.is_empty() {
+            let is_combined = style.word(Property::TEXT_COMBINE_UPRIGHT) == Word::ALL
+                && matches!(
+                    style.word(Property::WRITING_MODE),
+                    Word::VERTICAL_RL | Word::VERTICAL_LR
+                )
+                && !text.trim().is_empty();
+            let run = if is_combined {
+                let em = style.font_size() as f32;
+                let shaped = combine(text, em, item.level % 2 == 1, |part, direction| {
+                    set.shape(part, &languages.1, direction, Spacing::default())
+                });
+                Rc::new(Run::new(shaped, &set.first()))
+            } else if places.is_empty() && joins == (false, false) {
                 let wanted = Wanted {
                     text,
                     set: &set,
@@ -1024,7 +1169,13 @@ impl Engine<'_> {
                 let make = || Run::new(shape(), &set.first());
                 self.book.runs.find(wanted, make)
             } else {
-                let mut shaped = shape();
+                let mut shaped = if joins == (false, false) {
+                    shape()
+                } else {
+                    shape_joined(text, joins, |padded| {
+                        set.shape(padded, &languages.1, direction, spacing)
+                    })
+                };
                 let amount = style.font_size() as f32 / 8.0;
                 autospace::apply(&mut shaped, &places, amount, direction == Direction::Left);
                 Rc::new(Run::new(shaped, &set.first()))
@@ -1034,6 +1185,66 @@ impl Engine<'_> {
         }
         self.kern_across(&mut made);
         made
+    }
+
+    /// Reports whether the first and the last letter of the text of an item
+    /// join those of the texts around it, as letters of cursive scripts do
+    /// across elements that have no margins, borders or padding.
+    fn joins_across(&self, made: &Paragraph, at: usize) -> (bool, bool) {
+        let text_of = |item: &Item| &made.text[item.start as usize..item.end as usize];
+        let breaks = |item: &Item| match item.kind {
+            ItemKind::Text(_) => false,
+            ItemKind::Open | ItemKind::Close => {
+                let style = self.style(item.id);
+                let isolates = matches!(
+                    style.word(Property::UNICODE_BIDI),
+                    Word::ISOLATE | Word::ISOLATE_OVERRIDE | Word::PLAINTEXT
+                );
+                let edges = self.inline_edges(item.id, self.axes(item.id), None);
+                let is_left =
+                    matches!(item.kind, ItemKind::Open) != (made.items[at].level % 2 == 1);
+                let side = if is_left { edges.left } else { edges.right };
+                isolates || side != Len::ZERO
+            }
+            _ => true,
+        };
+        let is_solid = |c: &char| joining_type(*c) != JoiningType::Transparent || *c >= '\u{2000}';
+        let joins_next = |c: Option<char>| {
+            c.is_some_and(|c| {
+                matches!(
+                    joining_type(c),
+                    JoiningType::Dual | JoiningType::Left | JoiningType::JoinCausing
+                )
+            })
+        };
+        let joins_last = |c: Option<char>| {
+            c.is_some_and(|c| {
+                matches!(
+                    joining_type(c),
+                    JoiningType::Dual | JoiningType::Right | JoiningType::JoinCausing
+                )
+            })
+        };
+        let own = text_of(&made.items[at]);
+        let is_plain = |c: Option<char>| c.is_none_or(|c| c.is_ascii());
+        if is_plain(own.chars().next()) && is_plain(own.chars().next_back()) {
+            return (false, false);
+        }
+        let before = made.items[..at]
+            .iter()
+            .rev()
+            .take_while(|item| !breaks(item))
+            .filter(|item| matches!(item.kind, ItemKind::Text(_)))
+            .find_map(|item| text_of(item).chars().rev().find(is_solid));
+        let after = made.items[at + 1..]
+            .iter()
+            .take_while(|item| !breaks(item))
+            .filter(|item| matches!(item.kind, ItemKind::Text(_)))
+            .find_map(|item| text_of(item).chars().find(is_solid));
+        (
+            joins_next(before) && joins_last(own.chars().find(is_solid)),
+            joins_next(own.chars().rev().find(is_solid)) && joins_last(after),
+        )
     }
 
     /// Moves letters of neighbouring texts as close as the font wants them.
@@ -1099,18 +1310,34 @@ impl Engine<'_> {
         if lead.is_whitespace() {
             return;
         }
-        let shape = |text: &str| set.shape(text, "", Direction::Right, Spacing::default());
+        let language: Rc<str> = "".into();
+        let shape = |text: &str| {
+            let wanted = Wanted {
+                text,
+                set: &set,
+                language: &language,
+                direction: Direction::Right,
+                spacing: Spacing::default(),
+            };
+            let shape = || set.shape(text, "", Direction::Right, Spacing::default());
+            let run = self
+                .book
+                .runs
+                .find(wanted, || Run::new(shape(), &set.first()));
+            (
+                run.shaped.width,
+                run.shaped
+                    .pieces
+                    .iter()
+                    .map(|piece| piece.glyphs.len())
+                    .sum::<usize>(),
+            )
+        };
         let pair = shape(&String::from_iter([tail, lead]));
-        if pair
-            .pieces
-            .iter()
-            .map(|piece| piece.glyphs.len())
-            .sum::<usize>()
-            != 2
-        {
+        if pair.1 != 2 {
             return;
         }
-        let kern = pair.width - shape(&tail.to_string()).width - shape(&lead.to_string()).width;
+        let kern = pair.0 - shape(&tail.to_string()).0 - shape(&lead.to_string()).0;
         if kern == 0.0 {
             return;
         }
@@ -1147,6 +1374,9 @@ impl Engine<'_> {
     /// Returns the space after each letter of the text of a box.
     fn letter_spacing(&self, id: BoxId) -> Len {
         let style = self.style(id);
+        if style.get(Property::LETTER_SPACING).word().is_some() {
+            return Len::ZERO;
+        }
         let set = self.book.set(style);
         Len::px(spacing_of(style, &set).letter.into())
     }
@@ -1177,6 +1407,13 @@ impl Engine<'_> {
             }
             inner == outer
         };
+        let is_unspaced = |id: BoxId| {
+            let style = self.style(id);
+            style.get(Property::LETTER_SPACING).word().is_some()
+        };
+        if is_unspaced(item.id) && is_unspaced(next.id) && is_unspaced(self.tree[item.id].parent) {
+            return;
+        }
         let mut common = self.tree[item.id].parent;
         while !holds(common, next.id) && self.tree[common].parent != common {
             common = self.tree[common].parent;
@@ -1523,8 +1760,9 @@ impl Engine<'_> {
                         word = Len::ZERO;
                     }
                     let own = self.outer_range(item.id, axes);
-                    word += own.min;
-                    line += own.max;
+                    let (before, after) = self.ruby_overhang(&paragraph, item);
+                    word += own.min - before - after;
+                    line += own.max - before - after;
                     trailing = (Len::ZERO, Len::ZERO);
                     if is_break(item.end) {
                         range.min = range.min.max(word);
@@ -1550,6 +1788,96 @@ impl Engine<'_> {
         end_line(&mut line, trailing.1, &mut range, &mut floats);
         range.max = range.max.max(range.min);
         range
+    }
+
+    /// Reports whether a box is among the letters or the annotation of a ruby,
+    /// where spaces other than the usual ones keep their room.
+    fn is_in_ruby(&self, mut id: BoxId) -> bool {
+        while id != BoxId::VIEW {
+            if self.tree[id].is(flag::RUBY_COLUMN) {
+                return true;
+            }
+            id = self.tree[id].parent;
+        }
+        false
+    }
+
+    /// Returns how far the annotation of a ruby may reach over what is before
+    /// and after it, which the box of the ruby gets narrower by. Only
+    /// `ruby-overhang: spaces` lets it, over spaces and the blank sides of
+    /// punctuation, and by no more than half of what the annotation is wider
+    /// than its letters, or all of it at the end of one that starts with them.
+    fn ruby_overhang(&self, paragraph: &Paragraph, item: &Item) -> (Len, Len) {
+        let none = (Len::ZERO, Len::ZERO);
+        let column = &self.tree[item.id];
+        let style = self.style(item.id);
+        if !column.is(flag::RUBY_COLUMN) || style.word(Property::RUBY_OVERHANG) != Word::SPACES {
+            return none;
+        }
+        let [first, second] = column.children[..] else {
+            return none;
+        };
+        let (note, base) = if self.tree[first].is(flag::ANONYMOUS) {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        let axes = self.axes(item.id);
+        let excess = self.outer_range(note, axes).max - self.outer_range(base, axes).max;
+        if excess <= Len::ZERO {
+            return none;
+        }
+        let room = |at: usize, c: char, is_before: bool| {
+            let share = blank_share(c, is_before);
+            if share == 0.0 {
+                return None;
+            }
+            let text = paragraph.items.iter().find(|item| {
+                matches!(item.kind, ItemKind::Text(_))
+                    && (item.start as usize..item.end as usize).contains(&at)
+            });
+            let size = text.map_or(style.font_size(), |text| self.style(text.id).font_size());
+            let is_trimmed = share < 1.0
+                && !c.is_ascii()
+                && text.is_some_and(|text| match &text.kind {
+                    ItemKind::Text(run) => {
+                        let from = at as u32 - text.start;
+                        let advance = run.width(from, from + c.len_utf8() as u32);
+                        Len::above(advance) < Len::px(size * 0.75)
+                    }
+                    _ => false,
+                });
+            (!is_trimmed).then(|| Len::px(size * share))
+        };
+        let (start, end) = (item.start as usize, item.end as usize);
+        let mut before = Len::ZERO;
+        let mut earlier = paragraph.text[..start].char_indices().rev();
+        let beyond_before = earlier.find(|(at, c)| match room(*at, *c, true) {
+            Some(own) => {
+                before += own;
+                false
+            }
+            None => true,
+        });
+        let mut after = Len::ZERO;
+        let mut later = paragraph.text[end..].char_indices();
+        let beyond_after = later.find(|(at, c)| match room(end + at, *c, false) {
+            Some(own) => {
+                after += own;
+                false
+            }
+            None => true,
+        });
+        let shared = |space: Len, beyond: Option<(usize, char)>| match beyond {
+            Some((_, '\u{fffc}')) => space.half(),
+            _ => space,
+        };
+        let (before, after) = (shared(before, beyond_before), shared(after, beyond_after));
+        if style.word(Property::RUBY_ALIGN) == Word::START {
+            (Len::ZERO, after.min(excess))
+        } else {
+            (before.min(excess.half()), after.min(excess.half()))
+        }
     }
 
     /// Returns the space around an element in a line: margins, borders and
@@ -1819,6 +2147,9 @@ impl Engine<'_> {
                     space.is_tight = true;
                     let fragment = self.layout(item.id, &space);
                     part.margins = self.plain_margins(item.id, axes, space.base);
+                    let (before, after) = self.ruby_overhang(paragraph, item);
+                    part.margins.left -= before;
+                    part.margins.right -= after;
                     part.width = fragment.logical(axes).inline + part.margins.inline();
                     part.fragment = Some(fragment);
                     if width + part.width > limits.width {
@@ -2014,7 +2345,9 @@ impl Engine<'_> {
                         part.end = part.start + bare;
                     } else if spaces.collapses {
                         removed += part.width - new;
-                        hanging += others;
+                        if is_wrapped || !self.is_in_ruby(item.id) {
+                            hanging += others;
+                        }
                         part.width = new;
                         part.end = part.start + shown;
                     } else if hangs && is_wrapped {

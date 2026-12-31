@@ -3,7 +3,7 @@
 use crate::cff::Cff;
 use crate::data::Data;
 use crate::path::{Outline, Point, Segment};
-use crate::read::{from, i16_at, index_at, offset_at, u8_at, u16_at, u32_at};
+use crate::read::{from, i16_at, index_at, linked, offset_at, u8_at, u16_at, u32_at};
 use crate::variation::{self, Axis, Store};
 use crate::{cff, glyf};
 use std::ops::Range;
@@ -423,6 +423,31 @@ impl Face {
                 self.widths * 4 + (at - self.widths.min(at)) * 2,
             ))
         }
+    }
+
+    /// Returns how far above the base line of letters the line is that the
+    /// font names `tag` for horizontal lines, such as `ideo`, the bottom of
+    /// its ideographs, or `icft`, the top of their ink. It is in units of the
+    /// font and comes from the `BASE` table, of the default script if that is
+    /// listed and of the first one otherwise.
+    pub fn baseline_mark(&self, tag: &[u8; 4]) -> Option<f32> {
+        let base = self.base();
+        let axis = linked(base, 4)?;
+        let tags = linked(axis, 0)?;
+        let tag = u32::from_be_bytes(*tag);
+        let at = (0..index_at(tags, 0)).find(|at| u32_at(tags, 2 + at * 4) == tag)?;
+        let scripts = linked(axis, 2)?;
+        let wanted = u32::from_be_bytes(*b"DFLT");
+        let script = (0..index_at(scripts, 0))
+            .find(|number| u32_at(scripts, 2 + number * 6) == wanted)
+            .unwrap_or(0);
+        let script = linked(scripts, 2 + script * 6 + 4)?;
+        let values = linked(script, 0)?;
+        if at >= index_at(values, 2) {
+            return None;
+        }
+        let coordinate = linked(values, 4 + at * 2)?;
+        Some(f32::from(i16_at(coordinate, 2)))
     }
 
     /// Reports whether glyphs have sizes for vertical lines.

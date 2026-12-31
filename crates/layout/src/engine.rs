@@ -1264,7 +1264,8 @@ impl<'a> Engine<'a> {
         space.is_tight = true;
         if !axes.is_parallel(around) {
             let view = Size::new(Len::px(self.device.width), Len::px(self.device.height));
-            space.available = axes.size(view).inline;
+            let limit = self.orthogonal_limit(id, axes);
+            space.available = limit.unwrap_or(axes.size(view).inline);
             let fragment = self.layout(id, &space);
             return Range::just(fragment.logical(around).inline);
         }
@@ -1504,6 +1505,34 @@ impl<'a> Engine<'a> {
         Logical::new(made.0, made.1)
     }
 
+    /// Returns the most room that lines of a box have across those of the box
+    /// around it, where that one has no size in their direction: what its
+    /// `max-height` or `max-width` allows, if that is a length smaller than
+    /// the window.
+    fn orthogonal_limit(&self, child: BoxId, axes: Axes) -> Option<Len> {
+        let parent = self.tree[child].parent;
+        let style = self.style(parent);
+        let (name, least_name) = if axes.is_vertical {
+            (Property::MAX_HEIGHT, Property::MIN_HEIGHT)
+        } else {
+            (Property::MAX_WIDTH, Property::MIN_WIDTH)
+        };
+        let most = length(style.get(name), None)?;
+        let most = length(style.get(least_name), None).map_or(most, |least| most.max(least));
+        let view = Size::new(Len::px(self.device.width), Len::px(self.device.height));
+        let taken = if style.word(Property::BOX_SIZING) == Word::BORDER_BOX {
+            let frame = self.frame(parent, None);
+            if axes.is_vertical == self.axes(parent).is_vertical {
+                frame.inline()
+            } else {
+                frame.block()
+            }
+        } else {
+            Len::ZERO
+        };
+        Some((most - taken).or_zero().min(axes.size(view).inline))
+    }
+
     /// Returns the room for a box in the content of another one.
     pub fn space_in(&self, child: BoxId, around: Axes, content: Logical<Option<Len>>) -> Space {
         let axes = self.axes(child);
@@ -1516,10 +1545,13 @@ impl<'a> Engine<'a> {
         }
         let view = Size::new(Len::px(self.device.width), Len::px(self.device.height));
         let fallback = axes.size(view).inline;
+        let along = content
+            .block
+            .unwrap_or_else(|| self.orthogonal_limit(child, axes).unwrap_or(fallback));
         Space {
-            available: content.block.unwrap_or(fallback),
+            available: along,
             height: content.inline,
-            percent: Logical::new(content.block, content.inline),
+            percent: Logical::new(Some(along), content.inline),
             base: content.inline,
             is_tight: true,
             ..Space::of(Len::ZERO, None)

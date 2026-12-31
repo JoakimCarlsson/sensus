@@ -56,6 +56,9 @@ pub struct Font {
     pub face: Arc<Face>,
     /// The places of its axes, empty if they are the usual ones.
     pub places: Vec<f32>,
+    /// The colours of glyphs that have colours of their own, if they are
+    /// others than those of the first palette of the font.
+    pub palette: Option<Arc<Vec<[u8; 4]>>>,
     /// What was found for scripts and features so far.
     plans: Mutex<Vec<(PlanKey, Shared<Plan>)>>,
 }
@@ -66,6 +69,7 @@ impl Clone for Font {
         Font {
             face: Arc::clone(&self.face),
             places: self.places.clone(),
+            palette: self.palette.clone(),
             plans: Mutex::default(),
         }
     }
@@ -209,6 +213,7 @@ impl Font {
         Font {
             face,
             places: if is_usual { Vec::new() } else { places },
+            palette: None,
             plans: Mutex::default(),
         }
     }

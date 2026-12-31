@@ -1173,6 +1173,25 @@ fn is_of_kind(shape: Shape, kind: Kind, measure: Option<Measure>) -> bool {
     }
 }
 
+/// Brings the sides named by `text-box-edge` into the shortest form: a side
+/// that a single name stands for is left out.
+fn shorten_text_edge(items: &mut Vec<Value>) {
+    let [over, under] = items.as_slice() else {
+        return;
+    };
+    let (over, under) = (over.word(), under.word());
+    let is_same = matches!(
+        over,
+        Some(Word::TEXT | Word::IDEOGRAPHIC | Word::IDEOGRAPHIC_INK)
+    ) && over == under;
+    let is_over_text = matches!(over, Some(Word::CAP | Word::EX)) && under == Some(Word::TEXT);
+    if is_same || is_over_text {
+        items.pop();
+    } else if over == Some(Word::TEXT) && under == Some(Word::ALPHABETIC) {
+        items.remove(0);
+    }
+}
+
 /// Drops values at the end that repeat others, for the four sides of a box.
 pub fn shorten_sides(items: &mut Vec<Value>) {
     if items.len() == 4 && items[3] == items[1] {
@@ -1526,6 +1545,7 @@ fn tidy(property: Property, mut items: Vec<Value>) -> Value {
             items.retain(|item| !item.is(Word::FILLED));
         }
         Property::TEXT_EMPHASIS_POSITION => items.retain(|item| !item.is(Word::RIGHT)),
+        Property::TEXT_BOX_EDGE => shorten_text_edge(&mut items),
         Property::GRID_AUTO_FLOW if items.len() == 2 => items.retain(|item| !item.is(Word::ROW)),
         Property::SCROLL_SNAP_TYPE if items.len() == 2 => {
             items.retain(|item| !item.is(Word::PROXIMITY));

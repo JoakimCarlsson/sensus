@@ -1036,6 +1036,11 @@
       "none",
       "none | [ capitalize | uppercase | lowercase ] || full-width || full-size-kana | math-auto"
     ],
+    "word-space-transform": [
+      true,
+      "none",
+      "none | [ space | ideographic-space ] && auto-phrase?"
+    ],
     "text-spacing-trim": [
       true,
       "normal",
@@ -1076,6 +1081,11 @@
       "space-around",
       "start | center | space-between | space-around"
     ],
+    "ruby-overhang": [
+      true,
+      "auto",
+      "auto | spaces | none"
+    ],
     "ruby-position": [
       true,
       "over",
@@ -1084,7 +1094,7 @@
     "initial-letter": [
       false,
       "normal",
-      "normal | <number [1,∞]> <integer [1,∞]>?"
+      "normal | <number [1,∞]> && [ <integer [1,∞]> | drop | raise ]?"
     ],
     "visibility": [
       true,
@@ -1514,6 +1524,7 @@
   },
   "types": {
     "display-inside": "flow | flow-root | table | flex | grid | grid-lanes | ruby",
+    "text-edge": "[ text | ideographic | ideographic-ink | cap | ex ] [ text | ideographic | ideographic-ink | alphabetic ]? | alphabetic",
     "display-legacy": "inline-block | inline-table | inline-flex | inline-grid | -webkit-box | -webkit-inline-box | -webkit-flex | -webkit-inline-flex",
     "content-item": "<string> | <counter()> | <counters()> | <quote> | <attr()>",
     "alt-text": "[ <string> | <counter()> | <counters()> | <attr()> ]+",

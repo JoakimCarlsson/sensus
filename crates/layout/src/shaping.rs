@@ -45,6 +45,9 @@ pub struct Piece {
     pub is_upright: bool,
     /// How long they are along the line.
     pub width: f32,
+    /// How much narrower than the font makes them upright letters are drawn,
+    /// 1 for those that are not.
+    pub squeeze: f32,
 }
 
 /// A text as glyphs.
@@ -121,7 +124,11 @@ impl FontSet {
             }
             let next = chars.peek().map(|(_, c)| *c);
             let (shown, is_small) = self.capital(c);
-            let used = self.find(shown, language, self.is_picture(c, next));
+            let wanted = match next {
+                Some(letter) if c == '\u{200d}' && parts.is_empty() => letter,
+                _ => shown,
+            };
+            let used = self.find(wanted, language, self.is_picture(c, next));
             let own = script(c);
             let is_upright = match direction {
                 Direction::Right | Direction::Left => false,
@@ -316,6 +323,7 @@ impl Part {
             width: glyphs.iter().map(|glyph| glyph.advance).sum(),
             glyphs,
             is_upright: self.is_upright,
+            squeeze: 1.0,
         }
     }
 
