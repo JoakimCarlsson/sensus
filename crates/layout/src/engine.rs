@@ -198,6 +198,14 @@ pub struct Engine<'a> {
     pub areas: RefCell<HashMap<u32, Bounds>>,
 }
 
+/// Reports whether a value asks for the size of the content.
+pub fn is_content_size(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Word(Word::MIN_CONTENT | Word::MAX_CONTENT | Word::FIT_CONTENT)
+    )
+}
+
 /// Returns the length of a value, where 100% are `whole`. Nothing is returned
 /// for keywords and for percentages of something unknown.
 #[inline]
@@ -272,6 +280,9 @@ pub struct Builder {
     pub axes: Axes,
     /// What is in it, with places along lines.
     pub children: Vec<(Logical, Rc<Fragment>)>,
+    /// The sizes that percentages of how far children are moved are of, by
+    /// number, where those are not that of the content.
+    pub areas: Vec<Logical<Option<Len>>>,
     /// What is placed further out, with places along lines.
     pub outs: Vec<(Logical, Out)>,
     /// The base line of the first line.
@@ -293,6 +304,7 @@ impl Builder {
             id,
             axes,
             children: Vec::new(),
+            areas: Vec::new(),
             outs: Vec::new(),
             baseline: None,
             last_baseline: None,
@@ -305,6 +317,12 @@ impl Builder {
     /// Adds a fragment.
     pub fn add(&mut self, at: Logical, fragment: Rc<Fragment>) {
         self.children.push((at, fragment));
+    }
+
+    /// Adds a fragment that is in a part of the box of a size.
+    pub fn add_in(&mut self, at: Logical, fragment: Rc<Fragment>, area: Logical<Option<Len>>) {
+        self.areas.push(area);
+        self.add(at, fragment);
     }
 
     /// Adds a fragment whose base lines are those of the box.
@@ -484,13 +502,59 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Returns the margins that count when a box is as large as the one around
+    /// it. Those of a block that may stick out at the start or end of a block
+    /// around it do not.
+    fn filled_margins(&self, id: BoxId, base: Option<Len>) -> Edges {
+        let axes = self.axes(id);
+        let margins = self.plain_margins(id, axes, base);
+        let own = &self.tree[id];
+        if !own.is_in_flow() || own.is_inline_level() {
+            return margins;
+        }
+        let is_passed = |id: BoxId| {
+            let own = &self.tree[id];
+            let is_wrapper = own.is(flag::ANONYMOUS) && matches!(own.kind, Kind::Block);
+            id != BoxId::VIEW && (is_wrapper || own.is_inline_box())
+        };
+        let mut holder = own.parent;
+        while is_passed(holder) {
+            holder = self.tree[holder].parent;
+        }
+        let is_apart = holder == BoxId::VIEW || self.tree[holder].is(flag::CONTEXT);
+        if is_apart || !matches!(self.tree[holder].kind, Kind::Block) {
+            return margins;
+        }
+        let around = self.axes(holder);
+        let frame = self.frame(holder, base);
+        let mut edges = around.edges(&axes.from_edges(&margins));
+        if frame.start() == Len::ZERO {
+            edges.start = Len::ZERO;
+        }
+        if frame.end() == Len::ZERO {
+            edges.end = Len::ZERO;
+        }
+        axes.edges(&around.from_edges(&edges))
+    }
+
+    /// Reports whether a box scrolls along the side `size` is the property of,
+    /// so that its content does not decide about its smallest size there.
+    pub fn scrolls_along(&self, id: BoxId, size: Property) -> bool {
+        let overflow = if size == Property::WIDTH {
+            Property::OVERFLOW_X
+        } else {
+            Property::OVERFLOW_Y
+        };
+        self.tree[id].is(flag::CLIPS) && self.style(id).word(overflow) != Word::CLIP
+    }
+
     /// Reports whether sizes of a box are those with borders.
     fn counts_borders(&self, id: BoxId) -> bool {
         self.style(id).word(Property::BOX_SIZING) == Word::BORDER_BOX
     }
 
     /// Returns the size with borders for a size that was asked for.
-    fn with_frame(&self, id: BoxId, size: Len, frame: Len) -> Len {
+    pub fn with_frame(&self, id: BoxId, size: Len, frame: Len) -> Len {
         if self.counts_borders(id) {
             size.max(frame)
         } else {
@@ -570,12 +634,19 @@ impl<'a> Engine<'a> {
             Value::Word(Word::MAX_CONTENT) => Some(content().max),
             Value::Word(Word::FIT_CONTENT) => Some(content().fit(room)),
             Value::Word(Word::STRETCH | Word::WEBKIT_FILL_AVAILABLE) => {
-                (!room.is_endless()).then(|| room.max(frame.inline()))
+                let margins = self.plain_margins(id, self.axes(id), space.base);
+                let more = margins.inline() - self.filled_margins(id, space.base).inline();
+                (!room.is_endless()).then(|| (room + more).max(frame.inline()))
             }
             Value::Function(function) if function.name == Word::FIT_CONTENT => {
                 let limit = length(function.items.first()?, space.percent.inline)?;
                 let limit = self.with_frame(id, limit, frame.inline());
                 Some(content().fit(limit))
+            }
+            Value::Function(function) if function.name == Word::STRETCH => {
+                let size = length(function.items.first()?, space.percent.inline)?;
+                let margins = self.plain_margins(id, self.axes(id), space.base);
+                Some((size - margins.inline()).max(frame.inline()))
             }
             _ => None,
         }
@@ -609,7 +680,7 @@ impl<'a> Engine<'a> {
             let is_replaced = self.tree[id].is_replaced();
             let is_flexible = self.asked_ratio(id).is_some()
                 && !is_replaced
-                && !self.tree[id].is(flag::CLIPS)
+                && !self.scrolls_along(id, size_names(self.axes(id)).0.0)
                 && !space.is_item
                 && self
                     .style(id)
@@ -654,8 +725,15 @@ impl<'a> Engine<'a> {
             Value::Word(Word::STRETCH | Word::WEBKIT_FILL_AVAILABLE)
         );
         if is_stretch && let Some(height) = space.height {
-            let margins = self.plain_margins(id, self.axes(id), space.base);
+            let margins = self.filled_margins(id, space.base);
             return Some((height - margins.block()).max(frame.block()));
+        }
+        if let Value::Function(function) = value
+            && function.name == Word::STRETCH
+        {
+            let size = length(function.items.first()?, space.percent.block)?;
+            let margins = self.plain_margins(id, self.axes(id), space.base);
+            return Some((size - margins.block()).max(frame.block()));
         }
         None
     }
@@ -710,16 +788,12 @@ impl<'a> Engine<'a> {
         };
         let known = known.or_else(|| {
             let is_open = matches!(value, Value::Word(_) | Value::Percent(_) | Value::Calc(_));
-            let is_content = matches!(
-                value,
-                Value::Word(Word::MIN_CONTENT | Word::MAX_CONTENT | Word::FIT_CONTENT)
-            );
-            if !is_open || is_content {
+            if !is_open {
                 return None;
             }
             let own = self.from_inline(id, frame, inline)?;
             let holds = self.style(id).get(least).is(Word::AUTO)
-                && !self.tree[id].is(flag::CLIPS)
+                && !self.scrolls_along(id, size)
                 && !self.tree[id].is_replaced();
             Some(if holds { own.max(content) } else { own })
         });
@@ -758,16 +832,25 @@ impl<'a> Engine<'a> {
         let value = self.style(id).get(property);
         let own = &self.tree[id];
         if own.is(flag::SKIPS)
-            && value.items().iter().any(|item| item.is(Word::AUTO))
             && let Some(node) = own.node
         {
-            let (width, height) = self.page.remembered(node);
-            if let Some(size) = if is_across { width } else { height } {
-                return Len::px(size);
+            if value.items().iter().any(|item| item.is(Word::AUTO)) {
+                let (inline, block) = self.page.remembered(node);
+                if let Some(size) = if is_inline { inline } else { block } {
+                    return Len::px(size);
+                }
+            } else {
+                self.page.forget(node, is_inline);
             }
         }
         let size = value.items().iter().find_map(|item| length(item, None));
-        size.unwrap_or_default()
+        size.unwrap_or_else(|| {
+            if is_inline && own.is(flag::COLUMNS) {
+                self.columns_around(id, Range::default()).max
+            } else {
+                Len::ZERO
+            }
+        })
     }
 
     /// Returns the size with borders along lines.
@@ -938,6 +1021,50 @@ impl<'a> Engine<'a> {
         range
     }
 
+    /// Returns what the percentages of heights of a box are of, as far as styles
+    /// alone tell it. Nothing is returned for boxes whose lines run down.
+    pub fn styled_base(&self, id: BoxId) -> Option<Len> {
+        let own = &self.tree[id];
+        let is_plain = !own.is(flag::OUT) && !self.axes(id).is_vertical;
+        is_plain.then(|| self.styled_height(own.parent)).flatten()
+    }
+
+    /// Returns what a height that is a percentage is of, as far as styles alone
+    /// tell it. Nothing is returned for other heights and for boxes whose lines
+    /// run down.
+    pub fn styled_whole(&self, id: BoxId) -> Option<Len> {
+        let is_percent = self.style(id).get(HEIGHTS.0).has_percent();
+        is_percent.then(|| self.styled_base(id)).flatten()
+    }
+
+    /// Returns the height of the content of a box as far as styles alone tell
+    /// it, for percentages of what is in it.
+    fn styled_height(&self, id: BoxId) -> Option<Len> {
+        if id == BoxId::VIEW {
+            return Some(Len::px(self.device.height));
+        }
+        let own = &self.tree[id];
+        let is_wrapper = own.is(flag::ANONYMOUS) && matches!(own.kind, Kind::Block);
+        if is_wrapper || own.is_inline_box() {
+            return self.styled_height(own.parent);
+        }
+        if self.axes(id).is_vertical || matches!(own.kind, Kind::Grid) {
+            return None;
+        }
+        let style = self.style(id);
+        let (size, least, most) = HEIGHTS;
+        let whole = self.styled_whole(id);
+        let frame = self.frame(id, None).block();
+        let read = |name: Property| {
+            let size = length(style.get(name), whole)?;
+            Some(self.with_frame(id, size, frame))
+        };
+        let height = read(size)?;
+        let height = read(most).map_or(height, |most| height.min(most));
+        let height = read(least).map_or(height, |least| height.max(least));
+        Some((height - frame).or_zero())
+    }
+
     /// Returns the sizes a box asks for with its margins, along the lines of
     /// the box around it.
     pub fn outer_range(&self, id: BoxId, around: Axes) -> Range {
@@ -961,14 +1088,22 @@ impl<'a> Engine<'a> {
         }
         let frame = self.frame(id, None);
         let style = self.style(id);
-        let ((size, least, most), _) = size_names(axes);
+        let ((size, least, most), (across, ..)) = size_names(axes);
         let own = &self.tree[id];
+        let has_ratio = own.is_replaced() || self.asked_ratio(id).is_some();
+        if has_ratio && !axes.is_vertical && style.get(across).has_percent() {
+            space.percent.block = self.styled_whole(id);
+        }
         let value = style.get(size);
         let is_replaced = own.is_replaced();
         let mut range = match self.inline_of(id, value, &space, &frame, Len::MAX) {
             Some(_) if value.is(Word::FIT_CONTENT) => {
                 self.sized_range(id, &space, &frame).plus(frame.inline())
             }
+            Some(size) if is_replaced && style.get(most).has_percent() => Range {
+                min: frame.inline(),
+                max: size,
+            },
             Some(size) => Range::just(size),
             None if is_replaced => {
                 let size = self.replaced_size(id, &space, &frame);
@@ -984,14 +1119,19 @@ impl<'a> Engine<'a> {
             let content = self.range(id).min + frame.inline();
             range = range.joined(Range::just(content));
         }
-        let max = self.inline_of(id, style.get(most), &space, &frame, Len::MAX);
-        let min = self.inline_of(id, style.get(least), &space, &frame, Len::MAX);
-        if let Some(max) = max {
-            range.min = range.min.min(max);
-            range.max = range.max.min(max);
+        let limit = |value: &Value| {
+            if value.is(Word::FIT_CONTENT) {
+                return Some(self.sized_range(id, &space, &frame).plus(frame.inline()));
+            }
+            let size = self.inline_of(id, value, &space, &frame, Len::MAX);
+            size.map(Range::just)
+        };
+        if let Some(most) = limit(style.get(most)) {
+            range.min = range.min.min(most.min);
+            range.max = range.max.min(most.max);
         }
-        if let Some(min) = min {
-            range = range.joined(Range::just(min));
+        if let Some(least) = limit(style.get(least)) {
+            range = range.joined(least);
         }
         range
     }
@@ -1015,8 +1155,18 @@ impl<'a> Engine<'a> {
             .or_else(|| self.block_of(id, style.get(block_names.0), space, frame));
         let least = self.inline_of(id, style.get(inline_names.1), space, frame, room);
         let most = self.inline_of(id, style.get(inline_names.2), space, frame, room);
-        let lowest = self.block_of(id, style.get(block_names.1), space, frame);
-        let highest = self.block_of(id, style.get(block_names.2), space, frame);
+        let read_limit = |value: &Value| {
+            self.block_of(id, value, space, frame).or_else(|| {
+                let is_content = is_content_size(value) && !own.is(flag::SIZED_INLINE);
+                is_content.then(|| {
+                    let shared = inline.and_then(|inline| self.from_inline(id, frame, inline));
+                    let natural = axes.size(self.natural_size(&natural)).block;
+                    shared.unwrap_or(natural + frame.block())
+                })
+            })
+        };
+        let lowest = read_limit(style.get(block_names.1));
+        let highest = read_limit(style.get(block_names.2));
         let limit = |size: Len, min: Option<Len>, max: Option<Len>, frame: Len| {
             let size = max.map_or(size, |max| size.min(max));
             min.map_or(size, |min| size.max(min)).max(frame)
@@ -1037,10 +1187,12 @@ impl<'a> Engine<'a> {
         };
         let is_contained = own.is(flag::SIZED_INLINE);
         let (usual, has_natural) = if is_contained {
-            let size = Logical::new(
-                self.contained_size(id, true),
-                self.contained_size(id, false),
-            );
+            let block = if own.is(flag::SIZED_BLOCK) {
+                self.contained_size(id, false)
+            } else {
+                axes.size(self.natural_size(&natural)).block
+            };
+            let size = Logical::new(self.contained_size(id, true), block);
             (size, (true, true))
         } else {
             let (width, height) = (natural.width.is_some(), natural.height.is_some());
@@ -1175,7 +1327,11 @@ impl<'a> Engine<'a> {
         }
         *slot = lent;
         self.lent.borrow_mut().insert(id.0, own);
-        self.known.borrow_mut()[id.0 as usize].layouts.clear();
+        let known = &mut self.known.borrow_mut()[id.0 as usize];
+        known.layouts.clear();
+        if !is_column {
+            known.range = None;
+        }
     }
 
     /// Lays out a box that does not mix with what is around it.
@@ -1291,6 +1447,7 @@ impl<'a> Engine<'a> {
             id,
             axes,
             children,
+            areas,
             outs,
             baseline,
             last_baseline,
@@ -1304,17 +1461,23 @@ impl<'a> Engine<'a> {
         fragment.padding = axes.from_edges(&frame.padding);
         let margins = self.plain_margins(id, axes, space.base);
         fragment.margin = axes.from_edges(&margins);
-        fragment.baseline = baseline;
-        fragment.last_baseline = last_baseline;
+        let is_scroller = self.scrolls_along(id, size_names(axes).1.0);
+        let seen = |line: Len| match is_scroller {
+            true => line.max(Len::ZERO).min(size.block),
+            false => line,
+        };
+        fragment.baseline = baseline.map(seen);
+        fragment.last_baseline = last_baseline.map(seen);
         fragment.extra = extra;
         let content = Logical::new(
             Some((size.inline - frame.inline()).or_zero()),
             is_definite.then(|| (size.block - frame.block()).or_zero()),
         );
         fragment.children.reserve_exact(children.len());
-        for (at, child) in children {
+        for (number, (at, child)) in children.into_iter().enumerate() {
             let at = axes.offset(at, child.size, outer);
-            let moved = self.moved(&child, axes, content);
+            let area = areas.get(number).copied().unwrap_or(content);
+            let moved = self.moved(&child, axes, area);
             for out in &child.outs {
                 let mut out = out.clone();
                 out.at += at + moved;

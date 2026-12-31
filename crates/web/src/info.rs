@@ -213,7 +213,7 @@ pub struct ElementInfo {
     pub is_near: Noted<Option<bool>>,
     /// Whether its content was skipped when programs were told last.
     pub was_skipping: Cell<Option<bool>>,
-    /// The width and height its content had when it was seen last.
+    /// The sizes along and across lines its content had when it was seen last.
     pub remembered: Cell<(Option<f64>, Option<f64>)>,
 }
 

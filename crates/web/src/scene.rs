@@ -301,6 +301,18 @@ impl Page for Scene<'_> {
         element_info(node).map_or((None, None), |own| own.remembered.get())
     }
 
+    fn forget(&self, node: NodeRef, is_inline: bool) {
+        let Some(own) = element_info(node) else {
+            return;
+        };
+        let (inline, block) = own.remembered.get();
+        own.remembered.set(if is_inline {
+            (None, block)
+        } else {
+            (inline, None)
+        });
+    }
+
     fn content(&self, node: NodeRef) -> Content {
         let Some(element) = node.as_element() else {
             return Content::Children;

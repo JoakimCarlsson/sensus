@@ -107,9 +107,15 @@ pub struct Flow {
 }
 
 impl Flow {
-    /// Returns where the next thing starts if it has no margin.
+    /// Returns where the next thing starts if it has no margin. Margins end
+    /// where the column or page does.
     pub fn next(&self) -> Len {
-        self.cursor + self.strut.sum()
+        let at = self.cursor + self.strut.sum();
+        let Some(pages) = self.pages.filter(|_| at > self.cursor) else {
+            return at;
+        };
+        let top = pages.top_of(at) - pages.at;
+        if top > self.cursor { top } else { at }
     }
 
     /// Settles where the open blocks start, and that margins from here on are
@@ -404,7 +410,15 @@ impl Engine<'_> {
         if self.tree.is_quirky && is_plain && own.style.get(size).is(Word::AUTO) {
             return space.percent.block;
         }
-        None
+        let has_ratio = self.asked_ratio(id).is_some() && !space.is_item;
+        if !has_ratio || own.is_replaced() {
+            return None;
+        }
+        let inline = self.inline_size(id, space, frame);
+        let block = self.from_inline(id, frame, inline)?;
+        let (min, max) = self.block_limits(id, space, frame, block);
+        let block = max.map_or(block, |max| block.min(max)).max(min);
+        Some((block - frame.block()).or_zero())
     }
 
     /// Returns the height of the highest part of a fragment that is not cut.

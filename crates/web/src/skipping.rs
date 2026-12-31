@@ -259,7 +259,9 @@ impl Web {
                 asks(Property::CONTAIN_INTRINSIC_WIDTH),
                 asks(Property::CONTAIN_INTRINSIC_HEIGHT),
             );
-            let Some(node) = own.node.filter(|node| node.kind() == Kind::Element) else {
+            let is_own = own.pseudo.is_none() && !own.is(box_flag::ANONYMOUS);
+            let node = own.node.filter(|node| node.kind() == Kind::Element);
+            let Some(node) = node.filter(|_| is_own) else {
                 continue;
             };
             let has_some = || {
@@ -284,6 +286,15 @@ impl Web {
                 }
             }
             let sizes = (asks.0.then_some(width), asks.1.then_some(height));
+            let is_vertical = matches!(
+                own.style.word(Property::WRITING_MODE),
+                Word::VERTICAL_LR | Word::VERTICAL_RL | Word::SIDEWAYS_LR | Word::SIDEWAYS_RL
+            );
+            let sizes = if is_vertical {
+                (sizes.1, sizes.0)
+            } else {
+                sizes
+            };
             self.info(node).remembered.set(sizes);
             if !known.contains(&node) {
                 known.push(node);

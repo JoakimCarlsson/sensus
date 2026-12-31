@@ -285,8 +285,13 @@ impl Engine<'_> {
 
     /// Returns the sizes a box with columns asks for.
     pub fn columns_range(&self, id: BoxId) -> Range {
+        self.columns_around(id, self.flow_range(id))
+    }
+
+    /// Returns the sizes a box with columns asks for if what is in one of them
+    /// asks for `own`.
+    pub fn columns_around(&self, id: BoxId, own: Range) -> Range {
         let style = self.style(id);
-        let own = self.flow_range(id);
         let gap = self.column_gap(id, None);
         let count = style.get(Property::COLUMN_COUNT).number();
         let count = count.map_or(1, |count| (count as i32).max(1));
@@ -349,7 +354,14 @@ impl Engine<'_> {
                 None => low = middle,
             }
         }
-        let (height, strip) = best.unwrap_or_else(|| (high, lay(Some(high))));
+        let (mut height, mut strip) = best.unwrap_or_else(|| (high, lay(Some(high))));
+        let even = Len(height.0 & !63);
+        if even > low
+            && even < height
+            && let Some(made) = fits(even)
+        {
+            (height, strip) = (even, made);
+        }
         if height > most {
             return (most, lay(Some(most)));
         }
@@ -505,6 +517,8 @@ impl Engine<'_> {
                     };
                     left + frame.left()
                 };
+                let before = (builder.baseline.take(), builder.last_baseline.take());
+                let (mut highest, mut lowest) = (None::<Len>, None::<Len>);
                 for (spot, column) in spots.iter().zip(columns) {
                     for (place, fragment, has_line) in column {
                         let place = Logical::new(
@@ -517,7 +531,13 @@ impl Engine<'_> {
                             builder.add(place, fragment);
                         }
                     }
+                    if let Some(own) = builder.baseline.take() {
+                        highest = Some(highest.map_or(own, |line| line.min(own)));
+                    }
+                    lowest = lowest.max(builder.last_baseline.take());
                 }
+                builder.baseline = before.0.or(highest);
+                builder.last_baseline = lowest.or(before.1);
                 for (place, child, edges) in strip.outs {
                     let spot = spots.iter().find(|spot| place.block < spot.to);
                     let Some(spot) = spot.or(spots.last()) else {

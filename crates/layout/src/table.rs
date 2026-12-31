@@ -898,8 +898,7 @@ impl Engine<'_> {
             for row in range.clone() {
                 let (height, line) = rows[row];
                 let mut own = Builder::new(plan.rows[row].id, axes, Frame::default());
-                own.baseline = line;
-                own.last_baseline = line;
+                let mut lowest = None;
                 while next < plan.cells.len() && plan.cells[next].row == row {
                     let cell = plan.cells[next];
                     next += 1;
@@ -915,9 +914,14 @@ impl Engine<'_> {
                         .pages
                         .filter(|_| !self.is_unbroken(cell.id, axes));
                     let fragment = self.layout(cell.id, &room);
+                    let edges =
+                        axes.edges(&fragment.border).end + axes.edges(&fragment.padding).end;
+                    lowest = lowest.max(Some(tall.min(height) - edges));
                     let from = place(lefts[cell.column], width) - gap.inline;
                     own.add(Logical::new(from, Len::ZERO), fragment);
                 }
+                own.baseline = line.or(lowest);
+                own.last_baseline = own.baseline;
                 for child in &self.tree[plan.rows[row].id].children {
                     if self.tree[*child].is(flag::OUT) {
                         own.add_out(*child, Logical::default(), Logical::default());
