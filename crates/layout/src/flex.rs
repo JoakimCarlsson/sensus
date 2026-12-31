@@ -225,9 +225,13 @@ impl Engine<'_> {
         self.tree[id].children.iter().any(|child| {
             let style = self.style(*child);
             let (_, (size, min, max)) = size_names(self.axes(*child));
-            [size, min, max, Property::FLEX_BASIS]
-                .iter()
-                .any(|name| style.get(*name).has_percent())
+            let is_shifted = style.word(Property::POSITION) == Word::RELATIVE
+                && (style.get(Property::TOP).has_percent()
+                    || style.get(Property::BOTTOM).has_percent());
+            is_shifted
+                || [size, min, max, Property::FLEX_BASIS]
+                    .iter()
+                    .any(|name| style.get(*name).has_percent())
                 || depth > 0
                     && self.passes_height(*child)
                     && self.has_height_parts(*child, depth - 1)

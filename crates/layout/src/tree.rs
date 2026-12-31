@@ -1071,7 +1071,11 @@ impl Builder<'_> {
             style = self.runs_as_view(style);
         }
         style = crate::motion_url::resolved(node, style);
-        let display = read_display(style.get(Property::DISPLAY));
+        let mut display = read_display(style.get(Property::DISPLAY));
+        if display.outer == Outer::Table && node.is_html(name::fieldset) {
+            display.outer = Outer::Block;
+            display.inner = Word::FLOW;
+        }
         if display.outer == Outer::Nothing {
             return;
         }
