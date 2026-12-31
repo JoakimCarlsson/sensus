@@ -93,6 +93,11 @@ pub struct Supply {
 }
 
 impl Supply {
+    /// Reports whether nothing came for so long that `stalled` was fired.
+    pub(super) fn is_stalled(&self) -> bool {
+        self.is_stalled.get()
+    }
+
     /// Describes a file of which nothing was asked for.
     fn new(url: Url, source: Option<NodeRef>) -> Supply {
         Supply {
@@ -222,6 +227,9 @@ impl Web {
     /// Fires an event at a media element in a task.
     pub(super) fn media_event(&self, node: NodeRef, kind: &'static str) {
         self.media_looks_changed(node);
+        if !matches!(kind, "timeupdate" | "progress") {
+            crate::info::bump();
+        }
         self.media_task(node, move |web, node, _| {
             event::fire_at(web, node, kind, 0);
         });

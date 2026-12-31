@@ -341,6 +341,12 @@ impl Media {
         }
     }
 
+    /// Reports whether nothing came for so long that `stalled` was fired.
+    fn is_starved(&self) -> bool {
+        let supply = self.supply.borrow();
+        supply.as_ref().is_some_and(Supply::is_stalled)
+    }
+
     /// Returns how loud it is played, from 0 to 1.
     pub fn loudness(&self) -> f32 {
         if self.muted.get() {
@@ -647,6 +653,24 @@ impl Web {
         let made = self.heap.alloc(Media::new(has(node, name::muted)));
         info.media.set(Some(made));
         made
+    }
+
+    /// Reports whether a media element is in a state that selectors ask for.
+    pub fn media_is(&self, node: NodeRef, state: css::State) -> bool {
+        use css::State;
+        let media = self.media(node);
+        let is_waiting = !media.paused.get()
+            && media.network.get() == LOADING
+            && media.ready.get() <= HAVE_CURRENT_DATA;
+        match state {
+            State::Playing => !media.paused.get(),
+            State::Paused => media.paused.get(),
+            State::Seeking => media.seeking.get(),
+            State::Muted => media.muted.get(),
+            State::Buffering => is_waiting,
+            State::Stalled => is_waiting && media.is_starved(),
+            _ => false,
+        }
     }
 
     /// Returns the number of a media element for notes.

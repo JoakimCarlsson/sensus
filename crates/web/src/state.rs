@@ -153,6 +153,11 @@ impl Environment for Live<'_> {
                 let document = crate::document::info(node.owner())?;
                 Some(document.target.get() == Some(node))
             }
+            "playing" | "paused" | "seeking" | "buffering" | "stalled" | "muted"
+                if node.is_html(name::audio) || node.is_html(name::video) =>
+            {
+                Some(self.web.media_is(node, state))
+            }
             _ => None,
         }
     }

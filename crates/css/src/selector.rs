@@ -212,6 +212,20 @@ states! {
     PopoverOpen "popover-open"
     /// It is a part of a cue whose time is over.
     Past "past"
+    /// It is media that would play but waits for data.
+    Buffering "buffering"
+    /// It is media that makes no sound.
+    Muted "muted"
+    /// It is media that does not play.
+    Paused "paused"
+    /// It is media that plays.
+    Playing "playing"
+    /// It is media whose position is being changed.
+    Seeking "seeking"
+    /// It is media that waits for data that stopped coming.
+    Stalled "stalled"
+    /// It is media whose volume cannot be changed.
+    VolumeLocked "volume-locked"
     /// It cannot be edited.
     ReadOnly "read-only"
     /// It can be edited.
