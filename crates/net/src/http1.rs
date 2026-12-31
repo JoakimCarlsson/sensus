@@ -324,6 +324,9 @@ fn head_length(input: &[u8]) -> Result<Option<usize>, Error> {
 /// Parses a status line and headers.
 pub(crate) fn parse_head(input: &[u8]) -> Result<Head, Error> {
     let (status_line, mut at) = line(input).ok_or(Error::Protocol("no status line"))?;
+    if status_line.contains(&b'\r') {
+        return Err(Error::Protocol("bad status"));
+    }
     let mut parts = status_line.splitn(3, |byte| *byte == b' ');
     let version = match parts.next() {
         Some(version) if version.ends_with(b"1.0") => Version::Http10,
@@ -332,8 +335,10 @@ pub(crate) fn parse_head(input: &[u8]) -> Result<Head, Error> {
     let status = parts
         .next()
         .and_then(|status| std::str::from_utf8(status).ok())
-        .and_then(|status| status.trim().parse().ok())
-        .filter(|status| (100..1000).contains(status))
+        .map(str::trim)
+        .filter(|status| (1..=3).contains(&status.len()))
+        .filter(|status| status.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|status| status.parse().ok())
         .ok_or(Error::Protocol("bad status"))?;
     let reason = widen(trim(parts.next().unwrap_or_default()));
     let mut fields: Vec<(String, String)> = Vec::with_capacity(16);
@@ -341,6 +346,9 @@ pub(crate) fn parse_head(input: &[u8]) -> Result<Head, Error> {
         at += length;
         if text.is_empty() {
             break;
+        }
+        if text.contains(&b'\r') {
+            return Err(Error::Protocol("bad header"));
         }
         if matches!(text[0], b' ' | b'\t') {
             if let Some((_, value)) = fields.last_mut() {
