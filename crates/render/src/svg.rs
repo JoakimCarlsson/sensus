@@ -198,7 +198,16 @@ pub(crate) fn transform(style: &Style, bounds: Option<&Rect>, view: (f64, f64)) 
         style.word(Property::TRANSFORM_BOX),
         Word::FILL_BOX | Word::CONTENT_BOX | Word::STROKE_BOX | Word::BORDER_BOX
     );
-    let (at, size) = match bounds.filter(|_| is_own) {
+    let is_stroked = matches!(
+        style.word(Property::TRANSFORM_BOX),
+        Word::STROKE_BOX | Word::BORDER_BOX
+    ) && !style.get(Property::STROKE).is(Word::NONE);
+    let pen = if is_stroked {
+        style.px(Property::STROKE_WIDTH).max(0.0) as f32
+    } else {
+        0.0
+    };
+    let (at, size) = match bounds.filter(|_| is_own).map(|own| own.grown(pen / 2.0)) {
         Some(own) => (
             (f64::from(own.x), f64::from(own.y)),
             (f64::from(own.width), f64::from(own.height)),

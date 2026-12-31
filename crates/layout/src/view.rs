@@ -227,7 +227,14 @@ pub fn map_of(own: &LayoutBox, fragment: &Fragment, around: &motion::Around) -> 
     if !has_map {
         return None;
     }
-    let size = (fragment.size.width.to_f64(), fragment.size.height.to_f64());
+    let style_box = own.style.word(Property::TRANSFORM_BOX);
+    let bounds =
+        matches!(style_box, Word::CONTENT_BOX | Word::FILL_BOX).then(|| fragment.content_box());
+    let (at, sides) = match bounds {
+        Some(bounds) => ((bounds.at.x.to_f64(), bounds.at.y.to_f64()), bounds.size),
+        None => ((0.0, 0.0), fragment.size),
+    };
+    let size = (sides.width.to_f64(), sides.height.to_f64());
     let (x, y, z) = origin(own.style.get(Property::TRANSFORM_ORIGIN), size);
     let offset =
         motion::is_moved(&own.style).then(|| motion::map(&own.style, size, (x, y), around));
@@ -235,6 +242,7 @@ pub fn map_of(own: &LayoutBox, fragment: &Fragment, around: &motion::Around) -> 
     if map == Matrix::IDENTITY {
         return None;
     }
+    let (x, y) = (x + at.0, y + at.1);
     let back = Matrix::translation(-x, -y, -z);
     Some(Matrix::translation(x, y, z).after(&map).after(&back))
 }
