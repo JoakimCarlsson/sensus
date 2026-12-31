@@ -186,6 +186,8 @@ states! {
     Fullscreen "fullscreen"
     /// It is a part of a cue whose time has not come yet.
     Future "future"
+    /// It is a slot that shows something.
+    HasSlotted "has-slotted"
     /// The mouse is over it.
     Hover "hover"
     /// Its value is within its limits.

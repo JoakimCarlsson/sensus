@@ -159,6 +159,32 @@ pub(crate) fn names_scope(simple: &Simple) -> bool {
     }
 }
 
+/// Reports whether a simple selector tests for the host of a shadow tree,
+/// itself or inside of `:is()`, `:where()` and `:not()`.
+pub(crate) fn names_host(simple: &Simple) -> bool {
+    match simple {
+        Simple::Host(_) | Simple::HostContext(_) => true,
+        Simple::Is(list) | Simple::Where(list) | Simple::Not(list) | Simple::Parent(list) => {
+            list.0.iter().any(|own| {
+                own.parts
+                    .first()
+                    .is_some_and(|(compound, _)| compound.0.iter().any(names_host))
+            })
+        }
+        _ => false,
+    }
+}
+
+/// How many slots that show each other are followed before what the last one
+/// shows is taken to be something.
+const MOST_NESTED_SLOTS: usize = 32;
+
+/// Returns the host of the shadow tree a node is in.
+fn host_of(node: NodeRef) -> Option<NodeRef> {
+    node.ancestors()
+        .find_map(|around| around.as_shadow().map(|shadow| shadow.host))
+}
+
 /// Returns a node and its ancestors, the nearest first.
 fn inclusive_ancestors(node: NodeRef) -> impl Iterator<Item = NodeRef> {
     std::iter::once(node).chain(node.ancestors())
@@ -352,10 +378,8 @@ impl<'e> Matcher<'e> {
                 .all(|simple| self.fits_nameless(simple, node));
         }
         if self.host == Some(node) {
-            let is_host =
-                |simple: &Simple| matches!(simple, Simple::Host(_) | Simple::HostContext(_));
             let is_root = self.scope == Some(node) && compound.0.iter().any(names_scope);
-            if !is_root && !compound.0.iter().any(is_host) {
+            if !is_root && !compound.0.iter().any(names_host) {
                 return false;
             }
         }
@@ -415,6 +439,7 @@ impl<'e> Matcher<'e> {
                             .any(|other| other.as_str().eq_ignore_ascii_case(class.as_str())))
             }
             Simple::Attribute(test) => matches_attribute(test, node, element),
+            Simple::State(State::HasSlotted) => self.has_slotted(node, 0),
             Simple::State(state) => self
                 .environment
                 .state(node, *state)
@@ -488,13 +513,50 @@ impl<'e> Matcher<'e> {
         }
     }
 
+    /// Reports whether an element is a slot that shows something: a node that
+    /// is assigned to it and is, if it is a slot itself, not empty once it is
+    /// replaced by what it shows. `depth` counts the slots followed to it.
+    fn has_slotted(&self, slot: NodeRef, depth: usize) -> bool {
+        if !slot.is_html(name::slot) {
+            return false;
+        }
+        host_of(slot).is_some_and(|host| {
+            host.children().any(|child| {
+                self.environment.slot(child) == Some(slot) && self.shows_something(child, depth)
+            })
+        })
+    }
+
+    /// Reports whether something is left of a node once slots are replaced by
+    /// what they show, or by their own content if they show nothing.
+    fn shows_something(&self, node: NodeRef, depth: usize) -> bool {
+        match node.kind() {
+            Kind::Element if node.is_html(name::slot) && host_of(node).is_some() => {
+                depth >= MOST_NESTED_SLOTS
+                    || self.has_slotted(node, depth + 1)
+                    || node
+                        .children()
+                        .any(|child| self.shows_something(child, depth + 1))
+            }
+            Kind::Element | Kind::Text | Kind::CData => true,
+            _ => false,
+        }
+    }
+
     /// Reports whether anything around `anchor` matches a selector that starts
-    /// there.
+    /// there. The host of a shadow tree is looked into that tree.
     fn has(&self, selector: &Selector, anchor: NodeRef) -> bool {
         let below = |top: NodeRef| {
             top.descendants()
                 .any(|node| node.kind() == Kind::Element && self.matches_one(selector, node))
         };
+        let Some((_, leading)) = selector.parts.iter().rev().nth(1) else {
+            return false;
+        };
+        if matches!(leading, Combinator::Descendant | Combinator::Child) {
+            let tree = anchor.any_shadow().filter(|_| self.host == Some(anchor));
+            return below(tree.unwrap_or(anchor));
+        }
         let Some((_, leading)) = selector.parts.iter().rev().nth(1) else {
             return false;
         };

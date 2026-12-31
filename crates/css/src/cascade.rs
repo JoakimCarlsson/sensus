@@ -9,7 +9,7 @@ use crate::generated::BOUNDS;
 use crate::generated::LONGHANDS;
 use crate::hints;
 use crate::marks::Marks;
-use crate::matching::{Environment, Matcher, Moved, names_scope};
+use crate::matching::{Environment, Matcher, Moved, names_host, names_scope};
 use crate::media::{self, Device, Feature, compare, compare_word, number_of};
 use crate::parse;
 use crate::property::{Flow, Property};
@@ -659,14 +659,20 @@ impl RuleSet {
                 setting: setting.clone(),
                 wanted: Marks::wanted(selector, self.is_quirky),
             };
-            let is_host = selector.parts.iter().any(|(compound, _)| {
-                let mut tests = compound.0.iter();
-                tests.any(|simple| matches!(simple, Simple::Host(_) | Simple::HostContext(_)))
-            });
             match &selector.pseudo {
                 Some(PseudoElement::Slotted(..)) => self.slotted.push(entry),
                 Some(PseudoElement::Part(_)) => self.parts.push(entry),
-                None if is_host && has_host(&selector.parts[0].0) => self.hosts.push(entry),
+                None if has_host(&selector.parts[0].0) => {
+                    let subject = &selector.parts[0].0;
+                    let is_only_host = subject
+                        .0
+                        .iter()
+                        .any(|test| matches!(test, Simple::Host(_) | Simple::HostContext(_)));
+                    if !is_only_host {
+                        self.elements.add(entry.clone(), self.is_quirky);
+                    }
+                    self.hosts.push(entry);
+                }
                 None => {
                     if self.is_shadow && entry.setting.scope.is_some() {
                         self.hosts.push(entry.clone());
@@ -937,13 +943,7 @@ fn is_for(inner: Option<&PseudoElement>, key: Option<PseudoKey>) -> bool {
 
 /// Reports whether a compound tests for the host.
 fn has_host(compound: &Compound) -> bool {
-    compound.0.iter().any(|simple| match simple {
-        Simple::Host(_) | Simple::HostContext(_) => true,
-        Simple::Is(list) | Simple::Parent(list) | Simple::Where(list) => {
-            list.0.iter().any(|selector| has_host(&selector.parts[0].0))
-        }
-        _ => false,
-    })
+    compound.0.iter().any(names_host)
 }
 
 /// What a style that several elements share is found by.
