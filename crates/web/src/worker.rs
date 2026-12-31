@@ -277,11 +277,7 @@ fn construct(web: &Web, proto: Obj, args: &[Value], is_shared: bool) -> Result {
     let (name, is_module, credentials) = read_options(web, args[1]);
     let scope = web.scope();
     let origin = scope.origin.borrow().clone();
-    let is_own = ["data", "blob"].contains(&url.scheme()) || origin.text() == url.origin();
-    if !is_own && !(url.scheme() == "file" && origin.text() == "file://") {
-        let message = format!("Script at '{url}' cannot be accessed from another origin.");
-        return Err(web.fail_dom("SecurityError", &message));
-    }
+
     let number = web.next_port.get() + 1;
     web.next_port.set(number);
     let (near, far) = End::pair();
@@ -602,13 +598,11 @@ impl Web {
         start.origin.text().clone_into(&mut request.origin);
         request.referrer = Some(start.referrer);
         request.policy = start.policy;
-        if start.is_module {
-            request.mode = Mode::Cors;
-            request.credentials = start.credentials;
-        } else {
-            request.mode = Mode::SameOrigin;
-            request.credentials = Credentials::SameOrigin;
-        }
+        request.mode = Mode::SameOrigin;
+        request.credentials = match start.is_module {
+            true => start.credentials,
+            false => Credentials::SameOrigin,
+        };
         request.client = start.client;
         request.embedding = start.embedding;
         if is_service {

@@ -76,6 +76,9 @@ fn read(web: &Web, args: &[Value]) -> (String, Entry) {
     let is_file = crate::object::is_a(object, Interface::named("File"));
     let file = match given {
         None if is_file => object,
+        Some(given) if is_file => {
+            web.new_file_of(blob.blob.clone(), &given.to_string(), blob.modified)
+        }
         Some(given) => web.new_file(blob.blob.clone(), &given.to_string()),
         None => web.new_file(blob.blob.clone(), "blob"),
     };
