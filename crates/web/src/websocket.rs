@@ -221,10 +221,11 @@ fn connect(web: &Web, object: Obj, sent: Url, protocols: Vec<String>) {
         nonce: "",
         is_parsed: false,
     };
-    let is_allowed = web.allows(web.document(), None, wanted);
+    let is_allowed =
+        !web.is_mixed(web.document(), "", &sent) && web.allows(web.document(), None, wanted);
     if !is_allowed || crate::fetching::is_blocked_port(&sent) {
         web.queue_task(vec![global.erase()], move |web, _| {
-            let why = "the port is not allowed".to_owned();
+            let why = "the connection is not allowed".to_owned();
             web.socket_event(ticket, SocketEvent::Failed(why));
         });
         return;

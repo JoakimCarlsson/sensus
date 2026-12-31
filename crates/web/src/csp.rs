@@ -449,7 +449,7 @@ impl Web {
 
     /// Reports whether a page that came safely asks for something in the clear
     /// that could change it, and tells its console if so.
-    fn is_mixed(&self, document: NodeRef, destination: &str, url: &Url) -> bool {
+    pub fn is_mixed(&self, document: NodeRef, destination: &str, url: &Url) -> bool {
         if url.scheme() != "http"
             || crate::fetching::is_trustworthy(url)
             || ["image", "audio", "video"].contains(&destination)
