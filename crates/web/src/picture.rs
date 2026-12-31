@@ -1009,7 +1009,12 @@ impl Web {
                     let web = Web::of(vm);
                     let node = web.as_node(args.capture(0)).expect("it is an element");
                     let ticket = args.capture(1).as_number().unwrap_or(0.0) as u32;
-                    if web.info(node).ticket.get() == ticket {
+                    if web.info(node).ticket.get() != ticket {
+                        return Ok(Value::UNDEFINED);
+                    }
+                    if web.is_lazy(node) {
+                        web.defer_picture(node);
+                    } else {
                         web.load_picture(node, ticket);
                     }
                     Ok(Value::UNDEFINED)
@@ -1017,6 +1022,20 @@ impl Web {
                 vec![self.wrap(node), ticket.into()],
             );
         });
+    }
+
+    /// Makes a picture wait for the view whose element was made lazy before
+    /// its load started, so that its document no longer waits for it.
+    fn defer_picture(&self, node: NodeRef) {
+        let base = self.base_url(node.owner());
+        let was_held = self.with_shown(node, |shown| {
+            shown.base = Some(base);
+            std::mem::replace(&mut shown.holds, false)
+        });
+        if was_held {
+            self.release_load(node.owner());
+        }
+        self.defer_lazy(node);
     }
 
     /// Loads the picture of an element that waited for the view.
