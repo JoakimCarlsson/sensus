@@ -1195,6 +1195,7 @@ impl Engine<'_> {
             let room = self.cell_space(cell, axes, width_of(cell), None);
             let fragment = self.layout(cell.id, &room);
             let mut height = fragment.logical(axes).block;
+            let content = height;
             let own_frame = self.frame(cell.id, None);
             if let Some(asked) = self.asked_height(cell.id, axes, whole) {
                 if height > asked && self.has_height_parts(cell.id, DEEPEST) {
@@ -1223,11 +1224,11 @@ impl Engine<'_> {
             }
             if !is_empty && is_on_line {
                 let line = fragment.baseline;
-                let line = line.unwrap_or(height - own_frame.end());
+                let line = line.unwrap_or(content - own_frame.end());
                 let row = &mut rows[cell.row];
                 row.1 = Some(row.1.map_or(line, |known| known.max(line)));
                 if cell.rows == 1 {
-                    below[cell.row] = below[cell.row].max(height - line);
+                    below[cell.row] = below[cell.row].max(content.min(height) - line);
                 }
             }
             if cell.rows > 1 {
