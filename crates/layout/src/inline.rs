@@ -1650,6 +1650,7 @@ impl Engine<'_> {
             if let Some(before) = before
                 && !wraps(before)
                 && !wraps(item)
+                && !self.may_wrap_beside_atom(&made.text, before, item)
             {
                 breaks[before.end as usize..=item.start as usize].fill(false);
             }
@@ -1658,6 +1659,34 @@ impl Engine<'_> {
         breaks[0] = false;
         made.breaks = breaks;
     }
+
+    /// Reports whether a line may be broken between two things next to each
+    /// other, one of them atomic, because what they are both in wraps.
+    fn may_wrap_beside_atom(&self, text: &str, before: &Item, after: &Item) -> bool {
+        let has_atom = [before, after]
+            .iter()
+            .any(|item| matches!(item.kind, ItemKind::Atom));
+        if !has_atom || text[..before.end as usize].ends_with(is_breaking_space) {
+            return false;
+        }
+        let mut around = self.tree[before.id].parent;
+        while around != BoxId::VIEW && !self.is_inside(after.id, around) {
+            around = self.tree[around].parent;
+        }
+        spaces_of(self.style(around)).wraps
+    }
+
+    /// Reports whether a box is inside of another one.
+    fn is_inside(&self, mut id: BoxId, around: BoxId) -> bool {
+        while id != BoxId::VIEW {
+            id = self.tree[id].parent;
+            if id == around {
+                return true;
+            }
+        }
+        false
+    }
+
 
     /// Returns the height of a line of a style. Lines of letters with notes
     /// and of the notes are as high as the letters of the first font.
