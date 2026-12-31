@@ -266,14 +266,23 @@ fn is_breaking_space(c: char) -> bool {
     c == '\t' || is_hanging_space(c) && !matches!(c, '\u{2007}' | '\u{202f}')
 }
 
+/// Reports whether a character is a space that an annotation may reach over
+/// with all the room it takes: a tab or any space separator.
+fn is_overhung_space(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+    )
+}
+
 /// Returns the share of an em that is blank at the side of a character an
-/// annotation reaches it from: all of a space, the half of a full width
-/// bracket that has no ink and a quarter of a middle dot. `is_before` tells
-/// that the character is before the ruby.
+/// annotation reaches it from: the half of a full width bracket that has no
+/// ink and a quarter of a middle dot. `is_before` tells that the character is
+/// before the ruby.
 fn blank_share(c: char, is_before: bool) -> f64 {
     match c {
-        '\u{3000}' => 1.0,
-        ' ' | '\t' | '・' | '：' | '；' => 0.25,
+        '・' | '：' | '；' => 0.25,
         '）' | '」' | '』' | '】' | '〗' | '〕' | '〉' | '》' | '〙' | '〛' | '〞' | '〟'
         | '］' | '｝' | '｠' | '、' | '。' | '，' | '．'
             if is_before =>
@@ -1806,25 +1815,28 @@ impl Engine<'_> {
             return none;
         }
         let room = |at: usize, c: char, is_before: bool| {
+            let is_space = is_overhung_space(c);
             let share = blank_share(c, is_before);
-            if share == 0.0 {
+            if share == 0.0 && !is_space {
                 return None;
             }
             let text = paragraph.items.iter().find(|item| {
-                matches!(item.kind, ItemKind::Text(_))
+                matches!(item.kind, ItemKind::Text(_) | ItemKind::Tab)
                     && (item.start as usize..item.end as usize).contains(&at)
             });
             let size = text.map_or(style.font_size(), |text| self.style(text.id).font_size());
-            let is_trimmed = share < 1.0
-                && !c.is_ascii()
-                && text.is_some_and(|text| match &text.kind {
-                    ItemKind::Text(run) => {
-                        let from = at as u32 - text.start;
-                        let advance = run.width(from, from + c.len_utf8() as u32);
-                        Len::above(advance) < Len::px(size * 0.75)
-                    }
-                    _ => false,
-                });
+            let advance = text.and_then(|text| match &text.kind {
+                ItemKind::Text(run) => {
+                    let from = at as u32 - text.start;
+                    Some(Len::above(run.width(from, from + c.len_utf8() as u32)))
+                }
+                _ => None,
+            });
+            if is_space {
+                return Some(advance.unwrap_or(Len::px(size)));
+            }
+            let is_trimmed =
+                !c.is_ascii() && advance.is_some_and(|advance| advance < Len::px(size * 0.75));
             (!is_trimmed).then(|| Len::px(size * share))
         };
         let (start, end) = (item.start as usize, item.end as usize);
