@@ -790,12 +790,11 @@ impl Engine<'_> {
         let widths = self.column_widths(id, &plan, axes, gap.inline, room);
         let whole = widths.iter().copied().sum::<Len>() + gaps;
         let inline = inline.max(whole + frame.inline());
-        let mut lefts = Vec::with_capacity(plan.count + 1);
-        let mut at = gap.inline;
-        for width in &widths {
-            lefts.push(at);
-            at += *width + gap.inline;
-        }
+        let hidden = self.collapsed_columns(&plan);
+        let gone: Len = collapsed(&widths, &hidden, gap.inline);
+        let inline = inline - gone;
+        let whole = whole - gone;
+        let lefts = starts(&widths, &[], gap.inline);
         let width_of = |cell: &Cell| {
             let last = cell.column + cell.columns - 1;
             lefts[last] + widths[last] - lefts[cell.column]
@@ -844,13 +843,34 @@ impl Engine<'_> {
             .filter(|_| !is_open);
         let mut rows = self.row_heights(id, &plan, axes, &width_of, known, &frame, gap.block);
         let start = above + frame.start();
-        let mut tops = Vec::with_capacity(rows.len());
-        let mut at = gap.block;
-        for (height, _) in &rows {
-            tops.push(at);
-            at += *height + gap.block;
-        }
+        let folded = self.collapsed_rows(&plan);
         let natural = rows.iter().map(|row| row.0).sum::<Len>();
+        let heights: Vec<Len> = rows.iter().map(|row| row.0).collect();
+        let lost = collapsed(&heights, &folded, gap.block);
+        for (row, is_folded) in rows.iter_mut().zip(&folded) {
+            if *is_folded {
+                *row = (Len::ZERO, None);
+            }
+        }
+        let heights: Vec<Len> = rows.iter().map(|row| row.0).collect();
+        let mut tops = starts(&heights, &folded, gap.block);
+        tops.truncate(heights.len());
+        let mut widths = widths.clone();
+        for (width, is_hidden) in widths.iter_mut().zip(&hidden) {
+            if *is_hidden {
+                *width = Len::ZERO;
+            }
+        }
+        let lefts = starts(&widths, &hidden, gap.inline);
+        let width_of = |cell: &Cell| {
+            let range = cell.column..cell.column + cell.columns;
+            let shown = range
+                .rev()
+                .find(|column| !hidden.get(*column).is_some_and(|own| *own));
+            shown.map_or(Len::ZERO, |last| {
+                lefts[last] + widths[last] - lefts[cell.column]
+            })
+        };
         let paged = space.pages.as_ref().map(|pages| {
             let space_of = |cell: &Cell, height: Len| {
                 self.cell_space(cell, axes, width_of(cell), Some(height))
@@ -869,7 +889,7 @@ impl Engine<'_> {
         let content = content + down + frame.block();
         let block = known.map_or(content, |known| known.max(content));
         let (least, _) = self.block_limits(id, &own_space, &frame, content);
-        let block = block.max(least);
+        let block = (block.max(least) - lost).or_zero();
         let is_definite = known.is_some();
         let mut builder = Builder::new(id, axes, frame);
         for (at, fragment, ..) in top {
@@ -911,7 +931,7 @@ impl Engine<'_> {
         let mut next = 0;
         for (part, range) in &plan.parts {
             let mut section = Builder::new(*part, axes, Frame::default());
-            let first = tops.get(range.start).copied().unwrap_or(at);
+            let first = tops.get(range.start).copied().unwrap_or(gap.block);
             let mut high = Len::ZERO;
             for row in range.clone() {
                 let (height, line) = rows[row];
@@ -921,7 +941,10 @@ impl Engine<'_> {
                     let cell = plan.cells[next];
                     next += 1;
                     let last = (cell.row + cell.rows - 1).max(cell.row);
-                    let tall = tops[last] + rows[last].0 - tops[row];
+                    let shown = (cell.row..=last).rev().find(|row| !folded[*row]);
+                    let tall = shown.map_or(Len::ZERO, |last| {
+                        (tops[last] + rows[last].0 - tops[row]).or_zero()
+                    });
                     let width = width_of(&cell);
                     let mut room = self.cell_space(&cell, axes, width, Some(tall));
                     room.is_definite = is_definite
@@ -1226,12 +1249,6 @@ impl Engine<'_> {
             let open: Vec<usize> = range.clone().collect();
             grow_rows(&mut rows, &open, height - gaps - used);
         }
-        for (row, own) in plan.rows.iter().enumerate() {
-            if self.style(own.id).word(Property::VISIBILITY) == Word::COLLAPSE {
-                rows[row] = (Len::ZERO, None);
-                is_open[row] = false;
-            }
-        }
         if let Some(whole) = whole {
             let gaps = Len(gap.0 * (rows.len() as i32 + 1));
             let used: Len = rows.iter().map(|row| row.0).sum();
@@ -1254,6 +1271,31 @@ impl Engine<'_> {
         rows
     }
 
+    /// Returns for each column whether it or the group around it is collapsed
+    /// by `visibility`.
+    fn collapsed_columns(&self, plan: &Plan) -> Vec<bool> {
+        let columns = plan.columns.iter();
+        columns
+            .map(|(own, group)| {
+                let ids = [*own, *group];
+                ids.into_iter().flatten().any(|id| self.is_folded(id))
+            })
+            .collect()
+    }
+
+    /// Returns for each row whether it or the group around it is collapsed by
+    /// `visibility`.
+    fn collapsed_rows(&self, plan: &Plan) -> Vec<bool> {
+        let rows = plan.rows.iter();
+        rows.map(|row| self.is_folded(row.id) || self.is_folded(plan.parts[row.part].0))
+            .collect()
+    }
+
+    /// Reports whether `visibility` collapses a part of a table.
+    fn is_folded(&self, id: BoxId) -> bool {
+        self.style(id).word(Property::VISIBILITY) == Word::COLLAPSE
+    }
+
     /// Reports whether a cell is on the base line of its row.
     pub fn is_on_line(&self, id: BoxId) -> bool {
         !matches!(
@@ -1261,6 +1303,28 @@ impl Engine<'_> {
             Value::Word(Word::TOP | Word::MIDDLE | Word::BOTTOM)
         )
     }
+}
+
+/// Returns where columns or rows of some sizes start, with a gap before each
+/// that is not collapsed away. The last entry is where one more would start.
+fn starts(sizes: &[Len], collapsed: &[bool], gap: Len) -> Vec<Len> {
+    let mut at = gap;
+    let mut starts = Vec::with_capacity(sizes.len() + 1);
+    for (number, size) in sizes.iter().enumerate() {
+        starts.push(at);
+        if !collapsed.get(number).is_some_and(|own| *own) {
+            at += *size + gap;
+        }
+    }
+    starts.push(at);
+    starts
+}
+
+/// Returns how much smaller a table is without the columns or rows that are
+/// collapsed away, with the gaps that go with them.
+fn collapsed(sizes: &[Len], collapsed: &[bool], gap: Len) -> Len {
+    let gone = sizes.iter().zip(collapsed).filter(|(_, own)| **own);
+    gone.map(|(size, _)| *size + gap).sum()
 }
 
 /// Makes some rows higher, together by `more`.
