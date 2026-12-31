@@ -320,8 +320,11 @@ impl Web {
         let mut rest = &bytes[find(bytes, mark)?..];
         loop {
             rest = rest.strip_prefix(mark)?;
-            if rest.starts_with(b"--") {
-                return Some(entries);
+            if let Some(after) = rest.strip_prefix(b"--") {
+                let is_closed = after
+                    .first()
+                    .is_none_or(|byte| matches!(byte, b'\r' | b' ' | b'\t'));
+                return is_closed.then_some(entries);
             }
             let padding = rest.iter().take_while(|byte| matches!(byte, b' ' | b'\t'));
             rest = rest[padding.count()..].strip_prefix(b"\r\n")?;
