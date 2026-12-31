@@ -954,7 +954,12 @@ impl Engine<'_> {
                     room.pages = inside(tops[row], row)
                         .pages
                         .filter(|_| !self.is_unbroken(cell.id, axes));
-                    let fragment = self.layout(cell.id, &room);
+                    let mut fragment = self.layout(cell.id, &room);
+                    let taken = fragment.logical(axes);
+                    if taken.inline > width && self.is_fixed_table(id) {
+                        Rc::make_mut(&mut fragment).size =
+                            axes.physical(Logical::new(width, taken.block));
+                    }
 
                     let from = place(lefts[cell.column], width) - gap.inline;
                     own.add(Logical::new(from, Len::ZERO), fragment);
