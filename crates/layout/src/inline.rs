@@ -2402,7 +2402,14 @@ impl Engine<'_> {
                     part.end == part.start && spaces_of(self.style(item.id)).collapses
                 }
                 ItemKind::Open | ItemKind::Close => {
-                    part.margins.left == Len::ZERO && part.margins.right == Len::ZERO
+                    let is_bare = || {
+                        let frame = self.frame(item.id, None);
+                        let sides = [frame.border, frame.padding];
+                        sides
+                            .iter()
+                            .all(|side| side.left == Len::ZERO && side.right == Len::ZERO)
+                    };
+                    part.margins.left == Len::ZERO && part.margins.right == Len::ZERO && is_bare()
                 }
                 ItemKind::Out | ItemKind::Block | ItemKind::Float => true,
                 _ => false,
