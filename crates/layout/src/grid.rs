@@ -2895,6 +2895,59 @@ impl Engine<'_> {
         }
     }
 
+    /// Moves the rows of a grid down that would be cut by the end of a column or
+    /// page. Returns how much higher they are together.
+    fn page_grid(
+        &self,
+        id: BoxId,
+        plan: &Plan,
+        (columns, rows): (&Tracks, &mut Tracks),
+        space: &Space,
+        frame: &Frame,
+    ) -> Len {
+        let Some(pages) = space.pages else {
+            return Len::ZERO;
+        };
+        let axes = self.axes(id);
+        let pieces: Vec<Piece> = plan
+            .items
+            .iter()
+            .map(|item| {
+                let (top, height) = rows.area(&item.rows);
+                let width = columns.area(&item.columns).1;
+                let area = Logical::new(Some(width), Some(height));
+                let space = self.area_space(id, item.id, axes, area);
+                Piece {
+                    id: item.id,
+                    first: item.rows.start,
+                    last: item.rows.end.max(item.rows.start + 1) - 1,
+                    top,
+                    height: self.layout(item.id, &space).logical(axes).block,
+                    grows: plan.rows[item.rows.clone()]
+                        .iter()
+                        .any(|track| !matches!(track.min, Limit::Fixed(_))),
+                    is_whole: false,
+                    space,
+                }
+            })
+            .collect();
+        let spans = rows.starts.iter().zip(&rows.sizes);
+        let spans: Vec<Band> = spans
+            .map(|(start, size)| Band {
+                start: *start,
+                size: *size,
+                ..Band::default()
+            })
+            .collect();
+        let pages = self.pages_inside(id, frame, pages).from(frame.start());
+        let moved = self.page_rows(pages, axes, &spans, &pieces);
+        for (at, down) in moved.rows.iter().enumerate() {
+            rows.starts[at] += *down;
+            rows.sizes[at] += moved.grown[at];
+        }
+        moved.all
+    }
+
     /// Lays out a grid.
     pub fn layout_grid(&self, id: BoxId, space: &Space) -> Fragment {
         if self.lanes_axis(id).is_some() {
@@ -2944,51 +2997,15 @@ impl Engine<'_> {
         builder.is_definite = height.is_some();
         let (left, start) = (frame.left(), frame.start());
         let mut inner = (block - frame.block()).or_zero();
-        if let Some(pages) = space.pages.filter(|_| !is_lent) {
-            let pieces: Vec<Piece> = plan
-                .items
-                .iter()
-                .map(|item| {
-                    let (top, height) = rows.area(&item.rows);
-                    let width = columns.area(&item.columns).1;
-                    let area = Logical::new(Some(width), Some(height));
-                    let space = self.area_space(id, item.id, axes, area);
-                    Piece {
-                        id: item.id,
-                        first: item.rows.start,
-                        last: item.rows.end.max(item.rows.start + 1) - 1,
-                        top,
-                        height: self.layout(item.id, &space).logical(axes).block,
-                        grows: plan.rows[item.rows.clone()]
-                            .iter()
-                            .any(|track| !matches!(track.min, Limit::Fixed(_))),
-                        is_whole: false,
-                        space,
-                    }
-                })
-                .collect();
-            let spans = rows.starts.iter().zip(&rows.sizes);
-            let spans: Vec<Band> = spans
-                .map(|(start, size)| Band {
-                    start: *start,
-                    size: *size,
-                    before: Len::ZERO,
-                    after: Len::ZERO,
-                    ..Band::default()
-                })
-                .collect();
-            let pages = self.pages_inside(id, &frame, pages).from(start);
-            let moved = self.page_rows(pages, axes, &spans, &pieces);
-            for (at, down) in moved.rows.iter().enumerate() {
-                rows.starts[at] += *down;
-                rows.sizes[at] += moved.grown[at];
-            }
+        if !is_lent {
+            let tracks = (&columns, &mut rows);
+            let more = self.page_grid(id, &plan, tracks, space, &frame);
             if height.is_some() && space.fixed.block.is_none() {
                 block = self.paged_block(id, &frame, space.pages, Len::ZERO, block);
             }
             if height.is_none() {
-                block += moved.all;
-                inner += moved.all;
+                block += more;
+                inner += more;
             }
         }
         let first_row = plan.items.iter().map(|item| item.rows.start).min();

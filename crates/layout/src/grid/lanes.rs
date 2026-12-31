@@ -227,14 +227,14 @@ impl Stacking {
     }
 
     /// Puts items into lanes, each where it is as far up as possible.
-    /// `measure` returns how large an item, given by its number, is in some
-    /// tracks and at some place.
+    /// `measure` returns how much further down an item, given by its number,
+    /// goes from some place in some tracks, and how large it is there.
     fn run(
         &self,
         plan: &Plan,
         is_column: bool,
         tracks: &Tracks,
-        mut measure: impl FnMut(usize, &Span<usize>, Len) -> Len,
+        mut measure: impl FnMut(usize, &Span<usize>, Len) -> (Len, Len),
     ) -> Vec<Stacked> {
         let mut lanes = vec![Lane::default(); tracks.sizes.len()];
         let mut cursor = 0;
@@ -251,7 +251,13 @@ impl Stacking {
             let chosen = tied.find(|span| span.start >= cursor).or(first);
             let span = chosen.expect("every item has a place").clone();
             let at = ends(&span);
-            let size = measure(number, &span, at).or_zero();
+            let (down, size) = measure(number, &span, at);
+            let (at, size) = (at + down, size.or_zero());
+            if down < Len::ZERO {
+                for lane in &mut lanes[span.clone()] {
+                    lane.next = lane.next.min(at);
+                }
+            }
             let whole = size + self.gap;
             let hole = if self.is_dense {
                 self.find_hole(&lanes, &spots, tracks, (&span, at, whole))
@@ -561,7 +567,9 @@ impl Engine<'_> {
             let wide = self.layout(item.id, &space).logical(axes).inline;
             Range::just(wide + self.plain_margins(item.id, axes, None).inline())
         };
-        let made = stacking.run(plan, false, &rows, |item, span, _| range(item, span).max);
+        let made = stacking.run(plan, false, &rows, |item, span, _| {
+            (Len::ZERO, range(item, span).max)
+        });
         Range::just(content_end(&made))
     }
 
@@ -620,7 +628,7 @@ impl Engine<'_> {
             mut rows,
             aligned,
             mut block,
-            ..
+            is_lent,
         } = if is_column {
             Rows {
                 plan: None,
@@ -643,14 +651,14 @@ impl Engine<'_> {
             plan = again;
         }
         let (left, start) = (frame.left(), frame.start());
-        let area_of = |span: &Span<usize>| {
+        let area_of = |rows: &Tracks, span: &Span<usize>| {
             if is_column {
                 Logical::new(Some(columns.area(span).1), height)
             } else {
                 Logical::new(Some(width), Some(rows.area(span).1))
             }
         };
-        let lend = |item: &Item, span: &Span<usize>| {
+        let lend = |rows: &Tracks, item: &Item, span: &Span<usize>| {
             if !self.is_subgrid(item.id, is_column, axes) {
                 return;
             }
@@ -661,13 +669,15 @@ impl Engine<'_> {
                 self.lend_tracks(id, &own, true, &columns, (gaps.inline, base), &[]);
             } else {
                 own.rows = span.clone();
-                self.lend_tracks(id, &own, false, &rows, (gaps.block, width), &aligned.shared);
+                self.lend_tracks(id, &own, false, rows, (gaps.block, width), &aligned.shared);
             }
         };
+        let inside = space
+            .pages
+            .map(|pages| self.pages_inside(id, &frame, pages).from(start));
         let paged = |item: &Item, room: &mut Space, at: Len| {
-            if let Some(pages) = space.pages.filter(|_| is_column) {
-                let pages = self.pages_inside(id, &frame, pages).from(start + at);
-                room.pages = self.pages_of(item.id, axes, pages, Len::ZERO);
+            if let Some(pages) = inside {
+                room.pages = self.pages_of(item.id, axes, pages.from(at), Len::ZERO);
             }
         };
         let gap = if is_column { gaps.block } else { gaps.inline };
@@ -676,27 +686,64 @@ impl Engine<'_> {
         } else {
             (block - frame.block()).or_zero()
         };
-        let tracks = if is_column { &columns } else { &rows };
+        let count = if is_column {
+            columns.sizes.len()
+        } else {
+            rows.sizes.len()
+        };
         let stacking = self.stacking(id, gap, Some(along));
-        let stacked = stacking.run(&plan, is_column, tracks, |number, span, at| {
-            let item = &plan.items[number];
-            lend(item, span);
-            let area = area_of(span);
-            let mut room = self.area_space(id, item.id, axes, area);
-            paged(item, &mut room, at);
-            let size = self.layout(item.id, &room).logical(axes);
-            let margins = self.plain_margins(item.id, axes, area.inline);
-            if is_column {
-                size.block + margins.block()
-            } else {
-                size.inline + margins.inline()
+        let mut early = vec![false; plan.items.len()];
+        let stacked = loop {
+            let tracks = if is_column { &columns } else { &rows };
+            let mut last: Vec<Option<usize>> = vec![None; count];
+            let mut is_first = vec![false; plan.items.len()];
+            let mut asked = None;
+            let made = stacking.run(&plan, is_column, tracks, |number, span, at| {
+                let item = &plan.items[number];
+                lend(&rows, item, span);
+                let area = area_of(&rows, span);
+                let mut room = self.area_space(id, item.id, axes, area);
+                let margins = self.plain_margins(item.id, axes, area.inline);
+                if !is_column {
+                    let size = self.layout(item.id, &room).logical(axes);
+                    return (Len::ZERO, size.inline + margins.inline());
+                }
+                let mut down = Len::ZERO;
+                if let Some(pages) = inside {
+                    let before: Vec<usize> = last[span.clone()].iter().flatten().copied().collect();
+                    let others: Vec<BoxId> = before.iter().map(|at| plan.items[*at].id).collect();
+                    let edges = (gap, margins.start);
+                    let around = (&room, axes);
+                    let pages = pages.from(at);
+                    let is_early = early[number];
+                    let (more, is_parted) =
+                        self.lane_break(item.id, around, pages, edges, &others, is_early);
+                    down = more;
+                    is_first[number] = before.is_empty();
+                    if is_parted && asked.is_none() {
+                        let mut kept = before.into_iter().filter(|other| {
+                            let other = *other;
+                            !early[other]
+                                && !is_first[other]
+                                && self.is_kept(plan.items[other].id, item.id)
+                        });
+                        asked = kept.next();
+                    }
+                    last[span.clone()].fill(Some(number));
+                }
+                paged(item, &mut room, at + down + margins.start);
+                let size = self.layout(item.id, &room).logical(axes);
+                (down, size.block + margins.block())
+            });
+            match asked {
+                Some(number) => early[number] = true,
+                None => break made,
             }
-        });
+        };
         let end = content_end(&stacked);
         if is_column {
             block = self.block_size(id, space, &frame, inline, end + frame.block());
         }
-        let inner = (block - frame.block()).or_zero();
         for (item, own) in plan.items.iter_mut().zip(&stacked) {
             item.is_free = false;
             if is_column {
@@ -704,6 +751,16 @@ impl Engine<'_> {
             } else {
                 item.rows = own.span.clone();
             }
+        }
+        if !is_column && !is_lent {
+            let more = self.page_grid(id, &plan, (&columns, &mut rows), space, &frame);
+            if height.is_none() {
+                block += more;
+            }
+        }
+        let inner = (block - frame.block()).or_zero();
+        if height.is_some() && space.fixed.block.is_none() && !is_lent {
+            block = self.paged_block(id, &frame, space.pages, Len::ZERO, block);
         }
         let whole = if is_column { inner } else { width };
         let shift = self.stack_shift(id, is_column, whole - end);
@@ -716,8 +773,8 @@ impl Engine<'_> {
             Word::NORMAL | Word::STRETCH => end.max(whole),
             _ => end,
         };
-        let ends = room_ends(&stacked, tracks.sizes.len(), gap, last);
-        let outer = outer_items(&stacked, tracks.sizes.len());
+        let ends = room_ends(&stacked, count, gap, last);
+        let outer = outer_items(&stacked, count);
         let shims = if is_column {
             self.column_shims(id, &plan, axes, Some(&columns))
         } else {
@@ -732,11 +789,17 @@ impl Engine<'_> {
         let mut guessed = lines;
         for (number, item) in plan.items.iter().enumerate() {
             let own = &stacked[number];
-            lend(item, &own.span);
-            let area = area_of(&own.span);
+            lend(&rows, item, &own.span);
+            let area = area_of(&rows, &own.span);
             let free = (ends[number] - own.at).max(own.size);
             let mut room = self.area_space(id, item.id, axes, area);
-            paged(item, &mut room, own.at);
+            let before = self.plain_margins(item.id, axes, area.inline).start;
+            let top = if is_column {
+                own.at + before
+            } else {
+                rows.area(&own.span).0
+            };
+            paged(item, &mut room, top);
             if free > own.size {
                 let area = if is_column {
                     Logical::new(area.inline, Some(free))
