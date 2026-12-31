@@ -282,8 +282,22 @@ pub trait Host: Send + Sync {
     fn crashed(&self, engine: u32, place: u32);
     /// The page ended.
     fn ended(&self, engine: u32);
+    /// A worker ends because its window is gone. Clients are told at once,
+    /// before they hear of what the window shows next.
+    fn dismissed(&self, engine: u32);
     /// A client brought a window to the front.
     fn activated(&self, engine: u32, place: u32);
+}
+
+/// A worker that an agent began.
+pub struct Offspring {
+    /// Leads to it.
+    link: Weak<Link>,
+    /// Its number.
+    engine: u32,
+    /// The place of the window it ends with, or nothing for one that others use
+    /// as well.
+    place: Option<u32>,
 }
 
 /// A command that asked for a document and waits for it.
@@ -563,7 +577,7 @@ pub struct Agent {
     /// Whether it is a worker several pages use.
     pub is_apart: bool,
     /// The workers it began.
-    pub workers: RefCell<Vec<Weak<Link>>>,
+    pub workers: RefCell<Vec<Offspring>>,
 }
 
 impl Agent {
@@ -643,14 +657,37 @@ impl Agent {
             (overrides.zone, overrides.locale) = (old_zone, old_locale);
             return false;
         }
-        self.workers.borrow_mut().retain(|link| {
-            let link = link.upgrade();
+        self.workers.borrow_mut().retain(|worker| {
+            let link = worker.link.upgrade();
             if let Some(link) = &link {
                 link.put(Note::Settle(zone.clone(), locale.clone()));
             }
             link.is_some()
         });
         true
+    }
+
+    /// Notes a worker that the current window or worker began. `is_apart` says
+    /// that others use it as well.
+    pub fn adopt(&self, link: &Arc<Link>, engine: u32, is_apart: bool) {
+        let web = self.web();
+        let place = (!is_apart).then(|| web.place_number(web.realm().global));
+        self.workers.borrow_mut().push(Offspring {
+            link: Arc::downgrade(link),
+            engine,
+            place,
+        });
+    }
+
+    /// Tells that the workers of a window that is gone end with it.
+    pub fn dismiss(&self, place: u32) {
+        self.workers.borrow_mut().retain(|worker| {
+            let is_gone = worker.place == Some(place);
+            if is_gone {
+                self.host.dismissed(worker.engine);
+            }
+            !is_gone
+        });
     }
 
     /// Returns the engine.

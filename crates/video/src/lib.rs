@@ -35,7 +35,13 @@ mod wide;
 pub use light::{Colours, Depths, Shades, finish_deep, nearest_half};
 use wide::wide;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// Returns how many threads could run at once when this was asked first.
+pub fn processors() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from))
+}
 
 /// Why data cannot be decoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

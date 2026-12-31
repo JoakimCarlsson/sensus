@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 use std::thread::{Builder, available_parallelism, scope};
 
-/// Returns how many threads can run at once.
+/// Returns how many threads could run at once when this was asked first.
 pub fn processors() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| available_parallelism().map_or(1, usize::from))

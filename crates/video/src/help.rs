@@ -135,7 +135,7 @@ pub(crate) fn share(helpers: usize, work: &(dyn Fn() + Sync)) {
     // SAFETY: `Call` removes the request and waits for all who began before
     // this function is left.
     let lasting = unsafe { std::mem::transmute::<&(dyn Fn() + Sync), Work>(work) };
-    let most = thread::available_parallelism().map_or(0, |own| own.get() - 1);
+    let most = crate::processors() - 1;
     let mut own = lock();
     let number = own.next;
     own.next += 1;

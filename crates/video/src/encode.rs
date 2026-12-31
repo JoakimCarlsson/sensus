@@ -106,8 +106,7 @@ pub trait Encode: Send {
 
 /// Returns on how many threads a picture of so many pixels is encoded.
 pub(crate) fn threads(pixels: usize) -> usize {
-    let most = std::thread::available_parallelism().map_or(1, usize::from);
-    most.min(4).min(1 + pixels / 60_000)
+    crate::processors().min(4).min(1 + pixels / 60_000)
 }
 
 /// Makes an encoder, or nothing if there is none for these settings.

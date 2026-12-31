@@ -19,7 +19,7 @@ use std::process::{Command, Stdio};
 /// Keeps this process to a small group of processors, which has a number, until
 /// what this returns is called. Returns nothing if there is no such group or if
 /// the system has no way to do that.
-pub fn gather(number: usize) -> Option<impl FnOnce() + Send + use<>> {
+pub fn gather(number: usize) -> Option<impl Fn() + Copy + Send + use<>> {
     #[cfg(target_os = "linux")]
     return near::gather(number);
     #[cfg(not(target_os = "linux"))]

@@ -37,21 +37,33 @@ fn group(all: &Set, number: usize) -> Option<Set> {
     (count == GROUP).then_some(found)
 }
 
-/// Lets all threads of this process run on some processors only.
+/// Lets all threads of this process run on some processors only. A thread that
+/// starts meanwhile gets those of the one that starts it, so this looks again
+/// until there is none it has not seen.
 fn keep_to(set: &Set) {
-    let Ok(threads) = std::fs::read_dir("/proc/self/task") else {
-        return;
-    };
-    let names = threads.flatten().map(|thread| thread.file_name());
-    for thread in names.filter_map(|name| name.to_str()?.parse().ok()) {
-        unsafe { sched_setaffinity(thread, size_of::<Set>(), set) };
+    let mut seen: Vec<c_int> = Vec::new();
+    loop {
+        let Ok(threads) = std::fs::read_dir("/proc/self/task") else {
+            return;
+        };
+        let names = threads.flatten().map(|thread| thread.file_name());
+        let known = seen.len();
+        for thread in names.filter_map(|name| name.to_str()?.parse().ok()) {
+            if !seen.contains(&thread) {
+                unsafe { sched_setaffinity(thread, size_of::<Set>(), set) };
+                seen.push(thread);
+            }
+        }
+        if seen.len() == known {
+            return;
+        }
     }
 }
 
 /// Keeps this process to a group of processors until what this returns is
 /// called. Returns nothing if there is no such group. Copies of a process that
 /// did this know which processors there were before.
-pub fn gather(number: usize) -> Option<impl FnOnce() + Send + use<>> {
+pub fn gather(number: usize) -> Option<impl Fn() + Copy + Send + use<>> {
     static ALL: OnceLock<Set> = OnceLock::new();
     let all = ALL.get_or_init(allowed);
     match group(all, number) {

@@ -84,6 +84,5 @@ impl<S> Drop for Kept<S> {
 
 /// Returns how many threads are worth it for a frame of some pixels.
 pub(super) fn count(pixels: usize) -> usize {
-    let most = std::thread::available_parallelism().map_or(1, usize::from);
-    (pixels / 100_000 + 1).min(most).min(16)
+    (pixels / 100_000 + 1).min(crate::processors()).min(16)
 }

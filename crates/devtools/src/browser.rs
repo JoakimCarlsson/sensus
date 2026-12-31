@@ -2389,7 +2389,7 @@ impl Host for Browser {
             return;
         };
         let host: Arc<dyn Host> = self.this.upgrade().expect("the browser is there");
-        agent.workers.borrow_mut().push(Arc::downgrade(&link));
+        agent.adopt(&link, engine, hatch.is_shared || hatch.is_service);
         let twin = agent.loader().twin();
         let work = move || {
             let page = Page::worker(twin(), start);
@@ -2600,6 +2600,10 @@ impl Host for Browser {
 
     fn crashed(&self, engine: u32, place: u32) {
         lock(&self.state).crashed.push(frame_name(engine, place));
+    }
+
+    fn dismissed(&self, engine: u32) {
+        self.ended(engine);
     }
 
     fn ended(&self, engine: u32) {

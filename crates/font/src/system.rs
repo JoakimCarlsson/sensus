@@ -703,19 +703,48 @@ impl<'a> Kept<'a> {
     }
 }
 
+/// When the folders with fonts were last changed.
+pub struct Stamp(Vec<(PathBuf, i64)>);
+
+impl Stamp {
+    /// Returns the times of the folders that [`System::prepare`] found.
+    pub fn now() -> Stamp {
+        let bytes = cache_path().and_then(|path| fs::read(path).ok());
+        let known = bytes.and_then(|bytes| folders(&mut Kept(bytes.strip_prefix(MARK)?)));
+        let places = known.map_or_else(roots, |known| {
+            known.into_iter().map(|(folder, _)| folder).collect()
+        });
+        let times = places.into_iter().map(|folder| {
+            let time = changed(&folder);
+            (folder, time)
+        });
+        Stamp(times.collect())
+    }
+
+    /// Reports whether no folder has changed since.
+    pub fn is_current(&self) -> bool {
+        self.0.iter().all(|(folder, time)| changed(folder) == *time)
+    }
+}
+
+/// Takes the folders with their times, which what is known of fonts begins
+/// with.
+fn folders(kept: &mut Kept) -> Option<Vec<(PathBuf, i64)>> {
+    let count = kept.long()?;
+    let mut found = Vec::new();
+    for _ in 0..count {
+        let folder = PathBuf::from(kept.text()?);
+        found.push((folder, i64::from_le_bytes(kept.take()?)));
+    }
+    Some(found)
+}
+
 /// Reads what is known of fonts, unless a folder has changed since.
 fn recall(bytes: &[u8]) -> Option<Vec<Entry>> {
     let mut kept = Kept(bytes.strip_prefix(MARK)?);
-    let mut roots = roots();
-    for _ in 0..kept.long()? {
-        let folder = Path::new(kept.text()?);
-        let time = i64::from_le_bytes(kept.take()?);
-        roots.retain(|root| root != folder);
-        if changed(folder) != time {
-            return None;
-        }
-    }
-    if !roots.is_empty() {
+    let known = folders(&mut kept)?;
+    let is_known = |root: &PathBuf| known.iter().any(|(folder, _)| folder == root);
+    if !roots().iter().all(is_known) || !Stamp(known).is_current() {
         return None;
     }
     let count = kept.long()?;
