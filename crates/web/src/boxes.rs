@@ -921,7 +921,7 @@ fn scroll_size(web: &Web, this: Obj) -> (f64, f64) {
 
 /// Returns the rectangle inside of the borders of an element, as programs see
 /// it.
-fn client_rect(web: &Web, this: Obj) -> Rect {
+pub(crate) fn client_rect(web: &Web, this: Obj) -> [f64; 4] {
     let node = web.node(this);
     let document = node.owner();
     let Some((_, view)) = web.view_of(document) else {

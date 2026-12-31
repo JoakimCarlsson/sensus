@@ -385,13 +385,24 @@ pub const SET_HANDLER: usize = 5;
 /// with. Never called itself.
 pub const GET_FIELD: usize = 6;
 
+/// Returns the type of the events a handler attribute such as `onclick` is for.
+fn handled_event(name: &str) -> &str {
+    match &name[2..] {
+        "webkitanimationend" => "webkitAnimationEnd",
+        "webkitanimationiteration" => "webkitAnimationIteration",
+        "webkitanimationstart" => "webkitAnimationStart",
+        "webkittransitionend" => "webkitTransitionEnd",
+        kind => kind,
+    }
+}
+
 /// Returns a handler such as `onclick`.
 ///
 /// # Errors
 ///
 /// Never fails, but has the form of other getters.
 pub fn get_handler(web: &Web, this: Obj, name: &str) -> Result {
-    let kind = &name[2..];
+    let kind = handled_event(name);
     let Some(owner) = handler_owner(web, this, kind) else {
         return Ok(Value::NULL);
     };
@@ -417,7 +428,7 @@ pub fn get_handler(web: &Web, this: Obj, name: &str) -> Result {
 ///
 /// Never fails, but has the form of other setters.
 pub fn set_handler(web: &Web, this: Obj, name: &str, value: Value) -> Result {
-    let kind = &name[2..];
+    let kind = handled_event(name);
     if let Some(owner) = handler_owner(web, this, kind) {
         note_handlers(web, owner);
         put_handler(web, owner, web.key(kind), value);
@@ -427,7 +438,7 @@ pub fn set_handler(web: &Web, this: Obj, name: &str, value: Value) -> Result {
 
 /// Notes whether somebody wants to be told about animations of style sheets.
 fn note_motion(web: &Web, kind: Key) {
-    const KINDS: [&str; 11] = [
+    const KINDS: [&str; 12] = [
         "animationstart",
         "animationend",
         "animationiteration",
@@ -437,6 +448,7 @@ fn note_motion(web: &Web, kind: Key) {
         "transitionend",
         "transitioncancel",
         "webkitAnimationStart",
+        "webkitAnimationIteration",
         "webkitAnimationEnd",
         "webkitTransitionEnd",
     ];
@@ -555,7 +567,7 @@ pub fn handler_changed(web: &Web, node: NodeRef, name: Atom, is_there: bool) {
     {
         note_handlers(web, object);
     }
-    let kind = &name[2..];
+    let kind = handled_event(name);
     if let Some(owner) = handler_owner(web, object, kind) {
         let callback = if is_there { Value::EMPTY } else { Value::NULL };
         if owner != object {
@@ -581,7 +593,7 @@ fn compile_handler(web: &Web, owner: Obj, listener: &Listener) -> Value {
     if !web.device.get().has_scripts {
         return Value::NULL;
     }
-    let name = format!("on{}", listener.kind.display());
+    let name = format!("on{}", listener.kind.display()).to_ascii_lowercase();
     let source = node.as_element().and_then(|element| {
         let value = element.attribute(Atom::new(&name))?;
         Some(value.to_string())

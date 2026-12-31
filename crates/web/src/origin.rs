@@ -328,10 +328,13 @@ fn find_origin(web: &Web, value: Value) -> Option<Origin> {
         return Some(scope.origin.borrow().clone());
     }
     if let Some(node) = web.as_node(value) {
-        let href = node
-            .as_element()
-            .filter(|_| node.is_html(dom::name::a) || node.is_html(dom::name::area))?;
-        let href = href.attribute(dom::name::href)?.to_string();
+        let is_math = node.as_element().is_some_and(|element| {
+            element.namespace == dom::Namespace::MathMl && element.local == dom::name::a
+        });
+        let href = match is_math {
+            true => crate::form::attribute(node, dom::name::href),
+            false => crate::activation::address_of(node),
+        }?;
         let url = web.resolve_url(node.owner(), &href)?;
         return Some(Origin::of(&url).unwrap_or_default());
     }

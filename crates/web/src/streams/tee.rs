@@ -26,6 +26,9 @@ struct Tee {
     halves: [Cell<Option<Obj>>; 2],
     /// The promise for the end of both.
     end: Obj,
+    /// Whether the second half gets copies of the chunks, as a body that is
+    /// cloned wants.
+    copies: bool,
 }
 
 unsafe impl Trace for Tee {
@@ -66,12 +69,35 @@ impl Tee {
     }
 }
 
+impl Tee {
+    /// Returns the chunk the second half is given for one that was read: a
+    /// copy of its own where that is asked for. Fails both halves and returns
+    /// nothing if it cannot be copied.
+    fn second_chunk(&self, web: &Web, chunk: Value) -> Option<Value> {
+        if !self.copies || self.is_gone(1) {
+            return Some(chunk);
+        }
+        match web.clone_value(chunk) {
+            Ok(copy) => Some(copy),
+            Err(_) => {
+                let error = web.take_exception();
+                for at in 0..2 {
+                    readable::fail_from_source(web, self.half(at), error);
+                }
+                let result = readable::cancel(web, self.stream, error);
+                web.resolve_promise(self.end, result.into());
+                None
+            }
+        }
+    }
+}
+
 /// Splits a stream in two.
 ///
 /// # Errors
 ///
 /// Fails if it is locked.
-pub fn tee(web: &Web, target: Obj) -> Result<[Obj; 2]> {
+pub fn tee(web: &Web, target: Obj, copies: bool) -> Result<[Obj; 2]> {
     let is_bytes = {
         let controller = readable::stream(&target).controller();
         data::<ByteController>(&controller).is_some()
@@ -84,6 +110,7 @@ pub fn tee(web: &Web, target: Obj) -> Result<[Obj; 2]> {
         reasons: Default::default(),
         halves: Default::default(),
         end: web.new_promise(),
+        copies,
     };
     let this = Object::with(web, Kind::Object, web.bare_shape, made);
     let own = tee_of(&this);
@@ -170,9 +197,12 @@ fn pull(web: &Web, kept: &super::Held, _: Obj) -> Obj {
                         let (web, this) = (Web::of(vm), object(held[0]));
                         let own = tee_of(&this);
                         own.again[0].set(false);
-                        for at in 0..2 {
+                        let Some(second) = own.second_chunk(web, held[1]) else {
+                            return;
+                        };
+                        for (at, chunk) in [held[1], second].into_iter().enumerate() {
                             if !own.is_gone(at)
-                                && readable::enqueue(web, own.half(at), held[1]).is_err()
+                                && readable::enqueue(web, own.half(at), chunk).is_err()
                             {
                                 web.take_exception();
                             }

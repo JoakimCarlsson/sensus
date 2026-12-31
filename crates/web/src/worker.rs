@@ -917,7 +917,13 @@ fn import_scripts(web: &Web, _: Obj, args: &[Value]) -> Result {
             Ok(None) => {
                 let request = web.request(document, url.clone(), "script");
                 match web.fetch_now(request.made_by("other")) {
-                    Ok(response) if is_script(&response) => response,
+                    Ok(response)
+                        if is_script(&response)
+                            && (response.url.scheme() == "file"
+                                || response.mime().is_some_and(|mime| mime.is_script())) =>
+                    {
+                        response
+                    }
                     _ => return Err(fail()),
                 }
             }

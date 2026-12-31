@@ -650,7 +650,9 @@ impl Web {
                 continue;
             }
             let is_own = member.flags().unforgeable();
-            if is_own && !interface.is_global() && target.data::<ProtoData>().is_some() {
+            let is_elsewhere =
+                interface == Interface::named("Window") || (is_own && !interface.is_global());
+            if is_elsewhere && target.data::<ProtoData>().is_some() {
                 continue;
             }
             self.add_member(target, interface, member, key);

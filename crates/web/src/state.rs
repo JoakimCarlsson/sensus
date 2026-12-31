@@ -20,6 +20,22 @@ pub struct Live<'w> {
     pub is_calm: bool,
 }
 
+/// Reports whether a node is another, or holds it in its shadow tree or in
+/// one below that.
+fn hosts(node: NodeRef, inner: NodeRef) -> bool {
+    let mut at = inner;
+    loop {
+        if at == node {
+            return true;
+        }
+        let root = crate::node::root(at);
+        let Some(shadow) = root.as_shadow() else {
+            return false;
+        };
+        at = shadow.host;
+    }
+}
+
 /// Reports whether an element is known to selectors as defined.
 fn is_defined(node: NodeRef) -> bool {
     let Some(element) = node.as_element() else {
@@ -88,7 +104,11 @@ impl Environment for Live<'_> {
             }
             "in-range" => Some(crate::control::is_in_range(node) == Some(true)),
             "out-of-range" => Some(crate::control::is_in_range(node) == Some(false)),
-            "focus" => Some(self.focused(node) == Some(node) && !self.has_focus_inside(node)),
+            "focus" => Some(
+                self.focused(node)
+                    .is_some_and(|focused| hosts(node, focused))
+                    && !self.has_focus_inside(node),
+            ),
             "focus-visible" => {
                 let is_seen = !self.web.roots.hand.by_mouse.get() || crate::editing::is_field(node);
                 Some(is_seen && self.focused(node) == Some(node))

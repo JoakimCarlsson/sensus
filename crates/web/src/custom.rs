@@ -813,6 +813,9 @@ impl Web {
                 crate::error::report(self, thrown);
                 let node = plain();
                 self.info(node).custom.set(CustomState::Failed);
+                let unknown = crate::idl::Interface::named("HTMLUnknownElement");
+                let proto = self.proto_in(&self.scope(), unknown);
+                self.wrapper(node).set_proto(self, Some(proto));
                 node
             }
         }

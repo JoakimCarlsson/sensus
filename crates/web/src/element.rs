@@ -84,7 +84,7 @@ pub fn is_html(node: NodeRef) -> bool {
 }
 
 /// Returns the attribute with a full name.
-fn find_attribute(node: NodeRef, name: &str) -> Option<Attribute> {
+pub(crate) fn find_attribute(node: NodeRef, name: &str) -> Option<Attribute> {
     let name = if is_html(node) && name.bytes().any(|byte| byte.is_ascii_uppercase()) {
         name.to_ascii_lowercase()
     } else {

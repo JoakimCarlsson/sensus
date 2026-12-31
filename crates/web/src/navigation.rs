@@ -411,7 +411,7 @@ impl Web {
             areas: RefCell::new(areas.unwrap_or_default()),
             group: Cell::new(group),
             is_opened: opener.is_some(),
-            is_popup: how.is_popup,
+            is_popup: how.is_popup && !how.is_apart,
             bounds: if how.is_popup { how.bounds } else { [0; 4] },
             ..Session::default()
         };

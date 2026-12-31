@@ -271,7 +271,9 @@ fn add_body(web: &Web, request: &mut Request, value: Value) -> Result<()> {
         }
         None => {
             let (body, kind) = extract(web, value);
-            (body, kind, value.as_string().is_some())
+            let is_form =
+                kind.as_deref() == Some("application/x-www-form-urlencoded;charset=UTF-8");
+            (body, kind, value.as_string().is_some() || is_form)
         }
     };
     request.body = Some(body);
@@ -301,6 +303,15 @@ fn send(web: &Web, this: Obj, args: &[Value]) -> Result {
     check_open(web, own)?;
     let given = own.request.borrow().clone();
     let mut request = given.expect("the request was opened");
+    let shared = web.bytes_of(args[0]).is_some_and(|(buffer, ..)| {
+        buffer
+            .data::<js::buffer::BufferData>()
+            .is_some_and(|buffer| buffer.is_shared)
+    });
+    if shared {
+        let message = "The body cannot be shared memory.";
+        return Err(web.fail(js::vm::ErrorKind::Type, message));
+    }
     add_body(web, &mut request, args[0])?;
     request.credentials = if own.with_cookies.get() {
         Credentials::Include
@@ -474,6 +485,7 @@ fn read_document(web: &Web, own: &XhrData) -> Option<NodeRef> {
         parser.finish();
         web.heap
             .pause(|| while !matches!(parser.run(&web.heap), html::Step::Done) {});
+        web.silence_scripts(document);
         return Some(document);
     }
     let encoding = encoding.or_else(|| declared_encoding(&body));
@@ -483,7 +495,9 @@ fn read_document(web: &Web, own: &XhrData) -> Option<NodeRef> {
     let own = info(document)?;
     own.is_xml.set(true);
     own.encoding.set(encoding.name());
-    crate::xml::parse_document(web, document, &text).then_some(document)
+    let is_read = crate::xml::parse_document(web, document, &text);
+    web.silence_scripts(document);
+    is_read.then_some(document)
 }
 
 /// Returns the response as what was asked for.
@@ -578,7 +592,8 @@ pub const CLASSES: &[Class] = &[
                 |_, this, _| Ok(xhr(&this).timeout.get().into()),
                 |web, this, args| {
                     let own = xhr(&this);
-                    if own.is_blocking.get() && own.state.get() != State::Unsent {
+                    let in_window = web.scope().window.is_some();
+                    if in_window && own.is_blocking.get() && own.state.get() != State::Unsent {
                         let message = "Timeouts cannot be set for synchronous requests.";
                         return Err(web.fail_dom("InvalidAccessError", message));
                     }
@@ -656,16 +671,21 @@ pub const CLASSES: &[Class] = &[
                 |web, this, _| Ok(web.text(&xhr(&this).wanted.borrow())),
                 |web, this, args| {
                     let own = xhr(&this);
+                    let in_window = web.scope().window.is_some();
+                    let kind = web.string(args[0]);
+                    if !in_window && kind == "document" {
+                        return Ok(Value::UNDEFINED);
+                    }
                     if own.state.get() >= State::Loading {
                         let message = "The response type cannot be set if the object's state is LOADING or DONE.";
                         return Err(web.fail_dom("InvalidStateError", message));
                     }
-                    if own.is_blocking.get() && own.state.get() != State::Unsent {
+                    if in_window && own.is_blocking.get() && own.state.get() != State::Unsent {
                         let message =
                             "The response type cannot be changed for synchronous requests.";
                         return Err(web.fail_dom("InvalidAccessError", message));
                     }
-                    *own.wanted.borrow_mut() = web.string(args[0]);
+                    *own.wanted.borrow_mut() = kind;
                     Ok(Value::UNDEFINED)
                 },
             ),

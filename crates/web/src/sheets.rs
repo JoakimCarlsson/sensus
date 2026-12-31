@@ -616,8 +616,9 @@ impl Web {
             .is_some_and(|mime| mime.essence == "text/css");
         let is_local = response.url.scheme() == "file" || response.url.scheme() == "data";
         let is_basic = response.tainting == Tainting::Basic;
-        let has_none = response.header("content-type").is_none();
-        if !(is_css || is_quirky && is_basic || has_none) || !(response.is_ok() || is_local) {
+        let may_guess = !crate::script::forbids_sniffing(&response);
+        let is_guessed = may_guess && (response.mime().is_none() || is_quirky && is_basic);
+        if !(is_css || is_guessed) || !(response.is_ok() || is_local) {
             return None;
         }
         let kind = response.header("content-type").unwrap_or("").to_owned();

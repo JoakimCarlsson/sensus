@@ -275,7 +275,7 @@ impl Body {
     fn mark_used(&self, web: &Web) {
         self.is_used.set(self.is_some());
         if let Some(stream) = self.stream.get() {
-            readable::cancel(web, stream, Value::UNDEFINED);
+            spend(web, stream);
         }
     }
 }
@@ -300,6 +300,15 @@ fn new_body(web: &Web, value: Value) -> Result<(Body, Option<String>)> {
     Ok((body, kind))
 }
 
+/// Ends the stream of a body that was read, and keeps it locked so that nobody
+/// reads from it again.
+fn spend(web: &Web, stream: Obj) {
+    readable::cancel(web, stream, Value::UNDEFINED);
+    if readable::stream(&stream).reader.get().is_none() {
+        let _ = readable::acquire(web, None, stream, false);
+    }
+}
+
 /// Returns the stream of a body, or `null`.
 fn stream_of(web: &Web, this: Obj) -> Value {
     let (body, _) = body_of(&this);
@@ -320,7 +329,7 @@ fn stream_of(web: &Web, this: Obj) -> Value {
     };
     let (stream, _) = streams::bytes::new_native(web, source);
     if body.is_used.get() {
-        readable::cancel(web, stream, Value::UNDEFINED);
+        spend(web, stream);
     }
     body.stream.set(Some(stream));
     stream.into()
@@ -601,6 +610,9 @@ fn new_request(web: &Web, proto: Obj, args: &[Value]) -> Result<Obj> {
     }
     if let Some(given) = text("integrity") {
         integrity = given;
+    }
+    if !web.field(init, "window").is_nullish() {
+        return fail("The `window` member can only be null");
     }
     if web.field(init, "keepalive").is_bool() {
         keepalive = web.flag(init, "keepalive");
@@ -1100,7 +1112,7 @@ fn clone_body(web: &Web, body: &Body) -> Result<Body> {
     let bytes = body.bytes.borrow().clone();
     let mut copy = None;
     if let (None, Some(stream)) = (&bytes, body.stream.get()) {
-        let [first, second] = streams::tee::tee(web, stream)?;
+        let [first, second] = streams::tee::tee(web, stream, true)?;
         body.stream.set(Some(first));
         copy = Some(second);
     }

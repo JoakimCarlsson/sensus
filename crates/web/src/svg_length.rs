@@ -252,8 +252,72 @@ fn part(web: &Web, this: Obj, name: &'static str) -> Result {
     })
 }
 
+/// The data of the `SVGAnimatedString` for the address of a link.
+struct Address(NodeRef);
+
+unsafe impl Trace for Address {
+    fn trace(&self, marker: &mut Marker) {
+        self.0.trace(marker);
+    }
+}
+
+/// Returns the element an `SVGAnimatedString` is for.
+fn linking(this: &Obj) -> NodeRef {
+    data::<Address>(this).expect("the interface was checked").0
+}
+
+/// Returns the text of an address: of `href`, or else of `xlink:href`.
+fn read_address(web: &Web, this: Obj) -> Result {
+    let node = linking(&this);
+    let element = node.as_element();
+    let found = element.and_then(|element| {
+        element
+            .attribute(dom::name::href)
+            .or_else(|| element.attribute_ns(Namespace::XLink, dom::name::href))
+    });
+    Ok(web.text(found.as_deref().unwrap_or_default()))
+}
+
+/// Changes the address: `xlink:href` if that alone is there, else `href`.
+fn write_address(web: &Web, this: Obj, args: &[Value]) -> Result {
+    let node = linking(&this);
+    let value = web.string(args[0]);
+    let old = crate::element::find_attribute(node, "xlink:href");
+    match old.filter(|_| attribute(node, dom::name::href).is_none()) {
+        Some(known) => web.put_attribute(
+            node,
+            dom::Attribute {
+                value: value.into(),
+                ..known
+            },
+        ),
+        None => web.set_attribute(node, dom::name::href, &value),
+    }
+    Ok(Value::UNDEFINED)
+}
+
 /// The members.
 pub const CLASSES: &[Class] = &[
+    (
+        "SVGAElement",
+        &[call("href", |web, this, _| {
+            web.kept(this, "href", || {
+                let made = Address(web.node(this));
+                Ok(web.new_platform(Interface::named("SVGAnimatedString"), made))
+            })
+        })],
+    ),
+    (
+        "SVGAnimatedString",
+        &[
+            both(
+                "baseVal",
+                |web, this, _| read_address(web, this),
+                write_address,
+            ),
+            call("animVal", |web, this, _| read_address(web, this)),
+        ],
+    ),
     (
         "SVGSVGElement",
         &[

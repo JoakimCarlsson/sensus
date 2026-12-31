@@ -380,7 +380,9 @@ fn collect_text(
     let Some(element) = node.as_element() else {
         return;
     };
-    if element.namespace == Namespace::Html && REPLACED.contains(&element.local) {
+    let is_html = element.namespace == Namespace::Html;
+    let is_hidden = is_html && REPLACED.contains(&element.local);
+    if element.namespace == Namespace::Svg && is_never_drawn(element.local) {
         return;
     }
     let style = web.style_of(node);
@@ -390,6 +392,24 @@ fn collect_text(
     }
     if node.is_html(name::br) {
         out.push(Piece::Text("\n".to_owned()));
+        return;
+    }
+    let is_control = [name::img, name::input, name::select]
+        .iter()
+        .any(|own| node.is_html(*own));
+    let is_atomic = matches!(
+        display,
+        Word::INLINE_BLOCK | Word::INLINE_FLEX | Word::INLINE_GRID | Word::INLINE_TABLE
+    ) || (display == Word::INLINE && (is_control || is_hidden));
+    if is_atomic {
+        out.push(Piece::Open);
+    }
+    if is_hidden {
+        if is_atomic {
+            out.push(Piece::Close);
+        } else if matches!(display, Word::BLOCK | Word::FLEX | Word::GRID) {
+            out.push(Piece::Break(1));
+        }
         return;
     }
     let is_block = matches!(
@@ -428,6 +448,9 @@ fn collect_text(
         }
         _ => {}
     }
+    if is_atomic {
+        out.push(Piece::Close);
+    }
     if breaks > 0 {
         out.push(Piece::Break(breaks));
     }
@@ -450,6 +473,16 @@ enum Piece {
     Lines(String),
     /// That many line breaks at least.
     Break(u8),
+    /// The start of a box that takes part in a line as one thing.
+    Open,
+    /// The end of such a box.
+    Close,
+}
+
+/// Returns whether an element of a drawing is only drawn when another
+/// refers to it, so that its text is never shown.
+fn is_never_drawn(local: Atom) -> bool {
+    ["clipPath", "defs", "marker", "mask", "pattern", "symbol"].contains(&local.as_str())
 }
 
 /// Returns the text of an element as it is shown.
@@ -509,11 +542,52 @@ fn part_within(node: NodeRef, text: &str, (start, end): (Point, Point)) -> Strin
 fn join_pieces(pieces: Vec<Piece>) -> String {
     let mut out = String::new();
     let (mut breaks, mut space) = (0, false);
+    let (mut is_opened, mut is_closed) = (false, false);
     for piece in pieces {
+        let is_space = |own: char| own.is_ascii_whitespace();
+        let (is_text, leads) = match &piece {
+            Piece::Loose(text) | Piece::Lines(text) => (
+                text.contains(|own| !is_space(own)),
+                text.starts_with(is_space),
+            ),
+            Piece::Text(text) => (!text.is_empty(), false),
+            _ => (false, false),
+        };
+        let drops_lead = is_text && is_opened;
+        if is_text {
+            if is_opened {
+                space = false;
+            } else if is_closed && (space || leads) && breaks == 0 {
+                out.push(' ');
+                space = false;
+            }
+            (is_opened, is_closed) = (false, false);
+        }
         match piece {
             Piece::Break(count) => {
                 breaks = breaks.max(count);
                 space = false;
+                is_closed = false;
+            }
+            Piece::Open => {
+                if is_closed && space && breaks == 0 {
+                    out.push(' ');
+                }
+                flush(&mut out, &mut breaks, space);
+                space = false;
+                (is_opened, is_closed) = (true, false);
+            }
+            Piece::Close => {
+                space = false;
+                (is_opened, is_closed) = (false, true);
+            }
+            Piece::Loose(text) if drops_lead => {
+                join_loose(
+                    &mut out,
+                    &mut breaks,
+                    &mut space,
+                    text.trim_start_matches(is_space),
+                );
             }
             Piece::Text(text) => {
                 if text.is_empty() {
@@ -538,20 +612,23 @@ fn join_pieces(pieces: Vec<Piece>) -> String {
                     space = line.ends_with([' ', '\t']);
                 }
             }
-            Piece::Loose(text) => {
-                for c in text.chars() {
-                    if matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c') {
-                        space = true;
-                        continue;
-                    }
-                    flush(&mut out, &mut breaks, space);
-                    space = false;
-                    out.push(c);
-                }
-            }
+            Piece::Loose(text) => join_loose(&mut out, &mut breaks, &mut space, &text),
         }
     }
     out
+}
+
+/// Adds text whose spaces are joined to what is written already.
+fn join_loose(out: &mut String, breaks: &mut u8, space: &mut bool, text: &str) {
+    for c in text.chars() {
+        if matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c') {
+            *space = true;
+            continue;
+        }
+        flush(out, breaks, *space);
+        *space = false;
+        out.push(c);
+    }
 }
 
 /// Writes line breaks or a space that come before more text.

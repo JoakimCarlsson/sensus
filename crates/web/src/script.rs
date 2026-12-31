@@ -115,12 +115,16 @@ fn is_barred(response: &crate::fetching::Response) -> bool {
         let starts = ["audio/", "image/", "video/"];
         starts.iter().any(|start| mime.essence.starts_with(start)) || mime.essence == "text/csv"
     });
+    is_other || forbids_sniffing(response) && !kind.is_some_and(|mime| mime.is_script())
+}
+
+/// Reports whether a server says that nobody may guess what something is.
+pub(crate) fn forbids_sniffing(response: &crate::fetching::Response) -> bool {
     let options = response.all("x-content-type-options").next();
-    let is_strict = options
+    options
         .and_then(|options| options.split(',').next())
         .map(|option| option.trim_matches([' ', '\t']))
-        .is_some_and(|option| option.eq_ignore_ascii_case("nosniff"));
-    is_other || is_strict && !kind.is_some_and(|mime| mime.is_script())
+        .is_some_and(|option| option.eq_ignore_ascii_case("nosniff"))
 }
 
 /// Returns the text of a module or the script of a worker, which is always
@@ -610,6 +614,10 @@ impl Web {
             if let Some(global) = web.global_for(document) {
                 crate::service::container::document_read(web, global);
                 web.tell(|watcher| watcher.became(web, global, Ready::Interactive));
+            }
+            let own = crate::document::info(document);
+            if own.is_some_and(|own| own.url.borrow().fragment().is_some()) {
+                web.scroll_to_fragment(document);
             }
             web.finish_load(document);
         });

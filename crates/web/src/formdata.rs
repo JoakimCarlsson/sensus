@@ -323,7 +323,8 @@ impl Web {
             if rest.starts_with(b"--") {
                 return Some(entries);
             }
-            rest = rest.strip_prefix(b"\r\n")?;
+            let padding = rest.iter().take_while(|byte| matches!(byte, b' ' | b'\t'));
+            rest = rest[padding.count()..].strip_prefix(b"\r\n")?;
             let (mut name, mut file, mut kind) = (None, None, None);
             loop {
                 let end = find(rest, b"\r\n")?;

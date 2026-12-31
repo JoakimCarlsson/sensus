@@ -117,6 +117,7 @@ pub fn control_type(node: NodeRef) -> String {
             Some("button") => "button",
             Some("submit") => "submit",
             _ if commands => "button",
+            _ if node.parent().is_some_and(|it| it.is_html(name::select)) => "button",
             _ => "submit",
         }
         .to_owned();

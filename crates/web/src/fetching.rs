@@ -843,6 +843,17 @@ impl Waiting {
         request
     }
 
+    /// Makes the referrer of the request what the server now asked was told, so
+    /// that the next one is told no more than that. A referrer that was kept
+    /// back stays so.
+    fn settle_referrer(&mut self) {
+        if self.request.referrer.is_some() {
+            let told = referrer_for(&self.request);
+            let told = told.and_then(|text| Url::parse(&text, None));
+            self.request.referrer = Some(told.unwrap_or_else(crate::document::blank));
+        }
+    }
+
     /// Goes to the address a server named. Returns why that is not possible.
     fn follow(&mut self, response: &Response, location: &str) -> Result<(), &'static str> {
         self.hops += 1;
@@ -851,6 +862,7 @@ impl Waiting {
         }
         self.left = self.relation();
         let from = self.request.url.clone();
+        self.settle_referrer();
         let request = &mut self.request;
         let mut url = Url::parse(location, Some(&request.url)).ok_or("a broken redirect")?;
         if url.fragment().is_none() {
@@ -1283,6 +1295,11 @@ impl Web {
             "data" => {
                 return match read_data_url(&url) {
                     Some((kind, body)) => {
+                        let body = if request.method == "HEAD" {
+                            Vec::new()
+                        } else {
+                            body
+                        };
                         let next = local(kind.to_string(), body);
                         if let Next::Done(Ok(response)) = &next {
                             self.client.made(ticket, request, response);
@@ -1485,27 +1502,21 @@ impl Web {
         let mut ranges = ranges.filter(|(name, _)| name.eq_ignore_ascii_case("range"));
         let length = ("Content-Length".to_owned(), bytes.len().to_string());
         let Some((_, range)) = ranges.next() else {
-            let mut done = local(blob.kind.clone(), bytes.to_vec());
+            let kind = Some(blob.kind.clone()).filter(|kind| Mime::parse(kind).is_some());
+            let mut done = local(kind.unwrap_or_default(), bytes.to_vec());
             if let Next::Done(Ok(response)) = &mut done {
                 response.headers.insert(0, length);
-                if blob.kind.is_empty() {
-                    response.headers.truncate(1);
-                }
             }
             return done;
         };
-        let range = range.trim().strip_prefix("bytes");
-        let range = range.and_then(|range| range.trim_start().strip_prefix('='));
-        let Some((start, end)) = range.and_then(|range| range.trim().split_once('-')) else {
+        let Some((start, end)) = single_range(range) else {
             return fail("the range is broken");
         };
-        let (start, end) = (start.trim().parse::<usize>(), end.trim().parse::<usize>());
         let last = bytes.len().saturating_sub(1);
         let (start, end) = match (start, end) {
-            (Ok(start), Ok(end)) => (start, end.min(last)),
-            (Ok(start), Err(_)) => (start, last),
-            (Err(_), Ok(count)) => (bytes.len().saturating_sub(count), last),
-            _ => return fail("the range is broken"),
+            (Some(start), end) => (start, end.map_or(last, |end| end.min(last))),
+            (None, Some(count)) => (bytes.len().saturating_sub(count), last),
+            (None, None) => return fail("the range is broken"),
         };
         let Some(part) = bytes.get(start..=end) else {
             return fail("the range is outside of the blob");
@@ -1745,6 +1756,31 @@ fn judge_served(waiting: &mut Waiting, mut response: Response) -> Option<Outcome
         return fail("the server does not let the response be embedded");
     }
     Some(Ok(response))
+}
+
+/// Returns text without the spaces and tabs it starts with.
+fn past_blank(text: &str) -> &str {
+    text.trim_start_matches([' ', '\t'])
+}
+
+/// Returns the number text starts with, if it starts with digits, and what
+/// follows it.
+fn leading_number(text: &str) -> (Option<usize>, &str) {
+    let count = text.bytes().take_while(u8::is_ascii_digit).count();
+    let (digits, rest) = text.split_at(count);
+    let value = (count > 0).then(|| digits.parse().unwrap_or(usize::MAX));
+    (value, rest)
+}
+
+/// Reads a `Range` header that names one range of bytes, with spaces and tabs
+/// between its parts. Returns where it starts and ends, as far as it says.
+fn single_range(value: &str) -> Option<(Option<usize>, Option<usize>)> {
+    let rest = past_blank(value.strip_prefix("bytes")?);
+    let (start, rest) = leading_number(past_blank(rest.strip_prefix('=')?));
+    let rest = past_blank(past_blank(rest).strip_prefix('-')?);
+    let (end, rest) = leading_number(rest);
+    let is_backwards = start.zip(end).is_some_and(|(start, end)| start > end);
+    (rest.is_empty() && !is_backwards && (start.is_some() || end.is_some())).then_some((start, end))
 }
 
 /// Returns the types of content that are wanted for something.

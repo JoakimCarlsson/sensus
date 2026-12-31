@@ -271,6 +271,46 @@ fn is_off_step(number: f64, step: f64, base: f64) -> bool {
     off > 1e-7 && off * step > f64::EPSILON * number.abs()
 }
 
+/// Writes a CSS colour as the value of a colour control: `#rrggbb`, or with the
+/// `color()` function where the control wants `display-p3` or how opaque the
+/// colour is. Text that is no colour of its own gives black.
+fn color_value(node: NodeRef, value: &str) -> String {
+    let parsed = css::parse::parse_longhand(css::Property::COLOR, value);
+    let own = parsed.filter(|parsed| {
+        !parsed.word().is_some_and(css::Word::is_global) && !matches!(parsed, css::Value::Raw(_))
+    });
+    let around = css::color::Surroundings {
+        basis: None,
+        current: css::color::Rgba::BLACK.into(),
+        is_dark: false,
+    };
+    let exact = own.and_then(|own| css::color::resolve(&own, &around));
+    let exact = exact.unwrap_or_else(|| css::color::Rgba::BLACK.into());
+    let wants_alpha = attribute(node, Atom::new("alpha")).is_some();
+    let is_wide = attribute(node, Atom::new("colorspace"))
+        .is_some_and(|space| space.eq_ignore_ascii_case("display-p3"));
+    if !wants_alpha && !is_wide {
+        let [red, green, blue, _] = exact.to_rgba().0;
+        return format!("#{red:02x}{green:02x}{blue:02x}");
+    }
+    let (space, name) = match is_wide {
+        true => (css::color::Space::DisplayP3, "display-p3"),
+        false => (css::color::Space::Srgb, "srgb"),
+    };
+    let number = |part: f64| {
+        let part = if part.is_nan() { 0.0 } else { part };
+        let text = format!("{part:.6}");
+        let text = text.trim_end_matches('0').trim_end_matches('.');
+        if text == "-0" { "0" } else { text }.to_owned()
+    };
+    let [first, second, third] = exact.to(space).parts.map(number);
+    let alpha = match wants_alpha && exact.alpha < 1.0 {
+        true => format!(" / {}", number(exact.alpha)),
+        false => String::new(),
+    };
+    format!("color({name} {first} {second} {third}{alpha})")
+}
+
 /// Brings a value into the form its type wants.
 fn sanitize(node: NodeRef, kind: &str, value: &str) -> String {
     let plain = || value.replace(['\n', '\r'], "");
@@ -300,16 +340,7 @@ fn sanitize(node: NodeRef, kind: &str, value: &str) -> String {
             }
             None => String::new(),
         },
-        "color" => {
-            let is_color = value.len() == 7
-                && value.starts_with('#')
-                && value[1..].bytes().all(|byte| byte.is_ascii_hexdigit());
-            if is_color {
-                value.to_ascii_lowercase()
-            } else {
-                "#000000".to_owned()
-            }
-        }
+        "color" => color_value(node, value),
         "range" => {
             let (min, max) = range(node, kind);
             let (min, max) = (min.unwrap_or(0.0), max.unwrap_or(100.0));

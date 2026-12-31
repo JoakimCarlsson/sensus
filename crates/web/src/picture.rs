@@ -484,22 +484,51 @@ fn read_offers(text: &str) -> Vec<Offer> {
     }
 }
 
-/// Splits text at commas that are not inside of brackets.
-fn split_commas(text: &str) -> Vec<&str> {
+/// Splits the attribute `sizes` at the commas that are outside of brackets,
+/// strings and escapes, as CSS reads it: comments become spaces and what is
+/// still open at the end is closed.
+fn split_sizes(text: &str) -> Vec<String> {
     let mut parts = Vec::new();
-    let (mut depth, mut start) = (0i32, 0);
-    for (at, c) in text.char_indices() {
+    let mut part = String::new();
+    let mut open = Vec::new();
+    let mut quote = None;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            part.push(c);
+            part.extend(chars.next());
+            continue;
+        }
+        if let Some(end) = quote {
+            quote = quote.filter(|_| c != end);
+            part.push(c);
+            continue;
+        }
         match c {
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth -= 1,
-            ',' if depth == 0 => {
-                parts.push(&text[start..at]);
-                start = at + 1;
+            '/' if chars.next_if_eq(&'*').is_some() => {
+                let mut is_starred = false;
+                chars.find(|&next| std::mem::replace(&mut is_starred, next == '*') && next == '/');
+                part.push(' ');
+                continue;
+            }
+            '"' | '\'' => quote = Some(c),
+            '(' => open.push(')'),
+            '[' => open.push(']'),
+            '{' => open.push('}'),
+            ')' | ']' | '}' if open.last() == Some(&c) => {
+                open.pop();
+            }
+            ',' if open.is_empty() => {
+                parts.push(std::mem::take(&mut part));
+                continue;
             }
             _ => {}
         }
+        part.push(c);
     }
-    parts.push(&text[start..]);
+    part.extend(quote);
+    part.extend(open.into_iter().rev());
+    parts.push(part);
     parts
 }
 
@@ -529,7 +558,7 @@ pub fn length(text: &str, device: &Device) -> Option<f64> {
 
 /// Reads the attribute `sizes`: how wide the picture will be.
 fn read_sizes(text: &str, device: &Device) -> f64 {
-    for part in split_commas(text) {
+    for part in split_sizes(text) {
         let part = part.trim_matches(is_space);
         if part.is_empty() {
             continue;
@@ -552,11 +581,22 @@ fn read_sizes(text: &str, device: &Device) -> f64 {
             continue;
         };
         let condition = condition.trim_matches(is_space);
-        if condition.is_empty() || MediaList::parse(condition).matches(device) {
+        if condition.is_empty()
+            || is_condition(condition) && MediaList::parse(condition).matches(device)
+        {
             return size;
         }
     }
     device.width
+}
+
+/// Reports whether text has the form of a media condition: a media query that
+/// names a type of media is none.
+fn is_condition(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    let rest = text.strip_prefix("not ").unwrap_or(&text);
+    let first = rest.trim_start_matches(is_space).split(is_space).next();
+    first.is_some_and(|first| first.contains('('))
 }
 
 /// Returns whether pictures of a type can be shown.
@@ -1387,6 +1427,22 @@ fn side(web: &Web, this: Obj, local: Atom, pick: fn((f64, f64)) -> f64) -> Resul
         return Ok((own as u32).into());
     }
     natural(web, this, pick)
+}
+
+/// Returns a side of a button with a picture: as it is drawn, or for one that
+/// is not drawn from its attribute or the picture. The position says which of
+/// the sides of a client rectangle it is.
+pub(crate) fn button_side(web: &Web, this: Obj, local: Atom, position: usize) -> Result {
+    let node = web.node(this);
+    let view = web.view_of(node.owner());
+    if view.is_some_and(|(_, view)| view.first_spot(node).is_some()) {
+        return Ok((crate::boxes::client_rect(web, this)[position] as u32).into());
+    }
+    let pick: fn((f64, f64)) -> f64 = match position {
+        2 => |size| size.0,
+        _ => |size| size.1,
+    };
+    side(web, this, local, pick)
 }
 
 /// Returns a side of the picture itself.

@@ -3,7 +3,7 @@
 use crate::idl::{Member, Reader, Reflection, tag};
 use crate::node::root;
 use crate::web::Web;
-use dom::{Atom, NodeRef, Tree};
+use dom::{Atom, NodeRef, Tree, name};
 use js::object::Obj;
 use js::value::{Result, Value};
 
@@ -200,7 +200,8 @@ pub fn parse_double(text: &str) -> Option<f64> {
     if bytes.get(end) == Some(&b'.') {
         let after = digits(end + 1);
         has_digits |= after > end + 1;
-        if after > end + 1 {
+        let has_exponent = end > start && matches!(bytes.get(end + 1), Some(b'e' | b'E'));
+        if after > end + 1 || has_exponent {
             end = after;
         }
     }
@@ -218,6 +219,15 @@ pub fn parse_double(text: &str) -> Option<f64> {
         .parse()
         .ok()
         .filter(|number: &f64| number.is_finite())
+}
+
+/// Adds what the interface definitions leave out: the size of an `input` is a
+/// positive number that is 20 unless the element says otherwise.
+fn amend(reflection: &mut Reflection, node: NodeRef) {
+    if reflection.name == "size" && node.is_html(name::input) {
+        reflection.kind = 4;
+        reflection.default = Some(20.0);
+    }
 }
 
 /// Returns the number an attribute shows.
@@ -334,11 +344,12 @@ fn plain_type(reader: &mut Reader) -> u8 {
 ///
 /// Fails when an object cannot be made.
 pub fn get(web: &Web, this: Obj, member: Member) -> Result {
-    let reflection = member.reflection();
+    let mut reflection = member.reflection();
     let Some(node) = web.as_node(this.into()) else {
         let head = crate::object::head(&this).expect("the interface was checked");
         return Ok(head.kept(member.name()).unwrap_or(Value::NULL));
     };
+    amend(&mut reflection, node);
     let element = node.as_element().expect("only elements reflect");
     let local = Atom::new(reflection.name);
     let value = element.attribute(local);
@@ -423,12 +434,13 @@ fn show_linked(web: &Web, this: Obj, name: &'static str, nodes: &[NodeRef]) -> R
 ///
 /// Fails when the value is out of range.
 pub fn set(web: &Web, this: Obj, member: Member, value: Value) -> Result {
-    let reflection = member.reflection();
+    let mut reflection = member.reflection();
     let Some(node) = web.as_node(this.into()) else {
         let head = crate::object::head(&this).expect("the interface was checked");
         head.keep(member.name(), value);
         return Ok(Value::UNDEFINED);
     };
+    amend(&mut reflection, node);
     let local = Atom::new(reflection.name);
     let mut reader = reflection.value;
     let mut kind = plain_type(&mut reader);

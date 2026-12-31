@@ -767,6 +767,62 @@ fn content_document(web: &Web, this: Obj) -> Result {
     Ok(web.wrap(window(web, inner).document()))
 }
 
+/// Checks a scheme and an address that are to be registered as the handler of
+/// links. Nothing is kept: there is nowhere to choose such a handler.
+///
+/// # Errors
+///
+/// Fails with `SecurityError` if the scheme may not be taken over or the address
+/// is of another origin, and with `SyntaxError` if it is no address with `%s`.
+fn check_handler(web: &Web, scheme: Value, address: Value) -> Result {
+    const SAFE: [&str; 24] = [
+        "bitcoin",
+        "ftp",
+        "ftps",
+        "geo",
+        "im",
+        "irc",
+        "ircs",
+        "magnet",
+        "mailto",
+        "matrix",
+        "mms",
+        "news",
+        "nntp",
+        "openpgp4fpr",
+        "sftp",
+        "sip",
+        "sms",
+        "smsto",
+        "ssh",
+        "tel",
+        "urn",
+        "webcal",
+        "wtai",
+        "xmpp",
+    ];
+    let scheme = web.string(scheme).to_ascii_lowercase();
+    let is_own = scheme
+        .strip_prefix("web+")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_lowercase()));
+    if !is_own && !SAFE.contains(&scheme.as_str()) {
+        let message = "The scheme may not be handled by a page.";
+        return Err(web.fail_dom("SecurityError", message));
+    }
+    let text = web.string(address);
+    let base = web.base_url(web.document());
+    let url = text.contains("%s").then(|| Url::parse(&text, Some(&base)));
+    let Some(url) = url.flatten() else {
+        let message = "The address is no URL with %s in it.";
+        return Err(web.fail_dom("SyntaxError", message));
+    };
+    if !matches!(url.scheme(), "http" | "https") || url.origin() != base.origin() {
+        let message = "Only a page of the same origin can handle links.";
+        return Err(web.fail_dom("SecurityError", message));
+    }
+    Ok(Value::UNDEFINED)
+}
+
 /// The members.
 pub const CLASSES: &[Class] = &[
     (
@@ -1068,6 +1124,12 @@ pub const CLASSES: &[Class] = &[
             }),
             call("hardwareConcurrency", |_, _, _| Ok(processors().into())),
             call("javaEnabled", |_, _, _| Ok(Value::FALSE)),
+            call("registerProtocolHandler", |web, _, args| {
+                check_handler(web, args[0], args[1])
+            }),
+            call("unregisterProtocolHandler", |web, _, args| {
+                check_handler(web, args[0], args[1])
+            }),
         ],
     ),
     (
