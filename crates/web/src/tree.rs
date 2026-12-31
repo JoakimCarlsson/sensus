@@ -277,12 +277,32 @@ impl Web {
         self.settle_faces();
     }
 
+    /// Makes the objects of a node, its descendants and their attributes in the
+    /// realm they were made in, which they keep when they move to a document of
+    /// another one.
+    fn keep_realms(&self, node: NodeRef) {
+        let moved = List::from_vec(&self.heap, with_shadows(node).collect());
+        for inner in moved.iter().copied() {
+            self.wrapper(inner);
+            let Some(element) = inner.as_element() else {
+                continue;
+            };
+            let attributes = element.attributes().clone();
+            for attribute in &attributes {
+                self.wrapper(self.attr_node(inner, attribute));
+            }
+        }
+    }
+
     /// Moves a node into a document and out of its parent.
     pub fn adopt(&self, node: NodeRef, document: NodeRef) {
         let old = node.owner();
         self.remove(node);
         if old == document {
             return;
+        }
+        if self.realm_for(old).global != self.realm_for(document).global {
+            self.keep_realms(node);
         }
         for inner in with_shadows(node) {
             if let Some(shadow) = inner.any_shadow() {
