@@ -575,7 +575,7 @@ impl Painter<'_> {
                 && let Some(mut own) =
                     painter.mask_surface(mask, area, &moved, own_bounds.as_ref(), scope)
             {
-                crate::decor::multiply(&mut surface, &mut own, false);
+                crate::decor::multiply(&mut surface, &mut own);
             }
             painter.draw(surface, at, opacity, blend);
         };

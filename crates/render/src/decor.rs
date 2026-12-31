@@ -853,7 +853,7 @@ impl<'a> Painter<'a> {
         }) else {
             return;
         };
-        multiply(&mut surface, &mut text, false);
+        multiply(&mut surface, &mut text);
         self.draw(surface, at, 1.0, Blend::Over);
     }
 
@@ -1164,8 +1164,7 @@ impl<'a> Painter<'a> {
         let boxes = self.boxes(spot, &matrix);
         let area = self.clip_area();
         let layers = masks(style);
-        let modes = |at: usize| nth_word(style, Property::MASK_MODE, at) == Word::LUMINANCE;
-        let has_light = (0..layers.len()).any(modes);
+        let is_light = |at: usize| nth_word(style, Property::MASK_MODE, at) == Word::LUMINANCE;
         let made = self.apart(area, |painter| {
             for (at, layer) in layers.iter().enumerate().rev() {
                 let blend = if at + 1 == layers.len() {
@@ -1184,8 +1183,12 @@ impl<'a> Painter<'a> {
                     let view = &painter.view.size;
                     let scope = Scope::new((view.width.to_f64(), view.height.to_f64()));
                     let own = Some(&boxes.border);
-                    if let Some(surface) = painter.mask_surface(element, area, &matrix, own, &scope)
+                    if let Some(mut surface) =
+                        painter.mask_surface(element, area, &matrix, own, &scope)
                     {
+                        if is_light(at) {
+                            by_light(&mut surface);
+                        }
                         painter.draw(surface, (0, 0), 1.0, blend);
                     }
                     continue;
@@ -1194,7 +1197,11 @@ impl<'a> Painter<'a> {
                     continue;
                 };
                 let own = painter.apart(area, |painter| {
-                    let all = (layer.clip == Word::NO_CLIP).then(|| boxes.border.grown(1e5));
+                    let seen = Rect::new(0.0, 0.0, area.right as f32, area.bottom as f32);
+                    let all = (layer.clip == Word::NO_CLIP)
+                        .then(|| paint::invert(&matrix))
+                        .flatten()
+                        .map(|back| seen.mapped(&back));
                     painter.seen(
                         spot,
                         layer.clip,
@@ -1207,13 +1214,16 @@ impl<'a> Painter<'a> {
                         },
                     );
                 });
-                if let Some((surface, _)) = own {
+                if let Some((mut surface, _)) = own {
+                    if is_light(at) {
+                        by_light(&mut surface);
+                    }
                     painter.draw(surface, (0, 0), 1.0, blend);
                 }
             }
         });
         if let Some((mut made, _)) = made {
-            multiply(&mut self.layer().surface, &mut made, has_light);
+            multiply(&mut self.layer().surface, &mut made);
         }
     }
 }
@@ -1229,21 +1239,26 @@ fn has_background(style: &Style) -> bool {
     !images.is(Word::NONE) || style.rgba(Property::BACKGROUND_COLOR).0[3] > 0
 }
 
-/// Makes a surface as opaque as another one of the same size, or as light if
-/// that `is_light`.
-pub(crate) fn multiply(surface: &mut Surface, by: &mut Surface, is_light: bool) {
+/// Makes a surface as opaque as another one of the same size.
+pub(crate) fn multiply(surface: &mut Surface, by: &mut Surface) {
     surface.rasterize();
     by.rasterize();
     for (pixel, by) in surface.pixels.iter_mut().zip(&by.pixels) {
-        let share = if is_light {
-            let [red, green, blue, _] = by.map(u32::from);
-            (red * 54 + green * 183 + blue * 19) >> 8
-        } else {
-            u32::from(by[3])
-        };
+        let share = u32::from(by[3]);
         if share < 255 {
             *pixel = pixel.map(|part| ((u32::from(part) * share + 127) / 255) as u8);
         }
+    }
+}
+
+/// Makes every pixel of a mask that is read by its light as opaque as it is
+/// light.
+fn by_light(surface: &mut Surface) {
+    surface.rasterize();
+    for pixel in &mut surface.pixels {
+        let [red, green, blue, _] = pixel.map(u32::from);
+        let light = (red * 2126 + green * 7152 + blue * 722 + 5000) / 10000;
+        *pixel = [light as u8; 4];
     }
 }
 
