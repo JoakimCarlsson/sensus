@@ -1308,9 +1308,6 @@ impl Engine<'_> {
         let (Some(tail), Some(lead)) = (tail, lead) else {
             return;
         };
-        if lead.is_whitespace() {
-            return;
-        }
         let kern = set.kern((tail, lead));
         if kern == 0.0 {
             return;
@@ -2581,6 +2578,7 @@ impl Engine<'_> {
         let mut cursor = Cursor::default();
         let mut is_first = true;
         let mut after_break = true;
+        let mut follows_block = false;
         let mut placed: Vec<BoxId> = Vec::new();
         let is_balanced = style.word(Property::TEXT_WRAP_STYLE) == Word::BALANCE;
 
@@ -2593,8 +2591,8 @@ impl Engine<'_> {
                 let ellipsis = ellipsis.map_or(Len::ZERO, |own| own.width);
                 shrink = self.balancing_shrink(&usual, &cursor, axes, room, indent, most, ellipsis);
             }
-            let ellipsis = flow
-                .is_at_last_line()
+            let is_clamped = flow.is_at_last_line();
+            let ellipsis = is_clamped
                 .then(|| self.next_ellipsis(id, &usual, &cursor, room))
                 .flatten();
             let cut = ellipsis.as_ref().map_or(Len::ZERO, |own| own.width);
@@ -2691,7 +2689,9 @@ impl Engine<'_> {
                     let start = flow.start_of_float(flow.next());
                     filling.add(made.left, start, made.fragment, false);
                 }
+                let above = flow.cursor;
                 self.fill_child(id, block, room, flow, filling);
+                follows_block |= flow.cursor > above;
             } else if line.is_empty {
                 let start = flow.start_of_float(flow.next());
                 filling.add_float(Logical::new(made.left, start), made.fragment, was_hiding);
@@ -2722,12 +2722,12 @@ impl Engine<'_> {
                 let following =
                     next.item + usize::from(next.item == cursor.item && next.at == cursor.at);
                 let mut top = flow.cursor;
-                if is_first {
+                if is_first && !follows_block {
                     let cut = self.text_box_trim(id, baseline, false, styled.is_some());
                     top = top - cut;
                     height = height - cut;
                 }
-                if following >= usual.items.len() {
+                if following >= usual.items.len() || is_clamped {
                     let below = made.fragment.logical(axes).block - baseline;
                     height = height - self.text_box_trim(id, below, true, styled.is_some());
                 }
