@@ -1208,7 +1208,8 @@ impl Engine<'_> {
                     is_open[cell.row] = false;
                 }
             }
-            if self.is_on_line(cell.id) {
+            let is_empty = fragment.baseline.is_none() && fragment.children.is_empty();
+            if !is_empty && self.is_on_line(cell.id) {
                 let line = fragment.baseline;
                 let line = line.unwrap_or(height - own_frame.end());
                 let row = &mut rows[cell.row];
