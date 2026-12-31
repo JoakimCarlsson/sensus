@@ -45,6 +45,46 @@ impl Clip {
         }
     }
 
+    /// Returns what is inside of any of some clips, each of which was made
+    /// from this one. Nothing is inside of none of them.
+    #[must_use]
+    pub fn any(&self, parts: &[Clip]) -> Clip {
+        let area = parts
+            .iter()
+            .map(|part| part.area)
+            .filter(|area| !area.is_empty())
+            .reduce(|all, own| {
+                Area::new(
+                    all.left.min(own.left),
+                    all.top.min(own.top),
+                    all.right.max(own.right),
+                    all.bottom.max(own.bottom),
+                )
+            });
+        let Some(area) = area else {
+            return Clip::new(Area::default());
+        };
+        let mut out = Mask::new(area);
+        for part in parts.iter().filter(|part| !part.area.is_empty()) {
+            for y in part.area.top..part.area.bottom {
+                let from = (part.area.left - area.left) as usize;
+                let width = part.area.width() as usize;
+                let row = &mut out.row_mut(y)[from..from + width];
+                for (at, cover) in row.iter_mut().enumerate() {
+                    let own = part.mask.as_ref().map_or(255, |mask| {
+                        mask.row(y)[(part.area.left - mask.area.left) as usize + at]
+                    });
+                    let kept = u32::from(*cover) * u32::from(255 - own);
+                    *cover = own.saturating_add(div255(kept) as u8);
+                }
+            }
+        }
+        Clip {
+            mask: Some(Arc::new(out)),
+            ..Clip::new(area)
+        }
+    }
+
     /// Returns what is also inside an outline.
     #[must_use]
     pub fn within(&self, outline: &Outline, matrix: &Matrix, rule: Rule, is_smooth: bool) -> Clip {

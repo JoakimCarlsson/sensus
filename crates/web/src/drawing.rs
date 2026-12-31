@@ -1223,10 +1223,12 @@ fn lay_out(web: &Web, own: &Context, text: &str) -> Line {
     let spacing = Spacing {
         letter: lettering.letter.1,
         word: lettering.word.1,
+        trims: false,
     };
     let is_space = |c: char| matches!(c, '\t' | '\n' | '\x0b' | '\x0c' | '\r');
     let text: String = text
         .chars()
+        .filter(|c| *c != '\0')
         .map(|c| if is_space(c) { ' ' } else { c })
         .collect();
     let direction = if is_reversed {

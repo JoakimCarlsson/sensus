@@ -1,6 +1,7 @@
 //! Goes through the steps of painting, with surfaces for what is painted as a
 //! whole.
 
+use crate::cut::Cut;
 use crate::plane::Plane;
 use crate::{Shot, Stage};
 use css::color::Surroundings;
@@ -45,8 +46,8 @@ struct Group {
     change: Option<f32>,
     /// The map from its pixels to those of the layer below.
     onto: Plane,
-    /// The outline it is cut to, in the box.
-    clip: Option<(Outline, Rule)>,
+    /// What it is cut to, in the box.
+    clip: Option<Cut>,
     /// Whether it has masks.
     has_mask: bool,
 }
@@ -285,6 +286,19 @@ impl<'a> Painter<'a> {
         self.layer().clips.pop();
     }
 
+    /// Paints with what is outside of a cut left alone.
+    pub(crate) fn within_cut(&mut self, cut: &Cut, matrix: &Matrix, paint: impl FnOnce(&mut Self)) {
+        let layer = self.layer();
+        let before = layer.clips.last().expect("there is always one");
+        let own = cut.apply(before, matrix);
+        if own.area.is_empty() {
+            return;
+        }
+        layer.clips.push(own);
+        paint(self);
+        self.layer().clips.pop();
+    }
+
     /// Paints onto a surface of its own, which covers a rectangle of pixels,
     /// and returns it with its first pixel.
     pub fn apart(
@@ -487,7 +501,10 @@ impl<'a> Painter<'a> {
         }
         let clip = if is(Property::CLIP_PATH, Word::NONE) {
             let is_cut = own.is(flag::OUT) && !is(Property::CLIP, Word::AUTO);
-            is_cut.then(|| self.clip_rect(spot, style.get(Property::CLIP)))
+            is_cut.then(|| {
+                let (outline, rule) = self.clip_rect(spot, style.get(Property::CLIP));
+                Cut::of(outline, rule)
+            })
         } else {
             self.clip_outline(spot, style.get(Property::CLIP_PATH))
         };
@@ -506,14 +523,14 @@ impl<'a> Painter<'a> {
             || has_mask
             || self.isolated.contains(&spot);
         if !needs_layer {
-            let Some((outline, rule)) = clip else {
+            let Some(cut) = clip else {
                 self.opens.push(Open::Plain);
                 return true;
             };
             let matrix = flat.unwrap_or(Matrix::IDENTITY);
             let layer = self.layer();
             let before = layer.clips.last().expect("there is always one");
-            let own = before.within(&outline, &matrix, rule, true);
+            let own = cut.apply(before, &matrix);
             if own.area.is_empty() {
                 return false;
             }
@@ -596,12 +613,13 @@ impl<'a> Painter<'a> {
         }
         let layer = self.layers.pop().expect("it was added");
         let mut clipped = false;
-        if let Some((outline, rule)) = &group.clip
+
+        if let Some(cut) = &group.clip
             && let Some(matrix) = self.matrix(group.spot)
         {
             let own = self.layer();
             let before = own.clips.last().expect("there is always one");
-            let clip = before.within(outline, &matrix, *rule, true);
+            let clip = cut.apply(before, &matrix);
             own.clips.push(clip);
             clipped = true;
         }

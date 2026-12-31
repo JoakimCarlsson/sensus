@@ -1,5 +1,6 @@
 //! Shapes of SVG.
 
+use crate::cut::Cut;
 use crate::painter::Painter;
 use css::style::Style;
 use css::value::Value;
@@ -14,6 +15,9 @@ use std::sync::Arc;
 
 /// How deep elements may refer to each other.
 const DEEPEST: u32 = 24;
+
+/// The most shapes that are read for the cut of one element.
+pub(crate) const MOST_SHAPES: u32 = 4096;
 
 /// Where something is drawn.
 #[derive(Clone)]
@@ -233,7 +237,7 @@ pub fn view_map(node: NodeRef, room: (f64, f64)) -> (Matrix, (f64, f64)) {
 
 /// Returns the map that fits something into a room, and whether it may stick
 /// out.
-fn fit(ratio: &str, (width, height): (f64, f64), room: (f64, f64)) -> (Matrix, bool) {
+pub(crate) fn fit(ratio: &str, (width, height): (f64, f64), room: (f64, f64)) -> (Matrix, bool) {
     let (across, down) = (room.0 / width, room.1 / height);
     if ratio.contains("none") {
         return (scale(across, down), false);
@@ -481,6 +485,13 @@ impl Painter<'_> {
         }
     }
 
+    /// Draws an element another one refers to, wherever it is.
+    pub(crate) fn referred(&mut self, target: NodeRef, matrix: &Matrix) {
+        let area = self.clip_area();
+        let view = (f64::from(area.width()), f64::from(area.height()));
+        self.element(target, matrix, &Scope::new(view));
+    }
+
     /// Draws an element with its effects.
     fn element(&mut self, node: NodeRef, matrix: &Matrix, scope: &Scope) {
         let Some(element) = node.as_element() else {
@@ -569,7 +580,7 @@ impl Painter<'_> {
             painter.draw(surface, at, opacity, blend);
         };
         match clip {
-            Some((outline, rule)) => self.within(&outline, &matrix, rule, whole),
+            Some(cut) => self.within_cut(&cut, &matrix, whole),
             None => whole(self),
         }
     }
@@ -582,39 +593,70 @@ impl Painter<'_> {
         self.stage.target(Some(near), &address.text)
     }
 
-    /// Returns what an element is cut to.
+    /// Returns what an element is cut to. `own` is its fill box, in whose
+    /// coordinates the cut is.
     pub(crate) fn svg_clip(
         &self,
         node: NodeRef,
         style: &Style,
         own: Option<&Rect>,
         scope: &Scope,
-    ) -> Option<(Outline, Rule)> {
+    ) -> Option<Cut> {
+        self.shape_clip(node, style, own, scope, &mut MOST_SHAPES.clone())
+    }
+
+    /// Returns what an element is cut to, with at most `left` shapes more.
+    fn shape_clip(
+        &self,
+        node: NodeRef,
+        style: &Style,
+        own: Option<&Rect>,
+        scope: &Scope,
+        left: &mut u32,
+    ) -> Option<Cut> {
         let value = style.get(Property::CLIP_PATH);
         if value.is(Word::NONE) {
             return None;
         }
         if let Some(target) = self.reference(node, value) {
-            return self.clip_element(target, own.copied().unwrap_or_default(), scope.view, 0);
+            let own = own.copied().unwrap_or_default();
+            return self.clip_element(target, own, scope.view, scope.depth, left);
         }
-        let function = value.items().iter().find_map(Value::as_function)?;
-        let is_view = value.items().iter().any(|item| item.is(Word::VIEW_BOX));
-        let around = if is_view {
-            Rect::new(0.0, 0.0, scope.view.0 as f32, scope.view.1 as f32)
-        } else {
-            own.copied().unwrap_or_default()
+        let function = value.items().iter().find_map(Value::as_function);
+        let geometry = value.items().iter().find_map(Value::word);
+        if function.is_none() && geometry.is_none() {
+            return None;
+        }
+        let fill = own.copied().unwrap_or_default();
+        let around = match geometry {
+            Some(Word::VIEW_BOX) => Rect::new(0.0, 0.0, scope.view.0 as f32, scope.view.1 as f32),
+            Some(Word::FILL_BOX | Word::CONTENT_BOX | Word::PADDING_BOX) => fill,
+            _ if style.get(Property::STROKE).is(Word::NONE) => fill,
+            _ => fill.grown(style.px(Property::STROKE_WIDTH) as f32 / 2.0),
         };
-        layout::shape::basic(function, &around, None)
+        match function {
+            Some(function) => {
+                let (outline, rule) = layout::shape::basic(function, &around, None)?;
+                Some(Cut::of(outline, rule))
+            }
+            None => {
+                let mut outline = Outline::default();
+                paint::add_rect(&mut outline, &around);
+                Some(Cut::of(outline, Rule::NonZero))
+            }
+        }
     }
 
-    /// Returns the outline of a `clipPath` for something with some bounds.
+    /// Returns the cut of a `clipPath` for something with some bounds, with at
+    /// most `left` shapes more. `depth` is how many references led here.
     pub(crate) fn clip_element(
         &self,
         target: NodeRef,
         own: Rect,
         view: (f64, f64),
         depth: u32,
-    ) -> Option<(Outline, Rule)> {
+        left: &mut u32,
+    ) -> Option<Cut> {
         if target.as_element()?.local.as_str() != "clipPath" || depth > 4 {
             return None;
         }
@@ -625,54 +667,94 @@ impl Painter<'_> {
         } else {
             Matrix::IDENTITY
         };
-        let base = base.after(&transform(&self.stage.style(target), Some(&own), view));
+        let target_style = self.stage.style(target);
+        let base = base.after(&transform(&target_style, Some(&own), view));
         let scope = Scope {
             around: None,
             view: if is_relative { (1.0, 1.0) } else { view },
-            depth,
+            depth: depth + 1,
         };
-        let mut all = Outline::default();
-        let mut rule = Rule::NonZero;
+        let mut cut = Cut::default();
         for child in self.stage.children(target) {
-            let Some(element) = child.as_element() else {
-                continue;
-            };
-            let style = self.stage.style(child);
-            if style.get(Property::DISPLAY).is(Word::NONE)
-                || style.word(Property::VISIBILITY) != Word::VISIBLE
-            {
-                continue;
+            if *left == 0 {
+                break;
             }
-            let map = base.after(&transform(&style, None, scope.view));
-            if style.word(Property::CLIP_RULE) == Word::EVENODD {
-                rule = Rule::EvenOdd;
-            }
-            if element.local.as_str() == "use" {
-                let to = link(child).and_then(|own| self.stage.target(Some(child), &own));
-                if let Some(to) = to {
-                    let place = |name| {
-                        let own = attribute(child, name);
-                        own.and_then(|own| measure(&own, 0.0, 16.0)).unwrap_or(0.0)
-                    };
-                    let own_style = self.stage.style(to);
-                    if let Some(own) = outline(to, &own_style, scope.view) {
-                        let map = map
-                            .after(&shift(place("x"), place("y")))
-                            .after(&transform(&own_style, None, scope.view));
-                        append(&mut all, own, &map);
-                    }
-                }
-                continue;
-            }
-            if let Some(own) = outline(child, &style, scope.view) {
-                append(&mut all, own, &map);
-            } else if element.local.as_str() == "text" {
-                for written in self.write_text(child, &style, &scope) {
-                    append(&mut all, letters(&written), &map);
-                }
-            }
+            self.clip_child(&mut cut, child, &base, &scope, left);
         }
-        Some((all, rule))
+        let outer = Scope { view, ..scope };
+        cut.keep_to(self.shape_clip(target, &target_style, Some(&own), &outer, left));
+        Some(cut)
+    }
+
+    /// Adds the shape a child of a `clipPath` stands for to its cut.
+    fn clip_child(
+        &self,
+        cut: &mut Cut,
+        child: NodeRef,
+        base: &Matrix,
+        scope: &Scope,
+        left: &mut u32,
+    ) {
+        let Some(element) = child.as_element() else {
+            return;
+        };
+        let style = self.stage.style(child);
+        let is_hidden = |style: &Style| {
+            style.get(Property::DISPLAY).is(Word::NONE)
+                || style.word(Property::VISIBILITY) != Word::VISIBLE
+        };
+        if is_hidden(&style) {
+            return;
+        }
+        let mut map = base.after(&transform(&style, None, scope.view));
+        let mut shape = child;
+        let mut shape_style = style.clone();
+        if element.local.as_str() == "use" {
+            let to = link(child).and_then(|own| self.stage.target(Some(child), &own));
+            let Some(to) = to else {
+                return;
+            };
+            let place = |name| {
+                let own = attribute(child, name);
+                own.and_then(|own| measure(&own, 0.0, 16.0)).unwrap_or(0.0)
+            };
+            shape = to;
+            shape_style = self.stage.style_in(to, &style);
+            if is_hidden(&shape_style) {
+                return;
+            }
+            map = map.after(&shift(place("x"), place("y"))).after(&transform(
+                &shape_style,
+                None,
+                scope.view,
+            ));
+        }
+        let outline = outline(shape, &shape_style, scope.view).or_else(|| {
+            let is_text = shape.as_element()?.local.as_str() == "text";
+            is_text.then(|| {
+                let mut all = Outline::default();
+                for written in self.write_text(shape, &shape_style, scope) {
+                    append(&mut all, letters(&written), &Matrix::IDENTITY);
+                }
+                all
+            })
+        });
+        let Some(mut outline) = outline else {
+            return;
+        };
+        *left -= 1;
+        let own = bounds(&outline);
+        let inner = self.shape_clip(child, &style, own.as_ref(), scope, left);
+        let inner = inner.map(|mut inner| {
+            inner.map(&map, false);
+            inner
+        });
+        outline.transform(&map);
+        let rule = match shape_style.word(Property::CLIP_RULE) {
+            Word::EVENODD => Rule::EvenOdd,
+            _ => Rule::NonZero,
+        };
+        cut.add(outline, rule, inner);
     }
 
     /// Returns the pixels of a `mask` element as how much is seen.

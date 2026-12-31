@@ -1,0 +1,152 @@
+//! `text-spacing-trim`: fullwidth punctuation beside other punctuation takes
+//! half its width, as the `halt` and `vhal` features of the font have it.
+
+use crate::shaping::Shaped;
+use font::{Feature, Glyph, Request};
+use unicode::Script;
+
+/// What punctuation is to its neighbours.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Class {
+    /// A mark with its ink in the second half.
+    Open,
+    /// A mark with its ink in the first half.
+    Close,
+    /// A mark with its ink in the middle, or the ideographic space.
+    Middle,
+    /// A dot or colon, whose ink is where the font of its language has it.
+    Unknown,
+}
+
+/// Returns the class of a character, or nothing if it is no fullwidth
+/// punctuation.
+fn class_of(c: char) -> Option<Class> {
+    Some(match c {
+        '\u{2018}' | '\u{201c}' | '\u{3008}' | '\u{300a}' | '\u{300c}' | '\u{300e}'
+        | '\u{3010}' | '\u{3014}' | '\u{3016}' | '\u{3018}' | '\u{301a}' | '\u{301d}'
+        | '\u{ff08}' | '\u{ff3b}' | '\u{ff5b}' | '\u{ff5f}' => Class::Open,
+        '\u{2019}' | '\u{201d}' | '\u{3009}' | '\u{300b}' | '\u{300d}' | '\u{300f}'
+        | '\u{3011}' | '\u{3015}' | '\u{3017}' | '\u{3019}' | '\u{301b}' | '\u{301e}'
+        | '\u{301f}' | '\u{ff09}' | '\u{ff3d}' | '\u{ff5d}' | '\u{ff60}' => Class::Close,
+        '\u{3000}' | '\u{30fb}' => Class::Middle,
+        '\u{3001}' | '\u{3002}' | '\u{ff0c}' | '\u{ff0e}' | '\u{ff1a}' | '\u{ff1b}' => {
+            Class::Unknown
+        }
+        _ => return None,
+    })
+}
+
+/// Reports whether a text may have punctuation to trim.
+pub(crate) fn may_trim(text: &str) -> bool {
+    !text.is_ascii() && text.chars().any(|c| class_of(c).is_some())
+}
+
+/// How a glyph changes when it takes half its width, in pixels.
+#[derive(Clone, Copy)]
+struct Half {
+    /// What is added to its advance.
+    advance: f32,
+    /// How far it moves to the right.
+    x: f32,
+    /// How far it moves up.
+    y: f32,
+}
+
+/// A fullwidth punctuation mark of a text.
+#[derive(Clone, Copy)]
+struct Mark {
+    /// What it is.
+    class: Class,
+    /// Where its glyph is: the piece and the place in it.
+    place: (usize, usize),
+    /// What takes half of it away.
+    half: Half,
+}
+
+/// Returns the mark a character at a byte is, if its font can make it half as
+/// wide.
+fn mark_at(shaped: &Shaped, c: char, at: usize, language: &str, script: Script) -> Option<Mark> {
+    let class = class_of(c)?;
+    let (piece, number) = shaped.pieces.iter().enumerate().find_map(|(piece, own)| {
+        let number = own.glyphs.iter().position(|g| g.cluster == at as u32)?;
+        Some((piece, number))
+    })?;
+    let own = &shaped.pieces[piece];
+    let is_sized =
+        own.used.features.iter().any(|feature| {
+            feature.value != 0 && matches!(&feature.tag, b"pwid" | b"palt" | b"vpal")
+        });
+    if is_sized {
+        return None;
+    }
+    let tag = if own.is_upright { *b"vhal" } else { *b"halt" };
+    let shape = |features: &[Feature]| -> Option<Glyph> {
+        let request = Request {
+            script,
+            language,
+            is_reversed: false,
+            is_vertical: own.is_upright,
+            features,
+        };
+        let mut buffer = [0; 4];
+        own.used
+            .font
+            .shape(c.encode_utf8(&mut buffer), &request)
+            .into_iter()
+            .next()
+    };
+    let full = shape(&own.used.features)?;
+    let mut features = own.used.features.clone();
+    features.push(Feature { tag, value: 1 });
+    let less = shape(&features)?;
+    let scale = own.size / own.used.font.face.units;
+    let half = Half {
+        advance: (less.advance - full.advance) * scale,
+        x: (less.x - full.x) * scale,
+        y: (less.y - full.y) * scale,
+    };
+    let is_full = own.glyphs[number].advance >= full.advance * scale - 1.0;
+    if !is_full || half.advance >= 0.0 && class != Class::Middle {
+        return None;
+    }
+    let moved = if own.is_upright { -half.y } else { half.x };
+    let class = match class {
+        Class::Unknown if moved.abs() < 0.5 => Class::Close,
+        Class::Unknown if moved > half.advance * 0.75 => Class::Middle,
+        other => other,
+    };
+    Some(Mark {
+        class,
+        place: (piece, number),
+        half,
+    })
+}
+
+/// Makes a mark take half its width.
+fn halve(shaped: &mut Shaped, mark: Mark) {
+    let piece = &mut shaped.pieces[mark.place.0];
+    let glyph = &mut piece.glyphs[mark.place.1];
+    glyph.advance += mark.half.advance;
+    glyph.x += mark.half.x;
+    glyph.y += mark.half.y;
+    piece.width += mark.half.advance;
+    shaped.width += mark.half.advance;
+}
+
+/// Trims the punctuation of a shaped text that stands beside other
+/// punctuation: a closing mark before a closing or middle one, and an opening
+/// mark after any of the three.
+pub(crate) fn trim_pairs(shaped: &mut Shaped, text: &str, language: &str, script: Script) {
+    let mut before: Option<Mark> = None;
+    for (at, c) in text.char_indices() {
+        let next = mark_at(shaped, c, at, language, script);
+        if let (Some(first), Some(second)) = (before, next) {
+            match (first.class, second.class) {
+                (Class::Close, Class::Close | Class::Middle) => halve(shaped, first),
+                (Class::Open | Class::Middle | Class::Close, Class::Open) => halve(shaped, second),
+                _ => {}
+            }
+        }
+        before = next;
+    }
+}

@@ -3,12 +3,15 @@
 mod border;
 mod change;
 mod control;
+mod cut;
 mod decor;
 mod gaps;
 pub mod gradient;
 mod outline;
 mod painter;
 pub mod plane;
+mod primitives;
+mod source;
 pub mod svg;
 mod text;
 pub mod trace;
