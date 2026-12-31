@@ -8,7 +8,7 @@ use css::color::Surroundings;
 use css::style::Style;
 use css::value::Value;
 use css::{Property, Word};
-use dom::{Kind as NodeKind, NodeRef};
+use dom::NodeRef;
 use layout::effects;
 use layout::ellipsis::Elision;
 use layout::fragment::Shape;
@@ -227,7 +227,7 @@ impl<'a> Painter<'a> {
                         && let Some(root) = open
                             .iter()
                             .rev()
-                            .find(|around| is_backdrop_root(self.view.style(**around)))
+                            .find(|around| self.stops_backdrop(**around))
                         && *root != 0
                     {
                         self.isolated.insert(*root);
@@ -240,6 +240,16 @@ impl<'a> Painter<'a> {
                 _ => {}
             }
         }
+    }
+
+    /// Tells whether a spot is as far as a changed backdrop of something in it
+    /// looks back. The name the root element has for view transitions does not
+    /// make it such a one.
+    fn stops_backdrop(&self, spot: u32) -> bool {
+        let style = self.view.style(spot);
+        let is_named = !style.get(Property::VIEW_TRANSITION_NAME).is(Word::NONE);
+        let is_root = self.view.tree[self.spot(spot).fragment.id].is(flag::ROOT);
+        is_named && !is_root || is_backdrop_root(style)
     }
 
     /// Returns the layer on top.
@@ -768,10 +778,7 @@ impl<'a> Painter<'a> {
         let style = self.style(spot);
         let fragment = &self.spot(spot).fragment;
         let node = self.view.tree[fragment.id].node;
-        let is_root = node
-            .and_then(|node| node.parent())
-            .is_some_and(|parent| parent.kind() == NodeKind::Document);
-        if is_root {
+        if self.view.tree[fragment.id].is(flag::ROOT) {
             return;
         }
         let value = style.get(Property::BACKDROP_FILTER);
