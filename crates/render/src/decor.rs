@@ -1040,8 +1040,6 @@ impl<'a> Painter<'a> {
         }
     }
 
-    /// Paints a picture as often as is asked for.
-    #[allow(clippy::too_many_arguments)]
     /// Returns the area a layer that scrolls with the content of a box is placed
     /// in: `area` grown by what the box can be scrolled by, past `port`, and
     /// moved by how far it is scrolled.
@@ -1060,6 +1058,8 @@ impl<'a> Painter<'a> {
         )
     }
 
+    /// Paints a picture as often as is asked for.
+    #[allow(clippy::too_many_arguments)]
     fn tiles(
         &mut self,
         spot: u32,
@@ -1084,7 +1084,7 @@ impl<'a> Painter<'a> {
             area = self.scrolled_area(spot, area, &boxes.padding);
         }
         let room = (f64::from(area.width), f64::from(area.height));
-        let natural = image.natural();
+        let natural = image.natural().times(self.style(spot).zoom);
         let (mut width, mut height) = sized(layer.size, &natural, room);
         let is_auto = |at: usize| layer.size.get(at).is_none_or(|own| own.is(Word::AUTO));
         if let Some(ratio) = natural.ratio {
