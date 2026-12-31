@@ -1,6 +1,7 @@
 //! Pictures, drawings and controls.
 
 use crate::painter::Painter;
+use css::style::Style;
 use css::{Property, Value, Word};
 use layout::Corners;
 use layout::fragment::{Extra, Shape};
@@ -35,6 +36,47 @@ fn rect_outline(rect: &Rect) -> Outline {
     let mut outline = Outline::default();
     paint::add_rect(&mut outline, rect);
     outline
+}
+
+/// Returns the map and the rectangle to draw a bar with as if it ran from
+/// left to right, so that it runs as the lines of its writing mode and
+/// direction do.
+fn along(style: &Style, content: &Rect, matrix: &Matrix) -> (Matrix, Rect) {
+    let mode = style.word(Property::WRITING_MODE);
+    let is_backwards = style.word(Property::DIRECTION) == Word::RTL;
+    let is_vertical = matches!(
+        mode,
+        Word::VERTICAL_RL | Word::VERTICAL_LR | Word::SIDEWAYS_RL | Word::SIDEWAYS_LR
+    );
+    if !is_vertical && !is_backwards {
+        return (*matrix, *content);
+    }
+    let is_reversed = is_backwards != (mode == Word::SIDEWAYS_LR);
+    let sign = if is_reversed { -1.0 } else { 1.0 };
+    let (turn, length, breadth) = if is_vertical {
+        let turn = Matrix {
+            xx: 0.0,
+            yx: sign,
+            xy: -1.0,
+            yy: 0.0,
+            dx: content.right(),
+            dy: if is_reversed {
+                content.bottom()
+            } else {
+                content.y
+            },
+        };
+        (turn, content.height, content.width)
+    } else {
+        let turn = Matrix {
+            xx: -1.0,
+            dx: content.right(),
+            dy: content.y,
+            ..Matrix::IDENTITY
+        };
+        (turn, content.width, content.height)
+    };
+    (matrix.after(&turn), Rect::new(0.0, 0.0, length, breadth))
 }
 
 impl Painter<'_> {
@@ -216,7 +258,12 @@ impl Painter<'_> {
             _ => style.rgba(Property::ACCENT_COLOR).0,
         };
         let white = [255; 4];
-        let content = boxes.content;
+        let (matrix, content) = match control {
+            Control::Range(_) | Control::Progress(_) | Control::Meter(..) => {
+                along(style, &boxes.content, &matrix)
+            }
+            _ => (matrix, boxes.content),
+        };
         let middle = content.y + content.height / 2.0;
         if is_bare
             && !matches!(
