@@ -478,6 +478,18 @@ impl Engine<'_> {
         item.align.word == Word::STRETCH && has_margins && size.is(Word::AUTO)
     }
 
+    /// Reports whether the smallest or largest size of an item across the
+    /// lines of the flex box is that of its line, which is only known once the
+    /// lines are made.
+    fn is_limited_by_line(&self, item: &Item) -> bool {
+        let (along, across) = size_names(self.axes(item.id));
+        let (_, least, most) = if item.is_along { across } else { along };
+        [least, most].into_iter().any(|name| {
+            let size = self.style(item.id).get(name);
+            size.is(Word::STRETCH) || size.is(Word::WEBKIT_FILL_AVAILABLE)
+        })
+    }
+
     /// Returns the size with borders of an item that fills a line.
     fn stretched(&self, way: &Way, item: &Item, line: Len, space: &Space) -> Len {
         let size = (line - way.cross_margins(item)).or_zero();
@@ -1285,6 +1297,18 @@ impl Engine<'_> {
     ) {
         for item in &mut items[row.items.clone()] {
             if !self.stretches(way, item) {
+                if self.is_limited_by_line(item) {
+                    let mut own = self.item_space(way, item, content, Some(item.main), None);
+                    own.is_definite = is_definite;
+                    if item.is_along {
+                        own.height = Some(row.cross);
+                    } else {
+                        own.available = row.cross;
+                    }
+                    let fragment = self.layout(item.id, &own);
+                    item.cross = way.sizes(fragment.logical(way.axes)).1;
+                    item.fragment = Some(fragment);
+                }
                 continue;
             }
             let mut own = self.item_space(way, item, content, Some(item.main), None);
