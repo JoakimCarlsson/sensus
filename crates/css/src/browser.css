@@ -20,7 +20,7 @@ title {
   display: none
 }
 
-[hidden]:not([hidden=until-found i]) {
+[hidden]:not([hidden=until-found i], embed) {
   display: none
 }
 
@@ -641,12 +641,6 @@ input {
 
 input:is([type=checkbox i], [type=radio i], [type=range i]) {
   overflow: visible
-}
-
-embed[hidden] {
-  display: inline;
-  width: 0;
-  height: 0
 }
 
 textarea {

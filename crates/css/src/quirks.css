@@ -25,11 +25,11 @@ img[align=right i] {
   margin-left: 3px
 }
 
-:is(ul, ol) {
+:is(dir, menu, ul, ol) {
   list-style-position: inside
 }
 
-:is(ul, ol) :is(ul, ol, li) {
+:is(dir, menu, ul, ol) :is(dir, menu, ul, ol, li) {
   list-style-position: unset
 }
 
@@ -37,6 +37,6 @@ li {
   list-style-position: inside
 }
 
-:is(ul, ol) li {
+:is(dir, menu, ul, ol) li {
   list-style-position: unset
 }

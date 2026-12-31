@@ -563,12 +563,15 @@ impl Hints<'_> {
     /// Sets the marks of a list.
     fn marks(&mut self) {
         let Some(text) = self.get("type") else { return };
+        let is_unordered = self.element.local == name::ul;
+        let is_ordered = self.element.local == name::ol;
         let name = match text.as_str() {
-            "1" => "decimal",
-            "a" => "lower-alpha",
-            "A" => "upper-alpha",
-            "i" => "lower-roman",
-            "I" => "upper-roman",
+            "1" if !is_unordered => "decimal",
+            "a" if !is_unordered => "lower-alpha",
+            "A" if !is_unordered => "upper-alpha",
+            "i" if !is_unordered => "lower-roman",
+            "I" if !is_unordered => "upper-roman",
+            _ if is_ordered => return,
             _ => match text.to_ascii_lowercase().as_str() {
                 "none" => "none",
                 "disc" => "disc",
