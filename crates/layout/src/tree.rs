@@ -125,6 +125,10 @@ pub trait Page {
     /// Returns the style an element has in something that is not its parent.
     fn style_in(&self, node: NodeRef, around: &Rc<Style>) -> Rc<Style>;
 
+    /// Returns the style of a pseudo-element of an element as it would be
+    /// inside of something with the style `around`, if rules are for it.
+    fn pseudo_in(&self, node: NodeRef, key: PseudoKey, around: &Rc<Style>) -> Option<Rc<Style>>;
+
     /// Returns the style of a pseudo-element, if rules are for it.
     fn pseudo(&self, node: NodeRef, key: PseudoKey) -> Option<Rc<Style>>;
 
@@ -1433,19 +1437,34 @@ impl Builder<'_> {
 
     /// Gives what can be in the first line of a block a style for that.
     fn spread_first(&mut self, id: BoxId) {
+        let owner = self.tree[id].node;
         let Some(style) = self.tree[id].first_line.clone() else {
             return;
         };
+        if let Some(owner) = owner {
+            self.spread_first_of(id, owner, style);
+        }
+    }
+
+    /// Spreads the style of the `::first-line` of `owner`, which `style` is in
+    /// the box `id`, to what is in that box.
+    fn spread_first_of(&mut self, id: BoxId, owner: NodeRef, style: Rc<Style>) {
         let children = self.tree[id].children.clone();
         if self.tree[id].is(flag::LINES) {
             for child in children {
-                self.first_in_line(child, &style);
+                self.first_in_line(child, owner, &style);
             }
             return;
         }
         let first = children.into_iter().find(|child| {
             let own = &self.tree[*child];
-            own.is_in_flow() && !own.is(flag::OUTSIDE)
+            let is_hollow = own.is(flag::ANONYMOUS)
+                && matches!(own.kind, Kind::Block)
+                && own
+                    .children
+                    .iter()
+                    .all(|inner| !self.tree[*inner].is_in_flow());
+            own.is_in_flow() && !own.is(flag::OUTSIDE) && !is_hollow
         });
         let Some(first) = first else { return };
         let own = &self.tree[first];
@@ -1453,27 +1472,38 @@ impl Builder<'_> {
             return;
         }
         let made = match own.node {
-            Some(node) if own.pseudo.is_none() && !own.is(flag::ANONYMOUS) => {
-                self.page.style_in(node, &style)
+            Some(_) if own.pseudo.is_none() && !own.is(flag::ANONYMOUS) => {
+                self.page.pseudo_in(owner, PseudoKey::FirstLine, &own.style)
             }
-            _ => style,
+            _ => None,
         };
-        self.tree[first].first_line = Some(made);
-        self.spread_first(first);
+        let made = made.unwrap_or(style);
+        self.tree[first].first_line = Some(made.clone());
+        self.spread_first_of(first, owner, made);
     }
 
     /// Gives something in a line a style for when that is the first one.
-    /// `around` is that of what it is in.
-    fn first_in_line(&mut self, id: BoxId, around: &Rc<Style>) {
+    /// `around` is that of what it is in, and `owner` the element whose first
+    /// line it is.
+    fn first_in_line(&mut self, id: BoxId, owner: NodeRef, around: &Rc<Style>) {
         let own = &self.tree[id];
         let made = match (&own.kind, own.node) {
             (Kind::Text(_) | Kind::Break, _) => around.clone(),
-            (Kind::Inline, Some(node)) if own.pseudo.is_none() => self.page.style_in(node, around),
+            (Kind::Inline, Some(node)) => match own.pseudo {
+                None => self.page.style_in(node, around),
+                Some(key @ (PseudoKey::Before | PseudoKey::After)) => {
+                    let Some(made) = self.page.pseudo_in(node, key, around) else {
+                        return;
+                    };
+                    made
+                }
+                Some(_) => return,
+            },
             _ => return,
         };
         self.tree[id].first_line = Some(made.clone());
         for child in self.tree[id].children.clone() {
-            self.first_in_line(child, &made);
+            self.first_in_line(child, owner, &made);
         }
     }
 

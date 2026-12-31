@@ -1865,6 +1865,18 @@ impl Styles {
             .expect("elements always have one")
     }
 
+    /// Returns the style a pseudo-element of an element would have inside of
+    /// something with the style `around`, or nothing if no rule is for it.
+    pub fn pseudo_in(
+        &self,
+        node: NodeRef,
+        key: PseudoKey,
+        around: &Rc<Style>,
+        environment: &dyn Environment,
+    ) -> Option<Rc<Style>> {
+        self.compute(node, Some(key), Some(around), environment)
+    }
+
     /// Returns the style of a pseudo-element, or nothing if no rule is for it.
     pub fn pseudo(
         &self,

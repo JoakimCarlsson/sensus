@@ -270,6 +270,11 @@ impl Page for Scene<'_> {
         self.looks.styles.style_in(node, around, &live)
     }
 
+    fn pseudo_in(&self, node: NodeRef, key: PseudoKey, around: &Rc<Style>) -> Option<Rc<Style>> {
+        let live = Live::new(self.web, node);
+        self.looks.styles.pseudo_in(node, key, around, &live)
+    }
+
     fn pseudo(&self, node: NodeRef, key: PseudoKey) -> Option<Rc<Style>> {
         self.looks
             .styles
