@@ -868,8 +868,35 @@ impl<'a> Painter<'a> {
         let before = layer.clips.last().expect("there is always one");
         match self.shaped_content(spot, before, matrix) {
             Some(clip) => clip,
-            None => before.within(&self.clip_shape(spot, matrix), matrix, Rule::NonZero, true),
+            None => {
+                let inner = self.clip_shape(spot, matrix);
+                match self.bent_border(spot, matrix) {
+                    Some(outer) => before.within(&outer, matrix, Rule::EvenOdd, true).within(
+                        &inner,
+                        matrix,
+                        Rule::EvenOdd,
+                        true,
+                    ),
+                    None => before.within(&inner, matrix, Rule::NonZero, true),
+                }
+            }
         }
+    }
+
+    /// Returns the outer edge of a box whose corners have shapes other than
+    /// round ones. A shaped inner edge may cross itself and the outer one, and
+    /// content is seen only where it is inside of both, as the border leaves it.
+    pub(crate) fn bent_border(&self, spot: u32, matrix: &Matrix) -> Option<Outline> {
+        let border = border_box(&self.spot(spot).fragment).to_rect();
+        let border = self.snap(&border, matrix);
+        let corners = Corners::of(self.style(spot), &border);
+        let clipping = Clipping::of(&self.view.tree[self.spot(spot).fragment.id]);
+        let is_within = clipping.by <= 0.0 && clipping.is_free == [false; 2];
+        (is_within && corners.is_bent()).then(|| {
+            let mut outline = Outline::default();
+            corners.add(&mut outline, &border);
+            outline
+        })
     }
 
     /// Returns what of a box that cuts off its content is seen.

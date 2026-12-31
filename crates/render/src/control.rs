@@ -95,6 +95,23 @@ impl Painter<'_> {
         }
     }
 
+    /// Paints only what is inside of the edge a box cuts its content off at,
+    /// and inside of its outer edge where the two may cross.
+    fn within_edges(
+        &mut self,
+        spot: u32,
+        inner: &Outline,
+        matrix: &Matrix,
+        paint: impl FnOnce(&mut Self),
+    ) {
+        match self.bent_border(spot, matrix) {
+            Some(outer) => self.within(&outer, matrix, Rule::EvenOdd, |painter| {
+                painter.within(inner, matrix, Rule::EvenOdd, paint);
+            }),
+            None => self.within(inner, matrix, Rule::NonZero, paint),
+        }
+    }
+
     /// Paints a picture, drawing or frame.
     fn replaced(&mut self, spot: u32) {
         let fragment = &self.spot(spot).fragment;
@@ -189,7 +206,7 @@ impl Painter<'_> {
                 return self.fill_rect(&place, &matrix, &paint);
             }
             let outline = self.clip_shape(spot, &matrix);
-            return self.within(&outline, &matrix, Rule::NonZero, |painter| {
+            return self.within_edges(spot, &outline, &matrix, |painter| {
                 painter.fill_rect(&place, &matrix, &paint);
             });
         }
@@ -210,7 +227,7 @@ impl Painter<'_> {
             return self.fill_rect(&seen, &matrix, &paint);
         }
         corners.add(&mut outline, &content);
-        self.within(&outline, &matrix, Rule::NonZero, |painter| {
+        self.within_edges(spot, &outline, &matrix, |painter| {
             painter.fill_rect(&seen, &matrix, &paint);
         });
     }

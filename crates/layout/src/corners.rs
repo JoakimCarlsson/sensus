@@ -191,6 +191,12 @@ impl Corners {
         }
     }
 
+    /// Reports whether the corners have shapes other than round ones, whose
+    /// outlines may cross themselves.
+    pub fn is_bent(&self) -> bool {
+        self.bends.is_some()
+    }
+
     /// Adds a rectangle with these corners to an outline.
     pub fn add(&self, outline: &mut Outline, rect: &Rect) {
         let Some(bends) = &self.bends else {
