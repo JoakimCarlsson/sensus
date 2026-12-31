@@ -211,7 +211,7 @@ impl CounterStyle {
                 .any(|(low, high)| (*low..=*high).contains(&number)),
             (None, System::Alphabetic | System::Symbolic | System::Ethiopic) => number >= 1,
             (None, System::Additive) => number >= 0,
-            (None, System::Chinese(..)) => number.abs() < 10_000,
+            (None, System::Chinese(..)) => number.unsigned_abs() < 10_000_000_000_000_000,
             _ => true,
         }
     }
@@ -301,7 +301,8 @@ impl CounterStyle {
     }
 }
 
-/// Writes a number the Chinese way.
+/// Writes a number below ten thousand trillion the Chinese way: in groups of
+/// four digits, each followed by what it counts.
 fn chinese(number: i64, is_formal: bool, is_traditional: bool) -> String {
     let digits: Vec<char> = match (is_formal, is_traditional) {
         (false, _) => "零一二三四五六七八九",
@@ -310,25 +311,53 @@ fn chinese(number: i64, is_formal: bool, is_traditional: bool) -> String {
     }
     .chars()
     .collect();
-    let units: Vec<char> = if is_formal { "拾佰仟" } else { "十百千" }
-        .chars()
-        .collect();
     if number == 0 {
         return digits[0].to_string();
     }
+    let markers = if is_traditional {
+        ["", "萬", "億", "兆"]
+    } else {
+        ["", "万", "亿", "万亿"]
+    };
     let mut out = String::new();
+    let mut has_skipped = false;
+    for (at, marker) in markers.iter().enumerate().rev() {
+        let group = number / 10_000i64.pow(at as u32) % 10_000;
+        if group == 0 {
+            has_skipped = !out.is_empty();
+            continue;
+        }
+        if !out.is_empty() && (has_skipped || group < 1000) {
+            out.push(digits[0]);
+        }
+        has_skipped = false;
+        chinese_group(group, &digits, is_formal, &mut out);
+        out.push_str(marker);
+    }
+    out
+}
+
+/// Writes a group of up to four digits of a Chinese number after `out`.
+/// `digits` are the signs from zero to nine. An informal number leaves out the
+/// one before a ten that the group starts with.
+fn chinese_group(number: i64, digits: &[char], is_formal: bool, out: &mut String) {
+    let units: Vec<char> = if is_formal { "拾佰仟" } else { "十百千" }
+        .chars()
+        .collect();
+    let mut has_digit = false;
     let mut has_gap = false;
     for place in (0..4).rev() {
         let digit = number / 10i64.pow(place) % 10;
         if digit == 0 {
-            has_gap = !out.is_empty();
+            has_gap = has_digit;
             continue;
         }
         if has_gap {
             out.push(digits[0]);
             has_gap = false;
         }
-        let is_plain_ten = place == 1 && digit == 1 && out.is_empty() && !is_formal;
+        let is_plain_ten = place == 1 && digit == 1 && !has_digit && !is_formal;
+        has_digit = true;
         if !is_plain_ten {
             out.push(digits[digit as usize]);
         }
@@ -336,7 +365,6 @@ fn chinese(number: i64, is_formal: bool, is_traditional: bool) -> String {
             out.push(units[place as usize - 1]);
         }
     }
-    out
 }
 
 /// Writes a number the Ethiopic way.
