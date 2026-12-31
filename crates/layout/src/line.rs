@@ -303,6 +303,7 @@ impl Engine<'_> {
             Value::Word(Word::SUB) => Len((size.0 / 5 + 64) & !63),
             Value::Word(Word::SUPER) => -Len((size.0 / 3 + 64) & !63),
             Value::Word(_) => Len::ZERO,
+            Value::Size(0.0, _) => Len::ZERO,
             value => -length(value, Some(self.line_height(style, id))).unwrap_or_default(),
         };
         Ok(aligned + moved)

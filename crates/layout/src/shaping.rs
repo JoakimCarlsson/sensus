@@ -92,6 +92,9 @@ fn is_word_space(c: char) -> bool {
     )
 }
 
+/// How many pairs of letters the kerning is remembered of.
+const MOST_KERNS: usize = 4096;
+
 impl FontSet {
     /// Reports whether a character is shown as a picture.
     fn is_picture(&self, c: char, next: Option<char>) -> bool {
@@ -232,6 +235,27 @@ impl FontSet {
             shaped.pieces.append(&mut part.pieces);
         }
         shaped
+    }
+
+    /// Returns how much further the second letter of a pair that runs to the
+    /// right is than its size says, or 0 if they are not two glyphs.
+    pub fn kern(&self, (tail, lead): (char, char)) -> f32 {
+        if let Some(known) = self.kerns.borrow().get(&(tail, lead)) {
+            return *known;
+        }
+        let shape = |text: &str| self.shape(text, "", Direction::Right, Spacing::default());
+        let pair = shape(&String::from_iter([tail, lead]));
+        let count: usize = pair.pieces.iter().map(|piece| piece.glyphs.len()).sum();
+        let kern = match count {
+            2 => pair.width - shape(&tail.to_string()).width - shape(&lead.to_string()).width,
+            _ => 0.0,
+        };
+        let mut kerns = self.kerns.borrow_mut();
+        if kerns.len() >= MOST_KERNS {
+            kerns.clear();
+        }
+        kerns.insert((tail, lead), kern);
+        kern
     }
 
     /// Shapes a text that runs in one direction.

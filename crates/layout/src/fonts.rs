@@ -130,7 +130,7 @@ pub struct Book {
     values: RefCell<Rc<FontValues>>,
     /// Sets by the address of the values they were made for, which are kept,
     /// and the way of writing.
-    near: RefCell<FastMap<(usize, Word, Word), (Rc<Style>, Rc<FontSet>)>>,
+    near: RefCell<FastMap<(usize, u64), (Rc<Style>, Rc<FontSet>)>>,
     /// Sets by the text of all values that matter.
     sets: RefCell<FastMap<String, Rc<FontSet>>>,
     /// Whether some font of the page is wanted that is not there.
@@ -179,6 +179,10 @@ pub struct FontSet {
     used: RefCell<FastMap<usize, Rc<Used>>>,
     /// The fonts of characters.
     found: RefCell<FastMap<(char, bool), Rc<Used>>>,
+    /// How much closer pairs of letters of different texts are.
+    pub(crate) kerns: RefCell<FastMap<(char, char), f32>>,
+    /// The sizes units stand for, once the first font is certain.
+    sizes: Cell<Option<FontSizes>>,
     /// The first font, which gives lines their height.
     first: RefCell<Option<Rc<Used>>>,
     /// Where to note that a font of the page is wanted.
@@ -253,11 +257,11 @@ impl Book {
 
     /// Returns the fonts of a style.
     pub fn set(&self, style: &Rc<Style>) -> Rc<FontSet> {
-        let near = (
-            style.address(Property::FONT_FAMILY),
-            style.word(Property::WRITING_MODE),
-            style.word(Property::TEXT_ORIENTATION),
-        );
+        let way = match style.word(Property::WRITING_MODE) {
+            Word::HORIZONTAL_TB => 0,
+            way => u64::from(way.0) << 32 | u64::from(style.word(Property::TEXT_ORIENTATION).0),
+        };
+        let near = (style.address(Property::FONT_FAMILY), way);
         if let Some((_, set)) = self.near.borrow().get(&near) {
             return set.clone();
         }
@@ -359,6 +363,8 @@ impl Book {
             alternates: style.get(Property::FONT_VARIANT_ALTERNATES).clone(),
             used: RefCell::default(),
             found: RefCell::default(),
+            kerns: RefCell::default(),
+            sizes: Cell::default(),
             first: RefCell::default(),
             has_wishes: self.has_wishes.clone(),
         }
@@ -415,6 +421,18 @@ impl FontSet {
 
     /// Returns the sizes units such as `ex` stand for.
     pub fn sizes(&self) -> FontSizes {
+        if let Some(known) = self.sizes.get() {
+            return known;
+        }
+        let sizes = self.measure();
+        if self.first.borrow().is_some() {
+            self.sizes.set(Some(sizes));
+        }
+        sizes
+    }
+
+    /// Works out the sizes units such as `ex` stand for.
+    fn measure(&self) -> FontSizes {
         let first = self.first();
         let scale = first.scale();
         let width = |used: &Used, c: char| {

@@ -1311,34 +1311,7 @@ impl Engine<'_> {
         if lead.is_whitespace() {
             return;
         }
-        let language: Rc<str> = "".into();
-        let shape = |text: &str| {
-            let wanted = Wanted {
-                text,
-                set: &set,
-                language: &language,
-                direction: Direction::Right,
-                spacing: Spacing::default(),
-            };
-            let shape = || set.shape(text, "", Direction::Right, Spacing::default());
-            let run = self
-                .book
-                .runs
-                .find(wanted, || Run::new(shape(), &set.first()));
-            (
-                run.shaped.width,
-                run.shaped
-                    .pieces
-                    .iter()
-                    .map(|piece| piece.glyphs.len())
-                    .sum::<usize>(),
-            )
-        };
-        let pair = shape(&String::from_iter([tail, lead]));
-        if pair.1 != 2 {
-            return;
-        }
-        let kern = pair.0 - shape(&tail.to_string()).0 - shape(&lead.to_string()).0;
+        let kern = set.kern((tail, lead));
         if kern == 0.0 {
             return;
         }
