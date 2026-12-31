@@ -925,8 +925,13 @@ impl<'a> Painter<'a> {
                     Some(self.image(spot, image)?.denser(resolution))
                 }
                 "image" => {
-                    let color = function.items.first()?;
-                    let color = color::resolve(color, &self.around(style))?;
+                    let first = function.items.first()?;
+                    if let Value::Url(address) = first
+                        && let Some(image) = self.pixels(&address.full, style)
+                    {
+                        return Some(image);
+                    }
+                    let color = color::resolve(function.items.last()?, &self.around(style))?;
                     Some(Image::Plain(color.to_rgba().0))
                 }
                 "cross-fade" | "-webkit-cross-fade" => {
