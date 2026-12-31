@@ -201,7 +201,8 @@ pub(crate) fn transform(style: &Style, bounds: Option<&Rect>, view: (f64, f64)) 
     let is_stroked = matches!(
         style.word(Property::TRANSFORM_BOX),
         Word::STROKE_BOX | Word::BORDER_BOX
-    ) && !style.get(Property::STROKE).is(Word::NONE);
+    ) && !style.get(Property::STROKE).is(Word::NONE)
+        && style.word(Property::VECTOR_EFFECT) != Word::NON_SCALING_STROKE;
     let pen = if is_stroked {
         style.px(Property::STROKE_WIDTH).max(0.0) as f32
     } else {
@@ -227,6 +228,14 @@ pub(crate) fn transform(style: &Style, bounds: Option<&Rect>, view: (f64, f64)) 
         dy,
     };
     shift(x, y).after(&own).after(&shift(-x, -y))
+}
+
+/// Returns how wide the stroke of an element is, which may be written as a
+/// number without a unit.
+fn stroke_width(style: &Style) -> f32 {
+    let value = style.get(Property::STROKE_WIDTH);
+    let width = value.number().or_else(|| value.resolve(0.0));
+    width.unwrap_or(1.0).max(0.0) as f32
 }
 
 /// Returns the map from the box an element names to the room it has, and the
@@ -556,7 +565,7 @@ impl Painter<'_> {
             if let Some(own) = &own_bounds
                 && !has_filter
             {
-                let pen = style.px(Property::STROKE_WIDTH) as f32 * 4.0 + 2.0;
+                let pen = stroke_width(&style) * 4.0 + 2.0;
                 let own = own.grown(pen).mapped(&matrix);
                 if !matches!(name, "g" | "use" | "svg" | "text" | "a") {
                     area = area.shared(&Area::around(&own));
@@ -641,7 +650,7 @@ impl Painter<'_> {
             Some(Word::VIEW_BOX) => Rect::new(0.0, 0.0, scope.view.0 as f32, scope.view.1 as f32),
             Some(Word::FILL_BOX | Word::CONTENT_BOX | Word::PADDING_BOX) => fill,
             _ if style.get(Property::STROKE).is(Word::NONE) => fill,
-            _ => fill.grown(style.px(Property::STROKE_WIDTH) as f32 / 2.0),
+            _ => fill.grown(stroke_width(style) / 2.0),
         };
         match function {
             Some(function) => {
@@ -680,7 +689,7 @@ impl Painter<'_> {
         let base = base.after(&transform(&target_style, Some(&own), view));
         let scope = Scope {
             around: None,
-            view: if is_relative { (1.0, 1.0) } else { view },
+            view,
             depth: depth + 1,
         };
         let mut cut = Cut::default();

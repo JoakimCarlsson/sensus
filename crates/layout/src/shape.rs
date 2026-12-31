@@ -75,12 +75,17 @@ pub fn place(items: &[Value], size: (f64, f64)) -> (f64, f64) {
     (x.unwrap_or(size.0 / 2.0), y.unwrap_or(size.1 / 2.0))
 }
 
-/// Returns the radius of a circle or ellipse along one direction. `sides` are
-/// the distances to both sides.
+/// Returns the radius of an ellipse along one direction. `sides` are the
+/// distances to both sides. A radius to a corner is that to the side of the
+/// same nearness, grown so the ellipse goes through the corner.
 fn radius(value: Option<&Value>, sides: (f64, f64), whole: f64) -> f64 {
+    let nearest = sides.0.abs().min(sides.1.abs());
+    let farthest = sides.0.abs().max(sides.1.abs());
     match value {
-        Some(Value::Word(Word::FARTHEST_SIDE)) => sides.0.abs().max(sides.1.abs()),
-        Some(Value::Word(_)) | None => sides.0.abs().min(sides.1.abs()),
+        Some(Value::Word(Word::FARTHEST_SIDE)) => farthest,
+        Some(Value::Word(Word::CLOSEST_CORNER)) => nearest * std::f64::consts::SQRT_2,
+        Some(Value::Word(Word::FARTHEST_CORNER)) => farthest * std::f64::consts::SQRT_2,
+        Some(Value::Word(_)) | None => nearest,
         Some(other) => other.resolve(whole).unwrap_or(0.0),
     }
 }
