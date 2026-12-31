@@ -202,6 +202,9 @@ pub struct Request {
     /// What was behind a `blob:` address when the request was made, which it
     /// keeps after the address is revoked.
     pub blob: Option<crate::files::Blob>,
+    /// Its origin before redirects between other origins hid it, which is
+    /// still the one that the policy of a resource is held against.
+    pub untainted_origin: Option<String>,
 }
 
 /// The numbers of the place and of the window or worker that ask for something.
@@ -257,6 +260,7 @@ impl Request {
             is_blocking: false,
             is_module: false,
             blob: None,
+            untainted_origin: None,
         }
     }
 
@@ -950,7 +954,8 @@ impl Waiting {
             return Err("a redirect with a password");
         }
         if is_leaving && is_cross && self.tainting != Tainting::Basic {
-            request.origin = "null".to_owned();
+            let before = std::mem::replace(&mut request.origin, "null".to_owned());
+            request.untainted_origin.get_or_insert(before);
         }
         let turns = match response.status {
             303 => !["GET", "HEAD"].contains(&&*request.method),
