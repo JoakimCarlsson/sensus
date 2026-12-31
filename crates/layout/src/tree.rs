@@ -1727,11 +1727,14 @@ impl Builder<'_> {
                 || has(&style, Property::TRANSFORM_STYLE, Word::FLAT)
                 || [
                     "transform",
+                    "-webkit-transform",
                     "translate",
                     "rotate",
                     "scale",
                     "perspective",
-                    "filter",
+                    "-webkit-perspective",
+                    "transform-style",
+                    "offset-path",
                     "contain",
                 ]
                 .into_iter()
@@ -1817,13 +1820,17 @@ impl Builder<'_> {
         let stacks = [
             "opacity",
             "transform",
+            "-webkit-transform",
             "translate",
             "rotate",
             "scale",
             "perspective",
+            "-webkit-perspective",
+            "transform-style",
+            "offset-path",
+            "view-transition-name",
             "filter",
             "backdrop-filter",
-            "z-index",
             "position",
             "clip-path",
             "mask",
@@ -1833,13 +1840,15 @@ impl Builder<'_> {
             "contain",
         ];
         let is_named = has(&style, Property::VIEW_TRANSITION_NAME, Word::NONE);
+        let takes_index = is_positioned || own.flags & flag::ITEM != 0;
         if is_named
             || stacks.into_iter().any(will)
+            || takes_index && will("z-index")
             || node.is_some_and(|node| self.page.is_stacking(node, &style))
         {
             flags |= flag::WILL_STACK;
         }
-        if has_filter && !is_root {
+        if (has_filter || will("filter") || will("backdrop-filter")) && !is_root {
             flags |= flag::HOLDS_FIXED;
         }
         if flags & (flag::FLOATS | flag::OUT | flag::ITEM) != 0
