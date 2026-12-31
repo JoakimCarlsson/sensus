@@ -2376,6 +2376,7 @@ impl Web {
         own.blockers.set(1);
         self.queue_task(vec![document.erase()], |web, held| {
             let document: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
+            web.seek_fonts(document);
             let own = document::info(document).expect("the document has data");
             own.blockers.set(own.blockers.get() - 1);
             if own.blockers.get() > 0 {

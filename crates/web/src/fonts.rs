@@ -1141,6 +1141,23 @@ impl Web {
         });
     }
 
+    /// Asks for the fonts that the text of a document needs before the document
+    /// is complete, which keeps it from being complete until they are there. A
+    /// document whose rules describe no fonts is not laid out for it.
+    pub fn seek_fonts(&self, document: NodeRef) {
+        let Some(global) = self.global_for(document) else {
+            return;
+        };
+        if self.is_unseen.get() {
+            return;
+        }
+        self.sync_fonts(global);
+        let holder = self.known_font_set(global);
+        if holder.is_some_and(|holder| has_unloaded(set(&holder))) {
+            let _ = self.view_of(document);
+        }
+    }
+
     /// Looks whether all fonts of a document are there now that it is further.
     pub fn check_fonts(&self, document: NodeRef) {
         if let Some(global) = self.global_for(document)
