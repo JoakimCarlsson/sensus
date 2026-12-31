@@ -699,8 +699,8 @@ impl Rules<'_> {
             return match name {
                 "property" => property_statement(prelude)
                     .map(|(name, list)| make(RuleKind::Property(name, list), Vec::new())),
-                "import" => self.import(prelude),
-                "namespace" => self.namespace(prelude),
+                "import" if self.depth == 0 && !is_nested => self.import(prelude),
+                "namespace" if self.depth == 0 && !is_nested => self.namespace(prelude),
                 "layer" => {
                     let names = prelude
                         .split(',')
