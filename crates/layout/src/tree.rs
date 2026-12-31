@@ -1047,6 +1047,7 @@ impl Builder<'_> {
         if parent == BoxId::VIEW {
             style = self.runs_as_view(style);
         }
+        style = crate::motion_url::resolved(node, style);
         let display = read_display(style.get(Property::DISPLAY));
         if display.outer == Outer::Nothing {
             return;

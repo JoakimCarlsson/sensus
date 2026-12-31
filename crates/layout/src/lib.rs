@@ -27,6 +27,7 @@ pub mod inline;
 mod line;
 pub use line::is_marked_under;
 pub mod motion;
+mod motion_url;
 mod paging;
 mod punctuation;
 mod runs;
