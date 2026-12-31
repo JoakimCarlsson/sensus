@@ -99,6 +99,9 @@ partial interface HTMLMediaElement {
 partial interface MediaStreamTrack {
   attribute DOMString contentHint;
 };
+partial interface FontFace {
+  attribute CSSOMString stretch;
+};
 dictionary MediaStreamTrackGeneratorInit {
   required DOMString kind;
   MediaStreamTrack signalTarget;
