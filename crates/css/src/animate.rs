@@ -32,8 +32,11 @@ impl Way {
         }
     }
 
-    /// Mixes two numbers.
+    /// Mixes two numbers. What is between equal ones is exactly the same.
     pub(crate) fn mix(self, one: f64, other: f64) -> f64 {
+        if one == other && matches!(self, Way::Between(_)) {
+            return one;
+        }
         let (first, second) = self.weights();
         one * first + other * second
     }

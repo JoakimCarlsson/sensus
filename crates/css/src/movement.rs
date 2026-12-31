@@ -495,7 +495,7 @@ impl Deep {
     }
 }
 
-/// Mixes two maps, if that is possible.
+/// Mixes two maps, if that is possible. What is between equal ones is exact.
 pub fn mix_maps(one: &Matrix, other: &Matrix, way: Way) -> Option<Matrix> {
     if one.is_flat() && other.is_flat() {
         let is_singular = |map: &Matrix| {
@@ -505,7 +505,13 @@ pub fn mix_maps(one: &Matrix, other: &Matrix, way: Way) -> Option<Matrix> {
         if is_singular(one) || is_singular(other) {
             return None;
         }
+        if one == other && matches!(way, Way::Between(_)) {
+            return Some(*one);
+        }
         return Some(mix_flat(one, other, way));
+    }
+    if one == other && matches!(way, Way::Between(_)) {
+        return Some(*one);
     }
     let (own, to) = (Deep::new(one)?, Deep::new(other)?);
     let spin = match way {
