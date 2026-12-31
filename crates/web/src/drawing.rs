@@ -173,6 +173,9 @@ struct Layer {
     depth: usize,
     /// The pixels under it.
     below: Arc<Surface>,
+    /// Whether it was begun with a map that cannot be undone, so that nothing
+    /// of it is ever seen.
+    is_void: bool,
 }
 
 /// The data of a context.
@@ -282,14 +285,20 @@ impl Context {
     /// layer is ended.
     fn begin_layer(&self) {
         let state = self.state.borrow().clone();
+        let is_void = paint::invert(&flat(state.matrix)).is_none();
         self.saved.borrow_mut().push(state);
         let below = self.canvas.change(|surface| {
             let empty = Surface::new(surface.width, surface.height);
             std::mem::replace(surface, empty)
         });
+        let below = Arc::new(below);
+        if !self.has_layers() {
+            self.canvas.cover(Some(below.clone()));
+        }
         self.layers.borrow_mut().push(Layer {
             depth: self.saved.borrow().len(),
-            below: Arc::new(below),
+            below,
+            is_void,
         });
         self.canvas.is_opaque.set(false);
         let usual = State::default();
@@ -318,16 +327,20 @@ impl Context {
             let message = "There is no layer to end.";
             return Err(web.fail_dom("InvalidStateError", message));
         };
+        if !self.has_layers() {
+            self.canvas.cover(None);
+            self.canvas.is_opaque.set(!self.settings.has_alpha);
+        }
         let below = Arc::unwrap_or_clone(layer.below);
         let made = self
             .canvas
             .change(|surface| std::mem::replace(surface, below));
-        if !self.has_layers() {
-            self.canvas.is_opaque.set(!self.settings.has_alpha);
-        }
         let before = self.saved.borrow_mut().pop();
         if let Some(state) = before {
             *self.state.borrow_mut() = state;
+        }
+        if layer.is_void {
+            return Ok(());
         }
         let (width, height) = (made.width, made.height);
         let source = Source::Tile(Tile {
