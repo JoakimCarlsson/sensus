@@ -446,7 +446,7 @@ impl Context {
                 paint::apply_filter(&mut layer, &filters);
                 (layer, -margin as i32)
             };
-            let shadow = has_shadow.then(|| {
+            let shadow = (has_shadow && state.blend.0 != Blend::Copy).then(|| {
                 let deviation = (state.shadow_blur / 2.0) as f32;
                 let margin = spread + deviation * 3.0;
                 let (own, at) = layer(margin, x as f32, y as f32);
@@ -458,9 +458,7 @@ impl Context {
             if let Some((shadow, at)) = &shadow {
                 surface.draw(shadow, *at, *at, 1.0, state.blend.0, &clip);
             }
-            if !(has_shadow && state.blend.0 == Blend::Copy) {
-                surface.draw(&Arc::new(own), at, at, 1.0, state.blend.0, &clip);
-            }
+            surface.draw(&Arc::new(own), at, at, 1.0, state.blend.0, &clip);
             if self.canvas.is_opaque.get() {
                 surface.pixels.iter_mut().for_each(|pixel| pixel[3] = 255);
             }
