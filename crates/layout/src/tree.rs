@@ -1,6 +1,6 @@
 //! The boxes elements make.
 
-use crate::counters::{CounterStyles, Counters};
+use crate::counters::{CounterStyles, Counters, Tally, pairs};
 use crate::fonts::Book;
 use css::cascade::{PseudoKey, as_block};
 use css::media::Device;
@@ -321,6 +321,8 @@ pub mod flag {
     pub const RUBY_COLUMN: u32 = 1 << 25;
     /// It is shown in front of the whole page.
     pub const TOP: u32 = 1 << 26;
+    /// It runs into the block that follows it.
+    pub const RUN_IN: u32 = 1 << 27;
 }
 
 /// A box.
@@ -501,6 +503,8 @@ struct Display {
     inner: Word,
     /// Whether it has a marker.
     is_item: bool,
+    /// Whether it runs into the block that follows it.
+    is_run_in: bool,
 }
 
 /// How an element goes with what is around it.
@@ -524,6 +528,7 @@ fn read_display(value: &Value) -> Display {
         outer: Outer::Block,
         inner: Word::FLOW,
         is_item: false,
+        is_run_in: false,
     };
     let mut has_outer = false;
     for word in value.items().iter().filter_map(Value::word) {
@@ -537,6 +542,10 @@ fn read_display(value: &Value) -> Display {
             Word::INLINE_GRID => (Outer::Inline, Word::GRID),
             Word::INLINE_GRID_LANES => (Outer::Inline, Word::GRID_LANES),
             Word::INLINE_TABLE => (Outer::Inline, Word::TABLE),
+            Word::RUN_IN => {
+                display.is_run_in = true;
+                continue;
+            }
             Word::LIST_ITEM => {
                 display.is_item = true;
                 continue;
@@ -633,6 +642,8 @@ struct Builder<'p> {
     firsts: Vec<BoxId>,
     /// How many boxes around the current one have content that is not seen.
     skipped: u32,
+    /// The style texts take from an element without a box of its own.
+    inherited: Option<Rc<Style>>,
 }
 
 /// Builds the boxes of a page.
@@ -674,6 +685,7 @@ pub fn build(page: &dyn Page, root: Option<NodeRef>) -> Tree {
         passes,
         firsts: Vec::new(),
         skipped: 0,
+        inherited: None,
     };
     builder.tree.boxes.push(LayoutBox {
         kind: Kind::Block,
@@ -759,12 +771,19 @@ impl Builder<'_> {
         style
     }
 
+    /// Returns the style of a text in a box: that of the box, unless an
+    /// element without a box of its own is between them.
+    fn text_style(&self, parent: BoxId) -> Rc<Style> {
+        let inherited = self.inherited.clone();
+        inherited.unwrap_or_else(|| self.tree[parent].style.clone())
+    }
+
     /// Adds a text of the browser.
     fn add_text(&mut self, parent: BoxId, text: &str) {
         if text.is_empty() {
             return;
         }
-        let style = self.tree[parent].style.clone();
+        let style = self.text_style(parent);
         self.add(
             parent,
             Kind::Text(Source::Own(text.into())),
@@ -776,12 +795,16 @@ impl Builder<'_> {
     /// Adds the box of a node.
     fn node(&mut self, parent: BoxId, node: NodeRef) {
         match node.kind() {
-            NodeKind::Element => self.element(parent, node),
+            NodeKind::Element => {
+                let around = self.inherited.take();
+                self.element(parent, node);
+                self.inherited = around;
+            }
             NodeKind::Text | NodeKind::CData => {
                 if node.as_text().is_none_or(|text| text.is_empty()) {
                     return;
                 }
-                let style = self.tree[parent].style.clone();
+                let style = self.text_style(parent);
                 let id = self.add(parent, Kind::Text(Source::Node(node)), style, flag::INLINE);
                 self.tree[id].node = Some(node);
                 self.tree.by_node.insert(node, id);
@@ -811,6 +834,7 @@ impl Builder<'_> {
                 matches!(&content, Content::Control(own) if matches!(**own, Control::Button));
             if is_button || matches!(content, Content::Children) {
                 self.counters.enter();
+                self.inherited = Some(self.plain_style(&style));
                 self.contents(parent, node, &style);
                 self.counters.leave();
             }
@@ -933,44 +957,31 @@ impl Builder<'_> {
     fn count(&mut self, node: NodeRef, style: &Rc<Style>, is_item: bool) {
         let is_touched = is_item
             || !style.shares_group(&Style::initial(), Property::COUNTER_RESET)
-            || !style.shares_group(&Style::initial(), Property::COUNTER_INCREMENT);
+            || !style.shares_group(&Style::initial(), Property::COUNTER_INCREMENT)
+            || !style.shares_group(&Style::initial(), Property::COUNTER_SET);
         if !is_touched {
             return;
         }
-        let number = |local: &str| {
-            let element = node.as_element()?;
-            let value = element.attribute(Atom::new(local))?;
-            let text = value.trim_start();
-            let end = text
-                .char_indices()
-                .find(|(at, c)| !c.is_ascii_digit() && !(*at == 0 && matches!(c, '-' | '+')))
-                .map_or(text.len(), |(at, _)| at);
-            text[..end].parse::<i64>().ok()
-        };
         let mut own_start = None;
-        let mut own_value = None;
+        let own_value = item_value(node);
         if node.is_html(name::ol) {
             let element = node.as_element().expect("it is an element");
             let is_reversed = element.has_attribute(Atom::new("reversed"));
-            own_start = match (number("start"), is_reversed) {
-                (Some(start), false) => Some((start - 1, false)),
-                (Some(start), true) => Some((start + 1, true)),
-                (None, true) => Some((self.items_in(node, Atom::new("list-item")) + 1, true)),
-                (None, false) => None,
+            own_start = match (number_of(node, "start"), is_reversed) {
+                (Some(start), false) => Some((start.saturating_sub(1), false)),
+                (Some(start), true) => Some((start.saturating_add(1), true)),
+                (None, _) => None,
             };
-        } else if node.is_html(name::li) {
-            own_value = number("value");
         }
-        let items = |name: Atom| self.items_in(node, name);
-        let counts = RefCell::new(Vec::new());
-        for item in style.get(Property::COUNTER_RESET).items() {
-            if let Value::Function(function) = item
-                && let Some(Value::Name(name)) = function.items.first()
-            {
-                counts.borrow_mut().push((*name, items(*name)));
-            }
-        }
-        let counts = counts.into_inner();
+        let counts: Vec<(Atom, i64)> = pairs(style.get(Property::COUNTER_RESET), 0)
+            .into_iter()
+            .filter(|reset| {
+                let is_list = reset.0.as_str() == "list-item";
+                let is_given = is_list && own_start.is_some_and(|own| own.1);
+                reset.2 && reset.1.is_none() && !is_given
+            })
+            .map(|reset| (reset.0, self.reversed_start(node, style, reset.0, is_item)))
+            .collect();
         self.counters
             .apply(style, is_item, own_start, own_value, |name| {
                 let known = counts.iter().find(|(known, _)| *known == name);
@@ -978,33 +989,87 @@ impl Builder<'_> {
             });
     }
 
-    /// Returns how much the elements in another one count a counter down.
-    fn items_in(&self, node: NodeRef, name: Atom) -> i64 {
-        let is_list = name.as_str() == "list-item";
-        let mut count = 0;
-        for child in self.page.children(node) {
-            if child.kind() != NodeKind::Element {
-                continue;
-            }
-            let style = self.page.style(child);
-            let display = read_display(style.get(Property::DISPLAY));
-            if display.outer == Outer::Nothing {
-                continue;
-            }
-            count += i64::from(is_list && display.is_item);
-            let resets = style.get(Property::COUNTER_RESET).items().iter();
-            let starts_own = resets
-                .filter_map(|item| match item {
-                    Value::Name(own) => Some(own.as_str()),
-                    Value::Word(own) => Some(own.name()),
-                    _ => None,
-                })
-                .any(|own| own == name.as_str());
-            if !starts_own {
-                count += self.items_in(child, name);
+    /// Reports whether what follows a list inside a list belongs to the list
+    /// around it, as an item of that one does.
+    fn is_of_outer_list(node: NodeRef, sibling: NodeRef) -> bool {
+        let is_list = |own: NodeRef| own.is_html(name::ol) || own.is_html(name::ul);
+        sibling.is_html(name::li) && is_list(node) && node.parent().is_some_and(is_list)
+    }
+
+    /// Returns the first number of a counter of `name` that counts down and
+    /// was given none, from what counts in its scope: the element that starts
+    /// it, what is in that and what follows it, up to an element that starts
+    /// a counter of the same name.
+    fn reversed_start(&self, node: NodeRef, style: &Rc<Style>, name: Atom, is_item: bool) -> i64 {
+        let mut tally = Tally::default();
+        tally.add(style, name, is_item, item_value(node));
+        self.tally_inside(node, name, &mut tally);
+        if let Some(parent) = node.parent() {
+            let siblings = self.page.children(parent);
+            let after = siblings.iter().skip_while(|sibling| **sibling != node);
+            for sibling in after.skip(1) {
+                if name.as_str() == "list-item" && Self::is_of_outer_list(node, *sibling)
+                    || self.starts(*sibling, name)
+                    || !self.tally_node(*sibling, name, &mut tally)
+                {
+                    break;
+                }
             }
         }
-        count
+        tally.total()
+    }
+
+    /// Reports whether an element starts a counter of a name.
+    fn starts(&self, node: NodeRef, name: Atom) -> bool {
+        node.kind() == NodeKind::Element && {
+            let style = self.page.style(node);
+            let resets = pairs(style.get(Property::COUNTER_RESET), 0);
+            resets.iter().any(|reset| reset.0 == name)
+        }
+    }
+
+    /// Counts what a node and what is in it do to a counter. Returns whether
+    /// what follows the node still belongs to the same counter. Items of
+    /// lists go on after a list in a list.
+    fn tally_node(&self, node: NodeRef, name: Atom, tally: &mut Tally) -> bool {
+        if tally.is_over || node.kind() != NodeKind::Element {
+            return !tally.is_over;
+        }
+        let style = self.page.style(node);
+        let display = read_display(style.get(Property::DISPLAY));
+        if display.outer == Outer::Nothing {
+            return true;
+        }
+        if self.starts(node, name) {
+            return name.as_str() == "list-item";
+        }
+        tally.add(&style, name, display.is_item, item_value(node));
+        self.tally_inside(node, name, tally);
+        !tally.is_over
+    }
+
+    /// Counts what the children of an element and its `::before` and
+    /// `::after` do to a counter.
+    fn tally_inside(&self, node: NodeRef, name: Atom, tally: &mut Tally) {
+        self.tally_pseudo(node, PseudoKey::Before, name, tally);
+        for child in self.page.children(node) {
+            if !self.tally_node(child, name, tally) {
+                break;
+            }
+        }
+        self.tally_pseudo(node, PseudoKey::After, name, tally);
+    }
+
+    /// Counts what a pseudo-element that is shown does to a counter.
+    fn tally_pseudo(&self, node: NodeRef, key: PseudoKey, name: Atom, tally: &mut Tally) {
+        let Some(style) = self.page.pseudo(node, key) else {
+            return;
+        };
+        let display = read_display(style.get(Property::DISPLAY));
+        let content = style.get(Property::CONTENT).word();
+        if display.outer != Outer::Nothing && !matches!(content, Some(Word::NONE | Word::NORMAL)) {
+            tally.add(&style, name, display.is_item, None);
+        }
     }
 
     /// Makes the box for a way to be shown.
@@ -1049,6 +1114,9 @@ impl Builder<'_> {
         } else {
             0
         };
+        if display.is_run_in && !is_out && !floats {
+            flags |= flag::RUN_IN;
+        }
         if is_inline || is_out && style.original_display == Word::INLINE {
             flags |= flag::WAS_INLINE;
         }
@@ -1159,7 +1227,11 @@ impl Builder<'_> {
             }
             let is_open =
                 |property: Property| matches!(style.word(property), Word::VISIBLE | Word::CLIP);
-            if node.is_none() || node != self.passes {
+            let is_track = matches!(
+                own.kind,
+                Kind::Rows(_) | Kind::Row | Kind::Column | Kind::ColumnGroup
+            );
+            if !is_track && (node.is_none() || node != self.passes) {
                 if !is_open(Property::OVERFLOW_X) || !is_open(Property::OVERFLOW_Y) {
                     flags |= flag::CLIPS | flag::CONTEXT;
                 }
@@ -1272,7 +1344,10 @@ impl Builder<'_> {
         }
         self.count(node, &style, display.is_item);
         if display.outer == Outer::Contents {
+            let inherited = self.plain_style(&style);
+            let around = self.inherited.replace(inherited);
             self.generated(parent, node, &style, content);
+            self.inherited = around;
             return;
         }
         let id = self.make(parent, &style, display, &Content::Children);
@@ -1281,7 +1356,9 @@ impl Builder<'_> {
         self.tree.by_pseudo.insert((node, key), id);
         self.set_flags(id, None);
         self.counters.enter();
+        let around = self.inherited.take();
         self.generated(id, node, &style, content);
+        self.inherited = around;
         self.counters.leave();
         self.settle(id);
     }
@@ -1745,7 +1822,7 @@ impl Builder<'_> {
                 self.settle_ruby(id);
             }
             Kind::Block | Kind::Cell | Kind::Caption => {
-                self.wrap_table_parts(id, false);
+                self.wrap_table_parts(id, self.tree[id].is(flag::RUN_IN));
                 if read_display(self.tree[id].style.get(Property::DISPLAY)).inner == Word::RUBY {
                     self.settle_ruby(id);
                 }
@@ -1902,11 +1979,88 @@ impl Builder<'_> {
         }
     }
 
+    /// Moves each sequence of run-in boxes among the children of a box to the
+    /// start of the block that follows it. One that holds a block stays a
+    /// block, as do those that no block follows.
+    fn run_in(&mut self, id: BoxId) {
+        let mut at = 0;
+        while at < self.tree[id].children.len() {
+            let Some((runs, target)) = self.run_in_sequence(id, at) else {
+                at += 1;
+                continue;
+            };
+            self.tree[id].children.retain(|child| !runs.contains(child));
+            for run in &runs {
+                let own = &mut self.tree[*run];
+                own.kind = Kind::Inline;
+                own.parent = target;
+                own.flags |= flag::INLINE;
+                own.flags &= !(flag::LINES | flag::RUN_IN);
+                let mut style = (*own.style).clone();
+                style.set(Property::DISPLAY, Word::INLINE.into());
+                own.style = Rc::new(style);
+            }
+            self.put_first(target, runs);
+        }
+    }
+
+    /// Returns the run-in boxes from a child of a box on and the block they run
+    /// into, if there is one. Boxes out of flow and gaps may be between them.
+    fn run_in_sequence(&self, id: BoxId, start: usize) -> Option<(Vec<BoxId>, BoxId)> {
+        let mut runs = Vec::new();
+        for &child in self.tree[id].children.get(start..)? {
+            let own = &self.tree[child];
+            if own.is(flag::RUN_IN) && !self.holds_block(child) {
+                runs.push(child);
+            } else if runs.is_empty() {
+                return None;
+            } else if own.is_in_flow() && !self.is_gap(child) {
+                let is_open = matches!(own.kind, Kind::Block)
+                    && !own.is(flag::INLINE)
+                    && !own.is(flag::CONTEXT)
+                    && !own.is(flag::RUN_IN);
+                return is_open.then_some((runs, child));
+            }
+        }
+        None
+    }
+
+    /// Reports whether a block is among the children of a box or of the inline
+    /// boxes in it.
+    fn holds_block(&self, id: BoxId) -> bool {
+        self.tree[id].children.iter().any(|child| {
+            let own = &self.tree[*child];
+            let is_block = own.is_in_flow() && !own.is_inline_level();
+            is_block && !matches!(own.kind, Kind::Text(_))
+                || matches!(own.kind, Kind::Inline) && self.holds_block(*child)
+        })
+    }
+
+    /// Puts inline boxes before everything else a block holds, into a block of
+    /// lines of their own if it holds blocks.
+    fn put_first(&mut self, id: BoxId, boxes: Vec<BoxId>) {
+        let count = boxes.len();
+        let has_blocks = !self.tree[id].is(flag::LINES) && !self.tree[id].children.is_empty();
+        self.tree[id].children.splice(0..0, boxes);
+        if has_blocks {
+            self.wrap(id, 0..count, Kind::Block, Word::BLOCK, flag::LINES);
+        } else {
+            self.tree[id].flags |= flag::LINES;
+        }
+    }
+
     /// Decides whether a block has lines or blocks, and puts lines between
     /// blocks into blocks of their own.
     fn settle_block(&mut self, id: BoxId) {
         if self.tree[id].is(flag::FIELDSET) {
             self.settle_fieldset(id);
+        }
+        if self.tree[id]
+            .children
+            .iter()
+            .any(|child| self.tree[*child].is(flag::RUN_IN))
+        {
+            self.run_in(id);
         }
         let children = &self.tree[id].children;
         let is_block = |child: &BoxId| {
@@ -2068,11 +2222,19 @@ impl Builder<'_> {
         end
     }
 
-    /// Removes texts without anything to show from a part of a table.
+    /// Removes texts of nothing but white space from a part of a table. Where
+    /// white space is kept, it stays if something that is no part of a table
+    /// is beside it.
     fn drop_gaps(&mut self, id: BoxId) {
         let mut children = std::mem::take(&mut self.tree[id].children);
         let count = children.len();
-        let gaps: Vec<bool> = children.iter().map(|child| self.is_gap(*child)).collect();
+        let gaps: Vec<bool> = children
+            .iter()
+            .map(|child| match &self.tree[*child].kind {
+                Kind::Text(source) => source.read(|text, _| is_blank(text)),
+                _ => false,
+            })
+            .collect();
         let is_part = |at: usize| {
             let own = &self.tree[children[at]];
             !own.is_in_flow() || self.is_table_part(children[at])
@@ -2084,7 +2246,12 @@ impl Builder<'_> {
                 }
                 let before = (0..at).rev().find(|at| !gaps[*at]);
                 let after = (at + 1..count).find(|at| !gaps[*at]);
-                before.is_some_and(|at| !is_part(at)) && after.is_some_and(|at| !is_part(at))
+                let is_other = |at: Option<usize>| at.is_some_and(|at| !is_part(at));
+                if self.is_gap(children[at]) {
+                    is_other(before) && is_other(after)
+                } else {
+                    is_other(before) || is_other(after)
+                }
             })
             .collect();
         let mut at = 0;
@@ -2177,6 +2344,23 @@ impl Builder<'_> {
             Self::settle,
         );
     }
+}
+
+/// Returns the number an attribute of an element starts with, if it does.
+fn number_of(node: NodeRef, local: &str) -> Option<i64> {
+    let element = node.as_element()?;
+    let value = element.attribute(Atom::new(local))?;
+    let text = value.trim_start();
+    let end = text
+        .char_indices()
+        .find(|(at, c)| !c.is_ascii_digit() && !(*at == 0 && matches!(c, '-' | '+')))
+        .map_or(text.len(), |(at, _)| at);
+    text[..end].parse().ok()
+}
+
+/// Returns the number a list item sets its counter to with an attribute.
+fn item_value(node: NodeRef) -> Option<i64> {
+    number_of(node, "value").filter(|_| node.is_html(name::li))
 }
 
 /// Returns the quotes of a language: the outer and the inner pair.

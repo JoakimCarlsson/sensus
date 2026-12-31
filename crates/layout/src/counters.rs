@@ -377,9 +377,9 @@ fn ethiopic(number: i64) -> String {
 /// the Ethiopic ones.
 fn special(name: Atom) -> Option<CounterStyle> {
     let chinese = match name.as_str() {
-        "simp-chinese-informal" => Some((false, false)),
+        "simp-chinese" | "simp-chinese-informal" => Some((false, false)),
         "simp-chinese-formal" => Some((true, false)),
-        "trad-chinese-informal" | "cjk-ideographic" => Some((false, true)),
+        "trad-chinese" | "trad-chinese-informal" | "cjk-ideographic" => Some((false, true)),
         "trad-chinese-formal" => Some((true, true)),
         _ => None,
     };
@@ -597,9 +597,71 @@ pub struct Counters {
     depth: u32,
 }
 
+/// What the elements in the scope of a counter that counts down do to it,
+/// from which its first number follows.
+#[derive(Default)]
+pub(crate) struct Tally {
+    /// What they take from it together.
+    pub sum: i64,
+    /// The last amount they took that was not zero.
+    pub last: i64,
+    /// Whether one of them sets it, after which nothing counts.
+    pub is_over: bool,
+}
+
+impl Tally {
+    /// Counts an element with this style. `own_value` is the number its own
+    /// attribute sets a counter of items to.
+    pub fn add(
+        &mut self,
+        style: &css::style::Style,
+        name: Atom,
+        is_item: bool,
+        own_value: Option<i64>,
+    ) {
+        use css::Property;
+        if self.is_over {
+            return;
+        }
+        let is_list = name.as_str() == "list-item";
+        let amount = |property: Property, usual: i64| {
+            let value = style.get(property);
+            let found = pairs(value, usual)
+                .into_iter()
+                .filter(|pair| pair.0 == name);
+            found.fold(None, |sum: Option<i64>, pair| {
+                Some(sum.unwrap_or(0).saturating_add(pair.1.unwrap_or(pair.3)))
+            })
+        };
+        let own_value = own_value.filter(|_| is_list);
+        let set = own_value.or_else(|| amount(Property::COUNTER_SET, 0));
+        let usual = (is_item && is_list).then_some(-1);
+        let taken = amount(Property::COUNTER_INCREMENT, 1)
+            .or(usual)
+            .unwrap_or(0)
+            .saturating_neg();
+        self.sum = self.sum.saturating_add(taken);
+        if let Some(set) = set {
+            let last = if taken == 0 { self.last } else { 0 };
+            self.sum = self.sum.saturating_add(set).saturating_add(last);
+            self.is_over = true;
+        } else if taken != 0 {
+            self.last = taken;
+        }
+    }
+
+    /// Returns the first number of the counter: what was taken and, unless
+    /// an element set it, the last amount once more. The element that sets it
+    /// has seen to that itself.
+    pub fn total(&self) -> i64 {
+        let once_more = if self.is_over { 0 } else { self.last };
+        self.sum.saturating_add(once_more)
+    }
+}
+
 /// Returns the names and numbers of a value such as `a 1 b`, each with whether
 /// it is reversed and whether a number was given.
-fn pairs(value: &Value, usual: i64) -> Vec<(Atom, Option<i64>, bool, i64)> {
+pub(crate) fn pairs(value: &Value, usual: i64) -> Vec<(Atom, Option<i64>, bool, i64)> {
     let mut found: Vec<(Atom, Option<i64>, bool, i64)> = Vec::new();
     for item in value.items() {
         match item {
@@ -677,7 +739,8 @@ impl Counters {
         let reset = style.get(Property::COUNTER_RESET);
         if !reset.is(Word::NONE) {
             for (name, number, is_reversed, usual) in pairs(reset, 0) {
-                let own = own_start.filter(|_| name == list_item && number.is_none());
+                let own = own_start
+                    .filter(|own| name == list_item && number.is_none() && own.1 == is_reversed);
                 match own {
                     Some((number, is_reversed)) => self.start(name, number, is_reversed),
                     None if is_reversed && number.is_none() => {

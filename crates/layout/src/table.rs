@@ -87,6 +87,9 @@ struct Column {
     percent: f64,
     /// Whether a width is given.
     is_fixed: bool,
+    /// The borders and padding that are added to a share in a table whose
+    /// cells do not decide about its columns.
+    edges: Len,
 }
 
 /// Reads how many rows or columns something takes.
@@ -579,6 +582,7 @@ impl Engine<'_> {
             max: max.max(min),
             percent,
             is_fixed: asked.is_some(),
+            edges: Len::ZERO,
         }
     }
 
@@ -725,6 +729,9 @@ impl Engine<'_> {
             let asked = asked.map(|own| (own - Len(gap.0 * (count - 1))).or_zero());
             for column in own {
                 column.percent = percent / f64::from(count);
+                if percent > 0.0 {
+                    column.edges = Len(frame.inline().0 / count);
+                }
                 if let Some(asked) = asked {
                     let part = Len(asked.0 / count);
                     (column.min, column.max, column.is_fixed) = (part, part, true);
@@ -1316,7 +1323,7 @@ fn spread_fixed(columns: &[Column], room: Len) -> Vec<Len> {
             if column.is_fixed {
                 column.max
             } else {
-                room.times(column.percent / 100.0)
+                room.times(column.percent / 100.0) + column.edges
             }
         })
         .collect();

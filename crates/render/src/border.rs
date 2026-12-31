@@ -10,7 +10,7 @@ use layout::fragment::{Extra, Fragment, Lattice, Stroke as Line};
 use layout::geometry::Len;
 use layout::shape::border_box;
 use layout::shape::four;
-use layout::tree::flag;
+use layout::tree::{Kind, flag};
 use paint::{Blend, Cap, Matrix, Outline, Paint, Point, Projection, Rect, Rule, Segment, Source};
 use paint::{Stroke, Tile};
 
@@ -420,7 +420,9 @@ impl<'a> Painter<'a> {
         }
         let look = style.word(Property::OUTLINE_STYLE);
         let width = style.px(Property::OUTLINE_WIDTH) as f32;
-        if look == Word::NONE || width <= 0.0 || self.view.tree[fragment.id].is(flag::ANONYMOUS) {
+        let kind = &self.view.tree[fragment.id];
+        let is_column = matches!(kind.kind, Kind::Column | Kind::ColumnGroup);
+        if look == Word::NONE || width <= 0.0 || kind.is(flag::ANONYMOUS) || is_column {
             return;
         }
         let Some(matrix) = self.matrix(spot) else {

@@ -11,7 +11,7 @@ use dom::NodeRef;
 use layout::Corners;
 use layout::fragment::{Extra, Shape};
 use layout::shape::{self, border_box};
-use layout::tree::{Natural, flag};
+use layout::tree::{Kind, Natural, flag};
 use paint::{Area, Blend, Filter, Matrix, Outline, Paint, Projection, Rect, Rule, Smoothing};
 use paint::{Source, Surface, Tile};
 use std::rc::Rc;
@@ -135,6 +135,8 @@ struct Layer<'v> {
     clip: Word,
     /// Whether it stays where it is in the window.
     is_fixed: bool,
+    /// Whether it scrolls with the content of the box.
+    is_local: bool,
     /// How it is put onto what is below it.
     mix: Word,
 }
@@ -183,6 +185,7 @@ fn backgrounds(style: &Style) -> Vec<Layer<'_>> {
                 origin: nth_word(style, Property::BACKGROUND_ORIGIN, at),
                 clip: nth_word(style, Property::BACKGROUND_CLIP, at),
                 is_fixed: nth_word(style, Property::BACKGROUND_ATTACHMENT, at) == Word::FIXED,
+                is_local: nth_word(style, Property::BACKGROUND_ATTACHMENT, at) == Word::LOCAL,
                 mix: nth_word(style, Property::BACKGROUND_BLEND_MODE, at),
             })
         })
@@ -204,6 +207,7 @@ fn masks(style: &Style) -> Vec<Layer<'_>> {
                 origin: nth_word(style, Property::MASK_ORIGIN, at),
                 clip: nth_word(style, Property::MASK_CLIP, at),
                 is_fixed: false,
+                is_local: false,
                 mix: nth_word(style, Property::MASK_COMPOSITE, at),
             })
         })
@@ -418,7 +422,17 @@ impl<'a> Painter<'a> {
         boxes.corners = Default::default();
         let area = self.clip_area();
         let all = Rect::new(0.0, 0.0, area.right as f32, area.bottom as f32).mapped(&back);
-        self.background(spot, &boxes, &matrix, Some(all.grown(1.0)));
+        let value = root.map(|root| self.style(root).get(Property::CLIP_PATH));
+        let cut = root
+            .zip(value.filter(|value| !value.is(Word::NONE)))
+            .and_then(|(root, value)| self.clip_outline(root, value));
+        let all = Some(all.grown(1.0));
+        match cut {
+            Some(cut) => self.within_cut(&cut, &matrix, |painter| {
+                painter.background(spot, &boxes, &matrix, all);
+            }),
+            None => self.background(spot, &boxes, &matrix, all),
+        }
     }
 
     /// Paints the shadows, background and borders of a box.
@@ -449,7 +463,12 @@ impl<'a> Painter<'a> {
         }
         let is_page = own.is(flag::ROOT | flag::BODY) && self.page_spot() == Some(spot);
         if !is_page && has_background(style) {
-            self.background(spot, &boxes, &matrix, None);
+            match self.part_cells(spot, &matrix) {
+                Some(cells) => self.within(&cells, &matrix, Rule::NonZero, |painter| {
+                    painter.background(spot, &boxes, &matrix, None);
+                }),
+                None => self.background(spot, &boxes, &matrix, None),
+            }
         }
         for shadow in shadows(value).rev().filter(|shadow| shadow.is_inset) {
             self.inner_shadow(&shadow, &boxes, &matrix, style);
@@ -472,6 +491,63 @@ impl<'a> Painter<'a> {
                 painter.gap_rules(style, gaps, fragment, &scrolled);
             });
         }
+    }
+
+    /// Returns where the background of a row, a column or a group of them is
+    /// seen: inside of its cells and not between them. Returns nothing for
+    /// other boxes. The outline is relative to the box.
+    fn part_cells(&self, spot: u32, matrix: &Matrix) -> Option<Outline> {
+        let is_part = |number: u32| {
+            let kind = &self.view.tree[self.spot(number).fragment.id].kind;
+            matches!(
+                kind,
+                Kind::Row | Kind::Rows(_) | Kind::Column | Kind::ColumnGroup
+            )
+        };
+        if !is_part(spot) {
+            return None;
+        }
+        let mut table = spot;
+        while table != 0 && is_part(table) {
+            table = self.spot(table).parent;
+        }
+        let place = |mut number: u32| {
+            let (mut x, mut y) = (0.0, 0.0);
+            while number != table && number != 0 {
+                let own = self.spot(number);
+                x += own.at.x.to_f32();
+                y += own.at.y.to_f32();
+                number = own.parent;
+            }
+            (x, y)
+        };
+        let (left, top) = place(spot);
+        let width = self.spot(spot).fragment.size.width.to_f32();
+        let kind = &self.view.tree[self.spot(spot).fragment.id].kind;
+        let is_column = matches!(kind, Kind::Column | Kind::ColumnGroup);
+        let mut outline = Outline::default();
+        let mut number = table + 1;
+        while number < self.spot(table).end {
+            let cell = self.spot(number);
+            if !matches!(self.view.tree[cell.fragment.id].kind, Kind::Cell) {
+                number += 1;
+                continue;
+            }
+            let (x, y) = place(number);
+            let size = cell.fragment.size;
+            let middle = x + size.width.to_f32() / 2.0;
+            let is_within = if is_column {
+                middle >= left && middle < left + width
+            } else {
+                number > spot && number < self.spot(spot).end
+            };
+            if is_within {
+                let rect = Rect::new(x - left, y - top, size.width.to_f32(), size.height.to_f32());
+                paint::add_rect(&mut outline, &self.snap(&rect, matrix));
+            }
+            number = cell.end;
+        }
+        Some(outline)
     }
 
     /// Paints a shape that is blurred.
@@ -579,7 +655,13 @@ impl<'a> Painter<'a> {
         if self.omits_backgrounds && style.word(Property::PRINT_COLOR_ADJUST) != Word::EXACT {
             return;
         }
-        let layers = backgrounds(style);
+        let mut layers = backgrounds(style);
+        if self.view.is_clipping(spot) && self.view.is_scroller(spot) {
+            let seen = layers.iter_mut().filter(|layer| layer.is_local);
+            for layer in seen.filter(|layer| layer.clip == Word::BORDER_BOX) {
+                layer.clip = Word::PADDING_BOX;
+            }
+        }
         let clip = layers.last().map_or(Word::BORDER_BOX, |layer| layer.clip);
         let color = style.rgba(Property::BACKGROUND_COLOR).0;
         let is_mixed = layers.iter().any(|layer| layer.mix != Word::NORMAL);
@@ -813,6 +895,24 @@ impl<'a> Painter<'a> {
 
     /// Paints a picture as often as is asked for.
     #[allow(clippy::too_many_arguments)]
+    /// Returns the area a layer that scrolls with the content of a box is placed
+    /// in: `area` grown by what the box can be scrolled by, past `port`, and
+    /// moved by how far it is scrolled.
+    fn scrolled_area(&self, spot: u32, area: Rect, port: &Rect) -> Rect {
+        let fragment = &self.spot(spot).fragment;
+        let inner = fragment.padding_box();
+        let all = inner.joined(&fragment.spill);
+        let wider = all.size.width.to_f32() - port.width;
+        let taller = all.size.height.to_f32() - port.height;
+        let (x, y) = self.view.scroll(self.stage, spot);
+        Rect::new(
+            area.x - x as f32,
+            area.y - y as f32,
+            area.width + wider.max(0.0),
+            area.height + taller.max(0.0),
+        )
+    }
+
     fn tiles(
         &mut self,
         spot: u32,
@@ -832,6 +932,9 @@ impl<'a> Painter<'a> {
                 self.view.size.width.to_f32(),
                 self.view.size.height.to_f32(),
             );
+        }
+        if layer.is_local && self.view.is_scroller(spot) {
+            area = self.scrolled_area(spot, area, &boxes.padding);
         }
         let room = (f64::from(area.width), f64::from(area.height));
         let natural = image.natural();

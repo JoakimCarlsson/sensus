@@ -958,11 +958,18 @@ impl Engine<'_> {
         }
         let clear = style.word(Property::CLEAR);
         if clear != Word::NONE {
-            self.clear(clear, margins.start, axes, flow);
+            let mut collapsed = Strut::default();
+            self.start_margins(child, axes, space.base, &mut collapsed);
+            self.clear(clear, collapsed, axes, flow);
         }
         let is_apart = own.is(flag::CONTEXT) || !matches!(own.kind, Kind::Block);
         if is_apart {
-            flow.add_margin(margins.start);
+            let is_adjoining = flow.adjoining[0] || flow.adjoining[1];
+            if is_adjoining && !self.fits_beside(child, &space, room, flow) {
+                flow.commit();
+            } else {
+                flow.add_margin(margins.start);
+            }
             flow.commit();
             self.fill_apart(id, child, &space, room, flow, filling);
             flow.add_margin(margins.end);
@@ -1012,8 +1019,46 @@ impl Engine<'_> {
         }
     }
 
-    /// Moves down below boxes that float.
-    fn clear(&self, clear: Word, margin: Len, axes: Axes, flow: &mut Flow) {
+    /// Adds to `strut` the margins that collapse with the one at the start of
+    /// a box: its own, those of the first blocks in it and those of the empty
+    /// ones before them. A block that clears a float beside it gets clearance
+    /// of its own, so its margins stay apart. Returns whether the margins go
+    /// through the box, which the caller adds its end margin for.
+    fn start_margins(&self, id: BoxId, axes: Axes, base: Option<Len>, strut: &mut Strut) -> bool {
+        strut.add(self.plain_margins(id, axes, base).start);
+        let own = &self.tree[id];
+        let frame = self.frame(id, base);
+        if !matches!(own.kind, Kind::Block)
+            || own.is(flag::CONTEXT)
+            || own.is(flag::LINES)
+            || frame.start() != Len::ZERO
+        {
+            return false;
+        }
+        let mut has_float = false;
+        for &child in &own.children {
+            let inner = &self.tree[child];
+            if inner.is(flag::FLOATS) {
+                has_float = true;
+                continue;
+            }
+            if inner.is(flag::OUT) {
+                continue;
+            }
+            if has_float && inner.style.word(Property::CLEAR) != Word::NONE {
+                return false;
+            }
+            if !self.start_margins(child, axes, base, strut) {
+                return false;
+            }
+            strut.add(self.plain_margins(child, axes, base).end);
+        }
+        frame.end() == Len::ZERO && own.style.get(Property::HEIGHT).word() == Some(Word::AUTO)
+    }
+
+    /// Moves down below boxes that float. `margins` are those that collapse at
+    /// the start of the box that clears them.
+    fn clear(&self, clear: Word, margins: Strut, axes: Axes, flow: &mut Flow) {
         let (left, right) = match clear {
             Word::BOTH => (true, true),
             other => {
@@ -1026,12 +1071,13 @@ impl Engine<'_> {
         };
         let adjoins = left && flow.adjoining[0] || right && flow.adjoining[1];
         let mut strut = flow.strut;
-        strut.add(margin);
+        strut.add(margins.most);
+        strut.add(margins.least);
         if !adjoins && flow.cursor + strut.sum() >= line {
             return;
         }
         flow.commit();
-        flow.cursor = line - margin;
+        flow.cursor = line - margins.sum();
         flow.cleared = true;
     }
 
@@ -1213,6 +1259,15 @@ impl Engine<'_> {
         filling.add(left, start, Rc::new(fragment), true);
     }
 
+    /// Reports whether a box whose content does not mix with what is around it
+    /// has room beside the floating boxes where the next thing goes.
+    fn fits_beside(&self, child: BoxId, space: &Space, room: &Room, flow: &Flow) -> bool {
+        let (left, right) = (room.left, room.left + room.width);
+        let (from, to) = flow.room(flow.next(), flow.next(), left, right);
+        let fragment = self.layout(child, space);
+        fragment.logical(self.axes(child)).inline <= to - from
+    }
+
     /// Lays out a box whose content does not mix with what is around it, beside
     /// boxes that float.
     fn fill_apart(
@@ -1259,7 +1314,10 @@ impl Engine<'_> {
             } else {
                 (left, right)
             };
-            let has_room = size.inline <= bounds.1 - bounds.0 - margins.inline();
+            let border_from = from.max(left + margins.left);
+            let is_fixed = own.style.get(Property::WIDTH).word() != Some(Word::AUTO);
+            let has_room = size.inline <= bounds.1 - bounds.0 - margins.inline()
+                || is_narrow && is_fixed && to >= right && size.inline <= to - border_from;
             if is_narrow
                 && !has_room
                 && let Some(next) = flow.next_room(start)
@@ -1329,7 +1387,15 @@ impl Engine<'_> {
         let (left, right) = (room.left, room.left + room.width);
         let at = loop {
             let (from, to) = flow.room(start, start + height, left, right);
-            let is_free = from == left && to == right;
+            let is_free = from == left && to == right && {
+                let (from, to) = if goes_left {
+                    (left, right.max(left + width))
+                } else {
+                    (left.min(right - width), right)
+                };
+                flow.room(start, start + height, from, to) == (from, to)
+                    || flow.next_room(start).is_none()
+            };
             if width <= to - from || is_free {
                 break if goes_left { from } else { to - width };
             }
