@@ -452,6 +452,25 @@ pub struct Values<'a> {
     pub current: css::color::Exact,
     /// Returns the syntax of a registered property.
     pub syntax: &'a dyn Fn(dom::Atom) -> Option<String>,
+    /// Whether there is something between a keyword for a size and a length,
+    /// as `interpolate-size` asks.
+    pub sizes_keywords: bool,
+}
+impl Values<'_> {
+    /// Returns two values of a property as they are mixed, which for sizes
+    /// depends on `interpolate-size`.
+    fn paired(
+        &self,
+        property: Property,
+        one: &css::Value,
+        other: &css::Value,
+    ) -> (css::Value, css::Value) {
+        if self.sizes_keywords {
+            css::animate::with_keyword_sizes(property, one, other)
+        } else {
+            (one.clone(), other.clone())
+        }
+    }
 }
 
 /// Returns a value of a property of the page as it is kept.
@@ -503,7 +522,8 @@ impl Values<'_> {
         match target {
             Target::Known(Property::DISPLAY | Property::CONTENT_VISIBILITY) => false,
             Target::Known(property) => {
-                css::animate::between(property, one, other, 0.5, self.current).is_some()
+                let (one, other) = self.paired(property, one, other);
+                css::animate::between(property, &one, &other, 0.5, self.current).is_some()
             }
             Target::Custom(name) => {
                 let way = css::animate::Way::Between(0.5);
@@ -522,7 +542,8 @@ impl Values<'_> {
     ) -> css::Value {
         match target {
             Target::Known(property) => {
-                css::animate::step(property, one, other, share, self.current)
+                let (one, other) = self.paired(property, one, other);
+                css::animate::step(property, &one, &other, share, self.current)
             }
             Target::Custom(name) => self
                 .custom(name, one, other, css::animate::Way::Between(share))

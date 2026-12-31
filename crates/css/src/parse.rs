@@ -389,6 +389,12 @@ impl Reader<'_, '_> {
                     return false;
                 }
                 self.input.next();
+                if *word == Word::CALC_SIZE {
+                    let items = self.calc_size(0);
+                    let is_found = items.is_some();
+                    out.extend(items.map(|items| Value::function(*word, items)));
+                    return is_found;
+                }
                 let mut items = Vec::new();
                 if !self.node(inner, &mut items) {
                     return false;
@@ -555,6 +561,70 @@ impl Reader<'_, '_> {
         out.extend(words.into_iter().map(Value::Word));
         true
     }
+    /// Reads the arguments of `calc-size()` and its closing bracket: what the
+    /// size is based on and what is worked out from that. `depth` counts the
+    /// functions of this kind around it.
+    fn calc_size(&mut self, depth: usize) -> Option<Vec<Value>> {
+        self.input.skip_space();
+        let basis = self.size_basis(depth)?;
+        self.input.skip_space();
+        if !self.input.eat(&Token::Comma) {
+            return None;
+        }
+        let names: &[Word] = if basis.is(Word::ANY) {
+            &[]
+        } else {
+            &[Word::SIZE]
+        };
+        let (calc, shape) = calc::read(&mut self.input, Word::CALC, true, names)?;
+        let is_length = shape.is(Measure::Length) || shape.is_percent();
+        is_length.then(|| vec![basis, Value::Mark(','), Value::Calc(Rc::new(calc))])
+    }
+
+    /// Reads what a `calc-size()` is based on: a keyword for a size, `any`, a
+    /// length or another such function.
+    fn size_basis(&mut self, depth: usize) -> Option<Value> {
+        const MOST_NESTED: usize = 32;
+        let is_largest = matches!(
+            self.property,
+            Property::MAX_WIDTH
+                | Property::MAX_HEIGHT
+                | Property::MAX_BLOCK_SIZE
+                | Property::MAX_INLINE_SIZE
+        );
+        let is_flexed = matches!(self.property, Property::FLEX | Property::FLEX_BASIS);
+        if let Some(Token::Function(_)) = self.input.peek()
+            && self.input.peek_word() == Some(Word::CALC_SIZE)
+        {
+            self.input.next();
+            let items = (depth < MOST_NESTED).then(|| self.calc_size(depth + 1))?;
+            return items.map(|items| Value::function(Word::CALC_SIZE, items));
+        }
+        if let Some(Token::Ident(_)) = self.input.peek() {
+            let word = self.input.word()?;
+            let is_known = match word {
+                Word::AUTO => !is_largest,
+                Word::CONTENT => is_flexed,
+                Word::ANY
+                | Word::MIN_CONTENT
+                | Word::MAX_CONTENT
+                | Word::FIT_CONTENT
+                | Word::STRETCH
+                | Word::WEBKIT_FILL_AVAILABLE => true,
+                _ => false,
+            };
+            return is_known.then_some(Value::Word(word));
+        }
+        if matches!(self.input.peek(), Some(Token::Number(..))) {
+            return None;
+        }
+        let value = self.numeric(Kind::LengthPercentage, Range(0.0, f64::INFINITY))?;
+        Some(match value {
+            Value::Size(number, unit) if unit.factor() != 0.0 => Value::px(number * unit.factor()),
+            other => other,
+        })
+    }
+
     /// Reads the alternative that takes the most.
     fn one(&mut self, parts: &[Node], out: &mut Vec<Value>) -> bool {
         self.input.skip_space();

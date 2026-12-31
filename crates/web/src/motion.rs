@@ -258,6 +258,12 @@ fn pseudo_text(node: NodeRef, key: PseudoKey) -> String {
     text.to_owned()
 }
 
+/// Reports whether an element asks with `interpolate-size` for something
+/// between a keyword for a size and a length.
+fn sizes_keywords(style: &Style) -> bool {
+    style.word(Property::INTERPOLATE_SIZE) == Word::ALLOW_KEYWORDS
+}
+
 /// Returns the timing styles ask for.
 fn timing_of(style: &Style, number: usize) -> Timing {
     let get = |property: Property| cycled(style, property, number);
@@ -717,6 +723,7 @@ impl Web {
                     flow,
                     current: base.color(),
                     syntax: &syntax,
+                    sizes_keywords: sizes_keywords(base),
                 };
                 if let Some(value) = what.value(target, moment, &scene) {
                     stack.insert(target, value);
@@ -756,6 +763,7 @@ impl Web {
             flow: style.flow(),
             current: style.color(),
             syntax,
+            sizes_keywords: sizes_keywords(style),
         };
         scene.between(course.target, &course.start, &course.end, progress)
     }
@@ -1595,6 +1603,7 @@ impl Web {
             flow: after.flow(),
             current: after.color(),
             syntax: &syntax,
+            sizes_keywords: sizes_keywords(after),
         };
         let covered = self.covered_at(place, after.flow());
         for (number, (target, transit)) in all.iter().enumerate() {

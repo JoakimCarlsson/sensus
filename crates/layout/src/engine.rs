@@ -10,7 +10,7 @@ use crate::table::Plan;
 use crate::tree::{BoxId, Control, Kind, Natural, Page, Tree, flag};
 use css::media::Device;
 use css::style::Style;
-use css::value::Value;
+use css::value::{Function, Value};
 use css::{Property, Word};
 use dom::{FastMap, NodeRef};
 use std::cell::{Cell, RefCell};
@@ -238,6 +238,44 @@ pub fn is_content_size(value: &Value) -> bool {
         value,
         Value::Word(Word::MIN_CONTENT | Word::MAX_CONTENT | Word::FIT_CONTENT)
     )
+}
+
+/// Returns the `calc-size()` a value is, if it is one.
+pub fn as_calc_size(value: &Value) -> Option<&Function> {
+    value
+        .as_function()
+        .filter(|function| function.name == Word::CALC_SIZE)
+}
+
+/// Returns what a `calc-size()` is based on in the end, behind all others it
+/// is wrapped around.
+pub fn size_basis(function: &Function) -> &Value {
+    let mut basis = &function.items[0];
+    while let Some(inner) = as_calc_size(basis) {
+        basis = &inner.items[0];
+    }
+    basis
+}
+
+/// Reports whether a value is a `calc-size()` based on `auto`.
+pub fn is_sized_auto(value: &Value) -> bool {
+    as_calc_size(value).is_some_and(|function| size_basis(function).is(Word::AUTO))
+}
+
+/// Works out the second part of a `calc-size()`, where `size` is what it is
+/// based on and 100% are `whole`.
+fn sized_by(value: &Value, size: f64, whole: f64) -> Option<f64> {
+    match value {
+        Value::Word(Word::SIZE) => Some(size),
+        Value::Calc(calc) => {
+            let known = calc.map(&|leaf| match leaf {
+                Value::Word(Word::SIZE) => Value::px(size),
+                other => other.clone(),
+            });
+            Value::Calc(Rc::new(known)).resolve(whole)
+        }
+        other => other.resolve(whole),
+    }
 }
 
 /// Returns the length of a value, where 100% are `whole`. Nothing is returned
@@ -700,6 +738,43 @@ impl<'a> Engine<'a> {
         })
     }
 
+    /// Returns the size with borders that a `calc-size()` stands for, where
+    /// percentages are of `percent` and the frame is `frame` thick on this
+    /// side. `basis` returns the size with borders that a keyword stands for,
+    /// or `auto` for a percentage of something unknown. Nothing is returned if
+    /// what it is based on cannot be known.
+    pub fn calc_size(
+        &self,
+        id: BoxId,
+        function: &Function,
+        percent: Option<Len>,
+        frame: Len,
+        basis: &dyn Fn(&Value) -> Option<Len>,
+    ) -> Option<Len> {
+        let [first, .., sum] = function.items.as_slice() else {
+            return None;
+        };
+        let based = match first {
+            Value::Word(Word::ANY) => Some(frame),
+            Value::Word(_) => basis(first),
+            _ => match as_calc_size(first) {
+                Some(inner) => self.calc_size(id, inner, percent, frame, basis),
+                None => match length(first, percent) {
+                    Some(size) => Some(self.with_frame(id, size, frame)),
+                    None => basis(&Value::Word(Word::AUTO)),
+                },
+            },
+        }?;
+        let inner = if self.counts_borders(id) {
+            based
+        } else {
+            (based - frame).or_zero()
+        };
+        let whole = percent.unwrap_or(Len::ZERO).to_f64();
+        let size = sized_by(sum, inner.to_f64(), whole)?;
+        Some(self.with_frame(id, Len::px(size.max(0.0)), frame))
+    }
+
     /// Returns the size with borders along lines that a value stands for, or
     /// nothing for `auto`, `none` and what cannot be known.
     pub fn inline_of(
@@ -717,6 +792,20 @@ impl<'a> Engine<'a> {
             let own = self.sized_range(id, space, frame);
             own.plus(frame.inline())
         };
+        if let Some(function) = as_calc_size(value) {
+            let percent = space.percent.inline;
+            if percent.is_none() && value.has_percent() {
+                return None;
+            }
+            let keyword = |basis: &Value| match basis {
+                Value::Word(Word::AUTO) => Some(self.auto_inline(id, space, frame, room)),
+                Value::Word(Word::CONTENT) => {
+                    self.inline_of(id, &Value::Word(Word::MAX_CONTENT), space, frame, room)
+                }
+                basis => self.inline_of(id, basis, space, frame, room),
+            };
+            return self.calc_size(id, function, percent, frame.inline(), &keyword);
+        }
         match value {
             Value::Word(Word::MIN_CONTENT) => Some(content().min),
             Value::Word(Word::MAX_CONTENT) => Some(content().max),
@@ -895,9 +984,22 @@ impl<'a> Engine<'a> {
         let ((_, least, most), _) = size_names(self.axes(id));
         let max = self.inline_of(id, style.get(most), space, frame, room);
         let value = style.get(least);
-        let min = if value.is(Word::AUTO) {
+        let automatic = || {
             let least = self.automatic_least(id, space, frame);
             max.map_or(least, |max| least.min(max))
+        };
+        let min = if value.is(Word::AUTO) {
+            automatic()
+        } else if let Some(function) = as_calc_size(value).filter(|_| is_sized_auto(value)) {
+            let percent = space.percent.inline;
+            self.calc_size(
+                id,
+                function,
+                percent,
+                frame.inline(),
+                &|_| Some(automatic()),
+            )
+            .unwrap_or(frame.inline())
         } else {
             self.inline_of(id, value, space, frame, room)
                 .unwrap_or(frame.inline())
@@ -943,6 +1045,16 @@ impl<'a> Engine<'a> {
             let margins = self.filled_margins(id, space.base);
             return Some((height - margins.block()).max(frame.block()));
         }
+        if let Some(function) = as_calc_size(value) {
+            let percent = space.percent.block;
+            let keyword = |basis: &Value| match basis {
+                Value::Word(Word::STRETCH | Word::WEBKIT_FILL_AVAILABLE) => {
+                    self.block_of(id, basis, space, frame)
+                }
+                _ => None,
+            };
+            return self.calc_size(id, function, percent, frame.block(), &keyword);
+        }
         if let Value::Function(function) = value
             && function.name == Word::STRETCH
         {
@@ -964,21 +1076,25 @@ impl<'a> Engine<'a> {
     ) -> (Len, Option<Len>) {
         let style = self.style(id);
         let (_, (_, least, most)) = size_names(self.axes(id));
-        let read = |value: &Value| {
+        let read = |value: &Value, is_least: bool| {
             self.block_of(id, value, space, frame).or_else(|| {
-                matches!(
-                    value,
-                    Value::Word(Word::MIN_CONTENT | Word::MAX_CONTENT | Word::FIT_CONTENT)
-                )
-                .then_some(content)
+                if let Some(function) = as_calc_size(value) {
+                    let percent = space.percent.block;
+                    let based = |basis: &Value| match basis {
+                        Value::Word(Word::AUTO) if is_least => Some(frame.block()),
+                        _ => Some(content),
+                    };
+                    return self.calc_size(id, function, percent, frame.block(), &based);
+                }
+                is_content_size(value).then_some(content)
             })
         };
-        let max = read(style.get(most));
+        let max = read(style.get(most), false);
         let cyclic = || {
             let least = length(style.get(least), Some(Len::ZERO))?;
             Some(self.with_frame(id, least, frame.block()))
         };
-        let min = read(style.get(least)).or_else(cyclic);
+        let min = read(style.get(least), true).or_else(cyclic);
         let min = min.unwrap_or(frame.block());
         (min.max(frame.block()), max)
     }
@@ -1022,6 +1138,17 @@ impl<'a> Engine<'a> {
         } else {
             content
         };
+        let known = known.or_else(|| {
+            let function = as_calc_size(value)?;
+            let based = |_: &Value| {
+                let shaped = (self.asked_ratio(id).is_some() && !self.tree[id].is_replaced())
+                    .then(|| self.from_inline(id, frame, inline))
+                    .flatten();
+                Some(shaped.unwrap_or(content))
+            };
+            let percent = space.percent.block;
+            self.calc_size(id, function, percent, frame.block(), &based)
+        });
         let cell = &self.tree[id];
         if matches!(cell.kind, Kind::Cell)
             && cell.control.is_none()
@@ -1112,12 +1239,29 @@ impl<'a> Engine<'a> {
         Range::just(self.contained_size(id, true))
     }
 
+    /// Returns the size with borders along lines of a box that asks for none,
+    /// where `room` is what there is for it: what its content asks for, or all
+    /// of the room.
+    fn auto_inline(&self, id: BoxId, space: &Space, frame: &Frame, room: Len) -> Len {
+        let own = &self.tree[id];
+        let is_tight = space.is_tight
+            || self.self_justify(id).is_some()
+            || own.is(flag::OUTSIDE)
+            || matches!(own.kind, Kind::Table)
+            || own.control.is_some()
+            || own.is(flag::LEGEND);
+        if is_tight || room.is_endless() {
+            let range = self.sized_range(id, space, frame);
+            return range.plus(frame.inline()).fit(room);
+        }
+        room
+    }
+
     /// Returns the size with borders along lines.
     pub fn inline_size(&self, id: BoxId, space: &Space, frame: &Frame) -> Len {
         if let Some(fixed) = space.fixed.inline {
             return fixed.max(frame.inline());
         }
-        let own = &self.tree[id];
         let axes = self.axes(id);
         let margins = self.plain_margins(id, axes, space.base);
         let room = if space.available.is_endless() {
@@ -1129,23 +1273,11 @@ impl<'a> Engine<'a> {
         let value = self.style(id).get(size);
         let size = self.inline_of(id, value, space, frame, room);
         let size = size.unwrap_or_else(|| {
-            let is_tight = space.is_tight
-                || self.self_justify(id).is_some()
-                || own.is(flag::OUTSIDE)
-                || matches!(own.kind, Kind::Table)
-                || own.control.is_some()
-                || own.is(flag::LEGEND);
-            if self.asked_ratio(id).is_some()
-                && let Some(block) = self.known_block(id, space, frame)
-                && let Some(inline) = self.from_block(id, frame, block)
-            {
-                return inline;
-            }
-            if is_tight || room.is_endless() {
-                let range = self.sized_range(id, space, frame);
-                return range.plus(frame.inline()).fit(room);
-            }
-            room
+            let shaped = self
+                .asked_ratio(id)
+                .and_then(|_| self.known_block(id, space, frame))
+                .and_then(|block| self.from_block(id, frame, block));
+            shaped.unwrap_or_else(|| self.auto_inline(id, space, frame, room))
         });
         let (min, max) = self.inline_limits(id, space, frame, room);
         max.map_or(size, |max| size.min(max)).max(min)
@@ -1389,6 +1521,24 @@ impl<'a> Engine<'a> {
         let value = style.get(size);
         let is_replaced = own.is_replaced();
         let mut range = match self.inline_of(id, value, &space, &frame, Len::MAX) {
+            Some(_) if let Some(function) = as_calc_size(value) => {
+                let own = self.sized_range(id, &space, &frame).plus(frame.inline());
+                let extreme = |end: Len| {
+                    let based = |basis: &Value| {
+                        Some(match basis {
+                            Value::Word(Word::MIN_CONTENT) => own.min,
+                            Value::Word(Word::MAX_CONTENT | Word::CONTENT) => own.max,
+                            _ => end,
+                        })
+                    };
+                    let size = self.calc_size(id, function, None, frame.inline(), &based);
+                    size.unwrap_or(end)
+                };
+                Range {
+                    min: extreme(own.min),
+                    max: extreme(own.max),
+                }
+            }
             Some(_) if value.is(Word::FIT_CONTENT) => {
                 self.sized_range(id, &space, &frame).plus(frame.inline())
             }

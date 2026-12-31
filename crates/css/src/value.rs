@@ -459,7 +459,14 @@ impl Value {
             Value::Function(function) => {
                 out.push_str(function_name(function.name));
                 out.push('(');
-                write_items(out, &function.items);
+                match (function.name, function.items.split_last()) {
+                    (Word::CALC_SIZE, Some((Value::Calc(calc), basis))) => {
+                        write_items(out, basis);
+                        out.push(' ');
+                        calc.write_bare(out);
+                    }
+                    _ => write_items(out, &function.items),
+                }
                 out.push(')');
             }
             Value::List(items) => write_items(out, items),

@@ -3,7 +3,8 @@
 use crate::align::{self, Placement, Spread};
 use crate::baseline::{Baseline, Offers};
 use crate::engine::{
-    Builder, Engine, Frame, Pages, Range, Space, is_content_size, length, size_names,
+    Builder, Engine, Frame, Pages, Range, Space, as_calc_size, is_content_size, is_sized_auto,
+    length, size_names,
 };
 use crate::fragment::{Edge, Extra, Fragment};
 use crate::gaps::{Container, FlexLine, Gap, Gaps, between_items, has_rules};
@@ -568,7 +569,35 @@ impl Engine<'_> {
             basis
         };
         let is_open = wanted.is(Word::AUTO) || wanted.is(Word::CONTENT);
-        let base = if is_open { None } else { read(wanted) };
+        let percent = if item.is_along {
+            space.percent.inline
+        } else {
+            space.percent.block
+        };
+        let edges = if item.is_along {
+            frame.inline()
+        } else {
+            frame.block()
+        };
+        let calculated = |value: &Value, based: &dyn Fn(&Value) -> Option<Len>| {
+            let function = as_calc_size(value)?;
+            self.calc_size(id, function, percent, edges, based)
+        };
+        let based_on_wanted = |keyword: &Value| {
+            let found = match keyword {
+                Value::Word(Word::CONTENT) => None,
+                Value::Word(Word::AUTO) => Some(style.get(size))
+                    .filter(|_| !basis.is(Word::AUTO))
+                    .and_then(read),
+                keyword => read(keyword),
+            };
+            Some(found.unwrap_or_else(|| content(false)))
+        };
+        let base = match as_calc_size(wanted) {
+            _ if is_open => None,
+            Some(_) => calculated(wanted, &based_on_wanted),
+            None => read(wanted),
+        };
         item.base = base.unwrap_or_else(|| {
             let shared = known_cross.filter(|_| self.asked_ratio(id).is_some());
             shared
@@ -576,20 +605,23 @@ impl Engine<'_> {
                 .unwrap_or_else(|| content(false))
         });
         let read_limit = |value: &Value| {
-            read(value).or_else(|| {
-                let is_content = !item.is_along && is_content_size(value);
-                is_content.then(|| content(true))
-            })
+            read(value)
+                .or_else(|| calculated(value, &|_| (!item.is_along).then(|| content(true))))
+                .or_else(|| {
+                    let is_content = !item.is_along && is_content_size(value);
+                    is_content.then(|| content(true))
+                })
         };
         item.max = read_limit(style.get(most)).unwrap_or(Len::MAX);
         let value = style.get(least);
-        item.min = if !value.is(Word::AUTO) {
+        let is_automatic = value.is(Word::AUTO) || is_sized_auto(value);
+        item.min = if !is_automatic {
             read_limit(value).unwrap_or_default()
         } else if self.scrolls_along(id, size) {
-            Len::ZERO
+            calculated(value, &|_| Some(Len::ZERO)).unwrap_or_default()
         } else {
             let specified = Some(style.get(size))
-                .filter(|value| !value.is(Word::AUTO))
+                .filter(|value| !value.is(Word::AUTO) && !is_sized_auto(value))
                 .and_then(read);
             let mut least = content(true);
             if !item.is_along && !own.is_replaced() && self.asked_ratio(id).is_some() {
@@ -611,7 +643,8 @@ impl Engine<'_> {
             } else if let Some(shared) = shared {
                 least = least.max(shared.min(item.base));
             }
-            specified.map_or(least, |own| own.min(least)).min(item.max)
+            let least = specified.map_or(least, |own| own.min(least)).min(item.max);
+            calculated(value, &|_| Some(least)).unwrap_or(least)
         };
         let border = if item.is_along {
             frame.inline()

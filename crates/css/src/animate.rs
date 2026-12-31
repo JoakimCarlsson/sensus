@@ -96,6 +96,62 @@ fn is_length(value: &Value) -> bool {
     )
 }
 
+/// Reports whether a keyword stands for a size that depends on something.
+fn is_size_keyword(word: Word) -> bool {
+    matches!(
+        word,
+        Word::AUTO
+            | Word::MIN_CONTENT
+            | Word::MAX_CONTENT
+            | Word::FIT_CONTENT
+            | Word::STRETCH
+            | Word::WEBKIT_FILL_AVAILABLE
+            | Word::CONTENT
+    )
+}
+
+/// Reports whether a value is a `calc-size()`.
+fn is_calc_size(value: &Value) -> bool {
+    value
+        .as_function()
+        .is_some_and(|own| own.name == Word::CALC_SIZE)
+}
+
+/// Returns two values of a property with a keyword for a size made into the
+/// `calc-size()` it stands for, where the other is a length or one of those,
+/// so that there is something between them. That is what
+/// `interpolate-size: allow-keywords` asks for.
+pub fn with_keyword_sizes(property: Property, one: &Value, other: &Value) -> (Value, Value) {
+    let is_size = matches!(
+        property,
+        Property::WIDTH
+            | Property::HEIGHT
+            | Property::MIN_WIDTH
+            | Property::MIN_HEIGHT
+            | Property::MAX_WIDTH
+            | Property::MAX_HEIGHT
+            | Property::BLOCK_SIZE
+            | Property::INLINE_SIZE
+            | Property::MIN_BLOCK_SIZE
+            | Property::MIN_INLINE_SIZE
+            | Property::MAX_BLOCK_SIZE
+            | Property::MAX_INLINE_SIZE
+            | Property::FLEX_BASIS
+    );
+    let wrapped = |value: &Value, against: &Value| match value {
+        Value::Word(word)
+            if is_size
+                && is_size_keyword(*word)
+                && (is_length(against) || is_calc_size(against)) =>
+        {
+            let items = vec![value.clone(), Value::Mark(','), Word::SIZE.into()];
+            Value::function(Word::CALC_SIZE, items)
+        }
+        _ => value.clone(),
+    };
+    (wrapped(one, other), wrapped(other, one))
+}
+
 /// Reports whether a value is a colour.
 fn is_color(value: &Value) -> bool {
     matches!(
@@ -253,6 +309,7 @@ impl Mixer {
             (Value::Size(own, unit), Value::Size(to, other)) if unit == other => {
                 Some(Value::Size(self.way.mix(*own, *to), *unit))
             }
+            _ if is_calc_size(one) || is_calc_size(other) => self.calc_sizes(one, other),
             _ if is_length(one) && is_length(other) => self.length(one, other),
             (Value::List(own), Value::List(to)) => self.items(own, to).map(Value::list),
             (Value::Function(own), Value::Function(to)) => self
@@ -269,6 +326,45 @@ impl Mixer {
         }
         let pairs = one.iter().zip(other);
         pairs.map(|(one, other)| self.any(one, other)).collect()
+    }
+
+    /// Mixes two sizes of which one at least is a `calc-size()`: they must be
+    /// based on the same, or one on `any`, and what is worked out from that is
+    /// added up by the parts each side has.
+    fn calc_sizes(&self, one: &Value, other: &Value) -> Option<Value> {
+        let split = |value: &Value| match value {
+            Value::Function(own) if own.name == Word::CALC_SIZE => {
+                Some((own.items.first()?.clone(), own.items.last()?.clone()))
+            }
+            Value::Word(word) if is_size_keyword(*word) => Some((value.clone(), Word::SIZE.into())),
+            _ if is_length(value) => Some((Word::ANY.into(), value.clone())),
+            _ => None,
+        };
+        let ((own_basis, own), (to_basis, to)) = (split(one)?, split(other)?);
+        let basis = if own_basis == to_basis || to_basis.is(Word::ANY) {
+            own_basis
+        } else if own_basis.is(Word::ANY) {
+            to_basis
+        } else {
+            return None;
+        };
+        let part = |value: Value, share: f64| {
+            let calc = match value {
+                Value::Calc(calc) => (*calc).clone(),
+                leaf => Calc::Leaf(leaf),
+            };
+            Calc::Product(vec![calc, Calc::Leaf(Value::Number(share))])
+        };
+        let sum = Calc::Sum(vec![
+            part(own, self.way.mix(1.0, 0.0)),
+            part(to, self.way.mix(0.0, 1.0)),
+        ]);
+        let items = vec![
+            basis,
+            Value::Mark(','),
+            Value::Calc(Rc::new(sum.simplify())),
+        ];
+        Some(Value::function(Word::CALC_SIZE, items))
     }
 
     /// Mixes the arguments of functions with the same name.

@@ -544,7 +544,11 @@ impl Reader<'_, '_, '_> {
                 } else {
                     Value::Number(numeric_word(word)?)
                 };
-                leaf(value, Shape::default())
+                let shape = match value {
+                    Value::Word(Word::SIZE) => Shape::of(Measure::Length),
+                    _ => Shape::default(),
+                };
+                leaf(value, shape)
             }
             _ => None,
         }
@@ -821,6 +825,12 @@ impl Calc {
                 simplify_function(name, list)
             }
         }
+    }
+
+    /// Writes it without `calc()` around it, as the second part of
+    /// `calc-size()` is written.
+    pub fn write_bare(&self, out: &mut String) {
+        self.write_inner(out);
     }
 
     /// Writes it as a value of its own.
