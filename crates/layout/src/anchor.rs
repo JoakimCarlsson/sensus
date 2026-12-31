@@ -39,6 +39,8 @@ pub struct Placing {
     align: [Value; 2],
     /// The cells of `position-area` across and down.
     area: Option<[Cells; 2]>,
+    /// `position-anchor`.
+    anchor: Value,
 }
 
 /// The fallback a box placed by an anchor was given.
@@ -123,6 +125,9 @@ pub struct Resolved {
     pub align: [Placement; 2],
     /// The middle of the anchor, for `anchor-center`.
     pub center: Option<Offset>,
+    /// The least and most width and height, where they are taken from the
+    /// anchor or differ from those of the box.
+    pub limits: [[Option<Len>; 2]; 2],
 }
 
 /// What values are worked out against.
@@ -139,6 +144,9 @@ pub struct Context<'a> {
     pub page: &'a dyn Page,
     /// How the lines of the holder run.
     pub axes: Axes,
+    /// What `position-anchor` of the placed box is for the values at hand, if
+    /// a fallback says something else than its style.
+    pub position_anchor: Option<&'a Value>,
 }
 
 /// Reports whether a value has `anchor()` or `anchor-size()` in it.
@@ -258,6 +266,7 @@ impl Placing {
                 [Property::JUSTIFY_SELF, Property::ALIGN_SELF]
             }
             .map(|property| style.get(property).clone()),
+            anchor: style.get(Property::POSITION_ANCHOR).clone(),
         }
     }
 
@@ -380,6 +389,10 @@ impl Placing {
 
     /// Works out what the values come to.
     pub fn resolve(&self, context: &Context, style: &Style) -> Resolved {
+        let context = &Context {
+            position_anchor: Some(&self.anchor),
+            ..*context
+        };
         let anchor = context.anchor(style, None);
         let mut area = context.area;
         let cells = self.area.filter(|_| anchor.is_some());
@@ -479,6 +492,17 @@ impl Placing {
             let own = most.map_or(own, |most| own.min(most));
             Some(own.max(read(limits[0]).unwrap_or(Len::ZERO)))
         });
+        let limits = std::array::from_fn(|axis| {
+            let whole = [area.size.width, area.size.height][axis];
+            let side = if axis == 0 { 3 } else { 0 };
+            [axis + 2, axis + 4].map(|at| {
+                let value = &self.size[at];
+                let is_own = !has_anchor(value) && *value == *style.get(SIZES[at]);
+                let found = (!is_own && value.word().is_none())
+                    .then(|| context.length(value, style, area, side, whole));
+                found.flatten()
+            })
+        });
         let room = Sides::from_fn(|side| match side {
             0 => area.at.y - context.area.at.y,
             1 => context.area.right() - area.right(),
@@ -502,6 +526,7 @@ impl Placing {
             spill,
             is_area: cells.is_some(),
             center,
+            limits,
         }
     }
 }
@@ -563,7 +588,8 @@ impl Context<'_> {
         let mut at = self.id;
         loop {
             let style = &self.tree[at].style;
-            let value = style.get(Property::POSITION_ANCHOR);
+            let given = self.position_anchor.filter(|_| at == self.id);
+            let value = given.unwrap_or_else(|| style.get(Property::POSITION_ANCHOR));
             if let Value::Name(name) = value {
                 return Some(Wanted::Named(*name, self.scope(self.id, *name)));
             }

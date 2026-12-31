@@ -2062,6 +2062,7 @@ impl Engine<'_> {
             id: out.id,
             area,
             axes,
+            position_anchor: None,
         };
         let placings = Placing::of(style, axes).with_fallbacks(style, axes);
         let mut tried: Vec<_> = placings
@@ -2322,7 +2323,39 @@ impl Engine<'_> {
             space.fixed.inline = inline.or(space.fixed.inline);
             space.fixed.block = block.or(space.fixed.block);
         }
-        let fragment = self.layout(id, &space);
+        let mut fragment = self.layout(id, &space);
+        if let Some(own) = anchored {
+            let [width, height] = own.limits;
+            let extra = |frame: Len| {
+                if style.get(Property::BOX_SIZING).is(Word::BORDER_BOX) {
+                    Len::ZERO
+                } else {
+                    frame
+                }
+            };
+            let frames = if axes.is_vertical {
+                (frame.block(), frame.inline())
+            } else {
+                (frame.inline(), frame.block())
+            };
+            let held = |size: Len, [min, max]: [Option<Len>; 2], frame: Len| {
+                let most = max.map_or(size, |max| size.min(max + extra(frame)));
+                let least = min.map_or(most, |min| most.max(min + extra(frame)));
+                (least != size).then_some(least)
+            };
+            let width = held(fragment.size.width, width, frames.0);
+            let height = held(fragment.size.height, height, frames.1);
+            let (inline, block) = if axes.is_vertical {
+                (height, width)
+            } else {
+                (width, height)
+            };
+            if inline.is_some() || block.is_some() {
+                space.fixed.inline = inline.or(space.fixed.inline);
+                space.fixed.block = block.or(space.fixed.block);
+                fragment = self.layout(id, &space);
+            }
+        }
         let size = fragment.size;
         let holder_axes = Axes::of(self.style(holder));
         let solve = |is_x: bool, size: Len, spot: Len, edge: Edge, align: Placement| {
