@@ -80,6 +80,9 @@ pub struct ElementInfo {
     pub binding: Cell<Binding>,
     /// The name given with `is`.
     pub is: Cell<Atom>,
+    /// Whether the parser made it for a name that was defined, so that the
+    /// programs its construction runs must not write into its document.
+    pub bars_markup: Cell<bool>,
     /// Reactions of the custom element that wait.
     pub reactions: RefCell<VecDeque<Reaction>>,
     /// Attributes programs saw as nodes.

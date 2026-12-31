@@ -239,13 +239,18 @@ impl Web {
         let queue = List::from_vec(&self.heap, queue);
         for node in queue.iter() {
             let info = self.info(*node);
+            let mut barred = None;
             loop {
                 let Some(reaction) = info.reactions.borrow_mut().pop_front() else {
                     break;
                 };
                 match reaction {
                     Reaction::Upgrade(definition) => {
-                        if let Err(error) = self.upgrade(*node, definition) {
+                        let is_barred = info.bars_markup.replace(false);
+                        barred = is_barred.then(|| definition.callbacks[Callback::Attribute as usize]);
+                        let upgraded =
+                            self.barring_markup(*node, is_barred, || self.upgrade(*node, definition));
+                        if let Err(error) = upgraded {
                             let _ = error;
                             let thrown = self.take_exception();
                             crate::error::report(self, thrown);
@@ -253,11 +258,29 @@ impl Web {
                     }
                     Reaction::Call(function, list) => {
                         let list = List::from_vec(&self.heap, list);
-                        self.invoke(function, self.wrap(*node), &list);
+                        self.barring_markup(*node, barred == Some(function), || {
+                            self.invoke(function, self.wrap(*node), &list);
+                        });
                     }
                 }
             }
         }
+    }
+
+    /// Runs `run`, during which programs cannot write into the document of an
+    /// element if `is_barred` says so.
+    fn barring_markup<T>(&self, node: NodeRef, is_barred: bool, run: impl FnOnce() -> T) -> T {
+        let own = is_barred
+            .then(|| crate::document::info(node.owner()))
+            .flatten();
+        if let Some(own) = &own {
+            own.bars_write.set(own.bars_write.get() + 1);
+        }
+        let result = run();
+        if let Some(own) = &own {
+            own.bars_write.set(own.bars_write.get() - 1);
+        }
+        result
     }
 
     /// Runs the reactions of an element soon: after the function of the
@@ -525,6 +548,14 @@ impl Web {
                 .is_some();
         if is_told || node.parent().is_some_and(|parent| self.withholds(parent)) {
             self.bind(node, None);
+        }
+        let is = info(node).map_or(Atom::EMPTY, |info| info.is.get());
+        let is_defined = (element.local.as_str().contains('-') || !is.is_empty())
+            && self
+                .registry_of(node)
+                .is_some_and(|registry| self.find_definition(registry, element.local, is).is_some());
+        if is_defined {
+            self.info(node).bars_markup.set(true);
         }
     }
 
