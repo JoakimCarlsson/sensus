@@ -2,6 +2,7 @@
 
 use crate::gradient;
 use crate::painter::Painter;
+use crate::plane::Plane;
 use crate::svg::Scope;
 use css::color;
 use css::style::Style;
@@ -419,6 +420,18 @@ impl<'a> Painter<'a> {
             .filter(|body| is_open(root) && is_open(*body) && has_background(self.style(*body)))
     }
 
+    /// Returns the map the background of the page is painted with. The root
+    /// element's own transform does not move it.
+    fn canvas_matrix(&self, root: u32) -> Option<Matrix> {
+        if !layout::tree::is_transformed(self.style(root)) {
+            return self.matrix(root);
+        }
+        let mut place = self.places[root as usize];
+        place.map = None;
+        let layer = self.layers.last().expect("there is always one");
+        layer.map.after(&Plane::of_place(&place)).flat()
+    }
+
     /// Paints the background of the page.
     fn page(&mut self) {
         let Some(spot) = self.page_spot() else { return };
@@ -432,7 +445,7 @@ impl<'a> Painter<'a> {
             return;
         };
         let root = self.view.spots_of(layout::tree::BoxId(root as u32)).next();
-        let Some(matrix) = root.and_then(|root| self.matrix(root)) else {
+        let Some(matrix) = root.and_then(|root| self.canvas_matrix(root)) else {
             return;
         };
         let Some(back) = paint::invert(&matrix) else {
