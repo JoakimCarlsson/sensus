@@ -1521,6 +1521,11 @@ impl<'a> Engine<'a> {
         }
         if self.asked_ratio(id).is_some() {
             space.fixed.block = self.line_height_of(id);
+        } else if self.has_height_parts(id, 0)
+            && let Some(height) = self.line_height_of(id)
+        {
+            space.fixed.block = Some(height);
+            space.is_definite = true;
         }
         let value = style.get(size);
         let is_replaced = own.is_replaced();
