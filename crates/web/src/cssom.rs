@@ -1226,6 +1226,14 @@ impl Web {
             return value;
         }
         let value = style.get(property);
+        let is_drawn_alone = property == Property::OUTLINE_COLOR
+            && style.word(Property::OUTLINE_STYLE) == css::Word::AUTO;
+        if matches!(property, Property::CARET_COLOR | Property::OUTLINE_COLOR)
+            && value.is(css::Word::AUTO)
+            && !is_drawn_alone
+        {
+            return settle_value(style.get(Property::COLOR), style);
+        }
         if property == Property::ANIMATION_DURATION {
             let items = value.items().iter().map(|item| match item.word() {
                 Some(css::Word::AUTO) => css::Value::Size(0.0, css::Unit::S),

@@ -1441,6 +1441,11 @@ pub fn contract(property: Property, get: &dyn Fn(Property) -> Option<Value>) -> 
             }
             Some(Value::list(items).to_string())
         }
+        Way::Any if property == Property::OUTLINE => {
+            let turned: Vec<Property> = longhands.iter().rev().copied().collect();
+            let values: Vec<Value> = values.into_iter().rev().collect();
+            Some(some(&turned, &values))
+        }
         Way::Any => Some(some(longhands, &values)),
         Way::Own => contract_own(property, longhands, values),
     }
