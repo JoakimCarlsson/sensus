@@ -245,8 +245,11 @@ pub fn view_map(node: NodeRef, room: (f64, f64)) -> (Matrix, (f64, f64)) {
     let Some([x, y, width, height]) = view.and_then(|view| <[f64; 4]>::try_from(view).ok()) else {
         return (Matrix::IDENTITY, room);
     };
-    if width <= 0.0 || height <= 0.0 {
+    if width < 0.0 || height < 0.0 {
         return (Matrix::IDENTITY, room);
+    }
+    if width == 0.0 || height == 0.0 {
+        return (scale(0.0, 0.0), (width, height));
     }
     let ratio = attribute(node, "preserveAspectRatio").unwrap_or_default();
     let (map, _) = fit(&ratio, (width, height), room);
