@@ -1650,7 +1650,15 @@ impl Builder<'_> {
         if display.is_run_in && !is_out && !floats {
             flags |= flag::RUN_IN;
         }
-        if is_inline || is_out && style.original_display == Word::INLINE {
+        let was_inline = matches!(
+            style.original_display,
+            Word::INLINE
+                | Word::INLINE_BLOCK
+                | Word::INLINE_TABLE
+                | Word::INLINE_FLEX
+                | Word::INLINE_GRID
+        );
+        if is_inline || is_out && was_inline {
             flags |= flag::WAS_INLINE;
         }
         if is_item {
