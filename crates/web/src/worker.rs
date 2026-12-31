@@ -69,6 +69,8 @@ pub struct Start {
     prelude: String,
     /// What it starts with as a worklet for sound.
     audio: Option<worklet::Seed>,
+    /// What was behind the address of its script, if that is a `blob:` one.
+    blob: Option<crate::files::Blob>,
 }
 
 impl Start {
@@ -98,6 +100,7 @@ impl Start {
             embedding: Embedding::Open,
             prelude,
             audio: None,
+            blob: None,
         }
     }
 
@@ -127,6 +130,7 @@ impl Start {
             client: scope.visitor.get(),
             service: None,
             prelude: String::new(),
+            blob: None,
             audio: Some(seed),
         }
     }
@@ -350,6 +354,7 @@ fn construct(web: &Web, proto: Obj, args: &[Value], is_shared: bool) -> Result {
     } else {
         Vec::new()
     };
+    let blob = web.blob_behind(&url);
     web.client.spawn(Start {
         url,
         name,
@@ -371,6 +376,7 @@ fn construct(web: &Web, proto: Obj, args: &[Value], is_shared: bool) -> Result {
         service: None,
         audio: None,
         prelude: String::new(),
+        blob,
     });
     Ok(object.into())
 }
@@ -402,6 +408,7 @@ pub fn spawn_service(web: &Web, version: Arc<Version>, shown: Shown) {
         service: Some((version, shown)),
         audio: None,
         prelude: String::new(),
+        blob: None,
     });
 }
 
@@ -591,6 +598,7 @@ impl Web {
             web.enter_visitor(global, seen, above.filter(|_| is_local));
         }
         let mut request = Request::get(start.url, destination);
+        request.blob = start.blob;
         start.origin.text().clone_into(&mut request.origin);
         request.referrer = Some(start.referrer);
         request.policy = start.policy;
@@ -840,6 +848,7 @@ impl Web {
         service::end(self);
         self.drop_services(self.realm().global);
         self.drop_sources(self.realm().global, false);
+        self.drop_blob_urls(&[self.realm().global]);
         let parent = &self.scope().worker().parent;
         parent.0.put(Note::Ended(parent.1));
         self.interrupt

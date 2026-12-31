@@ -64,6 +64,8 @@ pub struct Scope {
     pub nesting: Cell<u32>,
     /// What it sees of windows and locations of other origins.
     pub strangers: RefCell<Vec<(Obj, Obj)>>,
+    /// The `blob:` addresses it gave out, which go when it does.
+    pub blob_urls: RefCell<Vec<String>>,
     /// What it does before the next picture.
     pub callbacks: crate::frame::Callbacks,
     /// What it measured.
@@ -601,6 +603,7 @@ impl Web {
                     visitor: Cell::new(0),
                     nesting: Cell::new(0),
                     strangers: RefCell::default(),
+                    blob_urls: RefCell::default(),
                     callbacks: crate::frame::Callbacks::default(),
                     timeline: crate::timing::Timeline::default(),
                     queries: RefCell::default(),

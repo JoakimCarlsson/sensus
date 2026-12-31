@@ -397,6 +397,7 @@ impl Web {
         self.drop_codecs(global);
         self.drop_players(global);
         self.stop_workers(Some(global));
+        self.drop_blob_urls(&gone);
     }
 
     /// Returns the object that stands for a window.

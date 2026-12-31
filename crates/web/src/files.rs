@@ -15,6 +15,18 @@ use gc::{Gc, Marker, Trace};
 use ipc::{Input, Pack};
 use js::object::Obj;
 use js::value::{Result, Value};
+impl Web {
+    /// Revokes the `blob:` addresses that the given globals handed out, as
+    /// they are gone with them.
+    pub(crate) fn drop_blob_urls(&self, globals: &[Obj]) {
+        for scope in globals.iter().filter_map(|global| self.scope_of(*global)) {
+            for url in std::mem::take(&mut *scope.blob_urls.borrow_mut()) {
+                lock(&self.shared.blobs).remove(&url);
+            }
+        }
+    }
+}
+
 use std::cell::Cell;
 use std::sync::Arc;
 
@@ -576,13 +588,19 @@ pub const CLASSES: &[Class] = &[
                 if !crate::media::source::publish(web, &object, &url) {
                     let blob = known(&object).blob.clone();
                     lock(&web.shared.blobs).insert(url.clone(), blob);
+                    if let Some(scope) = web.scope_of(web.realm().global) {
+                        scope.blob_urls.borrow_mut().push(url.clone());
+                    }
                 }
                 Ok(web.text(&url))
             }),
             call("revokeObjectURL", |web, _, args| {
                 let url = web.string(args[0]);
-                lock(&web.shared.blobs).remove(&url);
-                crate::media::source::revoke(web, &url);
+                let origin = web.origin_of(web.realm().global);
+                if url.starts_with(&format!("blob:{origin}/")) {
+                    lock(&web.shared.blobs).remove(&url);
+                    crate::media::source::revoke(web, &url);
+                }
                 Ok(Value::UNDEFINED)
             }),
         ],

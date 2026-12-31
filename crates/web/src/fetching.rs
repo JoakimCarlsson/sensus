@@ -199,6 +199,9 @@ pub struct Request {
     /// Whether it asks for a module, which a page loads only once no matter how
     /// it is asked for.
     pub is_module: bool,
+    /// What was behind a `blob:` address when the request was made, which it
+    /// keeps after the address is revoked.
+    pub blob: Option<crate::files::Blob>,
 }
 
 /// The numbers of the place and of the window or worker that ask for something.
@@ -253,6 +256,7 @@ impl Request {
             initiator: "",
             is_blocking: false,
             is_module: false,
+            blob: None,
         }
     }
 
@@ -994,6 +998,7 @@ impl Web {
     /// Returns a request of a document.
     pub fn request(&self, document: NodeRef, url: Url, destination: &'static str) -> Request {
         let mut request = Request::get(url, destination);
+        request.blob = self.blob_behind(&request.url);
         if let Some(global) = self.global_for(document) {
             request.origin = self.origin_of(global);
             let scope = self.scope_of(global);
@@ -1588,6 +1593,16 @@ impl Web {
         self.answered(ticket, whole);
     }
 
+    /// Returns what a `blob:` address stands for now, if it is one that was
+    /// given out and not revoked.
+    pub(crate) fn blob_behind(&self, url: &Url) -> Option<crate::files::Blob> {
+        if url.scheme() != "blob" {
+            return None;
+        }
+        let name = url.without_fragment().to_string();
+        crate::shared::lock(&self.shared.blobs).get(&name).cloned()
+    }
+
     /// Returns what is behind the address of a `Blob`.
     fn read_blob_url(
         &self,
@@ -1595,8 +1610,8 @@ impl Web {
         local: impl FnOnce(String, Vec<u8>) -> Next,
     ) -> Next {
         let fail = |message: &str| Next::Done(Err(message.to_owned()));
-        let name = request.url.without_fragment().to_string();
-        let blob = crate::shared::lock(&self.shared.blobs).get(&name).cloned();
+        let blob = request.blob.clone();
+        let blob = blob.or_else(|| self.blob_behind(&request.url));
         let Some(blob) = blob.filter(|_| request.method == "GET") else {
             return fail("there is no such blob");
         };
