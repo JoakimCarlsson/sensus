@@ -70,6 +70,8 @@ pub struct DocumentInfo {
     pub is_focus_chosen: Cell<bool>,
     /// The element the address points at.
     pub target: Noted<Option<NodeRef>>,
+    /// The parts of its text the address asks to be shown.
+    pub directives: RefCell<Vec<crate::directive::TextDirective>>,
     /// What reads its source.
     pub parser: RefCell<Option<Parser>>,
     /// What reads its source if that is XML.
@@ -303,6 +305,7 @@ impl Web {
             popovers: RefCell::default(),
             is_focus_chosen: Cell::new(false),
             target: Noted::new(None),
+            directives: RefCell::default(),
             parser: RefCell::default(),
             xml: RefCell::default(),
             writing: Cell::new(0),

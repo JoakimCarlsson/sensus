@@ -35,6 +35,7 @@ pub mod details;
 pub mod device;
 pub mod devices;
 pub mod dialog;
+mod directive;
 pub mod document;
 pub mod drawing;
 pub mod editing;

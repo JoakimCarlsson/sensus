@@ -891,7 +891,9 @@ impl Web {
     /// Notes the element the address of a document points at.
     pub fn find_target(&self, document: NodeRef, url: &Url) {
         let Some(own) = info(document) else { return };
-        let target = url.fragment();
+        let (target, directives) = crate::directive::split(url.fragment().unwrap_or_default());
+        *own.directives.borrow_mut() = directives;
+        let target = url.fragment().map(|_| target);
         own.target
             .set(target.and_then(|name| self.part_named(document, name)));
     }
