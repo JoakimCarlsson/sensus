@@ -91,6 +91,8 @@ struct Port {
     limits: [(f64, f64); 2],
     /// Its areas in document order.
     areas: Vec<Area>,
+    /// Whether it rests only where one area is aligned on both axes.
+    is_pair: bool,
 }
 
 impl Area {
@@ -174,8 +176,48 @@ impl Port {
         best.filter(|_| strictness == Strictness::Mandatory || away <= self.size[axis] / 3.0)
     }
 
+    /// Finds the place to come to rest at where one area is aligned on both
+    /// axes.
+    fn rest_at_one(&self, from: [f64; 2], to: [f64; 2], way: Way) -> [f64; 2] {
+        let Some(strictness) = self.strictness[0] else {
+            return to;
+        };
+        let mut places: Vec<[f64; 2]> = self
+            .areas
+            .iter()
+            .filter_map(|area| {
+                let place = [area.place(self, 0)?, area.place(self, 1)?];
+                let is_seen = |axis: usize| area.is_seen(self, axis, place[axis]);
+                (is_seen(0) && is_seen(1)).then_some(place)
+            })
+            .collect();
+        if way == Way::By && from != to {
+            let is_ahead = |place: &[f64; 2]| {
+                (place[0] - from[0]) * (to[0] - from[0]) + (place[1] - from[1]) * (to[1] - from[1])
+                    > 0.0
+            };
+            if places.iter().any(is_ahead) {
+                places.retain(is_ahead);
+            }
+        }
+        let away = |place: &[f64; 2]| (place[0] - to[0]).hypot(place[1] - to[1]);
+        let best = places
+            .into_iter()
+            .min_by(|one, other| away(one).total_cmp(&away(other)));
+        let near = |place: &[f64; 2]| {
+            strictness == Strictness::Mandatory
+                || [0, 1]
+                    .iter()
+                    .all(|axis| (place[*axis] - to[*axis]).abs() <= self.size[*axis] / 3.0)
+        };
+        best.filter(near).unwrap_or(to)
+    }
+
     /// Finds the place to come to rest at.
     fn rest(&self, from: [f64; 2], to: [f64; 2], way: Way) -> [f64; 2] {
+        if self.is_pair {
+            return self.rest_at_one(from, to, way);
+        }
         let found = [0, 1].map(|axis| self.choose(axis, from[axis], to, way));
         let [Some(x), Some(y)] = found else {
             return [found[0].unwrap_or(to[0]), found[1].unwrap_or(to[1])];
@@ -217,6 +259,13 @@ impl Port {
     }
 }
 
+/// Reports whether a style asks to come to rest only where an area is aligned
+/// on both axes at once.
+fn is_pair(style: &Style) -> bool {
+    let items = style.get(Property::SCROLL_SNAP_TYPE).items();
+    items[0].word() == Some(Word::PAIR)
+}
+
 /// Returns on which axes a style asks to come to rest, and how much.
 fn read_type(style: &Style) -> [Option<Strictness>; 2] {
     let items = style.get(Property::SCROLL_SNAP_TYPE).items();
@@ -230,7 +279,7 @@ fn read_type(style: &Style) -> [Option<Strictness>; 2] {
         Some(Word::Y) => (false, true),
         Some(Word::BLOCK) => (is_vertical, !is_vertical),
         Some(Word::INLINE) => (!is_vertical, is_vertical),
-        Some(Word::BOTH) => (true, true),
+        Some(Word::BOTH | Word::PAIR) => (true, true),
         _ => (false, false),
     };
     [x.then_some(strictness), y.then_some(strictness)]
@@ -283,6 +332,7 @@ fn port_of(scene: &Scene, view: &View, number: u32) -> Option<Port> {
     let paddings = sides_of(style, &SCROLL_PADDINGS, (whole[2], whole[3]));
     let seen = grow(whole, paddings.map(|side| -side));
     let scroll = view.scroll(scene, number);
+    let is_pair = is_pair(style);
     let mut areas = Vec::new();
     for own in &view.tree.boxes {
         if own.style.get(Property::SCROLL_SNAP_ALIGN).is(Word::NONE) {
@@ -294,13 +344,16 @@ fn port_of(scene: &Scene, view: &View, number: u32) -> Option<Port> {
         let Some(first) = view.first_spot(node).filter(|first| *first != 0) else {
             continue;
         };
-        if areas.iter().any(|area: &Area| area.node == node)
-            || scroller_around(view, first) != number
-        {
+        if areas.iter().any(|area: &Area| area.node == node) {
             continue;
         }
-        let align = read_align(&own.style, style);
-        if align == [None; 2] {
+        let mut align = read_align(&own.style, style);
+        for (axis, align) in align.iter_mut().enumerate() {
+            if scroller_along(view, first, axis) != number {
+                *align = None;
+            }
+        }
+        if align == [None; 2] || is_pair && align.contains(&None) {
             continue;
         }
         let spots = view.box_of(node).map(|id| view.spots_of(id));
@@ -325,10 +378,20 @@ fn port_of(scene: &Scene, view: &View, number: u32) -> Option<Port> {
     }
     Some(Port {
         strictness,
+        is_pair,
         size: [seen[2].max(0.0), seen[3].max(0.0)],
         limits: limits(view, number),
         areas,
     })
+}
+/// Returns the spot of the scroll container around another spot that an area
+/// in it is for on an axis: the next one that can be scrolled along it.
+fn scroller_along(view: &View, number: u32, axis: usize) -> u32 {
+    let mut at = scroller_around(view, number);
+    while at != 0 && !view.scrolls_along(at, axis == 0) {
+        at = scroller_around(view, at);
+    }
+    at
 }
 
 /// Returns the spot of the scroll container around another spot.

@@ -1504,7 +1504,7 @@ impl View {
 
     /// Reports whether the content of a spot can be scrolled across the page, or
     /// down.
-    fn scrolls_along(&self, number: u32, is_x: bool) -> bool {
+    pub fn scrolls_along(&self, number: u32, is_x: bool) -> bool {
         let property = if is_x {
             Property::OVERFLOW_X
         } else {
