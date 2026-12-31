@@ -8,7 +8,7 @@ use css::color::Surroundings;
 use css::style::Style;
 use css::value::Value;
 use css::{Property, Word};
-use dom::NodeRef;
+use dom::{Kind as NodeKind, NodeRef};
 use layout::effects;
 use layout::ellipsis::Elision;
 use layout::fragment::Shape;
@@ -35,6 +35,9 @@ const DUST: f32 = 1.0 / 256.0;
 const FINEST: f64 = 16.0;
 /// How much larger something has to be seen to be painted finer.
 const CLOSE: f64 = 1.5;
+
+/// The farthest pixels are mirrored for a filter that reads a backdrop.
+const MOST_MIRRORED: f32 = 600.0;
 
 /// A surface that is painted on.
 pub(crate) struct Layer {
@@ -206,22 +209,28 @@ impl<'a> Painter<'a> {
         })
     }
 
-    /// Finds what is mixed with colors of something in it.
+    /// Finds what has to be painted as a whole because of something in it: what
+    /// is mixed with colors, and what a changed backdrop must not see past.
     pub(crate) fn find_isolated(&mut self, steps: &[Step]) {
         let mut open: Vec<u32> = Vec::new();
         for step in steps {
             match step {
                 Step::Enter(spot) => {
-                    let is_mixed = !self
-                        .view
-                        .style(*spot)
-                        .get(Property::MIX_BLEND_MODE)
-                        .is(Word::NORMAL);
-                    if is_mixed
+                    let style = self.view.style(*spot);
+                    if !style.get(Property::MIX_BLEND_MODE).is(Word::NORMAL)
                         && let Some(around) = open.last()
                         && *around != 0
                     {
                         self.isolated.insert(*around);
+                    }
+                    if !style.get(Property::BACKDROP_FILTER).is(Word::NONE)
+                        && let Some(root) = open
+                            .iter()
+                            .rev()
+                            .find(|around| is_backdrop_root(self.view.style(**around)))
+                        && *root != 0
+                    {
+                        self.isolated.insert(*root);
                     }
                     open.push(*spot);
                 }
@@ -593,9 +602,7 @@ impl<'a> Painter<'a> {
         if !is(Property::BACKDROP_FILTER, Word::NONE)
             && let Some(matrix) = &flat
         {
-            let own = effects::filters(style.get(Property::BACKDROP_FILTER), &self.around(style));
-            let own: Vec<Filter> = own.into_iter().map(|own| scaled(own, grows)).collect();
-            self.change_backdrop(spot, matrix, &own, opacity);
+            self.change_backdrop(spot, matrix, grows, opacity);
         }
         let has_mask = !is(Property::MASK_IMAGE, Word::NONE);
         let needs_layer = flat.is_none()
@@ -757,40 +764,76 @@ impl<'a> Painter<'a> {
     }
 
     /// Changes what is below a box.
-    fn change_backdrop(&mut self, spot: u32, matrix: &Matrix, filters: &[Filter], opacity: f32) {
+    fn change_backdrop(&mut self, spot: u32, matrix: &Matrix, grows: f32, opacity: f32) {
+        let style = self.style(spot);
         let fragment = &self.spot(spot).fragment;
-        let rect = self.snap(&border_box(fragment).to_rect(), matrix);
-        let corners = Corners::of(self.style(spot), &rect);
-        let area = Area::around(&rect.mapped(matrix)).shared(&self.clip_area());
-        if area.is_empty() || filters.is_empty() || self.layer().surface.record.is_some() {
+        let node = self.view.tree[fragment.id].node;
+        let is_root = node
+            .and_then(|node| node.parent())
+            .is_some_and(|parent| parent.kind() == NodeKind::Document);
+        if is_root {
             return;
         }
-        let layer = self.layer();
-        let mut below = Surface::new(area.width() as u32, area.height() as u32);
-        for y in area.top..area.bottom {
-            let row = &layer.surface.row(y as u32)[area.left as usize..area.right as usize];
-            below.row_mut((y - area.top) as u32).copy_from_slice(row);
+        let value = style.get(Property::BACKDROP_FILTER);
+        let own_box = border_box(fragment).to_rect();
+        let is_referring = value
+            .items()
+            .iter()
+            .any(|item| matches!(item, Value::Url(_)));
+        let filters = effects::filters(value, &self.around(style));
+        let filters: Vec<Filter> = filters.into_iter().map(|own| scaled(own, grows)).collect();
+        let mut rect = self.snap(&own_box, matrix);
+        if let Some(bounds) = self.shaped_bounds(spot) {
+            rect = rect.joined(&bounds);
         }
-        paint::apply_filter(&mut below, filters);
+        let corners = Corners::of(self.style(spot), &rect);
+        let area = Area::around(&rect.mapped(matrix)).shared(&self.clip_area());
+        let is_idle = filters.is_empty() && !is_referring;
+        if area.is_empty() || is_idle || self.layer().surface.record.is_some() {
+            return;
+        }
+        let below = match node.filter(|_| is_referring) {
+            Some(node) => {
+                let mut below = mirrored_blur(&mut self.layer().surface, area, &[]);
+                let moved = Matrix {
+                    dx: matrix.dx - area.left as f32,
+                    dy: matrix.dy - area.top as f32,
+                    ..*matrix
+                };
+                self.change(
+                    &mut below,
+                    node,
+                    style,
+                    value,
+                    grows,
+                    Some(&own_box),
+                    &moved,
+                );
+                below
+            }
+            None => mirrored_blur(&mut self.layer().surface, area, &filters),
+        };
         let mut outline = Outline::default();
         corners.add(&mut outline, &rect);
-        self.within(&outline, matrix, Rule::NonZero, |painter| {
+        let clip = match self.shaped_backdrop(spot, matrix) {
+            Some(clip) => clip,
+            None => {
+                let before = self.layer().clips.last().expect("there is always one");
+                before.within(&outline, matrix, Rule::NonZero, true)
+            }
+        };
+        self.within_clip(clip, |painter| {
             painter.draw(below, (area.left, area.top), opacity, Blend::Over);
         });
     }
 
     /// Lets only what is inside of a box be seen.
     fn clip_to(&mut self, spot: u32) {
-        let outline = (spot != 0)
-            .then(|| self.matrix(spot))
-            .flatten()
-            .map(|matrix| (self.clip_shape(spot, &matrix), matrix));
+        let matrix = (spot != 0).then(|| self.matrix(spot)).flatten();
+        let own = matrix.map(|matrix| self.content_clip(spot, &matrix));
         let layer = self.layer();
         let before = layer.clips.last().expect("there is always one");
-        let own = match outline {
-            Some((outline, matrix)) => before.within(&outline, &matrix, Rule::NonZero, true),
-            None => before.clone(),
-        };
+        let own = own.unwrap_or_else(|| before.clone());
         layer.clips.push(own);
     }
 
@@ -882,6 +925,71 @@ fn fineness(area: &Area, clip: &Area, nearest: f64) -> f64 {
     }
     let enough = (4.0 * count(clip) / pixels).sqrt().max(1.0);
     nearest.min(FINEST).min(enough).min(most)
+}
+
+/// Returns the pixels of a rectangle of a surface with filters applied to them.
+/// Where the filters reach past the rectangle they find its pixels mirrored at
+/// its sides, so that blurred edges do not fade.
+fn mirrored_blur(surface: &mut Surface, area: Area, filters: &[Filter]) -> Surface {
+    let (width, height) = (area.width(), area.height());
+    let margin = paint::grown_by_filter(filters)
+        .into_iter()
+        .fold(0.0, f32::max)
+        .min(MOST_MIRRORED)
+        .ceil() as i32;
+    let mirror = |at: i32, size: i32| {
+        let at = at.rem_euclid(size * 2);
+        if at < size { at } else { size * 2 - 1 - at }
+    };
+    let mut padded = Surface::new((width + margin * 2) as u32, (height + margin * 2) as u32);
+    for y in 0..height + margin * 2 {
+        let from = area.top + mirror(y - margin, height);
+        let from = &surface.row(from as u32)[area.left as usize..area.right as usize];
+        for (x, pixel) in (0..).zip(padded.row_mut(y as u32)) {
+            *pixel = from[mirror(x - margin, width) as usize];
+        }
+    }
+    paint::apply_filter(&mut padded, filters);
+    if margin == 0 {
+        return padded;
+    }
+    let mut out = Surface::new(width as u32, height as u32);
+    for y in 0..height {
+        let from = &padded.row((y + margin) as u32)[margin as usize..(margin + width) as usize];
+        out.row_mut(y as u32).copy_from_slice(from);
+    }
+    out
+}
+
+/// Tells whether a box is as far as a changed backdrop of something in it looks
+/// back. An animation whose effect stays counts as one that may change what
+/// makes such a box.
+fn is_backdrop_root(style: &Style) -> bool {
+    let is_set = |property: Property, usual: Word| !style.get(property).is(usual);
+    let will_be = style.get(Property::WILL_CHANGE).items().iter().any(|item| {
+        let name = match item {
+            Value::Name(name) => name.as_str(),
+            Value::Word(word) => word.name(),
+            _ => return false,
+        };
+        matches!(
+            name,
+            "opacity" | "filter" | "backdrop-filter" | "mask" | "clip-path" | "mix-blend-mode"
+        )
+    });
+    let is_held = is_set(Property::ANIMATION_NAME, Word::NONE)
+        && style
+            .get(Property::ANIMATION_FILL_MODE)
+            .items()
+            .iter()
+            .any(|mode| mode.is(Word::FORWARDS) || mode.is(Word::BOTH));
+    will_be
+        || is_held
+        || is_set(Property::CLIP_PATH, Word::NONE)
+        || is_set(Property::MASK_IMAGE, Word::NONE)
+        || is_set(Property::FILTER, Word::NONE)
+        || is_set(Property::BACKDROP_FILTER, Word::NONE)
+        || is_set(Property::MIX_BLEND_MODE, Word::NORMAL)
 }
 
 /// Returns a filter for a page with more pixels.
