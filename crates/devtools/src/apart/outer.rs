@@ -7,6 +7,8 @@ use super::{Hatch, JAR, NO_FILES, News, Order, Programs, Question, Setup, WORD};
 use crate::agent::{Host, Note};
 use crate::browser::Browser;
 use crate::message::Sink;
+#[cfg(target_os = "linux")]
+use font::Stamp;
 use ipc::{Bytes, Ledger, Lender, Lending, Store, Wire, to_bytes};
 use json::Json;
 use net::Jar;
@@ -243,31 +245,60 @@ impl Body {
 pub struct Nest {
     /// How many it started.
     count: usize,
-    /// What is copied from the third one on. Whoever has a single page does not
-    /// pay for it.
+    /// What is copied from the third one on, once it is ready, with the fonts it
+    /// knows. Whoever has a single page does not pay for it.
     #[cfg(target_os = "linux")]
-    nursery: Option<Nursery>,
+    nursery: Option<(Nursery, Stamp)>,
+    /// Whether copies cannot be made here.
+    #[cfg(target_os = "linux")]
+    is_barren: bool,
 }
 
+/// A process with its input and output.
+type Hatchling = (Body, File, File);
+
 impl Nest {
+    /// Copies the nursery. Returns nothing if there is none yet; one is started
+    /// where it is worth it and where the fonts have changed.
+    #[cfg(target_os = "linux")]
+    fn copy(&mut self, has_files: bool) -> Option<Hatchling> {
+        if self.count < 3 || self.is_barren {
+            return None;
+        }
+        let is_stale = self.nursery.as_ref().map(|(_, fonts)| !fonts.is_current());
+        if is_stale == Some(true) {
+            font::System::prepare();
+        }
+        if is_stale != Some(false) {
+            let fonts = Stamp::now();
+            let nursery = Nursery::start(&[NURSERY]).ok();
+            self.nursery = nursery.map(|nursery| (nursery, fonts));
+        }
+        let made = self.nursery.as_mut().and_then(|(nursery, _)| {
+            let is_ready = nursery.is_ready().ok()?;
+            match is_ready {
+                true => nursery.copy(has_files.into()).ok().map(Some),
+                false => Some(None),
+            }
+        });
+        if made.is_none() {
+            self.nursery = None;
+            self.is_barren = true;
+        }
+        let copy = made.flatten()?;
+        Some((Body::Copied(copy.handle), copy.input, copy.output))
+    }
+
     /// Starts a process. Returns it with its input and output.
     ///
     /// # Errors
     ///
     /// Fails when the system does not start it.
-    fn start(&mut self, has_files: bool) -> std::io::Result<(Body, File, File)> {
+    fn start(&mut self, has_files: bool) -> std::io::Result<Hatchling> {
         self.count += 1;
         #[cfg(target_os = "linux")]
-        {
-            if self.count == 3 {
-                self.nursery = Nursery::start(&[NURSERY]).ok();
-            }
-            if let Some(nursery) = &self.nursery {
-                if let Ok(copy) = nursery.copy(has_files.into()) {
-                    return Ok((Body::Copied(copy.handle), copy.input, copy.output));
-                }
-                self.nursery = None;
-            }
+        if let Some(copy) = self.copy(has_files) {
+            return Ok(copy);
         }
         let words = match has_files {
             true => &[WORD][..],

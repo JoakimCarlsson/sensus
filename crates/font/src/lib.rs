@@ -22,6 +22,6 @@ pub use data::Data;
 pub use face::{Face, Metrics, NoFont, count};
 pub use path::{Matrix, Outline, Point, Segment};
 pub use shape::{Feature, Font, Glyph, Request, is_ignorable};
-pub use system::{Entry, System};
+pub use system::{Entry, Stamp, System};
 pub use variation::{Axis, normalize};
 pub use woff::{is_font, unpack};

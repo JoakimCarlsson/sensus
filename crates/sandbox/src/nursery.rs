@@ -6,7 +6,7 @@
 
 use std::ffi::{c_int, c_long, c_uint, c_void};
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Stdio};
@@ -74,7 +74,7 @@ const PIDFD_SEND_SIGNAL: c_long = 424;
 const PIDFD_OPEN: c_long = 434;
 /// The size of [`Files`] without the files.
 const HEAD: usize = 16;
-/// How long threads of the preparation may take to end.
+/// How long threads of the preparation may take to end, and a copy to be made.
 const PATIENCE: Duration = Duration::from_secs(2);
 
 /// Sends a byte with up to two open files.
@@ -177,6 +177,8 @@ pub struct Nursery {
     socket: UnixStream,
     /// The process.
     child: Child,
+    /// Whether it is known to be prepared.
+    is_ready: bool,
 }
 
 impl Drop for Nursery {
@@ -187,27 +189,56 @@ impl Drop for Nursery {
 }
 
 impl Nursery {
-    /// Starts this program with words that make it call [`tend`].
+    /// Starts this program with words that make it call [`tend`]. Copies can be
+    /// made once [`Nursery::is_ready`] says so.
     ///
     /// # Errors
     ///
     /// Fails when the system does not start it.
     pub fn start(words: &[&str]) -> io::Result<Nursery> {
         let (socket, other) = UnixStream::pair()?;
+        socket.set_read_timeout(Some(PATIENCE))?;
         let mut command = crate::command(words)?;
         command.stdin(Stdio::from(OwnedFd::from(other)));
         command.stdout(Stdio::null());
         Ok(Nursery {
             socket,
             child: command.spawn()?,
+            is_ready: false,
         })
     }
 
-    /// Makes a copy, which is told `word`. Waits while the nursery prepares.
+    /// Reports whether it is prepared, without waiting for that.
     ///
     /// # Errors
     ///
-    /// Fails when the nursery is gone or the system makes no more processes.
+    /// Fails when the nursery is gone.
+    pub fn is_ready(&mut self) -> io::Result<bool> {
+        if self.is_ready {
+            return Ok(true);
+        }
+        self.socket.set_nonblocking(true)?;
+        let told = self.socket.read(&mut [0]);
+        self.socket.set_nonblocking(false)?;
+        match told {
+            Ok(0) => Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(_) => {
+                self.is_ready = true;
+                Ok(true)
+            }
+            Err(error) => match error.kind() {
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => Ok(false),
+                _ => Err(error),
+            },
+        }
+    }
+
+    /// Makes a copy of a nursery that is ready. The copy is told `word`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the nursery is gone or takes too long, or when the system
+    /// makes no more processes.
     pub fn copy(&self, word: u8) -> io::Result<Copy> {
         let (its_input, input) = io::pipe()?;
         let (output, its_output) = io::pipe()?;
@@ -240,10 +271,10 @@ fn wait_for_threads() -> io::Result<()> {
     Ok(())
 }
 
-/// Makes copies of this process for a [`Nursery`]. Returns in each copy, with
-/// what it was told and with pipes as input and output, and returns nothing in
-/// the nursery once nobody wants more. Only the calling thread goes on in
-/// copies.
+/// Makes copies of this process for a [`Nursery`], which is told that they can
+/// be made from now on. Returns in each copy, with what it was told and with
+/// pipes as input and output, and returns nothing in the nursery once nobody
+/// wants more. Only the calling thread goes on in copies.
 ///
 /// # Errors
 ///
@@ -251,6 +282,7 @@ fn wait_for_threads() -> io::Result<()> {
 pub fn tend() -> io::Result<Option<u8>> {
     wait_for_threads()?;
     unsafe { signal(SIGCHLD, SIG_IGN) };
+    send(0, 1, &[])?;
     while let Some((word, files)) = receive(0)? {
         let [input, output] = &files[..] else {
             return Err(io::Error::other("there are no pipes"));

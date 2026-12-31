@@ -175,7 +175,7 @@ pub fn tend() -> ExitCode {
 }
 
 /// Shows a page of our own, so that this thread knows the style sheets, names
-/// and fonts all pages need.
+/// and fonts all pages need. Its clock shows the real time again afterwards.
 #[cfg(target_os = "linux")]
 fn warm_up() {
     let Some(url) = Url::parse("http://warm.invalid/", None) else {
@@ -186,6 +186,7 @@ fn warm_up() {
     job.outputs = vec![job::Output::Screenshot];
     job.timeout = PATIENCE;
     let _ = job.run(&Arc::new(Client::new(Config::default())), &Arc::default());
+    time::clock::reset();
 }
 
 impl Den {
@@ -278,10 +279,13 @@ impl Den {
         web::window::processors();
         if let Some(release) = sandbox::gather(setup.group as usize) {
             let thread = std::thread::Builder::new().name("release".to_owned());
-            let _ = thread.stack_size(128 * 1024).spawn(move || {
+            let started = thread.stack_size(128 * 1024).spawn(move || {
                 std::thread::sleep(super::GATHERED);
                 release();
             });
+            if started.is_err() {
+                release();
+            }
         }
         let wire = self.wire.clone();
         let far = move |to, word: Option<Vec<u8>>| {
