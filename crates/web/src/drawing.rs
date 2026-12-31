@@ -1140,10 +1140,6 @@ fn set_font(web: &Web, this: Obj, args: &[Value]) -> Result {
         for property in [Property::FONT_KERNING, Property::TEXT_RENDERING] {
             style.set(property, before.get(property).clone());
         }
-        if style.word(Property::FONT_VARIANT_CAPS) == Word::NORMAL {
-            let caps = before.get(Property::FONT_VARIANT_CAPS).clone();
-            style.set(Property::FONT_VARIANT_CAPS, caps);
-        }
         let device = web.device.get();
         let style = Rc::new(style);
         let basis = basis_for(&style, &device, web);
