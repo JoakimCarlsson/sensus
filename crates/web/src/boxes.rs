@@ -1423,7 +1423,7 @@ impl Web {
         };
         let holder = &view.spot(spot.parent).fragment;
         match own.style.word(Property::POSITION) {
-            Word::RELATIVE | Word::STICKY => {
+            Word::RELATIVE => {
                 let room = holder.content_box().size;
                 let whole = if side % 2 == 0 {
                     room.height
@@ -1432,10 +1432,25 @@ impl Web {
                 };
                 let near = read(side, whole.to_f64());
                 let far = read((side + 2) % 4, whole.to_f64());
-                if own.style.word(Property::POSITION) == Word::STICKY {
-                    return near.map(css::Value::px);
-                }
                 Some(css::Value::px(near.unwrap_or(-far.unwrap_or(0.0))))
+            }
+            Word::STICKY => {
+                let mut port = spot.parent;
+                while port != 0 && !view.is_scroller(port) {
+                    port = view.spot(port).parent;
+                }
+                let room = if port == 0 {
+                    let (width, height) = window_size(self);
+                    if side % 2 == 0 { height } else { width }
+                } else {
+                    let room = view.spot(port).fragment.content_box().size;
+                    if side % 2 == 0 {
+                        room.height.to_f64()
+                    } else {
+                        room.width.to_f64()
+                    }
+                };
+                read(side, room).map(css::Value::px)
             }
             Word::ABSOLUTE | Word::FIXED => {
                 let port = holder.padding_box();

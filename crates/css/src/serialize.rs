@@ -136,7 +136,8 @@ fn write_simple(out: &mut String, simple: &Simple) {
         }
         Simple::Only(false) => out.write_str(":only-child"),
         Simple::Only(true) => out.write_str(":only-of-type"),
-        Simple::Parent(_) => out.write_str("&"),
+        Simple::Parent(_) | Simple::Nesting => out.write_str("&"),
+        Simple::Implied => Ok(()),
         Simple::Is(list) => write!(out, ":is({list})"),
         Simple::Where(list) => write!(out, ":where({list})"),
         Simple::Not(list) => write!(out, ":not({list})"),
@@ -209,8 +210,11 @@ impl PseudoElement {
             PseudoElement::Backdrop => "backdrop",
             PseudoElement::FileSelectorButton => "file-selector-button",
             PseudoElement::DetailsContent => "details-content",
-            PseudoElement::Slotted(compound) => {
+            PseudoElement::Slotted(compound, inner) => {
                 let _ = write!(out, "::slotted({compound})");
+                if let Some(inner) = inner {
+                    inner.write(out);
+                }
                 return;
             }
             PseudoElement::Cue(all) => {
@@ -218,15 +222,21 @@ impl PseudoElement {
                 let _ = write!(out, "::cue({})", all.join(", "));
                 return;
             }
-            PseudoElement::Part(names) => {
+            PseudoElement::Part(part) => {
                 out.push_str("::part(");
-                for (at, name) in names.iter().enumerate() {
+                for (at, name) in part.names.iter().enumerate() {
                     if at > 0 {
                         out.push(' ');
                     }
                     write_name(out, name.as_str());
                 }
                 out.push(')');
+                for test in &part.tests {
+                    write_simple(out, test);
+                }
+                if let Some(inner) = &part.inner {
+                    inner.write(out);
+                }
                 return;
             }
             PseudoElement::Highlight(name) => {
@@ -260,10 +270,12 @@ impl Display for Selector {
         let mut out = String::new();
         let count = self.parts.len();
         for (at, (compound, _)) in self.parts.iter().enumerate().rev() {
-            let is_anchor = compound.0.len() == 1 && compound.0[0] == Simple::Anchor;
+            let is_left_out = |compound: &Compound| {
+                matches!(compound.0[..], [Simple::Anchor] | [Simple::Implied])
+            };
+            let is_anchor = is_left_out(compound);
             if at + 1 < count {
-                let before = &self.parts[at + 1].0;
-                let is_after_anchor = before.0.len() == 1 && before.0[0] == Simple::Anchor;
+                let is_after_anchor = is_left_out(&self.parts[at + 1].0);
                 out.push_str(match (self.parts[at].1, is_after_anchor) {
                     (Combinator::Descendant, true) => "",
                     (Combinator::Child, true) => "> ",

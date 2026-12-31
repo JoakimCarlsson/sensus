@@ -1948,7 +1948,7 @@ pub const CLASSES: &[Class] = &[
                 let RuleKind::Scope(_, end) = &own.rule.kind else {
                     return Ok(Value::NULL);
                 };
-                scope_text(web, end.as_ref().map(css::sheet::scope_end_text))
+                scope_text(web, end.as_ref().map(ToString::to_string))
             }),
         ],
     ),

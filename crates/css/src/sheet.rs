@@ -334,6 +334,9 @@ struct Rules<'s> {
     namespaces: Namespaces,
     /// The selectors of the rule around.
     around: Option<SelectorList>,
+    /// Whether the rules are right in `@scope`, where selectors may be
+    /// relative to its root.
+    is_scoped: bool,
     /// How deep the rules are.
     depth: usize,
 }
@@ -503,7 +506,7 @@ impl Rules<'_> {
         }
         let inside = scanner.block();
         let tokens = tokens(self.source.text[prelude].trim_end());
-        let selectors = SelectorList::from_tokens(&tokens, &self.namespaces, self.around.as_ref())?;
+        let selectors = self.selectors(&tokens)?;
         Some(self.style_with(selectors, inside))
     }
 
@@ -516,6 +519,7 @@ impl Rules<'_> {
         }
         let mut inner = Rules {
             around: Some(selectors.clone()),
+            is_scoped: false,
             depth: self.depth + 1,
             ..self.clone()
         };
@@ -739,6 +743,7 @@ impl Rules<'_> {
                 let (start, end) = self.scope(prelude)?;
                 let mut inner = Rules {
                     around: None,
+                    is_scoped: true,
                     depth: self.depth + 1,
                     ..self.clone()
                 };
@@ -753,7 +758,7 @@ impl Rules<'_> {
                 let rules = self.inner(inside, is_nested);
                 Some(make(RuleKind::Starting, rules))
             }
-            _ if is_nested => None,
+            _ if is_nested && !(self.is_scoped && self.around.is_none()) => None,
             "function" => {
                 let mut function = crate::function::read_prelude(prelude)?;
                 function.body = self.statements(inside, 0);
@@ -838,30 +843,46 @@ impl Rules<'_> {
         }
     }
 
+    /// Reads selectors as what is around them has it: relative to the rule
+    /// around, or to the scoping root in `@scope`.
+    fn selectors(&self, tokens: &[Token]) -> Option<SelectorList> {
+        match &self.around {
+            None if self.is_scoped => SelectorList::scoped(tokens, &self.namespaces),
+            around => SelectorList::from_tokens(tokens, &self.namespaces, around.as_ref()),
+        }
+    }
+
     /// Reads where `@scope` starts and ends.
     fn scope(&self, prelude: &str) -> Option<(Option<SelectorList>, Option<SelectorList>)> {
         let pieces = split(prelude);
         let mut input = Input::new(prelude, &pieces);
-        let list = |input: &mut Input, around: Option<&SelectorList>| {
+        let list = |input: &mut Input, is_end: bool| {
             if !input.eat(&Token::ParenOpen) {
                 return None;
             }
             let from = input.offset();
             let end = input.skip_group();
             let tokens = tokens(input.between(from, end).trim());
-            SelectorList::from_tokens(&tokens, &self.namespaces, around)
+            let list = if is_end {
+                SelectorList::scoped(&tokens, &self.namespaces)?
+            } else {
+                self.selectors(&tokens)?
+            };
+            list.0
+                .iter()
+                .all(|selector| selector.pseudo.is_none())
+                .then_some(list)
         };
         input.skip_space();
         let mut start = None;
         if input.peek() == Some(&Token::ParenOpen) {
-            start = Some(list(&mut input, None)?);
+            start = Some(list(&mut input, false)?);
         }
         input.skip_space();
         let mut end = None;
         if input.eat_word(crate::Word::TO) {
             input.skip_space();
-            let scope = SelectorList::parse(":scope")?;
-            end = Some(list(&mut input, Some(&scope))?);
+            end = Some(list(&mut input, true)?);
             input.skip_space();
         }
         input.is_done().then_some((start, end))
@@ -1258,6 +1279,7 @@ impl Sheet {
             source: &source,
             namespaces: Namespaces::default(),
             around: None,
+            is_scoped: false,
             depth: 0,
         };
         let mut rules = Vec::new();
@@ -1291,6 +1313,7 @@ impl Sheet {
         drop(own);
         let mut nesting = None;
         let mut is_nested = false;
+        let mut is_scoped = false;
         let mut at = around.cloned();
         while let Some(rule) = at {
             match &rule.kind {
@@ -1301,6 +1324,7 @@ impl Sheet {
                 }
                 RuleKind::Scope(..) => {
                     is_nested = true;
+                    is_scoped = true;
                     break;
                 }
                 _ => {}
@@ -1312,6 +1336,7 @@ impl Sheet {
             source: &source,
             namespaces: self.namespaces.borrow().clone(),
             around: nesting,
+            is_scoped,
             depth: 0,
         };
         let rule = reader.single(is_nested).ok_or(RuleError::Syntax)?;
@@ -1466,18 +1491,22 @@ impl Rules<'_> {
 /// Reads the selectors of a rule again, as scripts set them.
 pub fn read_selectors(sheet: Option<&Sheet>, rule: &Rule, text: &str) -> Option<SelectorList> {
     let namespaces = sheet.map(|sheet| sheet.namespaces.borrow().clone());
-    let mut around = None;
+    let namespaces = namespaces.unwrap_or_default();
+    let tokens = tokens(text.trim());
     let mut at = rule.parent.borrow().upgrade();
     while let Some(rule) = at {
-        if let RuleKind::Style(selectors, _) = &rule.kind {
-            around = Some(selectors.borrow().clone());
-            break;
+        match &rule.kind {
+            RuleKind::Style(selectors, _) => {
+                let around = selectors.borrow();
+                return SelectorList::from_tokens(&tokens, &namespaces, Some(&around));
+            }
+            RuleKind::Scope(..) => return SelectorList::scoped(&tokens, &namespaces),
+            _ => {}
         }
         let parent = rule.parent.borrow().upgrade();
         at = parent;
     }
-    let tokens = tokens(text.trim());
-    SelectorList::from_tokens(&tokens, &namespaces.unwrap_or_default(), around.as_ref())
+    SelectorList::from_tokens(&tokens, &namespaces, None)
 }
 
 /// Writes the rules inside of another one.
@@ -1562,21 +1591,8 @@ fn write_scope(out: &mut String, start: Option<&SelectorList>, end: Option<&Sele
         let _ = write!(out, " ({start})");
     }
     if let Some(end) = end {
-        let _ = write!(out, " to ({})", scope_end_text(end));
+        let _ = write!(out, " to ({end})");
     }
-}
-
-/// Writes where a scope ends, without what was only implied.
-pub fn scope_end_text(end: &SelectorList) -> String {
-    let texts = end.0.iter().map(|selector| {
-        let text = selector.to_string();
-        match text.strip_prefix("& ") {
-            Some(rest) if !rest.starts_with(['>', '+', '~']) => rest.to_owned(),
-            Some(rest) => rest.to_owned(),
-            None => text,
-        }
-    });
-    texts.collect::<Vec<_>>().join(", ")
 }
 
 impl Rule {

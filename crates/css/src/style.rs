@@ -871,6 +871,40 @@ fn rule_widths(value: &Value, basis: &Basis) -> Value {
     }
 }
 
+/// Works out one function of `filter`: what was left out is filled in, and
+/// amounts become numbers in the range they can have.
+fn compute_filter(item: &Value, basis: &Basis) -> Value {
+    let Some(function) = item.as_function() else {
+        return generic(item, basis);
+    };
+    let first = function.items.first().map(|own| generic(own, basis));
+    let share = || {
+        first
+            .as_ref()
+            .and_then(Value::share)
+            .unwrap_or(1.0)
+            .max(0.0)
+    };
+    let made = match function.name {
+        Word::DROP_SHADOW => {
+            let items = Value::list(function.items.clone());
+            let shadow = compute_shadow(Property::TEXT_SHADOW, &items, basis);
+            return Value::function(function.name, shadow.items().to_vec());
+        }
+        Word::BLUR => {
+            let length = first.as_ref().and_then(|own| own.resolve(0.0));
+            Value::px(length.unwrap_or(0.0).max(0.0))
+        }
+        Word::HUE_ROTATE => first.unwrap_or(Value::Size(0.0, Unit::Deg)),
+        Word::BRIGHTNESS | Word::CONTRAST | Word::SATURATE => Value::Number(share()),
+        Word::GRAYSCALE | Word::INVERT | Word::OPACITY | Word::SEPIA => {
+            Value::Number(share().min(1.0))
+        }
+        _ => return generic(item, basis),
+    };
+    Value::function(function.name, vec![made])
+}
+
 /// Works out the value of a property from what was declared.
 pub fn compute(property: Property, value: &Value, basis: &Basis) -> Value {
     if is_line_width(property) {
@@ -881,6 +915,10 @@ pub fn compute(property: Property, value: &Value, basis: &Basis) -> Value {
             Value::list(vec![value.clone(), Word::LINKS.into()])
         }
         Property::COLUMN_RULE_WIDTH | Property::ROW_RULE_WIDTH => rule_widths(value, basis),
+        Property::FILTER | Property::BACKDROP_FILTER if value.word().is_none() => {
+            let items = value.items().iter();
+            Value::list(items.map(|item| compute_filter(item, basis)).collect())
+        }
         Property::FONT_WEIGHT => match value.word() {
             Some(Word::NORMAL) => Value::Number(400.0),
             Some(Word::BOLD) => Value::Number(700.0),

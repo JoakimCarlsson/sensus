@@ -213,7 +213,7 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
 fn supports_selector(text: &str, namespaces: &Namespaces) -> bool {
     let pieces = split(text);
     let tokens: Vec<Token> = pieces.into_iter().map(|piece| piece.token).collect();
-    SelectorList::from_tokens(&tokens, namespaces, None).is_some_and(|list| list.0.len() == 1)
+    SelectorList::is_supported_selector(&tokens, namespaces)
 }
 
 /// Reads the condition of `@supports`.
@@ -279,12 +279,17 @@ pub fn read_supports(input: &mut Input, namespaces: &Namespaces) -> Option<Condi
     read(input, true, &test)
 }
 
-/// Reports whether what `@supports` asks for is supported.
+/// Reports whether what `@supports` asks for is supported. What is not known
+/// is not, so that `not` of it holds.
 pub fn is_supported(condition: &Condition<Support>) -> bool {
-    let test = |support: &Support| match support {
-        Support::Declaration(_, holds) | Support::Function(_, holds) => Some(*holds),
-    };
-    condition.holds(&test).unwrap_or(false)
+    match condition {
+        Condition::Test(Support::Declaration(_, holds) | Support::Function(_, holds)) => *holds,
+        Condition::Not(inner) => !is_supported(inner),
+        Condition::And(list) => list.iter().all(is_supported),
+        Condition::Or(list) => list.iter().any(is_supported),
+        Condition::Group(inner) => is_supported(inner),
+        Condition::Unknown(_) => false,
+    }
 }
 
 /// Reads the text of a condition, as `CSS.supports()` takes it.

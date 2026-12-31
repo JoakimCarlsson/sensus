@@ -151,18 +151,18 @@ fn divisor(one: usize, other: usize) -> usize {
 impl Mixer {
     /// Mixes two lengths that may have percentages.
     fn length(&self, one: &Value, other: &Value) -> Option<Value> {
-        if self.way == Way::Between(1.0) {
+        let is_percent = |value: &Value| matches!(value, Value::Percent(_));
+        let has = (one.has_percent(), other.has_percent());
+        if self.way == Way::Between(1.0) && (has.1 || !has.0) {
             return Some(other.clone());
         }
         let (first, second) = self.way.weights();
         if let (Some(own), Some(to)) = (linear(one), linear(other)) {
             let pixels = own.0 * first + to.0 * second;
             let percent = own.1 * first + to.1 * second;
-            let has = (one.has_percent(), other.has_percent());
-            let is_percent = |value: &Value| matches!(value, Value::Percent(_));
             return Some(if has == (false, false) {
                 Value::px(pixels)
-            } else if is_percent(one) && is_percent(other) {
+            } else if is_percent(one) && is_percent(other) || pixels == 0.0 {
                 Value::Percent(percent)
             } else {
                 sum(pixels, percent)
@@ -315,8 +315,10 @@ impl Mixer {
         let count = own.len() * to.len() / divisor(own.len(), to.len());
         let layers = (0..count).map(|at| {
             let (own, to) = (own[at % own.len()], to[at % to.len()]);
+            let is_single = own.len() == 1 && to.len() == 1;
             let (own, to) = (doubled(own), doubled(to));
-            self.items(&own, &to).map(halved)
+            self.items(&own, &to)
+                .map(|made| if is_single { halved(made) } else { made })
         });
         let layers: Option<Vec<Vec<Value>>> = layers.collect();
         Some(Value::list(join_layers(layers?)))

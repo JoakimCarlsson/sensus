@@ -553,7 +553,8 @@ impl Reader<'_, '_, '_> {
 
 /// Rounds a number to a multiple of another one.
 fn round(way: Word, value: f64, step: f64) -> f64 {
-    if step == 0.0 || value.is_infinite() && step.is_infinite() {
+    let is_no_number = value.is_nan() || step.is_nan();
+    if is_no_number || step == 0.0 || value.is_infinite() && step.is_infinite() {
         return f64::NAN;
     }
     if value.is_infinite() {
@@ -651,7 +652,9 @@ fn apply(name: Word, given: &[&Value]) -> Option<Value> {
             }
             same(value - step * (value / step).floor())
         }
-        Word::REM => same(if number(1).is_infinite() {
+        Word::REM => same(if number(0).is_infinite() {
+            f64::NAN
+        } else if number(1).is_infinite() {
             number(0)
         } else {
             number(0) % number(1)
@@ -675,9 +678,17 @@ fn apply(name: Word, given: &[&Value]) -> Option<Value> {
         Word::ACOS => angle(number(0).acos()),
         Word::ATAN => angle(number(0).atan()),
         Word::ATAN2 => angle(number(0).atan2(number(1))),
-        Word::POW => plain(number(0).powf(number(1))),
+        Word::POW => {
+            let (base, power) = (number(0), number(1));
+            plain(if base.abs() == 1.0 && power.is_infinite() {
+                f64::NAN
+            } else {
+                base.powf(power)
+            })
+        }
         Word::SQRT => plain(number(0).sqrt()),
         Word::EXP => plain(number(0).exp()),
+        Word::LOG if given.len() == 2 && number(1) == 1.0 => plain(f64::NAN),
         Word::LOG if given.len() == 2 => plain(number(0).ln() / number(1).ln()),
         Word::LOG => plain(number(0).ln()),
         Word::PROGRESS => {

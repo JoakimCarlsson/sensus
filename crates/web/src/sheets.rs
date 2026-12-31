@@ -171,6 +171,17 @@ fn is_style(node: NodeRef) -> bool {
     })
 }
 
+/// Returns where a scope without a start begins in the sheet of an element of
+/// the tree under `top`: at its parent, or at the host if that is the shadow
+/// root.
+fn scope_root_of(owner: NodeRef, top: NodeRef) -> NodeRef {
+    match owner.parent() {
+        Some(parent) if parent.as_element().is_some() => parent,
+        Some(parent) => parent.as_shadow().map_or(top, |shadow| shadow.host),
+        None => top,
+    }
+}
+
 /// Returns the words of the `rel` attribute that matter: whether there is a
 /// style sheet and whether it is only offered.
 fn sheet_words(node: NodeRef) -> (bool, bool) {
@@ -349,8 +360,12 @@ impl Web {
             tops.extend(nodes.filter(|node| node.as_shadow().is_some()));
         }
         for top in tops {
-            let owned = owners_in(top).into_iter().filter_map(owned);
-            let mut sheets: Vec<Rc<Sheet>> = owned.map(|owned| owned.sheet.clone()).collect();
+            let owned = owners_in(top)
+                .into_iter()
+                .filter_map(|node| Some((scope_root_of(node, top), owned(node)?)));
+            let (mut roots, mut sheets): (Vec<NodeRef>, Vec<Rc<Sheet>>) = owned
+                .map(|(root, owned)| (root, owned.sheet.clone()))
+                .unzip();
             let adopted = self.adopted_sheets(top);
             for sheet in &adopted {
                 self.read_motion(document, sheet);
@@ -358,9 +373,10 @@ impl Web {
             for sheet in sheets.iter().chain(&adopted) {
                 looks.asks.set(looks.asks.get() || asks_containers(sheet));
             }
+            roots.resize(roots.len() + adopted.len(), top);
             sheets.extend(adopted);
             if !sheets.is_empty() {
-                styles.set_sheets(top, &sheets);
+                styles.set_owned_sheets(top, &sheets, &roots);
             }
             all.extend(sheets);
         }

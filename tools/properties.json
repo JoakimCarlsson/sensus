@@ -1169,27 +1169,32 @@
     "overscroll-behavior": [
       false,
       "auto",
-      "[ auto | contain | none ]{1,2}"
+      "[ auto | contain | none | chain ]{1,2}"
     ],
     "overscroll-behavior-x": [
       false,
       "auto",
-      "auto | contain | none"
+      "auto | contain | none | chain"
     ],
     "overscroll-behavior-y": [
       false,
       "auto",
-      "auto | contain | none"
+      "auto | contain | none | chain"
     ],
     "overscroll-behavior-block": [
       false,
       "auto",
-      "auto | contain | none"
+      "auto | contain | none | chain"
     ],
     "overscroll-behavior-inline": [
       false,
       "auto",
-      "auto | contain | none"
+      "auto | contain | none | chain"
+    ],
+    "zoom": [
+      false,
+      "1",
+      "normal | <number [0,∞]> | <percentage [0,∞]>"
     ],
     "line-clamp": [
       false,

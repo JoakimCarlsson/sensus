@@ -403,7 +403,16 @@ impl Reader<'_, '_> {
                 drop_decimal_style(*word, &mut items);
                 drop_default_radii(*word, &mut items);
                 tidy_shape(*word, &mut items);
+                let is_filter =
+                    matches!(self.property, Property::FILTER | Property::BACKDROP_FILTER);
+                if is_filter && !tidy_filter(*word, &mut items) {
+                    return false;
+                }
                 if is_gradient(*word) {
+                    let is_radial = word.name().ends_with("radial-gradient");
+                    if is_radial && !is_sound_radial(&items) {
+                        return false;
+                    }
                     drop_shape(&mut items);
                     tidy_gradient(&mut items);
                 }
@@ -1320,6 +1329,84 @@ fn tidy_palette_mix(items: &mut Vec<Value>) {
         .join(&Value::Mark(','));
 }
 
+/// Brings a function of `filter` into its form: shares that cannot be more
+/// than all are cut off there. Fails for what is negative and must not be.
+fn tidy_filter(name: Word, items: &mut [Value]) -> bool {
+    match name {
+        Word::HUE_ROTATE => true,
+        Word::DROP_SHADOW => {
+            let mut lengths = items
+                .iter()
+                .filter(|item| matches!(item, Value::Size(..) | Value::Calc(_)));
+            !matches!(lengths.nth(2), Some(Value::Size(blur, _)) if *blur < 0.0)
+        }
+        _ => {
+            let has_limit = matches!(
+                name,
+                Word::GRAYSCALE | Word::INVERT | Word::OPACITY | Word::SEPIA
+            );
+            match items.first_mut() {
+                Some(Value::Size(amount, _)) => *amount >= 0.0,
+                Some(Value::Number(amount)) => {
+                    let is_fine = *amount >= 0.0;
+                    if has_limit {
+                        *amount = amount.min(1.0);
+                    }
+                    is_fine
+                }
+                Some(Value::Percent(amount)) => {
+                    let is_fine = *amount >= 0.0;
+                    if has_limit {
+                        *amount = amount.min(100.0);
+                    }
+                    is_fine
+                }
+                _ => true,
+            }
+        }
+    }
+}
+
+/// Reports whether the sizes of a radial gradient fit its shape: a circle has
+/// at most one, which is a length, and a single one that is a percentage needs
+/// an ellipse with another.
+fn is_sound_radial(items: &[Value]) -> bool {
+    let prefix = items
+        .split(|item| *item == Value::Mark(',') || item.is(Word::AT))
+        .next()
+        .unwrap_or_default();
+    let is_size =
+        |item: &&Value| matches!(item, Value::Size(..) | Value::Percent(_) | Value::Calc(_));
+    let is_extent = |item: &&Value| {
+        matches!(
+            item.word(),
+            Some(
+                Word::CLOSEST_SIDE
+                    | Word::CLOSEST_CORNER
+                    | Word::FARTHEST_SIDE
+                    | Word::FARTHEST_CORNER
+            )
+        )
+    };
+    if prefix
+        .iter()
+        .any(|item| !is_size(&item) && item.word().is_none())
+    {
+        return true;
+    }
+    let sizes: Vec<&Value> = prefix.iter().filter(is_size).collect();
+    let extents = prefix.iter().filter(is_extent).count();
+    let has = |word: Word| prefix.iter().any(|item| item.is(word));
+    let lone_percent = sizes.len() == 1 && extents == 0 && sizes[0].has_percent();
+    if has(Word::CIRCLE) {
+        sizes.len() + extents <= 1 && !sizes.iter().any(|size| size.has_percent())
+    } else if has(Word::ELLIPSE) {
+        sizes.len() != 1 || extents == 1
+    } else {
+        !lone_percent
+    }
+}
+
 /// Reports whether a function makes a gradient.
 fn is_gradient(word: Word) -> bool {
     word.name().ends_with("gradient")
@@ -1624,26 +1711,21 @@ fn tidy(property: Property, mut items: Vec<Value>) -> Value {
                 items[0] = Word::AUTO.into();
             }
         }
-        Property::OVERFLOW_CLIP_MARGIN
-            if items[0].is(Word::PADDING_BOX) && is_only_zero(&items) =>
-        {
-            items = vec![Value::ZERO];
-        }
-        Property::OVERFLOW_CLIP_MARGIN if items.len() == 2 => {
-            if items[1] == Value::ZERO {
-                items.pop();
-            } else {
-                items.retain(|item| !item.is(Word::PADDING_BOX));
+        Property::OVERFLOW_CLIP_MARGIN => {
+            let is_padding = items[0].is(Word::PADDING_BOX);
+            if items.len() == 2 {
+                if items[1] == Value::ZERO && !is_padding {
+                    items.pop();
+                } else {
+                    items.retain(|item| !item.is(Word::PADDING_BOX));
+                }
+            } else if is_padding {
+                items[0] = Value::ZERO;
             }
         }
         _ => {}
     }
     Value::list(items)
-}
-
-/// Reports whether nothing but a length of zero follows the first of some items.
-fn is_only_zero(items: &[Value]) -> bool {
-    items[1..].iter().all(|item| *item == Value::ZERO)
 }
 
 /// Removes the brackets of lines without names, also inside `repeat()`.

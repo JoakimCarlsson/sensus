@@ -133,6 +133,20 @@ pub struct Matcher<'e> {
     is_nameless: bool,
 }
 
+/// Reports whether a simple selector speaks of the root of the scope, itself
+/// or inside of `:is()`, `:where()` and `:not()`.
+pub(crate) fn names_scope(simple: &Simple) -> bool {
+    match simple {
+        Simple::Scope | Simple::Nesting | Simple::Implied | Simple::Parent(_) => true,
+        Simple::Is(list) | Simple::Where(list) | Simple::Not(list) => list.0.iter().any(|own| {
+            own.parts
+                .iter()
+                .any(|(compound, _)| compound.0.iter().any(names_scope))
+        }),
+        _ => false,
+    }
+}
+
 /// Returns a node and its ancestors, the nearest first.
 fn inclusive_ancestors(node: NodeRef) -> impl Iterator<Item = NodeRef> {
     std::iter::once(node).chain(node.ancestors())
@@ -290,22 +304,23 @@ impl<'e> Matcher<'e> {
 
     /// Returns the parent element, or the host above a shadow tree the
     /// selectors come from.
-    fn parent(&self, node: NodeRef) -> Option<NodeRef> {
+    pub(crate) fn parent(&self, node: NodeRef) -> Option<NodeRef> {
         if Some(node) == self.host {
             return None;
         }
         let parent = node.parent()?;
+        let is_top = self.scope == Some(parent) || self.anchor == Some(parent);
         match parent.kind() {
             Kind::Element => Some(parent),
-            Kind::Shadow => self.host.filter(|host| {
-                parent
-                    .as_shadow()
-                    .is_some_and(|shadow| shadow.host == *host)
-            }),
-            Kind::Fragment if self.scope == Some(parent) || self.anchor == Some(parent) => {
-                Some(parent)
-            }
-            _ => None,
+            Kind::Shadow => self
+                .host
+                .filter(|host| {
+                    parent
+                        .as_shadow()
+                        .is_some_and(|shadow| shadow.host == *host)
+                })
+                .or(is_top.then_some(parent)),
+            _ => is_top.then_some(parent),
         }
     }
 
@@ -313,7 +328,7 @@ impl<'e> Matcher<'e> {
     pub fn matches_compound(&self, compound: &Compound, node: NodeRef) -> bool {
         let Some(element) = node.as_element() else {
             return compound.0.iter().all(|simple| match simple {
-                Simple::Scope => self.scope == Some(node),
+                Simple::Scope | Simple::Nesting | Simple::Implied => self.scope == Some(node),
                 Simple::Anchor => self.anchor == Some(node),
                 _ => false,
             });
@@ -327,7 +342,8 @@ impl<'e> Matcher<'e> {
         if self.host == Some(node) {
             let is_host =
                 |simple: &Simple| matches!(simple, Simple::Host(_) | Simple::HostContext(_));
-            if !compound.0.iter().any(is_host) {
+            let is_root = self.scope == Some(node) && compound.0.iter().any(names_scope);
+            if !is_root && !compound.0.iter().any(is_host) {
                 return false;
             }
         }
@@ -337,13 +353,24 @@ impl<'e> Matcher<'e> {
             .all(|simple| self.matches_simple(simple, node, element))
     }
 
+    /// Reports whether an element passes all of some tests, such as those that
+    /// follow `::part()`.
+    pub fn matches_tests(&self, tests: &[Simple], node: NodeRef) -> bool {
+        node.as_element().is_some_and(|element| {
+            tests
+                .iter()
+                .all(|test| self.matches_simple(test, node, element))
+        })
+    }
+
     /// Reports whether an element without a name passes one test.
     fn fits_nameless(&self, simple: &Simple, node: NodeRef) -> bool {
         match simple {
             Simple::Any(namespace) => fits(*namespace, Namespace::None),
             Simple::Is(list) | Simple::Where(list) => self.matches(list, node),
             Simple::Not(list) => !self.matches(list, node),
-            Simple::Root | Simple::Empty | Simple::Scope | Simple::Only(_) => true,
+            Simple::Root | Simple::Empty | Simple::Only(_) => true,
+            Simple::Scope | Simple::Nesting | Simple::Implied => true,
             _ => false,
         }
     }
@@ -390,7 +417,7 @@ impl<'e> Matcher<'e> {
                     .is_none_or(|text| text.data().is_empty()),
                 _ => true,
             }),
-            Simple::Scope => match self.scope {
+            Simple::Scope | Simple::Nesting | Simple::Implied => match self.scope {
                 Some(scope) => scope == node,
                 None => node
                     .parent()
