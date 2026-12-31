@@ -1179,6 +1179,7 @@ impl Engine<'_> {
         let mut below = vec![Len::ZERO; plan.rows.len()];
         let mut tall = Vec::new();
         let mut is_open = vec![true; plan.rows.len()];
+        let mut hollow: Vec<Option<Len>> = vec![None; plan.rows.len()];
         for (row, own) in plan.rows.iter().enumerate() {
             if let Some(height) = self.asked_height(own.id, axes, whole) {
                 rows[row].0 = height;
@@ -1209,7 +1210,13 @@ impl Engine<'_> {
                 }
             }
             let is_empty = fragment.baseline.is_none() && fragment.children.is_empty();
-            if !is_empty && self.is_on_line(cell.id) {
+            let is_on_line = self.is_on_line(cell.id);
+            if is_empty && is_on_line {
+                let under = own_frame.end();
+                let known = hollow[cell.row];
+                hollow[cell.row] = Some(known.map_or(under, |known| known.min(under)));
+            }
+            if !is_empty && is_on_line {
                 let line = fragment.baseline;
                 let line = line.unwrap_or(height - own_frame.end());
                 let row = &mut rows[cell.row];
@@ -1273,6 +1280,9 @@ impl Engine<'_> {
                 (0..rows.len()).collect()
             };
             grow_rows(&mut rows, &chosen, whole - gaps - used);
+        }
+        for (row, under) in rows.iter_mut().zip(hollow) {
+            row.1 = row.1.or(under.map(|under| row.0 - under));
         }
         rows
     }
