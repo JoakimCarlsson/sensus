@@ -50,7 +50,6 @@ struct Hints<'a> {
 /// Reads a length or percentage of old attributes.
 pub fn dimension(text: &str) -> Option<Value> {
     let text = text.trim_start_matches([' ', '\t', '\n', '\x0C', '\r']);
-    let text = text.strip_prefix('+').unwrap_or(text);
     let bytes = text.as_bytes();
     let digits = |from: usize| {
         let rest = bytes.get(from..).unwrap_or_default().iter();
