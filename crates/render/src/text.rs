@@ -434,7 +434,11 @@ impl Painter<'_> {
                 _ if has('\u{2010}') => "\u{2010}".to_owned(),
                 _ => "-".to_owned(),
             };
-            let made = set.shape(&text, "", Direction::Right, Spacing::default());
+            let spaced = Spacing {
+                letter: layout::inline::spacing_of(style, &set).letter,
+                ..Spacing::default()
+            };
+            let made = set.shape(&text, "", Direction::Right, spaced);
             if item.level % 2 == 1 {
                 at = -made.width;
             }

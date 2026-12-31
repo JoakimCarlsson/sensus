@@ -393,9 +393,6 @@ impl Part {
                 added += spacing.word;
             }
             glyphs[at].advance += added;
-            if is_reversed {
-                glyphs[at].x += added;
-            }
         }
     }
 }
