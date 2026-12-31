@@ -269,6 +269,9 @@ pub struct Roots {
     pub late_reactions: RefCell<Vec<NodeRef>>,
     /// What servers allowed when they were asked before requests.
     pub grants: RefCell<Vec<crate::fetching::Grant>>,
+    /// Whether the documents of each origin have agents of their own, as the
+    /// first of them decided.
+    pub clusters: RefCell<FastMap<String, bool>>,
     /// The form-associated custom elements, which changes of the tree may
     /// have something to tell.
     pub faces: RefCell<Vec<NodeRef>>,

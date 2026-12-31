@@ -1554,9 +1554,16 @@ impl Web {
         scope.is_isolated.set(is_isolated);
         self.hide_shared_memory(global, is_isolated);
         let wish = response.header("origin-agent-cluster").map(str::trim);
+        let origin = self.origin_of(global);
         let is_keyed = match (is_local, around) {
+            _ if origin == "null" => true,
             (true, Some(around)) => around.window().is_keyed.get(),
-            _ => wish != Some("?0"),
+            _ => *self
+                .roots
+                .clusters
+                .borrow_mut()
+                .entry(origin)
+                .or_insert(wish == Some("?1")),
         };
         scope
             .window()
