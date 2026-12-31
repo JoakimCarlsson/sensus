@@ -266,7 +266,7 @@ impl Clipping {
     pub fn of(own: &LayoutBox) -> Clipping {
         let style = &own.style;
         let words = [Property::OVERFLOW_X, Property::OVERFLOW_Y].map(|axis| style.word(axis));
-        let is_contained = crate::tree::contains(style, Word::PAINT);
+        let is_contained = own.is_contained(Word::PAINT);
         let is_visible = words.map(|word| word == Word::VISIBLE && !is_contained);
         let is_shapes = matches!(own.kind, Kind::Shapes(_));
         let is_loose = words.contains(&Word::CLIP) || is_visible != [false; 2] || is_shapes;

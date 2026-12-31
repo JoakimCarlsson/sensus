@@ -1126,6 +1126,11 @@ impl<'a> Engine<'a> {
             Some(least) if value.is(Word::AUTO) => content.max(least),
             _ => content,
         };
+        let content = if self.tree[id].is(flag::SIZED_BLOCK) {
+            self.contained_size(id, false) + frame.block()
+        } else {
+            content
+        };
         let known = known.or_else(|| {
             let is_open = matches!(value, Value::Word(_) | Value::Percent(_) | Value::Calc(_));
             if !is_open {
@@ -1137,11 +1142,6 @@ impl<'a> Engine<'a> {
                 && !self.tree[id].is_replaced();
             Some(if holds { own.max(content) } else { own })
         });
-        let content = if self.tree[id].is(flag::SIZED_BLOCK) {
-            self.contained_size(id, false) + frame.block()
-        } else {
-            content
-        };
         let known = known.or_else(|| {
             let function = as_calc_size(value)?;
             let based = |_: &Value| {
@@ -1986,8 +1986,11 @@ impl<'a> Engine<'a> {
             true => line.max(Len::ZERO).min(size.block),
             false => line,
         };
-        fragment.baseline = baseline.map(seen);
-        fragment.last_baseline = last_baseline.map(seen);
+        let own = &self.tree[id];
+        if !(own.is(flag::HOLDS_FIXED) && own.is_contained(Word::LAYOUT)) {
+            fragment.baseline = baseline.map(seen);
+            fragment.last_baseline = last_baseline.map(seen);
+        }
         fragment.extra = extra;
         fragment.is_bad = is_bad;
         let content = Logical::new(

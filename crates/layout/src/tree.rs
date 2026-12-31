@@ -427,6 +427,22 @@ impl LayoutBox {
         matches!(self.kind, Kind::Inline | Kind::Ruby | Kind::RubyText)
     }
 
+    /// Reports whether its style asks for a kind of containment that applies to
+    /// a box of this kind: none but that of style applies to letters in lines or
+    /// to rows and columns, and that of size to no table or cell either.
+    pub fn is_contained(&self, wanted: Word) -> bool {
+        let is_exempt = match wanted {
+            Word::STYLE => false,
+            Word::SIZE | Word::INLINE_SIZE => {
+                self.is_inline_box()
+                    || self.is_table_part()
+                    || matches!(self.kind, Kind::Table | Kind::Cell)
+            }
+            _ => self.is_inline_box() || self.is_table_part(),
+        };
+        !is_exempt && contains(&self.style, wanted)
+    }
+
     /// Reports whether it is a row or column of a table, or several.
     pub fn is_table_part(&self) -> bool {
         matches!(
@@ -1721,7 +1737,8 @@ impl Builder<'_> {
             flags |= flag::HOLDS_OUT;
         }
         if !is_line_part {
-            let is_contained = contains(&style, Word::LAYOUT) || contains(&style, Word::PAINT);
+            let is_contained = self.tree[id].is_contained(Word::LAYOUT)
+                || self.tree[id].is_contained(Word::PAINT);
             if is_transformed(&style)
                 || is_contained
                 || has(&style, Property::TRANSFORM_STYLE, Word::FLAT)
@@ -1745,10 +1762,10 @@ impl Builder<'_> {
             if is_contained {
                 flags |= flag::CONTEXT;
             }
-            if contains(&style, Word::SIZE) {
+            if self.tree[id].is_contained(Word::SIZE) {
                 flags |= flag::SIZED_INLINE | flag::SIZED_BLOCK;
             }
-            if contains(&style, Word::INLINE_SIZE) {
+            if self.tree[id].is_contained(Word::INLINE_SIZE) {
                 flags |= flag::SIZED_INLINE;
             }
             let is_open =
@@ -1769,7 +1786,7 @@ impl Builder<'_> {
                     flags |= flag::HIDES;
                 }
             }
-            if contains(&style, Word::PAINT) {
+            if self.tree[id].is_contained(Word::PAINT) {
                 flags |= flag::HIDES;
             }
             let has_columns = has(&style, Property::COLUMN_COUNT, Word::AUTO)
