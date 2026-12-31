@@ -172,6 +172,122 @@ pub fn between_tracks(
         .collect()
 }
 
+/// An item in grid lanes.
+pub struct Laid {
+    /// The lanes it is in.
+    pub lanes: Range<usize>,
+    /// Where it starts in the direction items are stacked in.
+    pub start: Len,
+    /// Where it ends there.
+    pub end: Len,
+}
+
+/// Returns the gaps between grid lanes, and those between the items in them.
+/// `lanes` are where each lane starts with its size, `gap` the space between two
+/// items in a lane and `size` how far the lanes go. A gap between lanes ends
+/// where an item spans it.
+pub fn between_lanes(
+    lanes: &[(Len, Len)],
+    items: &[Laid],
+    gap: Len,
+    size: Len,
+) -> (Vec<Gap>, Vec<Gap>) {
+    let is_after = |item: &Laid| {
+        let mut others = items.iter();
+        others.any(|other| {
+            other.start < item.start
+                && other.lanes.start < item.lanes.end
+                && item.lanes.start < other.lanes.end
+        })
+    };
+    let followers: Vec<&Laid> = items.iter().filter(|item| is_after(item)).collect();
+    let inner = followers.iter().map(|item| {
+        let own = &lanes[item.lanes.clone()];
+        let (first, last) = (own[0], own[own.len() - 1]);
+        let crossing = own.windows(2).enumerate().map(|(at, pair)| Joint {
+            near: pair[0].0 + pair[0].1,
+            far: pair[1].0,
+            cross: Some(item.lanes.start + at),
+        });
+        let before = item.lanes.start.checked_sub(1).map(|lane| Joint {
+            near: lanes[lane].0 + lanes[lane].1,
+            far: first.0,
+            cross: Some(lane),
+        });
+        let after = lanes.get(item.lanes.end).map(|lane| Joint {
+            near: last.0 + last.1,
+            far: lane.0,
+            cross: Some(item.lanes.end - 1),
+        });
+        let mut joints = vec![before.unwrap_or(end(first.0))];
+        joints.extend(crossing);
+        joints.push(after.unwrap_or(end(last.0 + last.1)));
+        Gap {
+            at: item.start - gap.half(),
+            space: gap,
+            stretches: vec![OPEN; joints.len() - 1],
+            joints,
+        }
+    });
+    let outer = lanes.windows(2).enumerate().map(|(number, pair)| {
+        let touches =
+            |item: &Laid| item.lanes.contains(&number) || item.lanes.contains(&(number + 1));
+        let spans =
+            |item: &Laid| item.lanes.contains(&number) && item.lanes.contains(&(number + 1));
+        let mut crossing: Vec<Joint> = Vec::new();
+        for (cross, item) in followers.iter().enumerate().filter(|own| touches(own.1)) {
+            crossing.push(Joint {
+                near: item.start - gap,
+                far: item.start,
+                cross: Some(cross),
+            });
+        }
+        for item in items.iter().filter(|item| spans(item) && item.end < size) {
+            let has_next = crossing.iter().any(|joint| joint.near == item.end);
+            if !has_next {
+                crossing.push(Joint {
+                    near: item.end,
+                    far: (item.end + gap).min(size),
+                    cross: None,
+                });
+            }
+        }
+        crossing.sort_unstable_by_key(|joint| (joint.near, joint.far));
+        let mut joints = vec![end(Len::ZERO)];
+        for joint in crossing {
+            match joints.last_mut() {
+                Some(last) if last.far > Len::ZERO && joint.near < last.far => {
+                    last.far = last.far.max(joint.far);
+                }
+                _ => joints.push(joint),
+            }
+        }
+        joints.push(end(size));
+        let stretches = joints.windows(2).map(|own| {
+            let (from, to) = (own[0].far, own[1].near);
+            let seen = |item: &&Laid| item.start < to && item.end > from;
+            let has = |lane: usize| {
+                items
+                    .iter()
+                    .filter(seen)
+                    .any(|item| item.lanes.contains(&lane))
+            };
+            Stretch {
+                is_blocked: items.iter().filter(seen).any(spans),
+                before: has(number),
+                after: has(number + 1),
+            }
+        });
+        Gap {
+            at: (pair[0].0 + pair[0].1 + pair[1].0).half(),
+            space: pair[1].0 - pair[0].0 - pair[0].1,
+            stretches: stretches.collect(),
+            joints,
+        }
+    });
+    (outer.collect(), inner.collect())
+}
+
 /// A line of flexible items.
 pub struct FlexLine {
     /// Where the line starts across the items, with its size.

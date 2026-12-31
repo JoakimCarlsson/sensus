@@ -9,6 +9,7 @@ use crate::align::{self, Placement, Spread};
 use crate::baseline::Offers;
 use crate::engine::{Builder, Engine, Range, Space, length};
 use crate::fragment::{Extra, Fragment, Rules};
+use crate::gaps::{Container, Gaps, Laid, between_lanes, has_rules};
 use crate::geometry::{Len, Logical};
 use crate::subgrid::Lent;
 use crate::tree::BoxId;
@@ -914,7 +915,38 @@ impl Engine<'_> {
             },
             names: plan.names,
         };
-        builder.extra = Some(Box::new(Extra::Grid(rules, None)));
+        let drawn = has_rules(self.style(id)).then(|| {
+            let gone = if is_column {
+                &plan.gone_columns
+            } else {
+                &plan.gone_rows
+            };
+            let shown = pairs(if is_column { &columns } else { &rows });
+            let shown = shown.into_iter().zip(gone).filter(|own| !*own.1);
+            let shown: Vec<_> = shown.map(|own| own.0).collect();
+            let before = |end: usize| gone[..end].iter().filter(|gone| !**gone).count();
+            let laid = stacked.iter().map(|own| Laid {
+                lanes: before(own.span.start)..before(own.span.end),
+                start: own.at + shift,
+                end: own.at + own.size + shift,
+            });
+            let laid: Vec<Laid> = laid.filter(|own| !own.lanes.is_empty()).collect();
+            let (outer, inner) = between_lanes(&shown, &laid, gap, whole);
+            let (columns, rows) = if is_column {
+                (outer, inner)
+            } else {
+                (inner, outer)
+            };
+            Gaps {
+                container: Container::Grid,
+                origin: Logical::new(left, start),
+                width,
+                columns,
+                rows,
+                seen: Gaps::WHOLE,
+            }
+        });
+        builder.extra = Some(Box::new(Extra::Grid(rules, drawn)));
         self.finish(builder, Logical::new(inline, block), space)
     }
 
