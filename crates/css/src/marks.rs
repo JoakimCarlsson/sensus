@@ -4,29 +4,30 @@
 use crate::selector::{Combinator, Compound, Selector, Simple};
 use dom::{Atom, NodeRef};
 
-/// One of 128 bits for each name, id, class and attribute.
+/// Two of 256 bits for each name, id, class and attribute, one in each half.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub struct Marks(u128);
+pub struct Marks([u128; 2]);
 
 impl Marks {
     /// Adds a name. `kind` keeps ids, classes, elements and attributes apart.
     #[inline]
     fn add(&mut self, kind: u32, name: Atom) {
         let mixed = (name.number() ^ kind << 28).wrapping_mul(0x9e37_79b1);
-        self.0 |= 1 << (mixed >> 25);
+        self.0[0] |= 1 << (mixed >> 25);
+        self.0[1] |= 1 << (mixed >> 18 & 127);
     }
 
     /// Returns both.
     #[inline]
     #[must_use]
     pub fn and(self, other: Marks) -> Marks {
-        Marks(self.0 | other.0)
+        Marks([self.0[0] | other.0[0], self.0[1] | other.0[1]])
     }
 
     /// Reports whether all of `wanted` are there.
     #[inline]
     pub fn have(self, wanted: Marks) -> bool {
-        wanted.0 & !self.0 == 0
+        (wanted.0[0] & !self.0[0]) | (wanted.0[1] & !self.0[1]) == 0
     }
 
     /// Returns what an element has.
