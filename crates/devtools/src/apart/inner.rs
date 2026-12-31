@@ -482,7 +482,7 @@ impl Host for Den {
             return;
         };
         let link = self.link(engine);
-        agent.workers.borrow_mut().push(Arc::downgrade(&link));
+        agent.adopt(&link, engine, is_apart);
         let twin = agent.loader().twin();
         self.run(engine, move |den, link| {
             let page = Page::worker(twin(), start);
@@ -525,6 +525,10 @@ impl Host for Den {
 
     fn crashed(&self, engine: u32, place: u32) {
         self.wire.send(&News::Crashed((engine, place)));
+    }
+
+    fn dismissed(&self, engine: u32) {
+        self.wire.send(&News::Ended(engine));
     }
 
     fn ended(&self, engine: u32) {

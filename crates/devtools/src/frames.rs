@@ -769,6 +769,7 @@ impl Watcher for Eyes {
         self.with(|agent| {
             agent.drop_contexts(global);
             let place = web.place_number(global);
+            agent.dismiss(place);
             if agent.root_of(place) == place && !web.is_closing(global) {
                 agent.emit(
                     place,
