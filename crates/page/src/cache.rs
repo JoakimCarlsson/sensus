@@ -60,13 +60,11 @@ impl Entry {
     /// Reports whether it is for the address `url` and the headers and cookies
     /// of a request.
     fn answers(&self, url: &str, request: &Request, sent: &Headers) -> bool {
-        let fits =
-            |(name, value): &(String, Option<String>)| sent.get(name) == value.as_deref();
+        let fits = |(name, value): &(String, Option<String>)| sent.get(name) == value.as_deref();
         self.url == url
             && self.with_cookies == request.sends_cookies
             && self.varies.iter().all(fits)
     }
-
 
     /// Returns how old it is in seconds.
     fn age(&self) -> f64 {
@@ -291,8 +289,8 @@ impl Cache {
     fn keep_part(&mut self, request: &Request, sent: &Headers, head: &Head, body: &[u8]) {
         let span = head.headers.get("content-range").and_then(content_range);
         let vary = head.headers.joined("vary").unwrap_or_default();
-        let is_explicit = seconds(&head.headers, "max-age").is_some()
-            || head.headers.contains("expires");
+        let is_explicit =
+            seconds(&head.headers, "max-age").is_some() || head.headers.contains("expires");
         let url = key_of(request);
         let has_whole = self
             .entries
@@ -316,7 +314,10 @@ impl Cache {
     fn find_part(&self, request: &Request, sent: &Headers) -> Option<Entry> {
         let range = single_range(request, sent)?;
         let url = key_of(request);
-        let entry = self.entries.iter().find(|entry| entry.answers(&url, request, sent))?;
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.answers(&url, request, sent))?;
         let is_free = ["force-cache", "only-if-cached"].contains(&&*request.cache);
         let is_checked = ["no-cache", "reload"].contains(&&*request.cache)
             || has_word(sent, "no-cache")
@@ -330,7 +331,11 @@ impl Cache {
         let held = entry.body.len() as u64;
         let span = match entry.head.status {
             200 => (0, held.checked_sub(1)?, held),
-            206 => entry.head.headers.get("content-range").and_then(content_range)?,
+            206 => entry
+                .head
+                .headers
+                .get("content-range")
+                .and_then(content_range)?,
             _ => return None,
         };
         let (at, from, to) = cut(range, held, span)?;
@@ -340,15 +345,13 @@ impl Cache {
         head.reason = "Partial Content".to_owned();
         head.headers
             .set("content-range", &format!("bytes {from}-{to}/{}", span.2));
-        head.headers
-            .set("content-length", &bytes.len().to_string());
+        head.headers.set("content-length", &bytes.len().to_string());
         Some(Entry {
             head,
             body: Arc::new(bytes.to_vec()),
             ..entry.clone()
         })
     }
-
 
     /// Forgets what a request that succeeded may have changed: its own address
     /// and those of the same origin that `Location` and `Content-Location`
@@ -401,11 +404,10 @@ fn key_of(request: &Request) -> String {
 /// Returns the header that asks for one range of bytes, if a request asks for
 /// that with no conditions of its own.
 fn single_range<'a>(request: &Request, sent: &'a Headers) -> Option<&'a str> {
-    let has_condition = request.headers.iter().any(|(name, _)| {
-        CONDITIONS
-            .iter()
-            .any(|own| own.eq_ignore_ascii_case(name))
-    });
+    let has_condition = request
+        .headers
+        .iter()
+        .any(|(name, _)| CONDITIONS.iter().any(|own| own.eq_ignore_ascii_case(name)));
     let range = sent.get("range")?.trim();
     (request.method == "GET" && !has_condition).then_some(range)
 }

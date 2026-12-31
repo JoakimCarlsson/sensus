@@ -211,7 +211,6 @@ impl Web {
         *window.ancestors.borrow_mut() = Some(list);
     }
 
-
     /// Makes the object between the prototypes of windows and event targets.
     pub fn new_window_properties(&self, parent: Obj, owner: Obj) -> Obj {
         let platform = Platform {

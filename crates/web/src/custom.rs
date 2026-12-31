@@ -247,9 +247,10 @@ impl Web {
                 match reaction {
                     Reaction::Upgrade(definition) => {
                         let is_barred = info.bars_markup.replace(false);
-                        barred = is_barred.then(|| definition.callbacks[Callback::Attribute as usize]);
-                        let upgraded =
-                            self.barring_markup(*node, is_barred, || self.upgrade(*node, definition));
+                        barred =
+                            is_barred.then(|| definition.callbacks[Callback::Attribute as usize]);
+                        let upgraded = self
+                            .barring_markup(*node, is_barred, || self.upgrade(*node, definition));
                         if let Err(error) = upgraded {
                             let _ = error;
                             let thrown = self.take_exception();
@@ -551,9 +552,9 @@ impl Web {
         }
         let is = info(node).map_or(Atom::EMPTY, |info| info.is.get());
         let is_defined = (element.local.as_str().contains('-') || !is.is_empty())
-            && self
-                .registry_of(node)
-                .is_some_and(|registry| self.find_definition(registry, element.local, is).is_some());
+            && self.registry_of(node).is_some_and(|registry| {
+                self.find_definition(registry, element.local, is).is_some()
+            });
         if is_defined {
             self.info(node).bars_markup.set(true);
         }

@@ -1546,7 +1546,11 @@ fn decode(web: &Web, this: Obj, _: &[Value]) -> Result {
             let web = Web::of(vm);
             let node = web.as_node(args.capture(0)).expect("it is an element");
             let promise = args.capture(1).as_object().expect("it is a promise");
-            web.await_picture(node, promise, args.capture(2).as_number().unwrap_or(0.0) as u32);
+            web.await_picture(
+                node,
+                promise,
+                args.capture(2).as_number().unwrap_or(0.0) as u32,
+            );
             Ok(Value::UNDEFINED)
         },
         vec![this.into(), promise.into(), ticket.into()],
