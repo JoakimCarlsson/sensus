@@ -3,7 +3,7 @@
 
 use crate::shaping::Shaped;
 use font::{Feature, Glyph, Request};
-use unicode::Script;
+use unicode::{Category, Script, category};
 
 /// What punctuation is to its neighbours.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,6 +61,8 @@ struct Mark {
     place: (usize, usize),
     /// What takes half of it away.
     half: Half,
+    /// Whether it still has its whole width.
+    is_full: bool,
 }
 
 /// Returns the mark a character at a byte is, if its font can make it half as
@@ -106,7 +108,7 @@ fn mark_at(shaped: &Shaped, c: char, at: usize, language: &str, script: Script) 
         y: (less.y - full.y) * scale,
     };
     let is_full = own.glyphs[number].advance >= full.advance * scale - 1.0;
-    if !is_full || half.advance >= 0.0 && class != Class::Middle {
+    if half.advance >= 0.0 && class != Class::Middle {
         return None;
     }
     let moved = if own.is_upright { -half.y } else { half.x };
@@ -119,6 +121,7 @@ fn mark_at(shaped: &Shaped, c: char, at: usize, language: &str, script: Script) 
         class,
         place: (piece, number),
         half,
+        is_full,
     })
 }
 
@@ -135,19 +138,34 @@ fn halve(shaped: &mut Shaped, mark: Mark) {
 
 /// Trims the punctuation of a shaped text that stands beside other
 /// punctuation: a closing mark before a closing or middle one, and an opening
-/// mark after any of the three.
+/// mark after any of the three. A narrow bracket counts as a neighbour too: one
+/// that closes after a closing mark, and one that opens before an opening one.
 pub(crate) fn trim_pairs(shaped: &mut Shaped, text: &str, language: &str, script: Script) {
     let mut before: Option<Mark> = None;
+    let mut last = None;
     for (at, c) in text.char_indices() {
-        let next = mark_at(shaped, c, at, language, script);
-        if let (Some(first), Some(second)) = (before, next) {
-            match (first.class, second.class) {
+        let next = mark_at(shaped, c, at, language, script).filter(|mark| mark.is_full);
+        let is = |c: char, wanted: Category| class_of(c).is_none() && category(c) == wanted;
+        match (before, next) {
+            (Some(first), Some(second)) => match (first.class, second.class) {
                 (Class::Close, Class::Close | Class::Middle) => halve(shaped, first),
                 (Class::Open | Class::Middle | Class::Close, Class::Open) => halve(shaped, second),
                 _ => {}
+            },
+            (Some(first), None) if first.class == Class::Close => {
+                if is(c, Category::ClosePunctuation) {
+                    halve(shaped, first);
+                }
             }
+            (None, Some(second)) if second.class == Class::Open => {
+                if last.is_some_and(|last| is(last, Category::OpenPunctuation)) {
+                    halve(shaped, second);
+                }
+            }
+            _ => {}
         }
         before = next;
+        last = Some(c);
     }
 }
 
@@ -162,9 +180,24 @@ pub(crate) fn edge_half(
     is_end: bool,
     language: &str,
 ) -> Option<f32> {
-    let mark = mark_at(shaped, c, at, language, unicode::script('国'))?;
+    let mark = mark_at(shaped, c, at, language, unicode::script('\u{56fd}'))?;
     let wanted = if is_end { Class::Close } else { Class::Open };
-    (mark.class == wanted).then_some(-mark.half.advance)
+    (mark.class == wanted && mark.is_full).then_some(-mark.half.advance)
+}
+
+/// Returns how much wider an opening mark at the start of a line is made
+/// again, if it was trimmed for the mark before it, which `before` is and which
+/// is on the line above.
+pub(crate) fn edge_restore(
+    shaped: &Shaped,
+    before: char,
+    c: char,
+    at: usize,
+    language: &str,
+) -> Option<f32> {
+    class_of(before)?;
+    let mark = mark_at(shaped, c, at, language, unicode::script('\u{56fd}'))?;
+    (mark.class == Class::Open && !mark.is_full).then_some(-mark.half.advance)
 }
 
 /// Trims a pair of marks of which the first ends one shaped text and the
@@ -184,8 +217,12 @@ pub(crate) fn trim_across(
     };
     let (one, two) = (read(first)?, read(second)?);
     let (is_first, shaped, mark) = match (one.0, two.0) {
-        (Class::Close, Class::Close | Class::Middle) => (true, first.0, one.1?),
-        (Class::Open | Class::Middle | Class::Close, Class::Open) => (false, second.0, two.1?),
+        (Class::Close, Class::Close | Class::Middle) => {
+            (true, first.0, one.1.filter(|mark| mark.is_full)?)
+        }
+        (Class::Open | Class::Middle | Class::Close, Class::Open) => {
+            (false, second.0, two.1.filter(|mark| mark.is_full)?)
+        }
         _ => return None,
     };
     let mut shaped = shaped.clone();

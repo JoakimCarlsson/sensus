@@ -2000,18 +2000,29 @@ impl Engine<'_> {
         let Some(c) = c.filter(|c| !c.is_ascii() && item.level % 2 == 0) else {
             return Len::ZERO;
         };
-        let trims = match self.style(item.id).word(Property::TEXT_SPACING_TRIM) {
+        let style = self.style(item.id).word(Property::TEXT_SPACING_TRIM);
+        let trims = match style {
             Word::TRIM_START | Word::TRIM_BOTH => true,
             Word::SPACE_FIRST => !follows_break(paragraph, number, at),
             _ => false,
         };
-        if !trims {
+        if style == Word::SPACE_ALL {
             return Len::ZERO;
         }
         let language = self.language_of(item.id);
         let in_item = (at - item.start) as usize;
-        crate::punctuation::edge_half(&run.shaped, c, in_item, false, &language)
-            .map_or(Len::ZERO, |half| Len::px(half.into()))
+        let found = if trims {
+            crate::punctuation::edge_half(&run.shaped, c, in_item, false, &language)
+        } else {
+            paragraph.text[..at as usize]
+                .chars()
+                .next_back()
+                .and_then(|before| {
+                    crate::punctuation::edge_restore(&run.shaped, before, c, in_item, &language)
+                })
+                .map(|half| -half)
+        };
+        found.map_or(Len::ZERO, |half| Len::px(half.into()))
     }
 
     /// Returns how much narrower the closing mark that ends before byte `end`
@@ -2022,7 +2033,8 @@ impl Engine<'_> {
         let Some((at, c)) = last.filter(|(_, c)| !c.is_ascii() && item.level % 2 == 0) else {
             return Len::ZERO;
         };
-        if self.style(item.id).word(Property::TEXT_SPACING_TRIM) == Word::SPACE_ALL {
+        let trim = self.style(item.id).word(Property::TEXT_SPACING_TRIM);
+        if !matches!(trim, Word::TRIM_START | Word::TRIM_BOTH | Word::SPACE_FIRST) {
             return Len::ZERO;
         }
         let language = self.language_of(item.id);

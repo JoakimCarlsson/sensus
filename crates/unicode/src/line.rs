@@ -134,7 +134,23 @@ fn items(text: &str, rules: LineRules) -> Vec<Item> {
             is_joined: class == ZWJ,
         });
     }
+    if rules.is_cjk {
+        part_quotes(&mut items);
+    }
     items
+}
+
+/// Makes quotation marks that open after an East Asian character open as
+/// brackets do, as is usual for text in Chinese and Japanese, so that a line
+/// can end before them.
+fn part_quotes(items: &mut [Item]) {
+    for at in 1..items.len() {
+        let item = items[at];
+        let opens = item.class == QU && category(item.c) == Category::InitialPunctuation;
+        if opens && is_east_asian(items[at - 1].c) {
+            items[at].class = OP;
+        }
+    }
 }
 
 /// Reports whether a character is a quotation mark that opens or closes.
