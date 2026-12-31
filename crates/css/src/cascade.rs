@@ -219,6 +219,23 @@ impl PseudoKey {
     }
 }
 
+/// Returns the sizes of a font that `font-size-adjust` gives a height of its
+/// small letters: what follows from the letters grows or shrinks with them.
+/// The sizes stay as they are when another measure is adjusted.
+fn adjusted(own: FontSizes, adjust: &Value, size: f64) -> FontSizes {
+    let share = match adjust.items() {
+        [value] => value.number(),
+        _ => None,
+    };
+    match share {
+        Some(share) if own.ex > 0.0 => FontSizes {
+            line: own.line,
+            ..own.times(share * size / own.ex)
+        },
+        _ => own,
+    }
+}
+
 /// The properties that change how highlighted text looks.
 const HIGHLIT: [Property; 11] = [
     Property::COLOR,
@@ -3145,6 +3162,7 @@ impl Styles {
                 Property::FONT_WEIGHT,
                 Property::FONT_STYLE,
                 Property::FONT_WIDTH,
+                Property::FONT_SIZE_ADJUST,
             ] {
                 let Some(value) = picked.take(property) else {
                     continue;
@@ -3161,6 +3179,10 @@ impl Styles {
             }
         }
         basis.font = letters(&style);
+        let aspect = style.get(Property::FONT_SIZE_ADJUST);
+        if has_letters && *aspect != Value::Word(Word::NONE) {
+            basis.font = adjusted(basis.font, aspect, style.font_size());
+        }
         if is_root {
             basis.root_font = basis.font;
         }
