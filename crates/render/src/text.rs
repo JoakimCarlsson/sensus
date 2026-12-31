@@ -638,8 +638,13 @@ impl Painter<'_> {
             own.map_or(lines.width, |own| own as f32)
         };
         let (mut first, mut last) = (share(0), share(1));
-        if self.view.tree[around.id].style.flow().is_reversed {
+        let (mut starts, mut ends) = (starts, ends);
+        let is_backwards = self.view.tree[around.id].style.word(Property::DIRECTION) == Word::RTL;
+        if is_backwards {
             (first, last) = (last, first);
+            if !is_inline {
+                (starts, ends) = (ends, starts);
+            }
         }
         let first = if starts { first } else { 0.0 };
         let last = if ends { last } else { 0.0 };
