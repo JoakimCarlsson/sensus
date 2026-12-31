@@ -1274,6 +1274,7 @@ impl Engine<'_> {
             match item.kind {
                 ItemKind::Text(_) => {
                     if let Some(first) = before.replace(at) {
+                        self.trim_pair(made, first, at);
                         self.kern_pair(made, first, at);
                     }
                 }
@@ -1290,6 +1291,51 @@ impl Engine<'_> {
         let sides = [Property::MARGIN_LEFT, Property::MARGIN_RIGHT];
         sides.iter().any(|side| style.px(*side) != 0.0)
             || self.frame(item.id, None).inline() != Len::ZERO
+    }
+
+    /// Trims a pair of fullwidth punctuation marks of which the first ends the
+    /// text of one item and the second starts that of another.
+    fn trim_pair(&self, made: &mut Paragraph, first: usize, second: usize) {
+        let (one, two) = (&made.items[first], &made.items[second]);
+        let (ItemKind::Text(run), ItemKind::Text(next)) = (&one.kind, &two.kind) else {
+            return;
+        };
+        if one.end != two.start || one.level % 2 != 0 || two.level % 2 != 0 {
+            return;
+        }
+        let text = &made.text[one.start as usize..one.end as usize];
+        let Some((tail_at, tail)) = text.char_indices().next_back() else {
+            return;
+        };
+        let lead = made.text[two.start as usize..two.end as usize]
+            .chars()
+            .next();
+        let Some(lead) = lead.filter(|lead| !lead.is_ascii() && !tail.is_ascii()) else {
+            return;
+        };
+        let trims = |id: BoxId| self.style(id).word(Property::TEXT_SPACING_TRIM) != Word::SPACE_ALL;
+        let mut between = made.items[first + 1..second].iter();
+        if !trims(one.id) || !trims(two.id) || between.any(|item| self.has_edges(item)) {
+            return;
+        }
+        let language = self.language_of(two.id);
+        let found = crate::punctuation::trim_across(
+            (&run.shaped, tail, tail_at),
+            (&next.shaped, lead, 0),
+            &language,
+        );
+        if let Some((is_first, shaped)) = found {
+            let at = if is_first { first } else { second };
+            let set = self.book.set(self.style(made.items[at].id));
+            made.items[at].kind = ItemKind::Text(Rc::new(Run::new(shaped, &set.first())));
+        }
+    }
+
+    /// Returns the language of the text of a box.
+    fn language_of(&self, id: BoxId) -> Rc<str> {
+        let node = self.tree[id].node;
+        let parent = node.and_then(|node| node.parent()).or(node);
+        parent.map_or_else(Default::default, |parent| self.language(parent))
     }
 
     /// Adds the kerning between the texts of two items to the last glyph of the
@@ -1944,6 +1990,70 @@ impl Engine<'_> {
         next.is_some_and(|item| matches!(item.kind, ItemKind::Newline))
     }
 
+    /// Returns how much narrower the opening mark at byte `at` is made when a
+    /// line starts with it: nothing unless `text-spacing-trim` trims the
+    /// starts of lines, which `space-first` does for all but the first line and
+    /// those after forced breaks.
+    fn start_trim(&self, paragraph: &Paragraph, number: usize, run: &Run, at: u32) -> Len {
+        let item = &paragraph.items[number];
+        let c = paragraph.text[at as usize..].chars().next();
+        let Some(c) = c.filter(|c| !c.is_ascii() && item.level % 2 == 0) else {
+            return Len::ZERO;
+        };
+        let trims = match self.style(item.id).word(Property::TEXT_SPACING_TRIM) {
+            Word::TRIM_START | Word::TRIM_BOTH => true,
+            Word::SPACE_FIRST => !follows_break(paragraph, number, at),
+            _ => false,
+        };
+        if !trims {
+            return Len::ZERO;
+        }
+        let language = self.language_of(item.id);
+        let in_item = (at - item.start) as usize;
+        crate::punctuation::edge_half(&run.shaped, c, in_item, false, &language)
+            .map_or(Len::ZERO, |half| Len::px(half.into()))
+    }
+
+    /// Returns how much narrower the closing mark that ends before byte `end`
+    /// can be made where a line ends with it.
+    fn end_trim(&self, paragraph: &Paragraph, item: &Item, run: &Run, end: u32) -> Len {
+        let text = &paragraph.text[item.start as usize..end as usize];
+        let last = text.char_indices().next_back();
+        let Some((at, c)) = last.filter(|(_, c)| !c.is_ascii() && item.level % 2 == 0) else {
+            return Len::ZERO;
+        };
+        if self.style(item.id).word(Property::TEXT_SPACING_TRIM) == Word::SPACE_ALL {
+            return Len::ZERO;
+        }
+        let language = self.language_of(item.id);
+        crate::punctuation::edge_half(&run.shaped, c, at, true, &language)
+            .map_or(Len::ZERO, |half| Len::px(half.into()))
+    }
+
+    /// Makes the closing mark a line ends with half as wide, if the line is
+    /// wider than `room` or `text-spacing-trim` always trims the ends of lines.
+    fn trim_line_end(&self, paragraph: &Paragraph, line: &mut Line, room: Len) {
+        let width = line.width;
+        let found = line.items.iter_mut().rev().find_map(|part| {
+            let item = &paragraph.items[part.item];
+            match &item.kind {
+                ItemKind::Text(run) if part.end > part.start => Some(Some((part, item, run))),
+                ItemKind::Text(_) | ItemKind::Open | ItemKind::Close | ItemKind::Newline => None,
+                _ => Some(None),
+            }
+        });
+        let Some(Some((part, item, run))) = found else {
+            return;
+        };
+        let always = self.style(item.id).word(Property::TEXT_SPACING_TRIM) == Word::TRIM_BOTH;
+        if width <= room && !always {
+            return;
+        }
+        let trim = self.end_trim(paragraph, item, run, part.end);
+        part.width -= trim;
+        line.width -= trim;
+    }
+
     /// Fills a line. Returns it with where the next one starts.
     pub fn fill_line(
         &self,
@@ -1988,9 +2098,15 @@ impl Engine<'_> {
                     let before = width;
                     let mut at = start;
                     part.end = start;
+                    let lead = if has_content {
+                        Len::ZERO
+                    } else {
+                        self.start_trim(paragraph, cursor.item, run, start)
+                    };
+                    part.margins.left = -lead;
                     line.items.push(part);
                     let from = run.before(start - item.start);
-                    let width_to = |at: u32| Len::above(run.before(at - item.start) - from);
+                    let width_to = |at: u32| Len::above(run.before(at - item.start) - from) - lead;
                     while at < item.end {
                         let mut to = at + 1;
                         while to < item.end && !paragraph.breaks[to as usize] {
@@ -2017,7 +2133,10 @@ impl Engine<'_> {
                             Len::ZERO
                         };
                         let needed = before + width_to(at + shown) + hyphen - spaced;
-                        let fits = needed <= limits.width || shown == 0;
+                        let fits = needed <= limits.width
+                            || shown == 0
+                            || needed - self.end_trim(paragraph, item, run, at + shown)
+                                <= limits.width;
                         let can_wrap = spaces.wraps || candidate.is_some() || limits.is_cut;
                         if !fits && can_wrap {
                             if candidate.is_some() {
@@ -2125,6 +2244,7 @@ impl Engine<'_> {
                     cursor.item += 1;
                     cursor.at = 0;
                     self.end_line(paragraph, &mut line, width, false, limits.is_cut);
+                    self.trim_line_end(paragraph, &mut line, limits.width);
                     line.is_empty = false;
                     return (line, cursor);
                 }
@@ -2251,6 +2371,7 @@ impl Engine<'_> {
         }
         let is_wrapped = is_full && !line.is_last;
         self.end_line(paragraph, &mut line, width, is_wrapped, limits.is_cut);
+        self.trim_line_end(paragraph, &mut line, limits.width);
         (line, cursor)
     }
 
@@ -2840,6 +2961,25 @@ impl Engine<'_> {
             && matches!(self.tree[own.parent].kind, Kind::Block)
             && self.tree[own.parent].children.first() != Some(&id)
     }
+}
+
+/// Reports whether a line that starts at byte `at` of an item is the first one
+/// or comes after a forced break.
+fn follows_break(paragraph: &Paragraph, number: usize, at: u32) -> bool {
+    let item = &paragraph.items[number];
+    let before = &paragraph.text[item.start as usize..at as usize];
+    if !before.trim_start_matches(' ').is_empty() {
+        return false;
+    }
+    let earlier = paragraph.items[..number].iter().rev();
+    let mut seen = earlier.filter(|other| {
+        !matches!(
+            other.kind,
+            ItemKind::Open | ItemKind::Close | ItemKind::Out | ItemKind::Float
+        )
+    });
+    seen.next()
+        .is_none_or(|other| matches!(other.kind, ItemKind::Newline))
 }
 
 /// Reads `text-indent`: how far, whether other lines are moved instead and

@@ -150,3 +150,45 @@ pub(crate) fn trim_pairs(shaped: &mut Shaped, text: &str, language: &str, script
         before = next;
     }
 }
+
+/// Returns how much narrower the opening mark at the start of a line, or the
+/// closing mark at its end if `is_end`, may be. `c` is the character at byte
+/// `at` of a shaped text. Nothing is returned for other characters, for a
+/// mark that is already half as wide or for a font that cannot make it so.
+pub(crate) fn edge_half(
+    shaped: &Shaped,
+    c: char,
+    at: usize,
+    is_end: bool,
+    language: &str,
+) -> Option<f32> {
+    let mark = mark_at(shaped, c, at, language, unicode::script('国'))?;
+    let wanted = if is_end { Class::Close } else { Class::Open };
+    (mark.class == wanted).then_some(-mark.half.advance)
+}
+
+/// Trims a pair of marks of which the first ends one shaped text and the
+/// second starts the next one, each given with its character and the byte it
+/// is at. Returns the first or the second text trimmed, and whether it is the
+/// first, if one of them changes.
+pub(crate) fn trim_across(
+    first: (&Shaped, char, usize),
+    second: (&Shaped, char, usize),
+    language: &str,
+) -> Option<(bool, Shaped)> {
+    let han = unicode::script('国');
+    let read = |(shaped, c, at): (&Shaped, char, usize)| {
+        let mark = mark_at(shaped, c, at, language, han);
+        let class = mark.map_or_else(|| class_of(c), |mark| Some(mark.class));
+        class.map(|class| (class, mark))
+    };
+    let (one, two) = (read(first)?, read(second)?);
+    let (is_first, shaped, mark) = match (one.0, two.0) {
+        (Class::Close, Class::Close | Class::Middle) => (true, first.0, one.1?),
+        (Class::Open | Class::Middle | Class::Close, Class::Open) => (false, second.0, two.1?),
+        _ => return None,
+    };
+    let mut shaped = shaped.clone();
+    halve(&mut shaped, mark);
+    Some((is_first, shaped))
+}

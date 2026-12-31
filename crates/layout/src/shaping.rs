@@ -167,7 +167,10 @@ impl FontSet {
             });
         }
         let mut around = parts.iter().map(|part| part.script);
-        let mut around = around.find(|script| !script.is_open());
+        let mut around = around.find(|script| !script.is_open()).or_else(|| {
+            let is_cjk = ["zh", "ja"].iter().any(|own| language.starts_with(own));
+            (is_cjk && crate::punctuation::may_trim(text)).then(|| script('\u{56fd}'))
+        });
         for part in &mut parts {
             if part.script.is_open() {
                 part.script = around.unwrap_or(part.script);

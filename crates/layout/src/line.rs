@@ -923,7 +923,11 @@ impl Engine<'_> {
         }
         let span = &placing.spans[leaf.span];
         let (ascent, descent) = (span.ascent, span.descent);
-        let mut width = part.width;
+        let lead = match item.kind {
+            ItemKind::Text(_) => part.margins.left,
+            _ => Len::ZERO,
+        };
+        let mut width = part.width - lead;
         let is_fixed = placing.unstretched.get(number) == Some(&true);
         let stretch = if is_fixed { 0.0 } else { placing.stretch };
         if stretch != 0.0 && matches!(item.kind, ItemKind::Text(_)) {
@@ -945,8 +949,8 @@ impl Engine<'_> {
             has_hyphen: part.has_hyphen,
         };
         let fragment = Fragment::new(item.id, Shape::Text(text), size, axes);
-        let place = Logical::new(*at, line - ascent);
-        *at += width;
+        let place = Logical::new(*at + lead, line - ascent);
+        *at += lead + width;
         seen.push((place, Rc::new(fragment)));
     }
 
