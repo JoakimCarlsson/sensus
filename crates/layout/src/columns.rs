@@ -6,7 +6,7 @@ use crate::flex::gap;
 use crate::fragment::{Child, Extra, Fragment, Shape};
 use crate::gaps::{Container, Gaps, between_columns, has_rules};
 use crate::geometry::{Axes, Bounds, Len, Logical, Offset};
-use crate::tree::{BoxId, Tree, flag};
+use crate::tree::{BoxId, Kind, Tree, flag};
 use css::value::Value;
 use css::{Property, Word};
 use std::rc::Rc;
@@ -94,6 +94,7 @@ fn slice(
             at: axes.offset(place, part.size, made.size),
             moved: own.moved,
             fragment: part,
+            is_hidden: own.is_hidden,
         });
     }
     for out in &child.outs {
@@ -107,7 +108,7 @@ fn slice(
         }
     }
     let mut spill = Bounds::new(Offset::default(), made.size);
-    for own in &made.children {
+    for own in made.children.iter().filter(|own| !own.is_hidden) {
         spill = spill.joined(&own.fragment.spill.moved(own.place()));
     }
     made.spill = spill;
@@ -141,7 +142,8 @@ fn extent(fragment: &Fragment, at: Len, axes: Axes, hides: &dyn Fn(&Fragment) ->
     if !matches!(fragment.shape, Shape::Block) || hides(fragment) {
         return end;
     }
-    fragment.children.iter().fold(end, |end, child| {
+    let shown = fragment.children.iter().filter(|child| !child.is_hidden);
+    shown.fold(end, |end, child| {
         let place = axes.logical(child.at, child.fragment.size, fragment.size);
         end.max(extent(&child.fragment, at + place.block, axes, hides))
     })
@@ -240,6 +242,8 @@ fn cut(
 
 /// How many columns there are and how wide they are.
 struct Plan {
+    /// The height of the box they are in, if it is known.
+    height: Option<Len>,
     /// How many fit.
     count: usize,
     /// The width of each.
@@ -277,6 +281,7 @@ impl Engine<'_> {
         };
         let gaps = Len(gap.0.saturating_mul(count - 1));
         Plan {
+            height: None,
             count: count as usize,
             width: Len((width - gaps).or_zero().0 / count),
             gap,
@@ -318,7 +323,8 @@ impl Engine<'_> {
         let axes = self.axes(id);
         let hides = |fragment: &Fragment| self.hides_spill(fragment);
         let lay = |height: Option<Len>| {
-            let mut strip = self.fill_strip(id, part, plan.width, height.map(Pages::even));
+            let mut strip =
+                self.fill_strip(id, part, (plan.width, plan.height), height.map(Pages::even));
             strip.height = strip.height.max(reached(&strip, axes, &hides));
             strip
         };
@@ -385,7 +391,7 @@ impl Engine<'_> {
         let axes = self.axes(id);
         let hides = |fragment: &Fragment| self.hides_spill(fragment);
         let lay = |pages: Pages| {
-            let mut strip = self.fill_strip(id, part, plan.width, Some(pages));
+            let mut strip = self.fill_strip(id, part, (plan.width, plan.height), Some(pages));
             strip.height = strip.height.max(reached(&strip, axes, &hides));
             strip
         };
@@ -449,14 +455,21 @@ impl Engine<'_> {
         let frame = self.frame(id, space.base);
         let inline = self.inline_size(id, space, &frame);
         let width = (inline - frame.inline()).or_zero();
-        let plan = self.plan(id, width);
+        let mut plan = self.plan(id, width);
         let known = self.known_block(id, space, &frame);
         let inner = known.map(|known| (known - frame.block()).or_zero());
+        let mut outer = *space;
+        if matches!(self.tree[self.tree[id].parent].kind, Kind::Flex) {
+            outer.fixed.block = None;
+        }
+        plan.height = self.inner_height(id, &outer, &frame);
         let limit = inner.or_else(|| {
             let (_, max) = self.block_limits(id, space, &frame, Len::MAX);
             max.map(|max| (max - frame.block()).or_zero())
         });
         let fills = self.style(id).word(Property::COLUMN_FILL) == Word::AUTO && inner.is_some();
+        let discards = self.style(id).word(Property::CONTINUE) == Word::DISCARD;
+        let most_columns = plan.count as usize;
         let own = &self.tree[id];
         let mut builder = Builder::new(id, axes, frame);
         builder.is_definite = inner.is_some();
@@ -471,13 +484,17 @@ impl Engine<'_> {
             let end = rest.iter().position(spans).unwrap_or(rest.len());
             let end = if is_mixed { end } else { rest.len() };
             let is_last = end == rest.len();
+            let mut is_ended = false;
             if end > 0 || own.is(flag::LINES) {
                 at += std::mem::take(&mut strut).sum();
                 let part = (!own.is(flag::LINES)).then_some(&rest[..end]);
                 let room = limit.map_or(Len::MAX, |limit| (limit - at).max(Len::STEP));
                 let (height, strip) = if fills && is_last {
                     let pages = Some(Pages::even(room));
-                    (room, self.fill_strip(id, part, plan.width, pages))
+                    (
+                        room,
+                        self.fill_strip(id, part, (plan.width, plan.height), pages),
+                    )
                 } else {
                     self.balance(id, part, &plan, room)
                 };
@@ -487,7 +504,7 @@ impl Engine<'_> {
                     let first = first.max(Len::STEP);
                     (height > first).then_some((first, pages.height.max(Len::STEP)))
                 });
-                let (strip, spots, used) = match split {
+                let (mut strip, mut spots, mut used) = match split {
                     Some(heights) => {
                         self.fill_rows((id, part), &plan, heights, room, fills && is_last)
                     }
@@ -502,7 +519,26 @@ impl Engine<'_> {
                         (strip, spots, used)
                     }
                 };
-                let columns = cut(&self.tree, &strip, &spots, axes);
+                let mut columns = cut(&self.tree, &strip, &spots, axes);
+                let is_over =
+                    |(spot, own): (&Spot, &Vec<_>)| spot.number >= most_columns && !own.is_empty();
+                is_ended = discards && split.is_none() && spots.iter().zip(&columns).any(is_over);
+                if is_ended {
+                    let limit = Len(height.0.saturating_mul(plan.count as i32));
+                    let sizes = (plan.width, plan.height);
+                    strip = self.fill_strip_until(id, part, sizes, Pages::even(height), limit);
+                    let hides = |fragment: &Fragment| self.hides_spill(fragment);
+                    spots = one_row(&strip, height, axes, &hides);
+                    columns = cut(&self.tree, &strip, &spots, axes);
+                    spots.retain(|spot| spot.number < most_columns);
+                    columns.truncate(spots.len());
+                    strip.outs.retain(|(place, _, _)| place.block < limit);
+                    if !fills {
+                        let ends = columns.iter().flatten();
+                        let ends = ends.map(|(at, own, _)| at.block + own.logical(axes).block);
+                        used = ends.max().unwrap_or_default().min(height);
+                    }
+                }
                 let filled = spots
                     .iter()
                     .zip(&columns)
@@ -551,7 +587,7 @@ impl Engine<'_> {
                 parts.push((at, used, count));
                 at += used;
             }
-            if is_last {
+            if is_last || is_ended {
                 break;
             }
             let spanner = rest[end];
@@ -587,6 +623,8 @@ impl Engine<'_> {
             .iter()
             .map(|part| part.2)
             .fold(plan.count as usize, usize::max);
+        let step = plan.width + plan.gap;
+        builder.extra = Some(Box::new(Extra::Columns(most as u32, step)));
         if most > 1 && has_rules(self.style(id)) {
             let columns: Vec<(Len, Len)> = (0..most)
                 .map(|number| {

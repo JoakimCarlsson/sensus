@@ -151,6 +151,14 @@ pub trait Page {
     /// Returns the ways counters are written.
     fn counter_styles(&self) -> Rc<CounterStyles>;
 
+    /// Reports whether rules of the page are for a pseudo-element that a test holds
+    /// for.
+    fn has_rules_for(&self, test: &dyn Fn(PseudoKey) -> bool) -> bool;
+
+    /// Returns how many columns the content of an element had when it was laid
+    /// out last.
+    fn columns(&self, node: NodeRef) -> u32;
+
     /// Returns what the page is shown on.
     fn device(&self) -> Device;
 
@@ -323,6 +331,8 @@ pub mod flag {
     pub const TOP: u32 = 1 << 26;
     /// It runs into the block that follows it.
     pub const RUN_IN: u32 = 1 << 27;
+    /// It ends after some of its content.
+    pub const CLAMPS: u32 = 1 << 28;
 }
 
 /// A box.
@@ -442,6 +452,8 @@ pub struct Tree {
     /// Whether there is a box whose content is not seen because of
     /// `content-visibility`.
     pub has_skipped: bool,
+    /// Whether there is a box that ends after some of its content.
+    pub has_clamps: bool,
 }
 
 impl std::ops::Index<BoxId> for Tree {
@@ -461,6 +473,19 @@ impl std::ops::IndexMut<BoxId> for Tree {
 }
 
 impl Tree {
+    /// Returns the box that ends after some of its content that a box is in, if
+    /// both mix with each other.
+    pub fn clamp_around(&self, own: &LayoutBox) -> Option<BoxId> {
+        let mut at = own.parent;
+        while !self[at].is(flag::CLAMPS) {
+            if self[at].is(flag::CONTEXT) || at == BoxId::VIEW {
+                return None;
+            }
+            at = self[at].parent;
+        }
+        Some(at)
+    }
+
     /// Returns the box that places another one that is out of the flow.
     pub fn holder(&self, id: BoxId) -> BoxId {
         if self[id].is(flag::TOP) {
@@ -622,6 +647,17 @@ fn is_blank(text: &str) -> bool {
         .all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c))
 }
 
+/// Which pseudo-elements that have to do with scrolling rules are for.
+#[derive(Clone, Copy, Debug)]
+struct Wants {
+    /// Buttons that scroll.
+    buttons: bool,
+    /// Marks of elements.
+    markers: bool,
+    /// Marks of columns.
+    columns: bool,
+}
+
 /// Builds the boxes of a page.
 struct Builder<'p> {
     /// The page.
@@ -644,6 +680,11 @@ struct Builder<'p> {
     skipped: u32,
     /// The style texts take from an element without a box of its own.
     inherited: Option<Rc<Style>>,
+    /// Which pseudo-elements that have to do with scrolling rules are for.
+    wants: Wants,
+    /// The scroll containers around the current box that have scroll markers,
+    /// with the boxes those go to.
+    groups: Vec<(BoxId, BoxId)>,
 }
 
 /// Builds the boxes of a page.
@@ -686,6 +727,13 @@ pub fn build(page: &dyn Page, root: Option<NodeRef>) -> Tree {
         firsts: Vec::new(),
         skipped: 0,
         inherited: None,
+        wants: Wants {
+            buttons: page.has_rules_for(&PseudoKey::is_scroll_button),
+            markers: page.has_rules_for(&|key| key == PseudoKey::scroll_marker()),
+            columns: page
+                .has_rules_for(&|key| key.is_scroll_marker() && key != PseudoKey::scroll_marker()),
+        },
+        groups: Vec::new(),
     };
     builder.tree.boxes.push(LayoutBox {
         kind: Kind::Block,
@@ -717,7 +765,11 @@ pub fn build(page: &dyn Page, root: Option<NodeRef>) -> Tree {
 /// Returns the `body` of a page with its style, if that decides how the view
 /// runs.
 fn root_body(page: &dyn Page, node: NodeRef, root: &Style) -> Option<(NodeRef, Rc<Style>)> {
-    let is_open = |style: &Style| style.get(Property::CONTAIN).is(Word::NONE);
+    let is_open = |style: &Style| {
+        let kinds = style.get(Property::CONTAINER_TYPE).items();
+        let is_sized = |item: &Value| item.is(Word::SIZE) || item.is(Word::INLINE_SIZE);
+        style.get(Property::CONTAIN).is(Word::NONE) && !kinds.iter().any(is_sized)
+    };
     if !node.is_html(name::html) || !is_open(root) {
         return None;
     }
@@ -834,8 +886,11 @@ impl Builder<'_> {
                 matches!(&content, Content::Control(own) if matches!(**own, Control::Button));
             if is_button || matches!(content, Content::Children) {
                 self.counters.enter();
+                self.scroll_marker(parent, node);
+                let buttons = self.scroll_buttons(parent, node);
                 self.inherited = Some(self.plain_style(&style));
                 self.contents(parent, node, &style);
+                self.tree[parent].children.extend(buttons);
                 self.counters.leave();
             }
             return;
@@ -850,13 +905,19 @@ impl Builder<'_> {
         }
         self.tree[id].node = Some(node);
         self.tree.by_node.insert(node, id);
-        self.set_flags(id, Some(node));
         if let Content::Control(control) = &content {
             self.tree[id].control = Some(control.clone());
         }
+        self.set_flags(id, Some(node));
         let is_skipping = self.tree[id].is(flag::SKIPS);
         self.skipped += u32::from(is_skipping);
         self.counters.enter();
+        let outer = self.tree[id].parent;
+        self.scroll_marker(self.scroll_parent(id), node);
+        let holder = if outer == BoxId::VIEW { id } else { outer };
+        let buttons = self.scroll_buttons(holder, node);
+        let group = self.scroll_marker_group(id, holder, node, &style);
+        let marks = group.map_or(Vec::new(), |group| self.column_markers(group, node));
         match &content {
             Content::Children => {
                 if display.is_item {
@@ -873,8 +934,24 @@ impl Builder<'_> {
             }
             _ => {}
         }
+        if let Some(group) = group {
+            self.tree[group].children.extend(marks);
+            self.groups.pop();
+        }
         self.counters.leave();
         self.skipped -= u32::from(is_skipping);
+        self.tree[holder].children.extend(buttons);
+        if let Some(group) = group {
+            self.settle(group);
+            if style
+                .get(Property::SCROLL_MARKER_GROUP)
+                .items()
+                .iter()
+                .any(|item| item.is(Word::AFTER))
+            {
+                self.tree[holder].children.push(group);
+            }
+        }
         self.settle(id);
         if matches!(self.tree[id].kind, Kind::Block | Kind::Cell | Kind::Caption) {
             self.tree[id].first_line = self.page.pseudo(node, PseudoKey::FirstLine);
@@ -885,6 +962,135 @@ impl Builder<'_> {
                 self.first_letter(id, node, &letter);
             }
         }
+    }
+
+    /// Returns the box that is next on the way out from a box to what scrolls it.
+    fn scroll_parent(&self, id: BoxId) -> BoxId {
+        if self.tree[id].is(flag::OUT) {
+            self.tree.holder(id)
+        } else {
+            self.tree[id].parent
+        }
+    }
+
+    /// Reports whether the content of a box can be scrolled.
+    fn is_scroller(&self, id: BoxId) -> bool {
+        let own = &self.tree[id];
+        let is_cut = |property: Property| own.style.word(property) == Word::CLIP;
+        own.is(flag::CLIPS)
+            && !(is_cut(Property::OVERFLOW_X) || is_cut(Property::OVERFLOW_Y))
+            && !matches!(own.kind, Kind::Inline)
+    }
+
+    /// Adds the box for the scroll markers of an element with the box `id`, if it
+    /// scrolls and has one. The box goes in `holder`, before the element unless
+    /// it has to be put there later.
+    fn scroll_marker_group(
+        &mut self,
+        id: BoxId,
+        holder: BoxId,
+        node: NodeRef,
+        style: &Style,
+    ) -> Option<BoxId> {
+        let place = style.get(Property::SCROLL_MARKER_GROUP);
+        let is_root = holder == id;
+        if place.is(Word::NONE) || !(is_root || self.is_scroller(id)) {
+            return None;
+        }
+        let key = PseudoKey::scroll_marker_group();
+        let own = self.page.pseudo(node, key)?;
+        let display = read_display(own.get(Property::DISPLAY));
+        if matches!(display.outer, Outer::Nothing | Outer::Contents) {
+            return None;
+        }
+        let group = self.make(holder, &own, display, &Content::Children);
+        self.tree[group].node = Some(node);
+        self.tree[group].pseudo = Some(key);
+        self.tree.by_pseudo.insert((node, key), group);
+        self.set_flags(group, None);
+        self.tree[holder].children.pop();
+        if !place.items().iter().any(|item| item.is(Word::AFTER)) {
+            let children = &mut self.tree[holder].children;
+            let at = children.iter().rposition(|own| *own == id);
+            children.insert(at.unwrap_or(0), group);
+        }
+        let scroller = if is_root { BoxId::VIEW } else { id };
+        self.groups.push((scroller, group));
+        Some(group)
+    }
+
+    /// Adds the scroll marker of an element to those of what scrolls it. `from`
+    /// is the box to look for that from.
+    fn scroll_marker(&mut self, from: BoxId, node: NodeRef) {
+        if !self.wants.markers || self.groups.is_empty() {
+            return;
+        }
+        let mut at = from;
+        while at != BoxId::VIEW && !self.is_scroller(at) {
+            at = self.scroll_parent(at);
+        }
+        let group = self.groups.iter().rev().find(|own| own.0 == at);
+        if let Some((_, group)) = group.copied() {
+            self.pseudo(group, node, PseudoKey::scroll_marker());
+        }
+    }
+
+    /// Makes the scroll markers of the columns of an element. They still have to
+    /// be put in `group`, after those of what is in the element.
+    fn column_markers(&mut self, group: BoxId, node: NodeRef) -> Vec<BoxId> {
+        let first = self.tree[group].children.len();
+        let has_columns = |own: &BoxId| {
+            let own = &self.tree[*own];
+            own.is(flag::COLUMNS)
+        };
+        let is_wanted = self.wants.columns && self.tree.by_node.get(&node).is_some_and(has_columns);
+        if is_wanted {
+            for number in 0..self.page.columns(node) {
+                self.pseudo(group, node, PseudoKey::ColumnMarker(number));
+            }
+        }
+        self.tree[group].children.split_off(first)
+    }
+
+    /// Makes the buttons that scroll an element. They still have to be put in
+    /// `holder`.
+    fn scroll_buttons(&mut self, holder: BoxId, node: NodeRef) -> Vec<BoxId> {
+        if !self.wants.buttons {
+            return Vec::new();
+        }
+        let first = self.tree[holder].children.len();
+        let flow = self.page.style(node).flow();
+        for part in [0, 2, 3, 1] {
+            self.scroll_button(holder, node, PseudoKey::scroll_button(flow.side(part)));
+        }
+        self.tree[holder].children.split_off(first)
+    }
+
+    /// Adds a button that scrolls an element.
+    fn scroll_button(&mut self, holder: BoxId, node: NodeRef, key: PseudoKey) {
+        let Some(style) = self.page.pseudo(node, key) else {
+            return;
+        };
+        let content = style.get(Property::CONTENT);
+        let display = read_display(style.get(Property::DISPLAY));
+        if matches!(content.word(), Some(Word::NONE | Word::NORMAL))
+            || matches!(display.outer, Outer::Nothing | Outer::Contents)
+        {
+            return;
+        }
+        self.count(node, &style, display.is_item);
+        let control = Rc::new(Control::Button);
+        let id = self.make(holder, &style, display, &Content::Control(control.clone()));
+        let own = &mut self.tree[id];
+        own.node = Some(node);
+        own.pseudo = Some(key);
+        own.control = Some(control);
+        self.tree.by_pseudo.insert((node, key), id);
+        self.set_flags(id, None);
+        self.counters.enter();
+        self.generated(id, node, &style, content);
+        self.counters.leave();
+        self.settle(id);
     }
 
     /// Adds what is between the page and an element that is in front of it, at
@@ -1231,6 +1437,10 @@ impl Builder<'_> {
                 own.kind,
                 Kind::Rows(_) | Kind::Row | Kind::Column | Kind::ColumnGroup
             );
+
+            if matches!(own.control.as_deref(), Some(Control::Field(..))) {
+                flags |= flag::CLIPS | flag::HIDES | flag::CONTEXT;
+            }
             if !is_track && (node.is_none() || node != self.passes) {
                 if !is_open(Property::OVERFLOW_X) || !is_open(Property::OVERFLOW_Y) {
                     flags |= flag::CLIPS | flag::CONTEXT;
@@ -1249,6 +1459,11 @@ impl Builder<'_> {
             }
             if style.word(Property::COLUMN_SPAN) == Word::ALL && own.is_in_flow() {
                 flags |= flag::SPANS | flag::CONTEXT;
+            }
+            if flags & flag::COLUMNS == 0
+                && crate::clamp::is_clamped(&own.kind, own.control.as_deref(), &style)
+            {
+                flags |= flag::CLAMPS | flag::CONTEXT;
             }
             let is_kind = |word: Word| {
                 let items = style.get(Property::CONTAINER_TYPE).items();
@@ -1326,6 +1541,7 @@ impl Builder<'_> {
             }
         }
         self.tree.has_skipped |= flags & flag::SKIPS != 0;
+        self.tree.has_clamps |= flags & flag::CLAMPS != 0;
         self.tree[id].flags = flags;
     }
 

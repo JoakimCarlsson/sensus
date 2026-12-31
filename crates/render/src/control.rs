@@ -85,11 +85,11 @@ impl Painter<'_> {
                 dy: content.y,
                 ..Matrix::IDENTITY
             });
-            if style.word(Property::OVERFLOW_X) == Word::VISIBLE {
+            let is_open = |axis: Property| style.word(axis) == Word::VISIBLE;
+            if is_open(Property::OVERFLOW_X) && is_open(Property::OVERFLOW_Y) {
                 return self.drawing(node, size, &moved);
             }
-            let mut outline = Outline::default();
-            paint::add_rect(&mut outline, &content);
+            let outline = self.clip_shape(spot, &matrix);
             return self.within(&outline, &matrix, Rule::NonZero, |painter| {
                 painter.drawing(node, size, &moved);
             });
@@ -139,7 +139,11 @@ impl Painter<'_> {
             border.border.bottom() - content.bottom(),
             content.x - border.border.x,
         ];
-        let corners = border.corners.inside(sides);
+        let corners = if style.word(Property::OVERFLOW_X) == Word::VISIBLE {
+            Corners::default()
+        } else {
+            border.corners.inside(sides)
+        };
         let mut outline = Outline::default();
         if corners.is_square() {
             return self.fill_rect(&seen, &matrix, &paint);

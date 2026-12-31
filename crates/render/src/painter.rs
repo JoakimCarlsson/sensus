@@ -10,9 +10,11 @@ use css::value::Value;
 use css::{Property, Word};
 use dom::NodeRef;
 use layout::effects;
+use layout::ellipsis::Elision;
 use layout::fragment::Shape;
 use layout::shape::{self, border_box};
 use layout::tree::flag;
+use layout::view::Clipping;
 use layout::{Corners, Place, Spot, Step, View};
 use paint::{Area, Blend, Clip, Filter, Matrix, Outline, Paint, Rect, Rule, Smoothing, Source};
 use paint::{Surface, Tile};
@@ -84,6 +86,8 @@ pub(crate) struct Painter<'a> {
     pub is_dark: bool,
     /// Whether backgrounds are left out, as on paper.
     pub omits_backgrounds: bool,
+    /// What is left out of lines that are too long.
+    pub elision: Elision,
 }
 
 impl<'a> Painter<'a> {
@@ -116,6 +120,7 @@ impl<'a> Painter<'a> {
             book: stage.book(),
             is_dark: stage.device().is_dark,
             omits_backgrounds: false,
+            elision: view.elided(stage, |node| stage.is_edited(node)),
         }
     }
 
@@ -127,7 +132,7 @@ impl<'a> Painter<'a> {
         while at < steps.len() {
             match steps[at] {
                 Step::Enter(spot) => {
-                    if !self.enter(spot, &steps[at..]) {
+                    if self.elision.hides(spot) || !self.enter(spot, &steps[at..]) {
                         at += steps[at..]
                             .iter()
                             .position(|step| *step == Step::Leave(spot))
@@ -136,6 +141,7 @@ impl<'a> Painter<'a> {
                 }
                 Step::Leave(_) => self.leave(),
                 Step::Clip(spot) => self.clip_to(spot),
+                Step::Cut(spot) => self.clip_floats(spot),
                 Step::Unclip => {
                     self.layer().clips.pop();
                 }
@@ -228,7 +234,9 @@ impl<'a> Painter<'a> {
 
     /// Reports whether a spot can be seen.
     fn is_seen(&self, number: u32) -> bool {
-        if self.style(number).word(Property::VISIBILITY) != Word::VISIBLE {
+        if self.elision.hides(number)
+            || self.style(number).word(Property::VISIBILITY) != Word::VISIBLE
+        {
             return false;
         }
         self.layers
@@ -694,46 +702,53 @@ impl<'a> Painter<'a> {
         layer.clips.push(own);
     }
 
+    /// Starts the clip of a float in a box that ends after some of its content.
+    fn clip_floats(&mut self, spot: u32) {
+        let matrix = self.matrix(spot);
+        let rect = self.view.shown_content(spot).to_rect();
+        let rect = matrix.map(|matrix| (self.snap(&rect, &matrix), matrix));
+        let layer = self.layer();
+        let before = layer.clips.last().expect("there is always one");
+        let own = match rect {
+            Some((rect, matrix)) => {
+                let mut outline = Outline::default();
+                paint::add_rect(&mut outline, &rect);
+                before.within(&outline, &matrix, Rule::NonZero, true)
+            }
+            None => before.clone(),
+        };
+        layer.clips.push(own);
+    }
+
     /// Returns what of a box that cuts off its content is seen.
-    fn clip_shape(&self, spot: u32, matrix: &Matrix) -> Outline {
+    pub(crate) fn clip_shape(&self, spot: u32, matrix: &Matrix) -> Outline {
         let fragment = &self.spot(spot).fragment;
         let style = self.style(spot);
         let border = self.snap(&border_box(fragment).to_rect(), matrix);
         let sides = shape::sides(&fragment.border);
         let mut rect = self.snap(&fragment.padding_box().to_rect(), matrix);
         let mut corners = Corners::of(style, &border).inside(sides);
-        let is_contained = layout::tree::contains(style, Word::PAINT);
-        let is_open = |property: Property| match style.word(property) {
-            Word::VISIBLE => is_contained,
-            word => word == Word::CLIP,
-        };
-        let (is_open_x, is_open_y) = (is_open(Property::OVERFLOW_X), is_open(Property::OVERFLOW_Y));
-        if is_open_x || is_open_y {
-            let mut inset = sides;
-            let mut by = 0.0;
-            for item in style.get(Property::OVERFLOW_CLIP_MARGIN).items() {
-                match item {
-                    Value::Word(Word::CONTENT_BOX) => {
-                        rect = self.snap(&fragment.content_box().to_rect(), matrix);
-                        let padding = shape::sides(&fragment.padding);
-                        inset = std::array::from_fn(|side| sides[side] + padding[side]);
-                    }
-                    Value::Word(Word::BORDER_BOX) => {
-                        rect = border;
-                        inset = [0.0; 4];
-                    }
-                    other => by = other.resolve(0.0).unwrap_or(0.0) as f32,
-                }
-            }
+        let clipping = Clipping::of(&self.view.tree[fragment.id]);
+        let mut inset = sides;
+        if clipping.edge == Word::CONTENT_BOX {
+            rect = self.snap(&fragment.content_box().to_rect(), matrix);
+            let padding = shape::sides(&fragment.padding);
+            inset = std::array::from_fn(|side| sides[side] + padding[side]);
+        } else if clipping.edge == Word::BORDER_BOX {
+            rect = border;
+            inset = [0.0; 4];
+        }
+        let by = clipping.by as f32;
+        if by != 0.0 || inset != sides {
             rect = rect.grown(by);
             corners = Corners::of(style, &border).inside(inset.map(|own| own - by));
         }
         let far = 1e6;
-        if !is_open_x && style.word(Property::OVERFLOW_X) == Word::VISIBLE && is_open_y {
+        if clipping.is_free[0] {
             rect = Rect::new(rect.x - far, rect.y, rect.width + far * 2.0, rect.height);
             corners = Default::default();
         }
-        if !is_open_y && style.word(Property::OVERFLOW_Y) == Word::VISIBLE && is_open_x {
+        if clipping.is_free[1] {
             rect = Rect::new(rect.x, rect.y - far, rect.width, rect.height + far * 2.0);
             corners = Default::default();
         }

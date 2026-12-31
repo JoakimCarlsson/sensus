@@ -877,6 +877,9 @@ pub fn compute(property: Property, value: &Value, basis: &Basis) -> Value {
         return line_width(value, basis);
     }
     match property {
+        Property::SCROLL_MARKER_GROUP if value.is(Word::BEFORE) || value.is(Word::AFTER) => {
+            Value::list(vec![value.clone(), Word::LINKS.into()])
+        }
         Property::COLUMN_RULE_WIDTH | Property::ROW_RULE_WIDTH => rule_widths(value, basis),
         Property::FONT_WEIGHT => match value.word() {
             Some(Word::NORMAL) => Value::Number(400.0),

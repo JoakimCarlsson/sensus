@@ -217,6 +217,12 @@ states! {
     Required "required"
     /// The address points at it.
     Target "target"
+    /// It is a scroll marker after the one of what is seen now.
+    TargetAfter "target-after"
+    /// It is a scroll marker before the one of what is seen now.
+    TargetBefore "target-before"
+    /// It is the scroll marker of what is seen now.
+    TargetCurrent "target-current"
     /// Its value breaks a rule and the user touched it.
     UserInvalid "user-invalid"
     /// Its value breaks no rule and the user touched it.
@@ -768,6 +774,12 @@ impl<'t, 'a> Parser<'t, 'a> {
         let name = name.to_ascii_lowercase();
         let is_function = matches!(token, Token::Function(_));
         if double || (!is_function && is_old_pseudo_element(&name)) {
+            let is_column =
+                matches!(pseudo, Some(PseudoElement::Other(own)) if own.as_str() == "column");
+            if is_column && states.is_empty() && !is_function && name == "scroll-marker" {
+                *pseudo = Some(PseudoElement::Other(Atom::new("column::scroll-marker")));
+                return Some(());
+            }
             if pseudo.is_some() {
                 return None;
             }
@@ -790,7 +802,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                 PseudoElement::Other(own) => {
                     matches!(
                         own.as_str(),
-                        "target-text" | "spelling-error" | "grammar-error"
+                        "target-text" | "spelling-error" | "grammar-error" | "column"
                     )
                 }
                 _ => false,
@@ -861,6 +873,16 @@ impl<'t, 'a> Parser<'t, 'a> {
             }
             "highlight" if self.eat(&Token::Delim('*')) => Some(PseudoElement::Highlight(None)),
             "highlight" => Some(PseudoElement::Highlight(Some(Atom::new(self.ident()?)))),
+            "scroll-button" => {
+                let side = if self.eat(&Token::Delim('*')) {
+                    "*".to_owned()
+                } else {
+                    self.ident()?.to_ascii_lowercase()
+                };
+                let is_known = side == "*" || BUTTON_SIDES.iter().flatten().any(|own| *own == side);
+                let name = format!("scroll-button({side})");
+                is_known.then(|| PseudoElement::Other(Atom::new(&name)))
+            }
             "view-transition-group"
             | "view-transition-image-pair"
             | "view-transition-old"
@@ -1117,6 +1139,13 @@ fn pseudo_class(name: &str) -> Option<Simple> {
     })
 }
 
+/// The names of the buttons that scroll: those of the sides clockwise from the
+/// top, and those of block start, block end, inline start and inline end.
+pub(crate) const BUTTON_SIDES: [[&str; 4]; 2] = [
+    ["up", "right", "down", "left"],
+    ["block-start", "block-end", "inline-start", "inline-end"],
+];
+
 /// Returns the pseudo-element with a name and no arguments.
 fn pseudo_element(name: &str) -> Option<PseudoElement> {
     Some(match name {
@@ -1138,6 +1167,7 @@ fn pseudo_element(name: &str) -> Option<PseudoElement> {
         | "search-text"
         | "checkmark"
         | "picker-icon"
+        | "column"
         | "scroll-marker"
         | "scroll-marker-group" => PseudoElement::Other(Atom::new(name)),
         _ if name.starts_with("-webkit-") => PseudoElement::Other(Atom::new(name)),

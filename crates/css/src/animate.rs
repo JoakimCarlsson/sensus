@@ -1018,6 +1018,7 @@ pub fn between(
             | Property::BORDER_IMAGE_SOURCE
             | Property::LIST_STYLE_IMAGE
             | Property::CONTENT
+            | Property::OVERFLOW_CLIP_MARGIN
     );
     if is_discrete {
         return None;

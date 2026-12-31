@@ -1594,6 +1594,11 @@ fn tidy(property: Property, mut items: Vec<Value>) -> Value {
                 items[0] = Word::AUTO.into();
             }
         }
+        Property::OVERFLOW_CLIP_MARGIN
+            if items[0].is(Word::PADDING_BOX) && is_only_zero(&items) =>
+        {
+            items = vec![Value::ZERO];
+        }
         Property::OVERFLOW_CLIP_MARGIN if items.len() == 2 => {
             if items[1] == Value::ZERO {
                 items.pop();
@@ -1604,6 +1609,11 @@ fn tidy(property: Property, mut items: Vec<Value>) -> Value {
         _ => {}
     }
     Value::list(items)
+}
+
+/// Reports whether nothing but a length of zero follows the first of some items.
+fn is_only_zero(items: &[Value]) -> bool {
+    items[1..].iter().all(|item| *item == Value::ZERO)
 }
 
 /// Removes the brackets of lines without names, also inside `repeat()`.

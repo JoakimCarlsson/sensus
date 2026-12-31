@@ -710,6 +710,11 @@
     "page-break-inside": [
       "break-inside"
     ],
+    "line-clamp": [
+      "max-lines",
+      "block-ellipsis",
+      "continue"
+    ],
     "-webkit-line-clamp": [
       "max-lines",
       "block-ellipsis",
@@ -1004,7 +1009,7 @@
     "text-overflow": [
       false,
       "clip",
-      "clip | ellipsis | <string>"
+      "[ clip | ellipsis | <string> ]{1,2}"
     ],
     "text-indent": [
       true,
@@ -1179,7 +1184,7 @@
     "line-clamp": [
       false,
       "none",
-      "none | <integer [1,∞]>"
+      "none | [ <integer [1,∞]> || auto || [ no-ellipsis | ellipsis | <string> ] ] -webkit-legacy?"
     ],
     "break-before": [
       false,

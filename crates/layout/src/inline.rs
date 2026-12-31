@@ -3,10 +3,12 @@
 
 use crate::autospace;
 use crate::block::{Filling, Flow, Room, static_edge};
+use crate::ellipsis::Ellipsis;
 use crate::engine::{Engine, Range, length};
 use crate::fonts::{FontSet, Used};
 use crate::fragment::{Edge, Fragment};
 use crate::geometry::{Axes, Edges, Len, Logical};
+use crate::line::runs_left;
 use crate::runs::Wanted;
 use crate::shaping::{Direction, Shaped, Spacing};
 use crate::tree::{BoxId, Kind, Source, flag};
@@ -893,6 +895,33 @@ pub struct Line {
     pub open: Rc<Vec<BoxId>>,
     /// Whether it does not fit although it is as short as it can be.
     pub is_too_long: bool,
+    /// The ellipsis at its end.
+    pub ellipsis: Option<Ellipsis>,
+    /// Whether only the ellipsis is left of what was in it.
+    pub is_bare: bool,
+}
+
+impl Line {
+    /// Puts an ellipsis at the end. If nothing that is seen is before it, the
+    /// line has nothing else in it.
+    fn end_with(&mut self, ellipsis: Ellipsis, paragraph: &Paragraph, indent: Len) {
+        let is_seen = |part: &LineItem| match paragraph.items[part.item].kind {
+            ItemKind::Text(_) => part.end > part.start,
+            ItemKind::Tab | ItemKind::Atom => true,
+            _ => false,
+        };
+        if !self.items.iter().any(is_seen) {
+            let is_out = |part: &LineItem| matches!(paragraph.items[part.item].kind, ItemKind::Out);
+            self.items.retain(is_out);
+            self.open = Rc::default();
+            self.width = indent;
+            self.hanging = Len::ZERO;
+            self.is_bare = true;
+        }
+        self.is_empty = false;
+        self.width += ellipsis.width;
+        self.ellipsis = Some(ellipsis);
+    }
 }
 
 /// What a line was like where it could have ended.
@@ -916,6 +945,9 @@ pub struct Limits<'f> {
     /// Places a box that floats, if there is room next to a line of some width.
     /// Returns how wide the line may be then.
     pub float: &'f mut dyn FnMut(BoxId, Len, bool) -> Option<Len>,
+    /// Whether an ellipsis follows, so that what does not fit goes, even if a
+    /// line cannot end there.
+    pub is_cut: bool,
 }
 
 impl Engine<'_> {
@@ -1172,6 +1204,41 @@ impl Engine<'_> {
             let first = self.book.set(self.style(item.id)).first().clone();
             made.items[at].kind = ItemKind::Text(Rc::new(Run::new(shaped, &first)));
         }
+    }
+
+    /// Gets the text of an ellipsis of a block ready.
+    pub fn prepare_ellipsis(&self, id: BoxId, text: String, is_reversed: bool) -> Paragraph {
+        let mut made = Paragraph {
+            has_bidi: is_reversed || bidi::needs_reordering(&text),
+            text,
+            ..Paragraph::default()
+        };
+        let style = self.style(id);
+        let set = self.book.set(style);
+        let spacing = spacing_of(style, &set);
+        let empty = Rc::new(Run::new(
+            set.shape("", "", Direction::Right, spacing),
+            &set.first(),
+        ));
+        made.items.push(Item {
+            kind: ItemKind::Text(empty),
+            id,
+            start: 0,
+            end: made.text.len() as u32,
+            level: 0,
+        });
+        if made.has_bidi {
+            self.split_levels(&mut made, is_reversed, "");
+        }
+        let node = self.tree[id].node;
+        let language = node.map(css::language).unwrap_or_default();
+        for item in &mut made.items {
+            let text = &made.text[item.start as usize..item.end as usize];
+            let direction = direction_of(style, self.axes(id), item.level);
+            let shaped = set.shape(text, &language, direction, spacing);
+            item.kind = ItemKind::Text(Rc::new(Run::new(shaped, &set.first())));
+        }
+        made
     }
 
     /// Returns the lines of a block with the styles of its first line, if that
@@ -1605,22 +1672,23 @@ impl Engine<'_> {
                         };
                         let needed = before + width_to(at + shown) + hyphen - spaced;
                         let fits = needed <= limits.width || shown == 0;
-                        let can_wrap = spaces.wraps || candidate.is_some();
+                        let can_wrap = spaces.wraps || candidate.is_some() || limits.is_cut;
                         if !fits && can_wrap {
                             if candidate.is_some() {
                                 is_full = true;
                                 break;
                             }
-                            if spaces.wraps && cuts_of(style) != Cuts::Never {
+                            if limits.is_cut || spaces.wraps && cuts_of(style) != Cuts::Never {
                                 let rest = limits.width - before;
                                 let cut =
                                     self.cut(run, text, at - item.start, start - item.start, rest);
-                                let cut = if cut == 0 && !has_content && at == start {
+                                let is_empty = cut == 0 && !has_content && at == start;
+                                let cut = if is_empty && !limits.is_cut {
                                     first_letter(text)
                                 } else {
                                     cut
                                 };
-                                if cut > 0 || has_content || at > start {
+                                if cut > 0 || has_content || at > start || limits.is_cut {
                                     at += cut;
                                     has_content |= cut > 0;
                                     is_full = true;
@@ -1681,7 +1749,8 @@ impl Engine<'_> {
                     let wraps = spaces_of(style).wraps;
                     let hangs =
                         wraps && style.word(Property::WHITE_SPACE_COLLAPSE) != Word::BREAK_SPACES;
-                    if width + part.width > limits.width && candidate.is_some() && wraps && !hangs {
+                    let can_end = candidate.is_some() && wraps && !hangs || limits.is_cut;
+                    if width + part.width > limits.width && can_end {
                         is_full = true;
                         break;
                     }
@@ -1708,7 +1777,7 @@ impl Engine<'_> {
                     line.items.push(part);
                     cursor.item += 1;
                     cursor.at = 0;
-                    self.end_line(paragraph, &mut line, width, false);
+                    self.end_line(paragraph, &mut line, width, false, limits.is_cut);
                     line.is_empty = false;
                     return (line, cursor);
                 }
@@ -1753,7 +1822,7 @@ impl Engine<'_> {
                     part.width = fragment.logical(axes).inline + part.margins.inline();
                     part.fragment = Some(fragment);
                     if width + part.width > limits.width {
-                        if candidate.is_some() {
+                        if candidate.is_some() || limits.is_cut {
                             is_full = true;
                             break;
                         }
@@ -1786,7 +1855,7 @@ impl Engine<'_> {
                 ItemKind::Out => line.items.push(part),
                 ItemKind::Block => {
                     if has_content || line.items.iter().any(|item| item.width != Len::ZERO) {
-                        self.end_line(paragraph, &mut line, width, false);
+                        self.end_line(paragraph, &mut line, width, false, limits.is_cut);
                         return (line, cursor);
                     }
                     line.items.push(part);
@@ -1830,7 +1899,7 @@ impl Engine<'_> {
             }
         }
         let is_wrapped = is_full && !line.is_last;
-        self.end_line(paragraph, &mut line, width, is_wrapped);
+        self.end_line(paragraph, &mut line, width, is_wrapped, limits.is_cut);
         (line, cursor)
     }
 
@@ -1904,8 +1973,16 @@ impl Engine<'_> {
         tail
     }
 
-    /// Removes spaces from the end of a line and works out its width.
-    fn end_line(&self, paragraph: &Paragraph, line: &mut Line, width: Len, is_wrapped: bool) {
+    /// Removes spaces from the end of a line and works out its width. `is_cut` is
+    /// whether an ellipsis follows, before which no spaces hang.
+    fn end_line(
+        &self,
+        paragraph: &Paragraph,
+        line: &mut Line,
+        width: Len,
+        is_wrapped: bool,
+        is_cut: bool,
+    ) {
         let mut removed = Len::ZERO;
         let mut trailing = Len::ZERO;
         let mut hanging = Len::ZERO;
@@ -1928,15 +2005,19 @@ impl Engine<'_> {
                     if part.has_hyphen {
                         break;
                     }
-                    if spaces.collapses {
+                    let hangs = spaces.wraps
+                        && style.word(Property::WHITE_SPACE_COLLAPSE) != Word::BREAK_SPACES;
+                    if is_cut && (spaces.collapses || hangs) {
+                        let new = new - others;
+                        removed += part.width - new;
+                        part.width = new;
+                        part.end = part.start + bare;
+                    } else if spaces.collapses {
                         removed += part.width - new;
                         hanging += others;
                         part.width = new;
                         part.end = part.start + shown;
-                    } else if spaces.wraps
-                        && style.word(Property::WHITE_SPACE_COLLAPSE) != Word::BREAK_SPACES
-                        && is_wrapped
-                    {
+                    } else if hangs && is_wrapped {
                         hanging += part.width - new + others;
                     }
                     if bare > 0 {
@@ -1951,8 +2032,13 @@ impl Engine<'_> {
                     let style = self.style(item.id);
                     let wraps = spaces_of(style).wraps;
                     let is_kept = style.word(Property::WHITE_SPACE_COLLAPSE) == Word::BREAK_SPACES;
-                    if !wraps || is_kept || !is_wrapped {
+                    if !wraps || is_kept || !is_wrapped && !is_cut {
                         break;
+                    }
+                    if is_cut {
+                        removed += part.width;
+                        part.width = Len::ZERO;
+                        continue;
                     }
                     hanging += part.width;
                 }
@@ -2010,7 +2096,9 @@ impl Engine<'_> {
     /// forced break are made so that all are about equally long without there
     /// being more of them. Texts of more than six lines stay as they are, as do
     /// those with more lines than are shown and those that would stick out or
-    /// break inside words. `from` is where the first of the lines starts.
+    /// break inside words. `from` is where the first of the lines starts. If
+    /// `most` is given, only so many lines count, and the last of them ends with
+    /// an ellipsis of a width.
     fn balancing_shrink(
         &self,
         paragraph: &Paragraph,
@@ -2018,19 +2106,26 @@ impl Engine<'_> {
         axes: Axes,
         room: &Room,
         indent: Len,
-        clamp: Option<usize>,
+        most: Option<usize>,
+        ellipsis: Len,
     ) -> Len {
         const MOST: usize = 6;
+        if most == Some(0) {
+            return Len::ZERO;
+        }
         let count = |width: Len| {
             let mut cursor = from.clone();
             let (mut lines, mut is_over) = (0, false);
             while cursor.item < paragraph.items.len() && lines <= MOST {
                 let is_first = lines == 0 && from.item == 0 && from.at == 0;
                 let own_indent = if is_first { indent } else { Len::ZERO };
+                let is_cut = most == Some(lines + 1);
+                let width = if is_cut { width - ellipsis } else { width };
                 let mut float = |_, _, _| None;
                 let mut limits = Limits {
                     width,
                     room: *room,
+                    is_cut: is_cut && ellipsis > Len::ZERO,
                     float: &mut float,
                 };
                 let (line, next) =
@@ -2043,28 +2138,56 @@ impl Engine<'_> {
                 } else {
                     cursor = next;
                 }
-                if line.is_last {
+                if line.is_last || most == Some(lines) {
                     break;
                 }
             }
-            (lines, is_over)
+            (lines, is_over, (cursor.item, cursor.at))
         };
-        let (lines, is_over) = count(room.width);
-        let most = clamp.map_or(MOST, |clamp| clamp.min(MOST));
-        if !(2..=most).contains(&lines) || is_over {
+        let (lines, is_over, end) = count(room.width);
+        if !(2..=MOST).contains(&lines) || is_over {
             return Len::ZERO;
         }
         let (mut narrow, mut wide) = (Len::ZERO, room.width);
         while wide - narrow > Len::px(1.0) {
             let middle = narrow + (wide - narrow).half();
-            let (made, is_over) = count(middle);
-            if made > lines || is_over {
+            let (made, is_over, own_end) = count(middle);
+            if made > lines || is_over || own_end != end {
                 narrow = middle;
             } else {
                 wide = middle;
             }
         }
         room.width - wide
+    }
+
+    /// Returns the ellipsis of the next line if that is the last one that is
+    /// shown and not empty.
+    fn next_ellipsis(
+        &self,
+        id: BoxId,
+        paragraph: &Paragraph,
+        cursor: &Cursor,
+        room: &Room,
+    ) -> Option<Ellipsis> {
+        let axes = self.axes(id);
+        let mut float = |_, _, _| None;
+        let mut limits = Limits {
+            width: room.width,
+            room: *room,
+            is_cut: false,
+            float: &mut float,
+        };
+        let (line, _) = self.fill_line(paragraph, cursor, axes, Len::ZERO, &mut limits);
+        let is_block = line
+            .items
+            .last()
+            .is_some_and(|part| matches!(paragraph.items[part.item].kind, ItemKind::Block));
+        if line.is_empty || is_block {
+            return None;
+        }
+        let start = line.items.first().map_or(0, |part| part.start);
+        self.block_ellipsis(id, runs_left(paragraph, start, axes))
     }
 
     /// Lays out the lines of a block. On pages, no fewer lines than the block
@@ -2095,7 +2218,7 @@ impl Engine<'_> {
             .count();
         let force = if early < orphans {
             0
-        } else if late < widows {
+        } else if late < widows && !flow.is_searching() {
             let at = tops.len().saturating_sub(widows);
             let room_before = page(&tops[at]) != first || at >= orphans;
             if room_before { at } else { 0 }
@@ -2128,15 +2251,21 @@ impl Engine<'_> {
         let mut after_break = true;
         let mut placed: Vec<BoxId> = Vec::new();
         let is_balanced = style.word(Property::TEXT_WRAP_STYLE) == Word::BALANCE;
-        let clamp = match style.get(Property::MAX_LINES) {
-            Value::Number(lines) => Some(*lines as usize),
-            _ => None,
-        };
+
         let mut shrink = Len::ZERO;
-        while cursor.item < usual.items.len() {
+        while cursor.item < usual.items.len() && !flow.is_over() {
+            let mut was_hiding = flow.is_hiding();
             if is_balanced && after_break && !flow.has_floats() {
-                shrink = self.balancing_shrink(&usual, &cursor, axes, room, indent, clamp);
+                let most = flow.balanced_lines();
+                let ellipsis = most.and_then(|_| self.block_ellipsis(id, axes.is_reversed));
+                let ellipsis = ellipsis.map_or(Len::ZERO, |own| own.width);
+                shrink = self.balancing_shrink(&usual, &cursor, axes, room, indent, most, ellipsis);
             }
+            let ellipsis = flow
+                .is_at_last_line()
+                .then(|| self.next_ellipsis(id, &usual, &cursor, room))
+                .flatten();
+            let cut = ellipsis.as_ref().map_or(Len::ZERO, |own| own.width);
             let styled = first.as_ref().filter(|_| is_first);
             let paragraph = styled.unwrap_or(&usual);
             self.is_first.set(styled.is_some());
@@ -2173,15 +2302,19 @@ impl Engine<'_> {
                     self.fill_float(child, axes, room, place, flow, filling);
                     let bounds = flow.line_room(start, start + height, left, right);
                     now.set(bounds);
-                    Some(bounds.1 - bounds.0)
+                    Some(bounds.1 - bounds.0 - cut)
                 };
                 let mut limits = Limits {
-                    width: bounds.1 - bounds.0 - shrink,
+                    width: bounds.1 - bounds.0 - shrink - cut,
                     room: *room,
+                    is_cut: ellipsis.is_some(),
                     float: &mut float,
                 };
-                let (line, next) =
+                let (mut line, next) =
                     self.fill_line(paragraph, &cursor, axes, own_indent, &mut limits);
+                if let Some(ellipsis) = &ellipsis {
+                    line.end_with(ellipsis.clone(), paragraph, own_indent);
+                }
                 let bounds = now.get();
                 let is_narrow = bounds != (left, right);
                 let is_over = line.width > bounds.1 - bounds.0;
@@ -2217,8 +2350,13 @@ impl Engine<'_> {
                 self.fill_child(id, block, room, flow, filling);
             } else if line.is_empty {
                 let start = flow.start_of_float(flow.next());
-                filling.add(made.left, start, made.fragment, false);
+                filling.add_float(Logical::new(made.left, start), made.fragment, was_hiding);
             } else {
+                self.arrive(flow);
+                was_hiding |= flow.is_hiding();
+                if flow.is_over() {
+                    break;
+                }
                 let mut height = made.fragment.logical(axes).block;
                 let shift = start - flow.next();
                 flow.commit();
@@ -2241,7 +2379,7 @@ impl Engine<'_> {
                     let below = made.fragment.logical(axes).block - baseline;
                     height = height - self.text_box_trim(id, below, true, styled.is_some());
                 }
-                filling.add(made.left, top, made.fragment, true);
+                filling.add_shown(made.left, top, made.fragment, was_hiding);
                 flow.cursor += height;
                 is_first = false;
             }
@@ -2258,8 +2396,12 @@ impl Engine<'_> {
                 let start = flow.start_of_float(flow.next());
                 self.fill_float(child, axes, room, start, flow, filling);
             }
+            if !is_block && !line.is_empty {
+                flow.depart(true, was_hiding);
+            }
             after_break = line.is_last;
-            if next.item == cursor.item && next.at == cursor.at {
+            let is_stuck = next.item == cursor.item && next.at == cursor.at;
+            if is_stuck && ellipsis.is_none() {
                 cursor.item += 1;
                 cursor.at = 0;
             } else {

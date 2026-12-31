@@ -45,9 +45,6 @@ struct Ready {
     descent: f32,
     /// The map from the line to the corner of the text.
     line: Matrix,
-    /// The dots after text that is cut off, with their color, which are those
-    /// of the block that cuts it off.
-    dots: Option<(Box<Ready>, [u8; 4])>,
 }
 
 /// Lines that go with a text, from the element that asks for them.
@@ -372,14 +369,13 @@ impl Painter<'_> {
                 baseline
             },
             line,
-            dots: None,
         };
         let item = &part.paragraph.items[part.item as usize];
         let ItemKind::Text(run) = &item.kind else {
             return ready;
         };
         let (from, to) = (part.start - item.start, part.end - item.start);
-        let to = part.cut.map_or(to, |(cut, _)| cut - item.start);
+
         let text = &part.paragraph.text[item.start as usize..item.end as usize];
         let mut at = 0.0;
         let more = |cluster: u32| {
@@ -440,38 +436,7 @@ impl Painter<'_> {
             let first = self.book.set(style).first();
             ready.line.dx -= (first.ascent - first.descent) / 2.0;
         }
-        let block = part.cut.and_then(|(_, block)| block).filter(|_| is_last);
-        if let Some(block) = block.map(|id| &self.view.tree[id].style)
-            && block.word(Property::VISIBILITY) == Word::VISIBLE
-        {
-            let made =
-                self.book
-                    .set(block)
-                    .shape("\u{2026}", "", Direction::Right, Spacing::default());
-            if item.level % 2 == 1 {
-                at = -made.width;
-            }
-            let mut dots = Ready {
-                letters: Vec::new(),
-                middles: Vec::new(),
-                dots: None,
-                ..ready
-            };
-            let line = ready.line;
-            collect(
-                &mut dots,
-                &made,
-                line,
-                &mut at,
-                self.is_noting().then_some("\u{2026}"),
-                |_| true,
-                |_| true,
-                |_| 0.0,
-                |_| false,
-            );
-            let color = block.rgba(Property::WEBKIT_TEXT_FILL_COLOR).0;
-            ready.dots = Some((Box::new(dots), color));
-        }
+
         ready
     }
 
@@ -481,7 +446,12 @@ impl Painter<'_> {
         let tree = &self.view.tree;
         let mut found = Vec::new();
         let mut holder = spot;
-        let mut at = tree[self.spot(spot).fragment.id].parent;
+        let own = self.spot(spot).fragment.id;
+        let mut at = if self.view.is_ellipsis(spot) {
+            own
+        } else {
+            tree[own].parent
+        };
         while at != BoxId::VIEW {
             let own = &tree[at];
             let is_inline = own.is_inline_box();
@@ -991,7 +961,6 @@ impl Painter<'_> {
         let own = Ready {
             letters,
             middles: Vec::new(),
-            dots: None,
             ..*ready
         };
         self.letters(&own, matrix, &Paint::color(color));
@@ -1005,9 +974,6 @@ impl Painter<'_> {
             }
         }
         self.letters(ready, matrix, &Paint::color(color));
-        if let Some((dots, _)) = &ready.dots {
-            self.letters(dots, matrix, &Paint::color(color));
-        }
         for own in lines {
             self.text_line(ready, own, 2, matrix, Some(color));
         }
@@ -1130,12 +1096,28 @@ impl Painter<'_> {
         pieces.collect()
     }
 
+    /// Returns a text as it is shown, with the map from it to the pixels. It is
+    /// less than its spot has if its line is too long.
+    fn shown_text(&self, spot: u32) -> Option<(Rc<Fragment>, Matrix)> {
+        let matrix = self.matrix(spot)?;
+        Some(match self.elision.changed.get(&spot) {
+            Some((fragment, by)) => {
+                let moved = Matrix {
+                    dx: by.x.to_f32(),
+                    dy: by.y.to_f32(),
+                    ..Matrix::IDENTITY
+                };
+                (fragment.clone(), matrix.after(&moved))
+            }
+            None => (self.spot(spot).fragment.clone(), matrix),
+        })
+    }
+
     /// Paints a text.
     pub(crate) fn text(&mut self, spot: u32) {
-        let Some(matrix) = self.matrix(spot) else {
+        let Some((fragment, matrix)) = self.shown_text(spot) else {
             return;
         };
-        let fragment = &self.spot(spot).fragment;
         let Shape::Text(part) = &fragment.shape else {
             return;
         };
@@ -1149,8 +1131,8 @@ impl Painter<'_> {
         if value.is(Word::NONE) && area.shared(&self.clip_area()).is_empty() {
             return;
         }
-        let ready = self.ready(fragment, part, style, None);
-        let lit = self.lit(fragment, part, style);
+        let ready = self.ready(&fragment, part, style, None);
+        let lit = self.lit(&fragment, part, style);
         for own in &lit {
             for style in &own.styles {
                 let paint = Paint::color(style.rgba(Property::BACKGROUND_COLOR).0);
@@ -1202,10 +1184,9 @@ impl Painter<'_> {
         if has_edge && !is_edge_first {
             self.edges(&ready, &matrix, edge, &Paint::color(edge_color));
         }
-        if let Some((dots, color)) = &ready.dots {
-            self.letters(dots, &matrix, &Paint::color(*color));
+        if !self.view.is_ellipsis(spot) {
+            self.marks(&ready, style, fragment.axes.is_vertical, &matrix, None);
         }
-        self.marks(&ready, style, fragment.axes.is_vertical, &matrix, None);
         for own in &lines {
             self.text_line(&ready, own, 2, &matrix, None);
         }
@@ -1218,17 +1199,16 @@ impl Painter<'_> {
     /// Paints the glyphs of a spot in black, if it is a text that is seen.
     pub(crate) fn text_mask(&mut self, spot: u32) {
         let style = self.style(spot);
-        let fragment = &self.spot(spot).fragment;
+        if style.word(Property::VISIBILITY) != Word::VISIBLE || self.elision.hides(spot) {
+            return;
+        }
+        let Some((fragment, matrix)) = self.shown_text(spot) else {
+            return;
+        };
         let Shape::Text(part) = &fragment.shape else {
             return;
         };
-        if style.word(Property::VISIBILITY) != Word::VISIBLE {
-            return;
-        }
-        let Some(matrix) = self.matrix(spot) else {
-            return;
-        };
-        let ready = self.ready(fragment, part, style, None);
+        let ready = self.ready(&fragment, part, style, None);
         let lines = self.lines(spot, part.paragraph.is_first);
         self.whole_text(&ready, &lines, &matrix, [0, 0, 0, 255]);
         let black = Some([0, 0, 0, 255]);

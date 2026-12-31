@@ -30,6 +30,12 @@ pub trait Environment {
         None
     }
 
+    /// Reports whether a pseudo-element is in a state, or nothing if that is what
+    /// is true of its element.
+    fn part_state(&self, _node: NodeRef, _key: PseudoKey, _state: State) -> Option<bool> {
+        None
+    }
+
     /// Reports whether a custom element set a state of its own.
     fn has_custom_state(&self, _node: NodeRef, _name: Atom) -> bool {
         false

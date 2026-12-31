@@ -297,6 +297,8 @@ pub struct Builder {
     /// What is in it, with places along lines.
     pub children: Vec<(Logical, Rc<Fragment>)>,
     /// The sizes that percentages of how far children are moved are of, by
+    /// The numbers of children that are hidden.
+    pub hidden: Vec<usize>,
     /// number, where those are not that of the content.
     pub areas: Vec<Logical<Option<Len>>>,
     /// What is placed further out, with places along lines.
@@ -309,6 +311,8 @@ pub struct Builder {
     pub frame: Frame,
     /// Whether percentages of the height mean something.
     pub is_definite: bool,
+    /// Where its content ends across lines, with the margins there.
+    pub reach: Option<Len>,
     /// More about it.
     pub extra: Option<Box<Extra>>,
 }
@@ -320,18 +324,26 @@ impl Builder {
             id,
             axes,
             children: Vec::new(),
+            hidden: Vec::new(),
             areas: Vec::new(),
             outs: Vec::new(),
             baseline: None,
             last_baseline: None,
             frame,
             is_definite: false,
+            reach: None,
             extra: None,
         }
     }
 
     /// Adds a fragment.
     pub fn add(&mut self, at: Logical, fragment: Rc<Fragment>) {
+        self.children.push((at, fragment));
+    }
+
+    /// Adds a fragment that is not seen.
+    pub fn add_hidden(&mut self, at: Logical, fragment: Rc<Fragment>) {
+        self.hidden.push(self.children.len());
         self.children.push((at, fragment));
     }
 
@@ -1575,13 +1587,7 @@ impl<'a> Engine<'a> {
             Kind::Grid => self.layout_grid(id, space),
             Kind::Table => self.layout_table(id, space),
             _ if own.is(flag::COLUMNS) => self.layout_columns(id, space),
-            _ => {
-                let mut fragment = self.layout_block(id, space);
-                if let Some(count) = crate::clamp::lines_of(&own.style) {
-                    self.clamp(&mut fragment, count, space);
-                }
-                fragment
-            }
+            _ => self.layout_block(id, space),
         }
     }
 
@@ -1657,12 +1663,14 @@ impl<'a> Engine<'a> {
             id,
             axes,
             children,
+            hidden,
             areas,
             outs,
             baseline,
             last_baseline,
             frame,
             is_definite,
+            reach,
             extra,
         } = builder;
         let outer = axes.physical(size);
@@ -1684,6 +1692,7 @@ impl<'a> Engine<'a> {
             is_definite.then(|| (size.block - frame.block()).or_zero()),
         );
         fragment.children.reserve_exact(children.len());
+        let mut hidden = hidden.into_iter().peekable();
         for (number, (at, child)) in children.into_iter().enumerate() {
             let at = axes.offset(at, child.size, outer);
             let area = areas.get(number).copied().unwrap_or(content);
@@ -1697,6 +1706,7 @@ impl<'a> Engine<'a> {
                 at,
                 moved,
                 fragment: child,
+                is_hidden: hidden.next_if_eq(&number).is_some(),
             });
         }
         for (at, mut out) in outs {
@@ -1704,7 +1714,7 @@ impl<'a> Engine<'a> {
             fragment.outs.push(out);
         }
         self.place_outs(&mut fragment, space);
-        self.find_spill(&mut fragment);
+        self.find_spill_to(&mut fragment, reach);
         fragment
     }
 
@@ -1743,42 +1753,182 @@ impl<'a> Engine<'a> {
         )
     }
 
+    /// Returns where a rectangle in a child of a fragment is once the child is
+    /// turned or made larger, both from the corner of the child.
+    fn turned(&self, own: Bounds, child: &Child, around: &Fragment) -> Bounds {
+        let inner = &self.tree[child.fragment.id];
+        let around = crate::motion::Around {
+            fragment: around,
+            style: &self.tree[around.id].style,
+            at: child.place(),
+        };
+        let Some(map) = crate::view::map_of(inner, &child.fragment, &around) else {
+            return own;
+        };
+        let place = crate::view::Place {
+            x: 0.0,
+            y: 0.0,
+            map: Some(map),
+        };
+        let [x, y, width, height] = place.bounds(crate::view::pixels(&own));
+        Bounds::new(
+            Offset::new(Len::px(x), Len::px(y)),
+            Size::new(Len::px(width), Len::px(height)),
+        )
+    }
+
     /// Finds the rectangle around everything in a fragment.
     pub fn find_spill(&self, fragment: &mut Fragment) {
+        self.find_spill_to(fragment, None);
+    }
+
+    /// Returns the rectangle around what is in the flow of a line, with margins.
+    fn line_flow(&self, line: &Fragment) -> Option<Bounds> {
+        let rects = line.children.iter().filter_map(|child| {
+            let own = &child.fragment;
+            let inner = &self.tree[own.id];
+            let is_hanging = matches!(own.shape, Shape::Text(_))
+                && inner.style.word(Property::WHITE_SPACE_COLLAPSE) != Word::COLLAPSE
+                && inner.style.word(Property::TEXT_WRAP_MODE) == Word::WRAP;
+            if child.is_hidden || is_hanging || inner.is(flag::OUT) {
+                return None;
+            }
+            if matches!(own.shape, Shape::Inline(..) | Shape::Line(_)) {
+                return self.line_flow(own).map(|flow| flow.moved(child.at));
+            }
+            let sides = match own.shape {
+                Shape::Block => Sides::from_fn(|side| own.margin[side].or_zero()),
+                _ => Sides::from_fn(|_| Len::ZERO),
+            };
+            let around = Bounds::new(Offset::default(), own.size).outside(&sides);
+            Some(around.moved(child.at))
+        });
+        rects.reduce(|all, own| all.joined(&own))
+    }
+
+    /// Returns the rectangle around a child in the flow of a scroll container,
+    /// with margins, but without those across lines if `is_ended`.
+    fn flow_around(&self, child: &Child, axes: Axes, is_ended: bool) -> Bounds {
+        let own = &child.fragment;
+        let around = Bounds::new(Offset::default(), own.size);
+        if matches!(own.shape, Shape::Line(_)) {
+            let mut inner = self.line_flow(own).unwrap_or(around);
+            if axes.is_vertical {
+                (inner.at.x, inner.size.width) = (Len::ZERO, own.size.width);
+            } else {
+                (inner.at.y, inner.size.height) = (Len::ZERO, own.size.height);
+            }
+            return around.joined(&inner).moved(child.at);
+        }
+        let sides = Sides::from_fn(|side| {
+            let is_across = (side % 2 == 0) != axes.is_vertical;
+            if is_ended && is_across {
+                Len::ZERO
+            } else {
+                own.margin[side].or_zero()
+            }
+        });
+        around.outside(&sides).moved(child.at)
+    }
+
+    /// Returns from where a box can be scrolled: whether that is its right side,
+    /// and whether it is its bottom.
+    fn starts(&self, id: BoxId, axes: Axes) -> (bool, bool) {
+        let own = &self.tree[id];
+        let mut across = axes.is_vertical && axes.is_flipped;
+        let mut along = match axes.is_vertical {
+            true => axes.is_reversed != axes.is_rising,
+            false => axes.is_reversed,
+        };
+        if matches!(own.kind, Kind::Flex) {
+            let direction = own.style.word(Property::FLEX_DIRECTION);
+            let is_row = matches!(direction, Word::ROW | Word::ROW_REVERSE);
+            let is_turned = matches!(direction, Word::ROW_REVERSE | Word::COLUMN_REVERSE);
+            let wrap = own.style.get(Property::FLEX_WRAP);
+            let is_wrap_turned = wrap.items().iter().any(|item| item.is(Word::WRAP_REVERSE));
+            along ^= if is_row { is_turned } else { is_wrap_turned };
+            across ^= if is_row { is_wrap_turned } else { is_turned };
+        }
+        if axes.is_vertical {
+            (across, along)
+        } else {
+            (along, across)
+        }
+    }
+
+    /// Finds the rectangle around everything in a fragment. `reach` is where its
+    /// content ends across lines with the margins there, if that is known.
+    fn find_spill_to(&self, fragment: &mut Fragment, reach: Option<Len>) {
         let own = Bounds::new(Offset::default(), fragment.size);
         let mut spill = own;
         let id = fragment.id;
         let is_scroller = self.tree[id].is(flag::CLIPS) && matches!(fragment.shape, Shape::Block);
+        let view = fragment.padding_box();
         if is_scroller {
             spill = fragment.padding_box();
         }
         let axes = fragment.axes;
+        let starts = self.starts(id, axes);
         let mut flow: Option<Bounds> = None;
-        for child in &fragment.children {
+        for child in fragment.children.iter().filter(|child| !child.is_hidden) {
             let inner = &self.tree[child.fragment.id];
+            let is_fixed =
+                inner.is(flag::OUT) && inner.style.word(Property::POSITION) == Word::FIXED;
+            if id == BoxId::VIEW && is_fixed {
+                continue;
+            }
             let place = child.place();
             let mut own = Bounds::new(Offset::default(), child.fragment.size);
             if !self.hides_spill(&child.fragment) {
                 own = own.joined(&child.fragment.spill);
             }
+            if inner.is(flag::FLOATS)
+                && self.tree.has_clamps
+                && self.tree.clamp_around(inner).is_some()
+            {
+                own = cut_below(own.moved(place), fragment.size, axes)
+                    .moved(Offset::new(-place.x, -place.y));
+            }
             let is_hidden = own.is_empty() && child.fragment.children.is_empty();
             if is_scroller && !inner.is(flag::OUT) {
-                let margin = child.fragment.margin;
-                let around = Bounds::new(Offset::default(), child.fragment.size);
-                let positive = Sides::from_fn(|side| margin[side].or_zero());
-                let around = around.outside(&positive).moved(child.at);
+                let around = self.flow_around(child, axes, reach.is_some());
                 flow = Some(flow.map_or(around, |known| known.joined(&around)));
             }
             if is_hidden {
                 continue;
             }
-            spill = spill.joined(&own.moved(place));
+            let own = self.turned(own, child, fragment).moved(place);
+            if is_scroller && is_unreachable(own, view, starts) {
+                continue;
+            }
+            spill = spill.joined(&own);
         }
         if is_scroller {
             if let Some(flow) = flow {
                 spill = spill.joined(&flow.outside(&fragment.padding));
             }
-            spill = clip_unreachable(spill, fragment.padding_box(), axes);
+            if let Some(reach) = reach {
+                let content = fragment.logical(axes);
+                let padding = axes.edges(&fragment.padding).end;
+                let size = axes.physical(Logical::new(content.inline, reach + padding));
+                let at = axes.offset(Logical::default(), size, fragment.size);
+                let ended = Bounds::new(at, size);
+                let is_long = if axes.is_vertical {
+                    size.width > fragment.size.width - fragment.border[1]
+                } else {
+                    size.height > fragment.size.height - fragment.border[2]
+                };
+                if is_long {
+                    let mut ended = ended;
+                    if axes.is_vertical {
+                        (ended.at.y, ended.size.height) = (view.at.y, view.size.height);
+                    } else {
+                        (ended.at.x, ended.size.width) = (view.at.x, view.size.width);
+                    }
+                    spill = spill.joined(&ended);
+                }
+            }
+            spill = clip_unreachable(spill, view, starts);
         }
         fragment.spill = spill;
     }
@@ -1789,14 +1939,43 @@ impl<'a> Engine<'a> {
     }
 }
 
-/// Cuts off what nobody can scroll to: what is before the start of a box.
-fn clip_unreachable(spill: Bounds, view: Bounds, axes: Axes) -> Bounds {
-    let from_right = if axes.is_vertical {
-        axes.is_flipped
+/// Cuts off what of a rectangle is after the end of a box of a size.
+fn cut_below(own: Bounds, size: Size, axes: Axes) -> Bounds {
+    let (mut left, mut right) = (own.at.x, own.right());
+    let mut bottom = own.bottom();
+    match (axes.is_vertical, axes.is_flipped) {
+        (false, _) => bottom = bottom.min(size.height).max(own.at.y),
+        (true, false) => right = right.min(size.width).max(left),
+        (true, true) => left = left.max(Len::ZERO).min(right),
+    }
+    Bounds::new(
+        Offset::new(left, own.at.y),
+        Size::new(right - left, bottom - own.at.y),
+    )
+}
+
+/// Reports whether a rectangle is wholly before the start of a box, where nobody
+/// can scroll to.
+fn is_unreachable(own: Bounds, view: Bounds, (from_right, from_bottom): (bool, bool)) -> bool {
+    let is_aside = if from_right {
+        own.at.x >= view.right()
     } else {
-        axes.is_reversed
+        own.right() <= view.at.x
     };
-    let from_bottom = axes.is_vertical && (axes.is_reversed != axes.is_rising);
+    let is_above = if from_bottom {
+        own.at.y >= view.bottom()
+    } else {
+        own.bottom() <= view.at.y
+    };
+    is_aside || is_above
+}
+
+/// Cuts off what nobody can scroll to: what is before the start of a box.
+fn clip_unreachable(
+    spill: Bounds,
+    view: Bounds,
+    (from_right, from_bottom): (bool, bool),
+) -> Bounds {
     let (left, right) = if from_right {
         (spill.at.x, view.right())
     } else {

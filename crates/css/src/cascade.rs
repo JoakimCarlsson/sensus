@@ -12,9 +12,11 @@ use crate::marks::Marks;
 use crate::matching::{Environment, Matcher, Moved};
 use crate::media::{self, Device, Feature, compare, compare_word, number_of};
 use crate::parse;
-use crate::property::Property;
+use crate::property::{Flow, Property};
 use crate::register::{Registration, Registry, work_out};
-use crate::selector::{Combinator, Compound, PseudoElement, Selector, SelectorList, Simple, State};
+use crate::selector::{
+    BUTTON_SIDES, Combinator, Compound, PseudoElement, Selector, SelectorList, Simple, State,
+};
 use crate::sheet::{Rule, RuleKind, Sheet};
 use crate::style::{Basis, Custom, FontSizes, Style, compute, compute_font_size, magnified};
 use crate::substitute::{Values, substitute};
@@ -40,6 +42,8 @@ pub enum PseudoKey {
     FileSelectorButton,
     DetailsContent,
     Highlight(Option<Atom>),
+    /// `::column::scroll-marker` of the column with a number.
+    ColumnMarker(u32),
     Other(Atom),
 }
 
@@ -66,6 +70,82 @@ impl PseudoKey {
             }
             PseudoElement::Slotted(_) | PseudoElement::Part(_) => return None,
         })
+    }
+
+    /// Returns `::scroll-marker`.
+    pub fn scroll_marker() -> PseudoKey {
+        PseudoKey::Other(Atom::new("scroll-marker"))
+    }
+
+    /// Returns `::scroll-marker-group`.
+    pub fn scroll_marker_group() -> PseudoKey {
+        PseudoKey::Other(Atom::new("scroll-marker-group"))
+    }
+
+    /// Returns the button that scrolls to a side: 0 for the top, then clockwise.
+    pub fn scroll_button(side: usize) -> PseudoKey {
+        let name = format!("scroll-button({})", BUTTON_SIDES[0][side % 4]);
+        PseudoKey::Other(Atom::new(&name))
+    }
+
+    /// Reports whether it is a button that scrolls, or all of them.
+    pub fn is_scroll_button(self) -> bool {
+        matches!(self, PseudoKey::Other(name) if name.as_str().starts_with("scroll-button("))
+    }
+
+    /// Reports whether it marks a place that can be scrolled to.
+    pub fn is_scroll_marker(self) -> bool {
+        match self {
+            PseudoKey::ColumnMarker(_) => true,
+            PseudoKey::Other(name) => {
+                matches!(name.as_str(), "scroll-marker" | "column::scroll-marker")
+            }
+            _ => false,
+        }
+    }
+
+    /// Reports whether its box is beside that of its element.
+    pub fn is_beside(self) -> bool {
+        self.is_scroll_button() || self == PseudoKey::scroll_marker_group()
+    }
+
+    /// Returns to which side a button scrolls whose element has a flow, 0 for
+    /// the top, then clockwise.
+    pub fn button_side(self, flow: Flow) -> Option<usize> {
+        let PseudoKey::Other(name) = self else {
+            return None;
+        };
+        let side = name.as_str().strip_prefix("scroll-button(")?;
+        let side = side.strip_suffix(')')?;
+        let [physical, logical] = BUTTON_SIDES;
+        let own = physical.iter().position(|own| *own == side);
+        own.or_else(|| {
+            let part = logical.iter().position(|own| *own == side)?;
+            Some(flow.side(part as u8))
+        })
+    }
+
+    /// Returns the key a pseudo-element of an element with a flow is kept with:
+    /// buttons are named by the side they scroll to.
+    pub fn settled(self, flow: Flow) -> PseudoKey {
+        self.button_side(flow)
+            .map_or(self, PseudoKey::scroll_button)
+    }
+
+    /// Returns the pseudo-elements whose rules are also for this one, whose
+    /// element has a flow.
+    fn others(self, flow: Flow) -> Vec<PseudoKey> {
+        if let PseudoKey::ColumnMarker(_) = self {
+            return vec![PseudoKey::Other(Atom::new("column::scroll-marker"))];
+        }
+        let Some(side) = self.button_side(flow) else {
+            return Vec::new();
+        };
+        let logical = (0..4_u8).filter(|part| flow.side(*part) == side);
+        let logical = logical.map(|part| BUTTON_SIDES[1][usize::from(part)]);
+        let names = logical.chain(["*", BUTTON_SIDES[0][side]]);
+        let keys = names.map(|name| PseudoKey::Other(Atom::new(&format!("scroll-button({name})"))));
+        keys.filter(|key| *key != self).collect()
     }
 
     /// Reports whether it stands for a highlighted part of a text.
@@ -820,6 +900,8 @@ pub struct Styles {
     /// Whether rules for a pseudo-element are collected, whose element can be
     /// its container.
     is_inside: Cell<bool>,
+    /// The pseudo-element rules are tested for.
+    tested: Cell<Option<PseudoKey>>,
     /// Styles without what animations change.
     calm: RefCell<FastMap<NodeRef, Rc<Style>>>,
     /// What elements and all around them have.
@@ -1271,6 +1353,7 @@ impl Default for Styles {
             calm: RefCell::default(),
             marks: RefCell::default(),
             is_inside: Cell::new(false),
+            tested: Cell::new(None),
             cues: RefCell::default(),
         }
     }
@@ -1402,6 +1485,15 @@ impl Styles {
     /// Returns the rules of a document or shadow tree.
     pub fn rules(&self, root: NodeRef) -> Option<Rc<RuleSet>> {
         self.scopes.borrow().get(&root).cloned()
+    }
+
+    /// Reports whether rules of the page are for a pseudo-element that a test
+    /// holds for.
+    pub fn has_rules_for(&self, test: impl Fn(PseudoKey) -> bool) -> bool {
+        let scopes = self.scopes.borrow();
+        scopes
+            .values()
+            .any(|rules| rules.pseudos.keys().any(|key| test(*key)))
     }
 
     /// Reports whether the rules depend on what the page is shown on.
@@ -1623,6 +1715,11 @@ impl Styles {
         }
         if !selector.pseudo_states.is_empty()
             && !selector.pseudo_states.iter().all(|state| {
+                let of_part = part.is_none().then(|| self.tested.get()).flatten();
+                let of_part = of_part.and_then(|key| environment.part_state(node, key, *state));
+                if let Some(own) = of_part {
+                    return own;
+                }
                 let is_known = part.is_some() || *state != State::Hover;
                 is_known
                     && environment
@@ -1797,7 +1894,9 @@ impl Styles {
         needs: Needs,
         environment: &dyn Environment,
     ) -> Option<NodeRef> {
-        let mut at = match self.is_inside.get() {
+        let needs_size = needs.width || needs.height || needs.inline || needs.block;
+        let is_part = self.is_inside.get() || !needs_size && self.tested.get().is_some();
+        let mut at = match is_part {
             true => Some(node),
             false => shown_parent(node, environment),
         };
@@ -1829,6 +1928,14 @@ impl Styles {
         if let Some(PseudoKey::Highlight(Some(_))) = key {
             found.extend(self.matches_for(node, Some(PseudoKey::Highlight(None)), environment));
         }
+        let has_others =
+            |key: &PseudoKey| key.is_scroll_button() || matches!(key, PseudoKey::ColumnMarker(_));
+        if let Some(key) = key.filter(has_others) {
+            let flow = self.style(node, environment).flow();
+            for other in key.others(flow) {
+                found.extend(self.matches_as(node, Some(other), Some(key), environment));
+            }
+        }
         found
     }
 
@@ -1840,7 +1947,20 @@ impl Styles {
         key: Option<PseudoKey>,
         environment: &dyn Environment,
     ) -> Vec<Match> {
-        let was_inside = self.is_inside.replace(key.is_some());
+        self.matches_as(node, key, key, environment)
+    }
+
+    /// Returns the declarations of the rules that are for an element or for
+    /// exactly one pseudo-element of it, whose states are those of `tested`.
+    fn matches_as(
+        &self,
+        node: NodeRef,
+        key: Option<PseudoKey>,
+        tested: Option<PseudoKey>,
+        environment: &dyn Environment,
+    ) -> Vec<Match> {
+        let was_inside = self.is_inside.replace(is_around(node, tested));
+        let was_tested = self.tested.replace(tested);
         let mut out = Vec::with_capacity(16);
         let matcher = Matcher::new(environment);
         let seen = OnceCell::new();
@@ -2003,6 +2123,7 @@ impl Styles {
             self.collect_parts(node, depth, &scopes, &matcher, &mut out, &context);
         }
         self.is_inside.set(was_inside);
+        self.tested.set(was_tested);
         out
     }
 
@@ -2464,7 +2585,7 @@ impl Styles {
         let units = blocks.fold(0, |all, block| all | block.units());
         let has_letters = units & units::FONT != 0;
         if units & units::CONTAINER != 0 {
-            basis.container = self.container_sizes(node, key.is_some(), environment);
+            basis.container = self.container_sizes(node, is_around(node, key), environment);
             is_own = true;
         }
         if has_letters && !is_root {
@@ -3165,6 +3286,16 @@ fn lay_legacy_box(style: &mut Style) {
     style.set(Property::ALIGN_ITEMS, align.into());
 }
 
+/// Reports whether an element is around its pseudo-element, so that it can be its
+/// container.
+fn is_around(node: NodeRef, key: Option<PseudoKey>) -> bool {
+    let is_root = || {
+        let parent = node.parent();
+        parent.is_some_and(|parent| parent.kind() == Kind::Document)
+    };
+    key.is_some_and(|key| !key.is_beside() || is_root())
+}
+
 /// Changes values that depend on others of the same element.
 fn adjust(style: &mut Style, parent: &Style, is_root: bool, node: NodeRef, key: Option<PseudoKey>) {
     let initial = Style::initial();
@@ -3225,6 +3356,7 @@ fn adjust(style: &mut Style, parent: &Style, is_root: bool, node: NodeRef, key: 
                 key,
                 Some(PseudoKey::Marker | PseudoKey::FirstLetter | PseudoKey::FirstLine)
             )
+            && !key.is_some_and(|key| key.is_beside() || key.is_scroll_marker())
     };
     let _ = node;
     let is_shown = !matches!(display.word(), Some(Word::NONE | Word::CONTENTS));

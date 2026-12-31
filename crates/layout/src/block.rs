@@ -3,6 +3,7 @@
 
 use crate::align::{self, Placement};
 use crate::anchor::{Context, Placing, Resolved};
+use crate::clamp::{self, Clamp, Open};
 use crate::engine::{Builder, Engine, Frame, INSETS, Pages, Space, length, size_names};
 use crate::exclusion::Area;
 use crate::fragment::{Child, Edge, Fragment};
@@ -99,14 +100,27 @@ pub struct Flow {
     adjoining: [bool; 2],
     /// Whether the margins still to come follow a box that moved down below
     /// floats, so they are not the bottom margin of the block around it.
-    cleared: bool,
+    pub cleared: bool,
     /// How often margins ended.
     commits: usize,
     /// Which margins are trimmed.
     trim: Trim,
+    /// How far the box is laid out if it ends after some of its content.
+    pub clamp: Option<Box<Clamp>>,
 }
 
 impl Flow {
+    /// Returns a flow that is as far, but knows of no floats or pages.
+    pub fn sketch(&self) -> Flow {
+        Flow {
+            cursor: self.cursor,
+            strut: self.strut,
+            tops: self.tops.clone(),
+            cleared: self.cleared,
+            ..Flow::default()
+        }
+    }
+
     /// Returns where the next thing starts if it has no margin. Margins end
     /// where the column or page does.
     pub fn next(&self) -> Len {
@@ -286,8 +300,9 @@ struct Placed {
 
 /// What is in a block.
 enum What {
-    /// A fragment, with whether its base lines are those of the block.
-    Fragment(Rc<Fragment>, bool),
+    /// A fragment, with whether its base lines are those of the block and
+    /// whether it is hidden because the block ended before it.
+    Fragment(Rc<Fragment>, bool, bool),
     /// Something placed further out.
     Out(BoxId, Logical<Edge>),
 }
@@ -314,7 +329,26 @@ impl Filling {
         self.placed.push(Placed {
             left,
             start,
-            what: What::Fragment(fragment, has_baseline),
+            what: What::Fragment(fragment, has_baseline, false),
+        });
+    }
+
+    /// Adds a fragment that is hidden if `is_hidden` says so, and else has the
+    /// base lines of the block.
+    pub fn add_shown(&mut self, left: Len, start: Len, fragment: Rc<Fragment>, is_hidden: bool) {
+        self.placed.push(Placed {
+            left,
+            start,
+            what: What::Fragment(fragment, !is_hidden, is_hidden),
+        });
+    }
+
+    /// Adds a box that floats, which is hidden if `is_hidden` says so.
+    pub fn add_float(&mut self, at: Logical, fragment: Rc<Fragment>, is_hidden: bool) {
+        self.placed.push(Placed {
+            left: at.inline,
+            start: at.block,
+            what: What::Fragment(fragment, false, is_hidden),
         });
     }
 
@@ -425,29 +459,43 @@ impl Engine<'_> {
     }
 
     /// Lays out children of a box, or its lines, in a strip of a width that is
-    /// cut into columns.
+    /// cut into columns. The height is that of the box, if it is known.
     pub fn fill_strip(
         &self,
         id: BoxId,
         children: Option<&[BoxId]>,
-        width: Len,
+        sizes: (Len, Option<Len>),
         pages: Option<Pages>,
     ) -> Strip {
+        self.fill_strip_with(id, children, sizes, pages, &|_| {}).0
+    }
+
+    /// Lays out a strip like `fill_strip` with flows that `begin` got ready, and
+    /// also returns the last of those.
+    pub fn fill_strip_with(
+        &self,
+        id: BoxId,
+        children: Option<&[BoxId]>,
+        (width, height): (Len, Option<Len>),
+        pages: Option<Pages>,
+        begin: &dyn Fn(&mut Flow),
+    ) -> (Strip, Flow) {
         let axes = self.axes(id);
         let room = Room {
             left: Len::ZERO,
             width,
-            height: None,
+            height,
         };
         let mut hints = Vec::new();
         let mut tries = 0;
-        let (filling, flow) = loop {
+        let (filling, mut flow) = loop {
             let mut flow = Flow {
                 tops: vec![Some(Len::ZERO)],
                 hints: std::mem::take(&mut hints),
                 pages,
                 ..Flow::default()
             };
+            begin(&mut flow);
             let mut filling = Filling { placed: Vec::new() };
             self.fill_trimmed(id, children, &room, &mut flow, &mut filling);
             tries += 1;
@@ -456,6 +504,7 @@ impl Engine<'_> {
             }
             hints = flow.hints;
         };
+        flow.end_block(false);
         let floats = flow.clear_line(true, true).unwrap_or_default();
         let own = children.unwrap_or(&self.tree[id].children);
         let has_breaks = own.iter().any(|child| {
@@ -473,14 +522,14 @@ impl Engine<'_> {
         for placed in filling.placed {
             let at = Logical::new(placed.left, placed.start);
             match placed.what {
-                What::Fragment(fragment, has_line) => {
+                What::Fragment(fragment, has_line, _) => {
                     strip.tallest = strip.tallest.max(self.tallest(&fragment, axes));
                     strip.children.push((at, fragment, has_line));
                 }
                 What::Out(child, edges) => strip.outs.push((at, child, edges)),
             }
         }
-        strip
+        (strip, flow)
     }
 
     /// Lays out a block whose content does not mix with what is around it.
@@ -505,25 +554,37 @@ impl Engine<'_> {
             }
         }
         let known = self.known_block(id, space, &frame);
-        let mut hints = Vec::new();
-        let mut tries = 0;
-        let (mut filling, mut flow) = loop {
-            let mut flow = Flow {
-                cursor: frame.start(),
-                tops: vec![Some(Len::ZERO)],
-                hints: std::mem::take(&mut hints),
-                pages: space
-                    .pages
-                    .map(|pages| self.pages_until(id, &frame, pages, Len::ZERO, known)),
-                ..Flow::default()
-            };
-            let mut filling = Filling { placed: Vec::new() };
-            self.fill(id, &room, &mut flow, &mut filling);
-            tries += 1;
-            if !flow.is_wrong || tries > TRIES {
-                break (filling, flow);
+        let rule = clamp::rule_of(own);
+        let fill = |begin: &dyn Fn(&mut Flow)| {
+            let mut hints = Vec::new();
+            let mut tries = 0;
+            loop {
+                let mut flow = Flow {
+                    cursor: frame.start(),
+                    tops: vec![Some(Len::ZERO)],
+                    hints: std::mem::take(&mut hints),
+                    pages: space
+                        .pages
+                        .map(|pages| self.pages_until(id, &frame, pages, Len::ZERO, known)),
+                    ..Flow::default()
+                };
+                begin(&mut flow);
+                let mut filling = Filling { placed: Vec::new() };
+                self.fill(id, &room, &mut flow, &mut filling);
+                tries += 1;
+                if !flow.is_wrong || tries > TRIES {
+                    flow.end_block(false);
+                    return (filling, flow);
+                }
+                hints = flow.hints;
             }
-            hints = flow.hints;
+        };
+        let (mut filling, mut flow) = match rule {
+            Some(rule) => {
+                let most = |content: Len| self.block_size(id, space, &frame, inline, content);
+                self.fill_clamped(rule, frame.end(), most, fill)
+            }
+            None => fill(&|_| {}),
         };
         if (own.is(flag::LINES) || own.children.is_empty())
             && flow.cursor == frame.start()
@@ -531,7 +592,10 @@ impl Engine<'_> {
         {
             flow.cursor += self.line_height(own.style.clone().as_ref(), id);
         }
-        let floats = flow.clear_line(true, true).unwrap_or_default();
+        let floats = match rule {
+            Some(_) => Len::ZERO,
+            None => flow.clear_line(true, true).unwrap_or_default(),
+        };
         let end = flow.next().max(floats).max(frame.start());
         let content = match self.rows_size(id) {
             Some(rows) => frame.start() + rows + frame.end(),
@@ -546,7 +610,7 @@ impl Engine<'_> {
             _ => size,
         };
         let line = filling.placed.iter().find_map(|placed| match &placed.what {
-            What::Fragment(own, true) => own.baseline.map(|own| placed.start + own),
+            What::Fragment(own, true, _) => own.baseline.map(|own| placed.start + own),
             _ => None,
         });
         let line = line.unwrap_or(end);
@@ -568,6 +632,7 @@ impl Engine<'_> {
         }
         let mut builder = Builder::new(id, axes, frame);
         builder.is_definite = room.height.is_some();
+        builder.reach = Some(end + shifted);
         self.unload(filling, Len::ZERO, Len::ZERO, &mut builder);
         if let Some((left, fragment, _)) = legend {
             let own = fragment.logical(axes).block;
@@ -669,8 +734,9 @@ impl Engine<'_> {
         for placed in filling.placed {
             let at = Logical::new(placed.left - left, placed.start - top);
             match placed.what {
-                What::Fragment(fragment, true) => builder.add_with_baseline(at, fragment),
-                What::Fragment(fragment, false) => builder.add(at, fragment),
+                What::Fragment(fragment, _, true) => builder.add_hidden(at, fragment),
+                What::Fragment(fragment, true, _) => builder.add_with_baseline(at, fragment),
+                What::Fragment(fragment, false, _) => builder.add(at, fragment),
                 What::Out(id, edges) => builder.add_out(id, at, edges),
             }
         }
@@ -775,6 +841,9 @@ impl Engine<'_> {
         let mut open: Option<(Flow, usize, usize)> = None;
         let mut last: Option<(BoxId, usize)> = None;
         for (number, child) in children.iter().enumerate() {
+            if flow.is_over() {
+                break;
+            }
             let middle = filling.placed.len();
             let is_loose = self.tree[*child].is(flag::OUT | flag::FLOATS);
             let is_kept = !is_loose
@@ -832,7 +901,7 @@ impl Engine<'_> {
         };
         let page = |at: Len| pages.top_of(at);
         let start = |placed: &Placed| match &placed.what {
-            What::Fragment(fragment, _) => Some(placed.start + first_content(fragment)),
+            What::Fragment(fragment, ..) => Some(placed.start + first_content(fragment)),
             What::Out(..) => None,
         };
         let earlier = filling.placed[from..middle].iter().find_map(start);
@@ -858,7 +927,7 @@ impl Engine<'_> {
         let fragment = self.layout(marker, &space);
         let size = fragment.logical(axes);
         let first = filling.placed.iter().find_map(|placed| match &placed.what {
-            What::Fragment(own, true) => own.baseline.map(|own| placed.start + own),
+            What::Fragment(own, true, _) => own.baseline.map(|own| placed.start + own),
             _ => None,
         });
         let own = fragment.baseline.unwrap_or(size.block);
@@ -944,6 +1013,11 @@ impl Engine<'_> {
             self.fill_float(child, axes, room, start, flow, filling);
             return;
         }
+        self.arrive(flow);
+        let was_hiding = flow.is_hiding();
+        if flow.is_over() {
+            return;
+        }
         let space = self.space_in(child, axes, content);
         let margins = self.plain_margins(child, axes, space.base);
         let style = &own.style;
@@ -964,6 +1038,7 @@ impl Engine<'_> {
         }
         let is_apart = own.is(flag::CONTEXT) || !matches!(own.kind, Kind::Block);
         if is_apart {
+            flow.enter_apart();
             let is_adjoining = flow.adjoining[0] || flow.adjoining[1];
             if is_adjoining && !self.fits_beside(child, &space, room, flow) {
                 flow.commit();
@@ -984,7 +1059,7 @@ impl Engine<'_> {
                     break;
                 };
                 let placed = &filling.placed[count];
-                let What::Fragment(fragment, _) = &placed.what else {
+                let What::Fragment(fragment, ..) = &placed.what else {
                     break;
                 };
                 let height = fragment.logical(axes).block;
@@ -1012,6 +1087,7 @@ impl Engine<'_> {
             }
             flow.add_margin(margins.end);
         }
+        flow.depart(false, was_hiding);
         if flow.pages.is_some() && asks(Property::BREAK_AFTER) {
             flow.commit();
             flow.must_break = true;
@@ -1193,6 +1269,19 @@ impl Engine<'_> {
             width: (inline - frame.inline()).or_zero(),
             height,
         };
+        let was_hiding = flow.is_hiding();
+        let margin = match flow.clamp {
+            Some(_) => self.plain_margins(child, self.axes(id), space.base).end,
+            None => Len::ZERO,
+        };
+        let open = Open {
+            id: child,
+            space: *space,
+            frame,
+            inline,
+            margin,
+        };
+        flow.open_block(open);
         flow.tops.push(None);
         if frame.start() > Len::ZERO {
             flow.commit();
@@ -1216,6 +1305,21 @@ impl Engine<'_> {
             flow.cursor += self.line_height(&own.style.clone(), child);
         }
         flow.pages = outer;
+        flow.end_block(was_hiding);
+        let (block, start) = self.close_block(&open, flow);
+        let mut builder = Builder::new(child, axes, frame);
+        builder.is_definite = height.is_some();
+        self.unload(inner, left, start, &mut builder);
+        let mut space = *space;
+        space.pages = flow.pages_at(start);
+        let fragment = self.finish(builder, Logical::new(inline, block), &space);
+        filling.add_shown(left, start, Rc::new(fragment), was_hiding);
+    }
+
+    /// Ends a block whose content is laid out. Returns its size across lines and
+    /// where it starts.
+    pub fn close_block(&self, open: &Open, flow: &mut Flow) -> (Len, Len) {
+        let (child, space, frame, inline) = (open.id, &open.space, open.frame, open.inline);
         let is_known = self.known_block(child, space, &frame);
         let top = *flow.tops.last().expect("it was opened");
         let mut block;
@@ -1249,14 +1353,7 @@ impl Engine<'_> {
             }
         }
         let top = flow.tops.pop().expect("it was opened");
-        let start = top.unwrap_or(flow.next());
-        let mut builder = Builder::new(child, axes, frame);
-        builder.is_definite = height.is_some();
-        self.unload(inner, left, start, &mut builder);
-        let mut space = *space;
-        space.pages = flow.pages_at(start);
-        let fragment = self.finish(builder, Logical::new(inline, block), &space);
-        filling.add(left, start, Rc::new(fragment), true);
+        (block, top.unwrap_or(flow.next()))
     }
 
     /// Reports whether a box whose content does not mix with what is around it
@@ -1352,7 +1449,7 @@ impl Engine<'_> {
             }
             let left = self.left_in(id, child, size.inline, bounds.0, bounds.1, room.width);
             flow.cursor = start + size.block;
-            filling.add(left, start, fragment, true);
+            filling.add_shown(left, start, fragment, flow.conceals_apart());
             return;
         }
     }
@@ -1423,7 +1520,8 @@ impl Engine<'_> {
             is_left: goes_left,
             area,
         });
-        filling.add(at + margins.left, start + margins.start, fragment, false);
+        let at = Logical::new(at + margins.left, start + margins.start);
+        filling.add_float(at, fragment, flow.is_hiding());
     }
 
     /// Lays out a box that floats and returns it with its margins.
@@ -1470,6 +1568,7 @@ impl Engine<'_> {
                 out.axes = axes;
             }
             let holder = self.tree.holder(out.id);
+            let mut is_hidden = false;
             let area = if holder == id {
                 let area = out
                     .area
@@ -1477,7 +1576,11 @@ impl Engine<'_> {
                 area.unwrap_or_else(|| fragment.padding_box())
             } else if has_lines && self.tree[holder].is_inline_box() {
                 let mut found = None;
-                find_inline(fragment, holder, Offset::default(), &mut found);
+                find_inline(fragment, holder, Offset::default(), false, &mut found);
+                if found.is_none() {
+                    is_hidden = true;
+                    find_inline(fragment, holder, Offset::default(), true, &mut found);
+                }
                 match found {
                     Some(area) => area,
                     None => {
@@ -1495,6 +1598,7 @@ impl Engine<'_> {
                 let pages = space.pages.map(|pages| (pages, fragment.size));
                 self.place_out(&out, area, fragment.axes, holder, None, pages)
             };
+            child.is_hidden = is_hidden;
             let inner = Rc::make_mut(&mut child.fragment);
             for mut own in std::mem::take(&mut inner.outs) {
                 own.at += child.at;
@@ -1823,6 +1927,7 @@ impl Engine<'_> {
         let mut child = Child {
             at: area.at + Offset::new(x, y),
             moved: Offset::default(),
+            is_hidden: false,
             fragment,
         };
         if let Some((pages, outer)) = pages {
@@ -1899,8 +2004,17 @@ fn physical_edges(edges: Logical<Edge>, axes: Axes) -> Logical<Edge> {
 
 /// Finds the rectangle around the parts of an element in lines, inside its
 /// borders.
-fn find_inline(fragment: &Fragment, wanted: BoxId, at: Offset, found: &mut Option<Bounds>) {
+fn find_inline(
+    fragment: &Fragment,
+    wanted: BoxId,
+    at: Offset,
+    finds_hidden: bool,
+    found: &mut Option<Bounds>,
+) {
     for child in &fragment.children {
+        if child.is_hidden && !finds_hidden {
+            continue;
+        }
         let place = at + child.place();
         if child.fragment.id == wanted
             && matches!(child.fragment.shape, crate::fragment::Shape::Inline(..))
@@ -1910,7 +2024,7 @@ fn find_inline(fragment: &Fragment, wanted: BoxId, at: Offset, found: &mut Optio
             continue;
         }
         if !matches!(child.fragment.shape, crate::fragment::Shape::Text(_)) {
-            find_inline(&child.fragment, wanted, place, found);
+            find_inline(&child.fragment, wanted, place, finds_hidden, found);
         }
     }
 }

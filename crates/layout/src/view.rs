@@ -5,7 +5,7 @@ use crate::engine::{Engine, INSETS, Pages, Space, length};
 use crate::fragment::{Fragment, Shape};
 use crate::geometry::{Bounds, Len, Offset, Size};
 use crate::motion;
-use crate::tree::{BoxId, Kind, Page, Tree, build, flag, is_transformed};
+use crate::tree::{BoxId, Control, Kind, LayoutBox, Page, Tree, build, flag, is_transformed};
 use css::style::Style;
 use css::transform::Matrix;
 use css::value::Value;
@@ -25,7 +25,12 @@ pub struct Spot {
     pub parent: u32,
     /// The number after the last one in it.
     pub end: u32,
+    /// Whether it is not seen, because a box around it ended before it.
+    pub is_hidden: bool,
 }
+
+/// How far away the sides of a clip are that cut off nothing.
+const FAR: f64 = 1_000_000.0;
 
 /// A step of painting. Numbers are those of spots.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -36,6 +41,8 @@ pub enum Step {
     Content(u32),
     /// Lets only what is inside of a box be seen from here on.
     Clip(u32),
+    /// Lets only what is before the end of the content of a box be seen.
+    Cut(u32),
     /// Undoes the last clip.
     Unclip,
     /// Starts something that is painted as a whole.
@@ -54,6 +61,9 @@ pub struct View {
     pub size: Size,
     /// All fragments, those around others first.
     pub spots: Vec<Spot>,
+    /// The numbers of the lines that are too long for their blocks and have
+    /// ellipses for that.
+    pub(crate) long_lines: Vec<u32>,
     /// The numbers of spots by box, sorted.
     by_box: Vec<(BoxId, u32)>,
     /// The steps of painting.
@@ -201,11 +211,116 @@ pub fn own_transform(style: &Style, size: (f64, f64), offset: Option<&Matrix>) -
     own
 }
 
+/// Returns the map of a box that is turned or made larger, with its origin.
+/// `around` is the containing block.
+pub fn map_of(own: &LayoutBox, fragment: &Fragment, around: &motion::Around) -> Option<Matrix> {
+    let has_map = own.is(flag::HOLDS_FIXED)
+        && !own.is_inline_box()
+        && matches!(fragment.shape, Shape::Block)
+        && is_transformed(&own.style);
+    if !has_map {
+        return None;
+    }
+    let size = (fragment.size.width.to_f64(), fragment.size.height.to_f64());
+    let (x, y, z) = origin(own.style.get(Property::TRANSFORM_ORIGIN), size);
+    let offset =
+        motion::is_moved(&own.style).then(|| motion::map(&own.style, size, (x, y), around));
+    let map = own_transform(&own.style, size, offset.as_ref());
+    if map == Matrix::IDENTITY {
+        return None;
+    }
+    let back = Matrix::translation(-x, -y, -z);
+    Some(Matrix::translation(x, y, z).after(&map).after(&back))
+}
+
+/// How a box cuts off what sticks out of it.
+#[derive(Clone, Copy, Debug)]
+pub struct Clipping {
+    /// The box that cuts: that of the content, padding or border.
+    pub edge: Word,
+    /// How far it is made larger.
+    pub by: f64,
+    /// On which axes it does not cut, across and down.
+    pub is_free: [bool; 2],
+}
+
+impl Clipping {
+    /// Finds out how a box with a style cuts off what sticks out of it.
+    pub fn of(own: &LayoutBox) -> Clipping {
+        let style = &own.style;
+        let words = [Property::OVERFLOW_X, Property::OVERFLOW_Y].map(|axis| style.word(axis));
+        let is_contained = crate::tree::contains(style, Word::PAINT);
+        let is_visible = words.map(|word| word == Word::VISIBLE && !is_contained);
+        let is_shapes = matches!(own.kind, Kind::Shapes(_));
+        let is_loose = words.contains(&Word::CLIP) || is_visible != [false; 2] || is_shapes;
+        let is_loose = is_loose || is_contained && words.contains(&Word::VISIBLE);
+        let usual = if is_shapes {
+            Word::CONTENT_BOX
+        } else {
+            Word::PADDING_BOX
+        };
+        let (mut edge, mut by) = (usual, 0.0);
+        for item in style.get(Property::OVERFLOW_CLIP_MARGIN).items() {
+            match item {
+                Value::Word(word) => edge = *word,
+                other => by = other.resolve(0.0).unwrap_or(0.0),
+            }
+        }
+        let is_alternative = matches!(own.kind, Kind::Block)
+            && own.node.is_some_and(|node| node.is_html(dom::name::img));
+        if !is_loose {
+            by = by.min(0.0);
+            if edge == Word::BORDER_BOX || is_alternative {
+                (edge, by) = (usual, 0.0);
+            }
+        }
+        Clipping {
+            edge,
+            by,
+            is_free: if is_visible == [true; 2] {
+                [false; 2]
+            } else {
+                is_visible
+            },
+        }
+    }
+
+    /// Returns the rectangle in a fragment that is not cut off.
+    pub fn area(&self, fragment: &Fragment) -> [f64; 4] {
+        let edge = match self.edge {
+            Word::CONTENT_BOX => fragment.content_box(),
+            Word::BORDER_BOX => Bounds::new(Offset::default(), fragment.size),
+            _ => fragment.padding_box(),
+        };
+        let [x, y, width, height] = pixels(&edge);
+        let by = self
+            .is_free
+            .map(|is_free| if is_free { FAR } else { self.by });
+        [
+            x - by[0],
+            y - by[1],
+            (width + 2.0 * by[0]).max(0.0),
+            (height + 2.0 * by[1]).max(0.0),
+        ]
+    }
+}
+
 /// The `z-index` from which on is what is shown in front of the page.
 const FRONT: i64 = 1 << 40;
 
 /// How many boxes with `position: sticky` around another one move it too.
 const STICKY_DEPTH: usize = 8;
+
+/// Returns what two rectangles have in common.
+fn shared(one: &Bounds, other: &Bounds) -> Bounds {
+    let (x, y) = (one.at.x.max(other.at.x), one.at.y.max(other.at.y));
+    let right = one.right().min(other.right());
+    let bottom = one.bottom().min(other.bottom());
+    Bounds::new(
+        Offset::new(x, y),
+        Size::new((right - x).or_zero(), (bottom - y).or_zero()),
+    )
+}
 
 /// Reports whether a box is painted as a whole.
 fn is_context(tree: &Tree, id: BoxId) -> bool {
@@ -340,9 +455,10 @@ impl<'v> Order<'v> {
         let end = spots[spot as usize].end;
         let is_skipping = self.view.tree[self.id(spot)].is(flag::SKIPS);
         let first = Some(spot + 1).filter(|at| *at < end && !is_skipping);
-        std::iter::successors(first, move |at| {
+        let all = std::iter::successors(first, move |at| {
             Some(spots[*at as usize].end).filter(|at| *at < end)
-        })
+        });
+        all.filter(move |at| !spots[*at as usize].is_hidden)
     }
 
     /// Returns the box of a spot.
@@ -470,7 +586,25 @@ impl<'v> Order<'v> {
         for clip in chain.iter().rev() {
             self.steps.push(Step::Clip(*clip));
         }
-        chain.len()
+        chain.len() + usize::from(self.cut_float(spot))
+    }
+
+    /// Starts the clip of a float in a box that ends after some of its content, at
+    /// the end of that content. Returns whether there is one.
+    fn cut_float(&mut self, spot: u32) -> bool {
+        let tree = &self.view.tree;
+        if !tree.has_clamps || !tree[self.id(spot)].is(flag::FLOATS) {
+            return false;
+        }
+        let Some(around) = tree.clamp_around(&tree[self.id(spot)]) else {
+            return false;
+        };
+        let mut at = self.view.spots[spot as usize].parent;
+        while at != 0 && self.id(at) != around {
+            at = self.view.spots[at as usize].parent;
+        }
+        self.steps.push(Step::Cut(at));
+        true
     }
 
     /// Ends some clips.
@@ -616,11 +750,22 @@ impl<'v> Order<'v> {
                 continue;
             }
             if self.is_box(child) && self.view.tree[self.id(child)].is(flag::FLOATS) {
+                let is_cut = self.cut_float(child);
                 self.apart(child);
+                self.close_clips(usize::from(is_cut));
                 continue;
             }
             self.clipped(child, |order| order.floats(child));
         }
+    }
+
+    /// Paints the ellipses of a line that is too long.
+    fn ellipses(&mut self, line: u32) {
+        let spots = &self.view.spots;
+        let count = crate::ellipsis::ellipses_in(&spots[line as usize].fragment).len();
+        let end = spots[line as usize].end;
+        self.steps
+            .extend((end - count as u32..end).map(Step::Content));
     }
 
     /// Paints lines and pictures.
@@ -636,7 +781,10 @@ impl<'v> Order<'v> {
             }
             match view.spots[child as usize].fragment.shape {
                 Shape::Text(_) => self.steps.push(Step::Content(child)),
-                Shape::Line(_) => self.content(child),
+                Shape::Line(_) => {
+                    self.content(child);
+                    self.ellipses(child);
+                }
                 Shape::Inline(..) => {
                     self.steps.push(Step::Decor(child));
                     self.content(child);
@@ -693,8 +841,11 @@ impl View {
             space.is_definite = true;
             space.pages = pages.map(Pages::even);
             let fragment = engine.layout(BoxId::VIEW, &space);
-            add_spots(&mut spots, &fragment, Offset::default(), 0);
+            add_spots(&mut spots, &fragment, (Offset::default(), false), 0);
         }
+        let long_lines = (0..spots.len() as u32)
+            .filter(|spot| crate::ellipsis::counts_of(&spots[*spot as usize].fragment).is_some())
+            .collect();
         let numbered = spots.iter().enumerate();
         let mut by_box: Vec<(BoxId, u32)> = numbered
             .map(|(number, spot)| (spot.fragment.id, number as u32))
@@ -704,6 +855,7 @@ impl View {
             tree,
             size,
             spots,
+            long_lines,
             by_box,
             steps: OnceCell::new(),
         }
@@ -815,7 +967,7 @@ impl View {
             let Shape::Text(part) = &fragment.shape else {
                 continue;
             };
-            if part.start == part.end {
+            if part.start == part.end || self.is_ellipsis(number) {
                 continue;
             }
             let place = self.place(page, number);
@@ -893,6 +1045,24 @@ impl View {
         }
     }
 
+    /// Returns the rectangle floats of a box that ends after some of its content
+    /// are seen in: all but what is after the end of the content.
+    pub fn shown_content(&self, number: u32) -> Bounds {
+        let fragment = &self.spot(number).fragment;
+        let content = fragment.content_box();
+        let axes = fragment.axes;
+        let far = Len::px(FAR);
+        let (mut left, mut right) = (-far, far);
+        let mut bottom = far;
+        match (axes.is_vertical, axes.is_flipped) {
+            (false, _) => bottom = content.bottom(),
+            (true, false) => right = content.right(),
+            (true, true) => left = content.at.x,
+        }
+        let size = Size::new(right - left, bottom + far);
+        Bounds::new(Offset::new(left, -far), size)
+    }
+
     /// Reports whether what sticks out of a spot is not seen.
     pub fn is_clipping(&self, number: u32) -> bool {
         let fragment = &self.spot(number).fragment;
@@ -905,6 +1075,20 @@ impl View {
         number != 0
             && matches!(fragment.shape, Shape::Block)
             && self.tree[fragment.id].is(flag::CLIPS)
+    }
+
+    /// Reports whether a spot is a field with a line of text, which can be
+    /// scrolled whatever its style says.
+    pub fn is_field(&self, number: u32) -> bool {
+        let own = &self.tree[self.spot(number).fragment.id];
+        matches!(own.control.as_deref(), Some(Control::Field(..)))
+    }
+
+    /// Returns the rectangle in a spot that cuts off its content which is not cut
+    /// off.
+    pub fn clip_area(&self, number: u32) -> [f64; 4] {
+        let fragment = &self.spot(number).fragment;
+        Clipping::of(&self.tree[fragment.id]).area(fragment)
     }
 
     /// Returns how far the content of a spot is scrolled.
@@ -928,24 +1112,35 @@ impl View {
     /// Returns the map of a box that is turned or made larger, with its origin.
     pub fn transform(&self, number: u32) -> Option<Matrix> {
         let fragment = &self.spot(number).fragment;
-        let own = &self.tree[fragment.id];
-        let has_map = own.is(flag::HOLDS_FIXED)
-            && !own.is_inline_box()
-            && matches!(fragment.shape, Shape::Block)
-            && is_transformed(&own.style);
-        if !has_map {
-            return None;
+        map_of(&self.tree[fragment.id], fragment, &self.around(number))
+    }
+
+    /// Returns the rectangle around the padding box of a spot and all that is in
+    /// it, without its borders.
+    pub fn content_spill(&self, number: u32) -> Bounds {
+        let fragment = &self.spot(number).fragment;
+        let mut all = fragment.padding_box();
+        for child in fragment.children.iter().filter(|child| !child.is_hidden) {
+            let inner = &child.fragment;
+            let own = Bounds::new(Offset::default(), inner.size);
+            if own.is_empty() && inner.children.is_empty() {
+                continue;
+            }
+            let is_cut = matches!(inner.shape, Shape::Block) && self.tree[inner.id].is(flag::HIDES);
+            let own = if is_cut {
+                let clipping = Clipping::of(&self.tree[inner.id]);
+                let [x, y, width, height] = clipping.area(inner);
+                let area = Bounds::new(
+                    Offset::new(Len::px(x), Len::px(y)),
+                    Size::new(Len::px(width), Len::px(height)),
+                );
+                own.joined(&shared(&area, &inner.spill))
+            } else {
+                own.joined(&inner.spill)
+            };
+            all = all.joined(&own.moved(child.place()));
         }
-        let size = (fragment.size.width.to_f64(), fragment.size.height.to_f64());
-        let (x, y, z) = origin(own.style.get(Property::TRANSFORM_ORIGIN), size);
-        let offset = motion::is_moved(&own.style)
-            .then(|| motion::map(&own.style, size, (x, y), &self.around(number)));
-        let map = own_transform(&own.style, size, offset.as_ref());
-        if map == Matrix::IDENTITY {
-            return None;
-        }
-        let back = Matrix::translation(-x, -y, -z);
-        Some(Matrix::translation(x, y, z).after(&map).after(&back))
+        all
     }
 
     /// Returns the containing block of a box that is not the view: the box
@@ -1192,6 +1387,8 @@ impl View {
         if holder == scroller {
             let reach = span(around.spill).1 - around.padding[last].to_f64();
             room.1 = room.1.max(reach);
+            let start = span(around.spill).0 + around.padding[first].to_f64();
+            room.0 = room.0.min(start);
         }
         let (own, margin) = (&spot.fragment, &spot.fragment.margin);
         let size = if is_x {
@@ -1277,15 +1474,24 @@ impl View {
             match *step {
                 Step::Clip(number) => {
                     let fragment = &self.spot(number).fragment;
+                    let clipping = Clipping::of(&self.tree[fragment.id]);
+                    let is_round = clipping.is_free == [false; 2] && clipping.by == 0.0;
+                    let corners = is_round.then_some(&**fragment);
                     let is_seen = clips.last().copied().unwrap_or(true)
-                        && (number == 0 || hits(number, pixels(&fragment.padding_box()), None));
+                        && (number == 0 || hits(number, clipping.area(fragment), corners));
+                    clips.push(is_seen);
+                }
+                Step::Cut(number) => {
+                    let mut rect = pixels(&self.shown_content(number));
+                    rect[0] = rect[0].max(-FAR);
+                    let is_seen = clips.last().copied().unwrap_or(true) && hits(number, rect, None);
                     clips.push(is_seen);
                 }
                 Step::Unclip => {
                     clips.pop();
                 }
                 Step::Decor(number) | Step::Content(number) => {
-                    if !clips.last().copied().unwrap_or(true) {
+                    if !clips.last().copied().unwrap_or(true) || self.is_ellipsis(number) {
                         continue;
                     }
                     let fragment = &self.spot(number).fragment;
@@ -1359,16 +1565,23 @@ fn back_to_plane(back: &Matrix, x: f64, y: f64) -> Option<(f64, f64)> {
 }
 
 /// Adds a fragment with all in it.
-fn add_spots(spots: &mut Vec<Spot>, fragment: &Rc<Fragment>, at: Offset, parent: u32) {
+fn add_spots(
+    spots: &mut Vec<Spot>,
+    fragment: &Rc<Fragment>,
+    (at, is_hidden): (Offset, bool),
+    parent: u32,
+) {
     let number = spots.len() as u32;
     spots.push(Spot {
         fragment: fragment.clone(),
         at,
         parent,
+        is_hidden,
         end: 0,
     });
     for child in &fragment.children {
-        add_spots(spots, &child.fragment, child.place(), number);
+        let place = (child.place(), child.is_hidden);
+        add_spots(spots, &child.fragment, place, number);
     }
     spots[number as usize].end = spots.len() as u32;
 }

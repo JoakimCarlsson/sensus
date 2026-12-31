@@ -28,8 +28,6 @@ pub struct TextPart {
     pub baseline: Len,
     /// Whether a mark for a word that goes on is shown after it.
     pub has_hyphen: bool,
-    /// Where it is cut off, with the block whose dots are shown there.
-    pub cut: Option<(u32, Option<BoxId>)>,
 }
 
 impl TextPart {
@@ -96,8 +94,14 @@ pub enum Extra {
     Table(Bounds, Option<Lattice>),
     /// The gaps of a flexible box or of columns, which have lines.
     Gaps(Gaps),
+    /// How many columns there are, and how far one is from the next.
+    Columns(u32, Len),
     /// The place of a picture in its box.
     Picture(Bounds),
+    /// What may be shown at the left and right side of a line in place of what
+    /// does not fit: how many of the last fragments in it are of the first, and
+    /// how many of the second.
+    Ellipses([usize; 2]),
 }
 
 /// What a fragment is.
@@ -123,6 +127,8 @@ pub struct Child {
     pub moved: Offset,
     /// The fragment.
     pub fragment: Rc<Fragment>,
+    /// Whether it is not seen, because the box around it ended before it.
+    pub is_hidden: bool,
 }
 
 impl Child {

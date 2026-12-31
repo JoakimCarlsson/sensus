@@ -50,6 +50,10 @@ pub trait Stage: Page {
     /// Returns the highlighted parts of a text, those painted first in front.
     fn highlights(&self, node: NodeRef) -> Vec<Highlighted>;
 
+    /// Reports whether the text in an element is being changed: it has the focus
+    /// and is a field or can be edited.
+    fn is_edited(&self, node: NodeRef) -> bool;
+
     /// Draws a document made of shapes with a size in pixels of the page, onto
     /// some number of pixels. `is_dark` says whether what shows it is dark.
     fn drawn(

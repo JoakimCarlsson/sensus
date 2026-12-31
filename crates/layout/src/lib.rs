@@ -12,6 +12,7 @@ pub use corners::Corners;
 pub mod counters;
 mod drawn_shape;
 pub mod effects;
+pub mod ellipsis;
 pub mod engine;
 mod exclusion;
 pub mod features;
