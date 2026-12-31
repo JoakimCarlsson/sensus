@@ -26,7 +26,8 @@ impl Styles for Live<'_> {
             | Word::RUBY_TEXT
             | Word::INLINE_BLOCK
             | Word::INLINE_FLEX
-            | Word::INLINE_GRID => Display::Inline,
+            | Word::INLINE_GRID
+            | Word::INLINE_GRID_LANES => Display::Inline,
             Word::TABLE | Word::INLINE_TABLE => Display::Table,
             Word::TABLE_ROW => Display::Row,
             Word::TABLE_CELL => Display::Cell,

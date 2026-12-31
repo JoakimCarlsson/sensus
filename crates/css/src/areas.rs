@@ -81,3 +81,14 @@ pub fn read(rows: &[Value]) -> Option<(Vec<Area>, usize)> {
 pub fn is_valid(rows: &[Value]) -> bool {
     read(rows).is_some()
 }
+
+/// Writes rows with one space between cells and one dot for those that are
+/// nothing.
+pub fn tidy(rows: &mut [Value]) {
+    for row in rows {
+        if let Value::Text(text) = row {
+            let cells = cells(text).into_iter().map(|cell| cell.unwrap_or("."));
+            *row = Value::text(cells.collect::<Vec<_>>().join(" "));
+        }
+    }
+}

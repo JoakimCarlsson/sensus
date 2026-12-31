@@ -3113,6 +3113,7 @@ pub fn as_block(display: &Value) -> Value {
         Some(Word::INLINE_TABLE) => Word::TABLE,
         Some(Word::INLINE_FLEX) => Word::FLEX,
         Some(Word::INLINE_GRID) => Word::GRID,
+        Some(Word::INLINE_GRID_LANES) => Word::GRID_LANES,
         Some(Word::WEBKIT_INLINE_BOX) => Word::WEBKIT_BOX,
         Some(Word::RUBY) => return Value::list(vec![Word::BLOCK.into(), Word::RUBY.into()]),
         Some(Word::MATH) => return Value::list(vec![Word::BLOCK.into(), Word::MATH.into()]),
@@ -3209,7 +3210,14 @@ fn adjust(style: &mut Style, parent: &Style, is_root: bool, node: NodeRef, key: 
         let around = parent.get(Property::DISPLAY).word();
         let is_item = matches!(
             around,
-            Some(Word::FLEX | Word::INLINE_FLEX | Word::GRID | Word::INLINE_GRID)
+            Some(
+                Word::FLEX
+                    | Word::INLINE_FLEX
+                    | Word::GRID
+                    | Word::INLINE_GRID
+                    | Word::GRID_LANES
+                    | Word::INLINE_GRID_LANES
+            )
         );
         is_item
             && !is_root
