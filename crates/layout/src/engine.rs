@@ -661,6 +661,10 @@ impl<'a> Engine<'a> {
         {
             return Range::just(inline - frame.inline());
         }
+        let base = space.percent.inline;
+        if base.is_some() && self.has_open_columns(id) {
+            return self.grid_range_in(id, base);
+        }
         self.range(id)
     }
 

@@ -1140,22 +1140,37 @@ fn line_names(value: &css::Value, lines: usize) -> css::Value {
     css::Value::List(Rc::new(made))
 }
 
-/// Returns the sizes of the rows or columns of a grid as they are used.
-fn track_sizes(view: &View, number: u32, is_down: bool) -> Option<css::Value> {
+/// Returns the sizes of the rows or columns of a grid as they are used, without
+/// the names of their lines.
+fn used_tracks(view: &View, number: u32, is_down: bool) -> Option<&layout::Rules> {
     let fragment = &view.spot(number).fragment;
     let Some(layout::Extra::Grid(rules, _)) = fragment.extra.as_deref() else {
         return None;
     };
     let tracks = if is_down { &rules.down } else { &rules.across };
-    if tracks.is_empty() {
-        return None;
+    (!tracks.is_empty()).then_some(rules)
+}
+
+/// Returns the names of the lines of a grid between the sizes of its rows or
+/// columns as they are used.
+fn track_list(rules: &layout::Rules, is_down: bool) -> css::Value {
+    let (tracks, names) = if is_down {
+        (&rules.down, &rules.names.block)
+    } else {
+        (&rules.across, &rules.names.inline)
+    };
+    let mut made = Vec::with_capacity(tracks.len());
+    for at in 0..=tracks.len() {
+        if let Some(names) = names.get(at).filter(|names| !names.is_empty()) {
+            made.push(css::Value::Mark('['));
+            made.extend(names.iter().copied().map(css::Value::Name));
+            made.push(css::Value::Mark(']'));
+        }
+        if let Some((_, size)) = tracks.get(at) {
+            made.push(css::Value::px(size.to_f64()));
+        }
     }
-    let sizes = tracks.iter().map(|(_, size)| css::Value::px(size.to_f64()));
-    let mut sizes: Vec<css::Value> = sizes.collect();
-    Some(match sizes.len() {
-        1 => sizes.remove(0),
-        _ => css::Value::List(Rc::new(sizes)),
-    })
+    css::Value::list(made)
 }
 
 impl Web {
@@ -1234,24 +1249,28 @@ impl Web {
         if is_tracks {
             let is_down = (property == Property::GRID_TEMPLATE_ROWS) != fragment.axes.is_vertical;
             let is_down = is_down != fragment.axes.is_vertical;
-            let is_borrowing = value
+            let is_subgrid = value
                 .items()
                 .first()
-                .is_some_and(|item| item.is(css::Word::SUBGRID))
-                && matches!(
-                    view.spot(view.spot(number).parent)
-                        .fragment
-                        .extra
-                        .as_deref(),
-                    Some(layout::Extra::Grid(..))
-                );
-            let tracks = track_sizes(&view, number, is_down);
-            return if is_borrowing {
-                let count = tracks.map_or(0, |tracks| tracks.items().len());
-                Some(line_names(value, count + 1))
-            } else {
-                tracks
-            };
+                .is_some_and(|item| item.is(css::Word::SUBGRID));
+            let is_in_grid = matches!(
+                view.spot(view.spot(number).parent)
+                    .fragment
+                    .extra
+                    .as_deref(),
+                Some(layout::Extra::Grid(..))
+            );
+            let rules = used_tracks(&view, number, is_down);
+            if is_subgrid && is_in_grid {
+                let count = rules.map_or(0, |rules| match is_down {
+                    true => rules.down.len(),
+                    false => rules.across.len(),
+                });
+                return Some(line_names(value, count + 1));
+            }
+            let is_grid = matches!(fragment.extra.as_deref(), Some(layout::Extra::Grid(..)));
+            let none = (is_subgrid && is_grid).then(|| Word::NONE.into());
+            return rules.map(|rules| track_list(rules, is_down)).or(none);
         }
         if is_line_part {
             return None;
