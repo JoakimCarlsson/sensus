@@ -45,6 +45,8 @@ pub struct Source {
     pub policy: OpenerPolicy,
     /// What its server keeps an empty document from there from.
     pub declared: Confines,
+    /// The content security policies an empty document from there is under.
+    pub csp: Vec<Rc<crate::csp::Policy>>,
 }
 
 /// A document in the history.
@@ -502,6 +504,7 @@ impl Web {
                 .window()
                 .declared
                 .get(),
+            csp: self.policies(scope.document()),
         }
     }
 
@@ -1492,6 +1495,7 @@ impl Web {
             _ => self.note(global, &entry, How::Replace),
         }
         self.describe(global, &response, &asked.request);
+        self.inherit_policies(global, &entry);
         let left = left.filter(|_| is_near);
         self.note_arrival(global, departure, &mut response, visit, left);
         self.owe_record(global, owed);
@@ -1544,6 +1548,18 @@ impl Web {
         }
     }
 
+    /// Puts a new document without content of its own from a server under the
+    /// policies of the one that had it loaded. A frame's `srcdoc` takes those
+    /// of the document around it instead.
+    fn inherit_policies(&self, global: Obj, entry: &Entry) {
+        let own = self.shown_in(global);
+        let url = own.url.borrow().to_string();
+        let is_local = url.starts_with("data:") || url.starts_with("about:blank");
+        if let Some(source) = entry.source.borrow().as_ref().filter(|_| is_local) {
+            own.csp.borrow_mut().extend(source.csp.iter().cloned());
+            own.has_inherited_csp.set(true);
+        }
+    }
 
     /// Tells a new document what the server said about it.
     fn describe(&self, global: Obj, response: &Response, asked: &Request) {

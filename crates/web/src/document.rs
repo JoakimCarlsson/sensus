@@ -105,6 +105,9 @@ pub struct DocumentInfo {
     pub policy: RefCell<String>,
     /// The content security policies it is under.
     pub csp: RefCell<Vec<Rc<crate::csp::Policy>>>,
+    /// Whether those include all it takes from where it came from, so that the
+    /// documents around it add none.
+    pub has_inherited_csp: Cell<bool>,
     /// When it changed last, as text.
     pub modified: RefCell<String>,
     /// How many scripts must not write.
@@ -325,6 +328,7 @@ impl Web {
             referrer: RefCell::default(),
             policy: RefCell::default(),
             csp: RefCell::default(),
+            has_inherited_csp: Cell::new(false),
             modified: RefCell::default(),
             no_write: Cell::new(0),
             bars_write: Cell::new(0),

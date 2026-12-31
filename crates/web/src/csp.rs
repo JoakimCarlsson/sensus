@@ -354,7 +354,8 @@ impl Web {
         while let Some(document) = next.take() {
             let Some(own) = info(document) else { break };
             found.extend(own.csp.borrow().iter().cloned());
-            if ["about", "blob", "data"].contains(&own.url.borrow().scheme()) {
+            let is_local = ["about", "blob", "data"].contains(&own.url.borrow().scheme());
+            if is_local && !own.has_inherited_csp.get() {
                 let around = own.global.get().and_then(|global| self.parent_of(global));
                 next = around.and_then(|around| Some(self.scope_of(around)?.document()));
             }
