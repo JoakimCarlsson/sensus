@@ -180,49 +180,56 @@ fn turn_needs(needs: &mut [Need], count: usize) {
 
 /// Returns what the items of a borrowing grid need from the tracks `span` of
 /// the lending grid. `edges` is the room the borrowing grid takes before and
-/// after them, and `more` how much wider its own gaps are.
+/// after them, and `more` how much wider its own gaps are. Items that can be in
+/// several places need as much in each as where they need most, and so does the
+/// borrowing grid itself if `is_even`.
 fn borrowed_needs(
     needs: Vec<Need>,
     span: &Span<usize>,
     edges: (Len, Len),
     more: Len,
+    is_even: bool,
 ) -> impl Iterator<Item = Need> {
     let count = span.len();
     let first = span.start;
-    let around = if count == 1 {
-        [(0, edges.0 + edges.1), (0, Len::ZERO)]
-    } else {
-        [(0, edges.0), (count - 1, edges.1)]
+    let half = more.half();
+    let room_at = move |span: &Span<usize>| {
+        let start = if span.start == 0 { edges.0 } else { half };
+        start + if span.end == count { edges.1 } else { half }
     };
-    let around = around.map(|(at, size)| Need {
+    let around: Vec<(usize, Len)> = if is_even {
+        let most = (0..count).map(|at| room_at(&(at..at + 1))).max();
+        (0..count)
+            .map(|at| (at, most.unwrap_or_default()))
+            .collect()
+    } else if count == 1 {
+        vec![(0, edges.0 + edges.1)]
+    } else {
+        vec![(0, edges.0), (count - 1, edges.1)]
+    };
+    let around = around.into_iter().map(move |(at, size)| Need {
         span: first + at..first + at + 1,
         least: size,
         min: size,
         max: size,
-        is_free: false,
+        is_free: is_even,
     });
-    let is_open = move |need: &Need| need.is_free && need.span.len() < count;
+    let mut widest = vec![None; count + 1];
+    for need in needs.iter().filter(|need| need.is_free) {
+        let own = &mut widest[need.span.len()];
+        *own = (*own).max(Some(room_at(&need.span)));
+    }
     let inner = needs.into_iter().map(move |mut need| {
-        let half = more.half();
-        let (mut start, mut end) = (half, half);
-        if is_open(&need) {
-            (start, end) = (half.max(edges.0), half.max(edges.1));
-        } else {
-            if need.span.start == 0 {
-                start = edges.0;
-            }
-            if need.span.end == count {
-                end = edges.1;
-            }
-        }
-        need.least += start + end;
-        need.min += start + end;
-        need.max += start + end;
+        let shared = widest[need.span.len()].filter(|_| need.is_free);
+        let room = shared.unwrap_or(room_at(&need.span));
+        need.least += room;
+        need.min += room;
+        need.max += room;
         need.span = first + need.span.start..first + need.span.end;
         need.is_free = false;
         need
     });
-    inner.chain(around.into_iter().filter(|need| need.min > Len::ZERO))
+    inner.chain(around.filter(move |need| is_even || need.min > Len::ZERO))
 }
 
 impl Tracks {
@@ -1789,11 +1796,19 @@ impl Engine<'_> {
     ) -> Vec<Need> {
         let shims = self.column_shims(id, plan, axes, None);
         let shims = shims.into_iter().map(|(_, shim)| shim);
-        let borrows = |item: &Item| self.is_subgrid(item.id, true, axes);
         let items = plan.items.iter().zip(shims);
-        gather(plan, true, items, borrows, |item, shim| {
+        let spreads = |item: &Item| self.spreads(id, item.id, true);
+        gather(plan, true, items, spreads, |item, shim| {
             self.column_needs_of(id, item, plan, (around, shim), rows)
         })
+    }
+
+    /// Reports whether what is in an item that borrows the columns, with
+    /// `is_column`, or rows of a grid counts for all of those. That is so unless
+    /// the grid itself borrows them.
+    fn spreads(&self, id: BoxId, item: BoxId, is_column: bool) -> bool {
+        let around = self.axes(self.tree[id].parent);
+        self.is_subgrid(item, is_column, self.axes(id)) && !self.is_subgrid(id, is_column, around)
     }
 
     /// Returns what an item of a grid needs from its columns. `gaps` is the
@@ -1855,7 +1870,7 @@ impl Engine<'_> {
             turn_needs(&mut needs, item.columns.len());
         }
         let edges = self.subgrid_edges(item.id, true, axes, None);
-        borrowed_needs(needs, &item.columns, edges, gaps.inline - gap).collect()
+        borrowed_needs(needs, &item.columns, edges, gaps.inline - gap, item.is_free).collect()
     }
 
     /// Returns what an item that borrows columns, with `is_column`, or rows, and
@@ -1916,7 +1931,7 @@ impl Engine<'_> {
         if is_against {
             turn_needs(&mut needs, span.len());
         }
-        borrowed_needs(needs, span, edges, own_gap - gap).collect()
+        borrowed_needs(needs, span, edges, own_gap - gap, item.is_free).collect()
     }
 
     /// Returns the side each item is aligned at by its base line along columns,
@@ -2139,9 +2154,8 @@ impl Engine<'_> {
         aligned: &Aligned,
     ) -> Vec<Need> {
         let lines = plan.items.iter().zip(&aligned.own);
-        let axes = self.axes(id);
-        let borrows = |item: &Item| self.is_subgrid(item.id, false, axes);
-        gather(plan, false, lines, borrows, |item, line| {
+        let spreads = |item: &Item| self.spreads(id, item.id, false);
+        gather(plan, false, lines, spreads, |item, line| {
             self.row_needs_of(id, item, plan, columns, gaps, (line.as_ref(), aligned))
         })
     }
@@ -2170,7 +2184,7 @@ impl Engine<'_> {
             let around = &aligned.shared[item.rows.clone()];
             lines.shared = lines_inside(around, inside.edges, more.half());
             let inner = self.row_needs(item.id, &inside.plan, &inside.columns, inside.gaps, &lines);
-            return borrowed_needs(inner, &item.rows, inside.edges, more).collect();
+            return borrowed_needs(inner, &item.rows, inside.edges, more, item.is_free).collect();
         }
         let area = Logical::new(Some(own), None);
         let room = self.area_space(id, item.id, axes, area);
@@ -2942,8 +2956,31 @@ impl Engine<'_> {
         }
     }
 
+    /// Returns the items in the first or the last row of a grid.
+    pub fn grid_edge_items(&self, id: BoxId, is_start: bool) -> Vec<BoxId> {
+        let (items, _) = self.ordered_items(id);
+        if items.len() < 2 || self.lanes_axis(id).is_some() {
+            let only = if is_start {
+                items.first()
+            } else {
+                items.last()
+            };
+            return only.copied().into_iter().collect();
+        }
+        let content = Logical::new(None, None);
+        let plan = self.grid_plan(id, content, Logical::new(None, None), Logical::default());
+        let edge = |item: &Item| match is_start {
+            true => item.rows.start,
+            false => usize::MAX - item.rows.end,
+        };
+        let first = plan.items.iter().map(edge).min();
+        let found = plan.items.iter().filter(|item| Some(edge(item)) == first);
+        found.map(|item| item.id).collect()
+    }
+
     /// Moves the rows of a grid down that would be cut by the end of a column or
-    /// page. Returns how much higher they are together.
+    /// page. Returns how much higher they are together, and whether some are parted
+    /// that ask to stay together.
     fn page_grid(
         &self,
         id: BoxId,
@@ -2951,9 +2988,9 @@ impl Engine<'_> {
         (columns, rows): (&Tracks, &mut Tracks),
         space: &Space,
         frame: &Frame,
-    ) -> Len {
-        let Some(pages) = space.pages else {
-            return Len::ZERO;
+    ) -> (Len, bool) {
+        let Some(pages) = &space.pages else {
+            return (Len::ZERO, false);
         };
         let axes = self.axes(id);
         let pieces: Vec<Piece> = plan
@@ -2970,9 +3007,11 @@ impl Engine<'_> {
                     last: item.rows.end.max(item.rows.start + 1) - 1,
                     top,
                     height: self.layout(item.id, &space).logical(axes).block,
-                    grows: plan.rows[item.rows.clone()]
-                        .iter()
-                        .any(|track| !matches!(track.min, Limit::Fixed(_))),
+                    after: self.plain_margins(item.id, axes, Some(width)).end.or_zero(),
+                    grows: self.style(item.id).get(size_names(axes).1.0).is(Word::AUTO)
+                        && plan.rows[item.rows.clone()]
+                            .iter()
+                            .any(|track| !matches!(track.min, Limit::Fixed(_))),
                     is_whole: false,
                     space,
                 }
@@ -2987,12 +3026,12 @@ impl Engine<'_> {
             })
             .collect();
         let pages = self.pages_inside(id, frame, pages).from(frame.start());
-        let moved = self.page_rows(pages, axes, &spans, &pieces);
+        let moved = self.page_rows(&pages, axes, (&spans, frame.end()), &pieces);
         for (at, down) in moved.rows.iter().enumerate() {
             rows.starts[at] += *down;
             rows.sizes[at] += moved.grown[at];
         }
-        moved.all
+        (moved.all, moved.is_bad)
     }
 
     /// Lays out a grid.
@@ -3044,11 +3083,15 @@ impl Engine<'_> {
         builder.is_definite = height.is_some();
         let (left, start) = (frame.left(), frame.start());
         let mut inner = (block - frame.block()).or_zero();
-        if !is_lent {
-            let tracks = (&columns, &mut rows);
-            let more = self.page_grid(id, &plan, tracks, space, &frame);
+        let tracks = (&columns, &mut rows);
+        let (more, is_bad) = self.page_grid(id, &plan, tracks, space, &frame);
+        builder.is_bad = is_bad;
+        if is_lent {
+            block = (block + more).max(frame.block());
+            inner = (inner + more).or_zero();
+        } else {
             if height.is_some() && space.fixed.block.is_none() {
-                block = self.paged_block(id, &frame, space.pages, Len::ZERO, block);
+                block = self.paged_block(id, &frame, space.pages.as_ref(), Len::ZERO, block);
             }
             if height.is_none() {
                 block += more;
@@ -3066,9 +3109,9 @@ impl Engine<'_> {
             let area = Logical::new(Some(own_width), Some(own_height));
             let room = self.area_space(id, item.id, axes, area);
             let mut room = room;
-            if let Some(pages) = space.pages {
+            if let Some(pages) = &space.pages {
                 let pages = self.pages_inside(id, &frame, pages).from(start + top);
-                room.pages = self.pages_of(item.id, axes, pages, Len::ZERO);
+                room.pages = self.pages_of(item.id, axes, &pages, Len::ZERO);
             }
             let fragment = self.layout(item.id, &room);
             let size = fragment.logical(axes);

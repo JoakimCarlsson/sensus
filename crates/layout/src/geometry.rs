@@ -422,6 +422,11 @@ impl Axes {
         }
     }
 
+    /// Returns a size on the page as if nothing of it was along lines.
+    pub fn across(self, size: Size) -> Size {
+        self.physical(Logical::new(Len::ZERO, self.size(size).block))
+    }
+
     /// Returns a size on the page.
     #[inline]
     pub fn physical(self, size: Logical) -> Size {

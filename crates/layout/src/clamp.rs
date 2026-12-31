@@ -8,7 +8,7 @@
 use crate::block::Strip;
 use crate::block::{Flow, Strut};
 use crate::engine::{Engine, Frame, Pages, Space};
-use crate::geometry::Len;
+use crate::geometry::{Len, Logical};
 use crate::tree::{BoxId, Control, Kind, LayoutBox, flag};
 use css::style::Style;
 use css::{Property, Word};
@@ -44,7 +44,7 @@ pub struct Point {
 }
 
 /// A block that is open while the place is looked for.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Open {
     /// The block.
     pub id: BoxId,
@@ -56,6 +56,10 @@ pub struct Open {
     pub inline: Len,
     /// The margin after it.
     pub margin: Len,
+    /// How many boxes that span all columns were met before it.
+    pub parts: usize,
+    /// Whether it is never cut by the end of a column or page.
+    pub is_solid: bool,
 }
 
 /// How a flow was where the shown content ends.
@@ -233,12 +237,12 @@ impl Flow {
     }
 
     /// Notes that a block was opened.
-    pub fn open_block(&mut self, open: Open) {
+    pub fn open_block(&mut self, open: &Open) {
         if let Some(clamp) = &mut self.clamp {
             clamp.kin.push(false);
             clamp.last = None;
             if clamp.is_search && clamp.limit.is_some() {
-                clamp.open.push(open);
+                clamp.open.push(open.clone());
             }
         }
     }
@@ -364,7 +368,7 @@ impl Engine<'_> {
         &self,
         id: BoxId,
         children: Option<&[BoxId]>,
-        sizes: (Len, Option<Len>),
+        size: Logical<Option<Len>>,
         pages: Pages,
         limit: Len,
     ) -> Strip {
@@ -375,7 +379,7 @@ impl Engine<'_> {
             is_open: false,
         };
         let fill = |begin: &dyn Fn(&mut Flow)| {
-            self.fill_strip_with(id, children, sizes, Some(pages), begin)
+            self.fill_strip_with(id, children, size, (Some(pages.clone()), &[]), begin)
         };
         let (strip, flow) =
             fill(&|flow| flow.begin(Clamp::search(rule, Some(limit), Len::ZERO, None)));

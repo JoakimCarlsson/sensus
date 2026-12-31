@@ -3,7 +3,7 @@
 use crate::engine::{Builder, Engine, Frame, Pages, Range, Space, length, size_names};
 use crate::fragment::{Extra, Fragment, Lattice, Stroke};
 use crate::geometry::{Axes, Bounds, Edges, Len, Logical};
-use crate::paging::{Band, Piece};
+use crate::paging::{Band, DEEPEST, Piece};
 use crate::tree::{BoxId, Kind, Section, flag};
 use css::value::Value;
 use css::{Property, Word};
@@ -812,7 +812,7 @@ impl Engine<'_> {
             let mut own = own;
             own.is_tight = false;
             let mut fragment = self.layout(caption, &own);
-            if let Some(pages) = space.pages.filter(|_| !is_below) {
+            if let Some(pages) = space.pages.as_ref().filter(|_| !is_below) {
                 own.pages = self.pages_of(caption, axes, pages, above + margins.start);
                 fragment = self.layout(caption, &own);
             }
@@ -827,7 +827,7 @@ impl Engine<'_> {
             list.push((at, fragment, caption, own));
             *sum += height;
         }
-        let mut own_space = *space;
+        let mut own_space = space.clone();
         if let Some(fixed) = &mut own_space.fixed.block {
             *fixed = (*fixed - above - below).or_zero();
         }
@@ -851,7 +851,7 @@ impl Engine<'_> {
             at += *height + gap.block;
         }
         let natural = rows.iter().map(|row| row.0).sum::<Len>();
-        let paged = space.pages.map(|pages| {
+        let paged = space.pages.as_ref().map(|pages| {
             let space_of = |cell: &Cell, height: Len| {
                 self.cell_space(cell, axes, width_of(cell), Some(height))
             };
@@ -896,12 +896,12 @@ impl Engine<'_> {
             builder.add(at, Rc::new(fragment));
         });
         let inside = |down: Len, row: usize| {
-            let mut own = *space;
+            let mut own = space.clone();
             own.pages = paged.as_ref().map(|paged| {
                 let pages = if row < paged.head {
-                    paged.pages
+                    &paged.pages
                 } else {
-                    paged.body
+                    &paged.body
                 };
                 pages.from(down)
             });
@@ -970,7 +970,7 @@ impl Engine<'_> {
         }
         for (at, mut fragment, caption, own) in bottom {
             let at = Logical::new(at.inline, at.block + above + block);
-            if let Some(pages) = space.pages {
+            if let Some(pages) = &space.pages {
                 let mut own = own;
                 own.pages = self.pages_of(caption, axes, pages, at.block);
                 fragment = self.layout(caption, &own);
@@ -1031,17 +1031,17 @@ impl Engine<'_> {
             && range.end < rows.len();
         let body = Pages {
             before: pages.before + if is_repeated { head } else { Len::ZERO },
-            ..pages
+            ..pages.clone()
         };
         let mut paged = Paged {
             header: header.map(|(part, _)| *part).filter(|_| is_repeated),
             head: if is_repeated { range.end } else { 0 },
-            pages,
-            body,
+            pages: pages.clone(),
+            body: body.clone(),
             added: Len::ZERO,
             repeats: Vec::new(),
         };
-        for (span, pages) in [(0..paged.head, pages), (paged.head..rows.len(), body)] {
+        for (span, pages) in [(0..paged.head, &pages), (paged.head..rows.len(), &body)] {
             if span.is_empty() {
                 continue;
             }
@@ -1074,6 +1074,7 @@ impl Engine<'_> {
                         last: last - span.start,
                         top: tops[cell.row] + paged.added,
                         height,
+                        after: Len::ZERO,
                         grows: true,
                         is_whole: self.avoids_break(own.id)
                             || self.avoids_break(plan.parts[own.part].0),
@@ -1081,7 +1082,7 @@ impl Engine<'_> {
                     }
                 })
                 .collect();
-            let moved = self.page_rows(pages, axes, &bands, &pieces);
+            let moved = self.page_rows(pages, axes, (&bands, Len::ZERO), &pieces);
             for (at, row) in span.enumerate() {
                 tops[row] += paged.added + moved.rows[at];
                 rows[row].0 += moved.grown[at];
@@ -1092,7 +1093,7 @@ impl Engine<'_> {
             let end = *top + row.0;
             let mut at = tops[0] + head;
             loop {
-                at += pages.height - pages.into(at);
+                at += pages.height_at(at) - pages.depth(at);
                 if at >= end {
                     break;
                 }
@@ -1162,6 +1163,11 @@ impl Engine<'_> {
             let mut height = fragment.logical(axes).block;
             let own_frame = self.frame(cell.id, None);
             if let Some(asked) = self.asked_height(cell.id, axes, whole) {
+                if height > asked && self.has_height_parts(cell.id, DEEPEST) {
+                    let mut free = room.clone();
+                    free.is_item = true;
+                    height = height.min(self.layout(cell.id, &free).logical(axes).block);
+                }
                 let has_border = self.style(cell.id).word(Property::BOX_SIZING) == Word::BORDER_BOX
                     || self.tree.is_quirky;
                 let asked = if has_border {

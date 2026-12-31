@@ -416,7 +416,7 @@ impl<'a> Painter<'a> {
         if let Some(Extra::Table(grid, Some(lattice))) = fragment.extra.as_deref()
             && let Some(matrix) = self.matrix(spot)
         {
-            self.lattice(lattice, &grid.to_rect(), fragment, &matrix);
+            self.table_lines(spot, lattice, &grid.to_rect(), &matrix);
         }
         let look = style.word(Property::OUTLINE_STYLE);
         let width = style.px(Property::OUTLINE_WIDTH) as f32;
@@ -480,6 +480,27 @@ impl<'a> Painter<'a> {
         };
         let none = Corners::default();
         self.sides(&rect, &none, widths, [look; 4], [color; 4], matrix);
+    }
+
+    /// Paints the lines the cells of a table share, or of a piece of one that was
+    /// cut only those that are in it.
+    fn table_lines(&mut self, spot: u32, own: &Lattice, grid: &Rect, matrix: &Matrix) {
+        let fragment = &self.spot(spot).fragment;
+        let Some(part) = &fragment.part else {
+            return self.lattice(own, grid, fragment, matrix);
+        };
+        let Some(piece) = self.piece_outline(spot, matrix) else {
+            return;
+        };
+        let moved = matrix.after(&Matrix {
+            dx: -part.at.x.to_f32(),
+            dy: -part.at.y.to_f32(),
+            ..Matrix::IDENTITY
+        });
+        self.within(&piece, matrix, Rule::NonZero, |painter| {
+            let whole = layout::Bounds::new(Default::default(), part.size);
+            painter.lattice(own, &whole.to_rect(), fragment, &moved);
+        });
     }
 
     /// Paints the lines cells share.

@@ -542,7 +542,7 @@ impl Context<'_> {
                 };
             }
             let is_part = matches!(own.shape, Shape::Block | Shape::Inline(..))
-                && !self.tree[id].is(flag::ANONYMOUS);
+                && !self.tree[id].is(flag::ANONYMOUS | flag::MARKER);
             let is_wanted = is_part
                 && id != self.id
                 && match wanted {

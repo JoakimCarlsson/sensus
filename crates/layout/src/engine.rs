@@ -4,6 +4,7 @@ use crate::fonts::Book;
 use crate::fragment::{Child, Edge, Extra, Fragment, Out, Shape};
 use crate::geometry::{Axes, Bounds, Edges, Len, Logical, Offset, Sides, Size};
 use crate::inline::Paragraph;
+use crate::paging::Run;
 use crate::subgrid::Lent;
 use crate::table::Plan;
 use crate::tree::{BoxId, Control, Kind, Natural, Page, Tree, flag};
@@ -15,25 +16,39 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-/// Where columns or pages end, for what is laid out in them.
+/// The last column or page of a box whose frame is repeated in each. What goes
+/// on after its end is not kept off that frame.
 #[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Ending {
+    /// How far down in all of them that one starts.
+    pub top: Len,
+    /// How much the frames around the box take at the start of those after it.
+    pub before: Len,
+    /// How much they take at the end of it and of those after it.
+    pub after: Len,
+}
+
+/// Where columns or pages end, for what is laid out in them.
+#[derive(Clone, PartialEq, Debug)]
 pub struct Pages {
-    /// How high one is.
+    /// How high the highest one is.
     pub height: Len,
-    /// How high the first ones are, and how far down the last of those ends.
-    pub first: (Len, Len),
-    /// How far down the first of the last ones starts, and how high those are.
-    pub last: (Len, Len),
+    /// All of them. The last run has no end.
+    pub runs: Rc<[Run]>,
     /// How far down in all of them the box starts.
     pub at: Len,
     /// How much at the start of each the frames of boxes take that are not cut.
     pub before: Len,
     /// How much they take at the end of each.
     pub after: Len,
+    /// Where the box whose frame is taken off ends, if that is known.
+    pub ending: Option<Ending>,
+    /// Where one ends early so that what follows stays together.
+    pub stop: Option<Len>,
 }
 
 /// The room a box is given, by how its own lines run.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct Space {
     /// The room along lines.
     pub available: Len,
@@ -315,9 +330,26 @@ pub struct Builder {
     pub reach: Option<Len>,
     /// More about it.
     pub extra: Option<Box<Extra>>,
+    /// Whether a column or page ends in it where something asks that none does.
+    pub is_bad: bool,
 }
 
 impl Builder {
+    /// Moves everything that was put into the box down.
+    pub fn shift(&mut self, down: Len) {
+        for (at, _) in &mut self.children {
+            at.block += down;
+        }
+        for (at, _) in &mut self.outs {
+            at.block += down;
+        }
+        self.baseline = self.baseline.map(|line| line + down);
+        self.last_baseline = self.last_baseline.map(|line| line + down);
+        if let Some(Extra::Gaps(gaps)) = self.extra.as_deref_mut() {
+            gaps.origin.block += down;
+        }
+    }
+
     /// Starts a box.
     pub fn new(id: BoxId, axes: Axes, frame: Frame) -> Builder {
         Builder {
@@ -333,6 +365,7 @@ impl Builder {
             is_definite: false,
             reach: None,
             extra: None,
+            is_bad: false,
         }
     }
 
@@ -707,7 +740,7 @@ impl<'a> Engine<'a> {
 
     /// Reports whether percentages of heights in a box are of what those of the
     /// box itself are of.
-    fn passes_height(&self, id: BoxId) -> bool {
+    pub fn passes_height(&self, id: BoxId) -> bool {
         let own = &self.tree[id];
         if !matches!(own.kind, Kind::Block) || own.control.is_some() {
             return false;
@@ -726,8 +759,13 @@ impl<'a> Engine<'a> {
         if self.tree[id].is(flag::ANONYMOUS) && self.passes_height(id) {
             return space.percent.block;
         }
+        let own = &self.tree[id];
+        let is_cell = matches!(own.kind, Kind::Cell) && own.control.is_none();
+        if is_cell && space.is_item && space.fixed.block.is_none() {
+            return None;
+        }
         let known = if space.fixed.block.is_some() && !space.is_definite {
-            let mut free = *space;
+            let mut free = space.clone();
             free.fixed.block = None;
             self.known_block(id, &free, frame).and(space.fixed.block)
         } else {
@@ -787,6 +825,15 @@ impl<'a> Engine<'a> {
             return frame.inline();
         }
         self.range(id, self.height_inside(id, space, frame)).min + frame.inline()
+    }
+
+    /// Returns the table a cell is in, whose lines decide how its rows run.
+    fn table_of(&self, cell: BoxId) -> BoxId {
+        let mut at = self.tree[cell].parent;
+        while at != BoxId::VIEW && self.tree[at].is_table_part() {
+            at = self.tree[at].parent;
+        }
+        at
     }
 
     /// Returns the smallest and largest size with borders along lines that a box
@@ -952,6 +999,13 @@ impl<'a> Engine<'a> {
         } else {
             content
         };
+        let cell = &self.tree[id];
+        if matches!(cell.kind, Kind::Cell)
+            && cell.control.is_none()
+            && self.axes(id).is_parallel(self.axes(self.table_of(id)))
+        {
+            return content.max(frame.block());
+        }
         let own = Some(id).filter(|id| {
             let is_open = is_content_size(value) || value.is(Word::AUTO);
             is_open && self.asked_ratio(*id).is_some() && !self.tree[*id].is_replaced()
@@ -1188,7 +1242,7 @@ impl<'a> Engine<'a> {
         let legend = own.marker.filter(|_| own.is(flag::FIELDSET));
         for child in own.children.iter().copied().chain(legend) {
             let inner = &self.tree[child];
-            if inner.is(flag::OUT) {
+            if inner.is(flag::OUT) || inner.is(flag::SPANS) && self.is_spanner(child) {
                 continue;
             }
             let size = self.outer_range(child, axes);
@@ -1262,7 +1316,9 @@ impl<'a> Engine<'a> {
             let size = length(style.get(name), whole)?;
             Some(self.with_frame(id, size, frame))
         };
-        let height = read(size)?;
+        let Some(height) = read(size) else {
+            return self.line_height_of(id).map(|own| (own - frame).or_zero());
+        };
         let height = read(most).map_or(height, |most| height.min(most));
         let height = read(least).map_or(height, |least| height.max(least));
         Some((height - frame).or_zero())
@@ -1297,6 +1353,9 @@ impl<'a> Engine<'a> {
         let mut heights = [across.0, across.1, across.2].into_iter();
         if heights.any(|name| style.get(name).has_percent()) || self.passes_height(id) {
             space.percent.block = self.whole_of(id);
+        }
+        if self.asked_ratio(id).is_some() {
+            space.fixed.block = self.line_height_of(id);
         }
         let value = style.get(size);
         let is_replaced = own.is_replaced();
@@ -1627,7 +1686,7 @@ impl<'a> Engine<'a> {
         if layouts.len() >= 4 {
             layouts.remove(0);
         }
-        layouts.push((*space, fragment.clone()));
+        layouts.push((space.clone(), fragment.clone()));
         fragment
     }
 
@@ -1725,6 +1784,7 @@ impl<'a> Engine<'a> {
             is_definite,
             reach,
             extra,
+            is_bad,
         } = builder;
         let outer = axes.physical(size);
         let mut fragment = Fragment::new(id, Shape::Block, outer, axes);
@@ -1740,6 +1800,7 @@ impl<'a> Engine<'a> {
         fragment.baseline = baseline.map(seen);
         fragment.last_baseline = last_baseline.map(seen);
         fragment.extra = extra;
+        fragment.is_bad = is_bad;
         let content = Logical::new(
             Some((size.inline - frame.inline()).or_zero()),
             is_definite.then(|| (size.block - frame.block()).or_zero()),
@@ -1749,7 +1810,8 @@ impl<'a> Engine<'a> {
         for (number, (at, child)) in children.into_iter().enumerate() {
             let at = axes.offset(at, child.size, outer);
             let area = areas.get(number).copied().unwrap_or(content);
-            let moved = self.moved(&child, axes, area);
+            let moved = self.moved(&child, axes, area) + self.moved_in_line(&child, axes, area);
+            fragment.is_bad |= child.is_bad;
             for out in &child.outs {
                 let mut out = out.clone();
                 out.at += at + moved;
@@ -1778,6 +1840,35 @@ impl<'a> Engine<'a> {
         if !own.is(flag::MOVED) || matches!(child.shape, Shape::Text(_) | Shape::Line(_)) {
             return Offset::default();
         }
+        self.moved_box(child.id, around, content)
+    }
+
+    /// Returns how far a block or something that floats is moved because of
+    /// `position: relative` of the elements in lines it is in.
+    fn moved_in_line(
+        &self,
+        child: &Fragment,
+        around: Axes,
+        content: Logical<Option<Len>>,
+    ) -> Offset {
+        let mut all = Offset::default();
+        let own = &self.tree[child.id];
+        if !matches!(child.shape, Shape::Block) || own.is(flag::OUT) || own.is_inline_level() {
+            return all;
+        }
+        let mut holder = own.parent;
+        while self.tree[holder].is_inline_box() {
+            if self.tree[holder].is(flag::MOVED) {
+                all += self.moved_box(holder, around, content);
+            }
+            holder = self.tree[holder].parent;
+        }
+        all
+    }
+
+    /// Returns how far a box is moved because of `position: relative`, if it is.
+    fn moved_box(&self, id: BoxId, around: Axes, content: Logical<Option<Len>>) -> Offset {
+        let own = &self.tree[id];
         let (width, height) = if around.is_vertical {
             (content.block, content.inline)
         } else {
@@ -1807,27 +1898,26 @@ impl<'a> Engine<'a> {
     }
 
     /// Returns where a rectangle in a child of a fragment is once the child is
-    /// turned or made larger, both from the corner of the child.
-    fn turned(&self, own: Bounds, child: &Child, around: &Fragment) -> Bounds {
+    /// turned or made larger, both from the corner of the child, or nothing if it
+    /// is not.
+    fn turned(&self, own: Bounds, child: &Child, around: &Fragment) -> Option<Bounds> {
         let inner = &self.tree[child.fragment.id];
         let around = crate::motion::Around {
             fragment: around,
             style: &self.tree[around.id].style,
             at: child.place(),
         };
-        let Some(map) = crate::view::map_of(inner, &child.fragment, &around) else {
-            return own;
-        };
+        let map = crate::view::map_of(inner, &child.fragment, &around)?;
         let place = crate::view::Place {
             x: 0.0,
             y: 0.0,
             map: Some(map),
         };
         let [x, y, width, height] = place.bounds(crate::view::pixels(&own));
-        Bounds::new(
+        Some(Bounds::new(
             Offset::new(Len::px(x), Len::px(y)),
             Size::new(Len::px(width), Len::px(height)),
-        )
+        ))
     }
 
     /// Finds the rectangle around everything in a fragment.
@@ -1923,6 +2013,7 @@ impl<'a> Engine<'a> {
         let axes = fragment.axes;
         let starts = self.starts(id, axes);
         let mut flow: Option<Bounds> = None;
+        let mut is_turned = false;
         for child in fragment.children.iter().filter(|child| !child.is_hidden) {
             let inner = &self.tree[child.fragment.id];
             let is_fixed =
@@ -1950,7 +2041,9 @@ impl<'a> Engine<'a> {
             if is_hidden {
                 continue;
             }
-            let own = self.turned(own, child, fragment).moved(place);
+            let turned = self.turned(own, child, fragment);
+            is_turned |= turned.is_some() || child.fragment.is_turned;
+            let own = turned.unwrap_or(own).moved(place);
             if is_scroller && is_unreachable(own, view, starts) {
                 continue;
             }
@@ -1984,6 +2077,7 @@ impl<'a> Engine<'a> {
             spill = clip_unreachable(spill, view, starts);
         }
         fragment.spill = spill;
+        fragment.is_turned = is_turned;
     }
 
     /// Reports whether what sticks out of a fragment cannot be seen.

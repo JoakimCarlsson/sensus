@@ -32,6 +32,7 @@ mod punctuation;
 mod runs;
 pub mod shape;
 pub mod shaping;
+mod slice;
 mod subgrid;
 pub use subgrid::own_names;
 mod table;
@@ -41,7 +42,7 @@ pub mod view;
 
 pub use engine::{Engine, Pages, Space, length};
 pub use fonts::{Book, FontSet, Overrides, PageFace, Source, Used};
-pub use fragment::{Child, Extra, Fragment, Rules, Shape};
+pub use fragment::{Child, Extra, Fragment, Part, Rules, Shape};
 pub use geometry::{Axes, Bounds, Edges, Len, Logical, Offset, Sides, Size};
 pub use shaping::{Direction, Piece, Shaped, Spacing};
 pub use view::{Place, Spot, Step, View};

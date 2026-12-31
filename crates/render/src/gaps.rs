@@ -118,10 +118,16 @@ fn width_of(style: &Style, names: &Names, number: usize, count: usize) -> Len {
     Len::px(width.resolve(0.0).unwrap_or(0.0))
 }
 
+/// Returns which of how many gaps one at a place in a list is when values are
+/// given out.
+fn turn(gaps: &[Gap], number: usize) -> (usize, usize) {
+    gaps[number].turn.unwrap_or((number, gaps.len()))
+}
+
 /// Reports whether a line is drawn along a stretch.
 fn is_shown(stretch: &Stretch, visibility: Word) -> bool {
     match visibility {
-        Word::AROUND => stretch.before || stretch.after,
+        Word::AROUND => stretch.before || stretch.after || stretch.is_near,
         Word::BETWEEN => stretch.before && stretch.after,
         _ => true,
     }
@@ -162,7 +168,10 @@ impl<'a> Direction<'a> {
             other => other,
         };
         let breaks = match style.word(names.breaks) {
-            Word::NORMAL if gaps.container == Container::Columns && !is_column => Word::NONE,
+            Word::NORMAL if gaps.container == Container::Columns => match is_column {
+                true => Word::INTERSECTION,
+                false => Word::NONE,
+            },
             other => other,
         };
         Direction {
@@ -192,6 +201,9 @@ impl<'a> Direction<'a> {
         }
         match self.breaks {
             Word::NONE => true,
+            Word::INTERSECTION if self.container == Container::Lanes => {
+                !stretch.is_blocked && gap.joints[at].cross.is_none()
+            }
             Word::INTERSECTION => {
                 self.container == Container::Grid
                     && !stretch.is_blocked
@@ -218,7 +230,7 @@ impl<'a> Direction<'a> {
     /// Reports whether no line joins the one of a gap at a joint.
     fn is_cap(&self, gap: &Gap, number: usize, at: usize) -> bool {
         match (self.container, gap.joints[at].cross) {
-            (Container::Grid, Some(cross)) => !self
+            (Container::Grid | Container::Columns, Some(cross)) => !self
                 .beside(cross, number)
                 .flatten()
                 .any(|stretch| !stretch.is_blocked && is_shown(stretch, self.crossing_visibility)),
@@ -238,20 +250,33 @@ impl<'a> Direction<'a> {
             self.names.junction
         };
         let value = self.style.get(names[side]);
-        let space = joint.far - joint.near;
+        let space = match (self.container, joint.cross) {
+            (Container::Lanes, None) => Len::ZERO,
+            _ => joint.far - joint.near,
+        };
         if value.is(Word::OVERLAP_JOIN) {
-            let crossing = joint.cross.filter(|_| !is_cap).map(|cross| {
-                let count = self.crossing.len();
-                (
-                    width_of(self.style, self.crossing_names, cross, count),
-                    space,
-                )
+            let widths = [joint.cross, joint.other].into_iter().flatten();
+            let widths = widths.map(|cross| {
+                let (number, count) = turn(self.crossing, cross);
+                width_of(self.style, self.crossing_names, number, count)
             });
-            return crossing.map_or(Len::ZERO, |(width, space)| {
-                Len::ZERO - space.half() - width.half()
-            });
+            let width = widths.max().filter(|_| !is_cap);
+            return width.map_or(Len::ZERO, |width| Len::ZERO - space.half() - width.half());
         }
         Len::px(value.resolve(f64::from(space.to_f32())).unwrap_or(0.0))
+    }
+
+    /// Reports whether a line that starts or ends at a joint is cut there with
+    /// its box, or before it gets there. In a grid that is so for all of a gap
+    /// that meets the cut.
+    fn is_cut(&self, joint: &Joint, side: usize) -> bool {
+        let is_grid = self.container == Container::Grid;
+        match (side, is_grid) {
+            (0, true) => joint.near <= self.seen.0,
+            (0, false) => joint.far < self.seen.0,
+            (_, true) => joint.far >= self.seen.1,
+            (_, false) => joint.near > self.seen.1,
+        }
     }
 
     /// Returns how far lines are kept from where the box is cut, at their start
@@ -275,13 +300,25 @@ impl<'a> Direction<'a> {
             while end < count && self.goes_on(gap, number, end) {
                 end += 1;
             }
-            let mut from = gap.joints[start].far + self.inset(gap, number, start, 0);
-            let mut to = gap.joints[end].near - self.inset(gap, number, end, 1);
-            if gap.joints[start].far < self.seen.0 {
-                from = from.max(self.seen.0 + self.cap(0));
+            let (first, last) = (&gap.joints[start], &gap.joints[end]);
+            if first.far >= self.seen.1 || last.near <= self.seen.0 {
+                start = end;
+                continue;
             }
-            if gap.joints[end].near > self.seen.1 {
-                to = to.min(self.seen.1 - self.cap(1));
+            let is_open = matches!(self.container, Container::Lanes | Container::Flex);
+            let mut from = first.far + self.inset(gap, number, start, 0);
+            let mut to = last.near - self.inset(gap, number, end, 1);
+            if is_open && first.near <= self.seen.0 {
+                from = first.far + self.cap(0);
+            }
+            if is_open && last.far >= self.seen.1 {
+                to = last.near - self.cap(1);
+            }
+            if self.is_cut(first, 0) {
+                from = self.seen.0 + self.cap(0);
+            }
+            if self.is_cut(last, 1) {
+                to = self.seen.1 - self.cap(1);
             }
             let is_one = self.container == Container::Flex;
             match found.last_mut() {
@@ -341,13 +378,14 @@ impl Painter<'_> {
             Point::new(at.x.to_f32(), at.y.to_f32())
         };
         for (number, gap) in own.iter().enumerate() {
-            let width = width_of(style, direction.names, number, own.len());
+            let (place_in, count) = turn(own, number);
+            let width = width_of(style, direction.names, place_in, count);
             if width <= Len::ZERO {
                 continue;
             }
-            let look = assigned(style.get(direction.names.style), number, own.len());
+            let look = assigned(style.get(direction.names.style), place_in, count);
             let look = look.word().unwrap_or(Word::NONE);
-            let color = assigned(style.get(direction.names.color), number, own.len());
+            let color = assigned(style.get(direction.names.color), place_in, count);
             let color = style.rgba_of(color).0;
             if !is_column && !gaps.shows_row(gap) {
                 continue;

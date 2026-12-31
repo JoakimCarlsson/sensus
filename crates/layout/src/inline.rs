@@ -1926,6 +1926,22 @@ impl Engine<'_> {
         }
     }
 
+    /// Reports whether a forced break comes next, from an item on, after nothing
+    /// but spaces that are not seen at the end of a line.
+    fn ends_line(&self, paragraph: &Paragraph, from: usize) -> bool {
+        let rest = paragraph.items.get(from..).unwrap_or_default();
+        let next = rest.iter().find(|item| match item.kind {
+            ItemKind::Close => false,
+            ItemKind::Text(_) => {
+                let text = &paragraph.text[item.start as usize..item.end as usize];
+                let is_blank = text.bytes().all(|byte| byte == b' ');
+                !(is_blank && spaces_of(self.style(item.id)).collapses)
+            }
+            _ => true,
+        });
+        next.is_some_and(|item| matches!(item.kind, ItemKind::Newline))
+    }
+
     /// Fills a line. Returns it with where the next one starts.
     pub fn fill_line(
         &self,
@@ -2059,7 +2075,8 @@ impl Engine<'_> {
                                 cursor.item -= 1;
                                 cursor.at = at;
                             }
-                            if line.is_too_long {
+                            let ends = at == item.end && self.ends_line(paragraph, cursor.item + 1);
+                            if line.is_too_long && !ends {
                                 is_full = true;
                                 break;
                             }
@@ -2162,7 +2179,8 @@ impl Engine<'_> {
                     width += part.width;
                     has_content = true;
                     line.items.push(part);
-                    if paragraph.breaks[item.end as usize] {
+                    let breaks = paragraph.breaks[item.end as usize];
+                    if breaks && !self.ends_line(paragraph, cursor.item + 1) {
                         cursor.item += 1;
                         candidate = Some(Candidate {
                             count: line.items.len(),
@@ -2526,7 +2544,7 @@ impl Engine<'_> {
     /// Lays out the lines of a block. On pages, no fewer lines than the block
     /// asks for stay alone at the end or the start of a page.
     pub fn fill_lines(&self, id: BoxId, room: &Room, flow: &mut Flow, filling: &mut Filling) {
-        let Some(pages) = flow.pages else {
+        let Some(pages) = flow.pages.clone() else {
             self.fill_lines_breaking(id, room, flow, filling, None);
             return;
         };
@@ -2560,7 +2578,13 @@ impl Engine<'_> {
         };
         filling.truncate(count);
         *flow = before;
-        self.fill_lines_breaking(id, room, flow, filling, Some(force));
+        let tops = self.fill_lines_breaking(id, room, flow, filling, Some(force));
+        let on = |edge: Option<&Len>| {
+            let edge = edge.map(page);
+            tops.iter().filter(|top| Some(page(top)) == edge).count()
+        };
+        let is_parted = tops.first().map(page) != tops.last().map(page);
+        flow.is_bad |= is_parted && (on(tops.first()) < orphans || on(tops.last()) < widows);
     }
 
     /// Lays out the lines of a block and returns where each starts. A page
@@ -2680,6 +2704,18 @@ impl Engine<'_> {
             if is_block {
                 let part = line.items.last().expect("it has a block");
                 let block = paragraph.items[part.item].id;
+                let depth = line
+                    .items
+                    .iter()
+                    .map(|part| match paragraph.items[part.item].kind {
+                        ItemKind::Open => 1,
+                        ItemKind::Close => -1,
+                        _ => 0,
+                    });
+                if depth.sum::<i32>() > 0 {
+                    let start = flow.start_of_float(flow.next());
+                    filling.add(made.left, start, made.fragment, false);
+                }
                 self.fill_child(id, block, room, flow, filling);
             } else if line.is_empty {
                 let start = flow.start_of_float(flow.next());
@@ -2697,7 +2733,15 @@ impl Engine<'_> {
                 if force == Some(tops.len()) {
                     flow.force_break();
                 }
-                flow.make_room(height);
+                let is_final = next.item >= usual.items.len()
+                    || next.item == cursor.item
+                        && next.at == cursor.at
+                        && next.item + 1 >= usual.items.len();
+                if is_final {
+                    flow.make_last_room(height);
+                } else {
+                    flow.make_room(height);
+                }
                 tops.push(flow.cursor);
                 let baseline = made.fragment.baseline.unwrap_or_default();
                 let following =

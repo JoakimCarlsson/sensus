@@ -502,9 +502,27 @@ impl Tree {
         };
         let mut at = self[id].parent;
         while at != BoxId::VIEW && !self[at].is(wanted) {
-            at = self[at].parent;
+            let spanned = Some(at).filter(|at| self[*at].is(flag::SPANS));
+            let columns = spanned.and_then(|at| self.columns_of(at));
+            at = columns.unwrap_or(self[at].parent);
         }
         at
+    }
+
+    /// Returns the box with the columns that a box asking to span all of them is
+    /// in, if there is one.
+    pub fn columns_of(&self, spanner: BoxId) -> Option<BoxId> {
+        let mut at = self[spanner].parent;
+        loop {
+            let own = &self[at];
+            if own.is(flag::COLUMNS) {
+                return Some(at);
+            }
+            if at == BoxId::VIEW || !own.is_in_flow() || own.is(flag::CONTEXT) {
+                return None;
+            }
+            at = own.parent;
+        }
     }
 
     /// Reports whether a box is another one or in it.
@@ -1439,13 +1457,29 @@ impl Builder<'_> {
         };
         if is_out {
             flags |= flag::OUT;
-        } else if floats {
+        } else if floats && !is_item {
             flags |= flag::FLOATS;
         }
         if display.inner == Word::FLOW_ROOT || matches!(content, Content::Control(_)) {
             flags |= flag::CONTEXT;
         }
         self.add(parent, kind, style, flags)
+    }
+
+    /// Reports whether a box is in one with a filter before columns come, or is
+    /// one. What spans all columns would leave that.
+    fn is_in_filter(&self, mut at: BoxId) -> bool {
+        while at != BoxId::VIEW {
+            let own = &self.tree[at];
+            if own.is(flag::COLUMNS) {
+                return false;
+            }
+            if has(&own.style, Property::FILTER, Word::NONE) {
+                return true;
+            }
+            at = own.parent;
+        }
+        false
     }
 
     /// Notes what is true about a box because of its style.
@@ -1528,11 +1562,15 @@ impl Builder<'_> {
                 flags |= flag::HIDES;
             }
             let has_columns = has(&style, Property::COLUMN_COUNT, Word::AUTO)
-                || has(&style, Property::COLUMN_WIDTH, Word::AUTO);
+                || has(&style, Property::COLUMN_WIDTH, Word::AUTO)
+                || has(&style, Property::COLUMN_HEIGHT, Word::AUTO);
             if has_columns && matches!(own.kind, Kind::Block | Kind::Cell | Kind::Caption) {
                 flags |= flag::COLUMNS | flag::CONTEXT;
             }
-            if style.word(Property::COLUMN_SPAN) == Word::ALL && own.is_in_flow() {
+            if style.word(Property::COLUMN_SPAN) == Word::ALL
+                && own.is_in_flow()
+                && !self.is_in_filter(own.parent)
+            {
                 flags |= flag::SPANS | flag::CONTEXT;
             }
             if flags & flag::COLUMNS == 0

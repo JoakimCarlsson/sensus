@@ -8,10 +8,10 @@ use css::style::Style;
 use css::value::{Function, Value, function_name};
 use css::{Property, Word};
 use dom::NodeRef;
-use layout::Corners;
 use layout::fragment::{Extra, Shape};
 use layout::shape::{self, border_box};
 use layout::tree::{Kind, Natural, flag};
+use layout::{Corners, Len, Offset};
 use paint::{Area, Blend, Filter, Matrix, Outline, Paint, Projection, Rect, Rule, Smoothing};
 use paint::{Source, Surface, Tile};
 use std::rc::Rc;
@@ -61,6 +61,9 @@ fn shadow(items: &[Value]) -> Option<Shadow<'_>> {
         is_inset: items.last().is_some_and(|own| own.is(Word::INSET)),
     })
 }
+
+/// How far decorations of a box may be seen outside of it.
+const FAR: f32 = 1e5;
 
 /// The rectangles of a box.
 #[derive(Clone, Copy)]
@@ -321,10 +324,17 @@ fn covers(outer: &Rect, inner: &Rect) -> bool {
 }
 
 impl<'a> Painter<'a> {
-    /// Returns the rectangles of a box, moved to whole pixels.
+    /// Returns the rectangles of a box, moved to whole pixels. Those of a piece of
+    /// a box that was cut are the ones of the whole box.
     pub(crate) fn boxes(&self, spot: u32, matrix: &Matrix) -> Boxes {
         let fragment = &self.spot(spot).fragment;
-        let mut border = border_box(fragment);
+        let mut border = match fragment.part.as_deref() {
+            Some(part) if self.shows_whole(spot) => {
+                layout::Bounds::new(Offset::default() - part.at, part.size)
+            }
+            _ => border_box(fragment),
+        };
+        let part = fragment.part.as_deref().filter(|_| self.shows_whole(spot));
         let own = &self.view.tree[fragment.id];
         if own.is(flag::FIELDSET)
             && let Some(legend) = self.legend(spot)
@@ -338,9 +348,9 @@ impl<'a> Painter<'a> {
         let sides = if is_shared {
             [0.0; 4]
         } else {
-            shape::sides(&fragment.border)
+            shape::sides(part.map_or(&fragment.border, |part| &part.border))
         };
-        let paddings = shape::sides(&fragment.padding);
+        let paddings = shape::sides(part.map_or(&fragment.padding, |part| &part.padding));
         let inside = |rect: &Rect, [top, right, bottom, left]: [f32; 4]| {
             let made = Rect::new(
                 rect.x + left,
@@ -456,24 +466,14 @@ impl<'a> Painter<'a> {
         if is_empty_cell {
             return;
         }
-        let boxes = self.boxes(spot, &matrix);
-        let value = style.get(Property::BOX_SHADOW);
-        for shadow in shadows(value).rev().filter(|shadow| !shadow.is_inset) {
-            self.outer_shadow(&shadow, &boxes, &matrix, style);
+        let piece = self.shows_whole(spot);
+        let piece = piece.then(|| self.piece_outline(spot, &matrix)).flatten();
+        match piece {
+            Some(piece) => self.within(&piece, &matrix, Rule::NonZero, |painter| {
+                painter.box_decor(spot, &matrix);
+            }),
+            None => self.box_decor(spot, &matrix),
         }
-        let is_page = own.is(flag::ROOT | flag::BODY) && self.page_spot() == Some(spot);
-        if !is_page && has_background(style) {
-            match self.part_cells(spot, &matrix) {
-                Some(cells) => self.within(&cells, &matrix, Rule::NonZero, |painter| {
-                    painter.background(spot, &boxes, &matrix, None);
-                }),
-                None => self.background(spot, &boxes, &matrix, None),
-            }
-        }
-        for shadow in shadows(value).rev().filter(|shadow| shadow.is_inset) {
-            self.inner_shadow(&shadow, &boxes, &matrix, style);
-        }
-        self.border(spot, &boxes, &matrix);
         if let Some(Extra::Gaps(gaps) | Extra::Grid(_, Some(gaps))) = fragment.extra.as_deref() {
             if !self.view.is_clipping(spot) {
                 return self.gap_rules(style, gaps, fragment, &matrix);
@@ -486,11 +486,98 @@ impl<'a> Painter<'a> {
                 ..matrix
             };
             let mut inside = Outline::default();
-            paint::add_rect(&mut inside, &boxes.padding);
+            paint::add_rect(&mut inside, &self.boxes(spot, &matrix).padding);
             self.within(&inside, &matrix, Rule::NonZero, |painter| {
                 painter.gap_rules(style, gaps, fragment, &scrolled);
             });
         }
+    }
+
+    /// Reports whether something is a piece of a box that was cut whose
+    /// decorations depend on how large the whole box is.
+    fn shows_whole(&self, spot: u32) -> bool {
+        const RADII: [Property; 4] = [
+            Property::BORDER_TOP_LEFT_RADIUS,
+            Property::BORDER_TOP_RIGHT_RADIUS,
+            Property::BORDER_BOTTOM_RIGHT_RADIUS,
+            Property::BORDER_BOTTOM_LEFT_RADIUS,
+        ];
+        const LOOKS: [Property; 4] = [
+            Property::BORDER_TOP_STYLE,
+            Property::BORDER_RIGHT_STYLE,
+            Property::BORDER_BOTTOM_STYLE,
+            Property::BORDER_LEFT_STYLE,
+        ];
+        if self.spot(spot).fragment.part.is_none() {
+            return false;
+        }
+        let style = self.style(spot);
+        let initial = Style::initial();
+        let is_plain = |look: &Property| matches!(style.word(*look), Word::NONE | Word::SOLID);
+        matches!(
+            self.spot(spot).fragment.extra.as_deref(),
+            Some(Extra::Table(..))
+        ) || !style.get(Property::BACKGROUND_IMAGE).is(Word::NONE)
+            || !style.get(Property::BOX_SHADOW).is(Word::NONE)
+            || !style.get(Property::BORDER_IMAGE_SOURCE).is(Word::NONE)
+            || !style.get(Property::MASK_IMAGE).is(Word::NONE)
+            || RADII
+                .iter()
+                .any(|name| style.get(*name) != initial.get(*name))
+            || !LOOKS.iter().all(is_plain)
+    }
+
+    /// Returns where the decorations of a piece of a box that was cut are seen:
+    /// everywhere but past the sides it was cut at. Returns nothing for boxes that
+    /// are whole.
+    pub(crate) fn piece_outline(&self, spot: u32, matrix: &Matrix) -> Option<Outline> {
+        let fragment = &self.spot(spot).fragment;
+        let part = fragment.part.as_deref()?;
+        let shown = border_box(fragment);
+        let is_table = matches!(fragment.extra.as_deref(), Some(Extra::Table(..)));
+        if is_table && (shown.size.width == Len::ZERO || shown.size.height == Len::ZERO) {
+            return Some(Outline::default());
+        }
+        let own = self.snap(&shown.to_rect(), matrix);
+        let first = shown.at + part.at;
+        let end = first + Offset::new(shown.size.width, shown.size.height);
+        let far = |is_cut: bool| if is_cut { 0.0 } else { FAR };
+        let (left, top) = (far(first.x > Len::ZERO), far(first.y > Len::ZERO));
+        let (right, bottom) = (far(end.x < part.size.width), far(end.y < part.size.height));
+        let seen = Rect::new(
+            own.x - left,
+            own.y - top,
+            own.width + left + right,
+            own.height + top + bottom,
+        );
+        let mut outline = Outline::default();
+        paint::add_rect(&mut outline, &seen);
+        Some(outline)
+    }
+
+    /// Paints the shadows, background and borders of a box or, if it was cut, of
+    /// the whole box a piece is from.
+    fn box_decor(&mut self, spot: u32, matrix: &Matrix) {
+        let style = self.style(spot);
+        let own = &self.view.tree[self.spot(spot).fragment.id];
+        let boxes = self.boxes(spot, matrix);
+        let value = style.get(Property::BOX_SHADOW);
+        for shadow in shadows(value).rev().filter(|shadow| !shadow.is_inset) {
+            self.outer_shadow(&shadow, &boxes, matrix, style);
+        }
+        let is_page = own.is(flag::ROOT | flag::BODY) && self.page_spot() == Some(spot);
+        if !is_page && has_background(style) {
+            match self.part_cells(spot, matrix) {
+                Some(cells) => self.within(&cells, matrix, Rule::NonZero, |painter| {
+                    painter.background(spot, &boxes, matrix, None);
+                }),
+                None => self.background(spot, &boxes, matrix, None),
+            }
+        }
+        for shadow in shadows(value).rev().filter(|shadow| shadow.is_inset) {
+            self.inner_shadow(&shadow, &boxes, matrix, style);
+        }
+        self.border(spot, &boxes, matrix);
     }
 
     /// Returns where the background of a row, a column or a group of them is

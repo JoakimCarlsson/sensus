@@ -56,6 +56,9 @@ struct Floating {
     area: Option<Rc<Area>>,
 }
 
+/// The most boxes in blocks in columns that span all of these.
+const MOST_SPANNERS: usize = 100;
+
 /// How many boxes in each other that trim margins at their end are looked at.
 const DEEPEST_TRIM: usize = 4;
 
@@ -75,6 +78,17 @@ struct Trim {
 /// box that holds all of them.
 #[derive(Clone, Debug, Default)]
 pub struct Flow {
+    /// The boxes that span all columns, with where they are met, if this is what
+    /// is in columns.
+    spanners: Option<Vec<(BoxId, Len)>>,
+    /// Where the content goes on after each of them, as far as that is known.
+    seams: Rc<[Len]>,
+    /// Where columns end because something asks for that.
+    breaks: Vec<Len>,
+    /// Whether a column ends where something asks that none does.
+    pub is_bad: bool,
+    /// Whether no column or page may end before what comes next.
+    is_held: bool,
     /// The boxes that float.
     floats: Vec<Floating>,
     /// Where the next thing goes, without margins.
@@ -95,6 +109,15 @@ pub struct Flow {
     pub pages: Option<Pages>,
     /// Whether the next thing starts a new column or page.
     must_break: bool,
+    /// Whether a block asks for a new column or page after it.
+    is_parting: bool,
+    /// Whether the next block follows another one.
+    is_next: bool,
+    /// How much room frames need after the last thing, which it stays with.
+    reserve: Len,
+    /// Where margins count even though a column or page starts there: at the
+    /// start of all, and where something asked for a new one.
+    fresh: Option<Len>,
     /// Whether something floats at the left or right that moves with the
     /// margins still to come.
     adjoining: [bool; 2],
@@ -125,24 +148,35 @@ impl Flow {
     /// where the column or page does.
     pub fn next(&self) -> Len {
         let at = self.cursor + self.strut.sum();
-        let Some(pages) = self.pages.filter(|_| at > self.cursor) else {
+        let Some(pages) = self.pages.as_ref().filter(|_| at > self.cursor) else {
             return at;
         };
         let top = pages.top_of(at) - pages.at;
-        if top > self.cursor { top } else { at }
+        let is_parted = pages.depth(self.cursor) == Len::ZERO && self.fresh != Some(self.cursor);
+        if is_parted {
+            self.cursor
+        } else if top > self.cursor {
+            top
+        } else {
+            at
+        }
     }
 
     /// Settles where the open blocks start, and that margins from here on are
     /// others.
     pub fn commit(&mut self) {
         let at = self.next();
-        if self.tops.last().is_some_and(Option::is_none) {
-            if self.guess.take().is_some_and(|guess| guess != at) {
-                self.hints.resize(self.count + 1, None);
-                self.hints[self.count] = Some(at);
-                self.is_wrong = true;
-            }
+        let is_open = self.tops.last().is_some_and(Option::is_none);
+        let guess = self.guess.take();
+        if guess.is_some_and(|guess| guess != at) {
+            self.hints.resize(self.count + 1, None);
+            self.hints[self.count] = Some(at);
+            self.is_wrong = true;
+        }
+        if guess.is_some() || is_open {
             self.count += 1;
+        }
+        if is_open {
             for top in self.tops.iter_mut().rev() {
                 if top.is_some() {
                     break;
@@ -273,18 +307,125 @@ impl Flow {
         self.must_break = true;
     }
 
+    /// Starts a new column or page, even if all that is in this one is a block
+    /// without a height, which `has_before` tells.
+    fn part_page(&mut self, has_before: bool) {
+        self.commit();
+        self.must_break = true;
+        let is_fresh = self.fresh == Some(self.cursor);
+        if let Some(pages) = self.pages.as_ref().filter(|_| has_before && is_fresh) {
+            let step = pages.height_at(self.cursor);
+            self.breaks.push(self.cursor);
+            self.cursor += step;
+            self.fresh = Some(self.cursor);
+            self.must_break = false;
+            return;
+        }
+        self.make_room(Len::ZERO);
+    }
+
+    /// Moves on to the next column or page if this one ends early before a block
+    /// with a margin.
+    fn heed_stop(&mut self, margin: Len) {
+        let Some(pages) = self.pages.as_ref().filter(|pages| pages.stop.is_some()) else {
+            return;
+        };
+        let mut strut = self.strut;
+        strut.add(margin);
+        if !pages.stops_at(self.cursor + strut.sum()) {
+            return;
+        }
+        self.commit();
+        if let Some(pages) = &self.pages {
+            self.cursor += pages.skip(self.cursor, Len::ZERO, true);
+        }
+    }
+
+    /// Moves down to the next column or page if something of a height does not
+    /// fit into this one with the frames that end after it.
+    pub fn make_last_room(&mut self, height: Len) {
+        let whole = height + self.reserve;
+        let fits = self
+            .pages
+            .as_ref()
+            .is_some_and(|pages| whole <= pages.room());
+        self.make_room(if fits { whole } else { height });
+    }
+
     /// Moves down to the next column or page if something of a height does not
     /// fit into this one.
     pub fn make_room(&mut self, height: Len) {
-        let Some(pages) = self.pages else { return };
+        let Some(pages) = &self.pages else { return };
         let is_forced = std::mem::take(&mut self.must_break);
-        self.cursor += pages.skip(self.cursor, height, is_forced);
+        let down = pages.skip(self.cursor, height, is_forced);
+        let is_at_edge = self.fresh != Some(self.cursor) && self.cursor > Len::ZERO;
+        if is_forced && (down > Len::ZERO || is_at_edge) && self.spanners.is_some() {
+            self.breaks.push(self.cursor);
+        }
+        self.cursor += down;
+        if is_forced {
+            self.fresh = Some(self.cursor);
+        }
+    }
+
+    /// Goes on below something of a height that is not cut. If it is higher than
+    /// what is left of its column, that is at the start of the next one.
+    fn pass(&mut self, height: Len) {
+        let left = self.pages.as_ref().map(|pages| pages.left(self.cursor));
+        let is_over = left.is_some_and(|left| left > Len::ZERO && left < height);
+        self.cursor += if is_over {
+            left.unwrap_or(height)
+        } else {
+            height
+        };
+    }
+
+    /// Notes a box that spans all columns and goes on after it. Returns whether
+    /// there are columns it can span.
+    fn part(&mut self, spanner: BoxId) -> bool {
+        let count = self.spanners.as_ref().map(Vec::len);
+        let Some(count) = count.filter(|count| *count < MOST_SPANNERS) else {
+            return false;
+        };
+        self.commit();
+        self.must_break = false;
+        let at = self.cursor;
+        self.spanners
+            .iter_mut()
+            .for_each(|all| all.push((spanner, at)));
+        if let Some(seam) = self.seams.get(count) {
+            self.cursor = *seam;
+            self.fresh = Some(*seam);
+        }
+        true
+    }
+
+    /// Returns the height of a block that starts at a place, with what the
+    /// spanning boxes in it part from one another. `before` is how many there were
+    /// before the block.
+    fn parted(&self, top: Len, height: Len, before: usize) -> Len {
+        let all = self.spanners.as_deref().unwrap_or_default();
+        let own = all.iter().zip(self.seams.iter()).skip(before);
+        own.fold(height, |height, ((_, at), seam)| {
+            if top + height > *at {
+                height + (*seam - *at)
+            } else {
+                height
+            }
+        })
+    }
+
+    /// Returns where the content goes on after the last box that spans all
+    /// columns.
+    fn last_seam(&self) -> Len {
+        let count = self.spanners.as_ref().map_or(0, Vec::len);
+        let last = count.checked_sub(1).and_then(|last| self.seams.get(last));
+        last.copied().unwrap_or(Len(i32::MIN))
     }
 
     /// Returns the pages for a box that starts at a place.
     pub fn pages_at(&self, at: Len) -> Option<Pages> {
-        let pages = self.pages?;
-        Some(pages.from(at))
+        Some(self.pages.as_ref()?.from(at))
     }
 }
 
@@ -368,6 +509,7 @@ impl Filling {
 }
 
 /// Content that was laid out for columns, one below the other.
+#[derive(Clone, Default)]
 pub struct Strip {
     /// What is in it, with whether its base lines count.
     pub children: Vec<(Logical, Rc<Fragment>, bool)>,
@@ -375,16 +517,26 @@ pub struct Strip {
     pub outs: Vec<(Logical, BoxId, Logical<Edge>)>,
     /// How high it is.
     pub height: Len,
-    /// The height of the highest thing that cannot be cut.
-    pub tallest: Len,
-    /// Whether something asks for a new column.
-    pub has_breaks: bool,
+    /// The boxes that span all columns, with where they are met.
+    pub spanners: Vec<(BoxId, Len)>,
+    /// Where columns end because something asks for that.
+    pub breaks: Vec<Len>,
+    /// Whether a column ends where something asks that none does.
+    pub is_bad: bool,
 }
 
 impl Strip {
-    /// Returns how many columns of a height it takes.
-    pub fn columns(&self, height: Len) -> usize {
-        Strip::count(self.height, height)
+    /// Returns where the content before a spanning box ends, or all of it if there
+    /// are not as many.
+    pub fn end_of(&self, spanner: usize) -> Len {
+        let own = self.spanners.get(spanner);
+        own.map_or(self.height, |own| own.1)
+    }
+
+    /// Returns how many breaks between two places something asks for.
+    pub fn breaks_in(&self, from: Len, to: Len) -> usize {
+        let own = self.breaks.iter();
+        own.filter(|at| **at >= from && **at < to).count()
     }
 
     /// Returns how many columns of a height some content of another height
@@ -395,13 +547,17 @@ impl Strip {
     }
 }
 
-/// Returns how far down in a fragment its first line or picture starts.
-pub fn first_content(fragment: &Fragment) -> Len {
+/// Returns how far down across the lines of `axes` in a fragment its first line
+/// or picture starts.
+pub fn first_content(fragment: &Fragment, axes: Axes) -> Len {
     if !matches!(fragment.shape, crate::fragment::Shape::Block) {
         return Len::ZERO;
     }
     let children = fragment.children.iter();
-    let found = children.map(|child| child.at.y + first_content(&child.fragment));
+    let found = children.map(|child| {
+        let place = axes.logical(child.at, child.fragment.size, fragment.size);
+        place.block + first_content(&child.fragment, axes)
+    });
     found.min().unwrap_or_default()
 }
 
@@ -446,53 +602,46 @@ impl Engine<'_> {
         Some((block - frame.block()).or_zero())
     }
 
-    /// Returns the height of the highest part of a fragment that is not cut.
-    fn tallest(&self, fragment: &Fragment, axes: Axes) -> Len {
-        let is_whole = !matches!(fragment.shape, crate::fragment::Shape::Block)
-            || self.is_unbroken(fragment.id, axes);
-        if is_whole {
-            return fragment.logical(axes).block;
-        }
-        let children = fragment.children.iter();
-        let inner = children.map(|child| self.tallest(&child.fragment, axes));
-        inner.max().unwrap_or_default()
-    }
-
     /// Lays out children of a box, or its lines, in a strip of a width that is
-    /// cut into columns. The height is that of the box, if it is known.
+    /// cut into columns. `seams` are where it goes on after each box that spans
+    /// all of them.
     pub fn fill_strip(
         &self,
         id: BoxId,
         children: Option<&[BoxId]>,
-        sizes: (Len, Option<Len>),
+        size: Logical<Option<Len>>,
         pages: Option<Pages>,
+        seams: &[Len],
     ) -> Strip {
-        self.fill_strip_with(id, children, sizes, pages, &|_| {}).0
+        self.fill_strip_with(id, children, size, (pages, seams), &|_| {})
+            .0
     }
 
     /// Lays out a strip like `fill_strip` with flows that `begin` got ready, and
-    /// also returns the last of those.
+    /// also returns the last of those. `cuts` are the columns and the seams.
     pub fn fill_strip_with(
         &self,
         id: BoxId,
         children: Option<&[BoxId]>,
-        (width, height): (Len, Option<Len>),
-        pages: Option<Pages>,
+        size: Logical<Option<Len>>,
+        (pages, seams): (Option<Pages>, &[Len]),
         begin: &dyn Fn(&mut Flow),
     ) -> (Strip, Flow) {
-        let axes = self.axes(id);
         let room = Room {
             left: Len::ZERO,
-            width,
-            height,
+            width: size.inline.unwrap_or_default(),
+            height: size.block,
         };
         let mut hints = Vec::new();
         let mut tries = 0;
         let (filling, mut flow) = loop {
             let mut flow = Flow {
                 tops: vec![Some(Len::ZERO)],
+                fresh: Some(Len::ZERO),
                 hints: std::mem::take(&mut hints),
-                pages,
+                pages: pages.clone(),
+                spanners: Some(Vec::new()),
+                seams: seams.into(),
                 ..Flow::default()
             };
             begin(&mut flow);
@@ -506,24 +655,24 @@ impl Engine<'_> {
         };
         flow.end_block(false);
         let floats = flow.clear_line(true, true).unwrap_or_default();
-        let own = children.unwrap_or(&self.tree[id].children);
-        let has_breaks = own.iter().any(|child| {
-            let style = self.style(*child);
-            is_forced(style.word(Property::BREAK_BEFORE))
-                || is_forced(style.word(Property::BREAK_AFTER))
+        let placed = filling.placed.iter();
+        let is_bad = placed.filter_map(|placed| match &placed.what {
+            What::Fragment(fragment, ..) => Some(fragment.is_bad),
+            What::Out(..) => None,
         });
+        let is_bad = flow.is_bad || is_bad.fold(false, |all, own| all | own);
         let mut strip = Strip {
             children: Vec::with_capacity(filling.placed.len()),
             outs: Vec::new(),
             height: flow.next().max(floats).or_zero(),
-            tallest: Len::ZERO,
-            has_breaks,
+            spanners: flow.spanners.take().unwrap_or_default(),
+            breaks: std::mem::take(&mut flow.breaks),
+            is_bad,
         };
         for placed in filling.placed {
             let at = Logical::new(placed.left, placed.start);
             match placed.what {
                 What::Fragment(fragment, has_line, _) => {
-                    strip.tallest = strip.tallest.max(self.tallest(&fragment, axes));
                     strip.children.push((at, fragment, has_line));
                 }
                 What::Out(child, edges) => strip.outs.push((at, child, edges)),
@@ -561,11 +710,14 @@ impl Engine<'_> {
             loop {
                 let mut flow = Flow {
                     cursor: frame.start(),
+                    fresh: Some(frame.start()),
                     tops: vec![Some(Len::ZERO)],
                     hints: std::mem::take(&mut hints),
                     pages: space
                         .pages
+                        .as_ref()
                         .map(|pages| self.pages_until(id, &frame, pages, Len::ZERO, known)),
+                    reserve: known.map_or(frame.end(), |_| Len::ZERO),
                     ..Flow::default()
                 };
                 begin(&mut flow);
@@ -605,7 +757,7 @@ impl Engine<'_> {
         let free = size - content;
         let size = match self.known_block(id, space, &frame) {
             Some(_) if space.fixed.block.is_none() => {
-                self.paged_block(id, &frame, space.pages, Len::ZERO, size)
+                self.paged_block(id, &frame, space.pages.as_ref(), Len::ZERO, size)
             }
             _ => size,
         };
@@ -614,17 +766,7 @@ impl Engine<'_> {
             _ => None,
         });
         let line = line.unwrap_or(end);
-        let shifted = match own.kind {
-            Kind::Cell if own.style.get(Property::ALIGN_CONTENT).is(Word::NORMAL) => {
-                match own.style.get(Property::VERTICAL_ALIGN) {
-                    Value::Word(Word::MIDDLE) => free.half(),
-                    Value::Word(Word::BOTTOM) => free,
-                    Value::Word(Word::TOP) => Len::ZERO,
-                    _ => space.baseline.map_or(Len::ZERO, |wanted| wanted - line),
-                }
-            }
-            _ => self.block_shift(id, free),
-        };
+        let shifted = self.content_shift(id, space, free, line);
         if shifted != Len::ZERO {
             for placed in &mut filling.placed {
                 placed.start += shifted;
@@ -633,6 +775,7 @@ impl Engine<'_> {
         let mut builder = Builder::new(id, axes, frame);
         builder.is_definite = room.height.is_some();
         builder.reach = Some(end + shifted);
+        builder.is_bad = flow.is_bad;
         self.unload(filling, Len::ZERO, Len::ZERO, &mut builder);
         if let Some((left, fragment, _)) = legend {
             let own = fragment.logical(axes).block;
@@ -643,6 +786,22 @@ impl Engine<'_> {
             builder.frame.padding.start -= shift;
         }
         self.finish(builder, Logical::new(inline, size), space)
+    }
+
+    /// Returns how far the content of a box or cell moves down when `free` is left
+    /// below it. `line` is where its first base line is.
+    pub fn content_shift(&self, id: BoxId, space: &Space, free: Len, line: Len) -> Len {
+        let own = &self.tree[id];
+        let is_cell = matches!(own.kind, Kind::Cell);
+        if !is_cell || !own.style.get(Property::ALIGN_CONTENT).is(Word::NORMAL) {
+            return self.block_shift(id, free);
+        }
+        match own.style.get(Property::VERTICAL_ALIGN) {
+            Value::Word(Word::MIDDLE) => free.half(),
+            Value::Word(Word::BOTTOM) => free,
+            Value::Word(Word::TOP) => Len::ZERO,
+            _ => space.baseline.map_or(Len::ZERO, |wanted| wanted - line),
+        }
     }
 
     /// Returns the size across lines of a control that has a number of rows.
@@ -695,7 +854,7 @@ impl Engine<'_> {
 
     /// Lays out the legend of a group. Returns it with its left side and its
     /// margins.
-    fn layout_legend(
+    pub fn layout_legend(
         &self,
         legend: BoxId,
         axes: Axes,
@@ -838,11 +997,21 @@ impl Engine<'_> {
         flow: &mut Flow,
         filling: &mut Filling,
     ) {
+        let axes = self.axes(id);
         let mut open: Option<(Flow, usize, usize)> = None;
         let mut last: Option<(BoxId, usize)> = None;
+        let reserve = std::mem::take(&mut flow.reserve);
+        let is_flow = |child: &BoxId| !self.tree[*child].is(flag::OUT | flag::FLOATS);
+        let final_child = match flow.pages.is_some() && reserve > Len::ZERO {
+            true => children.iter().rposition(is_flow),
+            false => None,
+        };
         for (number, child) in children.iter().enumerate() {
             if flow.is_over() {
                 break;
+            }
+            if final_child == Some(number) {
+                flow.reserve = reserve;
             }
             let middle = filling.placed.len();
             let is_loose = self.tree[*child].is(flag::OUT | flag::FLOATS);
@@ -850,19 +1019,32 @@ impl Engine<'_> {
                 && flow.pages.is_some()
                 && last.is_some_and(|(last, _)| self.is_kept(last, *child));
             if !is_loose && !is_kept {
-                open = flow.pages.map(|_| (flow.clone(), middle, number));
+                open = flow.pages.is_some().then(|| (flow.clone(), middle, number));
             }
+            flow.is_next = last.is_some();
+            flow.is_held = is_kept;
             self.fill_child(id, *child, room, flow, filling);
             if is_kept
                 && let Some((_, from)) = last
-                && Self::is_parted(from, middle, flow, filling)
+                && self.is_parted((from, middle), flow, filling, axes)
                 && let Some((again, from, first)) = open.take()
+                && !self.stop_early(
+                    id,
+                    &children[first..=number],
+                    room,
+                    &again,
+                    (from, middle),
+                    flow,
+                    filling,
+                )
             {
                 let mut retry = again.clone();
                 retry.commit();
                 retry.must_break = true;
                 retry.make_room(Len::ZERO);
-                if retry.cursor > again.next() {
+                if retry.cursor <= again.next() {
+                    flow.is_bad = true;
+                } else {
                     filling.truncate(from);
                     *flow = retry;
                     for child in &children[first..=number] {
@@ -874,6 +1056,7 @@ impl Engine<'_> {
                 last = Some((*child, middle));
             }
         }
+        flow.reserve = reserve;
     }
 
     /// Reports whether two blocks, one after the other, ask to stay together.
@@ -893,18 +1076,83 @@ impl Engine<'_> {
         is_kept
     }
 
+    /// Lays out blocks that ask to stay together again, so that a column or page
+    /// ends at the last place in them where it may. `again` is how things were
+    /// before them, and `from` and `middle` are the numbers of the first and the
+    /// last of them. Returns whether they stay together then.
+    #[allow(clippy::too_many_arguments)]
+    fn stop_early(
+        &self,
+        id: BoxId,
+        blocks: &[BoxId],
+        room: &Room,
+        again: &Flow,
+        (from, middle): (usize, usize),
+        flow: &mut Flow,
+        filling: &mut Filling,
+    ) -> bool {
+        let axes = self.axes(id);
+        let mut best = None;
+        if let Some(pages) = &flow.pages {
+            for placed in &filling.placed[from..middle] {
+                if let What::Fragment(fragment, ..) = &placed.what
+                    && !self.tree[fragment.id].is(flag::FLOATS)
+                {
+                    self.last_break(fragment, placed.start, axes, pages, &mut best);
+                }
+            }
+        }
+        let Some(stop) = best else {
+            return false;
+        };
+        let mut retry = again.clone();
+        if let Some(pages) = &mut retry.pages {
+            pages.stop = Some(pages.at + stop);
+        }
+        let mut made = Filling { placed: Vec::new() };
+        let mut ends = Vec::with_capacity(blocks.len());
+        for child in blocks {
+            ends.push(made.len());
+            self.fill_child(id, *child, room, &mut retry, &mut made);
+        }
+        if let Some(pages) = &mut retry.pages {
+            pages.stop = None;
+        }
+        let last = ends.len() - 1;
+        if self.is_parted((ends[last - 1], ends[last]), &retry, &made, axes) {
+            return false;
+        }
+        filling.truncate(from);
+        filling.placed.append(&mut made.placed);
+        *flow = retry;
+        true
+    }
+
     /// Reports whether a page ends between two blocks. `from` is where the
     /// first is in what was placed, and `middle` where the second is.
-    fn is_parted(from: usize, middle: usize, flow: &Flow, filling: &Filling) -> bool {
-        let Some(pages) = flow.pages else {
+    fn is_parted(
+        &self,
+        (from, middle): (usize, usize),
+        flow: &Flow,
+        filling: &Filling,
+        axes: Axes,
+    ) -> bool {
+        let Some(pages) = &flow.pages else {
             return false;
         };
         let page = |at: Len| pages.top_of(at);
         let start = |placed: &Placed| match &placed.what {
-            What::Fragment(fragment, ..) => Some(placed.start + first_content(fragment)),
+            What::Fragment(fragment, ..) => Some(placed.start + first_content(fragment, axes)),
             What::Out(..) => None,
         };
-        let earlier = filling.placed[from..middle].iter().find_map(start);
+        let end = |placed: &Placed| match &placed.what {
+            What::Fragment(fragment, ..) => {
+                let size = fragment.logical(axes).block;
+                Some(placed.start + (size - Len::STEP).or_zero())
+            }
+            What::Out(..) => None,
+        };
+        let earlier = filling.placed[from..middle].iter().find_map(end);
         let later = filling.placed[middle..].iter().find_map(start);
         earlier
             .zip(later)
@@ -968,7 +1216,7 @@ impl Engine<'_> {
     }
 
     /// Returns the space between a marker and its item.
-    fn marker_gap(&self, id: BoxId, marker: BoxId) -> Len {
+    pub fn marker_gap(&self, id: BoxId, marker: BoxId) -> Len {
         let is_picture = self.shows_picture(marker);
         let kind = self.style(id).get(Property::LIST_STYLE_TYPE);
         let is_symbol = matches!(
@@ -983,6 +1231,29 @@ impl Engine<'_> {
         }
     }
 
+    /// Returns where the next column or page starts if a box with columns that was
+    /// laid out at `start` is cut there where something asks that it is not, and
+    /// there is more room in that one.
+    fn better_place(
+        &self,
+        child: BoxId,
+        start: Len,
+        fragment: &Fragment,
+        flow: &Flow,
+    ) -> Option<Len> {
+        let pages = flow.pages.as_ref()?;
+        if !fragment.is_bad
+            || !self.tree[child].is(flag::COLUMNS)
+            || flow.fresh == Some(start)
+            || flow.is_held
+        {
+            return None;
+        }
+        let left = pages.left(start);
+        let next = start + pages.skip(start, left + Len::STEP, true);
+        (next > start && pages.left(next) > left).then_some(next)
+    }
+
     /// Lays out something in a block.
     pub fn fill_child(
         &self,
@@ -994,6 +1265,9 @@ impl Engine<'_> {
     ) {
         let axes = self.axes(id);
         let own = &self.tree[child];
+        if own.is(flag::SPANS) && flow.part(child) {
+            return;
+        }
         if own.is(flag::OUT) {
             let start = flow.place_now();
             let align = if own.is(flag::WAS_INLINE) {
@@ -1023,12 +1297,17 @@ impl Engine<'_> {
         let style = &own.style;
         let asks = |property: Property| match own.kind {
             Kind::Flex | Kind::Grid | Kind::Table => self.is_edge_forced(child, property),
+            Kind::Block if own.is(flag::CONTEXT) => self.is_edge_forced(child, property),
             _ => is_forced(style.word(property)),
         };
-        if flow.pages.is_some() && asks(Property::BREAK_BEFORE) {
-            flow.commit();
-            flow.must_break = true;
-            flow.make_room(Len::ZERO);
+        let is_next = std::mem::take(&mut flow.is_next);
+        if flow.pages.is_some() {
+            if std::mem::take(&mut flow.is_parting) {
+                flow.part_page(true);
+            } else if asks(Property::BREAK_BEFORE) {
+                flow.part_page(is_next);
+            }
+            flow.heed_stop(margins.start);
         }
         let clear = style.word(Property::CLEAR);
         if clear != Word::NONE {
@@ -1051,7 +1330,7 @@ impl Engine<'_> {
         } else {
             let is_whole = flow.pages.is_some() && self.is_unbroken(child, axes);
             let count = filling.placed.len();
-            let mut before = flow.pages.map(|pages| (pages, flow.clone()));
+            let mut before = flow.pages.clone().map(|pages| (pages, flow.clone()));
             flow.add_margin(margins.start);
             self.fill_block(id, child, &space, room, flow, filling);
             for _ in 0..TRIES {
@@ -1063,10 +1342,12 @@ impl Engine<'_> {
                     break;
                 };
                 let height = fragment.logical(axes).block;
+                let whole = height + flow.reserve;
+                let whole = if whole <= pages.room() { whole } else { height };
                 let is_cut = is_whole
-                    && pages.skip(placed.start, height, false) > Len::ZERO
+                    && pages.skip(placed.start, whole, false) > Len::ZERO
                     && (height <= pages.room() || self.is_monolithic(child, axes));
-                let late = self.lateness(*pages, placed.start, fragment, axes);
+                let late = self.lateness(pages, placed.start, fragment, axes);
                 if !is_cut && late == Len::ZERO {
                     break;
                 }
@@ -1077,7 +1358,7 @@ impl Engine<'_> {
                 again.commit();
                 again.cursor = again.cursor.max(start);
                 if late == Len::ZERO {
-                    again.make_room(height);
+                    again.make_last_room(height);
                 }
                 *flow = again;
                 self.fill_block(id, child, &space, room, flow, filling);
@@ -1088,11 +1369,7 @@ impl Engine<'_> {
             flow.add_margin(margins.end);
         }
         flow.depart(false, was_hiding);
-        if flow.pages.is_some() && asks(Property::BREAK_AFTER) {
-            flow.commit();
-            flow.must_break = true;
-            flow.make_room(Len::ZERO);
-        }
+        flow.is_parting |= flow.pages.is_some() && asks(Property::BREAK_AFTER);
     }
 
     /// Adds to `strut` the margins that collapse with the one at the start of
@@ -1274,25 +1551,38 @@ impl Engine<'_> {
             Some(_) => self.plain_margins(child, self.axes(id), space.base).end,
             None => Len::ZERO,
         };
+        let outer = flow.pages.clone();
+        let spanners = match self.tree[child].is(flag::HOLDS_FIXED) {
+            true => flow.spanners.take(),
+            false => None,
+        };
+        let is_solid = outer.is_some() && self.is_monolithic(child, axes);
         let open = Open {
             id: child,
-            space: *space,
+            space: space.clone(),
             frame,
             inline,
             margin,
+            parts: flow.spanners.as_ref().map_or(0, Vec::len),
+            is_solid,
         };
-        flow.open_block(open);
+        flow.open_block(&open);
         flow.tops.push(None);
         if frame.start() > Len::ZERO {
             flow.commit();
             flow.cursor += frame.start();
         }
-        let outer = flow.pages;
         let known = self.known_block(child, space, &frame);
         let top = flow.next() - frame.start();
-        flow.pages = outer.map(|pages| self.pages_until(child, &frame, pages, top, known));
+        flow.pages = outer
+            .as_ref()
+            .filter(|_| !is_solid)
+            .map(|pages| self.pages_until(child, &frame, pages, top, known));
         let mut inner = Filling { placed: Vec::new() };
+        let reserve = flow.reserve;
+        flow.reserve = known.map_or(reserve + frame.end(), |_| Len::ZERO);
         self.fill(child, &room, flow, &mut inner);
+        flow.reserve = reserve;
         let own = &self.tree[child];
         if (own.is(flag::LINES) || own.children.is_empty())
             && inner
@@ -1307,10 +1597,13 @@ impl Engine<'_> {
         flow.pages = outer;
         flow.end_block(was_hiding);
         let (block, start) = self.close_block(&open, flow);
+        if spanners.is_some() {
+            flow.spanners = spanners;
+        }
         let mut builder = Builder::new(child, axes, frame);
         builder.is_definite = height.is_some();
         self.unload(inner, left, start, &mut builder);
-        let mut space = *space;
+        let mut space = space.clone();
         space.pages = flow.pages_at(start);
         let fragment = self.finish(builder, Logical::new(inline, block), &space);
         filling.add_shown(left, start, Rc::new(fragment), was_hiding);
@@ -1320,6 +1613,7 @@ impl Engine<'_> {
     /// where it starts.
     pub fn close_block(&self, open: &Open, flow: &mut Flow) -> (Len, Len) {
         let (child, space, frame, inline) = (open.id, &open.space, open.frame, open.inline);
+        let (parts, is_solid) = (open.parts, open.is_solid);
         let is_known = self.known_block(child, space, &frame);
         let top = *flow.tops.last().expect("it was opened");
         let mut block;
@@ -1335,20 +1629,31 @@ impl Engine<'_> {
                 let content = end - top + frame.end();
                 block = self.block_size(child, space, &frame, inline, content);
                 if is_known.is_some() {
-                    block = self.paged_block(child, &frame, flow.pages, top, block);
+                    block = self.paged_block(child, &frame, flow.pages.as_ref(), top, block);
+                    block = flow.parted(top, block, parts);
                 }
                 if !keeps_margins || has_ratio || block != content {
                     flow.strut = Strut::default();
                     flow.commits += 1;
                 }
-                flow.cursor = top + block;
+                if flow.pages.is_some() && is_solid {
+                    flow.cursor = top;
+                    flow.pass(block);
+                } else {
+                    flow.cursor = (top + block).max(flow.last_seam());
+                }
             }
             None => {
                 block = self.block_size(child, space, &frame, inline, frame.block());
                 if block > Len::ZERO {
                     flow.commit();
-                    block = self.paged_block(child, &frame, flow.pages, flow.cursor, block);
-                    flow.cursor += block;
+                    let pages = flow.pages.as_ref();
+                    block = self.paged_block(child, &frame, pages, flow.cursor, block);
+                    if is_solid {
+                        flow.pass(block);
+                    } else {
+                        flow.cursor += block;
+                    }
                 }
             }
         }
@@ -1388,7 +1693,7 @@ impl Engine<'_> {
         loop {
             let (from, to) = flow.room(start, start + height, left, right);
             let is_narrow = from > left || to < right;
-            let mut own_space = *space;
+            let mut own_space = space.clone();
             if is_narrow && space.fixed.inline.is_none() && self.axes(child).is_parallel(axes) {
                 let from = from.max(left + margins.left);
                 let to = to.min(right - margins.right);
@@ -1430,7 +1735,7 @@ impl Engine<'_> {
                     continue;
                 }
             }
-            let late = flow.pages.map_or(Len::ZERO, |pages| {
+            let late = flow.pages.as_ref().map_or(Len::ZERO, |pages| {
                 self.lateness(pages, start, &fragment, axes)
             });
             if late > Len::ZERO && tries < TRIES {
@@ -1438,17 +1743,28 @@ impl Engine<'_> {
                 tries += 1;
                 continue;
             }
+            let next = self.better_place(child, start, &fragment, flow);
+            if let Some(next) = next.filter(|_| tries < TRIES) {
+                (start, height) = (next, Len::ZERO);
+                tries += TRIES;
+                continue;
+            }
             if is_whole
-                && let Some(pages) = flow.pages
+                && let Some(pages) = &flow.pages
                 && !matches!(own.kind, Kind::Table)
                 && (size.block <= pages.room() || self.is_monolithic(child, axes))
             {
                 flow.cursor = start;
-                flow.make_room(size.block);
+                flow.make_last_room(size.block);
                 start = flow.cursor;
             }
             let left = self.left_in(id, child, size.inline, bounds.0, bounds.1, room.width);
-            flow.cursor = start + size.block;
+            flow.cursor = start;
+            if self.is_monolithic(child, axes) {
+                flow.pass(size.block);
+            } else {
+                flow.cursor += size.block;
+            }
             filling.add_shown(left, start, fragment, flow.conceals_apart());
             return;
         }
@@ -1465,10 +1781,7 @@ impl Engine<'_> {
         filling: &mut Filling,
     ) {
         let content = Logical::new(Some(room.width), room.height);
-        let (fragment, margins) = self.float_fragment(child, axes, content);
-        let size = fragment.logical(axes);
-        let width = size.inline + margins.inline();
-        let height = size.block + margins.block();
+        let (mut fragment, margins) = self.float_fragment(child, axes, content);
         let own = &self.tree[child];
         let mut start = start;
         let clear = own.style.word(Property::CLEAR);
@@ -1481,7 +1794,88 @@ impl Engine<'_> {
             start = start.max(last.start);
         }
         let goes_left = is_left(own.style.word(Property::FLOAT), axes);
+        let mut tries = 0;
+        let at = loop {
+            let size = fragment.logical(axes);
+            let place = self.float_place(goes_left, (start, size), &margins, room, flow);
+            start = place.1;
+            let Some(pages) = flow.pages.as_ref().filter(|_| tries < TRIES) else {
+                break place.0;
+            };
+            let top = (start + margins.start).max(-pages.at);
+            let pages = pages.from(top);
+            let down = self.float_break(child, axes, content, &pages, &mut fragment);
+            if down == Len::ZERO {
+                break place.0;
+            }
+            start = top + down - margins.start;
+            fragment = self.float_fragment(child, axes, content).0;
+            tries += 1;
+        };
+        let size = fragment.logical(axes);
+        let width = size.inline + margins.inline();
+        let height = size.block + margins.block();
+        if flow.tops.last().is_some_and(Option::is_none) {
+            flow.adjoining[usize::from(!goes_left)] = true;
+        }
+        let area = self
+            .float_area(child, &fragment, axes, room.width)
+            .map(Rc::new);
+        flow.floats.push(Floating {
+            left: at,
+            right: at + width.or_zero(),
+            start,
+            end: start + height.or_zero(),
+            is_left: goes_left,
+            area,
+        });
+        let at = Logical::new(at + margins.left, start + margins.start);
+        filling.add_float(at, fragment, flow.is_hiding());
+    }
+
+    /// Lays out a box that floats again where it is cut by the ends of columns or
+    /// pages, which `pages` has from its start on. Returns how much further down it
+    /// has to start instead, if nothing of it fits there.
+    fn float_break(
+        &self,
+        child: BoxId,
+        axes: Axes,
+        content: Logical<Option<Len>>,
+        pages: &Pages,
+        fragment: &mut Rc<Fragment>,
+    ) -> Len {
+        let size = fragment.logical(axes).block;
+        let base = content.inline;
+        let block = size + self.plain_margins(child, axes, base).end.or_zero();
+        if block <= pages.left(Len::ZERO) && pages.depth(Len::ZERO) >= pages.before {
+            return Len::ZERO;
+        }
+        let is_solid = self.is_monolithic(child, axes);
+        if is_solid || self.avoids_break(child) && block <= pages.room() {
+            return pages.skip(Len::ZERO, block, false);
+        }
+        let mut space = self.space_in(child, axes, content);
+        space.is_tight = true;
+        space.pages = Some(pages.clone());
+        *fragment = self.layout(child, &space);
+        self.lateness(pages, Len::ZERO, fragment, axes)
+    }
+
+    /// Finds where a box that floats has room, from a place on. Returns its left
+    /// side and where it starts, both with its margins. Its size
+    /// comes with the place.
+    fn float_place(
+        &self,
+        goes_left: bool,
+        (start, size): (Len, Logical),
+        margins: &crate::geometry::Edges,
+        room: &Room,
+        flow: &Flow,
+    ) -> (Len, Len) {
+        let width = size.inline + margins.inline();
+        let height = size.block + margins.block();
         let (left, right) = (room.left, room.left + room.width);
+        let mut start = start;
         let at = loop {
             let (from, to) = flow.room(start, start + height, left, right);
             let is_free = from == left && to == right && {
@@ -1501,27 +1895,7 @@ impl Engine<'_> {
                 None => break if goes_left { left } else { right - width },
             }
         };
-        if let Some(pages) = flow.pages
-            && height <= pages.room()
-        {
-            start += pages.skip(start, height, false);
-        }
-        if flow.tops.last().is_some_and(Option::is_none) {
-            flow.adjoining[usize::from(!goes_left)] = true;
-        }
-        let area = self
-            .float_area(child, &fragment, axes, room.width)
-            .map(Rc::new);
-        flow.floats.push(Floating {
-            left: at,
-            right: at + width.or_zero(),
-            start,
-            end: start + height.or_zero(),
-            is_left: goes_left,
-            area,
-        });
-        let at = Logical::new(at + margins.left, start + margins.start);
-        filling.add_float(at, fragment, flow.is_hiding());
+        (at, start)
     }
 
     /// Lays out a box that floats and returns it with its margins.
@@ -1576,13 +1950,21 @@ impl Engine<'_> {
                 area.unwrap_or_else(|| fragment.padding_box())
             } else if has_lines && self.tree[holder].is_inline_box() {
                 let mut found = None;
-                find_inline(fragment, holder, Offset::default(), false, &mut found);
-                if found.is_none() {
+                let holds = |own: &Fragment| self.is_block_in(own, holder);
+                let mut find = |finds_hidden: bool| {
+                    let at = Offset::default();
+                    find_inline(fragment, (holder, &holds), at, finds_hidden, &mut found);
+                    found.is_none()
+                };
+                if find(false) {
                     is_hidden = true;
-                    find_inline(fragment, holder, Offset::default(), true, &mut found);
+                    find(true);
                 }
                 match found {
-                    Some(area) => area,
+                    Some((first, all)) => {
+                        let flow = self.style(holder).flow();
+                        between_parts(first, all, [flow.side(2), flow.side(0)])
+                    }
                     None => {
                         kept.push(out);
                         continue;
@@ -1595,7 +1977,8 @@ impl Engine<'_> {
             let mut child = if crate::anchor::is_used(self.style(out.id)) {
                 self.place_anchored(&out, area, fragment, holder)
             } else {
-                let pages = space.pages.map(|pages| (pages, fragment.size));
+                let pages = space.pages.as_ref();
+                let pages = pages.map(|pages| (pages, fragment.size));
                 self.place_out(&out, area, fragment.axes, holder, None, pages)
             };
             child.is_hidden = is_hidden;
@@ -1607,6 +1990,26 @@ impl Engine<'_> {
             fragment.children.push(child);
         }
         fragment.outs = kept;
+    }
+
+    /// Reports whether a fragment is one of a block that parts an element in
+    /// lines in two.
+    fn is_block_in(&self, fragment: &Fragment, element: BoxId) -> bool {
+        let own = &self.tree[fragment.id];
+        if !matches!(fragment.shape, crate::fragment::Shape::Block)
+            || own.is_inline_level()
+            || !own.is_in_flow()
+        {
+            return false;
+        }
+        let mut holder = own.parent;
+        while self.tree[holder].is_inline_box() {
+            if holder == element {
+                return true;
+            }
+            holder = self.tree[holder].parent;
+        }
+        false
     }
 
     /// Places a box by means of its anchor: where its own values put it, or
@@ -1728,7 +2131,7 @@ impl Engine<'_> {
         around: Axes,
         holder: BoxId,
         anchored: Option<&Resolved>,
-        pages: Option<(Pages, Size)>,
+        pages: Option<(&Pages, Size)>,
     ) -> Child {
         let id = out.id;
         let axes = self.axes(id);
@@ -2022,29 +2425,52 @@ fn physical_edges(edges: Logical<Edge>, axes: Axes) -> Logical<Edge> {
     }
 }
 
-/// Finds the rectangle around the parts of an element in lines, inside its
-/// borders.
+/// Returns the rectangle from where the first part of an element in lines starts
+/// to the end of `all` of them. `starts` are the sides, clockwise from the top,
+/// that lines and that blocks start at.
+fn between_parts(first: Bounds, all: Bounds, starts: [usize; 2]) -> Bounds {
+    let (left, right) = if starts.contains(&1) {
+        (all.at.x, first.right())
+    } else {
+        (first.at.x, all.right())
+    };
+    let (top, bottom) = if starts.contains(&2) {
+        (all.at.y, first.bottom())
+    } else {
+        (first.at.y, all.bottom())
+    };
+    let size = Size::new((right - left).or_zero(), (bottom - top).or_zero());
+    Bounds::new(Offset::new(left, top), size)
+}
+
+/// Finds the first part of an element in lines and the rectangle around all of
+/// them, inside its borders. Blocks that the function beside the element finds
+/// to part it only count across lines.
 fn find_inline(
     fragment: &Fragment,
-    wanted: BoxId,
+    (wanted, holds): (BoxId, &dyn Fn(&Fragment) -> bool),
     at: Offset,
     finds_hidden: bool,
-    found: &mut Option<Bounds>,
+    found: &mut Option<(Bounds, Bounds)>,
 ) {
     for child in &fragment.children {
         if child.is_hidden && !finds_hidden {
             continue;
         }
         let place = at + child.place();
-        if child.fragment.id == wanted
-            && matches!(child.fragment.shape, crate::fragment::Shape::Inline(..))
-        {
-            let own = child.fragment.padding_box().moved(place);
-            *found = Some(found.map_or(own, |known| known.joined(&own)));
+        let is_part = child.fragment.id == wanted
+            && matches!(child.fragment.shape, crate::fragment::Shape::Inline(..));
+        if is_part || holds(&child.fragment) {
+            let mut own = child.fragment.padding_box().moved(place);
+            if !is_part {
+                own = Bounds::new(place, fragment.axes.across(child.fragment.size));
+            }
+            let known = found.unwrap_or((own, own));
+            *found = Some((known.0, known.1.joined(&own)));
             continue;
         }
         if !matches!(child.fragment.shape, crate::fragment::Shape::Text(_)) {
-            find_inline(&child.fragment, wanted, place, finds_hidden, found);
+            find_inline(&child.fragment, (wanted, holds), place, finds_hidden, found);
         }
     }
 }

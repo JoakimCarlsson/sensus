@@ -1366,14 +1366,18 @@ impl Web {
                 .items()
                 .first()
                 .is_some_and(|item| item.is(css::Word::SUBGRID));
+            let around = view.spot(number).parent;
+            let around_axes = view.spot(around).fragment.axes;
+            let is_parallel = around_axes.is_vertical == fragment.axes.is_vertical;
+            let is_lent = used_tracks(&view, around, is_down == is_parallel).is_some();
             let is_in_grid = matches!(
-                view.spot(view.spot(number).parent)
-                    .fragment
-                    .extra
-                    .as_deref(),
+                view.spot(around).fragment.extra.as_deref(),
                 Some(layout::Extra::Grid(..))
             );
             let rules = used_tracks(&view, number, is_down);
+            if is_subgrid && is_in_grid && !is_lent {
+                return Some(Word::NONE.into());
+            }
             if is_subgrid && is_in_grid {
                 let count = rules.map_or(0, |rules| match is_down {
                     true => rules.down.len(),

@@ -166,6 +166,19 @@ pub enum Edge {
     End,
 }
 
+/// What a piece of a box that was cut knows about the whole box.
+#[derive(Clone, Copy, Debug)]
+pub struct Part {
+    /// Where the piece starts in the whole box.
+    pub at: Offset,
+    /// The size of the whole with borders.
+    pub size: Size,
+    /// The widths of all its borders.
+    pub border: Sides,
+    /// All its paddings.
+    pub padding: Sides,
+}
+
 /// A box, or a part of one, that has its size.
 #[derive(Clone, Debug)]
 pub struct Fragment {
@@ -193,11 +206,19 @@ pub struct Fragment {
     pub spill: Bounds,
     /// More about it.
     pub extra: Option<Box<Extra>>,
+    /// The whole box, if this is only a piece of it whose decorations go on in
+    /// others.
+    pub part: Option<Box<Part>>,
+    /// Whether a column or page ends in it where something asks that none does.
+    pub is_bad: bool,
     /// How its lines run.
     pub axes: Axes,
     /// Whether neither it nor anything in it is seen or hit, as
     /// `position-visibility` asks for.
     pub is_hidden: bool,
+    /// Whether something in it is turned, moved or made larger by a transform, so
+    /// that it was elsewhere when it was laid out.
+    pub is_turned: bool,
 }
 
 impl Fragment {
@@ -216,8 +237,11 @@ impl Fragment {
             outs: Vec::new(),
             spill: Bounds::new(Offset::default(), size),
             extra: None,
+            part: None,
+            is_bad: false,
             axes,
             is_hidden: false,
+            is_turned: false,
         }
     }
 

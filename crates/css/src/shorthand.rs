@@ -470,6 +470,13 @@ fn own(property: Property, reader: &mut Reader, out: &mut Pairs) -> Option<()> {
             for (part, value) in longhands.iter().zip(found) {
                 out.push((*part, value.unwrap_or_else(|| part.initial())));
             }
+            let height = if slash(reader) {
+                reader.longhand(longhands[2])?
+            } else {
+                longhands[2].initial()
+            };
+            out.push((longhands[2], height));
+            out.push((longhands[3], longhands[3].initial()));
             Some(())
         }
         Property::MARKER => {
@@ -1703,7 +1710,13 @@ fn contract_own(property: Property, longhands: &[Property], values: Vec<Value>) 
         } else {
             format!("{} / {}", values[0], values[1])
         }),
-        Property::COLUMNS => Some(some(longhands, &values)),
+        Property::COLUMNS => {
+            let size = some(&longhands[..2], &values[..2]);
+            is_initial(3).then(|| match is_initial(2) {
+                true => size,
+                false => format!("{size} / {}", values[2]),
+            })
+        }
         Property::MARKER => {
             let is_same = values.iter().all(|value| *value == values[0]);
             is_same.then(|| values[0].to_string())
