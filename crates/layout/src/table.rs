@@ -977,6 +977,11 @@ impl Engine<'_> {
                 section.add_with_baseline(at, Rc::new(fragment));
                 high = at.block + height;
             }
+            for child in &self.tree[*part].children {
+                if self.tree[*child].is(flag::OUT) {
+                    section.add_out(*child, Logical::default(), Logical::default());
+                }
+            }
             let line = section.baseline.is_some();
             let space = inside(first, range.start);
             let fragment = Rc::new(self.finish(section, Logical::new(across, high), &space));
