@@ -1980,21 +1980,22 @@ impl Engine<'_> {
                     .or_else(|| self.areas.borrow().get(&out.id.0).copied());
                 area.unwrap_or_else(|| fragment.padding_box())
             } else if has_lines && self.tree[holder].is_inline_box() {
-                let mut found = None;
+                let mut found = InlineParts::default();
                 let holds = |own: &Fragment| self.is_block_in(own, holder);
                 let mut find = |finds_hidden: bool| {
                     let at = Offset::default();
                     find_inline(fragment, (holder, &holds), at, finds_hidden, &mut found);
-                    found.is_none()
+                    found.all.is_none()
                 };
                 if find(false) {
                     is_hidden = true;
                     find(true);
                 }
-                match found {
-                    Some((first, all)) => {
+                match found.ends() {
+                    Some(ends) => {
                         let flow = self.style(holder).flow();
-                        between_parts(first, all, [flow.side(2), flow.side(0)])
+                        let is_vertical = self.axes(holder).is_vertical;
+                        between_parts(ends, [flow.side(2), flow.side(0)], is_vertical)
                     }
                     None => {
                         kept.push(out);
@@ -2530,33 +2531,85 @@ fn physical_edges(edges: Logical<Edge>, axes: Axes) -> Logical<Edge> {
     }
 }
 
-/// Returns the rectangle from where the first part of an element in lines starts
-/// to the end of `all` of them. `starts` are the sides, clockwise from the top,
-/// that lines and that blocks start at.
-fn between_parts(first: Bounds, all: Bounds, starts: [usize; 2]) -> Bounds {
+/// The parts found of an element in lines, and of blocks that part it.
+#[derive(Default)]
+struct InlineParts {
+    /// How many lines and parting blocks came before the one looked at.
+    line: usize,
+    /// The rectangle around the parts in the first line with any, by its
+    /// number.
+    first: Option<(usize, Bounds)>,
+    /// The same for the last line with any.
+    last: Option<(usize, Bounds)>,
+    /// The rectangle around all of them and the parting blocks.
+    all: Option<Bounds>,
+}
+
+impl InlineParts {
+    /// Adds the rectangle of a part of the element, or of a block that parts
+    /// it.
+    fn add(&mut self, own: Bounds, is_part: bool) {
+        self.all = Some(self.all.map_or(own, |all| all.joined(&own)));
+        if !is_part {
+            self.line += 1;
+            return;
+        }
+        let line = self.line;
+        let joined = |known: Option<(usize, Bounds)>| match known {
+            Some((number, all)) if number == line => (number, all.joined(&own)),
+            _ => (line, own),
+        };
+        if self.first.is_none_or(|(number, _)| number == line) {
+            self.first = Some(joined(self.first));
+        }
+        let is_empty = own.size.width == Len::ZERO || own.size.height == Len::ZERO;
+        if !is_empty || self.last.is_none_or(|(number, _)| number == line) {
+            self.last = Some(joined(self.last));
+        }
+    }
+
+    /// Returns the rectangles of the first and last lines and the one around
+    /// all, if anything was found. Where only blocks were, they stand for the
+    /// lines.
+    fn ends(&self) -> Option<[Bounds; 3]> {
+        let all = self.all?;
+        let first = self.first.map_or(all, |(_, own)| own);
+        let last = self.last.map_or(all, |(_, own)| own);
+        Some([first, last, all])
+    }
+}
+
+/// Returns the rectangle from where the parts of an element in the first line
+/// start to where those in the last one end, and as far across lines as all of
+/// them go. `starts` are the sides, clockwise from the top, that lines and
+/// that blocks start at.
+fn between_parts([first, last, all]: [Bounds; 3], starts: [usize; 2], is_vertical: bool) -> Bounds {
+    let [across, down] = match is_vertical {
+        true => [all, last],
+        false => [last, all],
+    };
     let (left, right) = if starts.contains(&1) {
-        (all.at.x, first.right())
+        (across.at.x, first.right())
     } else {
-        (first.at.x, all.right())
+        (first.at.x, across.right())
     };
     let (top, bottom) = if starts.contains(&2) {
-        (all.at.y, first.bottom())
+        (down.at.y, first.bottom())
     } else {
-        (first.at.y, all.bottom())
+        (first.at.y, down.bottom())
     };
     let size = Size::new((right - left).or_zero(), (bottom - top).or_zero());
     Bounds::new(Offset::new(left, top), size)
 }
 
-/// Finds the first part of an element in lines and the rectangle around all of
-/// them, inside its borders. Blocks that the function beside the element finds
-/// to part it only count across lines.
+/// Finds the parts of an element in lines, inside their borders. Blocks that
+/// the function beside the element finds to part it only count across lines.
 fn find_inline(
     fragment: &Fragment,
     (wanted, holds): (BoxId, &dyn Fn(&Fragment) -> bool),
     at: Offset,
     finds_hidden: bool,
-    found: &mut Option<(Bounds, Bounds)>,
+    found: &mut InlineParts,
 ) {
     for child in &fragment.children {
         if child.is_hidden && !finds_hidden {
@@ -2570,9 +2623,11 @@ fn find_inline(
             if !is_part {
                 own = Bounds::new(place, fragment.axes.across(child.fragment.size));
             }
-            let known = found.unwrap_or((own, own));
-            *found = Some((known.0, known.1.joined(&own)));
+            found.add(own, is_part);
             continue;
+        }
+        if matches!(child.fragment.shape, crate::fragment::Shape::Line(_)) {
+            found.line += 1;
         }
         if !matches!(child.fragment.shape, crate::fragment::Shape::Text(_)) {
             find_inline(&child.fragment, (wanted, holds), place, finds_hidden, found);
