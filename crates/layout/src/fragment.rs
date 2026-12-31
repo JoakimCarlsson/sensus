@@ -21,6 +21,9 @@ pub struct TextPart {
     pub end: u32,
     /// How much wider each space between words is made.
     pub stretch: f32,
+    /// How much of its start and of its end is spaces at an end of the line,
+    /// which decorations may leave out.
+    pub spacers: (f32, f32),
     /// How far up from the bottom, or right from the left, its base line is.
     pub baseline: Len,
     /// Whether a mark for a word that goes on is shown after it.

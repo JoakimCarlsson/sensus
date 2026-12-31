@@ -338,7 +338,14 @@ impl Transform {
             Word::UPPERCASE => match c {
                 'i' if self.is_in(&["tr", "az"]) => out.push('İ'),
                 '\u{307}' if self.is_in(&["lt"]) && matches!(before, Some('i' | 'j' | 'į')) => {}
-                _ if self.is_in(&["el"]) => greek_capital(c, before, out),
+                _ if self.is_in(&["el"]) => {
+                    let is_word = |c: Option<char>| c.is_some_and(char::is_alphabetic);
+                    if matches!(c, 'ή' | 'Ή') && !is_word(before) && !is_word(after) {
+                        out.push('Ή');
+                    } else {
+                        greek_capital(c, before, out);
+                    }
+                }
                 _ => out.extend(c.to_uppercase()),
             },
             Word::LOWERCASE => match c {
@@ -991,8 +998,180 @@ impl Engine<'_> {
                 Rc::new(Run::new(shaped, &set.first()))
             };
             made.items[at].kind = ItemKind::Text(run);
+            self.space_between(&mut made, at);
         }
+        self.kern_across(&mut made);
         made
+    }
+
+    /// Moves letters of neighbouring texts as close as the font wants them.
+    /// Texts of different elements are shaped one by one, so the kerning
+    /// between the last letter of one and the first of the next is added here,
+    /// unless an element with margins, borders or padding starts or ends
+    /// between them.
+    fn kern_across(&self, made: &mut Paragraph) {
+        let mut before: Option<usize> = None;
+        for at in 0..made.items.len() {
+            let item = &made.items[at];
+            match item.kind {
+                ItemKind::Text(_) => {
+                    if let Some(first) = before.replace(at) {
+                        self.kern_pair(made, first, at);
+                    }
+                }
+                ItemKind::Open | ItemKind::Close => {
+                    let style = self.style(item.id);
+                    let has_margin = [Property::MARGIN_LEFT, Property::MARGIN_RIGHT]
+                        .iter()
+                        .any(|side| style.px(*side) != 0.0);
+                    if has_margin || self.frame(item.id, None).inline() != Len::ZERO {
+                        before = None;
+                    }
+                }
+                _ => before = None,
+            }
+        }
+    }
+
+    /// Adds the kerning between the texts of two items to the last glyph of the
+    /// first one, if they touch, run to the right and have the same font.
+    fn kern_pair(&self, made: &mut Paragraph, first: usize, second: usize) {
+        let (one, two) = (&made.items[first], &made.items[second]);
+        let (ItemKind::Text(run), ItemKind::Text(next)) = (&one.kind, &two.kind) else {
+            return;
+        };
+        let (Some(last), Some(head)) = (run.shaped.pieces.last(), next.shaped.pieces.first())
+        else {
+            return;
+        };
+        let is_same_font = Rc::ptr_eq(&last.used, &head.used) && last.size == head.size;
+        if one.end != two.start || one.level % 2 != 0 || two.level % 2 != 0 || !is_same_font {
+            return;
+        }
+        let style = self.style(one.id);
+        let set = self.book.set(style);
+        let spacing = spacing_of(style, &set);
+        let is_across = direction_of(style, self.axes(one.id), one.level) == Direction::Right;
+        if !is_across || spacing.letter != 0.0 {
+            return;
+        }
+        let tail = made.text[one.start as usize..one.end as usize]
+            .chars()
+            .next_back();
+        let lead = made.text[two.start as usize..two.end as usize]
+            .chars()
+            .next();
+        let (Some(tail), Some(lead)) = (tail, lead) else {
+            return;
+        };
+        if lead.is_whitespace() {
+            return;
+        }
+        let shape = |text: &str| set.shape(text, "", Direction::Right, Spacing::default());
+        let pair = shape(&String::from_iter([tail, lead]));
+        if pair
+            .pieces
+            .iter()
+            .map(|piece| piece.glyphs.len())
+            .sum::<usize>()
+            != 2
+        {
+            return;
+        }
+        let kern = pair.width - shape(&tail.to_string()).width - shape(&lead.to_string()).width;
+        if kern == 0.0 {
+            return;
+        }
+        let mut shaped = run.shaped.clone();
+        shaped.width += kern;
+        if let Some(piece) = shaped.pieces.last_mut() {
+            piece.width += kern;
+            if let Some(glyph) = piece.glyphs.last_mut() {
+                glyph.advance += kern;
+            }
+        }
+        made.items[first].kind = ItemKind::Text(Rc::new(Run::new(shaped, &set.first())));
+    }
+
+    /// Returns the space that is taken off the last letter of a line: that
+    /// after each letter, except in the base and note of ruby, which are no
+    /// lines of their own.
+    fn trailing_spacing(&self, id: BoxId) -> Len {
+        let mut block = id;
+        while !matches!(self.tree[block].kind, Kind::Block) && self.tree[block].parent != block {
+            block = self.tree[block].parent;
+        }
+        let parent = self.tree[block].parent;
+        let is_note = [block, parent]
+            .iter()
+            .any(|own| self.tree[*own].is(flag::RUBY_COLUMN));
+        if is_note {
+            Len::ZERO
+        } else {
+            self.letter_spacing(id)
+        }
+    }
+
+    /// Returns the space after each letter of the text of a box.
+    fn letter_spacing(&self, id: BoxId) -> Len {
+        let style = self.style(id);
+        let set = self.book.set(style);
+        Len::px(spacing_of(style, &set).letter.into())
+    }
+
+    /// Sets the space after the last letter of a text that another one
+    /// follows to that of the innermost box that holds both.
+    fn space_between(&self, made: &mut Paragraph, at: usize) {
+        let item = &made.items[at];
+        let next = made.items[at + 1..].iter().find(|next| {
+            !matches!(
+                next.kind,
+                ItemKind::Open | ItemKind::Close | ItemKind::Out | ItemKind::Float
+            )
+        });
+        let Some(next) = next else {
+            return;
+        };
+        if !matches!(next.kind, ItemKind::Text(_)) || item.level % 2 == 1 || next.level % 2 == 1 {
+            return;
+        }
+        let holds = |outer: BoxId, mut inner: BoxId| {
+            while inner != outer && self.tree[inner].parent != inner {
+                let parent = self.tree[inner].parent;
+                if matches!(self.tree[inner].kind, Kind::Block) {
+                    return false;
+                }
+                inner = parent;
+            }
+            inner == outer
+        };
+        let mut common = self.tree[item.id].parent;
+        while !holds(common, next.id) && self.tree[common].parent != common {
+            common = self.tree[common].parent;
+        }
+        let between = self.letter_spacing(common) - self.letter_spacing(item.id);
+        if between == Len::ZERO {
+            return;
+        }
+        if let ItemKind::Text(run) = &made.items[at].kind {
+            let mut shaped = run.shaped.clone();
+            let glyphs = shaped
+                .pieces
+                .iter()
+                .enumerate()
+                .flat_map(|(number, piece)| {
+                    let each = piece.glyphs.iter().enumerate();
+                    each.map(move |(at, glyph)| (glyph.cluster, number, at))
+                });
+            if let Some((_, number, glyph)) = glyphs.max() {
+                let piece = &mut shaped.pieces[number];
+                piece.glyphs[glyph].advance += between.to_f32();
+                piece.width += between.to_f32();
+                shaped.width += between.to_f32();
+            }
+            let first = self.book.set(self.style(item.id)).first().clone();
+            made.items[at].kind = ItemKind::Text(Rc::new(Run::new(shaped, &first)));
+        }
     }
 
     /// Returns the lines of a block with the styles of its first line, if that
@@ -1094,6 +1273,12 @@ impl Engine<'_> {
                         }
                     }
                 }
+                ItemKind::Tab => {
+                    let collapse = style.word(Property::WHITE_SPACE_COLLAPSE);
+                    if collapse == Word::BREAK_SPACES && spaces_of(style).wraps {
+                        breaks[end] = true;
+                    }
+                }
                 ItemKind::Atom => {
                     breaks[start] = !made.text[..start].ends_with(is_glue);
                     breaks[end] = !made.text[end..].starts_with(is_glue);
@@ -1188,16 +1373,22 @@ impl Engine<'_> {
                         let part = &text[from as usize..to as usize];
                         let trimmed = if spaces.collapses {
                             part.trim_end_matches(is_hanging_space).len()
-                        } else if !spaces.wraps {
+                        } else if !spaces.wraps
+                            || own.word(Property::WHITE_SPACE_COLLAPSE) == Word::BREAK_SPACES
+                        {
                             part.len()
-                        } else if style.word(Property::WHITE_SPACE_COLLAPSE) == Word::BREAK_SPACES {
-                            part.trim_end_matches([' ', '\t']).len()
                         } else {
                             part.trim_end_matches(|c| c == '\t' || is_hanging_space(c))
                                 .len()
                         } as u32;
                         let width = Len::above(run.width(from, to));
-                        let tail = width - Len::above(run.width(from, from + trimmed));
+                        let mut tail = width - Len::above(run.width(from, from + trimmed));
+                        let spaced = if trimmed > 0 && item.level % 2 == 0 {
+                            self.trailing_spacing(item.id)
+                        } else {
+                            Len::ZERO
+                        };
+                        tail += spaced;
                         if cuts {
                             let mut last = 0;
                             unicode::segment::graphemes(part, |at| {
@@ -1212,7 +1403,7 @@ impl Engine<'_> {
                         let is_blank = trimmed == 0;
                         trailing.0 = if is_blank { trailing.0 + tail } else { tail };
                         line += width;
-                        let own_tail = if spaces.collapses { tail } else { Len::ZERO };
+                        let own_tail = if spaces.collapses { tail } else { spaced };
                         trailing.1 = if is_blank {
                             trailing.1 + own_tail
                         } else {
@@ -1407,7 +1598,12 @@ impl Engine<'_> {
                         } else {
                             Len::ZERO
                         };
-                        let needed = before + width_to(at + shown) + hyphen;
+                        let spaced = if shown > 0 && item.level % 2 == 0 {
+                            self.trailing_spacing(item.id)
+                        } else {
+                            Len::ZERO
+                        };
+                        let needed = before + width_to(at + shown) + hyphen - spaced;
                         let fits = needed <= limits.width || shown == 0;
                         let can_wrap = spaces.wraps || candidate.is_some();
                         if !fits && can_wrap {
@@ -1694,9 +1890,13 @@ impl Engine<'_> {
                     let from = part.start - item.start;
                     tail += part.width - Len::above(run.width(from, from + shown));
                     if shown > 0 {
+                        if item.level % 2 == 0 {
+                            tail += self.trailing_spacing(item.id);
+                        }
                         break;
                     }
                 }
+                ItemKind::Open | ItemKind::Close => {}
                 _ if part.width == Len::ZERO => {}
                 _ => break,
             }
@@ -1707,6 +1907,7 @@ impl Engine<'_> {
     /// Removes spaces from the end of a line and works out its width.
     fn end_line(&self, paragraph: &Paragraph, line: &mut Line, width: Len, is_wrapped: bool) {
         let mut removed = Len::ZERO;
+        let mut trailing = Len::ZERO;
         let mut hanging = Len::ZERO;
         for part in line.items.iter_mut().rev() {
             let item = &paragraph.items[part.item];
@@ -1715,7 +1916,11 @@ impl Engine<'_> {
                     let style = self.style(item.id);
                     let spaces = spaces_of(style);
                     let text = &paragraph.text[part.start as usize..part.end as usize];
-                    let shown = text.trim_end_matches(' ').len() as u32;
+                    let shown = if spaces.collapses {
+                        text.trim_end_matches([' ', '\u{1680}']).len()
+                    } else {
+                        text.trim_end_matches(' ').len()
+                    } as u32;
                     let bare = text.trim_end_matches(is_hanging_space).len() as u32;
                     let from = part.start - item.start;
                     let new = Len::above(run.width(from, from + shown));
@@ -1735,6 +1940,9 @@ impl Engine<'_> {
                         hanging += part.width - new + others;
                     }
                     if bare > 0 {
+                        if item.level % 2 == 0 {
+                            trailing = self.trailing_spacing(item.id);
+                        }
                         break;
                     }
                 }
@@ -1748,11 +1956,12 @@ impl Engine<'_> {
                     }
                     hanging += part.width;
                 }
+                ItemKind::Open | ItemKind::Close => {}
                 _ if part.width == Len::ZERO && part.fragment.is_none() => {}
                 _ => break,
             }
         }
-        line.width = width - removed - hanging;
+        line.width = width - removed - hanging - trailing;
         line.hanging = hanging;
         line.is_empty = line.items.iter().all(|part| {
             let item = &paragraph.items[part.item];
@@ -2116,6 +2325,7 @@ pub fn spacing_of(style: &Style, set: &FontSet) -> Spacing {
     Spacing {
         letter: read(Property::LETTER_SPACING),
         word: read(Property::WORD_SPACING),
+        trims: style.word(Property::TEXT_SPACING_TRIM) != Word::SPACE_ALL,
     }
 }
 

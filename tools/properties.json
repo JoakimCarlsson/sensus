@@ -809,7 +809,7 @@
     "text-align": [
       true,
       "start",
-      "start | end | left | right | center | justify | match-parent | -webkit-center | -webkit-left | -webkit-right"
+      "start | end | left | right | center | justify | match-parent | -webkit-center | -webkit-left | -webkit-right | justify-all"
     ],
     "white-space": [
       true,
@@ -1040,6 +1040,11 @@
       true,
       "no-autospace",
       "normal | no-autospace"
+    ],
+    "text-decoration-skip-spaces": [
+      true,
+      "start end",
+      "none | all | [ start || end ]"
     ],
     "text-decoration-inset": [
       false,
@@ -1448,8 +1453,8 @@
     ],
     "text-emphasis-position": [
       true,
-      "over",
-      "[ over | under ] && [ right | left ]?"
+      "auto",
+      "auto | [ over | under ] && [ right | left ]?"
     ],
     "text-anchor": [
       true,
@@ -1479,7 +1484,7 @@
     "clip-path": [
       false,
       "none",
-      "none | <url> | [ <basic-shape> || <geometry-box> ]"
+      "none | <url> | [ <basic-shape> || [ <geometry-box> | half-border-box ] ]"
     ],
     "shape-outside": [
       false,
@@ -1528,7 +1533,7 @@
     "url-modifier": "<ident>",
     "timeline-range-name": "cover | contain | entry | exit | entry-crossing | exit-crossing | scroll",
     "clip-rect()": "rect( [ <length> | auto ]#{4} | [ <length> | auto ]{4} )",
-    "path()": "path( [ [ nonzero | evenodd ] , ]? <string> )",
+    "path()": "path( <'fill-rule'>? , <string> )",
     "image-set-option": "[ <image> | <string> ] [ <resolution> || type( <string> ) ]?",
     "counter-name": "<custom-ident>",
     "anchor-name": "<dashed-ident>",

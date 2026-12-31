@@ -20,13 +20,15 @@ pub enum Direction {
     DownUpright,
 }
 
-/// Space that is added.
+/// Space that is added or taken away.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Spacing {
     /// After each letter.
     pub letter: f32,
     /// After each space between words.
     pub word: f32,
+    /// Whether fullwidth punctuation beside other punctuation is trimmed.
+    pub trims: bool,
 }
 
 /// Glyphs of one font.
@@ -240,10 +242,24 @@ impl FontSet {
             }
         }
         let mut shaped = Shaped::default();
-        for part in self.parts(text, language, direction) {
+        let parts = self.parts(text, language, direction);
+        let trims =
+            spacing.trims && direction != Direction::Left && crate::punctuation::may_trim(text);
+        let script = parts
+            .iter()
+            .map(|part| part.script)
+            .find(|own| !own.is_open())
+            .or_else(|| parts.first().map(|part| part.script));
+        for part in parts {
             let piece = part.shape(text, language, direction, spacing, &features, self.is_exact);
             shaped.width += piece.width;
             shaped.pieces.push(piece);
+        }
+        let is_sized = features.iter().any(|feature| {
+            feature.value != 0 && matches!(&feature.tag, b"pwid" | b"palt" | b"vpal")
+        });
+        if let Some(script) = script.filter(|_| trims && !is_sized) {
+            crate::punctuation::trim_pairs(&mut shaped, text, language, script);
         }
         if direction == Direction::Left {
             shaped.pieces.reverse();

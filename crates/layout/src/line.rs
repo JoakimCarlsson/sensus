@@ -134,6 +134,8 @@ struct Placing<'p> {
     leaves: Vec<Leaf>,
     /// How much wider spaces are made.
     stretch: f32,
+    /// Which parts of the line keep the width of their spaces.
+    unstretched: Vec<bool>,
     /// Where its base line is, down from its top.
     baseline: Len,
     /// Its height.
@@ -150,6 +152,13 @@ struct Placing<'p> {
 
 /// A fragment with its place on a line, from its left and top.
 type Seen = (Logical, Rc<Fragment>);
+
+/// Reports whether marks of `text-emphasis-position` go below the letters,
+/// which in lines that run down is at their left.
+pub fn is_marked_under(position: &[Value], is_vertical: bool) -> bool {
+    let below = if is_vertical { Word::LEFT } else { Word::UNDER };
+    position.iter().any(|item| item.is(below))
+}
 
 /// Reports whether the first line is at the side letters go down to.
 pub fn is_under_first(axes: Axes) -> bool {
@@ -209,7 +218,8 @@ impl Engine<'_> {
         let (ascent, descent, ..) = self.letter_sizes(text);
         let mark = Len(ascent.0 + descent.0).half();
         let position = style.get(Property::TEXT_EMPHASIS_POSITION).items();
-        let is_under = position.iter().any(|item| item.is(Word::UNDER));
+        let is_vertical = style.word(Property::WRITING_MODE) != Word::HORIZONTAL_TB;
+        let is_under = is_marked_under(position, is_vertical);
         if is_under {
             span.under = span.under.max(descent + mark);
         } else {
@@ -391,6 +401,7 @@ impl Engine<'_> {
             groups: vec![Group::new(Word::BASELINE)],
             leaves: Vec::with_capacity(line.items.len()),
             stretch: 0.0,
+            unstretched: Vec::new(),
             baseline: Len::ZERO,
             height: Len::ZERO,
             axes,
@@ -612,6 +623,25 @@ impl Engine<'_> {
         bidi::first_direction(text).unwrap_or(0) == 1
     }
 
+    /// Says for each part of a line whether its spaces keep their width: those
+    /// before the last tab and those of text with `text-justify: none`.
+    fn unstretched(&self, placing: &Placing) -> Vec<bool> {
+        let items = &placing.line.items;
+        let kind_of = |part: &LineItem| &placing.paragraph.items[part.item].kind;
+        let after_tab = items
+            .iter()
+            .rposition(|part| matches!(kind_of(part), ItemKind::Tab))
+            .unwrap_or(0);
+        items
+            .iter()
+            .enumerate()
+            .map(|(number, part)| {
+                let id = placing.paragraph.items[part.item].id;
+                number < after_tab || self.style(id).word(Property::TEXT_JUSTIFY) == Word::NONE
+            })
+            .collect()
+    }
+
     /// Returns how far right a line starts, and makes its spaces wider if both
     /// sides are to be straight.
     fn align(&self, id: BoxId, placing: &mut Placing, is_reversed: bool, free: Len) -> Len {
@@ -622,6 +652,11 @@ impl Engine<'_> {
             (true, Word::AUTO) if align == Word::JUSTIFY => Word::START,
             (true, other) if other != Word::AUTO => other,
             _ => align,
+        };
+        let align = if align == Word::JUSTIFY_ALL {
+            Word::JUSTIFY
+        } else {
+            align
         };
         let hanging = placing.line.hanging;
         let left = match align {
@@ -658,6 +693,7 @@ impl Engine<'_> {
             Word::JUSTIFY
                 if free > Len::ZERO && style.word(Property::TEXT_JUSTIFY) != Word::NONE =>
             {
+                placing.unstretched = self.unstretched(placing);
                 let count = placing.spaces();
                 if count > 0 {
                     placing.stretch = free.to_f32() / count as f32;
@@ -671,7 +707,15 @@ impl Engine<'_> {
             _ if is_reversed => free,
             _ => Len::ZERO,
         };
-        if is_reversed { left - hanging } else { left }
+        let is_flipped = placing.line.items.iter().rev().any(|part| {
+            let item = &placing.paragraph.items[part.item];
+            matches!(item.kind, ItemKind::Text(_)) && (item.level % 2 == 1) != is_reversed
+        });
+        if is_reversed == is_flipped {
+            left
+        } else {
+            left - hanging
+        }
     }
 
     /// Finds where text is cut off that does not fit into its block.
@@ -806,11 +850,13 @@ impl Engine<'_> {
         let span = &placing.spans[leaf.span];
         let (ascent, descent) = (span.ascent, span.descent);
         let mut width = part.width;
-        if placing.stretch != 0.0 && matches!(item.kind, ItemKind::Text(_)) {
+        let is_fixed = placing.unstretched.get(number) == Some(&true);
+        let stretch = if is_fixed { 0.0 } else { placing.stretch };
+        if stretch != 0.0 && matches!(item.kind, ItemKind::Text(_)) {
             let text = &placing.paragraph.text[part.start as usize..part.end as usize];
             let count = text.matches([' ', '\u{a0}']).count();
             let count = count.min(placing.stretched(number, count));
-            width += Len::px(f64::from(placing.stretch) * count as f64);
+            width += Len::px(f64::from(stretch) * count as f64);
         }
         let mut cut = None;
         if let Some((limit, dots, block)) = placing.cut
@@ -828,7 +874,8 @@ impl Engine<'_> {
             item: part.item as u32,
             start: part.start,
             end: part.end,
-            stretch: placing.stretch,
+            stretch,
+            spacers: self.spacers(placing, number),
             baseline: if axes.is_rising { ascent } else { descent },
             has_hyphen: part.has_hyphen,
             cut,
@@ -837,6 +884,44 @@ impl Engine<'_> {
         let place = Logical::new(*at, line - ascent);
         *at += width;
         seen.push((place, Rc::new(fragment)));
+    }
+
+    /// Returns how wide the spaces are that a text of a line starts and ends
+    /// with where nothing else of the line is before or after them.
+    fn spacers(&self, placing: &Placing, number: usize) -> (f32, f32) {
+        let part = &placing.line.items[number];
+        let item = &placing.paragraph.items[part.item];
+        let ItemKind::Text(run) = &item.kind else {
+            return (0.0, 0.0);
+        };
+        if item.level % 2 == 1 {
+            return (0.0, 0.0);
+        }
+        let is_shown = |other: &LineItem| {
+            let item = &placing.paragraph.items[other.item];
+            match item.kind {
+                ItemKind::Text(_) => {
+                    let text = &placing.paragraph.text[other.start as usize..other.end as usize];
+                    !text.chars().all(char::is_whitespace)
+                }
+                ItemKind::Atom => true,
+                _ => false,
+            }
+        };
+        let text = &placing.paragraph.text[part.start as usize..part.end as usize];
+        let (from, to) = (part.start - item.start, part.end - item.start);
+        let lead = text.len() - text.trim_start().len();
+        let lead = if placing.line.items[..number].iter().any(is_shown) {
+            0.0
+        } else {
+            run.width(from, from + lead as u32)
+        };
+        let trail = if placing.line.items[number + 1..].iter().any(is_shown) {
+            0.0
+        } else {
+            run.width(from + text.trim_end().len() as u32, to)
+        };
+        (lead, trail)
     }
 
     /// Returns the byte a text is cut off at, so that no more than some room is
@@ -912,6 +997,9 @@ impl Placing<'_> {
     /// Returns how many of the spaces of a text are made wider: not those at
     /// the end of the line.
     fn stretched(&self, number: usize, count: usize) -> usize {
+        if self.unstretched.get(number) == Some(&true) {
+            return 0;
+        }
         let is_shown = |part: &LineItem| {
             let item = &self.paragraph.items[part.item];
             match item.kind {
