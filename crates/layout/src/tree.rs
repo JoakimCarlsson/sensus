@@ -1594,6 +1594,15 @@ impl Builder<'_> {
             own.set(Property::DISPLAY, Word::INLINE_BLOCK.into());
             display = read_display(own.get(Property::DISPLAY));
             style = Rc::new(own);
+        } else if display.outer == Outer::Inline
+            && display.inner == Word::FLOW
+            && style.get(Property::WRITING_MODE)
+                != self.tree[parent].style.get(Property::WRITING_MODE)
+        {
+            let mut own = (*style).clone();
+            own.set(Property::DISPLAY, Word::INLINE_BLOCK.into());
+            display = read_display(own.get(Property::DISPLAY));
+            style = Rc::new(own);
         } else if (is_item || is_out || floats) && display.outer != Outer::Block {
             let mut own = (*style).clone();
             own.set(Property::DISPLAY, as_block(own.get(Property::DISPLAY)));
