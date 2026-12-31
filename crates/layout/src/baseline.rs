@@ -45,6 +45,11 @@ impl Offers {
         }
     }
 
+    /// Returns the best one of the items that are aligned by theirs.
+    pub fn aligned(&self) -> Option<Len> {
+        self.0[0].or(self.0[1])
+    }
+
     /// Returns the best one.
     pub fn best(&self) -> Option<Len> {
         self.0.iter().flatten().next().copied()

@@ -1024,6 +1024,14 @@ fn share_of(track: &Sized) -> f64 {
     }
 }
 
+/// Returns the size of some tracks together with the gaps between them if it
+/// does not depend on anything else.
+fn fixed_size(tracks: &[Track], gap: Len) -> Option<Len> {
+    let is_fixed = |track: &Track| matches!((track.min, track.max), (Limit::Fixed(min), Limit::Fixed(max)) if min >= max);
+    let all = tracks.iter().all(is_fixed);
+    all.then(|| most_of(tracks.iter(), gap, false)).flatten()
+}
+
 /// Returns the largest size of some tracks together with the gaps between them,
 /// if all are limited by a length. Whether `fit-content()` is such a limit is
 /// told by `counts_fit`.
@@ -1929,7 +1937,9 @@ impl Engine<'_> {
             {
                 return None;
             }
+            let gap = self.grid_gaps(id, Logical::new(None, None)).inline;
             let base = columns.map(|columns| columns.area(&item.columns).1);
+            let base = base.or_else(|| fixed_size(tracks, gap));
             let margins = self.margins(item.id, axes, base);
             let (before, after) = if axes.is_reversed {
                 (margins.right?, margins.left?)
@@ -2068,7 +2078,8 @@ impl Engine<'_> {
             made.push(if is_cyclic {
                 None
             } else {
-                self.row_baseline(id, item, axes, own)
+                let height = fixed_size(&plan.rows[item.rows.clone()], gaps.block);
+                self.row_baseline(id, item, axes, (own, height))
             });
         }
         let spans = plan.items.iter().map(|item| &item.rows);
@@ -2095,15 +2106,21 @@ impl Engine<'_> {
     }
 
     /// Returns the base line an item is aligned by in its rows, if it is, for
-    /// columns of a width.
-    fn row_baseline(&self, id: BoxId, item: &Item, axes: Axes, width: Len) -> Option<Baseline> {
+    /// columns of a width and rows of a height, if that is known.
+    fn row_baseline(
+        &self,
+        id: BoxId,
+        item: &Item,
+        axes: Axes,
+        (width, height): (Len, Option<Len>),
+    ) -> Option<Baseline> {
         let place = self.item_places(id, item.id).block;
         if place.word != Word::BASELINE {
             return None;
         }
         let margins = self.margins(item.id, axes, Some(width));
         let (before, after) = (margins.start?, margins.end?);
-        let room = self.area_space(id, item.id, axes, Logical::new(Some(width), None));
+        let room = self.area_space(id, item.id, axes, Logical::new(Some(width), height));
         let fragment = self.layout(item.id, &room);
         let is_far = axes.is_flipped;
         let mut own = self.item_baseline(id, &fragment, true, is_far, place.is_last);
@@ -3015,6 +3032,7 @@ impl Engine<'_> {
         let first_row = plan.items.iter().map(|item| item.rows.start).min();
         let last_row = plan.items.iter().map(|item| item.rows.end).max();
         let mut offers = [Offers::default(); 2];
+        let mut ranked: [Option<((bool, usize), Len)>; 2] = [None; 2];
         let shims = self.column_shims(id, &plan, axes, Some(&columns));
         for ((item, line), shim) in plan.items.iter().zip(&baselines).zip(shims) {
             let (from, own_width) = columns.area(&item.columns);
@@ -3055,12 +3073,28 @@ impl Engine<'_> {
                     let own = self.item_baseline(id, &fragment, true, axes.is_flipped, is_last);
                     let place = at.block + own.from_start(size.block);
                     offers.add(place, line.map(|line| line.is_end), is_last);
+                    let found = if is_last {
+                        fragment.last_baseline
+                    } else {
+                        fragment.baseline
+                    };
+                    let is_made = found.is_none() || !fragment.axes.is_parallel(axes);
+                    let column = if is_last {
+                        plan.columns.len() - item.columns.end
+                    } else {
+                        item.columns.start
+                    };
+                    let rank = (is_made, column);
+                    let best = &mut ranked[usize::from(is_last)];
+                    if best.is_none_or(|(old, _)| rank < old) {
+                        *best = Some((rank, place));
+                    }
                 }
             }
             builder.add_in(at, fragment, area);
         }
-        builder.baseline = offers[0].best();
-        builder.last_baseline = offers[1].best();
+        let line = |at: usize| offers[at].aligned().or(ranked[at].map(|own| own.1));
+        (builder.baseline, builder.last_baseline) = (line(0), line(1));
 
         self.place_grid_outs(
             &mut builder,
