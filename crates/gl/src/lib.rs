@@ -25,6 +25,7 @@ mod tests;
 mod texture;
 
 pub use context::{Answer, Context, Handle, Settings};
+pub use crew::processors;
 pub use draw::Call;
 pub use format::Layout;
 pub use frame::{Sink, Values};

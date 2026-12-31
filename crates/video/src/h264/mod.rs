@@ -703,8 +703,7 @@ impl Decode for Decoder {
         if packets == 0 {
             self.crew = None;
         } else if self.crew.is_none() {
-            let most = std::thread::available_parallelism().map_or(1, usize::from);
-            self.crew = Some(Crew::new(most.min(MOST_THREADS)));
+            self.crew = Some(Crew::new(crate::processors().min(MOST_THREADS)));
         }
     }
 

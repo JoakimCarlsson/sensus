@@ -739,11 +739,10 @@ fn single(web: &Web, this: Obj, name: &'static str, interface: Interface) -> Res
 }
 
 /// Returns how many processors there are for this process, as they were when
-/// this was asked first.
+/// this was asked first. Whatever draws or decodes keeps to that number too.
 pub fn processors() -> u32 {
     static COUNT: OnceLock<u32> = OnceLock::new();
-    let count = || std::thread::available_parallelism().map_or(1, |count| count.get() as u32);
-    *COUNT.get_or_init(count)
+    *COUNT.get_or_init(|| gl::processors().max(video::processors()) as u32)
 }
 
 /// Returns the document inside a frame or object if a program may reach it,

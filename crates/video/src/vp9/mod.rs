@@ -59,8 +59,7 @@ impl Decoder {
     /// Never fails.
     pub fn new(_setup: &[u8]) -> Result<Decoder, Broken> {
         Ok(Decoder {
-            threads: std::thread::available_parallelism()
-                .map_or(1, |own| own.get().min(MOST_THREADS)),
+            threads: crate::processors().min(MOST_THREADS),
             ..Decoder::default()
         })
     }
