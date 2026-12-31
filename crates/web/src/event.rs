@@ -1042,6 +1042,15 @@ fn call_listener(web: &Web, object: Obj, owner: Obj, listener: &Listener, place:
     if !is_there {
         return;
     }
+    let global = match place {
+        Target::Node(node) => {
+            crate::document::info(node.owner()).and_then(|info| info.global.get())
+        }
+        Target::Object(object) => web.realm_of(object).ok().map(|realm| realm.global),
+    };
+    if global.is_some_and(|global| web.is_gone(global)) {
+        return;
+    }
     if listener.once
         && let Some(head) = head(&owner)
     {
