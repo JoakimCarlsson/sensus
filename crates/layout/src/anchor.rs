@@ -110,6 +110,11 @@ pub struct Resolved {
     pub area: Bounds,
     /// The insets.
     pub inset: Sides<Option<Len>>,
+    /// How far the edges of a `position-area` are inside the containing block,
+    /// which a box that overflows may be moved into.
+    pub spill: Sides<Len>,
+    /// Whether it is placed by `position-area`.
+    pub is_area: bool,
     /// The margins that are not `auto`.
     pub margin: Sides<Option<Len>>,
     /// The width and height that are taken from the anchor.
@@ -474,12 +479,28 @@ impl Placing {
             let own = most.map_or(own, |most| own.min(most));
             Some(own.max(read(limits[0]).unwrap_or(Len::ZERO)))
         });
+        let room = Sides::from_fn(|side| match side {
+            0 => area.at.y - context.area.at.y,
+            1 => context.area.right() - area.right(),
+            2 => context.area.bottom() - area.bottom(),
+            _ => area.at.x - context.area.at.x,
+        });
+        let spill = Sides::from_fn(|side| {
+            let is_inside = room[side] >= Len::ZERO && room[(side + 2) % 4] >= Len::ZERO;
+            if cells.is_some() && is_inside {
+                room[side]
+            } else {
+                Len::ZERO
+            }
+        });
         Resolved {
             area,
             inset,
             margin,
             size,
             align,
+            spill,
+            is_area: cells.is_some(),
             center,
         }
     }

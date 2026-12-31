@@ -2368,6 +2368,24 @@ impl Engine<'_> {
             let outer = size + margin[first] + margin[last];
             let free = all - one - other - outer;
             let start = one + margin[first];
+            let spill = |side: usize| {
+                anchored.map_or(Len::ZERO, |own| {
+                    let size_along = if is_x {
+                        Property::WIDTH
+                    } else {
+                        Property::HEIGHT
+                    };
+                    let is_scrolled_to = own.is_area
+                        && (side == first) == is_reversed
+                        && (holder == BoxId::VIEW || self.scrolls_along(holder, size_along));
+                    if is_scrolled_to {
+                        whole(first) + size
+                    } else {
+                        own.spill[side]
+                    }
+                })
+            };
+            let insets = (one + spill(first), other + spill(last));
             match (given[first], given[last]) {
                 (None, None) if free >= Len::ZERO || is_x == around_axes.is_vertical => {
                     return start + free.half();
@@ -2382,7 +2400,7 @@ impl Engine<'_> {
             let at_end = match align.word {
                 _ if is_forced => is_reversed,
                 Word::CENTER | Word::ANCHOR_CENTER => {
-                    return start + kept(free.half(), free, (one, other), align, is_reversed);
+                    return start + kept(free.half(), free, insets, align, is_reversed);
                 }
                 Word::END | Word::FLEX_END => !is_reversed,
                 Word::SELF_START => is_own_reversed,
@@ -2397,7 +2415,7 @@ impl Engine<'_> {
             if matches!(align.word, Word::AUTO | Word::NORMAL | Word::STRETCH) && !is_forced {
                 return start + shift;
             }
-            start + kept(shift, free, (one, other), align, is_reversed)
+            start + kept(shift, free, insets, align, is_reversed)
         };
         let x = solve(true, size.width, spot.x, edges.inline, align_x);
         let y = solve(false, size.height, spot.y, edges.block, align_y);
