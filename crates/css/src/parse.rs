@@ -402,6 +402,7 @@ impl Reader<'_, '_> {
                 }
                 drop_decimal_style(*word, &mut items);
                 drop_default_radii(*word, &mut items);
+                tidy_shape(*word, &mut items);
                 if is_gradient(*word) {
                     drop_shape(&mut items);
                     tidy_gradient(&mut items);
@@ -1062,10 +1063,22 @@ impl Reader<'_, '_> {
                 Word::find(name.as_str())
                     .is_some_and(|word| word.is_global() || word == Word::DEFAULT)
             }),
+            Property::CLIP_PATH | Property::SHAPE_OUTSIDE => items.iter().any(is_empty_path),
             _ => false,
         };
         (found && !items.is_empty() && !is_broken).then(|| tidy(property, items))
     }
+}
+
+/// Reports whether a value is `path()` with data that draws nothing, which has
+/// to begin by moving somewhere.
+fn is_empty_path(value: &Value) -> bool {
+    let function = value.as_function().filter(|own| own.name == Word::PATH);
+    function.is_some_and(|own| {
+        !own.items.iter().any(
+            |item| matches!(item, Value::Text(text) if text.trim_start().starts_with(['M', 'm'])),
+        )
+    })
 }
 
 /// Sorts the parts of a position into horizontal and vertical ones.
@@ -1496,7 +1509,12 @@ fn tidy(property: Property, mut items: Vec<Value>) -> Value {
         Property::BACKGROUND_SIZE | Property::MASK_SIZE => {
             let layers = items.split(|item| *item == Value::Mark(','));
             let layers = layers.map(|layer| match layer {
-                [first, second] if second.is(Word::AUTO) => vec![first.clone()],
+                [one] if !matches!(one.word(), Some(Word::AUTO | Word::COVER | Word::CONTAIN)) => {
+                    vec![one.clone(), Word::AUTO.into()]
+                }
+                [first, second] if first.is(Word::AUTO) && second.is(Word::AUTO) => {
+                    vec![first.clone()]
+                }
                 other => other.to_vec(),
             });
             items = join_layers(layers.collect());
@@ -1654,6 +1672,106 @@ fn drop_default_radii(name: Word, items: &mut Vec<Value>) {
     {
         items.drain(..count);
     }
+}
+
+/// Brings a basic shape into its shortest form: `nonzero` and a rounding of
+/// nothing are what `polygon()` and `path()` have without being written, the
+/// vertical radii of `inset()` are left out where they equal the horizontal
+/// ones, and the data of a path is written with single spaces.
+fn tidy_shape(name: Word, items: &mut Vec<Value>) {
+    match name {
+        Word::POLYGON | Word::PATH => {
+            let mut at = 0;
+            if items.first().is_some_and(|item| item.is(Word::NONZERO)) {
+                items.remove(0);
+            }
+            if items.first().is_some_and(|item| item.is(Word::ROUND)) {
+                if matches!(items.get(1), Some(Value::Size(size, _)) if *size == 0.0) {
+                    items.drain(0..2);
+                } else {
+                    at = 2;
+                }
+            }
+            if at == 0 && items.first() == Some(&Value::Mark(',')) {
+                items.remove(0);
+            }
+            if name == Word::PATH {
+                for item in items.iter_mut() {
+                    if let Value::Text(data) = item {
+                        *item = Value::text(spaced_path(data));
+                    }
+                }
+            }
+        }
+        Word::INSET => {
+            let round = items.iter().position(|item| item.is(Word::ROUND));
+            let slash = items.iter().position(|item| *item == Value::Mark('/'));
+            if let (Some(round), Some(slash)) = (round, slash) {
+                let mut across = items[round + 1..slash].to_vec();
+                let mut down = items[slash + 1..].to_vec();
+                shorten_sides(&mut across);
+                shorten_sides(&mut down);
+                items.truncate(round + 1);
+                let is_same = across == down;
+                items.extend(across);
+                if !is_same {
+                    items.push(Value::Mark('/'));
+                    items.extend(down);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Returns the data of a path with one space between its commands and numbers.
+/// The two flags of an arc may be written without anything between them and
+/// what follows. What cannot be read is returned as it is.
+fn spaced_path(data: &str) -> String {
+    let bytes = data.as_bytes();
+    let mut out: Vec<&str> = Vec::new();
+    let (mut at, mut command, mut count) = (0, b' ', 0usize);
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if byte.is_ascii_whitespace() || byte == b',' {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        if byte.is_ascii_alphabetic() {
+            (command, count) = (byte, 0);
+            at += 1;
+        } else if matches!(command, b'a' | b'A') && matches!(count % 7, 3 | 4) {
+            if !matches!(byte, b'0' | b'1') {
+                return data.to_owned();
+            }
+            count += 1;
+            at += 1;
+        } else {
+            let digits = |at: &mut usize| {
+                while bytes.get(*at).is_some_and(u8::is_ascii_digit) {
+                    *at += 1;
+                }
+            };
+            at += usize::from(matches!(byte, b'+' | b'-'));
+            digits(&mut at);
+            if bytes.get(at) == Some(&b'.') {
+                at += 1;
+                digits(&mut at);
+            }
+            if matches!(bytes.get(at), Some(b'e' | b'E')) {
+                at += 1;
+                at += usize::from(matches!(bytes.get(at), Some(b'+' | b'-')));
+                digits(&mut at);
+            }
+            if !bytes[start..at].iter().any(u8::is_ascii_digit) {
+                return data.to_owned();
+            }
+            count += 1;
+        }
+        out.push(&data[start..at]);
+    }
+    out.join(" ")
 }
 
 /// Puts layers together with commas between them.
@@ -1833,6 +1951,47 @@ fn has_key_and_items(pieces: &[Piece]) -> bool {
     commas > 0 && open.iter().all(|closer| *closer != Token::CurlyClose)
 }
 
+/// Reports whether there is a `!` or `;` outside of all brackets, which no
+/// value may have.
+fn has_own_mark(pieces: &[Piece]) -> bool {
+    let mut depth = 0_i64;
+    pieces.iter().any(|piece| {
+        match piece.token {
+            Token::Function(_) | Token::ParenOpen | Token::SquareOpen | Token::CurlyOpen => {
+                depth += 1;
+            }
+            Token::ParenClose | Token::SquareClose | Token::CurlyClose => depth -= 1,
+            Token::Delim('!') | Token::Semicolon => return depth == 0,
+            _ => {}
+        }
+        false
+    })
+}
+
+/// Reports whether the pieces after the opening parenthesis of `var()` have
+/// arguments that are allowed: up to the parenthesis that closes the call,
+/// brackets match and there is no `!` or `;` outside of them.
+fn is_fallback(pieces: &[Piece]) -> bool {
+    let mut open = Vec::new();
+    for piece in pieces {
+        match &piece.token {
+            Token::BadString | Token::BadUrl => return false,
+            Token::Semicolon | Token::Delim('!') if open.is_empty() => return false,
+            Token::Function(_) | Token::ParenOpen => open.push(Token::ParenClose),
+            Token::SquareOpen => open.push(Token::SquareClose),
+            Token::CurlyOpen => open.push(Token::CurlyClose),
+            Token::ParenClose if open.is_empty() => return true,
+            token @ (Token::ParenClose | Token::SquareClose | Token::CurlyClose) => {
+                if open.pop().as_ref() != Some(token) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 /// Reports whether a value has parts that are only known for an element.
 /// Returns nothing if those are not valid.
 pub fn needs_element(pieces: &[Piece]) -> Option<bool> {
@@ -1872,18 +2031,15 @@ pub fn needs_element(pieces: &[Piece]) -> Option<bool> {
         let is_fine = match first {
             None | Some(Token::ParenClose) => is_sibling,
             Some(_) if is_sibling => false,
-            Some(Token::Ident(name)) => !is_var || name.starts_with("--") && name.len() > 2,
-            _ => !is_var && name.eq_ignore_ascii_case("if"),
+            Some(Token::Comma) if is_var => false,
+            Some(_) if is_var => true,
+            Some(Token::Ident(_)) => true,
+            _ => name.eq_ignore_ascii_case("if"),
         };
         if !is_fine {
             return None;
         }
-        if is_var
-            && !matches!(
-                rest.next().map(|piece| &piece.token),
-                None | Some(Token::Comma | Token::ParenClose)
-            )
-        {
+        if is_var && !is_fallback(&pieces[at + 1..]) {
             return None;
         }
         let has_block = || {
@@ -1895,6 +2051,9 @@ pub fn needs_element(pieces: &[Piece]) -> Option<bool> {
         {
             return None;
         }
+    }
+    if found && has_own_mark(pieces) {
+        return None;
     }
     Some(found)
 }

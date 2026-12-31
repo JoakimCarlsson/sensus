@@ -306,8 +306,12 @@ fn replace(
     let mut words = split(first)
         .into_iter()
         .filter(|piece| piece.token != Token::Whitespace);
-    let Some(Token::Ident(own)) = words.next().map(|piece| piece.token) else {
-        return None;
+    let own = match words.next().map(|piece| piece.token) {
+        Some(Token::Ident(own)) => own,
+        _ if name.eq_ignore_ascii_case("var") => {
+            return write(fallback?.trim(), values, out, depth + 1);
+        }
+        _ => return None,
     };
     let found;
     if name.eq_ignore_ascii_case("var") {

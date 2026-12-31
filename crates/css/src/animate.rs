@@ -217,6 +217,29 @@ impl Mixer {
         ])))
     }
 
+    /// Mixes two shapes of corners by where their curves cross the diagonal of
+    /// the corner, which is what changes evenly between them.
+    fn superellipse(&self, one: &Function, other: &Function) -> Option<Function> {
+        let crossing = |shape: &Function| match shape.items.first()? {
+            Value::Number(power) => Some(0.5_f64.powf(0.5_f64.powf(*power))),
+            Value::Word(Word::INFINITY) => Some(1.0),
+            Value::Word(Word::NEGATIVE_INFINITY) => Some(0.0),
+            _ => None,
+        };
+        let mixed = self.way.mix(crossing(one)?, crossing(other)?);
+        let power = if mixed >= 1.0 {
+            Word::INFINITY.into()
+        } else if mixed <= 0.0 {
+            Word::NEGATIVE_INFINITY.into()
+        } else {
+            Value::Number(-(mixed.ln() / 0.5_f64.ln()).log2())
+        };
+        Some(Function {
+            name: one.name,
+            items: vec![power],
+        })
+    }
+
     /// Mixes two values without knowing what they are for.
     fn any(&self, one: &Value, other: &Value) -> Option<Value> {
         if is_color(one) && is_color(other) {
@@ -249,6 +272,9 @@ impl Mixer {
     fn function(&self, one: &Function, other: &Function) -> Option<Function> {
         if one.name != other.name {
             return None;
+        }
+        if one.name == Word::SUPERELLIPSE {
+            return self.superellipse(one, other);
         }
         if one.name == Word::PATH {
             return self.path(one, other);

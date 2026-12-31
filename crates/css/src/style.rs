@@ -766,6 +766,21 @@ fn compute_shape(value: &Value, basis: &Basis) -> Value {
     }
 }
 
+/// Returns the `superellipse()` a keyword for the shape of a corner is computed
+/// to, or nothing for a value that is no such keyword.
+fn superellipse(value: &Value) -> Option<Value> {
+    let power = match value.word()? {
+        Word::ROUND => Value::Number(1.0),
+        Word::SCOOP => Value::Number(-1.0),
+        Word::BEVEL => Value::Number(0.0),
+        Word::SQUIRCLE => Value::Number(2.0),
+        Word::SQUARE => Word::INFINITY.into(),
+        Word::NOTCH => Word::NEGATIVE_INFINITY.into(),
+        _ => return None,
+    };
+    Some(Value::function(Word::SUPERELLIPSE, vec![power]))
+}
+
 /// Returns the `inset()` that covers what `rect()` or `xywh()` cover.
 fn inset_of(shape: &Function, basis: &Basis) -> Option<Value> {
     let sides: Vec<Value> = shape
@@ -777,7 +792,8 @@ fn inset_of(shape: &Function, basis: &Basis) -> Option<Value> {
     let rest = shape.items[4..].iter().map(|item| generic(item, basis));
     let from_whole = |parts: &[&Value]| {
         let mut sum = vec![Calc::Leaf(Value::Percent(100.0))];
-        sum.extend(parts.iter().map(|part| {
+        let given = parts.iter().filter(|part| ***part != Value::ZERO);
+        sum.extend(given.map(|part| {
             let part = match part {
                 Value::Calc(calc) => (**calc).clone(),
                 other => Calc::Leaf((*other).clone()),
@@ -938,6 +954,27 @@ pub fn compute(property: Property, value: &Value, basis: &Basis) -> Value {
         }
         Property::CLIP_PATH | Property::SHAPE_OUTSIDE | Property::OBJECT_VIEW_BOX => {
             compute_shape(value, basis)
+        }
+        Property::BACKGROUND_SIZE | Property::MASK_SIZE => {
+            let clamped = |item: &Value| match item {
+                Value::Size(length, unit) => Value::Size(length.max(0.0), *unit),
+                Value::Percent(share) => Value::Percent(share.max(0.0)),
+                other => other.clone(),
+            };
+            match generic(value, basis) {
+                Value::List(items) => Value::list(items.iter().map(clamped).collect()),
+                one => clamped(&one),
+            }
+        }
+        Property::CORNER_TOP_LEFT_SHAPE
+        | Property::CORNER_TOP_RIGHT_SHAPE
+        | Property::CORNER_BOTTOM_RIGHT_SHAPE
+        | Property::CORNER_BOTTOM_LEFT_SHAPE
+        | Property::CORNER_START_START_SHAPE
+        | Property::CORNER_START_END_SHAPE
+        | Property::CORNER_END_START_SHAPE
+        | Property::CORNER_END_END_SHAPE => {
+            superellipse(value).unwrap_or_else(|| generic(value, basis))
         }
         Property::CONTAIN => {
             let items = value.items();

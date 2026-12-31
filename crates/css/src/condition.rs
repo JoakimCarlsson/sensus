@@ -200,7 +200,7 @@ impl Display for Support {
 /// Reports whether a declaration is supported.
 pub fn supports_declaration(name: &str, value: &str) -> bool {
     if name.starts_with("--") && name.len() > 2 {
-        return true;
+        return parse::needs_element(&split(value)).is_some();
     }
     let Some(property) = Property::find(&name.to_ascii_lowercase()) else {
         return false;

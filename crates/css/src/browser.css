@@ -491,6 +491,10 @@ dir {
   counter-reset: list-item
 }
 
+ol[reversed] {
+  counter-reset: reversed(list-item)
+}
+
 ol {
   list-style-type: decimal
 }
