@@ -422,6 +422,10 @@ pub fn follow_type(web: &Web, node: NodeRef, old: Option<&str>) {
         own.selected.set(Selected::default());
         return;
     }
+    let is_selectable = |kind: &str| matches!(kind, "text" | "search" | "tel" | "url" | "password");
+    if !is_selectable(&old) && is_selectable(&kind) {
+        own.selected.set(Selected::default());
+    }
     let Some(known) = known else { return };
     let value = sanitize(node, &old, &known);
     if has_own_value(&kind) {

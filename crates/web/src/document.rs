@@ -129,6 +129,9 @@ pub struct DocumentInfo {
     pub status: Cell<u16>,
     /// What addresses are relative to if its own does not help.
     pub fallback: RefCell<Option<Url>>,
+    /// The base address a copy of a document took from the one it was made
+    /// from, which holds while it has no `base` element of its own.
+    pub copied: RefCell<Option<Url>>,
     /// The colour schemes of its `meta` elements and the version of the
     /// document they were read for.
     pub scheme: Cell<Option<(u64, u8)>>,
@@ -333,6 +336,7 @@ impl Web {
             is_hidden: Cell::new(false),
             status: Cell::new(200),
             fallback: RefCell::default(),
+            copied: RefCell::default(),
             scheme: Cell::new(None),
             is_dark: Cell::new(None),
             looks: RefCell::default(),
@@ -378,6 +382,8 @@ impl Web {
         made_info.encoding.set(old.encoding.get());
         let takes_shadows = old.takes_shadows.get() || old.global.get().is_some();
         made_info.takes_shadows.set(takes_shadows);
+        *made_info.fallback.borrow_mut() = old.fallback.borrow().clone();
+        *made_info.copied.borrow_mut() = Some(self.base_url(from));
         document_of(to).info.set(document_of(made).info.get());
     }
 
@@ -410,7 +416,9 @@ impl Web {
             Url::parse(&href, Some(&fallback))
         });
         let href = href.filter(|url| !["data", "javascript"].contains(&url.scheme()));
-        let url = href.unwrap_or(fallback);
+        let url = href
+            .or_else(|| info.copied.borrow().clone())
+            .unwrap_or(fallback);
         *info.base.borrow_mut() = Some((version, url.clone()));
         url
     }

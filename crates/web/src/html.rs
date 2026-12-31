@@ -1133,7 +1133,11 @@ pub const CLASSES: &[Class] = &[
                 let node = web.node(this);
                 let href = attribute(node, name::href).unwrap_or_default();
                 let info = crate::document::info(node.owner());
-                let base = info.map(|info| info.url.borrow().clone());
+                let base = info.map(|info| {
+                    let own = info.url.borrow().clone();
+                    let fallback = info.fallback.borrow().clone();
+                    fallback.filter(|_| own.scheme() == "about").unwrap_or(own)
+                });
                 let url = Url::parse(&href, base.as_ref());
                 Ok(web.text(&url.map_or(href, |url| url.to_string())))
             },
