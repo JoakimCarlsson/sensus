@@ -1003,6 +1003,13 @@ fn scroll_size(web: &Web, this: Obj) -> (f64, f64) {
     let whole = |number: u32| {
         let fragment = &view.spot(number).fragment;
         let port = fragment.padding_box();
+        if matches!(view.tree[fragment.id].kind, BoxKind::Table) {
+            let all = fragment.size;
+            let spilled = port.joined(&fragment.spill).size;
+            let width = all.width.max(spilled.width);
+            let height = all.height.max(spilled.height);
+            return (width.round(), height.round());
+        }
         if view.is_scroller(number) || number == 0 {
             let all = port.joined(&fragment.spill);
             return (all.size.width.round(), all.size.height.round());
@@ -1045,7 +1052,16 @@ pub(crate) fn client_rect(web: &Web, this: Obj) -> [f64; 4] {
     } else {
         root_element(document) == Some(node)
     };
-    let size = if is_window { view.size } else { port.size };
+    let is_table = view
+        .box_of(node)
+        .is_some_and(|id| matches!(view.tree[id].kind, BoxKind::Table));
+    let size = if is_window {
+        view.size
+    } else if is_table {
+        fragment.size
+    } else {
+        port.size
+    };
     [
         port.at.x.round().into(),
         port.at.y.round().into(),

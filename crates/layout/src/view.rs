@@ -1711,6 +1711,7 @@ impl View {
                     let style = &own.style;
                     if style.word(Property::VISIBILITY) != Word::VISIBLE
                         || style.word(Property::POINTER_EVENTS) == Word::NONE
+                        || matches!(own.kind, Kind::Rows(_) | Kind::Row)
                     {
                         continue;
                     }
