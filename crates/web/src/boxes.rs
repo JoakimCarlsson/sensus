@@ -450,7 +450,8 @@ impl Web {
         }
     }
 
-    /// Scrolls something to a place. Returns whether that changed anything.
+    /// Scrolls something to a place, at once or smoothly. Returns whether that
+    /// changes anything.
     fn scroll_to(
         &self,
         scene: &Scene,
@@ -458,6 +459,7 @@ impl Web {
         what: Scroller,
         to: (f64, f64),
         way: Way,
+        behavior: Option<bool>,
     ) -> bool {
         let (target, number) = match what {
             Scroller::Window(document) => (document, 0),
@@ -470,9 +472,21 @@ impl Web {
             }
         };
         let to = self.snap(scene, view, number, what, limited(view, number, to), way);
-        let from = self.put_scroll(what, to);
+        let is_smooth = behavior.unwrap_or_else(|| is_styled_smooth(scene, view, number));
+        if is_smooth && self.glide_end(what) == Some(to) {
+            return true;
+        }
+        self.stop_glide(what);
+        let from = if is_smooth {
+            scroll_place(self, what)
+        } else {
+            self.put_scroll(what, to)
+        };
         if from == to {
             return false;
+        }
+        if is_smooth {
+            self.start_glide(what, from, to);
         }
         let info = scene.info();
         if way == Way::By {
@@ -539,6 +553,7 @@ impl Web {
                     what,
                     (now.0 + own_by.0, now.1 + own_by.1),
                     Way::By,
+                    Some(false),
                 ) {
                     return true;
                 }
@@ -562,6 +577,9 @@ impl Web {
         let targets = self.hold(targets);
         for kind in ["scroll", "scrollend"] {
             for target in targets.iter() {
+                if kind == "scrollend" && self.is_gliding_node(*target) {
+                    continue;
+                }
                 let flags = if target.kind() == Kind::Document {
                     event_flag::BUBBLES
                 } else {
@@ -570,7 +588,11 @@ impl Web {
                 event::fire_at(self, *target, kind, flags);
             }
             if kind == "scroll" {
-                targets.iter().for_each(|target| self.tell_snap(*target));
+                for target in targets.iter() {
+                    if !self.is_gliding_node(*target) {
+                        self.tell_snap(*target);
+                    }
+                }
             }
         }
     }
@@ -588,7 +610,7 @@ impl Web {
             self.show_element(target, Position::Nearest, Position::Start);
         } else if is_top && let Some((scene, view)) = self.view_of(document) {
             let what = Scroller::Window(document);
-            self.scroll_to(&scene, &view, what, (0.0, 0.0), Way::To);
+            self.scroll_to(&scene, &view, what, (0.0, 0.0), Way::To, None);
         }
     }
 
@@ -596,6 +618,20 @@ impl Web {
     /// say where it should be along lines and along blocks, as each scroll
     /// container writes them.
     pub fn show_element(&self, node: NodeRef, inline: Position, block: Position) {
+        self.show_element_as(node, inline, block, None, false);
+    }
+
+    /// Scrolls everything around an element so that it is seen, smoothly or at
+    /// once if `behavior` says so and else as each container asks for. With
+    /// `is_nearest_only`, only the nearest scroll container is scrolled.
+    fn show_element_as(
+        &self,
+        node: NodeRef,
+        inline: Position,
+        block: Position,
+        behavior: Option<bool>,
+        is_nearest_only: bool,
+    ) {
         if !self.unskip_around(node) {
             return;
         }
@@ -622,15 +658,26 @@ impl Web {
         };
         let mut chain = Vec::new();
         let mut at = first;
+        let mut is_held = false;
         while at != 0 {
+            let own = &view.tree[view.spot(at).fragment.id];
+            is_held |= own.is(flag::OUT)
+                && own.style.word(Property::POSITION) == Word::FIXED
+                && view.spot(at).parent == 0;
             at = view.spot(at).parent;
-            if at == 0 || view.is_scroller(at) {
+            if at == 0 && !is_held || at != 0 && view.is_scroller(at) {
                 chain.push(at);
             }
         }
+        if is_nearest_only {
+            chain.truncate(1);
+        }
         let margins = sides_of(view.style(first), &SCROLL_MARGINS, (0.0, 0.0));
+        let mut ahead = (0.0, 0.0);
         for number in chain {
-            let own = union(&shown_rects(&scene, &view, node));
+            let mut own = union(&shown_rects(&scene, &view, node));
+            own[0] -= ahead.0;
+            own[1] -= ahead.1;
             let own = grow(own, margins);
             let fragment = &view.spot(number).fragment;
             let port = pixels(&fragment.padding_box());
@@ -664,16 +711,23 @@ impl Web {
                 _ => Scroller::Window(document),
             };
             let now = view.scroll(&scene, number);
+            if move_by == (0.0, 0.0) && self.is_gliding(what) {
+                continue;
+            }
             let to = (now.0 + move_by.0, now.1 + move_by.1);
             let to = self.aligned_place(&scene, &view, number, node, to);
-            self.scroll_to(&scene, &view, what, to, Way::To);
+            self.scroll_to(&scene, &view, what, to, Way::To, behavior);
+            let end = self.glide_end(what);
+            if let Some(end) = end {
+                ahead = (ahead.0 + end.0 - now.0, ahead.1 + end.1 - now.1);
+            }
             let scroller = match what {
                 Scroller::Window(own) | Scroller::Element(own) => own,
             };
             let aim = Aim {
                 scroller,
                 target: node,
-                scroll: view.scroll(&scene, number),
+                scroll: end.unwrap_or_else(|| view.scroll(&scene, number)),
             };
             let mut aims = scene.info().aims.borrow_mut();
             aims.retain(|own| own.scroller != scroller);
@@ -793,8 +847,34 @@ fn scroll_into_view(web: &Web, this: Obj, args: &[Value]) -> Result {
             read("block", Position::Start),
         )
     };
-    web.show_element(node, across, down);
-    Ok(Value::UNDEFINED)
+    let behavior = behavior_of(web, args[0]);
+    let is_nearest_only = args[0].as_object().is_some()
+        && web.string_field(args[0], "container").as_deref() == Some("nearest");
+    web.show_element_as(node, across, down, behavior, is_nearest_only);
+    Ok(web.scroll_promise(None).into())
+}
+
+/// Returns whether the options of a scroll ask for it to be smooth, or nothing
+/// if the style of what is scrolled decides.
+fn behavior_of(web: &Web, options: Value) -> Option<bool> {
+    options.as_object()?;
+    match web.string_field(options, "behavior").as_deref() {
+        Some("smooth") => Some(true),
+        Some("instant") => Some(false),
+        _ => None,
+    }
+}
+
+/// Reports whether the style of a scroll container asks for smooth scrolling.
+/// That of the window is the style of the root element.
+fn is_styled_smooth(scene: &Scene, view: &View, number: u32) -> bool {
+    let root = root_element(scene.document).filter(|_| number == 0);
+    let styled = root
+        .and_then(|root| view.first_spot(root))
+        .unwrap_or(number);
+    view.style(styled)
+        .get(Property::SCROLL_BEHAVIOR)
+        .is(Word::SMOOTH)
 }
 
 /// Returns the place a program wants to scroll to, given where it is now.
@@ -827,6 +907,7 @@ fn way_of(is_relative: bool) -> Way {
 /// Scrolls an element to a place, or by a distance.
 fn scroll_element(web: &Web, this: Obj, args: &[Value], is_relative: bool) -> Result {
     let node = web.node(this);
+    let mut scrolled = None;
     if let Some((scene, view)) = web.view_of(node.owner())
         && let Some(what) = scroller_of(node, &view)
     {
@@ -839,21 +920,27 @@ fn scroll_element(web: &Web, this: Obj, args: &[Value], is_relative: bool) -> Re
             what,
             (x * zoom, y * zoom),
             way_of(is_relative),
+            behavior_of(web, args[0]),
         );
+        scrolled = Some(what);
     }
-    Ok(Value::UNDEFINED)
+    Ok(match scrolled {
+        Some(what) => web.scroll_promise(Some(what)).into(),
+        None => web.resolved(Value::UNDEFINED).into(),
+    })
 }
 
 /// Scrolls a window to a place, or by a distance.
 fn scroll_window(web: &Web, this: Obj, args: &[Value], is_relative: bool) -> Result {
     let document = web.scope_of(this).expect("it is a window").document();
+    let what = Scroller::Window(document);
     if let Some((scene, view)) = web.view_of(document) {
-        let what = Scroller::Window(document);
         let now = scroll_place(web, what);
         let to = wanted(web, args, now, is_relative);
-        web.scroll_to(&scene, &view, what, to, way_of(is_relative));
+        let behavior = behavior_of(web, args[0]);
+        web.scroll_to(&scene, &view, what, to, way_of(is_relative), behavior);
     }
-    Ok(Value::UNDEFINED)
+    Ok(web.scroll_promise(Some(what)).into())
 }
 
 /// Returns how far something is scrolled.
@@ -895,7 +982,7 @@ fn set_element_scroll(web: &Web, this: Obj, value: Value, is_down: bool) -> Resu
         let mut to = scroll_place(web, what);
         let own = value.as_number().unwrap_or(0.0) * zoom_of(&view, what);
         *(if is_down { &mut to.1 } else { &mut to.0 }) = own;
-        web.scroll_to(&scene, &view, what, to, Way::To);
+        web.scroll_to(&scene, &view, what, to, Way::To, None);
     }
     Ok(Value::UNDEFINED)
 }
@@ -1050,7 +1137,11 @@ fn offset_rect(web: &Web, this: Obj) -> Rect {
         let is_plain_body = body_of(node.owner()) == Some(parent)
             && view.style(number).word(Property::POSITION) == Word::STATIC;
         if !is_plain_body {
-            let border = view.spot(number).fragment.padding_box().at;
+            let fragment = &view.spot(number).fragment;
+            let border = match fragment.shape {
+                Shape::Inline(..) => layout::Offset::default(),
+                _ => fragment.padding_box().at,
+            };
             let (x, y) = view.held_place(&scene, number);
             start = (x + border.x.to_f64(), y + border.y.to_f64());
         }

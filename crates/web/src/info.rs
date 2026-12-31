@@ -142,6 +142,8 @@ pub struct ElementInfo {
     pub focus_before: Cell<Option<NodeRef>>,
     /// The element a program set as what a button opens or closes.
     pub invoked: Cell<Option<NodeRef>>,
+    /// The element that opened a popover, as far as it was last told.
+    pub opened_by: Cell<Option<NodeRef>>,
     /// The attribute of the button it was set for.
     pub invoked_by: Cell<Option<dom::Atom>>,
     /// How many `toggle` events wait, for a dialog and for a popover.
@@ -237,6 +239,7 @@ unsafe impl Trace for ElementInfo {
         self.flow.trace(marker);
         self.focus_before.trace(marker);
         self.invoked.trace(marker);
+        self.opened_by.trace(marker);
         self.submission.trace(marker);
         self.files.trace(marker);
         self.sheet_object.trace(marker);

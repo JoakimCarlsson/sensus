@@ -1063,6 +1063,16 @@ impl Reader<'_, '_> {
                 Word::find(name.as_str())
                     .is_some_and(|word| word.is_global() || word == Word::DEFAULT)
             }),
+            Property::OFFSET_PATH => items.iter().any(|item| {
+                let function = item.as_function();
+                is_empty_path(item)
+                    || function.is_some_and(|own| {
+                        own.name == Word::PATH
+                            && own.items.iter().any(|part| {
+                                matches!(part.word(), Some(Word::NONZERO | Word::EVENODD))
+                            })
+                    })
+            }),
             Property::CLIP_PATH | Property::SHAPE_OUTSIDE => items.iter().any(is_empty_path),
             _ => false,
         };
@@ -1704,12 +1714,42 @@ fn drop_default_radii(name: Word, items: &mut Vec<Value>) {
     }
 }
 
+/// Leaves out what a `shape()` has without being written: `nonzero`, small
+/// arcs that run counterclockwise and are not turned, and a second radius that
+/// equals the first.
+fn tidy_drawing(items: &mut Vec<Value>) {
+    if items.first().is_some_and(|item| item.is(Word::NONZERO)) {
+        items.remove(0);
+        if items.first() == Some(&Value::Mark(',')) {
+            items.remove(0);
+        }
+    }
+    items.retain(|item| !item.is(Word::SMALL) && !item.is(Word::CCW));
+    let mut at = 0;
+    while at < items.len() {
+        let is_still = matches!(
+            items.get(at + 1),
+            Some(Value::Size(angle, _)) if *angle == 0.0
+        );
+        if items[at].is(Word::ROTATE) && is_still {
+            items.drain(at..at + 2);
+            continue;
+        }
+        if items[at].is(Word::OF) && at + 2 < items.len() && items[at + 1] == items[at + 2] {
+            items.remove(at + 2);
+        }
+        at += 1;
+    }
+}
+
 /// Brings a basic shape into its shortest form: `nonzero` and a rounding of
 /// nothing are what `polygon()` and `path()` have without being written, the
 /// vertical radii of `inset()` are left out where they equal the horizontal
 /// ones, and the data of a path is written with single spaces.
 fn tidy_shape(name: Word, items: &mut Vec<Value>) {
     match name {
+        Word::SHAPE => tidy_drawing(items),
+        Word::RAY => items.retain(|item| !item.is(Word::CLOSEST_SIDE)),
         Word::POLYGON | Word::PATH => {
             let mut at = 0;
             if items.first().is_some_and(|item| item.is(Word::NONZERO)) {

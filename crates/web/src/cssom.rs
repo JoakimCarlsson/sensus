@@ -614,6 +614,7 @@ fn edit(web: &Web, own: &StyleData, change: impl FnOnce(&mut Block) -> bool) {
             if let Some(block) = own.rule.block()
                 && change(&mut block.get_mut())
             {
+                block.keep_allowed();
                 changed(web, *object);
             }
         }
@@ -1161,7 +1162,24 @@ impl Web {
     }
 
     /// Returns the value of a property that is no shorthand as it is used.
+    /// `zoom` makes boxes larger but is not seen in the lengths.
     pub(crate) fn used_value(
+        &self,
+        node: NodeRef,
+        pseudo: Option<PseudoKey>,
+        style: &css::style::Style,
+        property: Property,
+    ) -> css::Value {
+        let value = self.zoomed_value(node, pseudo, style, property);
+        match style.zoom {
+            1.0 => value,
+            zoom => unzoomed(&value, zoom),
+        }
+    }
+
+    /// Returns the used value of a property with its lengths as large as they
+    /// are drawn.
+    fn zoomed_value(
         &self,
         node: NodeRef,
         pseudo: Option<PseudoKey>,
@@ -1209,6 +1227,22 @@ impl Web {
             return across.clone();
         }
         settle_value(value, style)
+    }
+}
+
+/// Returns a value with its lengths made smaller by a `zoom`.
+fn unzoomed(value: &css::Value, zoom: f64) -> css::Value {
+    let each = |items: &[css::Value]| items.iter().map(|item| unzoomed(item, zoom)).collect();
+    match value {
+        css::Value::Size(length, css::Unit::Px) => {
+            css::Value::px((length / zoom * 10000.0).round() / 10000.0)
+        }
+        css::Value::Calc(calc) => css::Value::Calc(Rc::new(calc.map(&|leaf| unzoomed(leaf, zoom)))),
+        css::Value::Function(function) => {
+            css::Value::function(function.name, each(&function.items))
+        }
+        css::Value::List(items) => css::Value::List(Rc::new(each(items))),
+        _ => value.clone(),
     }
 }
 

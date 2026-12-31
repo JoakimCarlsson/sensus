@@ -488,6 +488,11 @@ impl Page for Scene<'_> {
         self.looks.styles.device.get()
     }
 
+    fn invoker(&self, node: NodeRef) -> Option<NodeRef> {
+        let own = element_info(node).filter(|own| own.is_popover_open.get())?;
+        own.opened_by.get()
+    }
+
     fn scroll(&self, node: NodeRef) -> (f64, f64) {
         self.has_read_scroll.set(true);
         element_info(node).map_or((0.0, 0.0), |info| info.scroll.get())

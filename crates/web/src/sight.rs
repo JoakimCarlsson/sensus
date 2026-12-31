@@ -389,7 +389,8 @@ impl Web {
     ) -> Option<Rect> {
         let mut document = target.owner();
         let mut seen = rect;
-        let mut at = view.first_spot(target)?;
+        let mut boxed = std::iter::successors(Some(target), |node| node.parent());
+        let mut at = boxed.find_map(|node| view.first_spot(node))?;
         let mut kept = None;
         loop {
             let (scene, view) = match kept.take() {

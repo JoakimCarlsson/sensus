@@ -195,6 +195,9 @@ pub struct Fragment {
     pub extra: Option<Box<Extra>>,
     /// How its lines run.
     pub axes: Axes,
+    /// Whether neither it nor anything in it is seen or hit, as
+    /// `position-visibility` asks for.
+    pub is_hidden: bool,
 }
 
 impl Fragment {
@@ -214,6 +217,7 @@ impl Fragment {
             spill: Bounds::new(Offset::default(), size),
             extra: None,
             axes,
+            is_hidden: false,
         }
     }
 

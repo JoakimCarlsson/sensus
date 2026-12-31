@@ -64,6 +64,19 @@ enum Open {
     Group(Box<Group>),
 }
 
+/// How many pixels around its box a layer in perspective may have.
+const FAR: f32 = 3072.0;
+
+/// Returns the rectangle of some pixels.
+fn rect_of(area: &Area) -> Rect {
+    Rect::new(
+        area.left as f32,
+        area.top as f32,
+        area.width() as f32,
+        area.height() as f32,
+    )
+}
+
 /// Paints a page.
 pub(crate) struct Painter<'a> {
     /// The page.
@@ -566,9 +579,14 @@ impl<'a> Painter<'a> {
         };
         let ink = Area::around(&self.ink(self.painted_with(spot, steps), &map));
         let mut area = grow(ink, far);
+        let back = [far[2], far[3], far[0], far[1]];
         if flat.is_some() {
-            let back = [far[2], far[3], far[0], far[1]];
             area = area.shared(&grow(self.clip_area(), back));
+        } else if let Some(seen) = self.seen_through(&map) {
+            let own = border_box(&self.spot(spot).fragment).to_rect();
+            let place = Plane::of_place(&self.places[spot as usize]);
+            let near = map.after(&place).bounds(&own).grown(FAR);
+            area = area.shared(&grow(seen, back)).shared(&Area::around(&near));
         }
         if area.is_empty() {
             return false;
@@ -591,6 +609,15 @@ impl<'a> Painter<'a> {
             has_mask,
         })));
         true
+    }
+
+    /// Returns the pixels of a layer that end up where painting has an effect,
+    /// for a layer in perspective that `map` leads to.
+    fn seen_through(&self, map: &Plane) -> Option<Area> {
+        let below = &self.layers.last()?.map;
+        let back = map.after(&below.inverse()?);
+        let seen = back.bounds(&rect_of(&self.clip_area()));
+        Some(Area::around(&seen))
     }
 
     /// Ends something painted as a whole.

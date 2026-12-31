@@ -974,7 +974,99 @@ fn limited(property: Property, value: Value) -> Value {
 
 /// Returns the value a property has between two others. They must have been
 /// worked out. Nothing is returned if there is nothing between them.
+///
+/// The drawings of `offset-path` are written with places from their start, and
+/// its circles and ellipses keep leaving out a position that neither end has.
 pub fn between(
+    property: Property,
+    one: &Value,
+    other: &Value,
+    share: f64,
+    current: Exact,
+) -> Option<Value> {
+    if property != Property::OFFSET_PATH {
+        return between_values(property, one, other, share, current);
+    }
+    let is_placed = |value: &Value| {
+        shapes_of(value).iter().any(|shape| {
+            let function = shape.as_function();
+            function.is_some_and(|own| own.items.iter().any(|item| item.is(Word::AT)))
+        })
+    };
+    let has_place = is_placed(one) || is_placed(other);
+    let from_start = |value: &Value| {
+        each_shape(value, &|function| {
+            if function.name != Word::PATH {
+                return None;
+            }
+            let Some(Value::Text(text)) = function.items.last() else {
+                return None;
+            };
+            let commands = read_path(text)?;
+            let mut items = function.items.clone();
+            *items.last_mut()? = Value::text(write_path(&absolute(commands)));
+            Some(Value::function(function.name, items))
+        })
+    };
+    let made = between_values(
+        property,
+        &from_start(one),
+        &from_start(other),
+        share,
+        current,
+    )?;
+    if has_place {
+        return Some(made);
+    }
+    Some(each_shape(&made, &|function| {
+        if !matches!(function.name, Word::CIRCLE | Word::ELLIPSE) {
+            return None;
+        }
+        let at = function.items.iter().position(|item| item.is(Word::AT))?;
+        Some(Value::function(
+            function.name,
+            function.items[..at].to_vec(),
+        ))
+    }))
+}
+
+/// Returns the items of a value, which may be a list or a single one.
+fn shapes_of(value: &Value) -> &[Value] {
+    value.items()
+}
+
+/// Returns a value with each function in it, or that it is, replaced by what
+/// `change` makes of it.
+fn each_shape(value: &Value, change: &dyn Fn(&Function) -> Option<Value>) -> Value {
+    let one = |item: &Value| {
+        let made = item.as_function().and_then(change);
+        made.unwrap_or_else(|| item.clone())
+    };
+    match value {
+        Value::List(items) => Value::list(items.iter().map(one).collect()),
+        other => one(other),
+    }
+}
+
+/// Writes the commands of a drawing.
+fn write_path(commands: &[(char, Vec<f64>)]) -> String {
+    let mut made = String::new();
+    for (command, numbers) in commands {
+        if !made.is_empty() {
+            made.push(' ');
+        }
+        made.push(*command);
+        for number in numbers {
+            made.push(' ');
+            crate::value::write_number(&mut made, *number);
+        }
+    }
+    made
+}
+
+/// Returns the value a property has between two others, as most properties are
+/// mixed.
+fn between_values(
     property: Property,
     one: &Value,
     other: &Value,

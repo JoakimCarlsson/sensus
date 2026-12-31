@@ -1043,6 +1043,17 @@ pub fn compute(property: Property, value: &Value, basis: &Basis) -> Value {
             let share = generic(value, basis).share().unwrap_or(1.0);
             Value::Number(if share == 0.0 { 1.0 } else { share })
         }
+        Property::OFFSET_ROTATE => {
+            let made = generic(value, basis);
+            if !made.items().iter().any(|item| item.is(Word::REVERSE)) {
+                return made;
+            }
+            let angle = made.items().iter().find_map(Value::canonical);
+            Value::list(vec![
+                Word::AUTO.into(),
+                Value::Size(angle.unwrap_or(0.0) + 180.0, Unit::Deg),
+            ])
+        }
         Property::MARGIN_TOP
         | Property::MARGIN_RIGHT
         | Property::MARGIN_BOTTOM

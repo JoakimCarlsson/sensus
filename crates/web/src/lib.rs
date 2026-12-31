@@ -52,6 +52,7 @@ pub mod formdata;
 pub mod frame;
 pub mod front;
 pub mod geometry;
+pub mod glide;
 pub mod grants;
 pub mod highlight;
 pub mod hints;

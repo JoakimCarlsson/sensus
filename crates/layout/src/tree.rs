@@ -191,6 +191,9 @@ pub trait Page {
     /// Forgets the size along lines, with `is_inline`, or across them that the
     /// content of an element had when it was seen last.
     fn forget(&self, node: NodeRef, is_inline: bool);
+
+    /// Returns the element that opened a popover, if it is shown.
+    fn invoker(&self, node: NodeRef) -> Option<NodeRef>;
 }
 
 /// Where the text of a box comes from.
@@ -1908,7 +1911,16 @@ impl Builder<'_> {
                 self.tree[inner].flags |= flag::LINES;
             }
             Control::Label(text) | Control::Menu(text, _) => {
-                let plain = self.plain_style(style);
+                let mut plain = self.plain_style(style);
+                let is_drawn = !matches!(
+                    style.word(Property::APPEARANCE),
+                    Word::NONE | Word::BASE_SELECT
+                );
+                if matches!(control, Control::Menu(..)) && is_drawn {
+                    let inside = Rc::make_mut(&mut plain);
+                    inside.set(Property::PADDING_TOP, Value::px(1.0));
+                    inside.set(Property::PADDING_BOTTOM, Value::px(1.0));
+                }
                 let inner = self.add(id, Kind::Block, plain, flag::ANONYMOUS);
                 self.add_text(inner, text);
                 self.settle(inner);

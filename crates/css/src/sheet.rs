@@ -707,7 +707,6 @@ impl Rules<'_> {
                 _ => None,
             };
         };
-        let lazy = |inside: Range<usize>| Rc::new(LazyBlock::new(self.source.clone(), inside));
         match name {
             "media" => {
                 let media = MediaList::parse(prelude);
@@ -828,7 +827,8 @@ impl Rules<'_> {
             }
             "position-try" => {
                 let name = only_name(prelude).filter(|name| is_dashed(*name))?;
-                Some(make(RuleKind::PositionTry(name, lazy(inside)), Vec::new()))
+                let block = Rc::new(LazyBlock::fallback(self.source.clone(), inside));
+                Some(make(RuleKind::PositionTry(name, block), Vec::new()))
             }
             "view-transition" => Some(make(
                 RuleKind::ViewTransition(self.descriptors(inside)),

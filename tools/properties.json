@@ -1271,6 +1271,11 @@
       "normal",
       "normal | none | auto | <anchor-name> | match-parent"
     ],
+    "position-visibility": [
+      false,
+      "anchor-visible",
+      "always | [ anchor-valid || anchor-visible || no-overflow ]"
+    ],
     "math-depth": [
       true,
       "0",
@@ -1455,6 +1460,16 @@
       true,
       "auto",
       "auto | <color>"
+    ],
+    "caret-shape": [
+      true,
+      "auto",
+      "auto | bar | block | underscore"
+    ],
+    "caret-animation": [
+      true,
+      "auto",
+      "auto | manual"
     ],
     "scale": [
       false,

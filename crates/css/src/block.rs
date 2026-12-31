@@ -371,6 +371,36 @@ fn shorthands_of(property: Property) -> &'static [Property] {
     &all[property.0 as usize]
 }
 
+/// Removes the declarations a `@position-try` rule does not take.
+fn keep_fallback(block: &mut Block) {
+    block.list.retain(|each| {
+        let Target::Known(property) = each.target else {
+            return false;
+        };
+        let name = property.name();
+        let is_taken = name.starts_with("inset")
+            || name.starts_with("margin")
+            || name.starts_with("min-")
+            || name.starts_with("max-")
+            || matches!(
+                name,
+                "top"
+                    | "right"
+                    | "bottom"
+                    | "left"
+                    | "width"
+                    | "height"
+                    | "block-size"
+                    | "inline-size"
+                    | "justify-self"
+                    | "align-self"
+                    | "position-anchor"
+                    | "position-area"
+            );
+        is_taken && !each.is_important
+    });
+}
+
 /// Declarations that are only read when they are needed.
 #[derive(Debug, Default)]
 pub struct LazyBlock {
@@ -380,6 +410,9 @@ pub struct LazyBlock {
     block: RefCell<Block>,
     /// Whether they are those of a keyframe, which takes fewer of them.
     is_keyframe: bool,
+    /// Whether they are those of a `@position-try` rule, which takes only
+    /// what says where a box is put and how large it is.
+    is_fallback: bool,
     /// What its values depend on, once somebody asked.
     units: Cell<Option<u8>>,
 }
@@ -412,6 +445,7 @@ impl LazyBlock {
             source: RefCell::new(Some((source, range))),
             block: RefCell::default(),
             is_keyframe: false,
+            is_fallback: false,
             units: Cell::new(None),
         }
     }
@@ -421,6 +455,22 @@ impl LazyBlock {
         LazyBlock {
             is_keyframe: true,
             ..LazyBlock::new(source, range)
+        }
+    }
+
+    /// Keeps the source of the declarations of a `@position-try` rule.
+    pub fn fallback(source: Rc<Source>, range: Range<usize>) -> LazyBlock {
+        LazyBlock {
+            is_fallback: true,
+            ..LazyBlock::new(source, range)
+        }
+    }
+
+    /// Removes what the rule these declarations are in does not take, after
+    /// a program changed them.
+    pub fn keep_allowed(&self) {
+        if self.is_fallback {
+            keep_fallback(&mut self.block.borrow_mut());
         }
     }
 
@@ -439,6 +489,9 @@ impl LazyBlock {
                     };
                     is_fine && !each.is_important
                 });
+            }
+            if self.is_fallback {
+                keep_fallback(&mut block);
             }
             *self.block.borrow_mut() = block;
         }
@@ -487,6 +540,7 @@ impl From<Block> for LazyBlock {
             source: RefCell::default(),
             block: RefCell::new(block),
             is_keyframe: false,
+            is_fallback: false,
             units: Cell::new(None),
         }
     }

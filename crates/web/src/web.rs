@@ -272,6 +272,8 @@ pub struct Roots {
     pub observers: RefCell<Vec<Obj>>,
     /// Observers of places and sizes.
     pub lookers: crate::sight::Lookers,
+    /// Smooth scrolls that are under way.
+    pub glides: crate::glide::Glides,
     /// Slots whose nodes changed.
     pub slots: RefCell<Vec<NodeRef>>,
     /// Ranges that follow changes.
@@ -339,6 +341,7 @@ unsafe impl Trace for Roots {
         self.observers.borrow().trace(marker);
         self.drawings.borrow().trace(marker);
         self.lookers.trace(marker);
+        self.glides.trace(marker);
         self.slots.borrow().trace(marker);
         self.ranges.trace(marker);
         self.iterators.trace(marker);

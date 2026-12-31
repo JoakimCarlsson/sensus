@@ -1002,10 +1002,31 @@ impl<'a> Engine<'a> {
         size.unwrap_or_else(|| {
             if is_inline && own.is(flag::COLUMNS) {
                 self.columns_around(id, Range::default()).max
+            } else if matches!(own.kind, Kind::Grid) {
+                self.empty_grid_range(id, is_inline).max
             } else {
                 Len::ZERO
             }
         })
+    }
+
+    /// Returns the sizes a box whose content must not matter asks for along
+    /// lines. A grid without a size of its own for this asks for what its
+    /// tracks do.
+    fn contained_range(&self, id: BoxId) -> Range {
+        let property = match self.axes(id).is_vertical {
+            false => Property::CONTAIN_INTRINSIC_WIDTH,
+            true => Property::CONTAIN_INTRINSIC_HEIGHT,
+        };
+        let value = self.style(id).get(property);
+        let is_given = value
+            .items()
+            .iter()
+            .any(|item| length(item, None).is_some());
+        if matches!(self.tree[id].kind, Kind::Grid) && !is_given {
+            return self.empty_grid_range(id, true);
+        }
+        Range::just(self.contained_size(id, true))
     }
 
     /// Returns the size with borders along lines.
@@ -1070,7 +1091,7 @@ impl<'a> Engine<'a> {
         let was_asked = self.asked.replace(is_grid);
         let range = if own.is(flag::SIZED_INLINE) {
             self.asked.set(false);
-            Range::just(self.contained_size(id, true))
+            self.contained_range(id)
         } else {
             self.find_range(id, height)
         };

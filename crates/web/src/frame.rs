@@ -81,6 +81,7 @@ impl Web {
 
     /// Does what happens before each picture.
     pub fn run_frame(&self) {
+        self.step_glides();
         let globals = self.roots.globals.borrow().clone();
         let mut is_held = false;
         for global in globals {

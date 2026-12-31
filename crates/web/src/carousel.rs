@@ -1,5 +1,6 @@
 //! Buttons that scroll, and markers of the places that can be scrolled to.
 
+use crate::boxes::Scroller;
 use crate::boxes::{Rect, SCROLL_MARGINS, SCROLL_PADDINGS, grow, limited, limits, sides_of};
 use crate::document::{info, root_element};
 use crate::scene::Scene;
@@ -124,14 +125,22 @@ fn port_of(scene: &Scene, view: &View, number: u32) -> Rect {
     }
 }
 
-/// Returns which of some targets in a scroll container is what is seen.
-fn current(scene: &Scene, view: &View, number: u32, targets: &[Target]) -> usize {
+/// Returns which of some targets in a scroll container is what is seen once it
+/// is scrolled to `ahead`, where it is or where a smooth scroll ends.
+fn current(
+    scene: &Scene,
+    view: &View,
+    number: u32,
+    targets: &[Target],
+    ahead: (f64, f64),
+) -> usize {
     let flow = flow_of(scene, view, number);
     let whole = port_of(scene, view, number);
     let paddings = sides_of(view.style(number), &SCROLL_PADDINGS, (whole[2], whole[3]));
     let port = grow(whole, paddings.map(|side| -side));
     let scroll = view.scroll(scene, number);
     let scroll = [scroll.0, scroll.1];
+    let ahead = [ahead.0, ahead.1];
     let limits = limits(view, number);
     let mut left: Vec<usize> = (0..targets.len()).collect();
     for part in [0, 2] {
@@ -139,11 +148,11 @@ fn current(scene: &Scene, view: &View, number: u32, targets: &[Target]) -> usize
         let axis = usize::from(side % 2 == 0);
         let is_reversed = matches!(side, 1 | 2);
         let (low, high) = limits[axis];
-        let now = if is_reversed {
-            high - scroll[axis]
-        } else {
-            scroll[axis] - low
+        let along = |scroll: [f64; 2]| match is_reversed {
+            true => high - scroll[axis],
+            false => scroll[axis] - low,
         };
+        let now = along(scroll);
         let mut places: Vec<f64> = left
             .iter()
             .map(|own| {
@@ -156,7 +165,7 @@ fn current(scene: &Scene, view: &View, number: u32, targets: &[Target]) -> usize
             })
             .collect();
         spread(&mut places, whole[axis + 2], high - low);
-        let best = chosen(&places, now);
+        let best = chosen(&places, along(ahead));
         let mut place = places.iter();
         left.retain(|_| place.next().is_some_and(|own| (own - best).abs() < NEAR));
     }
@@ -164,15 +173,16 @@ fn current(scene: &Scene, view: &View, number: u32, targets: &[Target]) -> usize
 }
 
 /// Returns the box of what a scroll container was scrolled to because that was
-/// asked for, if it was not scrolled since.
-fn aim_of(scene: &Scene, view: &View, number: u32) -> Option<BoxId> {
+/// asked for, if it was not scrolled since. `ahead` is where it is, or where a
+/// smooth scroll ends.
+fn aim_of(scene: &Scene, view: &View, number: u32, ahead: (f64, f64)) -> Option<BoxId> {
     let scroller = match number {
         0 => scene.document,
         _ => view.tree[view.spot(number).fragment.id].node?,
     };
     let aims = scene.info().aims.borrow();
     let aim = aims.iter().find(|aim| aim.scroller == scroller)?;
-    if aim.scroll != view.scroll(scene, number) {
+    if aim.scroll != ahead {
         return None;
     }
     view.box_of(aim.target)
@@ -322,6 +332,17 @@ impl Web {
         self.with_carousel(node, read)
     }
 
+    /// Returns how far a scroll container is scrolled, or will be once its smooth
+    /// scroll ends.
+    fn scroll_ahead(&self, scene: &Scene, view: &View, number: u32) -> (f64, f64) {
+        let what = match view.tree[view.spot(number).fragment.id].node {
+            Some(node) if number != 0 => Scroller::Element(node),
+            _ => Scroller::Window(scene.document),
+        };
+        self.glide_end(what)
+            .unwrap_or_else(|| view.scroll(scene, number))
+    }
+
     /// Finds out how the scroll containers of a document with buttons and
     /// markers are laid out and scrolled.
     pub fn measure_carousel(&self, scene: &Scene, view: &View) -> Carousel {
@@ -378,9 +399,10 @@ impl Web {
             };
             let targets: Vec<Target> = members.iter().map(target).collect();
             if !targets.is_empty() {
-                let aimed = aim_of(scene, view, port)
+                let ahead = self.scroll_ahead(scene, view, port);
+                let aimed = aim_of(scene, view, port, ahead)
                     .and_then(|aim| aimed_marker(scene, view, port, &members, aim));
-                let chosen = aimed.unwrap_or_else(|| current(scene, view, port, &targets));
+                let chosen = aimed.unwrap_or_else(|| current(scene, view, port, &targets, ahead));
                 found.markers.extend(places(members, chosen));
             }
         }
@@ -437,7 +459,8 @@ impl Web {
                 })
             });
             let known: Vec<Link> = known.collect();
-            if let Some(chosen) = current_link(scene, view, &known) {
+            let ahead = |port: u32| self.scroll_ahead(scene, view, port);
+            if let Some(chosen) = current_link(scene, view, &known, &ahead) {
                 let links = known.into_iter().map(|own| own.link).collect();
                 found.extend(places(links, chosen));
             }
@@ -481,8 +504,14 @@ impl Web {
 }
 
 /// Returns which of some links leads to what is seen, given the scroll
-/// containers around their targets and the targets.
-fn current_link(scene: &Scene, view: &View, links: &[Link]) -> Option<usize> {
+/// containers around their targets and the targets. `ahead` says how far a
+/// scroll container is scrolled, or will be once its smooth scroll ends.
+fn current_link(
+    scene: &Scene,
+    view: &View,
+    links: &[Link],
+    ahead: &dyn Fn(u32) -> (f64, f64),
+) -> Option<usize> {
     let first = links.first()?;
     let is_common = |port: &&u32| links.iter().all(|own| own.around.contains(port));
     let mut port = *first.around.iter().find(is_common)?;
@@ -500,7 +529,7 @@ fn current_link(scene: &Scene, view: &View, links: &[Link]) -> Option<usize> {
                 None => links[*own].rect,
             })
             .collect();
-        let aimed = aim_of(scene, view, port).and_then(|aim| {
+        let aimed = aim_of(scene, view, port, ahead(port)).and_then(|aim| {
             let mut nodes = left.iter().map(|own| match inner(*own) {
                 Some(inner) => view.tree[view.spot(inner).fragment.id].node,
                 None => Some(links[*own].target),
@@ -511,7 +540,8 @@ fn current_link(scene: &Scene, view: &View, links: &[Link]) -> Option<usize> {
             });
             last.or(Some(0))
         });
-        let chosen = left[aimed.unwrap_or_else(|| current(scene, view, port, &targets))];
+        let rest = || current(scene, view, port, &targets, ahead(port));
+        let chosen = left[aimed.unwrap_or_else(rest)];
         let Some(next) = inner(chosen) else {
             return Some(chosen);
         };

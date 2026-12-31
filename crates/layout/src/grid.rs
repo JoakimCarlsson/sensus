@@ -2493,6 +2493,32 @@ impl Engine<'_> {
         has_limits && columns.iter().any(is_open)
     }
 
+    /// Returns the sizes a grid asks for if it holds nothing, as one whose
+    /// content must not matter does: what its tracks come to along lines, or
+    /// across them if not `is_inline`.
+    pub fn empty_grid_range(&self, id: BoxId, is_inline: bool) -> Range {
+        let none = Logical::new(None, None);
+        let gaps = self.grid_gaps(id, none);
+        let plan = self.grid_plan(id, none, Logical::new(None, None), gaps);
+        let (tracks, gone, gap) = if is_inline {
+            (&plan.columns, &plan.gone_columns, gaps.inline)
+        } else {
+            (&plan.rows, &plan.gone_rows, gaps.block)
+        };
+        let count = gone.iter().filter(|gone| !**gone).count() as i32;
+        let all = Len(gap.0 * (count - 1).max(0));
+        let sum = |given: Given| {
+            let limits = (Len::ZERO, None);
+            let sizes = size_tracks(tracks, &[], given, gap, limits, false);
+            sizes.into_iter().sum::<Len>() + all
+        };
+        let (min, max) = (sum(Given::Min), sum(Given::Max));
+        Range {
+            min,
+            max: max.max(min),
+        }
+    }
+
     /// Returns the sizes a grid asks for if the percentages of its limits along
     /// lines are of `base`. `height` is that of its content, if it is known.
     pub fn grid_range(&self, id: BoxId, base: Option<Len>, height: Option<Len>) -> Range {

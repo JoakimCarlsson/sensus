@@ -34,8 +34,8 @@ pub fn read(value: &Value) -> Placement {
     made
 }
 
-/// Returns where an item is put: what it says itself or what the box around it
-/// says for all.
+/// Returns where an item that is in the flow is put: what it says itself or
+/// what the box around it says for all. `anchor-center` is `center` there.
 pub fn of_item(
     own: &css::style::Style,
     around: &css::style::Style,
@@ -44,6 +44,9 @@ pub fn of_item(
     let mut made = read(own.get(names.0));
     if made.word == Word::AUTO {
         made = read(around.get(names.1));
+    }
+    if made.word == Word::ANCHOR_CENTER {
+        made.word = Word::CENTER;
     }
     made
 }

@@ -1654,7 +1654,7 @@ impl Engine<'_> {
         }
         let mut base = None;
         for (number, own) in &tried {
-            let child = self.place_out(out, own.area, axes, holder, Some(own), None);
+            let mut child = self.place_out(out, own.area, axes, holder, Some(own), None);
             let (at, size) = (child.at - own.area.at, child.fragment.size);
             let margin = child.fragment.margin;
             let inset = |side: Option<Len>| side.unwrap_or_default();
@@ -1664,13 +1664,20 @@ impl Engine<'_> {
                 && at.y + size.height + margin.bottom
                     <= own.area.size.height - inset(own.inset.bottom);
             if fits || tried.len() == 1 {
+                if context.hides(style, fits) {
+                    Rc::make_mut(&mut child.fragment).is_hidden = true;
+                }
                 return child;
             }
             if *number == 0 {
                 base = Some(child);
             }
         }
-        base.expect("its own values are tried")
+        let mut child = base.expect("its own values are tried");
+        if context.hides(style, false) {
+            Rc::make_mut(&mut child.fragment).is_hidden = true;
+        }
+        child
     }
 
     /// Returns which place along the lines of the box around it something has that
@@ -1738,6 +1745,17 @@ impl Engine<'_> {
             || Sides::from_fn(|side| length(style.get(INSETS[side]), Some(whole(side)))),
             |own| own.inset,
         );
+        let around_axes = Axes::of(self.style(holder));
+        let inset = Sides::from_fn(|side| {
+            let across = if side % 2 == 1 { 3 } else { 0 };
+            let is_weaker = (side == across) == around_axes.is_reversed_on(across == 3);
+            match (inset[side], inset[(side + 2) % 4]) {
+                (Some(_), Some(other)) if is_weaker => {
+                    inset[side].map(|own| own.min(whole(side) - other))
+                }
+                _ => inset[side],
+            }
+        });
         let base = around.size(area.size).inline;
         let page = Axes::default();
         let given = anchored.map_or_else(
@@ -1894,7 +1912,9 @@ impl Engine<'_> {
             let free = all - one - other - outer;
             let start = one + margin[first];
             match (given[first], given[last]) {
-                (None, None) if free >= Len::ZERO => return start + free.half(),
+                (None, None) if free >= Len::ZERO || is_x == around_axes.is_vertical => {
+                    return start + free.half();
+                }
                 (None, None) if is_reversed => return start + free,
                 (None, None) | (Some(_), None) => return start,
                 (None, Some(_)) => return start + free,
@@ -1904,7 +1924,7 @@ impl Engine<'_> {
             let is_forced = align.is_safe == Some(true) && free < Len::ZERO;
             let at_end = match align.word {
                 _ if is_forced => is_reversed,
-                Word::CENTER => {
+                Word::CENTER | Word::ANCHOR_CENTER => {
                     return start + kept(free.half(), free, (one, other), align, is_reversed);
                 }
                 Word::END | Word::FLEX_END => !is_reversed,

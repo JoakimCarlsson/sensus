@@ -504,7 +504,11 @@ impl<'v> Order<'v> {
         }
         for spot in 1..self.view.spots.len() as u32 {
             let own = &tree[self.id(spot)];
-            if !self.is_apart(spot) || !own.is(flag::OUT) || own.is(flag::TOP) {
+            if !self.is_apart(spot)
+                || !own.is(flag::OUT)
+                || own.is(flag::TOP)
+                || self.view.spots[spot as usize].fragment.is_hidden
+            {
                 continue;
             }
             let mut whole = own.parent;
@@ -1580,7 +1584,7 @@ fn add_spots(
         end: 0,
     });
     for child in &fragment.children {
-        let place = (child.place(), child.is_hidden);
+        let place = (child.place(), child.is_hidden || child.fragment.is_hidden);
         add_spots(spots, &child.fragment, place, number);
     }
     spots[number as usize].end = spots.len() as u32;
