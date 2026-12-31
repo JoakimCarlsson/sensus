@@ -545,7 +545,15 @@ impl Painter<'_> {
         let blend = style.word(Property::MIX_BLEND_MODE);
         let blend = Blend::named(blend.name()).unwrap_or(Blend::Over);
         let clip = self.svg_clip(node, &style, own_bounds.as_ref(), scope);
-        let mask = self.reference(node, style.get(Property::MASK_IMAGE));
+        let is_masked = !style.get(Property::MASK_IMAGE).is(Word::NONE);
+        let mask = self
+            .reference(node, style.get(Property::MASK_IMAGE))
+            .filter(|_| is_masked)
+            .filter(|mask| {
+                mask.as_element()
+                    .is_some_and(|own| own.local.as_str() == "mask")
+            });
+        let pictured = is_masked && mask.is_none();
         let has_filter = !style.get(Property::FILTER).is(Word::NONE);
         let is_basic = matches!(
             name,
@@ -559,7 +567,7 @@ impl Painter<'_> {
         }
         let is_isolated = style.word(Property::ISOLATION) == Word::ISOLATE;
         let needs_group =
-            opacity < 1.0 || blend != Blend::Over || mask.is_some() || has_filter || is_isolated;
+            opacity < 1.0 || blend != Blend::Over || is_masked || has_filter || is_isolated;
         let draw = |painter: &mut Self, matrix: &Matrix| {
             painter.shape(node, &style, matrix, scope);
         };
@@ -607,6 +615,17 @@ impl Painter<'_> {
                     painter.mask_surface(mask, area, &moved, own_bounds.as_ref(), scope)
             {
                 crate::decor::multiply(&mut surface, &mut own);
+            }
+            if pictured && let Some(fill) = own_bounds {
+                let stroke = match style.get(Property::STROKE).is(Word::NONE) {
+                    true => fill,
+                    false => fill.grown(stroke_width(&style) / 2.0),
+                };
+                let view = Rect::new(0.0, 0.0, scope.view.0 as f32, scope.view.1 as f32);
+                let made = painter.drawing_mask(node, &style, area, &moved, (fill, stroke), view);
+                if let Some(mut own) = made {
+                    crate::decor::multiply(&mut surface, &mut own);
+                }
             }
             painter.draw(surface, at, opacity, blend);
         };

@@ -637,7 +637,7 @@ impl<'a> Painter<'a> {
                     natural.width.map_or(area.width, |own| own as f32),
                     natural.height.map_or(area.height, |own| own as f32),
                 );
-                match self.filtered(spot, source, filters, &own) {
+                match self.filtered(spot.into(), source, filters, &own) {
                     Some(surface) => std::sync::Arc::new(surface),
                     None => return true,
                 }

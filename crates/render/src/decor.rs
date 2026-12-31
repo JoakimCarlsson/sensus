@@ -97,6 +97,22 @@ impl Boxes {
     }
 }
 
+/// What a picture is painted for, which says how it looks.
+#[derive(Clone, Copy)]
+pub(crate) enum Of<'s> {
+    /// A box.
+    Spot(u32),
+    /// An element of a drawing, which has no box, with its style.
+    Element(NodeRef, &'s Rc<Style>),
+}
+
+impl From<u32> for Of<'_> {
+    /// Takes a number as that of a box.
+    fn from(spot: u32) -> Self {
+        Of::Spot(spot)
+    }
+}
+
 /// A picture that fills a part of a box.
 pub(crate) enum Image<'v> {
     /// Pixels.
@@ -156,6 +172,18 @@ struct Layer<'v> {
     is_local: bool,
     /// How it is put onto what is below it.
     mix: Word,
+}
+
+impl Layer<'_> {
+    /// Returns how a layer of a mask is put onto those below it.
+    fn blend(&self) -> Blend {
+        match self.mix {
+            Word::SUBTRACT => Blend::Out,
+            Word::INTERSECT => Blend::In,
+            Word::EXCLUDE => Blend::Xor,
+            _ => Blend::Over,
+        }
+    }
 }
 
 /// Returns one of several values, from the first one on again if there are not
@@ -842,7 +870,8 @@ impl<'a> Painter<'a> {
                 matrix,
                 all,
                 |painter, outline, rect, matrix| {
-                    painter.tiles(spot, layer, &image, boxes, (outline, rect), matrix, blend);
+                    let of = Of::Spot(spot);
+                    painter.tiles(of, layer, &image, boxes, (outline, rect), matrix, blend);
                 },
             );
         }
@@ -928,8 +957,13 @@ impl<'a> Painter<'a> {
         self.draw(surface, at, 1.0, Blend::Over);
     }
     /// Returns the picture a value stands for.
-    pub(crate) fn image(&self, spot: u32, value: &'a Value) -> Option<Image<'a>> {
-        let style = self.style(spot);
+    pub(crate) fn image<'s, 'v>(
+        &self,
+        of: impl Into<Of<'s>>,
+        value: &'v Value,
+    ) -> Option<Image<'v>> {
+        let of = of.into();
+        let style = self.looks(of).0;
         match value {
             Value::Url(address) => self.pixels(&address.full, style),
             Value::Function(function) if gradient::is_gradient(function) => {
@@ -938,14 +972,14 @@ impl<'a> Painter<'a> {
             Value::Function(function) => match function_name(function.name) {
                 "image-set" | "-webkit-image-set" => {
                     let (resolution, image) = best_of(function, self.scale)?;
-                    Some(self.image(spot, image)?.denser(resolution))
+                    Some(self.image(of, image)?.denser(resolution))
                 }
                 "filter" => {
                     let comma = function
                         .items
                         .iter()
                         .position(|own| *own == Value::Mark(','))?;
-                    let source = self.image(spot, function.items[..comma].first()?)?;
+                    let source = self.image(of, function.items[..comma].first()?)?;
                     let filters = match &function.items[comma + 1..] {
                         [] => return None,
                         [only] => only.clone(),
@@ -965,7 +999,7 @@ impl<'a> Painter<'a> {
                 }
                 "cross-fade" | "-webkit-cross-fade" => {
                     let mut own = function.items.iter();
-                    own.find_map(|item| self.image(spot, item))
+                    own.find_map(|item| self.image(of, item))
                 }
                 _ => None,
             },
@@ -975,7 +1009,7 @@ impl<'a> Painter<'a> {
     }
 
     /// Returns the picture at an address.
-    fn pixels(&self, address: &'a str, style: &Rc<Style>) -> Option<Image<'a>> {
+    fn pixels<'v>(&self, address: &'v str, style: &Rc<Style>) -> Option<Image<'v>> {
         let own = self.stage.picture(address, style)?;
         Some(match own.vector {
             Some(vector) => Image::Vector(vector, own.natural),
@@ -997,7 +1031,7 @@ impl<'a> Painter<'a> {
     /// inside it.
     pub(crate) fn filtered(
         &mut self,
-        spot: u32,
+        of: Of<'_>,
         source: &Image<'_>,
         filters: &Value,
         tile: &Rect,
@@ -1019,10 +1053,10 @@ impl<'a> Painter<'a> {
         let mut outline = Outline::default();
         paint::add_rect(&mut outline, &own);
         let (mut surface, _) = self.apart(Area::around(&own.mapped(&scale)), |painter| {
-            painter.picture(spot, source, &own, (&outline, &own), &scale, Blend::Over);
+            painter.picture(of, source, &own, (&outline, &own), &scale, Blend::Over);
         })?;
-        let node = self.view.tree[self.spot(spot).fragment.id].node?;
-        let style = self.style(spot);
+        let (style, node) = self.looks(of);
+        let node = node?;
         self.change(
             &mut surface,
             node,
@@ -1037,9 +1071,9 @@ impl<'a> Painter<'a> {
 
     /// Paints a picture into a rectangle, only inside of an outline that has
     /// its own rectangle. `part` is the part of the picture that is used.
-    pub(crate) fn picture(
+    pub(crate) fn picture<'s>(
         &mut self,
-        spot: u32,
+        of: impl Into<Of<'s>>,
         image: &Image<'_>,
         tile: &Rect,
         (outline, rect): (&Outline, &Rect),
@@ -1049,7 +1083,8 @@ impl<'a> Painter<'a> {
         if tile.is_empty() {
             return;
         }
-        let style = self.style(spot);
+        let of = of.into();
+        let style = self.looks(of).0;
         let moved = matrix.after(&Matrix {
             dx: tile.x,
             dy: tile.y,
@@ -1059,14 +1094,12 @@ impl<'a> Painter<'a> {
             Image::Plain(color) => Source::Color(paint::premultiply(*color)),
             Image::File(address, natural) => {
                 let is_seen = self.reaches(&tile.shared(rect), matrix);
-                let surface = is_seen
-                    .then(|| self.stage.pixels(address, self.style(spot)))
-                    .flatten();
+                let surface = is_seen.then(|| self.stage.pixels(address, style)).flatten();
                 let Some(surface) = surface else {
                     return;
                 };
                 let own = Image::Pixels(surface, *natural);
-                return self.picture(spot, &own, tile, (outline, rect), matrix, blend);
+                return self.picture(of, &own, tile, (outline, rect), matrix, blend);
             }
             Image::Vector(document, natural) => {
                 let size = (f64::from(tile.width), f64::from(tile.height));
@@ -1074,14 +1107,14 @@ impl<'a> Painter<'a> {
                     return;
                 };
                 let own = Image::Pixels(surface, *natural);
-                return self.picture(spot, &own, tile, (outline, rect), matrix, blend);
+                return self.picture(of, &own, tile, (outline, rect), matrix, blend);
             }
             Image::Filtered(source, filters) => {
-                let Some(surface) = self.filtered(spot, source, filters, tile) else {
+                let Some(surface) = self.filtered(of, source, filters, tile) else {
                     return;
                 };
                 let own = Image::Pixels(Arc::new(surface), source.natural());
-                return self.picture(spot, &own, tile, (outline, rect), matrix, blend);
+                return self.picture(of, &own, tile, (outline, rect), matrix, blend);
             }
             Image::Pixels(surface, _) => {
                 let (width, height) = (surface.width as f32, surface.height as f32);
@@ -1142,7 +1175,7 @@ impl<'a> Painter<'a> {
     #[allow(clippy::too_many_arguments)]
     fn tiles(
         &mut self,
-        spot: u32,
+        of: Of<'_>,
         layer: &Layer<'_>,
         image: &Image<'_>,
         boxes: &Boxes,
@@ -1151,20 +1184,22 @@ impl<'a> Painter<'a> {
         blend: Blend,
     ) {
         let mut area = boxes.part(layer.origin).0;
-        let place = &self.places[spot as usize];
-        if layer.is_fixed && place.map.is_none() {
-            area = Rect::new(
-                -place.x as f32,
-                -place.y as f32,
-                self.view.size.width.to_f32(),
-                self.view.size.height.to_f32(),
-            );
-        }
-        if layer.is_local && self.view.is_scroller(spot) {
-            area = self.scrolled_area(spot, area, &boxes.padding);
+        if let Of::Spot(spot) = of {
+            let place = &self.places[spot as usize];
+            if layer.is_fixed && place.map.is_none() {
+                area = Rect::new(
+                    -place.x as f32,
+                    -place.y as f32,
+                    self.view.size.width.to_f32(),
+                    self.view.size.height.to_f32(),
+                );
+            }
+            if layer.is_local && self.view.is_scroller(spot) {
+                area = self.scrolled_area(spot, area, &boxes.padding);
+            }
         }
         let room = (f64::from(area.width), f64::from(area.height));
-        let natural = image.natural().times(self.style(spot).zoom);
+        let natural = image.natural().times(self.looks(of).0.zoom);
         let (mut width, mut height) = sized(layer.size, &natural, room);
         let is_auto = |at: usize| layer.size.get(at).is_none_or(|own| own.is(Word::AUTO));
         if let Some(ratio) = natural.ratio {
@@ -1184,10 +1219,10 @@ impl<'a> Painter<'a> {
         let own = match image {
             _ if !self.reaches(rect, matrix) => return,
             Image::Vector(document, natural) => self
-                .vector(*document, (width, height), self.style(spot))
+                .vector(*document, (width, height), self.looks(of).0)
                 .map(|surface| Image::Pixels(surface, *natural)),
             Image::File(address, natural) => {
-                let surface = self.stage.pixels(address, self.style(spot));
+                let surface = self.stage.pixels(address, self.looks(of).0);
                 surface.map(|surface| Image::Pixels(surface, *natural))
             }
             _ => None,
@@ -1235,7 +1270,7 @@ impl<'a> Painter<'a> {
                     part: [0.0, 0.0, own_width, own_height],
                     projection: Projection::from(&map),
                     repeats: (across.step.is_some(), down.step.is_some()),
-                    smoothing: Self::smoothing(self.style(spot)),
+                    smoothing: Self::smoothing(self.looks(of).0),
                 }))
             };
             let mut seen = *rect;
@@ -1262,7 +1297,7 @@ impl<'a> Painter<'a> {
         );
         if (is_large || covers(&first, rect)) && covers(&self.snap(&first, matrix), rect) {
             let own = self.snap(&first, matrix);
-            return self.picture(spot, image, &own, (outline, rect), matrix, blend);
+            return self.picture(of, image, &own, (outline, rect), matrix, blend);
         }
         let columns = across.starts(rect.x.into(), rect.right().into());
         let rows = down.starts(rect.y.into(), rect.bottom().into());
@@ -1274,7 +1309,7 @@ impl<'a> Painter<'a> {
                 for x in &columns {
                     let own = Rect::new(*x as f32, *y as f32, first.width, first.height);
                     let own = painter.snap(&own, matrix);
-                    painter.picture(spot, image, &own, (outline, rect), matrix, blend);
+                    painter.picture(of, image, &own, (outline, rect), matrix, blend);
                 }
             }
         });
@@ -1295,6 +1330,86 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// Returns the style something painted for has, and its element.
+    fn looks<'s>(&self, of: Of<'s>) -> (&'s Rc<Style>, Option<NodeRef>)
+    where
+        'a: 's,
+    {
+        match of {
+            Of::Spot(spot) => {
+                let node = self.view.tree[self.spot(spot).fragment.id].node;
+                (self.style(spot), node)
+            }
+            Of::Element(node, style) => (style, Some(node)),
+        }
+    }
+
+    /// Returns how much of an element of a drawing is seen through the
+    /// pictures of its `mask-image`, on a surface of the size of `area`.
+    /// `matrix` leads from the units of the drawing to that surface, `fill` is
+    /// the box around the element's shape, `stroke` the one around its stroke
+    /// and `view` the size of the drawing.
+    pub(crate) fn drawing_mask(
+        &mut self,
+        node: NodeRef,
+        style: &Rc<Style>,
+        area: Area,
+        matrix: &Matrix,
+        (fill, stroke): (Rect, Rect),
+        view: Rect,
+    ) -> Option<Surface> {
+        let layers = masks(style);
+        let of = Of::Element(node, style);
+        let size = Area::new(0, 0, area.width(), area.height());
+        let mut has_picture = false;
+        let made = self.apart(size, |painter| {
+            for (at, layer) in layers.iter().enumerate().rev() {
+                let is_last = at + 1 == layers.len();
+                let Some(image) = painter.image(of, layer.image) else {
+                    continue;
+                };
+                has_picture = true;
+                let part = |word: Word| match word {
+                    Word::VIEW_BOX => view,
+                    Word::FILL_BOX | Word::CONTENT_BOX | Word::PADDING_BOX => fill,
+                    _ => stroke,
+                };
+                let boxes = Boxes {
+                    border: part(layer.origin),
+                    padding: part(layer.origin),
+                    content: part(layer.origin),
+                    corners: Corners::default(),
+                    sides: [0.0; 4],
+                    paddings: [0.0; 4],
+                };
+                let seen = match layer.clip {
+                    Word::NO_CLIP => paint::invert(matrix).map(|back| {
+                        let whole = Rect::new(0.0, 0.0, size.right as f32, size.bottom as f32);
+                        whole.mapped(&back)
+                    }),
+                    clip => Some(part(clip)),
+                };
+                let Some(seen) = seen else {
+                    continue;
+                };
+                let mut outline = Outline::default();
+                paint::add_rect(&mut outline, &seen);
+                let own = painter.apart(size, |painter| {
+                    let to = (&outline, &seen);
+                    painter.tiles(of, layer, &image, &boxes, to, matrix, Blend::Over);
+                });
+                if let Some((mut surface, _)) = own {
+                    if nth_word(style, Property::MASK_MODE, at) == Word::LUMINANCE {
+                        by_light(&mut surface);
+                    }
+                    let blend = if is_last { Blend::Over } else { layer.blend() };
+                    painter.draw(surface, (0, 0), 1.0, blend);
+                }
+            }
+        });
+        made.filter(|_| has_picture).map(|(surface, _)| surface)
+    }
+
     /// Makes the layer on top as opaque as the masks of a box are.
     pub(crate) fn mask(&mut self, spot: u32) {
         let style = self.style(spot);
@@ -1310,12 +1425,7 @@ impl<'a> Painter<'a> {
                 let blend = if at + 1 == layers.len() {
                     Blend::Over
                 } else {
-                    match layer.mix {
-                        Word::SUBTRACT => Blend::Out,
-                        Word::INTERSECT => Blend::In,
-                        Word::EXCLUDE => Blend::Xor,
-                        _ => Blend::Over,
-                    }
+                    layer.blend()
                 };
                 let node = painter.view.tree[painter.spot(spot).fragment.id].node;
                 let element = node.and_then(|node| painter.reference(node, layer.image));
@@ -1350,7 +1460,8 @@ impl<'a> Painter<'a> {
                         all,
                         |painter, outline, rect, matrix| {
                             let to = (outline, rect);
-                            painter.tiles(spot, layer, &image, &boxes, to, matrix, Blend::Over);
+                            let of = Of::Spot(spot);
+                            painter.tiles(of, layer, &image, &boxes, to, matrix, Blend::Over);
                         },
                     );
                 });
