@@ -1,6 +1,7 @@
 //! A page that was laid out: where everything is in the window, and in which
 //! order it is painted.
 
+use crate::anchor::Choice;
 use crate::engine::{Engine, INSETS, Pages, Space, length};
 use crate::fragment::{Fragment, Shape};
 use crate::geometry::{Bounds, Len, Offset, Size};
@@ -74,6 +75,8 @@ pub struct View {
     steps: OnceCell<Vec<Step>>,
     /// What the order of painting depends on.
     plan: OnceCell<Rc<Plan>>,
+    /// The fallbacks boxes placed by anchors were given, by box.
+    pub chosen: FastMap<u32, Choice>,
 }
 
 /// Where something is: a place, moved by a map if there is one.
@@ -969,6 +972,7 @@ impl View {
         let device = page.device();
         let size = Size::new(Len::px(device.width), Len::px(device.height));
         let mut spots = Vec::new();
+        let chosen;
         {
             let engine = Engine::new(&tree, page);
             let axes = engine.axes(BoxId::VIEW);
@@ -980,6 +984,7 @@ impl View {
             space.pages = pages.map(Pages::even);
             let fragment = engine.layout(BoxId::VIEW, &space);
             add_spots(&mut spots, &fragment, (Offset::default(), false), 0);
+            chosen = engine.chosen.take();
         }
         let long_lines = (0..spots.len() as u32)
             .filter(|spot| crate::ellipsis::counts_of(&spots[*spot as usize].fragment).is_some())
@@ -997,6 +1002,7 @@ impl View {
             by_box,
             steps: OnceCell::new(),
             plan: OnceCell::new(),
+            chosen,
         }
     }
 

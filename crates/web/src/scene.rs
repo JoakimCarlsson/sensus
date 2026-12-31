@@ -513,6 +513,11 @@ impl Page for Scene<'_> {
         own.opened_by.get()
     }
 
+    fn last_option(&self, node: NodeRef, pseudo: Option<PseudoKey>) -> Option<layout::Choice> {
+        self.looks.has_options.set(true);
+        self.looks.options.borrow().get(&(node, pseudo)).cloned()
+    }
+
     fn scroll(&self, node: NodeRef) -> (f64, f64) {
         self.has_read_scroll.set(true);
         element_info(node).map_or((0.0, 0.0), |info| info.scroll.get())

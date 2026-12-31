@@ -1,5 +1,6 @@
 //! Finding out how large boxes are, whatever is in them.
 
+use crate::anchor::Choice;
 use crate::fonts::Book;
 use crate::fragment::{Child, Edge, Extra, Fragment, Out, Shape};
 use crate::geometry::{Axes, Bounds, Edges, Len, Logical, Offset, Sides, Size};
@@ -223,6 +224,8 @@ pub struct Engine<'a> {
     pub lent: RefCell<HashMap<u32, Logical<Option<Lent>>>>,
     /// The parts of grids that boxes further in are placed in, by box.
     pub areas: RefCell<HashMap<u32, Bounds>>,
+    /// The fallbacks boxes placed by anchors were given, by box.
+    pub chosen: RefCell<FastMap<u32, Choice>>,
     /// What percentages of heights are of in the box that is asked for its
     /// sizes, if one is. That may not be known.
     whole: Cell<Option<Whole>>,
@@ -478,6 +481,7 @@ impl<'a> Engine<'a> {
             known: RefCell::new(known),
             lent: RefCell::default(),
             areas: RefCell::default(),
+            chosen: RefCell::default(),
             languages: RefCell::default(),
             whole: Cell::new(None),
             asked: Cell::new(false),

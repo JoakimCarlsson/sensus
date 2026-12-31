@@ -41,6 +41,7 @@ pub mod tree;
 mod trim;
 pub mod view;
 
+pub use anchor::Choice;
 pub use engine::{Engine, Pages, Space, length};
 pub use fonts::{Book, FontSet, Overrides, PageFace, Source, Used};
 pub use fragment::{Child, Extra, Fragment, Part, Rules, Shape};

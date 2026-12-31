@@ -2,7 +2,7 @@
 //! float beside them.
 
 use crate::align::{self, Placement};
-use crate::anchor::{Context, Placing, Resolved};
+use crate::anchor::{Choice, Context, Placing, Resolved};
 use crate::clamp::{self, Clamp, Open};
 use crate::engine::{Builder, Engine, Frame, INSETS, Pages, Space, length, size_names};
 use crate::exclusion::Area;
@@ -2066,8 +2066,7 @@ impl Engine<'_> {
         let placings = Placing::of(style, axes).with_fallbacks(style, axes);
         let mut tried: Vec<_> = placings
             .iter()
-            .map(|placing| placing.resolve(&context, style))
-            .enumerate()
+            .map(|(entry, placing)| (*entry, placing.resolve(&context, style)))
             .collect();
         let is_width = match style.word(Property::POSITION_TRY_ORDER) {
             Word::MOST_WIDTH => Some(true),
@@ -2086,8 +2085,24 @@ impl Engine<'_> {
                 std::cmp::Reverse(size - one.unwrap_or_default() - other.unwrap_or_default())
             });
         }
-        let mut base = None;
-        for (number, own) in &tried {
+        let has_fallbacks = !style.get(Property::POSITION_TRY_FALLBACKS).is(Word::NONE);
+        let own_node = &self.tree[out.id];
+        let last = own_node
+            .node
+            .filter(|_| has_fallbacks)
+            .and_then(|node| self.page.last_option(node, own_node.pseudo))
+            .filter(|last| last.counts(style, axes))
+            .map_or(0, |last| last.entry);
+        let kept = tried.iter().find(|(entry, _)| *entry == last);
+        let kept = kept.map_or(0, |(entry, _)| *entry);
+        if is_width.is_none()
+            && let Some(at) = tried.iter().position(|(entry, _)| *entry == kept)
+        {
+            tried[..=at].rotate_right(1);
+        }
+        let mut fallen = None;
+        let mut chosen = None;
+        for (entry, own) in &tried {
             let mut child = self.place_out(out, own.area, axes, holder, Some(own), None);
             let (at, size) = (child.at - own.area.at, child.fragment.size);
             let margin = child.fragment.margin;
@@ -2101,15 +2116,23 @@ impl Engine<'_> {
                 if context.hides(style, fits) {
                     Rc::make_mut(&mut child.fragment).is_hidden = true;
                 }
-                return child;
+                chosen = Some((*entry, child));
+                break;
             }
-            if *number == 0 {
-                base = Some(child);
+            if *entry == kept {
+                fallen = Some((*entry, child));
             }
         }
-        let mut child = base.expect("its own values are tried");
-        if context.hides(style, false) {
-            Rc::make_mut(&mut child.fragment).is_hidden = true;
+        let (entry, child) = chosen.unwrap_or_else(|| {
+            let (entry, mut child) = fallen.expect("the kept option is tried");
+            if context.hides(style, false) {
+                Rc::make_mut(&mut child.fragment).is_hidden = true;
+            }
+            (entry, child)
+        });
+        if has_fallbacks || style.get(Property::CONTAINER_TYPE).word() != Some(Word::NORMAL) {
+            let choice = Choice::new(entry, style, axes);
+            self.chosen.borrow_mut().insert(out.id.0, choice);
         }
         child
     }

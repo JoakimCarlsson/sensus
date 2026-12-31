@@ -399,11 +399,49 @@ impl Web {
                 };
             }
             let size = (width, height);
-            found.insert(node, Seen { size, scroll });
+            let is_anchored = kind.items().iter().any(|item| item.is(Word::ANCHORED));
+            let anchored = is_anchored.then(|| {
+                let id = view.spot(number).fragment.id;
+                let choice = view.chosen.get(&id.0);
+                css::container::Anchored {
+                    entry: choice.map_or(0, |choice| choice.entry),
+                    around: choice.map_or(HORIZONTAL, |choice| choice.around),
+                }
+            });
+            let seen = Seen {
+                size,
+                scroll,
+                anchored,
+            };
+            found.insert(node, seen);
         }
         found
     }
+
+    /// Notes which fallbacks the boxes placed by anchors in a document have as
+    /// it is shown, to be tried first from now on.
+    pub fn note_options(&self, document: NodeRef) {
+        let looks = info(document).and_then(|info| info.looks.borrow().clone());
+        if !looks.is_some_and(|looks| looks.has_options.get()) {
+            return;
+        }
+        let Some((scene, view)) = self.view_of(document) else {
+            return;
+        };
+        let chosen = view.chosen.iter().filter_map(|(id, choice)| {
+            let own = &view.tree[layout::tree::BoxId(*id)];
+            Some(((own.node?, own.pseudo), choice.clone()))
+        });
+        *scene.looks.options.borrow_mut() = chosen.collect();
+    }
 }
+
+/// How lines run that go from left to right and follow each other down.
+const HORIZONTAL: css::Flow = css::Flow {
+    is_vertical: false,
+    is_flipped: false,
+    is_reversed: false,
+};
 
 impl Web {
     /// Brings everything that is scrolled further than it can be back.

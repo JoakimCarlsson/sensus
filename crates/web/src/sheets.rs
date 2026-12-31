@@ -111,6 +111,11 @@ pub struct Looks {
     pub carousel: RefCell<crate::carousel::Carousel>,
     /// The boxes that was found out from.
     pub fitted: Cell<*const layout::View>,
+    /// The fallbacks boxes placed by anchors had when the page was last
+    /// shown.
+    pub options: RefCell<Options>,
+    /// Whether such a fallback was ever asked for.
+    pub has_options: Cell<bool>,
 }
 
 impl Default for Looks {
@@ -125,10 +130,15 @@ impl Default for Looks {
             asks: Cell::default(),
             seen: RefCell::default(),
             carousel: RefCell::default(),
+            options: RefCell::default(),
+            has_options: Cell::default(),
             fitted: Cell::new(std::ptr::null()),
         }
     }
 }
+
+/// The fallbacks of anchor positioning, by element and pseudo-element.
+pub type Options = dom::FastMap<(NodeRef, Option<css::cascade::PseudoKey>), layout::Choice>;
 
 /// How a container was laid out.
 #[derive(Clone, Copy, PartialEq)]
@@ -137,6 +147,9 @@ pub struct Seen {
     pub size: (f64, f64),
     /// How it is scrolled.
     pub scroll: css::container::ScrollState,
+    /// Which fallback of anchor positioning it has, if it can be asked for
+    /// that.
+    pub anchored: Option<css::container::Anchored>,
 }
 
 /// Reports whether the rules of a sheet depend on how containers are laid out.

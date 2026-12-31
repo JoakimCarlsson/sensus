@@ -138,6 +138,7 @@ impl Web {
                 self.plan_motion(scope.document());
                 self.settle_skipping(scope.document());
                 self.fix_focus(scope.document());
+                self.note_options(scope.document());
             }
         }
         self.follow_processors();

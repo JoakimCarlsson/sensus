@@ -4,6 +4,7 @@ use crate::Word;
 use crate::condition::{self, Condition};
 use crate::media::{self, Feature, Sign, read_feature};
 use crate::parse::{Input, split};
+use crate::position_area;
 use crate::property::{Flow, Property};
 use crate::style::{Basis, compute};
 use crate::token::Token;
@@ -24,6 +25,8 @@ pub enum ContainerTest {
     Style(Box<Condition<StyleTest>>),
     /// The state of scrolling.
     Scroll(Box<Condition<ScrollTest>>),
+    /// Which fallback of anchor positioning is applied.
+    Anchored(Box<Condition<AnchoredTest>>),
 }
 
 impl Display for ContainerTest {
@@ -33,6 +36,7 @@ impl Display for ContainerTest {
             ContainerTest::Late(text) => f.write_str(text),
             ContainerTest::Style(condition) => write_inside(f, "style", condition),
             ContainerTest::Scroll(condition) => write_inside(f, "scroll-state", condition),
+            ContainerTest::Anchored(condition) => write_inside(f, "anchored", condition),
         }
     }
 }
@@ -179,6 +183,128 @@ impl ScrollTest {
     }
 }
 
+/// A test of the fallback that is applied to a box placed by an anchor.
+#[derive(Clone, PartialEq, Debug)]
+pub enum AnchoredTest {
+    /// Whether any of them is.
+    Applied,
+    /// Whether none is.
+    Unapplied,
+    /// Whether it is one with this rule of `@position-try` and these tactics.
+    Tried(Option<Atom>, Vec<Word>),
+    /// Whether it is a `position-area` with these keywords, where nothing
+    /// stands for `any`.
+    Area(Vec<Option<Word>>),
+}
+
+impl Display for AnchoredTest {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("fallback")?;
+        match self {
+            AnchoredTest::Applied => Ok(()),
+            AnchoredTest::Unapplied => f.write_str(": none"),
+            AnchoredTest::Tried(name, tactics) => {
+                f.write_str(":")?;
+                if let Some(name) = name {
+                    let mut out = String::new();
+                    write_name(&mut out, name.as_str());
+                    write!(f, " {out}")?;
+                }
+                tactics
+                    .iter()
+                    .try_for_each(|tactic| write!(f, " {}", tactic.name()))
+            }
+            AnchoredTest::Area(words) => {
+                f.write_str(":")?;
+                words
+                    .iter()
+                    .try_for_each(|word| write!(f, " {}", word.map_or("any", Word::name)))
+            }
+        }
+    }
+}
+
+/// Which fallback a box placed by an anchor has, and how the lines of its
+/// containing block run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Anchored {
+    /// Its place in `position-try-fallbacks`, counted from 1, or 0 for none.
+    pub entry: usize,
+    /// How the lines of the containing block run.
+    pub around: Flow,
+}
+
+/// Reports whether a word is a tactic of `position-try-fallbacks`.
+fn is_tactic(word: Word) -> bool {
+    matches!(
+        word,
+        Word::FLIP_BLOCK | Word::FLIP_INLINE | Word::FLIP_START | Word::FLIP_X | Word::FLIP_Y
+    )
+}
+
+impl AnchoredTest {
+    /// Reports whether a box is as asked, given the fallback it has, the value
+    /// of its `position-try-fallbacks` and how its own lines run.
+    pub fn holds(&self, state: Anchored, fallbacks: &Value, own: Flow) -> bool {
+        let entry = state.entry.checked_sub(1).and_then(|at| {
+            let mut entries = fallbacks.items().split(|item| *item == Value::Mark(','));
+            entries.nth(at)
+        });
+        let Some(entry) = entry else {
+            return *self == AnchoredTest::Unapplied;
+        };
+        let entry = match entry {
+            [Value::List(items)] => &items[..],
+            entry => entry,
+        };
+        let name = entry.iter().find_map(|item| match item {
+            Value::Name(name) => Some(*name),
+            _ => None,
+        });
+        let mut words = entry.iter().filter_map(Value::word);
+        let is_tried = name.is_some() || words.clone().any(is_tactic);
+        match self {
+            AnchoredTest::Applied => true,
+            AnchoredTest::Unapplied => false,
+            AnchoredTest::Tried(wanted, tactics) => {
+                is_tried && *wanted == name && words.eq(tactics.iter().copied())
+            }
+            AnchoredTest::Area(wanted) => {
+                let applied = position_area::cells(entry, state.around, own);
+                !is_tried
+                    && words.next().is_some()
+                    && applied.is_some_and(|applied| fits_area(wanted, applied, state.around, own))
+            }
+        }
+    }
+}
+
+/// Reports whether the cells of an applied `position-area` are those the
+/// keywords of a query ask for. An axis that `any` stands for, or that a lone
+/// keyword of the other one says nothing about, may be anything.
+fn fits_area(
+    wanted: &[Option<Word>],
+    applied: [position_area::Cells; 2],
+    around: Flow,
+    own: Flow,
+) -> bool {
+    let read = |filler: Word| {
+        let items: Vec<Value> = wanted
+            .iter()
+            .map(|word| word.unwrap_or(filler).into())
+            .collect();
+        position_area::cells(&items, around, own)
+    };
+    let (Some(one), Some(other)) = (read(Word::SPAN_ALL), read(Word::CENTER)) else {
+        return false;
+    };
+    let is_lone = matches!(wanted, [Some(word)] if !matches!(*word, Word::CENTER | Word::SPAN_ALL));
+    (0..2).all(|axis| {
+        let is_free = one[axis] != other[axis] || is_lone && one[axis] == (0, 3);
+        is_free || one[axis] == applied[axis]
+    })
+}
+
 /// The name and condition of `@container`.
 #[derive(Clone, PartialEq, Debug)]
 pub struct ContainerQuery {
@@ -212,6 +338,7 @@ impl ContainerQuery {
                 ContainerTest::Size(_) | ContainerTest::Late(_) => true,
                 ContainerTest::Style(inner) => inner.is_known(&|_| true),
                 ContainerTest::Scroll(inner) => inner.is_known(&|_| true),
+                ContainerTest::Anchored(inner) => inner.is_known(&|_| true),
             })
         })
     }
@@ -239,6 +366,8 @@ pub struct Needs {
     pub block: bool,
     /// The state of scrolling.
     pub scroll: bool,
+    /// The fallback of anchor positioning.
+    pub anchored: bool,
 }
 
 impl Needs {
@@ -254,6 +383,7 @@ impl Needs {
                 }
             }
             Condition::Test(ContainerTest::Scroll(_)) => self.scroll = true,
+            Condition::Test(ContainerTest::Anchored(_)) => self.anchored = true,
             Condition::Test(ContainerTest::Style(_)) | Condition::Unknown(_) => {}
             Condition::Not(inner) | Condition::Group(inner) => self.add(inner),
             Condition::And(list) | Condition::Or(list) => {
@@ -277,7 +407,7 @@ impl Needs {
     /// Reports whether an element with a `container-type` can be asked.
     pub fn fit(self, kind: &Value, is_vertical: bool) -> bool {
         let has = |word: Word| kind.items().iter().any(|item| item.is(word));
-        if self.scroll && !has(Word::SCROLL_STATE) {
+        if self.scroll && !has(Word::SCROLL_STATE) || self.anchored && !has(Word::ANCHORED) {
             return false;
         }
         if has(Word::SIZE) {
@@ -352,18 +482,18 @@ pub fn read_size(text: &str) -> Option<Feature> {
 /// Reads a test of a container.
 fn read_test(input: &mut Input) -> Option<ContainerTest> {
     if let Some(Token::Function(name)) = input.peek() {
-        let is_style = name.eq_ignore_ascii_case("style");
-        if !is_style && !name.eq_ignore_ascii_case("scroll-state") {
+        let name = name.to_ascii_lowercase();
+        if !matches!(name.as_str(), "style" | "scroll-state" | "anchored") {
             return None;
         }
         input.next();
         let from = input.offset();
         let end = input.skip_group();
         let text = input.between(from, end);
-        return Some(if is_style {
-            ContainerTest::Style(Box::new(read_inside(text, &read_style)?))
-        } else {
-            ContainerTest::Scroll(Box::new(read_inside(text, &read_scroll)?))
+        return Some(match name.as_str() {
+            "style" => ContainerTest::Style(Box::new(read_inside(text, &read_style)?)),
+            "anchored" => ContainerTest::Anchored(Box::new(read_inside(text, &read_anchored)?)),
+            _ => ContainerTest::Scroll(Box::new(read_inside(text, &read_scroll)?)),
         });
     }
     if input.peek() != Some(&Token::ParenOpen) {
@@ -494,6 +624,52 @@ fn split_plain(text: &str) -> Option<()> {
         }
     }
     Some(())
+}
+
+/// Reads a test of the fallback of a box placed by an anchor.
+fn read_anchored(text: &str) -> Option<AnchoredTest> {
+    let (name, value) = match text.split_once(':') {
+        Some((name, value)) => (name, Some(value)),
+        None => (text, None),
+    };
+    if !name.trim().eq_ignore_ascii_case("fallback") {
+        return None;
+    }
+    let Some(value) = value else {
+        return Some(AnchoredTest::Applied);
+    };
+    let (mut name, mut tactics, mut area) = (None, Vec::new(), Vec::new());
+    for part in value.split_ascii_whitespace() {
+        if part.starts_with("--") {
+            if name.replace(Atom::new(part)).is_some() {
+                return None;
+            }
+            continue;
+        }
+        let word = Word::find(&part.to_ascii_lowercase());
+        match word {
+            Some(word) if is_tactic(word) && !tactics.contains(&word) => tactics.push(word),
+            Some(word) if position_area::is_keyword(word) => area.push(Some(word)),
+            _ if part.eq_ignore_ascii_case("any") => area.push(None),
+            Some(Word::NONE) if value.trim().eq_ignore_ascii_case("none") => {
+                return Some(AnchoredTest::Unapplied);
+            }
+            _ => return None,
+        }
+    }
+    let is_tried = name.is_some() || !tactics.is_empty();
+    let is_area = match area[..] {
+        [] => false,
+        [_] => true,
+        [Some(one), Some(other)] => position_area::canonical(&[one, other]).is_some(),
+        [_, _] => true,
+        _ => return None,
+    };
+    match (is_tried, is_area) {
+        (true, false) if area.is_empty() => Some(AnchoredTest::Tried(name, tactics)),
+        (false, true) => Some(AnchoredTest::Area(area)),
+        _ => None,
+    }
 }
 
 /// Reads a test of how a container is scrolled.

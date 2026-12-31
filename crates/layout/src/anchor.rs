@@ -10,7 +10,7 @@ use css::calc::Calc;
 use css::style::Style;
 use css::transform::Matrix;
 use css::value::{Function, Value};
-use css::{Property, Word};
+use css::{Flow, Property, Word};
 use dom::Atom;
 
 /// The properties of sizes: width and height, then the smallest and the largest.
@@ -23,13 +23,11 @@ const SIZES: [Property; 6] = [
     Property::MAX_HEIGHT,
 ];
 
-/// The cells of `position-area` in one direction, as the first line and the
-/// last of the four around the containing block and the anchor.
-type Cells = (u8, u8);
+use css::position_area::Cells;
 
 /// The values that say where a box goes and how large it is, which the
 /// fallbacks of `position-try-fallbacks` change.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Placing {
     /// The insets, clockwise from the top.
     inset: [Value; 4],
@@ -41,6 +39,69 @@ pub struct Placing {
     align: [Value; 2],
     /// The cells of `position-area` across and down.
     area: Option<[Cells; 2]>,
+}
+
+/// The fallback a box placed by an anchor was given.
+#[derive(Clone, PartialEq)]
+pub struct Choice {
+    /// Its place in `position-try-fallbacks`, counted from 1, or 0 for the
+    /// values of the box itself.
+    pub entry: usize,
+    /// How the lines of the containing block run.
+    pub around: Flow,
+    /// What the fallbacks were when it was chosen. It counts only while they
+    /// stay the same.
+    stamp: Stamp,
+}
+
+/// The values of `position-try-fallbacks` and `position-try-order` and what
+/// the named rules of `@position-try` come to.
+#[derive(Clone, PartialEq)]
+struct Stamp {
+    /// The value of `position-try-fallbacks`.
+    fallbacks: Value,
+    /// The value of `position-try-order`.
+    order: Value,
+    /// What the named rules make of the values that place the box.
+    rules: Vec<Placing>,
+}
+
+impl Stamp {
+    /// Reads the stamp of a style, in a holder whose lines run as `axes` says.
+    fn of(style: &Style, axes: Axes) -> Stamp {
+        let tried = style.tried.iter().flat_map(|list| list.iter());
+        Stamp {
+            fallbacks: style.get(Property::POSITION_TRY_FALLBACKS).clone(),
+            order: style.get(Property::POSITION_TRY_ORDER).clone(),
+            rules: tried.map(|(_, own)| Placing::of(own, axes)).collect(),
+        }
+    }
+}
+
+impl Choice {
+    /// Returns the choice of an entry for a box with a style, in a holder
+    /// whose lines run as `axes` says.
+    pub fn new(entry: usize, style: &Style, axes: Axes) -> Choice {
+        Choice {
+            entry,
+            around: flow_of(axes),
+            stamp: Stamp::of(style, axes),
+        }
+    }
+
+    /// Reports whether the choice still counts for a box with a style.
+    pub fn counts(&self, style: &Style, axes: Axes) -> bool {
+        self.stamp == Stamp::of(style, axes)
+    }
+}
+
+/// Returns how lines run the way styles say it.
+fn flow_of(axes: Axes) -> Flow {
+    Flow {
+        is_vertical: axes.is_vertical,
+        is_flipped: axes.is_flipped,
+        is_reversed: axes.is_reversed != axes.is_rising,
+    }
 }
 
 /// What a [`Placing`] comes to for a box and its anchor.
@@ -181,10 +242,10 @@ impl Placing {
             inset: INSETS.map(|property| style.get(property).clone()),
             margin: MARGINS.map(|property| style.get(property).clone()),
             size: SIZES.map(|property| style.get(property).clone()),
-            area: read_area(
+            area: css::position_area::cells(
                 style.get(Property::POSITION_AREA).items(),
-                axes,
-                Axes::of(style),
+                flow_of(axes),
+                style.flow(),
             ),
             align: if axes.is_vertical {
                 [Property::ALIGN_SELF, Property::JUSTIFY_SELF]
@@ -196,14 +257,16 @@ impl Placing {
     }
 
     /// Returns the placings to try one after the other: this one and what
-    /// `position-try-fallbacks` of a style makes of it.
-    pub fn with_fallbacks(self, style: &Style, axes: Axes) -> Vec<Placing> {
+    /// `position-try-fallbacks` of a style makes of it, each with its place in
+    /// that value, counted from 1, and 0 for this one.
+    pub fn with_fallbacks(self, style: &Style, axes: Axes) -> Vec<(usize, Placing)> {
         let value = style.get(Property::POSITION_TRY_FALLBACKS);
-        let mut made = vec![self];
+        let mut made = vec![(0, self)];
         if value.is(Word::NONE) {
             return made;
         }
-        for entry in value.items().split(|item| *item == Value::Mark(',')) {
+        let entries = value.items().split(|item| *item == Value::Mark(','));
+        for (at, entry) in entries.enumerate() {
             let entry = match entry {
                 [Value::List(items)] => &items[..],
                 entry => entry,
@@ -220,7 +283,7 @@ impl Placing {
                     };
                     Placing::of(other, axes)
                 }
-                None => made[0].clone(),
+                None => made[0].1.clone(),
             };
             let tactics = entry.iter().filter_map(Value::word).filter(|word| {
                 matches!(
@@ -244,14 +307,15 @@ impl Placing {
                 }
             }
             if !is_known && name.is_none() {
-                let Some(area) = read_area(entry, axes, Axes::of(style)) else {
+                let cells = css::position_area::cells(entry, flow_of(axes), style.flow());
+                let Some(area) = cells else {
                     continue;
                 };
                 own.area = Some(area);
                 is_known = true;
             }
             if is_known || name.is_some() {
-                made.push(own);
+                made.push((at + 1, own));
             }
         }
         made
@@ -768,12 +832,7 @@ impl Context<'_> {
 /// Reports whether the first edge of a direction is at the right, or at the
 /// bottom.
 fn is_reversed(axes: Axes, is_x: bool) -> bool {
-    match (axes.is_vertical, is_x) {
-        (true, true) => axes.is_flipped,
-        (false, true) => axes.is_reversed,
-        (true, false) => axes.is_reversed != axes.is_rising,
-        (false, false) => false,
-    }
+    css::position_area::is_reversed(flow_of(axes), is_x)
 }
 
 /// Reports whether a value of `anchor-name` or `anchor-scope` has a name.
@@ -875,74 +934,4 @@ fn swapped_word(word: Word) -> Word {
         Word::INLINE => Word::BLOCK,
         other => other,
     }
-}
-
-/// Reads the value of `position-area` as cells across and down, for a holder
-/// whose lines run as `around` says and a box whose lines run as `own` says,
-/// which is what `self-` words go by.
-fn read_area(items: &[Value], around: Axes, own: Axes) -> Option<[Cells; 2]> {
-    let mut words = items.iter().filter_map(Value::word).map(|word| {
-        let name = word.name();
-        let is_self = name.contains("self-");
-        let axes = if is_self { own } else { around };
-        let name = name.strip_prefix("self-").unwrap_or(name);
-        let (is_span, name) = match name.strip_prefix("span-") {
-            Some(rest) => (true, rest.strip_prefix("self-").unwrap_or(rest)),
-            None => (false, name),
-        };
-        let (axis, side) = match name {
-            "left" | "right" => (Some(0), name),
-            "top" | "bottom" => (Some(1), name),
-            "x-start" => (Some(0), "start"),
-            "x-end" => (Some(0), "end"),
-            "y-start" => (Some(1), "start"),
-            "y-end" => (Some(1), "end"),
-            "block-start" => (Some(usize::from(!axes.is_vertical)), "start"),
-            "block-end" => (Some(usize::from(!axes.is_vertical)), "end"),
-            "inline-start" => (Some(usize::from(axes.is_vertical)), "start"),
-            "inline-end" => (Some(usize::from(axes.is_vertical)), "end"),
-            other => (None, other),
-        };
-        (axis, is_span, side, axes)
-    });
-    let first = words.next()?;
-    let second = words.next();
-    if first.2 == "none" {
-        return None;
-    }
-    let cells = |axis: usize, (_, is_span, side, axes): (Option<usize>, bool, &str, Axes)| {
-        let low: Cells = if is_span { (0, 2) } else { (0, 1) };
-        let high: Cells = if is_span { (1, 3) } else { (2, 3) };
-        match side {
-            "left" | "top" => low,
-            "right" | "bottom" => high,
-            "start" if is_reversed(axes, axis == 0) => high,
-            "start" => low,
-            "end" if is_reversed(axes, axis == 0) => low,
-            "end" => high,
-            "center" => (1, 2),
-            _ => (0, 3),
-        }
-    };
-    let block = usize::from(!first.3.is_vertical);
-    let inline = usize::from(first.3.is_vertical);
-    let mut made = [(0, 3); 2];
-    match second {
-        Some(second) => {
-            let one = first
-                .0
-                .or_else(|| second.0.map(|axis| 1 - axis))
-                .unwrap_or(block);
-            made[one] = cells(one, first);
-            made[1 - one] = cells(1 - one, second);
-        }
-        None => match first.0 {
-            Some(axis) => made[axis] = cells(axis, first),
-            None => {
-                made[block] = cells(block, first);
-                made[inline] = cells(inline, first);
-            }
-        },
-    }
-    Some(made)
 }

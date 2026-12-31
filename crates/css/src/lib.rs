@@ -22,7 +22,7 @@ pub mod media;
 pub mod movement;
 mod names;
 pub mod parse;
-mod position_area;
+pub mod position_area;
 mod property;
 pub mod register;
 mod rules;

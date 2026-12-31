@@ -1,5 +1,6 @@
 //! The boxes elements make.
 
+use crate::anchor::Choice;
 use crate::counters::{CounterStyles, Counters, Tally, pairs};
 use crate::fonts::Book;
 use css::cascade::{PseudoKey, as_block};
@@ -222,6 +223,12 @@ pub trait Page {
 
     /// Returns the element that opened a popover, if it is shown.
     fn invoker(&self, node: NodeRef) -> Option<NodeRef>;
+
+    /// Returns the fallback a box placed by an anchor was given when the page
+    /// was last shown.
+    fn last_option(&self, _node: NodeRef, _pseudo: Option<PseudoKey>) -> Option<Choice> {
+        None
+    }
 }
 
 /// Where the text of a box comes from.

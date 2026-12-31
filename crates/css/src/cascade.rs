@@ -2238,6 +2238,11 @@ impl Styles {
                 let state = environment.scroll_state(found)?;
                 inner.holds(&|test| Some(test.holds(&state, style.flow())))
             }
+            ContainerTest::Anchored(inner) => {
+                let state = environment.anchored(found)?;
+                let fallbacks = style.get(Property::POSITION_TRY_FALLBACKS);
+                inner.holds(&|test| Some(test.holds(state, fallbacks, style.flow())))
+            }
         });
         holds == Some(true)
     }

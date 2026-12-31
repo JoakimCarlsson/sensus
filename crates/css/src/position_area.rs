@@ -1,7 +1,93 @@
 //! The keywords of `position-area`: which go together, in which order they are
 //! written and what they are computed to.
 
+use crate::property::Flow;
+use crate::value::Value;
 use crate::word::Word;
+
+/// The cells of `position-area` in one direction, as the first line and the
+/// last of the four around the containing block and the anchor.
+pub type Cells = (u8, u8);
+
+/// Reports whether the first edge of a direction is at the right, with `is_x`,
+/// or at the bottom.
+pub fn is_reversed(flow: Flow, is_x: bool) -> bool {
+    match (flow.is_vertical, is_x) {
+        (true, true) => flow.is_flipped,
+        (false, true) | (true, false) => flow.is_reversed,
+        (false, false) => false,
+    }
+}
+
+/// Reads the value of `position-area` as cells across and down, for a holder
+/// whose lines run as `around` says and a box whose lines run as `own` says,
+/// which is what `self-` words go by. Returns nothing for `none`.
+pub fn cells(items: &[Value], around: Flow, own: Flow) -> Option<[Cells; 2]> {
+    let mut words = items.iter().filter_map(Value::word).map(|word| {
+        let name = word.name();
+        let is_self = name.contains("self-");
+        let flow = if is_self { own } else { around };
+        let name = name.strip_prefix("self-").unwrap_or(name);
+        let (is_span, name) = match name.strip_prefix("span-") {
+            Some(rest) => (true, rest.strip_prefix("self-").unwrap_or(rest)),
+            None => (false, name),
+        };
+        let (axis, side) = match name {
+            "left" | "right" => (Some(0), name),
+            "top" | "bottom" => (Some(1), name),
+            "x-start" => (Some(0), "start"),
+            "x-end" => (Some(0), "end"),
+            "y-start" => (Some(1), "start"),
+            "y-end" => (Some(1), "end"),
+            "block-start" => (Some(usize::from(!flow.is_vertical)), "start"),
+            "block-end" => (Some(usize::from(!flow.is_vertical)), "end"),
+            "inline-start" => (Some(usize::from(flow.is_vertical)), "start"),
+            "inline-end" => (Some(usize::from(flow.is_vertical)), "end"),
+            other => (None, other),
+        };
+        (axis, is_span, side, flow)
+    });
+    let first = words.next()?;
+    let second = words.next();
+    if first.2 == "none" {
+        return None;
+    }
+    let cells = |axis: usize, (_, is_span, side, flow): (Option<usize>, bool, &str, Flow)| {
+        let low: Cells = if is_span { (0, 2) } else { (0, 1) };
+        let high: Cells = if is_span { (1, 3) } else { (2, 3) };
+        match side {
+            "left" | "top" => low,
+            "right" | "bottom" => high,
+            "start" if is_reversed(flow, axis == 0) => high,
+            "start" => low,
+            "end" if is_reversed(flow, axis == 0) => low,
+            "end" => high,
+            "center" => (1, 2),
+            _ => (0, 3),
+        }
+    };
+    let block = usize::from(!first.3.is_vertical);
+    let inline = usize::from(first.3.is_vertical);
+    let mut made = [(0, 3); 2];
+    match second {
+        Some(second) => {
+            let one = first
+                .0
+                .or_else(|| second.0.map(|axis| 1 - axis))
+                .unwrap_or(block);
+            made[one] = cells(one, first);
+            made[1 - one] = cells(1 - one, second);
+        }
+        None => match first.0 {
+            Some(axis) => made[axis] = cells(axis, first),
+            None => {
+                made[block] = cells(block, first);
+                made[inline] = cells(inline, first);
+            }
+        },
+    }
+    Some(made)
+}
 
 /// The axis the keyword of a `position-area` is about.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

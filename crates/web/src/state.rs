@@ -218,6 +218,10 @@ impl Environment for Live<'_> {
         self.seen(node).map(|seen| seen.scroll)
     }
 
+    fn anchored(&self, node: NodeRef) -> Option<css::container::Anchored> {
+        self.seen(node).and_then(|seen| seen.anchored)
+    }
+
     fn is_moving(&self, node: NodeRef, pseudo: Option<PseudoKey>) -> bool {
         !self.is_calm && self.web.is_moving(node, pseudo)
     }

@@ -2,7 +2,7 @@
 
 use crate::block::{Block, LazyBlock};
 use crate::cascade::PseudoKey;
-use crate::container::ScrollState;
+use crate::container::{Anchored, ScrollState};
 use crate::parse::Context;
 use crate::selector::{
     AttributeTest, CaseRule, Combinator, Comparison, Compound, NamespaceRule, Nth, Selector,
@@ -103,6 +103,12 @@ pub trait Environment {
 
     /// Returns how an element that is a container is scrolled.
     fn scroll_state(&self, _node: NodeRef) -> Option<ScrollState> {
+        None
+    }
+
+    /// Returns which fallback of anchor positioning an element that is a
+    /// container has.
+    fn anchored(&self, _node: NodeRef) -> Option<Anchored> {
         None
     }
 
