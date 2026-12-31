@@ -711,13 +711,16 @@ pub fn parse_fragment(web: &Web, context: NodeRef, source: &str) -> Result<NodeR
 }
 
 /// Writes nodes as XML.
-struct Writer {
+struct Writer<'a> {
     /// What was written.
     out: String,
     /// The number of the next prefix made up.
     next: u32,
     /// Whether to fail for what cannot be read again.
     is_strict: bool,
+    /// Reports whether the markup of an element has to say that its registry
+    /// is not the one around it.
+    marks: &'a dyn Fn(NodeRef) -> bool,
 }
 
 /// The namespaces that hold at a place.
@@ -764,7 +767,7 @@ fn escape(out: &mut String, text: &str, in_attribute: bool) {
     }
 }
 
-impl Writer {
+impl Writer<'_> {
     /// Writes a node with all below it. Returns nothing if it cannot be written.
     fn node(&mut self, node: NodeRef, spaces: &Spaces) -> Option<()> {
         let is_strict = self.is_strict;
@@ -890,6 +893,14 @@ impl Writer {
         for (name, value) in declared {
             self.attribute(&name, &value);
         }
+        let says_registry = element.namespace == Namespace::Html
+            && element
+                .attribute(Atom::new("customelementregistry"))
+                .is_none()
+            && (self.marks)(node);
+        if says_registry {
+            self.attribute("customelementregistry", "");
+        }
         let mut seen: Vec<(Namespace, Atom)> = Vec::new();
         for attribute in &*element.attributes() {
             if self.is_strict {
@@ -1014,10 +1025,12 @@ fn is_void(local: Atom) -> bool {
 ///
 /// Fails when `is_strict` is set and the result could not be read again.
 pub fn write(web: &Web, node: NodeRef, outer: bool, is_strict: bool) -> Result<String> {
+    let marks = |element: NodeRef| web.marks_registry(element);
     let mut writer = Writer {
         out: String::new(),
         next: 1,
         is_strict,
+        marks: &marks,
     };
     let spaces = Spaces {
         prefixes: vec![("xml".to_owned(), Namespace::Xml.url().to_owned())],

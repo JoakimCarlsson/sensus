@@ -383,12 +383,11 @@ pub const CLASSES: &[Class] = &[(
     ],
 )];
 
-/// Returns the domain of a document.
+/// Returns the domain of a document. One that no window shows has that of the
+/// programs asking.
 pub fn domain_of(web: &Web, document: NodeRef) -> String {
-    let scope = web
-        .global_for(document)
-        .and_then(|global| web.scope_of(global));
-    let Some(scope) = scope else {
+    let global = web.global_for(document);
+    let Some(scope) = web.scope_of(global.unwrap_or(web.realm().global)) else {
         return String::new();
     };
     let origin = scope.origin.borrow();
