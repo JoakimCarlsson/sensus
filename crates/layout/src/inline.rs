@@ -2622,7 +2622,8 @@ impl Engine<'_> {
             let styled = first.as_ref().filter(|_| is_first);
             let paragraph = styled.unwrap_or(&usual);
             self.is_first.set(styled.is_some());
-            let is_indented = (is_first || each && after_break) != hangs;
+            let starts_block = is_first && (indent == Len::ZERO || !self.follows_sibling(id));
+            let is_indented = (starts_block || each && after_break) != hangs;
             let own_indent = if is_indented { indent } else { Len::ZERO };
             let mut start = flow.next();
             let mut height = Len::ZERO;
@@ -2812,6 +2813,17 @@ fn first_letter(text: &str) -> u32 {
         }
     });
     end as u32
+}
+
+impl Engine<'_> {
+    /// Reports whether a box is an anonymous block that something of its block
+    /// comes before, so that its first line is not the first of that block.
+    fn follows_sibling(&self, id: BoxId) -> bool {
+        let own = &self.tree[id];
+        own.is(flag::ANONYMOUS)
+            && matches!(self.tree[own.parent].kind, Kind::Block)
+            && self.tree[own.parent].children.first() != Some(&id)
+    }
 }
 
 /// Reads `text-indent`: how far, whether other lines are moved instead and
