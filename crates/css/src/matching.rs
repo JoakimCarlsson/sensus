@@ -900,12 +900,13 @@ fn push_auto_text(node: NodeRef, out: &mut String) {
     }
 }
 
-/// Reports whether the first letter with a direction runs from right to left.
+/// Reports whether the first character with a strong direction, a letter or a
+/// direction mark, runs from right to left.
 fn starts_right_to_left(text: &str) -> bool {
     text.chars()
-        .find(|c| c.is_alphabetic())
+        .find(|c| c.is_alphabetic() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}'))
         .is_some_and(|c| {
-            matches!(u32::from(c), 0x590..=0x8ff | 0xfb1d..=0xfdff | 0xfe70..=0xfeff | 0x10800..=0x10fff | 0x1e800..=0x1efff)
+            matches!(u32::from(c), 0x200f | 0x590..=0x8ff | 0xfb1d..=0xfdff | 0xfe70..=0xfeff | 0x10800..=0x10fff | 0x1e800..=0x1efff)
         })
 }
 
