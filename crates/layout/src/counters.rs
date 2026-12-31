@@ -86,6 +86,16 @@ fn weights(text: &str) -> Vec<(i64, String)> {
     found
 }
 
+/// Returns how many characters a text has as readers see them.
+fn seen(text: &str) -> usize {
+    if text.is_ascii() {
+        return text.len();
+    }
+    let mut between = 0;
+    unicode::segment::graphemes(text, |_| between += 1);
+    between + usize::from(!text.is_empty())
+}
+
 /// Splits a text at commas that are not in quotes.
 fn split_commas(text: &str) -> Vec<&str> {
     let mut parts = Vec::new();
@@ -285,11 +295,11 @@ impl CounterStyle {
         let mut text = self.digits(size)?;
         let (before, after) = &self.negative;
         let signs = if is_negative {
-            before.chars().count() + after.chars().count()
+            seen(before) + seen(after)
         } else {
             0
         };
-        let missing = self.pad.0.saturating_sub(text.chars().count() + signs);
+        let missing = self.pad.0.saturating_sub(seen(&text) + signs);
         if missing > 0 && missing < 1000 {
             text.insert_str(0, &self.pad.1.repeat(missing));
         }
@@ -784,7 +794,12 @@ impl Counters {
             for (name, number, _, usual) in pairs(increment, 1) {
                 has_item |= name == list_item;
                 let counter = self.innermost(name);
-                counter.number = counter.number.saturating_add(number.unwrap_or(usual));
+                let step = number.unwrap_or(usual);
+                counter.number = counter
+                    .number
+                    .checked_add(step)
+                    .filter(|sum| i32::try_from(*sum).is_ok())
+                    .unwrap_or(counter.number);
             }
         }
         if is_item && !has_item {
