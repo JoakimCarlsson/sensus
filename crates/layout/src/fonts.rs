@@ -19,6 +19,17 @@ const BOLD: f32 = 1.0 / 24.0;
 /// How large small capitals are that are made from large ones.
 pub const SMALL: f32 = 0.7;
 
+/// The names of generic families, which in quotes name a font of that name.
+const GENERIC: [&str; 7] = [
+    "serif",
+    "sans-serif",
+    "system-ui",
+    "cursive",
+    "fantasy",
+    "math",
+    "monospace",
+];
+
 /// What a font of the page is made of.
 #[derive(Clone, Debug, Default)]
 pub enum Source {
@@ -318,6 +329,8 @@ impl Book {
             let own = self.page_family(&name);
             if !own.is_empty() && item.word().is_none() {
                 families.push(Family::Page(best_faces(own, &wish)));
+            } else if matches!(item, Value::Text(_)) && GENERIC.contains(&name.as_str()) {
+                continue;
             } else if let Some(number) = system.choose(&name, &wish) {
                 families.push(Family::System(number));
             }
