@@ -27,9 +27,9 @@ pub type Registry = FastMap<Atom, Registration>;
 
 /// A part of a syntax.
 #[derive(Debug)]
-struct Part<'a> {
-    /// The name of a type in angle brackets, or a keyword.
-    name: &'a str,
+struct Part {
+    /// The name of a type in angle brackets, or a keyword without its escapes.
+    name: String,
     /// Whether it is a type.
     is_type: bool,
     /// `+` or `#` for lists, or a space.
@@ -56,7 +56,7 @@ fn kind_of(name: &str) -> Option<Kind> {
 }
 
 /// Splits a syntax into its alternatives.
-fn parts(syntax: &str) -> Option<Vec<Part<'_>>> {
+fn parts(syntax: &str) -> Option<Vec<Part>> {
     let mut parts = Vec::new();
     for text in syntax.split('|') {
         let text = text.trim();
@@ -72,21 +72,26 @@ fn parts(syntax: &str) -> Option<Vec<Part<'_>>> {
                 return None;
             }
             parts.push(Part {
-                name,
+                name: name.to_owned(),
                 is_type: true,
                 list,
             });
             continue;
         }
         let pieces = split(text);
-        let is_name = matches!(&pieces[..], [only] if matches!(only.token, Token::Ident(_)));
+        let [only] = &pieces[..] else {
+            return None;
+        };
+        let Token::Ident(name) = &only.token else {
+            return None;
+        };
         let is_reserved =
-            Word::find(text).is_some_and(|word| word.is_global() || word == Word::DEFAULT);
-        if !is_name || is_reserved {
+            Word::find(name).is_some_and(|word| word.is_global() || word == Word::DEFAULT);
+        if is_reserved {
             return None;
         }
         parts.push(Part {
-            name: text,
+            name: name.to_string(),
             is_type: false,
             list,
         });
@@ -105,21 +110,17 @@ fn read_one(reader: &mut Reader, part: &Part, out: &mut Vec<Value>) -> bool {
     if !part.is_type {
         reader.input.skip_space();
         let mark = reader.input.mark();
-        if matches!(reader.input.next(), Some(Token::Ident(name)) if name == part.name) {
-            out.push(Value::Name(Atom::new(part.name)));
+        if matches!(reader.input.next(), Some(Token::Ident(name)) if *name == *part.name) {
+            out.push(Value::Name(Atom::new(&part.name)));
             return true;
         }
         reader.input.back(mark);
         return false;
     }
-    match kind_of(part.name) {
+    match kind_of(&part.name) {
         Some(kind) => reader.node(&Node::Value(kind, Range::ALL), out),
         None => {
-            let name = if part.name == "image" {
-                "image"
-            } else {
-                part.name
-            };
+            let name = part.name.as_str();
             let types = &crate::generated::TYPES;
             let place = types.binary_search_by(|(known, _)| (*known).cmp(name));
             place.is_ok_and(|place| reader.node(&Node::Type(place), out))
@@ -217,5 +218,18 @@ pub fn work_out(syntax: &str, text: &str, basis: &Basis) -> Option<Rc<str>> {
         return Some(text.into());
     }
     let value = read(syntax, text, "")?;
-    Some(compute(Property::CONTENT, &value, basis).to_string().into())
+    let mut made = compute(Property::CONTENT, &value, basis);
+    if syntax.contains("<integer>") && !syntax.contains("<number>") {
+        made = rounded(&made);
+    }
+    Some(made.to_string().into())
+}
+
+/// Rounds the numbers of the value of a syntax of whole numbers.
+fn rounded(value: &Value) -> Value {
+    match value {
+        Value::Number(number) => Value::Number((number + 0.5).floor()),
+        Value::List(items) => Value::list(items.iter().map(rounded).collect()),
+        other => other.clone(),
+    }
 }

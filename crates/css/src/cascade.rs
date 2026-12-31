@@ -939,7 +939,13 @@ pub fn registration(list: &[(Box<str>, Box<str>)]) -> Option<Registration> {
     let is_inherited = !get("inherits").is_some_and(|value| value.eq_ignore_ascii_case("false"));
     let initial = get("initial-value").map(Rc::from);
     let is_fine = match &initial {
-        Some(text) => crate::register::matches(syntax.trim(), text),
+        Some(text) => {
+            let pieces = crate::parse::split(text);
+            let is_alone = crate::parse::needs_element(&pieces) == Some(false);
+            is_alone
+                && crate::register::is_independent(text)
+                && (syntax.trim() == "*" || crate::register::matches(syntax.trim(), text))
+        }
         None => syntax.trim() == "*",
     };
     is_fine.then_some(Registration {
