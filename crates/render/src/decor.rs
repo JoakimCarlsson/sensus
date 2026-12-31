@@ -120,6 +120,16 @@ impl Image<'_> {
             _ => Natural::default(),
         }
     }
+
+    /// Returns the picture as one that has so many of its pixels for each one
+    /// of the page. A document made of shapes has no pixels and stays as it is.
+    fn denser(mut self, resolution: f64) -> Self {
+        if let Image::Pixels(_, natural) | Image::File(_, natural) = &mut self {
+            natural.width = natural.width.map(|width| width / resolution);
+            natural.height = natural.height.map(|height| height / resolution);
+        }
+        self
+    }
 }
 
 /// One background or mask of several.
@@ -911,7 +921,8 @@ impl<'a> Painter<'a> {
             }
             Value::Function(function) => match function_name(function.name) {
                 "image-set" | "-webkit-image-set" => {
-                    self.image(spot, best_of(function, self.scale)?)
+                    let (resolution, image) = best_of(function, self.scale)?;
+                    Some(self.image(spot, image)?.denser(resolution))
                 }
                 "image" => {
                     let color = function.items.first()?;
@@ -1307,16 +1318,26 @@ fn by_light(surface: &mut Surface) {
 }
 
 /// Returns the picture of a set that is best for a number of pixels for each
-/// one of the page.
-fn best_of(function: &Function, scale: f64) -> Option<&Value> {
+/// one of the page, with the number it was made for. Pictures of a type that
+/// cannot be shown, or for no pixels at all, are left out.
+fn best_of(function: &Function, scale: f64) -> Option<(f64, &Value)> {
     let mut best: Option<(f64, &Value)> = None;
     for part in function.items.split(|item| *item == Value::Mark(',')) {
         let Some(image) = part.first() else { continue };
         let own = part[1..].iter().find_map(|item| match item {
-            Value::Size(..) => item.canonical(),
+            Value::Size(..) | Value::Calc(_) => item.canonical(),
             _ => None,
         });
         let own = own.unwrap_or(1.0);
+        let is_strange = part[1..]
+            .iter()
+            .filter_map(Value::as_function)
+            .filter(|function| function_name(function.name) == "type")
+            .flat_map(|function| &function.items)
+            .any(|item| matches!(item, Value::Text(kind) if !SHOWN_TYPES.contains(&kind.as_str())));
+        if is_strange || own <= 0.0 {
+            continue;
+        }
         let is_better = best.is_none_or(|(known, _)| {
             if known < scale {
                 own > known
@@ -1328,5 +1349,19 @@ fn best_of(function: &Function, scale: f64) -> Option<&Value> {
             best = Some((own, image));
         }
     }
-    best.map(|own| own.1)
+    best
 }
+
+/// The types of pictures that can be shown.
+const SHOWN_TYPES: [&str; 10] = [
+    "image/png",
+    "image/apng",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/avif",
+    "image/bmp",
+    "image/x-icon",
+    "image/vnd.microsoft.icon",
+    "image/svg+xml",
+];

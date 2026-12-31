@@ -419,6 +419,13 @@ impl Reader<'_, '_> {
                 if *word == Word::PALETTE_MIX {
                     tidy_palette_mix(&mut items);
                 }
+                if matches!(*word, Word::IMAGE_SET | Word::WEBKIT_IMAGE_SET) {
+                    for item in &mut items {
+                        if let Value::Text(text) = item {
+                            *item = address(text, self.context.base);
+                        }
+                    }
+                }
                 out.push(Value::function(*word, items));
                 true
             }
