@@ -369,6 +369,26 @@ fn is_picture(source: &str) -> bool {
     }) && !source.contains("/resources/testharness.js")
 }
 
+/// Returns a variant as one word, since a test's name ends at the first space
+/// of its line of the result. The address of the test means the same.
+fn one_word(variant: &str) -> String {
+    variant.trim_end().replace(' ', "%20")
+}
+
+/// Returns the variants that the `meta` elements of a test page name, whether
+/// or not the name of the element is quoted.
+fn variants(source: &str) -> Vec<String> {
+    ["name=\"variant\" content=\"", "name=variant content=\""]
+        .iter()
+        .flat_map(|mark| {
+            source
+                .match_indices(mark)
+                .filter_map(|(at, found)| source[at + found.len()..].split('"').next())
+        })
+        .map(one_word)
+        .collect()
+}
+
 /// Adds the tests below a folder.
 fn collect(root: &Path, folder: &Path, tests: &mut Vec<String>) {
     let Ok(entries) = std::fs::read_dir(folder) else {
@@ -411,9 +431,10 @@ fn collect(root: &Path, folder: &Path, tests: &mut Vec<String>) {
                     globals.split(',').any(|global| global.trim() == "window")
                 });
                 if in_window && !source.contains("testdriver.js") {
-                    let variants: Vec<&str> = source
+                    let variants: Vec<String> = source
                         .lines()
                         .filter_map(|line| line.strip_prefix("// META: variant="))
+                        .map(one_word)
                         .collect();
                     if variants.is_empty() {
                         tests.push(format!("{start}.html"));
@@ -433,10 +454,7 @@ fn collect(root: &Path, folder: &Path, tests: &mut Vec<String>) {
             if !source.contains("/resources/testharness.js") || source.contains("testdriver.js") {
                 continue;
             }
-            let variants: Vec<&str> = source
-                .match_indices("name=\"variant\" content=\"")
-                .filter_map(|(at, found)| source[at + found.len()..].split('"').next())
-                .collect();
+            let variants = variants(&source);
             if variants.is_empty() {
                 tests.push(shown.clone());
             }
