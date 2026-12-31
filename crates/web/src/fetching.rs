@@ -2,17 +2,18 @@
 //! what may be asked for and seen is decided here.
 
 use crate::isolation::{self, Embedding};
-use crate::mime::{Mime, split_list};
+use crate::mime::{Mime, is_token_text, split_list};
 use crate::origin::Origin;
 use crate::resource::{Ending, Record, Trip};
 use crate::service::registry::{Answer, Asked, News, Version, open, tell};
 use crate::web::Web;
-use dom::NodeRef;
+use dom::{FastMap, NodeRef};
 use gc::{AnyGc, List};
 use ipc::{Input, Pack};
 use js::object::Obj;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 use url::Url;
 
 /// How often a request follows the server to another address.
@@ -548,6 +549,63 @@ pub struct Waiting {
     coming: Option<Box<Response>>,
     /// What programs will be told about it.
     record: Option<Box<Record>>,
+    /// The permission the server just gave, to be kept for later requests.
+    grant: Option<Grant>,
+}
+
+/// Makes one line of the headers that share a name, however it is written,
+/// under the name that came first.
+fn fold_repeats(headers: &mut Vec<(String, String)>) {
+    let mut places = FastMap::default();
+    let mut folded: Vec<(String, String)> = Vec::with_capacity(headers.len());
+    for (name, value) in headers.drain(..) {
+        let place = *places
+            .entry(name.to_ascii_lowercase())
+            .or_insert(folded.len());
+        match folded.get_mut(place) {
+            Some((_, all)) => {
+                all.push_str(", ");
+                all.push_str(&value);
+            }
+            None => folded.push((name, value)),
+        }
+    }
+    *headers = folded;
+}
+
+/// The most permissions of servers that are kept.
+const MOST_GRANTS: usize = 256;
+
+/// What a server allowed when it was asked before a request.
+pub struct Grant {
+    /// The origin it allowed it to.
+    origin: String,
+    /// The address it was asked about.
+    url: String,
+    /// Whether the request sends what tells who asks.
+    with_cookies: bool,
+    /// The methods it named.
+    methods: Vec<String>,
+    /// The headers it named.
+    headers: Vec<String>,
+    /// Until when it holds.
+    ends: Instant,
+}
+
+impl Grant {
+    /// Reports whether a method and headers of these names are among what was
+    /// allowed.
+    fn covers(&self, method: &str, names: &[String]) -> bool {
+        let any = |list: &[String]| !self.with_cookies && list.iter().any(|item| item == "*");
+        let is_known = ["GET", "HEAD", "POST"].contains(&method)
+            || self.methods.iter().any(|known| known == method);
+        (is_known || any(&self.methods))
+            && names.iter().all(|name| {
+                let mut known = self.headers.iter();
+                known.any(|known| known.eq_ignore_ascii_case(name))
+                    || (any(&self.headers) && name != "authorization")
+            })
+    }
 }
 
 /// Reports whether a header can be sent to anybody.
@@ -704,18 +762,20 @@ impl Waiting {
     /// Reports whether the server must be asked for permission first.
     fn needs_permission(&self) -> bool {
         let is_simple = ["GET", "HEAD", "POST"].contains(&&*self.request.method);
-        let headers = &self.request.headers;
-        let is_safe = headers
-            .iter()
-            .all(|(name, value)| is_safe_header(name, value));
-        !is_simple || !is_safe || self.request.is_careful
+        !is_simple || !self.unsafe_names().is_empty() || self.request.is_careful
     }
 
-    /// Returns the names of headers the server must allow.
+    /// Returns the names of headers the server must allow. Those that could
+    /// be sent to anybody are among them when their values are too long
+    /// together.
     fn unsafe_names(&self) -> Vec<String> {
         let headers = self.request.headers.iter();
+        let safe = headers
+            .clone()
+            .filter(|(name, value)| is_safe_header(name, value));
+        let is_long = safe.map(|(_, value)| value.len()).sum::<usize>() > 1024;
         let mut names: Vec<String> = headers
-            .filter(|(name, value)| !is_safe_header(name, value))
+            .filter(|(name, value)| is_long || !is_safe_header(name, value))
             .map(|(name, _)| name.to_ascii_lowercase())
             .collect();
         names.sort();
@@ -737,27 +797,29 @@ impl Waiting {
         }
     }
 
-    /// Checks that the server gives its permission.
-    fn is_permitted(&self, response: &Response) -> bool {
+    /// Returns what a server allows with its answer to the question for
+    /// permission, if it gives any.
+    fn grant_of(&self, response: &Response) -> Option<Grant> {
         if !response.is_ok() || !self.is_shared(response) {
-            return false;
+            return None;
         }
-        let with_cookies = self.request.credentials == Credentials::Include;
-        let list = |name: &str| -> Vec<String> {
+        let list = |name: &str| -> Option<Vec<String>> {
             let values = response.all(name).flat_map(split_list);
-            values.map(str::to_owned).collect()
+            values
+                .filter(|item| !item.is_empty())
+                .map(|item| is_token_text(item).then(|| item.to_owned()))
+                .collect()
         };
-        let methods = list("access-control-allow-methods");
-        let method = &self.request.method;
-        let any = |list: &[String]| !with_cookies && list.iter().any(|item| item == "*");
-        let is_known = ["GET", "HEAD", "POST"].contains(&&**method) || methods.contains(method);
-        if !is_known && !any(&methods) {
-            return false;
-        }
-        let names = list("access-control-allow-headers");
-        self.unsafe_names().iter().all(|name| {
-            let is_named = names.iter().any(|known| known.eq_ignore_ascii_case(name));
-            is_named || (any(&names) && name != "authorization")
+        let given = response.header("access-control-max-age");
+        let seconds = given.and_then(|text| text.trim().parse::<i64>().ok());
+        let seconds = seconds.unwrap_or(5).clamp(0, 7200);
+        Some(Grant {
+            origin: self.request.origin.clone(),
+            url: self.request.url.to_string(),
+            with_cookies: self.request.credentials == Credentials::Include,
+            methods: list("access-control-allow-methods")?,
+            headers: list("access-control-allow-headers")?,
+            ends: Instant::now() + Duration::from_secs(seconds.unsigned_abs()),
         })
     }
 
@@ -846,6 +908,7 @@ impl Waiting {
                 add("Sec-Fetch-Storage-Access", "none");
             }
         }
+        fold_repeats(&mut request.headers);
         request
     }
 
@@ -1189,6 +1252,7 @@ impl Web {
             is_passed: false,
             server: None,
             coming: None,
+            grant: None,
         };
         self.roots.fetches.borrow_mut().insert(ticket, waiting);
     }
@@ -1343,10 +1407,43 @@ impl Web {
             }
             _ => {
                 waiting.tainting = Tainting::Cors;
-                waiting.is_asking = !waiting.is_allowed && waiting.needs_permission();
+                waiting.is_asking =
+                    !waiting.is_allowed && waiting.needs_permission() && !self.is_granted(waiting);
             }
         }
         Next::Send(waiting.packed(waiting.is_asking))
+    }
+
+    /// Reports whether a server said before that it allows a request, so that
+    /// it need not be asked again.
+    fn is_granted(&self, waiting: &Waiting) -> bool {
+        let request = &waiting.request;
+        let url = request.url.to_string();
+        let with_cookies = request.credentials == Credentials::Include;
+        let names = waiting.unsafe_names();
+        let now = Instant::now();
+        self.roots.grants.borrow().iter().any(|grant| {
+            grant.ends > now
+                && grant.with_cookies == with_cookies
+                && grant.origin == request.origin
+                && grant.url == url
+                && grant.covers(&request.method, &names)
+        })
+    }
+
+    /// Keeps what a server allowed for as long as it said.
+    fn keep_grant(&self, grant: Grant) {
+        let now = Instant::now();
+        let mut grants = self.roots.grants.borrow_mut();
+        grants.retain(|kept| {
+            kept.ends > now && (kept.url != grant.url || kept.origin != grant.origin)
+        });
+        if grants.len() >= MOST_GRANTS {
+            grants.remove(0);
+        }
+        if grant.ends > now {
+            grants.push(grant);
+        }
     }
 
     /// Returns the service worker that is to answer a request, with what it is
@@ -1556,6 +1653,9 @@ impl Web {
             match outcome {
                 Ok(response) => {
                     let result = judge(waiting, response);
+                    if let Some(grant) = waiting.grant.take() {
+                        self.keep_grant(grant);
+                    }
                     let is_refused = matches!(result, Some(Err(_)));
                     (result, is_refused.then(|| waiting.request.clone()))
                 }
@@ -1808,9 +1908,13 @@ fn accept_of(destination: &str) -> &'static str {
 fn judge(waiting: &mut Waiting, mut response: Response) -> Option<Outcome> {
     let fail = |message: &str| Some(Err(message.to_owned()));
     if waiting.is_asking {
-        if !waiting.is_permitted(&response) {
+        let names = waiting.unsafe_names();
+        let grant = waiting.grant_of(&response);
+        let grant = grant.filter(|grant| grant.covers(&waiting.request.method, &names));
+        if grant.is_none() {
             return fail("the server gave no permission");
         }
+        waiting.grant = grant;
         waiting.is_asking = false;
         waiting.is_allowed = true;
         return None;

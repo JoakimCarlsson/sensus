@@ -267,6 +267,8 @@ pub struct Roots {
     pub reactions: RefCell<Vec<Vec<NodeRef>>>,
     /// Elements whose reactions run in a microtask.
     pub late_reactions: RefCell<Vec<NodeRef>>,
+    /// What servers allowed when they were asked before requests.
+    pub grants: RefCell<Vec<crate::fetching::Grant>>,
     /// The form-associated custom elements, which changes of the tree may
     /// have something to tell.
     pub faces: RefCell<Vec<NodeRef>>,
