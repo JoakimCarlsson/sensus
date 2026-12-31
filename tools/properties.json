@@ -1166,7 +1166,7 @@
     "outline-offset": [
       false,
       "0px",
-      "<length>"
+      "<length> | inset"
     ],
     "overflow-x": [
       false,

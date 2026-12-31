@@ -2694,7 +2694,7 @@ pub static PROPERTIES: [Definition; 600] = [
         name: "outline-offset",
         is_inherited: false,
         initial: "0px",
-        syntax: "<length>",
+        syntax: "<length> | inset",
         longhands: &[],
     },
     Definition {

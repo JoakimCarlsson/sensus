@@ -463,14 +463,17 @@ impl<'a> Painter<'a> {
             Value::Word(Word::AUTO) => style.color().to_rgba().0,
             _ => style.rgba(Property::OUTLINE_COLOR).0,
         };
+        let offset = match style.word(Property::OUTLINE_OFFSET) {
+            Word::INSET => -width,
+            _ => self.px(spot, Property::OUTLINE_OFFSET),
+        };
         if !style.get(Property::BORDER_SHAPE).is(Word::NONE) {
             let boxes = self.boxes(spot, &matrix);
             if let Some(shaped) = self.shaped(spot, &boxes) {
-                let offset = self.px(spot, Property::OUTLINE_OFFSET);
                 return self.shaped_outline(&shaped, (offset, width), look, color, &matrix);
             }
         }
-        let by = self.px(spot, Property::OUTLINE_OFFSET) + width;
+        let by = offset + width;
         let border = self.snap(&border_box(fragment).to_rect(), &matrix);
         let corners = Corners::of(style, &border);
         let across = by.max(width - border.width / 2.0);
