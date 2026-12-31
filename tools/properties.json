@@ -1538,6 +1538,11 @@
       "none",
       "none | <url> | [ <basic-shape> || [ <geometry-box> | half-border-box ] ]"
     ],
+    "border-shape": [
+      false,
+      "none",
+      "none | [ <basic-shape> [ <geometry-box> | half-border-box ]? ]{1,2}"
+    ],
     "shape-outside": [
       false,
       "none",

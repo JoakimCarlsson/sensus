@@ -11,6 +11,7 @@ mod outline;
 mod painter;
 pub mod plane;
 mod primitives;
+mod shaped;
 mod snapshot;
 mod source;
 pub mod svg;

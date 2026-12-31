@@ -85,6 +85,44 @@ impl Clip {
         }
     }
 
+    /// Returns what is inside of this but not inside of `other`, which was made
+    /// from the same clip. Nothing is taken away from drawing that is noted.
+    #[must_use]
+    pub fn without(&self, other: &Clip) -> Clip {
+        if self.is_recorded || self.area.is_empty() || other.area.is_empty() {
+            return self.clone();
+        }
+        let area = self.area;
+        let shared = area.shared(&other.area);
+        let mut out = Mask::new(area);
+        for y in area.top..area.bottom {
+            let row = out.row_mut(y);
+            match &self.mask {
+                Some(mask) => {
+                    let from = (area.left - mask.area.left) as usize;
+                    let width = row.len();
+                    row.copy_from_slice(&mask.row(y)[from..from + width]);
+                }
+                None => row.fill(255),
+            }
+            if y < shared.top || y >= shared.bottom {
+                continue;
+            }
+            for x in shared.left..shared.right {
+                let taken = other
+                    .mask
+                    .as_ref()
+                    .map_or(255, |mask| mask.row(y)[(x - mask.area.left) as usize]);
+                let cover = &mut row[(x - area.left) as usize];
+                *cover = div255(u32::from(*cover) * u32::from(255 - taken)) as u8;
+            }
+        }
+        Clip {
+            mask: Some(Arc::new(out)),
+            ..Clip::new(area)
+        }
+    }
+
     /// Returns what is also inside an outline.
     #[must_use]
     pub fn within(&self, outline: &Outline, matrix: &Matrix, rule: Rule, is_smooth: bool) -> Clip {

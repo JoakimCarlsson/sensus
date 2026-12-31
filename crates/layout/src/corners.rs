@@ -124,7 +124,7 @@ impl Corners {
             }
         };
         let radii = RADII.map(read);
-        if radii == Radii::default() {
+        if radii == Radii::default() || !style.get(Property::BORDER_SHAPE).is(Word::NONE) {
             return Corners::default();
         }
         let mut made = Corners::round(rect, radii);

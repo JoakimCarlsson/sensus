@@ -993,9 +993,10 @@ pub fn compute(property: Property, value: &Value, basis: &Basis) -> Value {
                 value => each(value),
             }
         }
-        Property::CLIP_PATH | Property::SHAPE_OUTSIDE | Property::OBJECT_VIEW_BOX => {
-            compute_shape(value, basis)
-        }
+        Property::CLIP_PATH
+        | Property::SHAPE_OUTSIDE
+        | Property::OBJECT_VIEW_BOX
+        | Property::BORDER_SHAPE => compute_shape(value, basis),
         Property::BACKGROUND_SIZE | Property::MASK_SIZE => {
             let clamped = |item: &Value| match item {
                 Value::Size(length, unit) => Value::Size(length.max(0.0), *unit),

@@ -1524,6 +1524,41 @@ fn with_counter_numbers(items: Vec<Value>, usual: f64) -> Vec<Value> {
     made
 }
 
+/// Brings `border-shape` into its form: the boxes its shapes have without
+/// being written are left out, and two shapes that are the same in the same box
+/// are one.
+fn tidy_border_shape(items: &mut Vec<Value>) {
+    let mut shapes: Vec<(Value, Option<Word>)> = Vec::new();
+    for item in items.iter() {
+        match (item, shapes.last_mut()) {
+            (Value::Word(word), Some(last)) => last.1 = Some(*word),
+            _ => shapes.push((item.clone(), None)),
+        }
+    }
+    let is_one = matches!(
+        &shapes[..],
+        [(one, first), (other, second)] if one == other
+            && first.unwrap_or(Word::BORDER_BOX) == second.unwrap_or(Word::PADDING_BOX)
+    );
+    if is_one {
+        shapes[0].1 = Some(shapes[0].1.unwrap_or(Word::BORDER_BOX));
+        shapes.truncate(1);
+    }
+    let usual: &[Word] = if shapes.len() == 2 {
+        &[Word::BORDER_BOX, Word::PADDING_BOX]
+    } else {
+        &[Word::HALF_BORDER_BOX]
+    };
+    *items = shapes
+        .into_iter()
+        .enumerate()
+        .flat_map(|(at, (shape, word))| {
+            let word = word.filter(|word| usual.get(at) != Some(word));
+            std::iter::once(shape).chain(word.map(Value::Word))
+        })
+        .collect();
+}
+
 /// Brings a value into the shortest form.
 fn tidy(property: Property, mut items: Vec<Value>) -> Value {
     match property {
@@ -1685,6 +1720,7 @@ fn tidy(property: Property, mut items: Vec<Value>) -> Value {
             };
             items.retain(|item| !item.is(default));
         }
+        Property::BORDER_SHAPE => tidy_border_shape(&mut items),
         Property::OFFSET_PATH if items.len() == 2 => {
             items.retain(|item| !item.is(Word::BORDER_BOX));
         }

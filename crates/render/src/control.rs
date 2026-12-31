@@ -99,8 +99,8 @@ impl Painter<'_> {
             if is_open(Property::OVERFLOW_X) && is_open(Property::OVERFLOW_Y) {
                 return self.drawing(node, size, &moved);
             }
-            let outline = self.clip_shape(spot, &matrix);
-            return self.within(&outline, &matrix, Rule::NonZero, |painter| {
+            let clip = self.content_clip(spot, &matrix);
+            return self.within_clip(clip, |painter| {
                 painter.drawing(node, size, &moved);
             });
         }

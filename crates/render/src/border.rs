@@ -124,7 +124,7 @@ fn wedge(outer: &Rect, corners: &Corners, sides: [f32; 4], side: usize, outline:
 
 /// Returns the lengths of dashes and gaps for a line, so that it starts and
 /// ends with a dash.
-fn dashes(length: f32, width: f32, is_dotted: bool) -> Stroke {
+pub(crate) fn dashes(length: f32, width: f32, is_dotted: bool) -> Stroke {
     let is_round = is_dotted && width > 1.5;
     let (dash, gap) = if is_dotted {
         (width, width)
@@ -153,6 +153,9 @@ impl<'a> Painter<'a> {
     /// Paints the borders of a box.
     pub(crate) fn border(&mut self, spot: u32, boxes: &Boxes, matrix: &Matrix) {
         let style = self.style(spot);
+        if let Some(shaped) = self.shaped(spot, boxes) {
+            return self.shaped_border(&shaped, matrix);
+        }
         if !style.get(Property::BORDER_IMAGE_SOURCE).is(Word::NONE)
             && self.border_image(spot, boxes, matrix)
         {
@@ -185,6 +188,29 @@ impl<'a> Painter<'a> {
             boxes.sides,
             looks,
             colors,
+            matrix,
+        );
+    }
+
+    /// Paints what the borders of a box cover in an opaque color, whatever
+    /// their colors are.
+    pub(crate) fn border_mask(&mut self, spot: u32, boxes: &Boxes, matrix: &Matrix) {
+        const OPAQUE: [u8; 4] = [255, 255, 255, 255];
+        if let Some(mut shaped) = self.shaped(spot, boxes) {
+            shaped.color = OPAQUE;
+            return self.shaped_border(&shaped, matrix);
+        }
+        let style = self.style(spot);
+        let looks = STYLES.map(|property| match style.word(property) {
+            look @ (Word::NONE | Word::HIDDEN | Word::DASHED | Word::DOTTED | Word::DOUBLE) => look,
+            _ => Word::SOLID,
+        });
+        self.sides(
+            &boxes.border,
+            &boxes.corners,
+            boxes.sides,
+            looks,
+            [OPAQUE; 4],
             matrix,
         );
     }
@@ -437,6 +463,13 @@ impl<'a> Painter<'a> {
             Value::Word(Word::AUTO) => style.color().to_rgba().0,
             _ => style.rgba(Property::OUTLINE_COLOR).0,
         };
+        if !style.get(Property::BORDER_SHAPE).is(Word::NONE) {
+            let boxes = self.boxes(spot, &matrix);
+            if let Some(shaped) = self.shaped(spot, &boxes) {
+                let offset = self.px(spot, Property::OUTLINE_OFFSET);
+                return self.shaped_outline(&shaped, (offset, width), look, color, &matrix);
+            }
+        }
         let by = self.px(spot, Property::OUTLINE_OFFSET) + width;
         let border = self.snap(&border_box(fragment).to_rect(), &matrix);
         let corners = Corners::of(style, &border);

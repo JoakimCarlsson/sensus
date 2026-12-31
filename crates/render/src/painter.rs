@@ -318,6 +318,15 @@ impl<'a> Painter<'a> {
         paint(self);
         self.layer().clips.pop();
     }
+    /// Paints with a clip in place of the one there is.
+    pub(crate) fn within_clip(&mut self, clip: Clip, paint: impl FnOnce(&mut Self)) {
+        if clip.area.is_empty() {
+            return;
+        }
+        self.layer().clips.push(clip);
+        paint(self);
+        self.layer().clips.pop();
+    }
 
     /// Paints with what is outside of a cut left alone.
     pub(crate) fn within_cut(&mut self, cut: &Cut, matrix: &Matrix, paint: impl FnOnce(&mut Self)) {
@@ -497,6 +506,11 @@ impl<'a> Painter<'a> {
                 size.height.to_f32() + top + bottom,
             );
             let mut own = rect;
+            if !style.get(Property::BORDER_SHAPE).is(Word::NONE)
+                && let Some(bounds) = self.shaped_bounds(number)
+            {
+                own = own.joined(&bounds);
+            }
             if matches!(fragment.shape, Shape::Block) && fragment.children.is_empty() {
                 own = own.joined(&fragment.spill.to_rect());
             }
@@ -796,6 +810,16 @@ impl<'a> Painter<'a> {
             None => before.clone(),
         };
         layer.clips.push(own);
+    }
+
+    /// Returns what is seen of the content of a box that cuts it off.
+    pub(crate) fn content_clip(&self, spot: u32, matrix: &Matrix) -> Clip {
+        let layer = self.layers.last().expect("there is always one");
+        let before = layer.clips.last().expect("there is always one");
+        match self.shaped_content(spot, before, matrix) {
+            Some(clip) => clip,
+            None => before.within(&self.clip_shape(spot, matrix), matrix, Rule::NonZero, true),
+        }
     }
 
     /// Returns what of a box that cuts off its content is seen.

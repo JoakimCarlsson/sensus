@@ -562,8 +562,12 @@ impl<'a> Painter<'a> {
         let own = &self.view.tree[self.spot(spot).fragment.id];
         let boxes = self.boxes(spot, matrix);
         let value = style.get(Property::BOX_SHADOW);
+        let shaped = self.shaped(spot, &boxes);
         for shadow in shadows(value).rev().filter(|shadow| !shadow.is_inset) {
-            self.outer_shadow(&shadow, &boxes, matrix, style);
+            match &shaped {
+                Some(shaped) => self.shaped_shadow(&shadow, shaped, matrix, style),
+                None => self.outer_shadow(&shadow, &boxes, matrix, style),
+            }
         }
         let is_page = own.is(flag::ROOT | flag::BODY) && self.page_spot() == Some(spot);
         if !is_page && has_background(style) {
@@ -575,7 +579,10 @@ impl<'a> Painter<'a> {
             }
         }
         for shadow in shadows(value).rev().filter(|shadow| shadow.is_inset) {
-            self.inner_shadow(&shadow, &boxes, matrix, style);
+            match &shaped {
+                Some(shaped) => self.shaped_shadow(&shadow, shaped, matrix, style),
+                None => self.inner_shadow(&shadow, &boxes, matrix, style),
+            }
         }
         self.border(spot, &boxes, matrix);
     }
@@ -753,7 +760,11 @@ impl<'a> Painter<'a> {
         let color = style.rgba(Property::BACKGROUND_COLOR).0;
         let is_mixed = layers.iter().any(|layer| layer.mix != Word::NORMAL);
         if is_mixed {
-            let area = Area::around(&boxes.border.mapped(matrix)).shared(&self.clip_area());
+            let mut around = boxes.border;
+            if let Some(shaped) = self.shaped(spot, boxes) {
+                around = around.joined(&shaped.outer.bounds(0.0));
+            }
+            let area = Area::around(&around.mapped(matrix)).shared(&self.clip_area());
             let made = self.apart(area, |painter| {
                 let moved = Matrix {
                     dx: matrix.dx - area.left as f32,
@@ -812,7 +823,8 @@ impl<'a> Painter<'a> {
     }
 
     /// Calls a function with the outline a background is seen in, and with the
-    /// map to use. Backgrounds that are only seen in text are cut to it.
+    /// map to use. Backgrounds that are only seen in text or in what borders
+    /// paint are cut to that.
     fn seen(
         &mut self,
         spot: u32,
@@ -822,16 +834,42 @@ impl<'a> Painter<'a> {
         all: Option<Rect>,
         paint: impl FnOnce(&mut Self, &Outline, &Rect, &Matrix),
     ) {
-        let (rect, corners) = match all {
-            Some(all) => (all, Default::default()),
-            None => boxes.part(clip),
+        let is_area = clip == Word::BORDER_AREA && all.is_none();
+        let shaped = all.is_none().then(|| self.shaped(spot, boxes)).flatten();
+        if !is_area && let Some(shaped) = &shaped {
+            let (own, content) = match clip {
+                Word::PADDING_BOX => (&shaped.inner, None),
+                Word::CONTENT_BOX | Word::FILL_BOX => (&shaped.inner, Some(boxes.content)),
+                _ => (&shaped.outer, None),
+            };
+            let bounds = own.bounds(0.0);
+            let mut outline = Outline::default();
+            paint::add_rect(&mut outline, &bounds);
+            let layer = self.layer();
+            let before = layer.clips.last().expect("there is always one");
+            let mut within = own.region(before, 0.0, matrix);
+            if let Some(content) = content {
+                let mut inside = Outline::default();
+                paint::add_rect(&mut inside, &content);
+                within = within.within(&inside, matrix, Rule::NonZero, true);
+            }
+            return self.within_clip(within, |painter| {
+                paint(painter, &outline, &bounds, matrix);
+            });
+        }
+        let (rect, corners) = match (all, &shaped) {
+            (Some(all), _) => (all, Default::default()),
+            (None, Some(shaped)) => (shaped.outer.bounds(0.0), Default::default()),
+            (None, None) if is_area => (boxes.border, Default::default()),
+            (None, None) => boxes.part(clip),
         };
         if rect.is_empty() {
             return;
         }
         let mut outline = Outline::default();
         corners.add(&mut outline, &rect);
-        if clip != Word::TEXT || all.is_some() {
+        let is_text = clip == Word::TEXT && all.is_none();
+        if !is_text && !is_area {
             return paint(self, &outline, &rect, matrix);
         }
         let area = Area::around(&rect.mapped(matrix)).shared(&self.clip_area());
@@ -846,17 +884,23 @@ impl<'a> Painter<'a> {
             return;
         };
         let end = self.view.spot(spot).end;
-        let Some((mut text, _)) = self.apart(area, |painter| {
-            for number in spot..end {
-                painter.text_mask(number);
+        let clips = self.style(spot).get(Property::BACKGROUND_CLIP);
+        let has_text = is_text || clips.items().iter().any(|item| item.is(Word::TEXT));
+        let Some((mut mask, _)) = self.apart(area, |painter| {
+            if is_area {
+                painter.border_mask(spot, boxes, &moved);
+            }
+            if has_text {
+                for number in spot..end {
+                    painter.text_mask(number);
+                }
             }
         }) else {
             return;
         };
-        multiply(&mut surface, &mut text);
+        multiply(&mut surface, &mut mask);
         self.draw(surface, at, 1.0, Blend::Over);
     }
-
     /// Returns the picture a value stands for.
     pub(crate) fn image(&self, spot: u32, value: &'a Value) -> Option<Image<'a>> {
         let style = self.style(spot);

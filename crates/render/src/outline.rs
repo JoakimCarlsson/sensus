@@ -2,11 +2,32 @@
 
 use crate::cut::Cut;
 use crate::painter::Painter;
-use css::value::Value;
+use css::value::{Function, Value};
 use css::{Property, Word};
 use layout::Corners;
 use layout::shape::{self, basic};
 use paint::{Matrix, Outline, Rect, Rule};
+
+/// Returns the outline of a basic shape in a box of a page. The lengths of a
+/// `path()` are those of the page before it was zoomed.
+pub(crate) fn shape_outline(
+    function: &Function,
+    around: &Rect,
+    zoom: f32,
+) -> Option<(Outline, Rule)> {
+    if function.name != Word::PATH || zoom == 1.0 {
+        return basic(function, around, None);
+    }
+    let (mut outline, rule) = basic(function, &Rect::default(), None)?;
+    outline.transform(&Matrix {
+        xx: zoom,
+        yy: zoom,
+        dx: around.x,
+        dy: around.y,
+        ..Matrix::IDENTITY
+    });
+    Some((outline, rule))
+}
 
 impl Painter<'_> {
     /// Returns the rectangle `clip` cuts a box to.
@@ -109,20 +130,8 @@ impl Painter<'_> {
             _ => (border, own),
         };
         match function {
-            Some(function) if function.name == Word::PATH && style.zoom != 1.0 => {
-                let zoom = style.zoom as f32;
-                let (mut outline, rule) = basic(function, &Rect::default(), None)?;
-                outline.transform(&Matrix {
-                    xx: zoom,
-                    yy: zoom,
-                    dx: around.x,
-                    dy: around.y,
-                    ..Matrix::IDENTITY
-                });
-                Some(Cut::of(outline, rule))
-            }
             Some(function) => {
-                let (outline, rule) = basic(function, &around, None)?;
+                let (outline, rule) = shape_outline(function, &around, style.zoom as f32)?;
                 Some(Cut::of(outline, rule))
             }
             None => {
