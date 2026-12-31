@@ -403,7 +403,7 @@ impl Web {
                     return shared(seen, root);
                 }
                 if at != 0 && view.is_clipping(at) {
-                    let mut port = pixels(&view.spot(at).fragment.padding_box());
+                    let mut port = view.clip_area(at);
                     if view.is_scroller(at) {
                         port = grown(port, &own.scroll_margins);
                     }

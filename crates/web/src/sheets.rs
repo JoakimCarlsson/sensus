@@ -107,6 +107,8 @@ pub struct Looks {
     pub asks: Cell<bool>,
     /// What was found out about the containers.
     pub seen: RefCell<FastMap<NodeRef, Seen>>,
+    /// What was found out about scroll buttons and scroll markers.
+    pub carousel: RefCell<crate::carousel::Carousel>,
     /// The boxes that was found out from.
     pub fitted: Cell<*const layout::View>,
 }
@@ -122,6 +124,7 @@ impl Default for Looks {
             counters: RefCell::default(),
             asks: Cell::default(),
             seen: RefCell::default(),
+            carousel: RefCell::default(),
             fitted: Cell::new(std::ptr::null()),
         }
     }
@@ -140,6 +143,12 @@ pub struct Seen {
 fn asks_containers(sheet: &Sheet) -> bool {
     let source = sheet.source.borrow();
     let bytes = source.text.as_bytes();
+    let has_carousel = [":target-", "::scroll-button", "::column"]
+        .iter()
+        .any(|name| source.text.contains(name));
+    if has_carousel {
+        return true;
+    }
     let mut places = source.text.match_indices(['@', 'c', 'C']);
     places.any(|(at, _)| {
         let starts = |word: &[u8]| {
@@ -371,6 +380,15 @@ impl Web {
         }
     }
 
+    /// Lays a document out if its styles depend on that, so that states that do
+    /// are known.
+    pub fn settle_looks(&self, document: NodeRef) {
+        let looks = info(document).and_then(|info| info.looks.borrow().clone());
+        if looks.is_some_and(|looks| looks.asks.get()) {
+            let _ = self.view_of(document);
+        }
+    }
+
     /// Reads a style, again if it turns out to depend on containers.
     fn read_style<R>(&self, document: NodeRef, read: impl Fn(&Styles) -> R) -> R {
         self.settle_styles(document);
@@ -398,6 +416,7 @@ impl Web {
             if key.is_highlight() {
                 return styles.highlight(node, key, &live).map(|own| own.style);
             }
+            let key = key.settled(styles.style(node, &live).flow());
             styles.pseudo(node, key, &live)
         })
     }

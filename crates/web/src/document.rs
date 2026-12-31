@@ -146,6 +146,9 @@ pub struct DocumentInfo {
     pub scrolled_to: Cell<[bool; 4]>,
     /// The elements that are scrolled.
     pub scrolled: RefCell<Vec<NodeRef>>,
+    /// What scroll containers were scrolled to last because a program or a link
+    /// asked for it, with the place that brought them to.
+    pub aims: RefCell<Vec<Aim>>,
     /// What was scrolled since programs were told last.
     pub scroll_events: RefCell<Vec<NodeRef>>,
     /// What scroll containers in it came to rest at.
@@ -177,6 +180,17 @@ pub struct DocumentInfo {
     pub script_line: Cell<u32>,
 }
 
+/// What a scroll container was scrolled to because that was asked for.
+#[derive(Clone, Copy, Debug)]
+pub struct Aim {
+    /// The element that is scrolled, or the document.
+    pub scroller: NodeRef,
+    /// What it was scrolled to.
+    pub target: NodeRef,
+    /// How far it was scrolled then.
+    pub scroll: (f64, f64),
+}
+
 unsafe impl Trace for DocumentInfo {
     fn trace(&self, marker: &mut Marker) {
         self.global.trace(marker);
@@ -191,6 +205,10 @@ unsafe impl Trace for DocumentInfo {
         self.target.get().trace(marker);
         self.holders.borrow().trace(marker);
         self.scrolled.borrow().trace(marker);
+        for aim in self.aims.borrow().iter() {
+            aim.scroller.trace(marker);
+            aim.target.trace(marker);
+        }
         self.scroll_events.borrow().trace(marker);
         self.snaps
             .borrow()
@@ -320,6 +338,7 @@ impl Web {
             modals: RefCell::default(),
             scrolled_to: Cell::default(),
             scrolled: RefCell::default(),
+            aims: RefCell::default(),
             scroll_events: RefCell::default(),
             snaps: RefCell::default(),
             transitions: RefCell::default(),

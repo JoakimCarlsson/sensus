@@ -2,7 +2,7 @@
 //! scrolled.
 
 use crate::bind::{Class, both, call};
-use crate::document::{body_of, info, root_element};
+use crate::document::{Aim, body_of, info, root_element};
 use crate::event::{self, Target, flag as event_flag};
 use crate::idl::Interface;
 use crate::node::is_text;
@@ -308,8 +308,9 @@ pub fn limits(view: &View, number: u32) -> [(f64, f64); 2] {
             high.to_f64().max(0.0).round(),
         )
     };
-    let is_cut =
-        |property: Property| number != 0 && view.style(number).word(property) == Word::CLIP;
+    let is_cut = |property: Property| {
+        number != 0 && !view.is_field(number) && view.style(number).word(property) == Word::CLIP
+    };
     [
         if is_cut(Property::OVERFLOW_X) {
             (0.0, 0.0)
@@ -325,7 +326,7 @@ pub fn limits(view: &View, number: u32) -> [(f64, f64); 2] {
 }
 
 /// Returns the place nearest to another one that something can be scrolled to.
-fn limited(view: &View, number: u32, to: (f64, f64)) -> (f64, f64) {
+pub fn limited(view: &View, number: u32, to: (f64, f64)) -> (f64, f64) {
     let [across, down] = limits(view, number);
     let finite = |own: f64| if own.is_finite() { own } else { 0.0 };
     (
@@ -664,7 +665,23 @@ impl Web {
             };
             let now = view.scroll(&scene, number);
             let to = (now.0 + move_by.0, now.1 + move_by.1);
+            let to = self.aligned_place(&scene, &view, number, node, to);
             self.scroll_to(&scene, &view, what, to, Way::To);
+            let scroller = match what {
+                Scroller::Window(own) | Scroller::Element(own) => own,
+            };
+            let aim = Aim {
+                scroller,
+                target: node,
+                scroll: view.scroll(&scene, number),
+            };
+            let mut aims = scene.info().aims.borrow_mut();
+            aims.retain(|own| own.scroller != scroller);
+            aims.push(aim);
+            let looks = scene.info().looks.borrow().clone();
+            if looks.is_some_and(|looks| looks.asks.get()) {
+                crate::info::bump();
+            }
         }
     }
 }
@@ -899,10 +916,11 @@ fn scroll_size(web: &Web, this: Obj) -> (f64, f64) {
     let whole = |number: u32| {
         let fragment = &view.spot(number).fragment;
         let port = fragment.padding_box();
-        let all = port.joined(&fragment.spill);
         if view.is_scroller(number) || number == 0 {
+            let all = port.joined(&fragment.spill);
             return (all.size.width.round(), all.size.height.round());
         }
+        let all = view.content_spill(number);
         let width = all.right() - port.at.x;
         let height = all.bottom() - port.at.y;
         (width.round(), height.round())
@@ -1208,7 +1226,10 @@ impl Web {
         let (scene, view) = self.view_of(node.owner())?;
         let id = match pseudo {
             None => view.box_of(node)?,
-            Some(key) => *view.tree.by_pseudo.get(&(node, key))?,
+            Some(key) => {
+                let key = key.settled(self.style_of(node).flow());
+                *view.tree.by_pseudo.get(&(node, key))?
+            }
         };
         let number = view.spots_of(id).next()?;
         let own = &view.tree[id];

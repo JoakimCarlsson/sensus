@@ -276,6 +276,16 @@ impl Page for Scene<'_> {
             .pseudo(node, key, &Live::new(self.web, node))
     }
 
+    fn has_rules_for(&self, test: &dyn Fn(PseudoKey) -> bool) -> bool {
+        self.looks.styles.has_rules_for(test)
+    }
+
+    fn columns(&self, node: NodeRef) -> u32 {
+        self.looks.asks.set(true);
+        let known = self.looks.carousel.borrow();
+        known.columns.get(&node).copied().unwrap_or(0)
+    }
+
     fn children(&self, node: NodeRef) -> Vec<NodeRef> {
         drawn_children(self.web, node)
     }
@@ -662,10 +672,14 @@ impl Web {
                 return;
             }
             let seen = self.measure_containers(&scene, &view);
-            if *scene.looks.seen.borrow() == seen {
+            let carousel = self.measure_carousel(&scene, &view);
+            let is_same =
+                *scene.looks.seen.borrow() == seen && *scene.looks.carousel.borrow() == carousel;
+            if is_same {
                 return;
             }
             *scene.looks.seen.borrow_mut() = seen;
+            *scene.looks.carousel.borrow_mut() = carousel;
             crate::info::bump();
         }
     }

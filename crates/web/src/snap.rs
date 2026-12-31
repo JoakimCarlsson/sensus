@@ -361,6 +361,37 @@ impl Web {
         (found[0], found[1])
     }
 
+    /// Returns the place scrolling by a distance comes to rest at instead of
+    /// another one.
+    pub fn rest_at(&self, scene: &Scene, view: &View, number: u32, to: (f64, f64)) -> (f64, f64) {
+        let Some(port) = port_of(scene, view, number) else {
+            return to;
+        };
+        let from = view.scroll(scene, number);
+        let [x, y] = port.rest([from.0, from.1], [to.0, to.1], Way::By);
+        (x, y)
+    }
+
+    /// Returns the place a scroll container comes to rest at when it is scrolled to
+    /// an element: where that is aligned, or else `to`.
+    pub fn aligned_place(
+        &self,
+        scene: &Scene,
+        view: &View,
+        number: u32,
+        node: NodeRef,
+        to: (f64, f64),
+    ) -> (f64, f64) {
+        let Some(port) = port_of(scene, view, number) else {
+            return to;
+        };
+        let Some(area) = port.areas.iter().find(|area| area.node == node) else {
+            return to;
+        };
+        let place = |axis: usize| port.strictness[axis].and_then(|_| area.place(&port, axis));
+        (place(0).unwrap_or(to.0), place(1).unwrap_or(to.1))
+    }
+
     /// Notes what a scroll container came to rest at.
     fn note_snap(&self, what: Scroller, targets: [Vec<NodeRef>; 2]) {
         let (Scroller::Window(scroller) | Scroller::Element(scroller)) = what;

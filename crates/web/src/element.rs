@@ -746,6 +746,7 @@ pub const CLASSES: &[Class] = &[
             call("closest", closest),
             call("matches", |web, this, args| {
                 let node = web.node(this);
+                web.settle_looks(node.owner());
                 let list = web.selectors(&web.string(args[0]))?;
                 let environment = crate::state::Live::new(web, node);
                 let matcher = Matcher::new(&environment).with_scope(node);

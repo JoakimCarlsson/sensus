@@ -14,6 +14,7 @@ pub mod bind;
 pub mod boxes;
 pub mod canvas;
 pub mod caret;
+pub mod carousel;
 pub mod changes;
 pub mod clone;
 mod codecs;

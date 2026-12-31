@@ -131,12 +131,19 @@ impl Environment for Live<'_> {
             "modal" => Some(info(node).is_some_and(|info| info.is_modal.get())),
             "popover-open" => Some(info(node).is_some_and(|info| info.is_popover_open.get())),
             "active-view-transition" => Some(self.web.has_transition(node, None)),
+            "target-current" | "target-before" | "target-after" => {
+                Some(self.web.is_link_at(node, state))
+            }
             "target" => {
                 let document = crate::document::info(node.owner())?;
                 Some(document.target.get() == Some(node))
             }
             _ => None,
         }
+    }
+
+    fn part_state(&self, node: NodeRef, key: PseudoKey, state: State) -> Option<bool> {
+        self.web.scroll_part_state(node, key, state)
     }
 
     fn directed_value(&self, node: NodeRef) -> Option<String> {

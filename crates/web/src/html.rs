@@ -176,7 +176,7 @@ pub fn tab_index(node: NodeRef) -> i32 {
 }
 
 /// Reports whether an element is the top of what can be edited.
-fn is_host(node: NodeRef) -> bool {
+pub fn is_host(node: NodeRef) -> bool {
     attribute(node, name::contenteditable).is_some_and(|value| !value.eq_ignore_ascii_case("false"))
 }
 

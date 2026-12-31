@@ -19,6 +19,12 @@ impl Stage for Scene<'_> {
         self.highlighted(node)
     }
 
+    fn is_edited(&self, node: NodeRef) -> bool {
+        let focused = crate::document::info(node.owner()).and_then(|info| info.focused.get());
+        let is_field = || node.is_html(name::input) || node.is_html(name::textarea);
+        focused == Some(node) && (is_field() || crate::html::is_host(node))
+    }
+
     fn shown(&self, node: NodeRef, size: (u32, u32), is_smooth: bool) -> Option<Arc<Surface>> {
         let is_looking = self.web.plays.is_looking();
         if node.is_html(name::canvas) {
