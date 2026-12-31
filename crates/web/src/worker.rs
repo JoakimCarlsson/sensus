@@ -543,6 +543,7 @@ impl Web {
         *scope.trusted.policies.borrow_mut() = start.policies;
         scope.is_secure.set(start.is_secure);
         scope.is_isolated.set(start.is_isolated);
+        web.hide_shared_memory(global, start.is_isolated);
         scope.embedding.set(Some(start.embedding));
         let document = web.new_document(dom::Mode::Html, start.url.clone(), "text/html");
         let info = crate::document::info(document).expect("just made");

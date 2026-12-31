@@ -15,6 +15,7 @@ use dom::{FastMap, NodeRef};
 use gc::{AnyGc, Gc, Marker, Trace};
 use js::object::Obj;
 use js::string::JsStr;
+use js::symbol::Key;
 use js::value::{Kind, Result, Thrown, Value};
 use js::vm::{Module, Realm, Vm};
 use std::cell::{Cell, RefCell};
@@ -672,6 +673,24 @@ impl Web {
     /// Reports whether the current program can share memory with others.
     pub fn is_isolated(&self) -> bool {
         self.scope().is_isolated.get()
+    }
+
+    /// Reports whether a global object is not to have a name, as one without
+    /// memory to share has no `SharedArrayBuffer`.
+    pub fn is_withheld(&self, global: Obj, key: Key) -> bool {
+        key == self.key("SharedArrayBuffer")
+            && self
+                .scope_of(global)
+                .is_some_and(|scope| !scope.is_isolated.get())
+    }
+
+    /// Takes `SharedArrayBuffer` from a new global object whose program cannot
+    /// share memory with others, as other browsers do, if it has one already.
+    pub fn hide_shared_memory(&self, global: Obj, is_isolated: bool) {
+        let key = self.key("SharedArrayBuffer");
+        if !is_isolated && global.find(key).is_some() {
+            global.remove(self, key);
+        }
     }
 
     /// Runs a program of the page in a realm and what is to be done after it.

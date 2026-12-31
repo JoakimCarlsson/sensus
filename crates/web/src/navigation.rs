@@ -1550,6 +1550,7 @@ impl Web {
                 }
             };
         scope.is_isolated.set(is_isolated);
+        self.hide_shared_memory(global, is_isolated);
         let wish = response.header("origin-agent-cluster").map(str::trim);
         let is_keyed = match (is_local, around) {
             (true, Some(around)) => around.window().is_keyed.get(),
