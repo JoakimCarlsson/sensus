@@ -1197,14 +1197,15 @@ impl Engine<'_> {
             start
         };
         let gap = self.marker_gap(id, marker);
+        let frame = self.frame(id, Some(room.width));
         let far = room.left + room.width;
         let inner = flow.floats.split_off(before);
         let (from, to) = flow.room(start, start + size.block, room.left, far);
         flow.floats.extend(inner);
         let left = if axes.is_reversed {
-            to + gap
+            to + frame.right() + gap
         } else {
-            from - size.inline - gap
+            from - frame.left() - size.inline - gap
         };
         filling.add(left, start, fragment, first.is_none());
     }

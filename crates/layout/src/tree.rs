@@ -1101,7 +1101,7 @@ impl Builder<'_> {
         match &content {
             Content::Children => {
                 if display.is_item {
-                    self.marker(id, node, &style);
+                    self.marker(id, node, &style, true);
                 }
                 self.contents(id, node, &style);
             }
@@ -1886,6 +1886,9 @@ impl Builder<'_> {
         self.set_flags(id, None);
         self.counters.enter();
         let around = self.inherited.take();
+        if display.is_item {
+            self.marker(id, node, &style, false);
+        }
         self.generated(id, node, &style, content);
         self.inherited = around;
         self.counters.leave();
@@ -2009,9 +2012,13 @@ impl Builder<'_> {
         }
     }
 
-    /// Adds the marker of a list item.
-    fn marker(&mut self, item: BoxId, node: NodeRef, style: &Rc<Style>) {
-        let own = self.page.pseudo(node, PseudoKey::Marker);
+    /// Adds the marker of a list item. `is_element` tells that the item is the
+    /// element itself, which `::marker` styles; a pseudo-element that is a list
+    /// item has a marker no rule styles and no script finds.
+    fn marker(&mut self, item: BoxId, node: NodeRef, style: &Rc<Style>, is_element: bool) {
+        let own = is_element
+            .then(|| self.page.pseudo(node, PseudoKey::Marker))
+            .flatten();
         let marker_style = own.unwrap_or_else(|| {
             let mut own = Style::child_of(style);
             own.set(Property::UNICODE_BIDI, Word::ISOLATE.into());
@@ -2046,6 +2053,9 @@ impl Builder<'_> {
             (Kind::Block, flag::OUTSIDE | flag::CONTEXT)
         };
         let mut marker_style = (*marker_style).clone();
+        if !is_inside {
+            marker_style.set(Property::TEXT_INDENT, Value::Size(0.0, css::Unit::Px));
+        }
         let white = matches!(
             marker_style.word(Property::WHITE_SPACE_COLLAPSE),
             Word::COLLAPSE
@@ -2061,9 +2071,11 @@ impl Builder<'_> {
             marker_style.clone(),
             flags | flag::MARKER,
         );
-        self.tree[id].node = Some(node);
-        self.tree[id].pseudo = Some(PseudoKey::Marker);
-        self.tree.by_pseudo.insert((node, PseudoKey::Marker), id);
+        if is_element {
+            self.tree[id].node = Some(node);
+            self.tree[id].pseudo = Some(PseudoKey::Marker);
+            self.tree.by_pseudo.insert((node, PseudoKey::Marker), id);
+        }
         if !content.is(Word::NORMAL) {
             self.generated(id, node, &marker_style, &content);
         } else if has_image {
