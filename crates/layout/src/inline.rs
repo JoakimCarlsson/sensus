@@ -2671,9 +2671,11 @@ impl Engine<'_> {
                 }
                 let bounds = now.get();
                 let is_narrow = bounds != (left, right);
-                let is_over = line.width > bounds.1 - bounds.0;
-                if is_narrow
-                    && is_over
+                let is_over = is_narrow
+                    && line.width > bounds.1 - bounds.0
+                    && line.width + line.hanging - self.tail(paragraph, &line)
+                        > bounds.1 - bounds.0;
+                if is_over
                     && !line.is_empty
                     && let Some(lower) = flow.next_line_room(start)
                 {
