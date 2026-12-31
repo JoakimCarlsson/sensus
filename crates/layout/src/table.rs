@@ -1224,7 +1224,7 @@ impl Engine<'_> {
             }
             if !is_empty && is_on_line {
                 let line = fragment.baseline;
-                let line = line.unwrap_or(content - own_frame.end());
+                let line = line.unwrap_or(content.min(height) - own_frame.end());
                 let row = &mut rows[cell.row];
                 row.1 = Some(row.1.map_or(line, |known| known.max(line)));
                 if cell.rows == 1 {
