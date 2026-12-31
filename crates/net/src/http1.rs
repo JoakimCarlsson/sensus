@@ -321,6 +321,18 @@ fn head_length(input: &[u8]) -> Result<Option<usize>, Error> {
     Ok(None)
 }
 
+/// Reports whether a header line has a carriage return in its name or amid its
+/// value. Those around a value are dropped with its space, as browsers do.
+fn has_lone_return(line: &[u8]) -> bool {
+    let is_around = |byte: &u8| matches!(byte, b'\r' | b' ' | b'\t');
+    let colon = line.iter().position(|byte| *byte == b':');
+    let (name, value) = line.split_at(colon.map_or(line.len(), |colon| colon + 1));
+    let start = value.iter().position(|byte| !is_around(byte));
+    let end = value.iter().rposition(|byte| !is_around(byte));
+    let inner = start.zip(end).map(|(start, end)| &value[start..=end]);
+    name.contains(&b'\r') || inner.is_some_and(|inner| inner.contains(&b'\r'))
+}
+
 /// Parses a status line and headers.
 pub(crate) fn parse_head(input: &[u8]) -> Result<Head, Error> {
     let (status_line, mut at) = line(input).ok_or(Error::Protocol("no status line"))?;
@@ -347,7 +359,7 @@ pub(crate) fn parse_head(input: &[u8]) -> Result<Head, Error> {
         if text.is_empty() {
             break;
         }
-        if text.contains(&b'\r') {
+        if has_lone_return(text) {
             return Err(Error::Protocol("bad header"));
         }
         if matches!(text[0], b' ' | b'\t') {
