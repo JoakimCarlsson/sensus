@@ -3,7 +3,7 @@
 use crate::painter::Painter;
 use crate::primitives::tile;
 use crate::source::{Ground, convolved, displaced, lit, turbulent};
-use crate::svg::{attribute, numbers};
+use crate::svg::{attribute, measure, numbers};
 use css::style::Style;
 use css::value::Value;
 use css::{Property, Word};
@@ -237,7 +237,8 @@ impl Painter<'_> {
             own: own.copied().unwrap_or_default(),
             is_relative,
         };
-        let region = own.and_then(|own| filter_region(filter, own));
+        let font_size = self.stage.style(filter).font_size();
+        let region = own.and_then(|own| filter_region(filter, own, font_size));
         let limit = region.map_or(surface.area(), |region| {
             Area::around(&region.mapped(matrix)).shared(&surface.area())
         });
@@ -566,17 +567,15 @@ fn subregion(part: NodeRef, ground: &Ground, usual: Rect) -> Rect {
 }
 
 /// Returns the region of a `filter` element in user space, if it has one.
-fn filter_region(filter: NodeRef, own: &Rect) -> Option<Rect> {
+/// `font_size` is what its lengths in `em` are measured with.
+fn filter_region(filter: NodeRef, own: &Rect, font_size: f64) -> Option<Rect> {
     let is_own = attribute(filter, "filterUnits").as_deref() != Some("userSpaceOnUse");
     if !is_own && attribute(filter, "width").is_none() {
         return None;
     }
     let side = |name: &str, usual: f64, at: f32, whole: f32| {
-        let text = attribute(filter, name);
-        let is_share = text.as_ref().is_some_and(|text| text.contains('%'));
-        let value = text.and_then(|text| numbers(&text).first().copied());
+        let value = attribute(filter, name).and_then(|text| measure(&text, 1.0, font_size));
         let value = value.unwrap_or(usual) as f32;
-        let value = if is_share { value / 100.0 } else { value };
         if is_own { at + value * whole } else { value }
     };
     Some(Rect::new(

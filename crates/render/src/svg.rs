@@ -149,12 +149,12 @@ pub fn numbers(text: &str) -> Vec<f64> {
 /// Reads a length. `whole` is what percentages are of.
 pub(crate) fn measure(text: &str, whole: f64, font_size: f64) -> Option<f64> {
     let text = text.trim();
-    let end = text
-        .find(|c: char| c == '%' || c.is_ascii_alphabetic() && !matches!(c, 'e' | 'E'))
+    let font_unit = ["rem", "em", "ex"]
+        .iter()
+        .find_map(|unit| text.strip_suffix(unit).map(str::len));
+    let end = font_unit
         .or_else(|| {
-            text.strip_suffix("em")
-                .or(text.strip_suffix("ex"))
-                .map(str::len)
+            text.find(|c: char| c == '%' || c.is_ascii_alphabetic() && !matches!(c, 'e' | 'E'))
         })
         .unwrap_or(text.len());
     let number: f64 = text[..end].trim().parse().ok()?;
@@ -544,6 +544,16 @@ impl Painter<'_> {
         let clip = self.svg_clip(node, &style, own_bounds.as_ref(), scope);
         let mask = self.reference(node, style.get(Property::MASK_IMAGE));
         let has_filter = !style.get(Property::FILTER).is(Word::NONE);
+        let is_basic = matches!(
+            name,
+            "rect" | "circle" | "ellipse" | "path" | "polygon" | "polyline" | "image"
+        );
+        let is_empty = own_bounds.is_none_or(|own| own.width <= 0.0 && own.height <= 0.0);
+        let is_flat = matches!(name, "rect" | "circle" | "ellipse" | "image")
+            && own_bounds.is_some_and(|own| own.is_empty());
+        if has_filter && is_basic && (is_empty || is_flat) {
+            return;
+        }
         let is_isolated = style.word(Property::ISOLATION) == Word::ISOLATE;
         let needs_group =
             opacity < 1.0 || blend != Blend::Over || mask.is_some() || has_filter || is_isolated;
