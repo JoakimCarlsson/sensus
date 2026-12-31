@@ -66,6 +66,23 @@ impl Entry {
         }
     }
 
+    /// Reports whether it can be used without asking the server for a request
+    /// with some headers, whose `Cache-Control` may want it fresher than it
+    /// has to be, or take it staler.
+    fn suits(&self, sent: &Headers) -> bool {
+        let wanted = seconds(sent, "min-fresh").unwrap_or(0.0);
+        let is_firm = ["no-cache", "must-revalidate"]
+            .iter()
+            .any(|word| has_word(&self.head.headers, word));
+        let taken = match seconds(sent, "max-stale") {
+            Some(most) => most,
+            None if has_word(sent, "max-stale") => f64::INFINITY,
+            None => 0.0,
+        };
+        let taken = if is_firm { 0.0 } else { taken };
+        self.age() + wanted < self.lifetime() + taken
+    }
+
     /// Returns how many seconds past its lifetime it may still be used while
     /// the server is asked for a newer one.
     fn grace(&self) -> f64 {
@@ -124,8 +141,9 @@ pub struct Cache {
 impl Cache {
     /// Finds the answer to a request that is sent with some headers.
     pub fn find(&self, request: &Request, sent: &Headers) -> Found {
-        let is_free =
-            request.cache == "no-store" || request.cache == "reload" && !is_visit(request);
+        let is_free = request.cache == "no-store"
+            || request.cache == "reload" && !is_visit(request)
+            || has_word(sent, "no-store") && request.cache == "default";
         if !is_usual(request) || is_free {
             return Found::Nothing;
         }
@@ -145,10 +163,15 @@ impl Cache {
         let is_checked = ["no-cache", "reload"].contains(&&*request.cache)
             || has_word(sent, "no-cache")
             || seconds(sent, "max-age").is_some_and(|most| entry.age() >= most);
-        if is_free || !is_checked && entry.age() < entry.lifetime() {
+        if is_free || !is_checked && entry.suits(sent) {
             return Found::Fresh(entry);
         }
-        if !is_checked && !is_visit(request) && entry.age() < entry.lifetime() + entry.grace() {
+        let is_past = entry.age() >= entry.lifetime();
+        if !is_checked
+            && !is_visit(request)
+            && is_past
+            && entry.age() < entry.lifetime() + entry.grace()
+        {
             return Found::Aging(entry);
         }
         match entry.conditions().is_empty() {
