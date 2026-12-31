@@ -1519,8 +1519,9 @@ impl<'a> Engine<'a> {
         if heights.any(|name| style.get(name).has_percent()) || self.passes_height(id) {
             space.percent.block = self.whole_of(id);
         }
-        if self.asked_ratio(id).is_some() {
+        if self.asked_ratio(id).is_some() || own.is_replaced() {
             space.fixed.block = self.line_height_of(id);
+            space.is_definite |= own.is_replaced() && space.fixed.block.is_some();
         } else if self.has_height_parts(id, 0)
             && let Some(height) = self.line_height_of(id)
         {
