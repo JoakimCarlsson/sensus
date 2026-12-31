@@ -55,6 +55,19 @@ impl Environment for Live<'_> {
         sides.iter().any(Option::is_some).then_some(sides)
     }
 
+    fn has_custom_state(&self, node: NodeRef, name: Atom) -> bool {
+        let vm: &js::vm::Vm = self.web;
+        let store = info(node).and_then(|info| info.states.get());
+        store
+            .and_then(|store| vm.collection_entries(store))
+            .is_some_and(|(_, entries)| {
+                entries.iter().any(|(word, _)| {
+                    word.as_string()
+                        .is_some_and(|word| word.to_string() == name.as_str())
+                })
+            })
+    }
+
     fn state(&self, node: NodeRef, state: State) -> Option<bool> {
         let is_of_part = matches!(
             state.name(),
@@ -76,6 +89,8 @@ impl Environment for Live<'_> {
         }
         match state.name() {
             "defined" => Some(is_defined(node)),
+            "disabled" if crate::form::is_face(node) => Some(crate::form::is_face_disabled(node)),
+            "enabled" if crate::form::is_face(node) => Some(!crate::form::is_face_disabled(node)),
             "checked" => {
                 let is_box = node.is_html(name::input) || node.is_html(name::option);
                 (is_box && info(node).is_some()).then(|| crate::form::is_checked(node))

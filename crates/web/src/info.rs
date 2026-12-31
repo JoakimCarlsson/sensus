@@ -154,6 +154,12 @@ pub struct ElementInfo {
     pub is_collecting: Cell<bool>,
     /// What a custom element adds to what a form sends.
     pub submission: Cell<Option<Value>>,
+    /// The form a form-associated custom element was last told of.
+    pub face_form: Cell<Option<NodeRef>>,
+    /// Whether it was last told that it is disabled.
+    pub face_disabled: Cell<bool>,
+    /// The set behind the custom states of an element, if it has one.
+    pub states: Cell<Option<Obj>>,
     /// The chosen files as a `FileList`.
     pub files: Cell<Option<Obj>>,
     /// What a program said is wrong with the control.
@@ -243,6 +249,8 @@ unsafe impl Trace for ElementInfo {
         self.invoked.trace(marker);
         self.opened_by.trace(marker);
         self.submission.trace(marker);
+        self.face_form.trace(marker);
+        self.states.trace(marker);
         self.files.trace(marker);
         self.sheet_object.trace(marker);
         self.media.trace(marker);

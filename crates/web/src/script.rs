@@ -463,6 +463,7 @@ impl Web {
             }
             crate::form::settle_checked(self, &added);
             crate::details::settle_inserted(self, &added);
+            self.settle_faces();
         });
         info.is_following.set(false);
         self.settle_expectations(document);

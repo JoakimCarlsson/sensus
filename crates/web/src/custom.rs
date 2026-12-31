@@ -688,6 +688,9 @@ impl Web {
             return result;
         }
         info.custom.set(CustomState::Custom);
+        if definition.is_form {
+            self.watch_face(node);
+        }
         Ok(())
     }
 
@@ -918,6 +921,9 @@ pub fn construct(vm: &Vm, args: &Args) -> Result {
             info.definition.set(Some(definition));
             if definition.name != definition.local {
                 info.is.set(definition.name);
+            }
+            if definition.is_form {
+                web.watch_face(node);
             }
             Ok(web.wrap_with(node, interface, proto).into())
         }

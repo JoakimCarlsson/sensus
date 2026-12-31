@@ -191,6 +191,13 @@ fn forward(vm: &Vm, args: &Args) -> Result {
     if at > 6 && crate::highlight::is_part(interface) {
         crate::highlight::touch(web);
     }
+    if at > 6
+        && interface.name() == "CustomStateSet"
+        && let Some(own) = args.this.as_object()
+        && let Some(states) = crate::object::data::<crate::control::StatesData>(&own)
+    {
+        states.node.touch();
+    }
     Ok(match name {
         "add" | "set" => args.this,
         _ => result,

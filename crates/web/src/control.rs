@@ -6,6 +6,7 @@ use crate::event::{self, flag};
 use crate::form::{attribute, control_type, is_checked, labeled, own_text, owner_of, value_of};
 use crate::idl::Interface;
 use crate::info::{Selected, info};
+use crate::iterate::STORE;
 use crate::node::{root, unit_count};
 use crate::object::data;
 use crate::reflect::parse_double;
@@ -518,7 +519,8 @@ fn is_checked_at_all(node: NodeRef) -> bool {
         node.is_html(name::select) || is_form_custom(node)
     };
     is_candidate
-        && !css::is_disabled(node)
+        && !crate::form::is_disabled(node)
+        && !(is_form_custom(node) && attribute(node, name::readonly).is_some())
         && !node.ancestors().any(|node| node.is_html(name::datalist))
 }
 
@@ -1107,6 +1109,27 @@ fn form_inner(web: &Web, this: Obj) -> Result<NodeRef> {
     Err(web.fail_dom("NotSupportedError", message))
 }
 
+/// The data of a `CustomStateSet`: the set behind it and the element whose
+/// states it holds.
+pub struct StatesData {
+    /// The words.
+    store: Obj,
+    /// The element.
+    pub node: NodeRef,
+}
+
+unsafe impl Trace for StatesData {
+    fn trace(&self, marker: &mut Marker) {
+        self.store.trace(marker);
+        self.node.trace(marker);
+    }
+}
+
+/// Returns the data of a `CustomStateSet`.
+fn states(this: &Obj) -> &StatesData {
+    data::<StatesData>(this).expect("the interface was checked")
+}
+
 /// Gives a custom element access to what only it may change.
 fn attach_internals(web: &Web, this: Obj, _: &[Value]) -> Result {
     let node = web.node(this);
@@ -1534,8 +1557,21 @@ pub const CLASSES: &[Class] = &[
     ),
     ("HTMLElement", &[call("attachInternals", attach_internals)]),
     (
+        "CustomStateSet",
+        &[call(STORE, |_, this, _| Ok(states(&this).store.into()))],
+    ),
+    (
         "ElementInternals",
         &[
+            call("states", |web, this, _| {
+                web.kept(this, "states", || {
+                    let node = inner(this);
+                    let store = web.new_collection(false);
+                    web.info(node).states.set(Some(store));
+                    let interface = Interface::named("CustomStateSet");
+                    Ok(web.new_platform(interface, StatesData { store, node }))
+                })
+            }),
             call("shadowRoot", |web, this, _| {
                 Ok(web.wrap_or_null(inner(this).shadow()))
             }),

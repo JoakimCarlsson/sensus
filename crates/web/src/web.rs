@@ -267,6 +267,9 @@ pub struct Roots {
     pub reactions: RefCell<Vec<Vec<NodeRef>>>,
     /// Elements whose reactions run in a microtask.
     pub late_reactions: RefCell<Vec<NodeRef>>,
+    /// The form-associated custom elements, which changes of the tree may
+    /// have something to tell.
+    pub faces: RefCell<Vec<NodeRef>>,
     /// The constructors that run for definitions, with their registries.
     pub constructing: RefCell<Vec<(Value, Gc<crate::custom::Registry>)>>,
     /// Observers of mutations.
@@ -335,6 +338,7 @@ unsafe impl Trace for Roots {
             list.trace(marker);
         }
         self.late_reactions.borrow().trace(marker);
+        self.faces.borrow().trace(marker);
         for (class, registry) in &*self.constructing.borrow() {
             class.trace(marker);
             registry.trace(marker);

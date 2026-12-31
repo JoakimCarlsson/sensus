@@ -182,7 +182,7 @@ pub fn is_host(node: NodeRef) -> bool {
 
 /// Reports whether an element can have the focus.
 pub fn is_focusable(node: NodeRef) -> bool {
-    if !is_connected(node) || css::is_disabled(node) {
+    if !is_connected(node) || crate::form::is_disabled(node) {
         return false;
     }
     let is_open_dialog = node.is_html(name::dialog) && attribute(node, name::open).is_some();

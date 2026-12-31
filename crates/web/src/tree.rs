@@ -232,6 +232,7 @@ impl Web {
             crate::form::settle_checked(self, &all);
             crate::details::settle_inserted(self, &all);
         }
+        self.settle_faces();
         nodes
     }
 
@@ -262,6 +263,7 @@ impl Web {
         self.tell(|watcher| watcher.node_removed(self, node, parent));
         self.children_changed(parent);
         if !was_connected {
+            self.settle_faces();
             return;
         }
         let all: Vec<NodeRef> = with_shadows(node)
@@ -272,6 +274,7 @@ impl Web {
             self.element_disconnected(*node, parent);
             self.tell_custom(*node, Callback::Disconnected, &[]);
         }
+        self.settle_faces();
     }
 
     /// Moves a node into a document and out of its parent.
@@ -471,6 +474,10 @@ impl Web {
                 self.optional(Some(url).filter(|url| !url.is_empty())),
             ];
             self.tell_custom(node, Callback::Attribute, &list);
+        }
+        let moves_faces = [dom::name::disabled, dom::name::form, dom::name::id];
+        if namespace == dom::Namespace::None && moves_faces.contains(&local) {
+            self.settle_faces();
         }
         if local == dom::name::popover && namespace == dom::Namespace::None {
             crate::front::popover_changed(self, node);

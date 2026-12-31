@@ -130,7 +130,7 @@ impl Web {
         let is_button = (is_input || node.is_html(name::button))
             && ["submit", "image", "reset", "button"].contains(&kind.as_str());
         let is_box = is_input && ["checkbox", "radio"].contains(&kind.as_str());
-        let is_left_out = css::is_disabled(node)
+        let is_left_out = crate::form::is_disabled(node)
             || node.ancestors().any(|node| node.is_html(name::datalist))
             || is_button && Some(node) != button
             || is_box && !is_checked(node)
