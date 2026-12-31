@@ -576,7 +576,10 @@ pub fn is_safe_header(name: &str, value: &str) -> bool {
                 .and_then(|range| range.split_once('-'));
             range.is_some_and(|(start, end)| {
                 let is_number = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
-                !start.is_empty() && is_number(start) && is_number(end)
+                !start.is_empty()
+                    && is_number(start)
+                    && is_number(end)
+                    && single_range(value).is_some()
             })
         }
         _ => false,
@@ -1521,7 +1524,8 @@ impl Web {
             (None, Some(count)) => (bytes.len().saturating_sub(count), last),
             (None, None) => return fail("the range is broken"),
         };
-        let Some(part) = bytes.get(start..=end) else {
+        let part = bytes.get(start..=end).filter(|_| start < bytes.len());
+        let Some(part) = part else {
             return fail("the range is outside of the blob");
         };
         let mut done = local(blob.kind.clone(), part.to_vec());
