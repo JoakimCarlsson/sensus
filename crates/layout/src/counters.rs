@@ -633,6 +633,9 @@ pub struct Counters {
     open: Vec<Counter>,
     /// How deep the walk is.
     depth: u32,
+    /// How many of the open counters were there when the walk went into an
+    /// element that contains its style. Those are read but not changed.
+    floor: usize,
 }
 
 /// What the elements in the scope of a counter that counts down do to it,
@@ -751,10 +754,23 @@ impl Counters {
         });
     }
 
-    /// Returns the innermost counter with a name, which is started if there is
-    /// none.
+    /// Keeps the counters open so far from being changed, as going into an
+    /// element that contains its style does. Returns what [`Counters::release`]
+    /// wants on the way out.
+    pub fn contain(&mut self) -> usize {
+        std::mem::replace(&mut self.floor, self.open.len())
+    }
+
+    /// Ends what [`Counters::contain`] began.
+    pub fn release(&mut self, floor: usize) {
+        self.floor = floor;
+    }
+
+    /// Returns the innermost counter with a name that may be changed, which is
+    /// started if there is none.
     fn innermost(&mut self, name: Atom) -> &mut Counter {
-        if !self.open.iter().any(|counter| counter.name == name) {
+        let floor = self.floor.min(self.open.len());
+        if !self.open[floor..].iter().any(|counter| counter.name == name) {
             self.start(name, 0, false);
         }
         let found = self.open.iter_mut().rev();

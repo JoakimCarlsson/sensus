@@ -1115,6 +1115,8 @@ impl Builder<'_> {
         let is_skipping = self.tree[id].is(flag::SKIPS);
         self.skipped += u32::from(is_skipping);
         self.counters.enter();
+        let is_scoped = contains(&style, Word::STYLE);
+        let outer_scope = is_scoped.then(|| (self.counters.contain(), self.quotes));
         let outer = self.tree[id].parent;
         self.scroll_marker(self.scroll_parent(id), node);
         let holder = if outer == BoxId::VIEW { id } else { outer };
@@ -1143,6 +1145,10 @@ impl Builder<'_> {
         }
         if self.has_parts && !self.tree[id].is(flag::ROOT) {
             self.transition(id, node);
+        }
+        if let Some((floor, quotes)) = outer_scope {
+            self.counters.release(floor);
+            self.quotes = quotes;
         }
         self.counters.leave();
         self.skipped -= u32::from(is_skipping);
