@@ -1572,7 +1572,7 @@
     "alt-text": "[ <string> | <counter()> | <counters()> | <attr()> ]+",
     "counter-style": "<symbols()> | <custom-ident>",
     "box-size": "<length-percentage [0,∞]> | stretch | stretch( <length-percentage [0,∞]> ) | -webkit-fill-available | min-content | max-content | fit-content | fit-content( <length-percentage [0,∞]> ) | <calc-size()>",
-    "image": "<url> | <gradient> | <image-set()> | <image()> | <cross-fade()> | <light-dark-image>",
+    "image": "<url> | <gradient> | <image-set()> | <image()> | <filter()> | <cross-fade()> | <light-dark-image>",
     "gradient": "<linear-gradient()> | <repeating-linear-gradient()> | <radial-gradient()> | <repeating-radial-gradient()> | <conic-gradient()> | <repeating-conic-gradient()>",
     "position-one": "left | center | right | top | bottom | x-start | x-end | y-start | y-end | <length-percentage>",
     "track-size": "<track-breadth> | minmax( <inflexible-breadth> , <track-breadth> ) | fit-content( <length-percentage [0,∞]> )",

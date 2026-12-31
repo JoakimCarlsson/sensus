@@ -109,15 +109,18 @@ pub(crate) enum Image<'v> {
     Gradient(&'v Function),
     /// One color.
     Plain([u8; 4]),
+    /// A picture changed by a list of filters.
+    Filtered(Box<Image<'v>>, Value),
 }
 
 impl Image<'_> {
     /// Returns the size it has by itself.
-    fn natural(&self) -> Natural {
+    pub(crate) fn natural(&self) -> Natural {
         match self {
             Image::Pixels(_, natural) | Image::File(_, natural) | Image::Vector(_, natural) => {
                 *natural
             }
+            Image::Filtered(source, _) => source.natural(),
             _ => Natural::default(),
         }
     }
@@ -937,6 +940,19 @@ impl<'a> Painter<'a> {
                     let (resolution, image) = best_of(function, self.scale)?;
                     Some(self.image(spot, image)?.denser(resolution))
                 }
+                "filter" => {
+                    let comma = function
+                        .items
+                        .iter()
+                        .position(|own| *own == Value::Mark(','))?;
+                    let source = self.image(spot, function.items[..comma].first()?)?;
+                    let filters = match &function.items[comma + 1..] {
+                        [] => return None,
+                        [only] => only.clone(),
+                        several => Value::List(Rc::new(several.to_vec())),
+                    };
+                    Some(Image::Filtered(Box::new(source), filters))
+                }
                 "image" => {
                     let first = function.items.first()?;
                     if let Value::Url(address) = first
@@ -973,6 +989,50 @@ impl<'a> Painter<'a> {
             Word::PIXELATED | Word::CRISP_EDGES => Smoothing::Nearest,
             _ => Smoothing::Smooth,
         }
+    }
+
+    /// Returns a picture drawn as large as a tile and changed by filters. A
+    /// picture of pixels that is made larger is changed at its own size, as
+    /// far across as its pixels go, so that the filters leave no soft edges
+    /// inside it.
+    pub(crate) fn filtered(
+        &mut self,
+        spot: u32,
+        source: &Image<'_>,
+        filters: &Value,
+        tile: &Rect,
+    ) -> Option<Surface> {
+        let own = Rect::new(0.0, 0.0, tile.width, tile.height);
+        let pixels = match source {
+            Image::Pixels(_, natural) | Image::File(_, natural) => natural.width,
+            _ => None,
+        };
+        let detail = pixels.map_or(1.0, |width| {
+            (width / f64::from(tile.width.max(1.0))).min(1.0)
+        });
+        let grows = (self.scale * detail) as f32;
+        let scale = Matrix {
+            xx: grows,
+            yy: grows,
+            ..Matrix::IDENTITY
+        };
+        let mut outline = Outline::default();
+        paint::add_rect(&mut outline, &own);
+        let (mut surface, _) = self.apart(Area::around(&own.mapped(&scale)), |painter| {
+            painter.picture(spot, source, &own, (&outline, &own), &scale, Blend::Over);
+        })?;
+        let node = self.view.tree[self.spot(spot).fragment.id].node?;
+        let style = self.style(spot);
+        self.change(
+            &mut surface,
+            node,
+            style,
+            filters,
+            grows,
+            Some(&own),
+            &scale,
+        );
+        Some(surface)
     }
 
     /// Paints a picture into a rectangle, only inside of an outline that has
@@ -1014,6 +1074,13 @@ impl<'a> Painter<'a> {
                     return;
                 };
                 let own = Image::Pixels(surface, *natural);
+                return self.picture(spot, &own, tile, (outline, rect), matrix, blend);
+            }
+            Image::Filtered(source, filters) => {
+                let Some(surface) = self.filtered(spot, source, filters, tile) else {
+                    return;
+                };
+                let own = Image::Pixels(Arc::new(surface), source.natural());
                 return self.picture(spot, &own, tile, (outline, rect), matrix, blend);
             }
             Image::Pixels(surface, _) => {

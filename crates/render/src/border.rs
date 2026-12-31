@@ -625,6 +625,19 @@ impl<'a> Painter<'a> {
                     None => return true,
                 }
             }
+            Image::Filtered(source, filters) => {
+                let natural = source.natural();
+                let own = Rect::new(
+                    0.0,
+                    0.0,
+                    natural.width.map_or(area.width, |own| own as f32),
+                    natural.height.map_or(area.height, |own| own as f32),
+                );
+                match self.filtered(spot, source, filters, &own) {
+                    Some(surface) => std::sync::Arc::new(surface),
+                    None => return true,
+                }
+            }
             _ => {
                 let own = Rect::new(0.0, 0.0, area.width, area.height);
                 let scale = Matrix {
@@ -646,11 +659,11 @@ impl<'a> Painter<'a> {
         };
         let (width, height) = (surface.width as f32, surface.height as f32);
         let by = match &image {
-            Image::Pixels(_, natural) | Image::File(_, natural) | Image::Vector(_, natural) => {
-                let own = natural.width.unwrap_or(f64::from(width)) as f32;
+            Image::Plain(_) | Image::Gradient(_) => self.scale as f32,
+            _ => {
+                let own = image.natural().width.unwrap_or(f64::from(width)) as f32;
                 if own > 0.0 { width / own } else { 1.0 }
             }
-            _ => self.scale as f32,
         };
         let slices = style.get(Property::BORDER_IMAGE_SLICE).items();
         let is_filled = slices.iter().any(|own| own.is(Word::FILL));

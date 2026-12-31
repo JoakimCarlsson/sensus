@@ -425,9 +425,12 @@ impl Reader<'_, '_> {
                 if *word == Word::PALETTE_MIX {
                     tidy_palette_mix(&mut items);
                 }
+                if *word == Word::FILTER && !items.iter().all(is_sound_filter) {
+                    return false;
+                }
                 if matches!(
                     *word,
-                    Word::IMAGE_SET | Word::WEBKIT_IMAGE_SET | Word::IMAGE
+                    Word::IMAGE_SET | Word::WEBKIT_IMAGE_SET | Word::IMAGE | Word::FILTER
                 ) {
                     for item in &mut items {
                         if let Value::Text(text) = item {
@@ -1409,6 +1412,17 @@ fn tidy_palette_mix(items: &mut Vec<Value>) {
         .chain(groups)
         .collect::<Vec<_>>()
         .join(&Value::Mark(','));
+}
+
+/// Reports whether an argument of `filter()` is sound: a filter function in
+/// it must take what it takes in `filter`.
+fn is_sound_filter(item: &Value) -> bool {
+    match item {
+        Value::Function(function) if !is_gradient(function.name) => {
+            tidy_filter(function.name, &mut function.items.clone())
+        }
+        _ => true,
+    }
 }
 
 /// Brings a function of `filter` into its form: shares that cannot be more
