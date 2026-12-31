@@ -1747,8 +1747,8 @@ impl Builder<'_> {
             flags |= flag::HOLDS_OUT;
         }
         if !is_line_part {
-            let is_contained = self.tree[id].is_contained(Word::LAYOUT)
-                || self.tree[id].is_contained(Word::PAINT);
+            let is_contained =
+                self.tree[id].is_contained(Word::LAYOUT) || self.tree[id].is_contained(Word::PAINT);
             if is_transformed(&style)
                 || is_contained
                 || has(&style, Property::TRANSFORM_STYLE, Word::FLAT)

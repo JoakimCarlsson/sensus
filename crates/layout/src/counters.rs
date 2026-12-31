@@ -770,7 +770,10 @@ impl Counters {
     /// started if there is none.
     fn innermost(&mut self, name: Atom) -> &mut Counter {
         let floor = self.floor.min(self.open.len());
-        if !self.open[floor..].iter().any(|counter| counter.name == name) {
+        if !self.open[floor..]
+            .iter()
+            .any(|counter| counter.name == name)
+        {
             self.start(name, 0, false);
         }
         let found = self.open.iter_mut().rev();
