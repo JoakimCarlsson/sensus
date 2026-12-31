@@ -109,6 +109,11 @@ fn at_corners([top, right, bottom, left]: [f32; 4]) -> Radii {
 }
 
 impl Corners {
+    /// Reports whether some corner is rounded and all of them are round.
+    pub fn is_rounded(&self) -> bool {
+        self.bends.is_none() && self.radii != Radii::default()
+    }
+
     /// Returns the corners a style asks for in a rectangle.
     pub fn of(style: &Style, rect: &Rect) -> Corners {
         let read = |property: Property| {

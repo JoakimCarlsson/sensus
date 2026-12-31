@@ -759,7 +759,12 @@ impl<'a> Painter<'a> {
         let mut around = Outline::default();
         let far = shadow.blur * 2.0 + 2.0;
         paint::add_rect(&mut around, &rect.joined(own).grown(far));
-        boxes.corners.add(&mut around, own);
+        if shadow.blur == 0.0 && boxes.corners.is_rounded() && covers_border(style) {
+            let under = own.grown(-1.0);
+            boxes.corners.inside([1.0; 4]).add(&mut around, &under);
+        } else {
+            boxes.corners.add(&mut around, own);
+        }
         self.within(&around, matrix, Rule::EvenOdd, |painter| {
             painter.blurred(&outline, Rule::NonZero, matrix, shadow.blur, &paint);
         });
@@ -1482,6 +1487,14 @@ impl<'a> Painter<'a> {
 /// Reports whether an outline is a rectangle.
 fn covers_rect(outline: &Outline) -> bool {
     outline.segments.len() <= 5
+}
+
+/// Reports whether an opaque background color covers the whole border box, so
+/// that what is under its edge cannot be seen.
+fn covers_border(style: &Style) -> bool {
+    let clips = style.get(Property::BACKGROUND_CLIP).items();
+    style.rgba(Property::BACKGROUND_COLOR).0[3] == u8::MAX
+        && clips.last().is_some_and(|clip| clip.is(Word::BORDER_BOX))
 }
 
 /// Reports whether a box has a background that can be seen.
