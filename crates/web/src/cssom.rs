@@ -496,7 +496,9 @@ fn block_of(web: &Web, data: &StyleData) -> Option<Rc<LazyBlock>> {
 fn count(web: &Web, this: Obj) -> u32 {
     let own = style(&this);
     match own {
-        StyleData::Computed(node, _) if is_styled(web, *node) => Property::longs().count() as u32,
+        StyleData::Computed(node, pseudo) if is_styled(web, *node) => {
+            (computed_properties().len() + custom_names(web, *node, *pseudo).len()) as u32
+        }
         StyleData::Rule(object) if descriptors_of(&rule(object).rule).is_some() => {
             let rule = rule(object);
             descriptors_of(&rule.rule).map_or(0, |list| list.borrow().len() as u32)
@@ -509,9 +511,15 @@ fn count(web: &Web, this: Obj) -> u32 {
 fn item(web: &Web, this: Obj, index: usize) -> Option<String> {
     let own = style(&this);
     match own {
-        StyleData::Computed(node, _) if is_styled(web, *node) => Property::longs()
-            .nth(index)
-            .map(|property| property.name().to_owned()),
+        StyleData::Computed(node, pseudo) if is_styled(web, *node) => {
+            let known = computed_properties();
+            match index.checked_sub(known.len()) {
+                None => known.get(index).map(|property| property.name().to_owned()),
+                Some(at) => custom_names(web, *node, *pseudo)
+                    .get(at)
+                    .map(|name| name.as_str().to_owned()),
+            }
+        }
         StyleData::Rule(object) if descriptors_of(&rule(object).rule).is_some() => {
             let rule = rule(object);
             let list = descriptors_of(&rule.rule)?.borrow();
@@ -526,6 +534,27 @@ fn item(web: &Web, this: Obj, index: usize) -> Option<String> {
                 .map(|each| each.target.name().to_owned())
         }
     }
+}
+
+/// Returns the longhands a computed style lists: by name, those with a vendor
+/// prefix last.
+fn computed_properties() -> &'static [Property] {
+    static SORTED: OnceLock<Vec<Property>> = OnceLock::new();
+    SORTED.get_or_init(|| {
+        let mut all: Vec<Property> = Property::longs().collect();
+        all.sort_by_key(|property| (property.name().starts_with('-'), property.name()));
+        all
+    })
+}
+
+/// Returns the names of the custom properties that have a value on an element
+/// or one of its pseudo-elements.
+fn custom_names(web: &Web, node: NodeRef, pseudo: Option<PseudoKey>) -> Vec<dom::Atom> {
+    let style = match pseudo.and_then(|key| web.pseudo_style(node, key)) {
+        Some(style) => style,
+        None => web.style_of(node),
+    };
+    style.custom.names()
 }
 
 /// Reports whether an element has styles: it is in a document that is shown.
