@@ -1677,6 +1677,9 @@ pub fn compile_handler(
 impl Web {
     /// Compiles a function that is given the objects whose properties the body
     /// sees and returns the function of a handler.
+    ///
+    /// The body does not see the handler by its name. A body that says the
+    /// name is therefore written as a method, which has no binding of its own.
     fn compile_function(&self, name: &str, params: &str, body: &str) -> Result {
         let units: Vec<u16> = body.encode_utf16().collect();
         let given: Vec<u16> = params.encode_utf16().collect();
@@ -1685,8 +1688,13 @@ impl Web {
             js::string::Chars::Wide(&given),
             js::string::Chars::Wide(&units),
         )?;
+        let handler = if body.contains(name) {
+            format!("({{{name}({params}) {{\n{body}\n}}}}).{name}")
+        } else {
+            format!("function {name}({params}) {{\n{body}\n}}")
+        };
         let source = format!(
-            "function(...s){{with(s[0]||{{}})with(s.length>2?s[1]:{{}})with(s[s.length-1]||{{}}){{return function {name}({params}) {{\n{body}\n}}}}}}"
+            "function(...s){{with(s[0]||{{}})with(s.length>2?s[1]:{{}})with(s[s.length-1]||{{}}){{return {handler}}}}}"
         );
         self.new_function_from(source.as_bytes(), &Rc::default())
     }
