@@ -969,7 +969,21 @@ pub fn compute(property: Property, value: &Value, basis: &Basis) -> Value {
         | Property::TRANSFORM_ORIGIN
         | Property::OFFSET_ANCHOR
         | Property::OFFSET_POSITION => {
-            let layers = value.layers().map(|layer| compute_position(layer, basis));
+            let is_axis = matches!(
+                property,
+                Property::BACKGROUND_POSITION_X | Property::BACKGROUND_POSITION_Y
+            );
+            let layers = value.layers().map(|layer| {
+                let is_pair = layer.len() == 2 || property == Property::TRANSFORM_ORIGIN;
+                if is_pair && !is_axis {
+                    layer
+                        .iter()
+                        .flat_map(|item| compute_position(std::slice::from_ref(item), basis))
+                        .collect()
+                } else {
+                    compute_position(layer, basis)
+                }
+            });
             let mut items = crate::parse::join_layers(layers.collect());
             if property == Property::TRANSFORM_ORIGIN && items.len() == 3 && items[2] == Value::ZERO
             {
