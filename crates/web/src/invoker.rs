@@ -113,12 +113,8 @@ fn command(web: &Web, button: NodeRef, target: NodeRef) {
     if command.is_empty() {
         return;
     }
-    let supports = match command.as_str() {
-        "toggle-popover" | "show-popover" | "hide-popover" => front::popover_kind(target).is_some(),
-        "close" | "request-close" | "show-modal" => target.is_html(name::dialog),
-        _ => true,
-    };
-    if !supports {
+    let needs_dialog = matches!(command.as_str(), "close" | "request-close" | "show-modal");
+    if needs_dialog && !target.is_html(name::dialog) {
         return;
     }
     let realm = web.realm_for(target);

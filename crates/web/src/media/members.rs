@@ -235,6 +235,7 @@ pub const CLASSES: &[Class] = &[
                 |web, this, _| Ok(state(web, this).muted.get().into()),
                 |web, this, args| {
                     let is_muted = args[0] == Value::TRUE;
+                    state(web, this).is_muted_chosen.set(true);
                     if state(web, this).muted.replace(is_muted) != is_muted {
                         web.tune_media(web.node(this));
                         web.media_event(web.node(this), "volumechange");

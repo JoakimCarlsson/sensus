@@ -208,6 +208,9 @@ impl Web {
         if node.is_html(name::select) && matches!(local, name::multiple | name::size) {
             crate::select::follow_kind(self, node);
         }
+        if local == name::muted && crate::media::is_media(node) {
+            self.follow_muted(node);
+        }
         if node.is_html(name::input) && local == name::type_ {
             crate::control::follow_type(self, node, old);
         }

@@ -204,6 +204,9 @@ pub struct Media {
     volume: Cell<f64>,
     /// Whether no sound is made.
     muted: Cell<bool>,
+    /// Whether a program or the user decided that, so that the `muted`
+    /// attribute no longer does.
+    is_muted_chosen: Cell<bool>,
     /// Whether the pitch stays when the rate changes.
     preserves_pitch: Cell<bool>,
     /// Promises of `play()` that wait.
@@ -328,6 +331,7 @@ impl Media {
             default_rate: Cell::new(1.0),
             volume: Cell::new(1.0),
             muted: Cell::new(is_muted),
+            is_muted_chosen: Cell::new(false),
             preserves_pitch: Cell::new(true),
             waits: RefCell::default(),
             last_time: Cell::new(0.0),
@@ -644,6 +648,17 @@ pub fn follow(web: &Web, note: Note) {
 }
 
 impl Web {
+    /// Takes whether an element makes sound from its `muted` attribute,
+    /// unless a program or the user decided that already. Nothing is told of
+    /// it.
+    pub fn follow_muted(&self, node: NodeRef) {
+        let media = self.media(node);
+        let is_muted = has(node, name::muted);
+        if !media.is_muted_chosen.get() && media.muted.replace(is_muted) != is_muted {
+            self.tune_media(node);
+        }
+    }
+
     /// Returns the state of a media element.
     pub fn media(&self, node: NodeRef) -> Gc<Media> {
         let info = self.info(node);

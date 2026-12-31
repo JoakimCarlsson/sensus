@@ -1026,6 +1026,20 @@ fn has_handler(node: NodeRef) -> bool {
     })
 }
 
+/// Reports whether the listeners at a place are passed over because what
+/// they are on belongs to a document that is gone. A popover in such a
+/// document still tells that it closes.
+fn is_unheard(web: &Web, place: Target, kind: Key) -> bool {
+    let global = match place {
+        Target::Node(_) if kind == web.key("beforetoggle") => None,
+        Target::Node(node) => {
+            crate::document::info(node.owner()).and_then(|info| info.global.get())
+        }
+        Target::Object(object) => web.realm_of(object).ok().map(|realm| realm.global),
+    };
+    global.is_some_and(|global| web.is_gone(global))
+}
+
 /// Tells one listener.
 fn call_listener(web: &Web, object: Obj, owner: Obj, listener: &Listener, place: Target) {
     let data = event(&object);
@@ -1042,13 +1056,7 @@ fn call_listener(web: &Web, object: Obj, owner: Obj, listener: &Listener, place:
     if !is_there {
         return;
     }
-    let global = match place {
-        Target::Node(node) => {
-            crate::document::info(node.owner()).and_then(|info| info.global.get())
-        }
-        Target::Object(object) => web.realm_of(object).ok().map(|realm| realm.global),
-    };
-    if global.is_some_and(|global| web.is_gone(global)) {
+    if is_unheard(web, place, data.kind.get()) {
         return;
     }
     if listener.once

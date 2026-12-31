@@ -1258,6 +1258,7 @@ impl Web {
         self.tell_slide(node);
         media.volume.set(volume);
         media.muted.set(volume == 0.0);
+        media.is_muted_chosen.set(true);
         self.tune_media(node);
         self.media_event(node, "volumechange");
     }
@@ -1309,6 +1310,7 @@ impl Web {
         let media = self.media(node);
         let was_quiet = media.loudness() == 0.0;
         media.muted.set(!was_quiet);
+        media.is_muted_chosen.set(true);
         if was_quiet && media.volume.get() == 0.0 {
             media.volume.set(1.0);
         }
