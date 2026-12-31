@@ -2124,6 +2124,18 @@ impl Builder<'_> {
             marker_style.set(Property::WHITE_SPACE_COLLAPSE, Word::PRESERVE.into());
             marker_style.set(Property::TEXT_WRAP_MODE, Word::NOWRAP.into());
         }
+        let symbol = match &kind {
+            Value::Word(word) => word.name(),
+            Value::Name(name) => name.as_str(),
+            _ => "",
+        };
+        let is_symbol = content.is(Word::NORMAL)
+            && !has_image
+            && matches!(symbol, "disc" | "circle" | "square");
+        if is_symbol {
+            marker_style.set(Property::LETTER_SPACING, Word::NORMAL.into());
+            marker_style.set(Property::WORD_SPACING, Word::NORMAL.into());
+        }
         let marker_style = Rc::new(marker_style);
         let id = self.add(
             item,
