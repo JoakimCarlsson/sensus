@@ -265,21 +265,25 @@ impl Reader {
     }
 }
 
-/// Returns the length given by `Content-Length`, which may be repeated.
+/// Returns the length given by `Content-Length`, which may be repeated. A
+/// value that is no number gives no length.
+///
+/// # Errors
+///
+/// Fails when the header gives values that differ.
 fn content_length(headers: &Headers) -> Result<Option<u64>, Error> {
-    let mut found = None;
-    for value in headers.all("content-length").flat_map(|all| all.split(',')) {
-        let value = value.trim();
-        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-            continue;
-        }
-        let length: u64 = value.parse().unwrap_or(u64::MAX);
-        if found.is_some_and(|found| found != length) {
-            return Err(Error::Protocol("different content lengths"));
-        }
-        found = Some(length);
+    let mut values = headers
+        .all("content-length")
+        .flat_map(|all| all.split(','))
+        .map(str::trim);
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.any(|value| value != first) {
+        return Err(Error::Protocol("different content lengths"));
     }
-    Ok(found)
+    let is_number = !first.is_empty() && first.bytes().all(|byte| byte.is_ascii_digit());
+    Ok(is_number.then(|| first.parse().unwrap_or(u64::MAX)))
 }
 
 /// Parses the line before a chunk.

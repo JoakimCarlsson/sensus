@@ -217,6 +217,7 @@ impl Cookie {
             created: 0,
         };
         let (mut domain, mut max_age, mut partitioned) = (String::new(), None, false);
+        let mut has_path = false;
         for part in parts {
             let (key, value) = part.split_once('=').unwrap_or((part, ""));
             let value = value.trim_matches([' ', '\t']);
@@ -247,7 +248,8 @@ impl Cookie {
                         .to_ascii_lowercase();
                 }
                 "path" => {
-                    cookie.path = if value.starts_with('/') {
+                    has_path = value.starts_with('/');
+                    cookie.path = if has_path {
                         value.into()
                     } else {
                         default_path(url)
@@ -269,9 +271,20 @@ impl Cookie {
         if partitioned && cookie.secure {
             cookie.partition = Some(Partition::new(None, url));
         }
+        if !has_path && cookie.is_host_prefixed() {
+            return None;
+        }
         cookie
             .is_acceptable(url, from_script, context)
             .then_some(cookie)
+    }
+
+    /// Reports whether the name starts with `__Host-`, which asks for a path of
+    /// `/` that was written out.
+    fn is_host_prefixed(&self) -> bool {
+        self.name
+            .get(..7)
+            .is_some_and(|start| start.eq_ignore_ascii_case("__Host-"))
     }
 
     /// Puts a cookie that asked to be partitioned among the pages it was set

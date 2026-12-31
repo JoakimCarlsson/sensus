@@ -305,7 +305,10 @@ impl Loader {
             held: RefCell::default(),
             documents: RefCell::default(),
             tap: RefCell::default(),
-            overrides: RefCell::default(),
+            overrides: RefCell::new(Overrides {
+                cache: Some(Arc::default()),
+                ..Overrides::default()
+            }),
         }
     }
 
@@ -1070,8 +1073,13 @@ impl Loader {
             headers.push(name.as_str(), value.as_str());
         }
         if request.api != "EventSource" {
-            headers.set_default("Accept-Encoding", ACCEPT_ENCODING);
+            let coding = match headers.contains("range") {
+                true => "identity",
+                false => ACCEPT_ENCODING,
+            };
+            headers.set_default("Accept-Encoding", coding);
         }
+        say_cache_mode(&request, &mut headers);
         let cookies = self.cookies_for(&request);
         if !cookies.is_empty() {
             headers.push("Cookie", cookies);
@@ -1087,6 +1095,9 @@ impl Loader {
             Some(cache) if !is_anew => lock(cache).find(&request, &sent.headers),
             _ => Found::Nothing,
         };
+        if request.cache == "only-if-cached" && !matches!(found, Found::Fresh(_)) {
+            return refuse("net::ERR_CACHE_MISS");
+        }
         let is_strict =
             request.url.scheme() == "http" && self.jar.lock().is_strict(&request.url.hostname());
         let (stale, fresh) = match found {
@@ -1206,6 +1217,35 @@ fn length_of(head: &Head) -> usize {
     let length = head.headers.get("content-length");
     let length = length.and_then(|text| text.trim().parse::<usize>().ok());
     length.unwrap_or(0).min(MOST_RESERVED)
+}
+
+/// Adds the headers that say how a request that is not a visit wants caches on
+/// the way to treat it. A request with conditions of its own goes past them.
+fn say_cache_mode(request: &Request, headers: &mut Headers) {
+    if request.mode == Mode::Navigate || !matches!(request.url.scheme(), "http" | "https") {
+        return;
+    }
+    let is_conditional = [
+        "if-modified-since",
+        "if-none-match",
+        "if-unmodified-since",
+        "if-match",
+        "if-range",
+    ]
+    .iter()
+    .any(|name| headers.contains(name));
+    match request.cache.as_str() {
+        "no-cache" if !is_conditional => headers.set_default("Cache-Control", "max-age=0"),
+        "no-store" | "reload" => {
+            headers.set_default("Pragma", "no-cache");
+            headers.set_default("Cache-Control", "no-cache");
+        }
+        "default" if is_conditional => {
+            headers.set_default("Pragma", "no-cache");
+            headers.set_default("Cache-Control", "no-cache");
+        }
+        _ => {}
+    }
 }
 
 /// Returns the answer the browser itself gives to a request without encryption

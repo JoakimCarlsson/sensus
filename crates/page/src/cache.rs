@@ -4,6 +4,7 @@ use net::{Head, Headers, parse_date};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use url::Url;
 use web::fetching::{Mode, Request, Visit};
 
 /// How many bytes are kept at most.
@@ -22,6 +23,9 @@ pub struct Entry {
     time: Duration,
     /// The headers of the request it is only for.
     varies: Vec<(String, Option<String>)>,
+    /// Whether it was asked for with cookies; it only answers a request that
+    /// sends them or keeps them back in the same way.
+    with_cookies: bool,
 }
 
 impl Entry {
@@ -52,7 +56,8 @@ impl Entry {
         if headers.contains("expires") {
             return read("expires").map_or(0.0, |end| end - made);
         }
-        if has_word(headers, "must-revalidate") {
+        let may_guess = is_guessable(self.head.status) || has_word(headers, "public");
+        if has_word(headers, "must-revalidate") || !may_guess {
             return 0.0;
         }
         match self.head.status {
@@ -116,7 +121,9 @@ impl Cache {
         let found = self.entries.iter().find(|entry| {
             let fits =
                 |(name, value): &(String, Option<String>)| sent.get(name) == value.as_deref();
-            entry.url == url && entry.varies.iter().all(fits)
+            entry.url == url
+                && entry.with_cookies == request.sends_cookies
+                && entry.varies.iter().all(fits)
         });
         let Some(entry) = found.cloned() else {
             return Found::Nothing;
@@ -135,15 +142,24 @@ impl Cache {
         }
     }
 
-    /// Keeps a response if that is allowed and of use.
+    /// Keeps a response if that is allowed and of use. A request that may
+    /// change what a server has makes what was kept for it and for what the
+    /// answer points to be forgotten.
     pub fn keep(&mut self, request: &Request, sent: &Headers, head: &Head, body: &[u8]) {
-        if !["GET", "HEAD", "OPTIONS"].contains(&&*request.method) {
-            return self.forget(&key_of(request));
+        if !["GET", "HEAD", "OPTIONS", "TRACE"].contains(&&*request.method) {
+            if head.status < 400 {
+                self.forget_changed(request, head);
+            }
+            return;
         }
         let vary = head.headers.joined("vary").unwrap_or_default();
+        let is_explicit = seconds(&head.headers, "max-age").is_some()
+            || head.headers.contains("expires")
+            || has_word(&head.headers, "public");
         let is_kept = is_usual(request)
             && request.cache != "no-store"
-            && matches!(head.status, 200 | 203 | 301 | 308 | 404 | 410)
+            && !matches!(head.status, 0..200 | 206 | 304 | 401 | 407)
+            && (is_explicit || is_guessable(head.status))
             && !has_word(&head.headers, "no-store")
             && !vary.contains('*');
         if !is_kept {
@@ -160,6 +176,7 @@ impl Cache {
             body: Arc::new(body.to_vec()),
             time: now(),
             varies: varies.collect(),
+            with_cookies: request.sends_cookies,
         };
         if entry.lifetime() > 0.0 || !entry.conditions().is_empty() {
             self.put(entry);
@@ -176,6 +193,23 @@ impl Cache {
                 break;
             };
             self.size -= old.body.len();
+        }
+    }
+
+    /// Forgets what a request that succeeded may have changed: its own address
+    /// and those of the same origin that `Location` and `Content-Location`
+    /// name.
+    fn forget_changed(&mut self, request: &Request, head: &Head) {
+        self.forget(&key_of(request));
+        for name in ["location", "content-location"] {
+            let named = head.headers.get(name);
+            let named = named.and_then(|text| Url::parse(text, Some(&request.url)));
+            if let Some(mut url) = named
+                && url.origin() == request.url.origin()
+            {
+                url.set_raw_fragment(None);
+                self.forget(&url.to_string());
+            }
         }
     }
 
@@ -223,6 +257,15 @@ fn is_usual(request: &Request) -> bool {
     ];
     let is_own = |name: &str| OWN.iter().any(|own| own.eq_ignore_ascii_case(name));
     request.method == "GET" && !request.headers.iter().any(|(name, _)| is_own(name))
+}
+
+/// Reports whether responses with a status may be kept and given a lifetime
+/// that the server did not state.
+fn is_guessable(status: u16) -> bool {
+    matches!(
+        status,
+        200 | 203 | 204 | 300 | 301 | 308 | 404 | 405 | 410 | 414 | 501
+    )
 }
 
 /// Returns what `Cache-Control` says, in parts.
