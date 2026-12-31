@@ -955,6 +955,7 @@ impl Web {
         let own = self.info(node);
         let ticket = own.ticket.get() + 1;
         own.ticket.set(ticket);
+        self.settle_waits(node, false);
         let src = source_of(node).unwrap_or_default();
         let has_offers = attribute(node, name::srcset).is_some() || picture_around(node).is_some();
         if !src.is_empty()
@@ -1394,20 +1395,57 @@ impl Web {
     /// Answers the promises that wait for the picture of an element.
     fn settle_waits(&self, node: NodeRef, is_there: bool) {
         let waits = self.with_shown(node, |shown| std::mem::take(&mut shown.waits));
-        if waits.is_empty() {
-            return;
+        for promise in waits {
+            self.settle_wait(node, promise, is_there);
         }
-        let waits = gc::List::from_vec(&self.heap, waits);
-        self.in_realm(self.realm_for(node), || {
-            for promise in waits.iter() {
-                if is_there {
-                    self.resolve_promise(*promise, Value::UNDEFINED);
+    }
+
+    /// Keeps or refuses, in a task, a promise that waited for the picture of
+    /// an element. It is refused too if the document is not shown anymore.
+    fn settle_wait(&self, node: NodeRef, promise: Obj, is_there: bool) {
+        let held: Vec<AnyGc> = vec![node.erase(), promise.erase()];
+        self.queue_task(held, move |web, held| {
+            let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
+            let promise: Obj = unsafe { Gc::from_ptr(held[1].as_ptr().cast()) };
+            web.in_realm(web.realm_for(node), || {
+                if is_there && web.is_shown_document(node.owner()) {
+                    web.resolve_promise(promise, Value::UNDEFINED);
                 } else {
-                    let error = self.broken_picture();
-                    self.reject_promise(*promise, error);
+                    web.reject_promise(promise, web.broken_picture());
                 }
-            }
+            });
         });
+    }
+
+    /// Reports whether a document is the one its window shows.
+    fn is_shown_document(&self, document: NodeRef) -> bool {
+        self.global_for(document)
+            .is_some_and(|global| !self.is_gone(global))
+    }
+
+    /// Does what `decode()` does once the program that called it is over. A
+    /// promise is refused at once if nothing can come anymore, and waits for
+    /// the picture otherwise. The `ticket` is that of the picture at the call:
+    /// another one asked for since then refuses the promise.
+    fn await_picture(&self, node: NodeRef, promise: Obj, ticket: u32) {
+        let (is_pending, is_there, is_broken) = with_picture(node, |shown| {
+            (
+                shown.is_pending,
+                shown.progress == Progress::Complete,
+                shown.progress == Progress::Broken,
+            )
+        })
+        .unwrap_or_default();
+        let is_changed = self.info(node).ticket.get() != ticket;
+        if !self.is_shown_document(node.owner()) || is_broken && !is_pending && !is_changed {
+            self.reject_promise(promise, self.broken_picture());
+        } else if is_changed && (is_pending || !is_there) {
+            self.settle_wait(node, promise, false);
+        } else if is_pending {
+            self.with_shown(node, |shown| shown.waits.push(promise));
+        } else {
+            self.settle_wait(node, promise, is_there);
+        }
     }
 
     /// Returns the error about a picture that cannot be shown.
@@ -1434,7 +1472,11 @@ impl Web {
         } else if node.is_html(name::source)
             && let Some(parent) = parent.filter(|parent| parent.is_html(Atom::new("picture")))
         {
-            let images = parent.children().filter(|child| child.is_html(name::img));
+            let is_inside = node.parent() == Some(parent);
+            let after = parent
+                .children()
+                .skip_while(|child| is_inside && *child != node);
+            let images = after.filter(|child| child.is_html(name::img));
             for image in self.hold(images.collect()).iter() {
                 self.update_picture(*image);
             }
@@ -1498,17 +1540,17 @@ pub fn is_complete(node: NodeRef) -> bool {
 fn decode(web: &Web, this: Obj, _: &[Value]) -> Result {
     let node = web.node(this);
     let promise = web.new_promise();
-    let (is_pending, is_there) = with_picture(node, |shown| {
-        (shown.is_pending, shown.progress == Progress::Complete)
-    })
-    .unwrap_or_default();
-    if is_pending {
-        web.with_shown(node, |shown| shown.waits.push(promise));
-    } else if is_there {
-        web.resolve_promise(promise, Value::UNDEFINED);
-    } else {
-        web.reject_promise(promise, web.broken_picture());
-    }
+    let ticket = web.info(node).ticket.get();
+    web.queue_microtask(
+        |vm, args| {
+            let web = Web::of(vm);
+            let node = web.as_node(args.capture(0)).expect("it is an element");
+            let promise = args.capture(1).as_object().expect("it is a promise");
+            web.await_picture(node, promise, args.capture(2).as_number().unwrap_or(0.0) as u32);
+            Ok(Value::UNDEFINED)
+        },
+        vec![this.into(), promise.into(), ticket.into()],
+    );
     Ok(promise.into())
 }
 

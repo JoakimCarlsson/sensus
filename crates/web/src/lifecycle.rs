@@ -11,6 +11,25 @@ use js::value::Value;
 /// A function that does nothing, for members without effect here.
 pub const NOTHING: Func = |_, _, _| Ok(Value::UNDEFINED);
 
+/// Returns which state a value of `crossorigin` puts an element in.
+fn shared_state(value: Option<&str>) -> u8 {
+    match value {
+        None => 0,
+        Some(mode) if mode.eq_ignore_ascii_case("use-credentials") => 2,
+        Some(_) => 1,
+    }
+}
+
+/// Returns the policy a value of `referrerpolicy` states, which is none for a
+/// value that names none.
+fn stated_policy(value: Option<&str>) -> String {
+    let policy = value.unwrap_or_default().to_ascii_lowercase();
+    match crate::fetching::is_policy(&policy) {
+        true => policy,
+        false => String::new(),
+    }
+}
+
 impl Web {
     /// Follows an element that came into a document.
     pub fn element_connected(&self, node: NodeRef) {
@@ -309,7 +328,12 @@ impl Web {
             | name::type_
                 if node.is_html(name::img) || node.is_html(name::source) =>
             {
-                let has_changed = old != new || local == name::src;
+                let has_changed = match local {
+                    name::src | name::srcset | name::sizes => true,
+                    name::crossorigin => shared_state(old) != shared_state(new),
+                    name::referrerpolicy => stated_policy(old) != stated_policy(new),
+                    _ => old != new,
+                };
                 if has_changed {
                     self.picture_moved(node, node.parent());
                 }
