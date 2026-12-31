@@ -1821,6 +1821,10 @@ fn judge(waiting: &mut Waiting, mut response: Response) -> Option<Outcome> {
     if waiting.tainting == Tainting::Cors && !waiting.is_shared(&response) {
         return fail("the server does not share the response");
     }
+    let is_quiet = waiting.request.mode == Mode::NoCors;
+    if is_quiet && !isolation::lets_in(&response, &waiting.packed(false)) {
+        return fail("the server does not let the response be embedded");
+    }
     let is_redirect = [301, 302, 303, 307, 308].contains(&response.status);
     if is_redirect {
         match waiting.request.redirect {
