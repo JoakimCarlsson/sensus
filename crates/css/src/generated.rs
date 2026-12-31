@@ -4726,7 +4726,7 @@ pub static TYPES: [(&str, &str); 234] = [
     ),
     (
         "box-size",
-        "<length-percentage [0,∞]> | stretch | -webkit-fill-available | min-content | max-content | fit-content | fit-content( <length-percentage [0,∞]> ) | <calc-size()>",
+        "<length-percentage [0,∞]> | stretch | stretch( <length-percentage [0,∞]> ) | -webkit-fill-available | min-content | max-content | fit-content | fit-content( <length-percentage [0,∞]> ) | <calc-size()>",
     ),
     ("brightness()", "brightness( [ <number> | <percentage> ]? )"),
     (
@@ -4830,7 +4830,7 @@ pub static TYPES: [(&str, &str); 234] = [
     ("display-box", "contents | none"),
     (
         "display-inside",
-        "flow | flow-root | table | flex | grid | ruby",
+        "flow | flow-root | table | flex | grid | grid-lanes | ruby",
     ),
     (
         "display-internal",

@@ -1227,6 +1227,8 @@ fn grid_template(reader: &mut Reader, out: &mut Pairs) -> Option<()> {
     if areas.is_empty() || !crate::areas::is_valid(&areas) {
         return None;
     }
+    crate::areas::tidy(&mut areas);
+    crate::parse::drop_empty_names(&mut rows);
     let columns = if slash(reader) {
         let list = Node::Type(type_number("explicit-track-list"));
         let before = std::mem::replace(&mut reader.property, Property::GRID_TEMPLATE_COLUMNS);
@@ -1236,6 +1238,7 @@ fn grid_template(reader: &mut Reader, out: &mut Pairs) -> Option<()> {
         if !found {
             return None;
         }
+        crate::parse::drop_empty_names(&mut items);
         Value::list(items)
     } else {
         Word::NONE.into()

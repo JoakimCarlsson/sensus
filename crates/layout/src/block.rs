@@ -107,9 +107,15 @@ pub struct Flow {
 }
 
 impl Flow {
-    /// Returns where the next thing starts if it has no margin.
+    /// Returns where the next thing starts if it has no margin. Margins end
+    /// where the column or page does.
     pub fn next(&self) -> Len {
-        self.cursor + self.strut.sum()
+        let at = self.cursor + self.strut.sum();
+        let Some(pages) = self.pages.filter(|_| at > self.cursor) else {
+            return at;
+        };
+        let top = pages.top_of(at) - pages.at;
+        if top > self.cursor { top } else { at }
     }
 
     /// Settles where the open blocks start, and that margins from here on are
@@ -389,22 +395,21 @@ fn is_left(word: Word, axes: Axes) -> bool {
 impl Engine<'_> {
     /// Returns the size percentages of heights in a box are of.
     pub fn inner_height(&self, id: BoxId, space: &Space, frame: &Frame) -> Option<Len> {
-        let own = &self.tree[id];
-        if own.is(flag::ANONYMOUS) && own.control.is_none() && matches!(own.kind, Kind::Block) {
-            return space.percent.block;
+        if let Some(height) = self.height_inside(id, space, frame) {
+            return Some(height);
         }
-        if space.fixed.block.is_some() && !space.is_definite {
+        let has_ratio = self.asked_ratio(id).is_some() && !space.is_item;
+        if !has_ratio || self.tree[id].is_replaced() {
             return None;
         }
-        if let Some(known) = self.known_block(id, space, frame) {
-            return Some((known - frame.block()).or_zero());
+        if let Some(fixed) = space.fixed.block {
+            return Some((fixed - frame.block()).or_zero());
         }
-        let is_plain = matches!(own.kind, Kind::Block) && !own.is(flag::OUT);
-        let (_, (size, ..)) = size_names(self.axes(id));
-        if self.tree.is_quirky && is_plain && own.style.get(size).is(Word::AUTO) {
-            return space.percent.block;
-        }
-        None
+        let inline = self.inline_size(id, space, frame);
+        let block = self.from_inline(id, frame, inline)?;
+        let (min, max) = self.block_limits(id, space, frame, block);
+        let block = max.map_or(block, |max| block.min(max)).max(min);
+        Some((block - frame.block()).or_zero())
     }
 
     /// Returns the height of the highest part of a fragment that is not cut.
@@ -1170,6 +1175,7 @@ impl Engine<'_> {
         let mut block;
         match top {
             Some(top) => {
+                let has_ratio = self.asked_ratio(child).is_some();
                 let keeps_margins = frame.end() == Len::ZERO && is_known.is_none() && !flow.cleared;
                 let end = if keeps_margins {
                     flow.cursor
@@ -1181,7 +1187,7 @@ impl Engine<'_> {
                 if is_known.is_some() {
                     block = self.paged_block(child, &frame, flow.pages, top, block);
                 }
-                if !keeps_margins || block != content {
+                if !keeps_margins || has_ratio || block != content {
                     flow.strut = Strut::default();
                     flow.commits += 1;
                 }
@@ -1634,11 +1640,12 @@ impl Engine<'_> {
             space.fixed.inline = Some(max.map_or(inline, |max| inline.min(max)).max(min));
         }
         let is_table = matches!(own.kind, Kind::Table);
-        let has_ratio = self.asked_ratio(id).is_some();
+        let is_inline_led = self.asked_ratio(id).is_some()
+            && (stretches_inline || !style.get(inline_name).is(Word::AUTO));
         if stretches_block
             && style.get(block_name).is(Word::AUTO)
             && fills(align_block)
-            && (align_block == Word::STRETCH || !has_ratio && !is_table)
+            && (align_block == Word::STRETCH || !is_inline_led && !is_table)
         {
             let block = (logical_room.block - margins.block()).max(frame.block());
             let (min, max) = self.block_limits(id, &space, &frame, block);

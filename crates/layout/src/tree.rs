@@ -176,9 +176,13 @@ pub trait Page {
     /// animations change.
     fn is_stacking(&self, node: NodeRef, style: &Style) -> bool;
 
-    /// Returns the width and height the content of an element had when it was
-    /// seen last, as far as they are remembered.
+    /// Returns the sizes along and across lines the content of an element had
+    /// when it was seen last, as far as they are remembered.
     fn remembered(&self, node: NodeRef) -> (Option<f64>, Option<f64>);
+
+    /// Forgets the size along lines, with `is_inline`, or across them that the
+    /// content of an element had when it was seen last.
+    fn forget(&self, node: NodeRef, is_inline: bool);
 }
 
 /// Where the text of a box comes from.
@@ -531,6 +535,7 @@ fn read_display(value: &Value) -> Display {
             Word::INLINE_BLOCK => (Outer::Inline, Word::FLOW_ROOT),
             Word::INLINE_FLEX | Word::WEBKIT_INLINE_BOX => (Outer::Inline, Word::FLEX),
             Word::INLINE_GRID => (Outer::Inline, Word::GRID),
+            Word::INLINE_GRID_LANES => (Outer::Inline, Word::GRID_LANES),
             Word::INLINE_TABLE => (Outer::Inline, Word::TABLE),
             Word::LIST_ITEM => {
                 display.is_item = true;

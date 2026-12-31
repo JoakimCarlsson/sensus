@@ -5,6 +5,7 @@ use crate::geometry::{Axes, Bounds, Offset, Sides, Size};
 use crate::geometry::{Len, Logical};
 use crate::inline::{ItemKind, Paragraph};
 use crate::tree::BoxId;
+use dom::Atom;
 use std::rc::Rc;
 
 /// A part of a text in a line.
@@ -53,6 +54,9 @@ pub struct Rules {
     pub across: Vec<(Len, Len)>,
     /// Where they are from line to line.
     pub down: Vec<(Len, Len)>,
+    /// The names of the lines of columns and of rows, the first of each before
+    /// the first track. Empty if no line has one.
+    pub names: Logical<Vec<Vec<Atom>>>,
 }
 
 /// A line around cells that is shared by them.

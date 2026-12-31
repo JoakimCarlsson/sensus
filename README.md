@@ -128,7 +128,7 @@ Results on Linux in December 2026:
 | Suite | Passed | Counted |
 |---|---:|---|
 | test262 (JavaScript) | 103,791 of 103,970 | all tests run |
-| web-platform-tests | 39,443 of 49,061 | test files, without tentative and Chrome-only ones and those that need a driver, a permission or HTTP/3 |
+| web-platform-tests | 40,538 of 49,061 | test files, without tentative and Chrome-only ones and those that need a driver, a permission or HTTP/3 |
 | Playwright, page tests | 2,622 of 2,625 | tests Chrome passes |
 | Puppeteer | 1,595 of 1,618 | tests Chrome passes |
 | Selenium | 743 of 745 | tests Chrome passes |

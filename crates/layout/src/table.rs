@@ -532,8 +532,9 @@ impl Engine<'_> {
         }
         let mut space = Space::of(Len::MAX, None);
         space.percent.inline = None;
-        let own = length(value, None);
-        let own = own.and_then(|_| self.inline_of(id, value, &space, frame, Len::MAX));
+        let is_known = length(value, None).is_some() || value.as_function().is_some();
+        let own = is_known.then(|| self.inline_of(id, value, &space, frame, Len::MAX));
+        let own = own.flatten();
         (
             own.filter(|own| *own > frame.inline() || *own > Len::ZERO),
             0.0,
@@ -545,7 +546,8 @@ impl Engine<'_> {
         let own = self.axes(cell.id);
         let frame = self.frame(cell.id, None);
         let range = if own.is_parallel(axes) {
-            self.range(cell.id).plus(frame.inline())
+            let height = self.styled_height(cell.id);
+            self.range(cell.id, height).plus(frame.inline())
         } else {
             self.border_range(cell.id, axes)
         };
@@ -559,7 +561,9 @@ impl Engine<'_> {
         let mut space = Space::of(Len::MAX, None);
         space.percent.inline = None;
         let read = |value: &Value| {
-            length(value, None)?;
+            if length(value, None).is_none() && value.as_function().is_none() {
+                return None;
+            }
             self.inline_of(cell.id, value, &space, &frame, Len::MAX)
         };
         let mut min = range.min;
@@ -771,7 +775,7 @@ impl Engine<'_> {
         let axes = self.axes(id);
         let plan = self.plan_of(id);
         let frame = self.frame(id, space.base);
-        let least = self.range(id).min + frame.inline();
+        let least = self.range(id, None).min + frame.inline();
         let inline = self.inline_size(id, space, &frame).max(least);
         let gap = self.spacing(id, &plan);
         let gaps = Len(gap.inline.0 * (plan.count as i32 + 1));
@@ -823,6 +827,13 @@ impl Engine<'_> {
         let is_open = space.is_item && space.fixed.block.is_none();
         let known = self
             .known_block(id, &own_space, &frame)
+            .or_else(|| {
+                let block = self
+                    .asked_ratio(id)
+                    .and(self.from_inline(id, &frame, inline))?;
+                let (least, most) = self.block_limits(id, &own_space, &frame, block);
+                Some(most.map_or(block, |most| block.min(most)).max(least))
+            })
             .filter(|_| !is_open);
         let mut rows = self.row_heights(id, &plan, axes, &width_of, known, &frame, gap.block);
         let start = above + frame.start();
@@ -898,8 +909,7 @@ impl Engine<'_> {
             for row in range.clone() {
                 let (height, line) = rows[row];
                 let mut own = Builder::new(plan.rows[row].id, axes, Frame::default());
-                own.baseline = line;
-                own.last_baseline = line;
+
                 while next < plan.cells.len() && plan.cells[next].row == row {
                     let cell = plan.cells[next];
                     next += 1;
@@ -915,9 +925,12 @@ impl Engine<'_> {
                         .pages
                         .filter(|_| !self.is_unbroken(cell.id, axes));
                     let fragment = self.layout(cell.id, &room);
+
                     let from = place(lefts[cell.column], width) - gap.inline;
                     own.add(Logical::new(from, Len::ZERO), fragment);
                 }
+                own.baseline = line;
+                own.last_baseline = own.baseline;
                 for child in &self.tree[plan.rows[row].id].children {
                     if self.tree[*child].is(flag::OUT) {
                         own.add_out(*child, Logical::default(), Logical::default());

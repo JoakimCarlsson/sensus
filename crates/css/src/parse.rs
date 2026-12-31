@@ -1041,6 +1041,16 @@ impl Reader<'_, '_> {
             Property::GRID_TEMPLATE_AREAS => {
                 matches!(items.first(), Some(Value::Text(_))) && !crate::areas::is_valid(&items)
             }
+            Property::GRID_TEMPLATE_ROWS | Property::GRID_TEMPLATE_COLUMNS => {
+                let is_filling = |item: &Value| {
+                    let function = item.as_function();
+                    let function = function.filter(|own| own.name == Word::REPEAT);
+                    function
+                        .and_then(|own| own.items.first())
+                        .is_some_and(|first| first.is(Word::AUTO_FILL) || first.is(Word::AUTO_FIT))
+                };
+                items.iter().filter(|item| is_filling(item)).count() > 1
+            }
             Property::ANIMATION_NAME => {
                 let is_empty = |item: &Value| matches!(item, Value::Text(text) if text.is_empty());
                 items.iter().any(is_empty)
@@ -1546,6 +1556,15 @@ fn tidy(property: Property, mut items: Vec<Value>) -> Value {
         {
             drop_empty_names(&mut items);
         }
+        Property::GRID_TEMPLATE_AREAS => crate::areas::tidy(&mut items),
+        Property::GRID_ROW_START
+        | Property::GRID_ROW_END
+        | Property::GRID_COLUMN_START
+        | Property::GRID_COLUMN_END
+            if items.len() == 3 && items.iter().any(|item| item.is(Word::SPAN)) =>
+        {
+            items.retain(|item| *item != Value::Number(1.0));
+        }
         Property::MARGIN_TRIM if items.len() == 2 => items = vec![Word::BLOCK.into()],
         Property::FLEX_WRAP
             if items.len() == 2 && items.iter().any(|item| item.is(Word::BALANCE)) =>
@@ -1570,7 +1589,7 @@ fn tidy(property: Property, mut items: Vec<Value>) -> Value {
 }
 
 /// Removes the brackets of lines without names, also inside `repeat()`.
-fn drop_empty_names(items: &mut Vec<Value>) {
+pub fn drop_empty_names(items: &mut Vec<Value>) {
     let mut at = 0;
     while at < items.len() {
         if items[at] == Value::Mark('[') && items.get(at + 1) == Some(&Value::Mark(']')) {
@@ -1731,6 +1750,12 @@ fn tidy_display(items: &mut Vec<Value>) {
             Word::INLINE_GRID
         } else {
             Word::GRID
+        }
+    } else if has(Word::GRID_LANES) {
+        if is_inline {
+            Word::INLINE_GRID_LANES
+        } else {
+            Word::GRID_LANES
         }
     } else if has(Word::RUBY) {
         if is_inline { Word::RUBY } else { return }

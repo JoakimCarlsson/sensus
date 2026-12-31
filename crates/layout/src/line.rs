@@ -493,7 +493,7 @@ impl Engine<'_> {
                 ItemKind::Text(run) => {
                     is_used[open] = true;
                     let span = &mut placing.spans[open];
-                    span.counts = true;
+                    span.counts |= part.width != Len::ZERO;
                     if let Some((up, down)) = other_fonts(run)
                         && self.style(span.id).word(Property::LINE_HEIGHT) == Word::NORMAL
                     {

@@ -196,23 +196,32 @@ impl<'a> Direction<'a> {
                 self.container == Container::Grid
                     && !stretch.is_blocked
                     && gap.joints[at].cross.is_some_and(|cross| {
-                        let crossing = &self.crossing[cross].stretches;
-                        crossing[number].is_blocked && crossing[number + 1].is_blocked
+                        let mut beside = self.beside(cross, number);
+                        beside.all(|stretch| stretch.is_none_or(|own| own.is_blocked))
                     })
             }
             _ => !stretch.is_blocked,
         }
     }
 
+    /// Returns the stretches of the gap `cross` on both sides of the place where
+    /// it meets the gap with a number, as far as there are any.
+    fn beside(&self, cross: usize, number: usize) -> impl Iterator<Item = Option<&Stretch>> {
+        let crossing = &self.crossing[cross];
+        let mut joints = crossing.joints.iter();
+        let at = joints.position(|joint| joint.cross == Some(number));
+        let before = at.and_then(|at| crossing.stretches.get(at.checked_sub(1)?));
+        let after = at.and_then(|at| crossing.stretches.get(at));
+        [before, after].into_iter()
+    }
+
     /// Reports whether no line joins the one of a gap at a joint.
     fn is_cap(&self, gap: &Gap, number: usize, at: usize) -> bool {
         match (self.container, gap.joints[at].cross) {
-            (Container::Grid, Some(cross)) => {
-                let crossing = &self.crossing[cross].stretches;
-                !crossing[number..=number + 1].iter().any(|stretch| {
-                    !stretch.is_blocked && is_shown(stretch, self.crossing_visibility)
-                })
-            }
+            (Container::Grid, Some(cross)) => !self
+                .beside(cross, number)
+                .flatten()
+                .any(|stretch| !stretch.is_blocked && is_shown(stretch, self.crossing_visibility)),
             (_, cross) => cross.is_none(),
         }
     }

@@ -321,6 +321,68 @@ impl Engine<'_> {
         first_content(&self.layout(piece.id, &space)) >= left
     }
 
+    /// Returns how far down an item of grid lanes goes that would be cut by the
+    /// end of a column or page, and whether it went to the next one without being
+    /// asked to. `pages` tells where it starts with its margin, `before` is that
+    /// margin and `gap` the space before it. The items right before it in its
+    /// lanes are `others`, and `is_early` says that it starts a new column or page
+    /// so that others stay together.
+    pub fn lane_break(
+        &self,
+        id: BoxId,
+        (space, axes): (&Space, Axes),
+        pages: Pages,
+        (gap, before): (Len, Len),
+        others: &[BoxId],
+        is_early: bool,
+    ) -> (Len, bool) {
+        let is_forced = self.is_edge_forced(id, Property::BREAK_BEFORE)
+            || others
+                .iter()
+                .any(|other| self.is_edge_forced(*other, Property::BREAK_AFTER));
+        let into = pages.into(Len::ZERO);
+        let is_past = !others.is_empty() && into > Len::ZERO && into < gap;
+        if is_past {
+            let top = pages.before - into;
+            return if is_forced {
+                (top, false)
+            } else {
+                (top - before, true)
+            };
+        }
+        if is_forced && !others.is_empty() {
+            return (pages.skip(Len::ZERO, Len::ZERO, true), false);
+        }
+        let top = pages.top_of(before) - pages.at;
+        if !others.is_empty() && top > Len::ZERO {
+            return (top + pages.before - before, true);
+        }
+        let mut whole = *space;
+        whole.pages = None;
+        let height = self.layout(id, &whole).logical(axes).block;
+        let is_solid =
+            self.is_monolithic(id, axes) || self.avoids_break(id) && height <= pages.room();
+        let piece = Piece {
+            id,
+            first: 0,
+            last: 0,
+            top: Len::ZERO,
+            height,
+            grows: true,
+            is_whole: false,
+            space: whole,
+        };
+        let moves = is_early
+            || is_solid && height > pages.left(before)
+            || self.is_pushed(&piece, pages.from(before), axes);
+        if !moves {
+            return (Len::ZERO, false);
+        }
+        let least = if is_solid { height } else { Len::ZERO };
+        let down = pages.skip(before, least, true);
+        (down, down > Len::ZERO)
+    }
+
     /// Returns what a box and those at one of its edges ask for with
     /// `break-before` or `break-after`, which counts for the box. `depth` is how
     /// many boxes in each other are still asked.

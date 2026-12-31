@@ -2,7 +2,9 @@
 
 use crate::align::{self, Placement, Spread};
 use crate::baseline::{Baseline, Offers};
-use crate::engine::{Builder, Engine, Frame, Pages, Range, Space, length, size_names};
+use crate::engine::{
+    Builder, Engine, Frame, Pages, Range, Space, is_content_size, length, size_names,
+};
 use crate::fragment::{Edge, Extra, Fragment};
 use crate::gaps::{Container, FlexLine, Gap, Gaps, between_items, has_rules};
 use crate::geometry::{Axes, Edges, Len, Logical};
@@ -376,13 +378,15 @@ impl Engine<'_> {
 
     /// Reports whether an item is as high as its line.
     fn stretches(&self, way: &Way, item: &Item) -> bool {
-        if item.align.word != Word::STRETCH {
-            return false;
-        }
-        let margins = way.margins(item);
         let (along, across) = size_names(self.axes(item.id));
         let name = if item.is_along { across.0 } else { along.0 };
-        margins[2].is_some() && margins[3].is_some() && self.style(item.id).get(name).is(Word::AUTO)
+        let size = self.style(item.id).get(name);
+        if size.is(Word::STRETCH) || size.is(Word::WEBKIT_FILL_AVAILABLE) {
+            return true;
+        }
+        let margins = way.margins(item);
+        let has_margins = margins[2].is_some() && margins[3].is_some();
+        item.align.word == Word::STRETCH && has_margins && size.is(Word::AUTO)
     }
 
     /// Returns the size with borders of an item that fills a line.
@@ -404,9 +408,13 @@ impl Engine<'_> {
         let frame = item.frame;
         let (along, across) = size_names(self.axes(id));
         let (size, least, most) = if item.is_along { along } else { across };
+        let along_room = room.map_or(Len::MAX, |room| {
+            let margins = self.plain_margins(id, self.axes(id), space.base);
+            (room - margins.inline()).or_zero()
+        });
         let read = |value: &Value| {
             if item.is_along {
-                self.inline_of(id, value, space, &frame, room.unwrap_or(Len::MAX))
+                self.inline_of(id, value, space, &frame, along_room)
             } else {
                 self.block_of(id, value, space, &frame)
             }
@@ -415,7 +423,21 @@ impl Engine<'_> {
             self.known_block(id, space, &frame)
         } else {
             let fixed = space.fixed.inline;
-            fixed.or_else(|| self.inline_of(id, style.get(along.0), space, &frame, Len::MAX))
+            let room = space.available - self.plain_margins(id, self.axes(id), space.base).inline();
+            let read = |name: Property| self.inline_of(id, style.get(name), space, &frame, room);
+            let is_led = self.asked_ratio(id).is_some() && !own.is_replaced();
+            let content = || {
+                let range = self.sized_range(id, space, &frame).plus(frame.inline());
+                is_led.then(|| range.fit(room))
+            };
+            let limited = |size: Len| {
+                let size = read(along.2).map_or(size, |most| size.min(most));
+                read(along.1).map_or(size, |least| size.max(least))
+            };
+            fixed.or_else(|| {
+                let size = read(along.0).or_else(content)?;
+                Some(if is_led { limited(size) } else { size })
+            })
         };
         let from_ratio = |cross: Len| {
             if item.is_along {
@@ -436,8 +458,12 @@ impl Engine<'_> {
                 return natural;
             }
             if item.is_along {
-                let range = self.range(id).plus(frame.inline());
-                if is_least { range.min } else { range.max }
+                let height = self.height_inside(id, space, &frame);
+                let range = self.range(id, height).plus(frame.inline());
+                let size = if is_least { range.min } else { range.max };
+                let (least, most) = self.shared_limits(id, space, &frame);
+                let size = most.map_or(size, |most| size.min(most));
+                least.map_or(size, |least| size.max(least))
             } else {
                 let mut free = *space;
                 free.is_item = true;
@@ -458,17 +484,32 @@ impl Engine<'_> {
                 .and_then(from_ratio)
                 .unwrap_or_else(|| content(false))
         });
-        item.max = read(style.get(most)).unwrap_or(Len::MAX);
+        let read_limit = |value: &Value| {
+            read(value).or_else(|| {
+                let is_content = !item.is_along && is_content_size(value);
+                is_content.then(|| content(true))
+            })
+        };
+        item.max = read_limit(style.get(most)).unwrap_or(Len::MAX);
         let value = style.get(least);
         item.min = if !value.is(Word::AUTO) {
-            read(value).unwrap_or_default()
-        } else if own.is(flag::CLIPS) {
+            read_limit(value).unwrap_or_default()
+        } else if self.scrolls_along(id, size) {
             Len::ZERO
         } else {
             let specified = Some(style.get(size))
                 .filter(|value| !value.is(Word::AUTO))
                 .and_then(read);
             let mut least = content(true);
+            if !item.is_along && !own.is_replaced() && self.asked_ratio(id).is_some() {
+                let limit = |name: Property| {
+                    let value = Some(style.get(name)).filter(|own| length(own, None).is_some());
+                    let size = self.inline_of(id, value?, space, &frame, Len::MAX)?;
+                    self.from_inline(id, &frame, size)
+                };
+                least = limit(along.2).map_or(least, |most| least.min(most));
+                least = limit(along.1).map_or(least, |own| least.max(own));
+            }
             let shared = known_cross.and_then(from_ratio);
             if own.is_replaced() {
                 if let Some(shared) = shared
@@ -757,9 +798,13 @@ impl Engine<'_> {
         let limit = if way.is_row {
             width
         } else {
-            let known = self.known_block(id, space, &frame);
-            let known = known.or_else(|| self.block_limits(id, space, &frame, Len::MAX).1);
-            known.map_or(Len::MAX, |known| (known - frame.block()).or_zero())
+            let most = || {
+                let most = self.block_limits(id, space, &frame, Len::MAX).1?;
+                Some((most - frame.block()).or_zero())
+            };
+            let fixed = space.fixed.block;
+            let fixed = fixed.map(|fixed| (fixed - frame.block()).or_zero());
+            fixed.or(height).or_else(most).unwrap_or(Len::MAX)
         };
         let mut rows = split(&way, &items, limit);
         let main = if way.is_row {
@@ -1165,7 +1210,7 @@ impl Engine<'_> {
     ) -> Option<Len> {
         let mut offers = Offers::default();
         let mut made: Vec<&(usize, Logical)> = made.iter().collect();
-        if !way.is_row && way.is_reversed {
+        if way.is_reversed {
             made.reverse();
         }
         for (number, at) in made {

@@ -110,6 +110,35 @@ fn is_legacy(value: &Value, exact: &Exact) -> bool {
     }
 }
 
+/// Returns a length that is not negative, as sizes of tracks are.
+fn not_negative(value: Value) -> Value {
+    match value {
+        Value::Size(number, unit) => Value::Size(number.max(0.0), unit),
+        Value::Percent(number) => Value::Percent(number.max(0.0)),
+        other => other,
+    }
+}
+
+/// Splits a list of tracks into each track with the names of the line before
+/// it, brackets included. The last part has the names after all tracks.
+fn split_tracks(items: &[Value]) -> Vec<(&[Value], Option<&Value>)> {
+    let mut made = Vec::new();
+    let (mut start, mut is_named) = (0, false);
+    for (at, item) in items.iter().enumerate() {
+        match item {
+            Value::Mark('[') => is_named = true,
+            Value::Mark(']') => is_named = false,
+            _ if is_named => {}
+            _ => {
+                made.push((&items[start..at], Some(item)));
+                start = at + 1;
+            }
+        }
+    }
+    made.push((&items[start..], None));
+    made
+}
+
 /// Returns the greatest number that divides two others.
 fn divisor(one: usize, other: usize) -> usize {
     if other == 0 {
@@ -122,6 +151,9 @@ fn divisor(one: usize, other: usize) -> usize {
 impl Mixer {
     /// Mixes two lengths that may have percentages.
     fn length(&self, one: &Value, other: &Value) -> Option<Value> {
+        if self.way == Way::Between(1.0) {
+            return Some(other.clone());
+        }
         let (first, second) = self.way.weights();
         if let (Some(own), Some(to)) = (linear(one), linear(other)) {
             let pixels = own.0 * first + to.0 * second;
@@ -418,22 +450,23 @@ impl Mixer {
 
     /// Mixes two shares of width and height.
     fn aspect(&self, one: &Value, other: &Value) -> Option<Value> {
+        let has_auto = |value: &Value| value.items().iter().any(|item| item.is(Word::AUTO));
         let read = |value: &Value| {
-            let has_auto = value.items().iter().any(|item| item.is(Word::AUTO));
             let mut numbers = value.items().iter().filter_map(Value::number);
             let width = numbers.next()?;
             let height = numbers.next().unwrap_or(1.0);
-            (width > 0.0 && height > 0.0 && !has_auto).then(|| (width / height).ln())
+            (width > 0.0 && height > 0.0).then(|| (width / height).ln())
         };
-        if self.way == Way::Add {
+        if self.way == Way::Add || has_auto(one) != has_auto(other) {
             return None;
         }
         let made = self.way.mix(read(one)?, read(other)?).exp();
-        Some(Value::list(vec![
-            Value::Number(made),
-            Value::Mark('/'),
-            Value::Number(1.0),
-        ]))
+        let mut items = Vec::with_capacity(4);
+        if has_auto(other) {
+            items.push(Word::AUTO.into());
+        }
+        items.extend([Value::Number(made), Value::Mark('/'), Value::Number(1.0)]);
+        Some(Value::list(items))
     }
 
     /// Mixes settings of axes of fonts.
@@ -585,28 +618,64 @@ impl Mixer {
     }
 
     /// Mixes the sizes of rows or columns. Those that cannot be mixed jump in
-    /// the middle.
+    /// the middle, as the names of lines do.
     fn tracks(&self, one: &Value, other: &Value) -> Option<Value> {
-        let Way::Between(share) = self.way else {
-            return None;
-        };
-        let (own, to) = (one.items(), other.items());
+        self.track_list(one.items(), other.items()).map(Value::list)
+    }
+
+    /// Mixes two lists of tracks that are alike apart from the names of lines.
+    fn track_list(&self, one: &[Value], other: &[Value]) -> Option<Vec<Value>> {
+        let is_late = !matches!(self.way, Way::Between(share) if share < 0.5);
+        let (own, to) = (split_tracks(one), split_tracks(other));
         if own.len() != to.len() {
             return None;
         }
-        let made = own.iter().zip(to).map(|(own, to)| {
-            if (*own == Value::Mark('[')) != (*to == Value::Mark('[')) {
-                return None;
-            }
-            let jump = if share < 0.5 { own } else { to };
-            Some(match self.any(own, to) {
-                Some(Value::Size(number, unit)) => Value::Size(number.max(0.0), unit),
-                Some(made) => made,
-                None => jump.clone(),
-            })
+        let mut made = Vec::with_capacity(other.len());
+        for ((names, track), (other_names, other_track)) in own.into_iter().zip(to) {
+            made.extend_from_slice(if is_late { other_names } else { names });
+            let (Some(own), Some(to)) = (track, other_track) else {
+                continue;
+            };
+            let jump = if is_late { to } else { own };
+            let repeats = [own, to].map(|value| {
+                let function = value.as_function();
+                function.filter(|function| function.name == Word::REPEAT)
+            });
+            made.push(match repeats {
+                [Some(own), Some(to)] => self.track_repeat(own, to)?,
+                [None, None] => match (own, to) {
+                    (Value::Function(own), Value::Function(to)) if own.name == to.name => {
+                        self.track_function(own, to)
+                    }
+                    _ => self.any(own, to).map_or_else(|| jump.clone(), not_negative),
+                },
+                _ => return None,
+            });
+        }
+        Some(made)
+    }
+
+    /// Mixes the arguments of `minmax()` or `fit-content()`.
+    fn track_function(&self, one: &Function, other: &Function) -> Value {
+        let is_late = !matches!(self.way, Way::Between(share) if share < 0.5);
+        let items = one.items.iter().zip(&other.items).map(|(own, to)| {
+            let jump = if is_late { to } else { own };
+            self.any(own, to).map_or_else(|| jump.clone(), not_negative)
         });
-        let made: Option<Vec<Value>> = made.collect();
-        made.map(Value::list)
+        Value::function(other.name, items.collect())
+    }
+
+    /// Mixes tracks that are repeated as many times. Those repeated until they
+    /// fill the grid cannot be mixed.
+    fn track_repeat(&self, one: &Function, other: &Function) -> Option<Value> {
+        let (count, own) = one.items.split_first()?;
+        let (other_count, to) = other.items.split_first()?;
+        if count != other_count || count.number().is_none() {
+            return None;
+        }
+        let mut items = vec![count.clone()];
+        items.extend(self.track_list(own, to)?);
+        Some(Value::function(Word::REPEAT, items))
     }
 
     /// Mixes how far something is moved.
