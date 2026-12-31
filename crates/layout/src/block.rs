@@ -1292,7 +1292,8 @@ impl Engine<'_> {
         if flow.is_over() {
             return;
         }
-        let space = self.space_in(child, axes, content);
+        let mut space = self.space_in(child, axes, content);
+        self.stretch_across(child, axes, content, &mut space);
         let margins = self.plain_margins(child, axes, space.base);
         let style = &own.style;
         let asks = |property: Property| match own.kind {
@@ -1432,6 +1433,38 @@ impl Engine<'_> {
         flow.commit();
         flow.cursor = line - margins.sum();
         flow.cleared = true;
+    }
+
+    /// Makes a block whose lines run across those around it as wide as the
+    /// room, where `justify-self` asks it to stretch.
+    fn stretch_across(
+        &self,
+        child: BoxId,
+        axes: Axes,
+        content: Logical<Option<Len>>,
+        space: &mut Space,
+    ) {
+        let own = &self.tree[child];
+        let around = &self.tree[own.parent];
+        let child_axes = self.axes(child);
+        let is_block = matches!(own.kind, Kind::Block) && matches!(around.kind, Kind::Block);
+        if !is_block || child_axes.is_parallel(axes) || own.is(flag::ANONYMOUS | flag::OUT) {
+            return;
+        }
+        let names = (Property::JUSTIFY_SELF, Property::JUSTIFY_ITEMS);
+        let asked = align::of_item(&own.style, &around.style, names).word;
+        let size = if axes.is_vertical {
+            Property::HEIGHT
+        } else {
+            Property::WIDTH
+        };
+        if asked != Word::STRETCH || !own.style.get(size).is(Word::AUTO) {
+            return;
+        }
+        if let Some(room) = content.inline {
+            let margins = self.plain_margins(child, axes, space.base);
+            space.fixed.block = Some((room - margins.inline()).or_zero());
+        }
     }
 
     /// Returns where a block says it is along the lines of the block around it,
@@ -2340,7 +2373,7 @@ impl Engine<'_> {
                 _ => is_reversed,
             };
             let shift = if at_end { free } else { Len::ZERO };
-            if is_forced || matches!(align.word, Word::AUTO | Word::NORMAL | Word::STRETCH) {
+            if matches!(align.word, Word::AUTO | Word::NORMAL | Word::STRETCH) && !is_forced {
                 return start + shift;
             }
             start + kept(shift, free, (one, other), align, is_reversed)
