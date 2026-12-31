@@ -616,9 +616,13 @@ impl Web {
         self.load_frame_when(node, false);
     }
 
-    /// Loads the content of a frame that waited for the view.
+    /// Loads the content of a frame that waited for the view, which the
+    /// document around it does not wait for.
     pub fn resume_frame(&self, node: NodeRef) {
         self.load_frame_when(node, true);
+        if let Some(global) = self.info(node).window.get() {
+            self.let_go(&self.place(global), Some(node));
+        }
     }
 
     /// Loads the content of a frame, unless it is lazy and not ready.
@@ -676,12 +680,7 @@ impl Web {
             );
             return;
         }
-        if let Some(text) = read(name::srcdoc) {
-            let url = Url::parse("about:srcdoc", None).expect("the address is valid");
-            let request = self.request_for(parent, url, false);
-            self.visit(global, parent, request, Some(text.into()), How::Push);
-            return;
-        }
+        let srcdoc = read(name::srcdoc);
         let from = match node.is_html(name::object) {
             true => name::data,
             false => name::src,
@@ -691,10 +690,15 @@ impl Web {
         let url = kept.or_else(|| self.resolve_url(node.owner(), &src?));
         let is_blank = |url: &Url| url.scheme() == "about" && url.path() == "blank";
         let is_lazy = !is_ready && node.is_html(name::iframe) && self.is_lazy(node);
-        let is_remote = |url: &Url| url.scheme() != "about" && url.scheme() != "javascript";
-        if is_lazy && url.as_ref().is_some_and(is_remote) {
-            *own.frame_url.borrow_mut() = url;
+        if is_lazy && (srcdoc.is_some() || url.as_ref().is_some_and(|url| !is_blank(url))) {
+            *own.frame_url.borrow_mut() = url.filter(|_| srcdoc.is_none());
             self.defer_lazy(node);
+            return;
+        }
+        if let Some(text) = srcdoc {
+            let url = Url::parse("about:srcdoc", None).expect("the address is valid");
+            let request = self.request_for(parent, url, false);
+            self.visit(global, parent, request, Some(text.into()), How::Push);
             return;
         }
         let step = if !is_new && !self.shown_in(global).is_over.get() {
