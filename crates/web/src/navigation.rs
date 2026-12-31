@@ -1496,6 +1496,7 @@ impl Web {
         }
         self.describe(global, &response, &asked.request);
         self.inherit_policies(global, &entry);
+        self.note_ancestor_origins(global);
         let left = left.filter(|_| is_near);
         self.note_arrival(global, departure, &mut response, visit, left);
         self.owe_record(global, owed);
