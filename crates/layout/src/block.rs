@@ -822,7 +822,6 @@ impl Engine<'_> {
         let own = &self.tree[id];
         let value = own.style.get(Property::ALIGN_CONTENT);
         let mut words = value.items().iter().filter_map(Value::word);
-        let is_safe = value.items().iter().any(|item| item.is(Word::SAFE));
         let is_unsafe = value.items().iter().any(|item| item.is(Word::UNSAFE));
         let place = words.find(|word| !matches!(*word, Word::SAFE | Word::UNSAFE | Word::LAST));
         let place = place.unwrap_or(Word::NORMAL);
@@ -847,9 +846,7 @@ impl Engine<'_> {
             Word::END | Word::FLEX_END => free,
             _ => Len::ZERO,
         };
-        let is_distributed = matches!(place, Word::SPACE_AROUND | Word::SPACE_EVENLY);
-        let is_held = is_safe || is_distributed || own.is(flag::CLIPS) && !is_unsafe;
-        if is_held { shift.or_zero() } else { shift }
+        if is_unsafe { shift } else { shift.or_zero() }
     }
 
     /// Lays out the legend of a group. Returns it with its left side and its
