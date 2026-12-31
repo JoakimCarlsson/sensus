@@ -212,12 +212,26 @@ impl<'a> Scanner<'a> {
         self.at = rest.find("*/").map_or(self.end, |end| self.at + end + 4);
     }
 
+    /// Reports whether an at-keyword starts here. An `@` that no name follows
+    /// is part of whatever rule it is in.
+    fn is_at_keyword(&self) -> bool {
+        let mut next = self.rest().bytes();
+        next.next() == Some(b'@')
+            && matches!(
+                next.next(),
+                Some(b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'-' | b'\\' | 128..)
+            )
+    }
+
     /// Skips a string.
     fn skip_string(&mut self, quote: u8) {
         self.at += 1;
         while self.at < self.end {
             match self.byte() {
-                b'\\' => self.at += 1,
+                b'\\' => {
+                    self.at += 1;
+                    self.skip_hex_escape();
+                }
                 b'\n' => return,
                 byte if byte == quote => {
                     self.at += 1;
@@ -228,6 +242,23 @@ impl<'a> Scanner<'a> {
             self.at += 1;
         }
         self.at = self.end;
+    }
+
+    /// Moves to the last byte of an escape in hex digits that starts here, if
+    /// one does, so that a space or new line which ends it is part of it.
+    fn skip_hex_escape(&mut self) {
+        let bytes = self.text.as_bytes();
+        let digits = bytes[self.at.min(self.end)..self.end]
+            .iter()
+            .take(6)
+            .take_while(|byte| byte.is_ascii_hexdigit())
+            .count();
+        if digits == 0 {
+            return;
+        }
+        self.at += digits;
+        let is_ended = self.at < self.end && matches!(self.byte(), b' ' | b'\t' | b'\n');
+        self.at -= usize::from(!is_ended);
     }
 
     /// Goes on to one of the wanted bytes outside of brackets, or to the end,
@@ -458,7 +489,7 @@ impl Rules<'_> {
                     scanner.at += 1;
                     continue;
                 }
-                b'@' => {
+                b'@' if scanner.is_at_keyword() => {
                     let rule = self.at_rule(&mut scanner, has_declarations);
                     if let Some(rule) = rule {
                         flush(&mut block, out);
@@ -1430,7 +1461,7 @@ impl Rules<'_> {
                 scanner.at += 3;
                 continue;
             }
-            let rule = if scanner.byte() == b'@' {
+            let rule = if scanner.is_at_keyword() {
                 let before = self.namespaces.clone();
                 let rule = self.at_rule(&mut scanner, false);
                 let is_late = match rule.as_deref().map(|rule| &rule.kind) {
@@ -1445,7 +1476,6 @@ impl Rules<'_> {
                     rule
                 }
             } else {
-                stage = Stage::Body;
                 self.style(&mut scanner, false)
             };
             if let Some(rule) = rule {
