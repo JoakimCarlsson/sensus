@@ -67,6 +67,9 @@ pub struct Entry {
     key: RefCell<Rc<str>>,
     /// Tells it from all others.
     id: RefCell<Rc<str>>,
+    /// What its window was called when it was last left for a document of
+    /// another origin, which going back to it brings back.
+    name: RefCell<String>,
 }
 
 impl Entry {
@@ -112,6 +115,7 @@ impl Entry {
             is_manual: self.is_manual.clone(),
             key: Entry::new_name(),
             id: Entry::new_name(),
+            name: self.name.clone(),
         })
     }
 
@@ -590,6 +594,7 @@ impl Web {
             is_manual: Cell::new(false),
             key: Entry::new_name(),
             id: Entry::new_name(),
+            name: RefCell::default(),
         });
         *place.entry.borrow_mut() = Some(Rc::clone(&entry));
         if place.session.find(place.key).is_none() {
@@ -1079,6 +1084,7 @@ impl Web {
                     is_manual: Cell::new(false),
                     key: Entry::new_name(),
                     id: Entry::new_name(),
+                    name: RefCell::default(),
                 }),
             };
             if entry.text.is_some() {
@@ -1167,6 +1173,7 @@ impl Web {
                     is_manual: Cell::new(false),
                     key: Entry::new_name(),
                     id: Entry::new_name(),
+                    name: RefCell::default(),
                 });
                 let response = Response::new(url, 200, headers, body);
                 web.show(global, Ok(response), &entry, How::Replace, Departure::now());
@@ -1431,6 +1438,10 @@ impl Web {
             is_gone,
             (severs, stays),
         );
+        let is_elsewhere = !is_new && old_origin != self.origin_of(global);
+        if is_elsewhere {
+            self.swap_name(global, &place, &how);
+        }
         let own = info(document).expect("just made");
         let is_near = old_origin != "null" && old_origin == self.origin_of(global);
         self.note_way(document, from.filter(|_| is_near), &how);
@@ -1466,6 +1477,10 @@ impl Web {
             is_manual: asked.is_manual.clone(),
             key: RefCell::new(asked.key()),
             id: RefCell::new(asked.id()),
+            name: match &how {
+                How::Traverse(entry) => entry.name.clone(),
+                _ => RefCell::default(),
+            },
         });
         let is_kept = place.is_fresh.replace(false) && !matches!(how, How::Traverse(_));
         match how {
@@ -1509,6 +1524,26 @@ impl Web {
         }
         self.load_source(document, &text, kind);
     }
+
+    /// Puts away what a window is called, as it goes to a document of another
+    /// origin. Going back in the history brings the name of that entry back; a
+    /// window that is not framed and that nobody opened is otherwise called
+    /// nothing.
+    fn swap_name(&self, global: Obj, place: &Place, how: &How) {
+        let scope = self.scope_of(global).expect("just made");
+        let window = scope.window();
+        if let Some(left) = place.entry.borrow().as_ref() {
+            left.name.borrow_mut().clone_from(&window.name.borrow());
+        }
+        match how {
+            How::Traverse(entry) => window.name.borrow_mut().clone_from(&entry.name.borrow()),
+            _ if window.parent.get().is_none() && window.opener.get().is_none() => {
+                window.name.borrow_mut().clear();
+            }
+            _ => {}
+        }
+    }
+
 
     /// Tells a new document what the server said about it.
     fn describe(&self, global: Obj, response: &Response, asked: &Request) {
