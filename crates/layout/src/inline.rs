@@ -1317,6 +1317,11 @@ impl Engine<'_> {
         let (Some(tail), Some(lead)) = (tail, lead) else {
             return;
         };
+        let rest = made.text[two.start as usize..].trim_start_matches(' ');
+        let is_last = rest.is_empty() || rest.starts_with('\n');
+        if lead == ' ' && is_last {
+            return;
+        }
         let kern = set.kern((tail, lead));
         if kern == 0.0 {
             return;
