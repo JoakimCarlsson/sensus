@@ -1037,7 +1037,8 @@ fn offset_rect(web: &Web, this: Obj) -> Rect {
             start = (x + border.x.to_f64(), y + border.y.to_f64());
         }
     }
-    let snap = |own: f64| (own + 0.5).floor();
+    let zoom = view.tree[id].style.zoom;
+    let snap = |own: f64| (own / zoom + 0.5).floor();
     [
         snap(own[0] - start.0),
         snap(own[1] - start.1),
