@@ -12,6 +12,7 @@ use css::media::Device;
 use css::style::Style;
 use css::value::Value;
 use css::{Property, Word};
+use dom::{FastMap, NodeRef};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -227,6 +228,8 @@ pub struct Engine<'a> {
     whole: Cell<Option<Whole>>,
     /// Whether something asked for that.
     asked: Cell<bool>,
+    /// The languages of nodes.
+    languages: RefCell<FastMap<NodeRef, Rc<str>>>,
 }
 
 /// Reports whether a value asks for the size of the content.
@@ -311,9 +314,9 @@ pub struct Builder {
     pub axes: Axes,
     /// What is in it, with places along lines.
     pub children: Vec<(Logical, Rc<Fragment>)>,
-    /// The sizes that percentages of how far children are moved are of, by
     /// The numbers of children that are hidden.
     pub hidden: Vec<usize>,
+    /// The sizes that percentages of how far children are moved are of, by
     /// number, where those are not that of the content.
     pub areas: Vec<Logical<Option<Len>>>,
     /// What is placed further out, with places along lines.
@@ -437,6 +440,7 @@ impl<'a> Engine<'a> {
             known: RefCell::new(known),
             lent: RefCell::default(),
             areas: RefCell::default(),
+            languages: RefCell::default(),
             whole: Cell::new(None),
             asked: Cell::new(false),
         }
@@ -455,6 +459,25 @@ impl<'a> Engine<'a> {
     /// Returns how the lines of a box run.
     pub fn axes(&self, id: BoxId) -> Axes {
         Axes::of(&self.tree[id].style)
+    }
+
+    /// Returns the language of a node, empty if it is unknown.
+    pub fn language(&self, node: NodeRef) -> Rc<str> {
+        let mut known = self.languages.borrow_mut();
+        let mut open = Vec::new();
+        let mut next = Some(node);
+        let mut found = None;
+        while let Some(at) = next.filter(|_| found.is_none()) {
+            found = known.get(&at).cloned();
+            if found.is_none() {
+                open.push(at);
+                found = css::own_language(at).map(Rc::from);
+            }
+            next = css::language_parent(at);
+        }
+        let found = found.unwrap_or_else(|| css::pragma_language(node).into());
+        known.extend(open.into_iter().map(|at| (at, found.clone())));
+        found
     }
 
     /// Returns the lines of a box, which are prepared once.

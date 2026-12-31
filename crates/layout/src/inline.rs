@@ -649,8 +649,8 @@ impl Collector<'_, '_> {
             None => node.parent(),
         });
         if self.language.0 != parent || parent.is_none() {
-            let found = parent.map(css::language).unwrap_or_default();
-            self.language = (parent, found.into());
+            let found = parent.map(|parent| self.engine.language(parent));
+            self.language = (parent, found.unwrap_or_default());
         }
         self.language.1.clone()
     }
@@ -1127,7 +1127,8 @@ impl Engine<'_> {
             let node = self.tree[item.id].node;
             let parent = node.and_then(|node| node.parent()).or(node);
             if languages.0 != parent || parent.is_none() {
-                languages = (parent, parent.map(css::language).unwrap_or_default().into());
+                let found = parent.map(|parent| self.language(parent));
+                languages = (parent, found.unwrap_or_default());
             }
             let text = &made.text[item.start as usize..item.end as usize];
             let direction = direction_of(style, axes, item.level);
@@ -1541,7 +1542,8 @@ impl Engine<'_> {
     fn find_breaks(&self, id: BoxId, made: &mut Paragraph) {
         let length = made.text.len();
         let mut breaks = vec![false; length + 1];
-        let language = self.tree[id].node.map(css::language).unwrap_or_default();
+        let language = self.tree[id].node.map(|node| self.language(node));
+        let language = language.unwrap_or_default();
         let own = self.style(id).clone();
         let usual = rules_of(&own, &language);
         unicode::line_breaks(&made.text, usual, |at, _| breaks[at] = true);

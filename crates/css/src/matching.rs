@@ -681,34 +681,37 @@ fn compare(comparison: Comparison, value: &str, wanted: &str, ignore: bool) -> b
     }
 }
 
+/// Returns the node to ask for the language of one that does not say it: the
+/// parent, or the host of a shadow root.
+pub fn language_parent(node: NodeRef) -> Option<NodeRef> {
+    let host = || node.as_shadow().map(|shadow| shadow.host);
+    node.parent().or_else(host)
+}
+
+/// Returns the language a node itself says. The plain `lang` attribute counts
+/// only on HTML and SVG elements.
+pub fn own_language(node: NodeRef) -> Option<String> {
+    let element = node.as_element()?;
+    let is_plain = matches!(element.namespace, Namespace::Html | Namespace::Svg);
+    let value = element
+        .attribute_ns(Namespace::Xml, name::lang)
+        .or_else(|| element.attribute(name::lang).filter(|_| is_plain));
+    value.map(|value| value.to_string())
+}
+
 /// Returns the language of an element, empty if unknown.
 ///
-/// The search goes up the tree and from a shadow root to its host. The plain
-/// `lang` attribute counts only on HTML and SVG elements.
+/// The search goes up the tree and from a shadow root to its host.
 pub fn language(node: NodeRef) -> String {
-    let mut next = Some(node);
-    while let Some(node) = next {
-        next = node
-            .parent()
-            .or_else(|| node.as_shadow().map(|shadow| shadow.host));
-        let Some(element) = node.as_element() else {
-            continue;
-        };
-        let plain = matches!(element.namespace, Namespace::Html | Namespace::Svg);
-        let value = element
-            .attribute_ns(Namespace::Xml, name::lang)
-            .or_else(|| element.attribute(name::lang).filter(|_| plain));
-        if let Some(value) = value {
-            return value.to_string();
-        }
-    }
-    pragma_language(node)
+    let mut around = std::iter::successors(Some(node), |node| language_parent(*node));
+    let own = around.find_map(own_language);
+    own.unwrap_or_else(|| pragma_language(node))
 }
 
 /// Returns the default language a `meta` element with `http-equiv` of
 /// `content-language` declares in the document of a node, if it names exactly
 /// one language.
-fn pragma_language(node: NodeRef) -> String {
+pub fn pragma_language(node: NodeRef) -> String {
     let document = node.owner();
     let found = document.descendants().find(|node| {
         node.is_html(name::meta)
