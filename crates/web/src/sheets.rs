@@ -544,7 +544,7 @@ impl Web {
     /// Reports whether the styles of an element can depend on how the page is laid
     /// out: a container is around it, or something else asks for that.
     fn is_contained(&self, node: NodeRef, looks: &Looks) -> bool {
-        if looks.asks_boxes.get() || node.any_shadow().is_some() {
+        if looks.asks_boxes.get() {
             return true;
         }
         let live = Live::new(self, node);
