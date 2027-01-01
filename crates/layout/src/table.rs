@@ -7,7 +7,7 @@ use crate::paging::{Band, DEEPEST, Piece};
 use crate::tree::{BoxId, Kind, Section, flag};
 use css::value::Value;
 use css::{Property, Word};
-use dom::name;
+use dom::{FastMap, name};
 use std::rc::Rc;
 
 /// The largest number of columns a cell can take.
@@ -57,7 +57,7 @@ pub struct Plan {
     /// The halves of those lines that are in the table, by side.
     border: Edges,
     /// The halves that are in cells.
-    cell_borders: Vec<Edges>,
+    cell_borders: FastMap<BoxId, Edges>,
 }
 
 /// How the rows of a table are cut into columns or pages.
@@ -484,12 +484,13 @@ impl Engine<'_> {
                 let last = cell.column + cell.columns;
                 let last = widest(&mut lines.iter().map(|line| width(&line[last])));
                 let (left, right) = turn(after(first), before(last));
-                Edges {
+                let edges = Edges {
                     left,
                     right,
                     start: after(start),
                     end: before(end),
-                }
+                };
+                (cell.id, edges)
             })
             .collect();
     }
@@ -505,9 +506,7 @@ impl Engine<'_> {
                 if !matches!(self.tree[table].kind, Kind::Table) || !self.collapses(table) {
                     return None;
                 }
-                let plan = self.plan_of(table);
-                let number = plan.cells.iter().position(|cell| cell.id == id)?;
-                Some(plan.cell_borders[number])
+                self.plan_of(table).cell_borders.get(&id).copied()
             }
             _ => None,
         }
