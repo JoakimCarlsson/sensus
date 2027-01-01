@@ -27,6 +27,22 @@ fn check(cases: &[(&str, &str)]) {
     }
 }
 
+/// Asks for the places of errors far into long lines, where some characters take
+/// more than one byte or unit.
+#[test]
+fn places_far_into_lines() {
+    for (filler, units) in [("x", 1), ("é", 1), ("ക", 1), ("😀", 2)] {
+        for count in [0, 255, 256, 1023, 1024, 1025, 5000] {
+            let text = filler.repeat(count);
+            let source = format!("'{text}'\n;'{text}'; new Error().stack");
+            let column = count * units + 6;
+            let stack = run(&Vm::new(), &source);
+            let wanted = format!("test.js:2:{column}");
+            assert!(stack.contains(&wanted), "{wanted} is not in {stack}");
+        }
+    }
+}
+
 /// Runs a function with more properties, functions and texts than short
 /// operands can count.
 #[test]
