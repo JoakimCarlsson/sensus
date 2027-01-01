@@ -2219,6 +2219,14 @@ impl<'a> Engine<'a> {
         let mut flow: Option<Bounds> = None;
         let mut is_turned = false;
         for child in fragment.children.iter().filter(|child| !child.is_hidden) {
+            if !is_scroller && matches!(child.fragment.shape, Shape::Text(_)) {
+                let own = Bounds::new(Offset::default(), child.fragment.size);
+                let own = own.joined(&child.fragment.spill);
+                if !own.is_empty() {
+                    spill = spill.joined(&own.moved(child.place()));
+                }
+                continue;
+            }
             let inner = &self.tree[child.fragment.id];
             let is_fixed =
                 || inner.is(flag::OUT) && inner.style.word(Property::POSITION) == Word::FIXED;
