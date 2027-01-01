@@ -39,6 +39,9 @@ fn slots() -> &'static [u16; SLOTS] {
 impl Word {
     /// Returns the word with a name in letters of any size.
     pub fn find(text: &str) -> Option<Word> {
+        if text.starts_with("--") {
+            return None;
+        }
         let table = slots();
         let mut at = hash(text.as_bytes());
         while table[at] != 0 {

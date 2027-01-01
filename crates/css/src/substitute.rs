@@ -5,6 +5,7 @@ use crate::container::ContainerQuery;
 use crate::function::{Function, if_holds, is_dashed_name};
 use crate::media::MediaList;
 use crate::parse::split;
+use crate::raw::{Part, Raw};
 use crate::token::Token;
 use crate::value::{Unit, write_text};
 use crate::word::Word;
@@ -104,6 +105,55 @@ pub fn substitute(text: &str, values: &mut dyn Values) -> Option<String> {
     Some(out)
 }
 
+/// Returns a source with values in place of functions, or nothing if one of them
+/// has none.
+pub fn fill(raw: &Raw, values: &mut dyn Values) -> Option<String> {
+    let text = raw.text.as_str();
+    let Some(parts) = raw.parts() else {
+        return substitute(text, values);
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut has_value = false;
+    for part in parts {
+        match part {
+            Part::Text(range) => {
+                let text = &text[range.clone()];
+                if has_value && text.starts_with(|c| is_joined(c) || c == '(') {
+                    keep_apart(&mut out);
+                }
+                out.push_str(text);
+            }
+            Part::Custom(name, other) => {
+                keep_apart(&mut out);
+                match (values.custom(*name), other) {
+                    (Some(value), _) => out.push_str(&value),
+                    (None, Some(other)) => {
+                        write(unbraced(&text[other.clone()]), values, &mut out, 1)?;
+                    }
+                    (None, None) => return None,
+                }
+                if out.len() >= MOST_LENGTH {
+                    return None;
+                }
+                has_value = true;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Reports whether a character would become one token with others beside it.
+fn is_joined(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '-' | '_' | '%')
+}
+
+/// Keeps what is written next from becoming one token with what is there.
+fn keep_apart(out: &mut String) {
+    if out.ends_with(is_joined) {
+        out.push_str("/**/");
+    }
+}
+
 /// Returns the index of the item that `random-item()` takes. A `fixed` key
 /// says where in the list it is; other keys pick by a hash of their text.
 fn chosen(key: &str, count: usize) -> usize {
@@ -160,7 +210,7 @@ fn environment(name: &str) -> Option<&'static str> {
 }
 
 /// Reports whether a name is that of a function that is replaced.
-fn is_replaced(name: &str) -> bool {
+pub(crate) fn is_replaced(name: &str) -> bool {
     crate::parse::is_sibling_function(name)
         || is_dashed_name(name)
         || ["var", "env", "attr", "if", "inherit", "random-item"]
@@ -172,6 +222,10 @@ fn is_replaced(name: &str) -> bool {
 fn write(text: &str, values: &mut dyn Values, out: &mut String, depth: usize) -> Option<()> {
     if depth > 64 || out.len() > MOST_LENGTH {
         return None;
+    }
+    if !text.contains('(') {
+        out.push_str(text);
+        return Some(());
     }
     let pieces = split(text);
     let mut from = 0;
@@ -204,17 +258,11 @@ fn write(text: &str, values: &mut dyn Values, out: &mut String, depth: usize) ->
         let end = pieces.get(at).map_or(text.len(), |piece| piece.start);
         at += 1;
         from = pieces.get(at).map_or(text.len(), |piece| piece.start);
-        let is_apart = |out: &mut String| {
-            if out.ends_with(|c: char| c.is_alphanumeric() || c == '-' || c == '_' || c == '%') {
-                out.push_str("/**/");
-            }
-        };
-        is_apart(out);
+        keep_apart(out);
         replace(name, &text[inside..end], values, out, depth)?;
         let next = text[from..].chars().next();
-        if next.is_some_and(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '(' || c == '%')
-        {
-            is_apart(out);
+        if next.is_some_and(|c| is_joined(c) || c == '(') {
+            keep_apart(out);
         }
     }
     out.push_str(&text[from..]);

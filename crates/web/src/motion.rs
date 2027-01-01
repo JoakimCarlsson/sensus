@@ -653,7 +653,7 @@ impl Web {
         };
         let looks = self.looks(node.owner());
         let style = match what.pseudo.get() {
-            Some(key) => looks.styles.calm_pseudo(node, key, &calm)?,
+            Some(key) => looks.styles.calm_pseudo_in_full(node, key, &calm)?,
             None => looks.styles.calm(node, &calm),
         };
         let easing = cycled(&style, Property::ANIMATION_TIMING_FUNCTION, index.get());

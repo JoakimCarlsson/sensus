@@ -732,12 +732,7 @@ impl Reader<'_, '_> {
                     self.input.next();
                 }
                 let text = self.input.source(start).trim().to_owned();
-                (!text.is_empty()).then(|| {
-                    Value::Raw(Rc::new(Raw {
-                        text,
-                        base: String::new(),
-                    }))
-                })
+                (!text.is_empty()).then(|| Value::Raw(Rc::new(Raw::new(text, String::new()))))
             }
         };
         let is_found = value.is_some();
@@ -2544,10 +2539,7 @@ pub fn parse(
         None => return false,
         Some(true) if !is_valid_count(property, text, &pieces, context) => return false,
         Some(true) => {
-            let raw = Rc::new(Raw {
-                text: text.trim().to_owned(),
-                base: context.base.to_owned(),
-            });
+            let raw = Rc::new(Raw::new(text.trim().to_owned(), context.base.to_owned()));
             if property == Property::ALL {
                 out.extend(
                     shorthand::everything().map(|each| (each, Value::Part(property, raw.clone()))),

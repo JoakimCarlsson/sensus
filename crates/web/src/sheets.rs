@@ -606,7 +606,7 @@ impl Web {
                 return styles.highlight(node, key, &live).map(|own| own.style);
             }
             let key = key.settled(styles.style(node, &live).flow());
-            styles.pseudo(node, key, &live)
+            styles.pseudo_in_full(node, key, &live)
         })
     }
 

@@ -6,7 +6,7 @@ use crate::block::{LazyBlock, Target, units};
 use crate::container::{
     ContainerQuery, ContainerTest, Needs, StyleTest, amount_of, base_name, read_size,
 };
-use crate::function::{Function, has_call};
+use crate::function::Function;
 use crate::generated::BOUNDS;
 use crate::generated::LONGHANDS;
 use crate::hints;
@@ -15,6 +15,7 @@ use crate::matching::{Environment, Matcher, Moved, fits, names_host, names_scope
 use crate::media::{self, Device, Feature, compare, compare_word, number_of};
 use crate::parse;
 use crate::property::{Flow, Property};
+use crate::raw::Found;
 pub use crate::reach::Reach;
 use crate::reach::{Echoes, Ties};
 use crate::register::{Registration, Registry, work_out};
@@ -26,7 +27,7 @@ use crate::stage::{Part, PartTest, Parts};
 use crate::style::{
     Basis, Custom, FontSizes, Style, compute, compute_font_size, is_fixed_size, magnified,
 };
-use crate::substitute::{Values, substitute};
+use crate::substitute::{Values, fill, substitute};
 use crate::value::{Raw, Value};
 use crate::word::Word;
 use dom::{Atom, Changes, FastHasher, FastMap, FastSet, Kind, Namespace, NodeRef, Quirks, STYLED};
@@ -1362,6 +1363,10 @@ pub struct Styles {
     root_zoom: Cell<f64>,
     /// Whether the rules of `@starting-style` are used now.
     is_starting: Cell<bool>,
+    /// Whether the styles of pseudo-elements without content are wanted.
+    wants_bare: Cell<bool>,
+    /// What stands for the style of a pseudo-element without content.
+    bare: Rc<Style>,
     /// Whether rules for a pseudo-element are collected, whose element can be
     /// its container.
     is_inside: Cell<bool>,
@@ -1565,11 +1570,10 @@ impl Values for Resolver<'_> {
         let had_attribute = std::mem::take(&mut self.has_attribute);
         let mut value = match &declared {
             Value::Raw(raw) => {
-                let pieces = parse::split(&raw.text);
-                if parse::needs_element(&pieces) == Some(true) {
-                    substitute(&raw.text, self).map(|text| Rc::from(text.trim_start()))
+                if raw.needs_element() {
+                    fill(raw, self).map(|text| Rc::from(text.trim_start()))
                 } else {
-                    Some(raw.text.as_str().into())
+                    Some(raw.shared())
                 }
             }
             _ => None,
@@ -1588,7 +1592,9 @@ impl Values for Resolver<'_> {
         }
         let word = match (&declared, &value) {
             (Value::Word(word), _) => Some(*word),
-            (_, Some(text)) => Word::find(text).filter(|word| word.is_global()),
+            (_, Some(text)) if text.len() <= LONGEST_GLOBAL => {
+                Word::find(text).filter(|word| word.is_global())
+            }
             _ => None,
         };
         let registered = self.registration(name).cloned();
@@ -1887,10 +1893,16 @@ pub fn shown_parent(node: NodeRef, environment: &dyn Environment) -> Option<Node
     }
 }
 
-/// Reports whether a value can differ between elements that share their
-/// parent and rules.
-fn depends_on_element(text: &str) -> bool {
-    text.contains("attr(") || text.contains("sibling-") || has_call(text)
+/// The length of the longest word that stands for a value of any property.
+const LONGEST_GLOBAL: usize = "revert-layer".len();
+
+/// Reports whether any of some declarations can give a pseudo-element content.
+fn has_content(matches: &[Match]) -> bool {
+    matches.iter().any(|each| {
+        let block = each.block.get();
+        let mut list = block.list.iter();
+        list.any(|one| one.target == Target::Known(Property::CONTENT))
+    })
 }
 
 /// Returns the root of the tree a node is in.
@@ -1932,6 +1944,8 @@ impl Default for Styles {
             root: Cell::new((16.0, FontSizes::guess(16.0), 18.0)),
             root_zoom: Cell::new(1.0),
             is_starting: Cell::new(false),
+            wants_bare: Cell::new(false),
+            bare: Style::initial(),
             calm: RefCell::default(),
             marks: RefCell::default(),
             starts: Starts::default(),
@@ -2322,7 +2336,52 @@ impl Styles {
         self.compute(node, Some(key), Some(around), environment)
     }
 
-    /// Returns the style of a pseudo-element, or nothing if no rule is for it.
+    /// Returns the style of a pseudo-element as programs see it, or nothing if no
+    /// rule is for it.
+    pub fn pseudo_in_full(
+        &self,
+        node: NodeRef,
+        key: PseudoKey,
+        environment: &dyn Environment,
+    ) -> Option<Rc<Style>> {
+        self.in_full(node, key, environment, Styles::pseudo, Styles::style)
+    }
+
+    /// Returns the style of a pseudo-element without what animations change as
+    /// programs see it, or nothing if no rule is for it.
+    pub fn calm_pseudo_in_full(
+        &self,
+        node: NodeRef,
+        key: PseudoKey,
+        environment: &dyn Environment,
+    ) -> Option<Rc<Style>> {
+        self.in_full(node, key, environment, Styles::calm_pseudo, Styles::calm)
+    }
+
+    /// Returns the style of a pseudo-element that `find` finds, and works it out
+    /// if that only stands for one without content. `around` finds the style of
+    /// the element.
+    fn in_full(
+        &self,
+        node: NodeRef,
+        key: PseudoKey,
+        environment: &dyn Environment,
+        find: impl Fn(&Styles, NodeRef, PseudoKey, &dyn Environment) -> Option<Rc<Style>>,
+        around: impl Fn(&Styles, NodeRef, &dyn Environment) -> Rc<Style>,
+    ) -> Option<Rc<Style>> {
+        let style = find(self, node, key, environment)?;
+        if !Rc::ptr_eq(&style, &self.bare) {
+            return Some(style);
+        }
+        let around = around(self, node, environment);
+        self.wants_bare.set(true);
+        let style = self.compute(node, Some(key), Some(&around), environment);
+        self.wants_bare.set(false);
+        style
+    }
+
+    /// Returns the style of a pseudo-element, or nothing if no rule is for it. If
+    /// no rule gives it content, it is that of one that is not shown.
     pub fn pseudo(
         &self,
         node: NodeRef,
@@ -3251,6 +3310,14 @@ impl Styles {
         } else if key.is_some() && is_empty {
             return None;
         }
+        if !is_moving
+            && !self.is_starting.get()
+            && !self.wants_bare.get()
+            && matches!(key, Some(PseudoKey::Before | PseudoKey::After))
+            && !has_content(&matches)
+        {
+            return Some(self.bare.clone());
+        }
         if matches.len() > 1 {
             matches.sort_unstable_by_key(|each| {
                 (each.level, each.specificity, each.nearness, each.order)
@@ -3561,10 +3628,10 @@ impl Styles {
             ties: &self.ties,
         };
         is_own |= resolver.declared.values().any(|value| match value {
-            Value::Raw(raw) => depends_on_element(&raw.text),
+            Value::Raw(raw) => raw.is_of_element(),
             _ => false,
         });
-        let mut last: Option<(Rc<Raw>, Property, Vec<(Property, Value)>)> = None;
+        let mut last: Option<(Rc<Raw>, Property, Option<Found>)> = None;
         let mut declared: Vec<(Property, Value)> = Vec::with_capacity(picked.touched.len());
         let needs_custom = !resolver.declared.is_empty();
         let font_size_first = picked.take(Property::FONT_SIZE);
@@ -3575,49 +3642,36 @@ impl Styles {
             |property: Property, value: Value, resolver: &mut Resolver| -> Option<Value> {
                 let made = match &value {
                     Value::Raw(raw) => {
-                        is_own |= depends_on_element(&raw.text);
+                        is_own |= raw.is_of_element();
                         resolver.has_attribute = false;
-                        let text = substitute(&raw.text, resolver)?;
-                        let mut found = Vec::new();
-                        let context = parse::Context {
-                            base: &raw.base,
-                            is_quirky: false,
-                        };
-                        if !parse::parse(property, &text, context, &mut found) {
-                            return None;
-                        }
-                        let made = found.pop()?.1;
+                        let text = fill(raw, resolver)?;
+                        let made = raw.read(property, &text)?.last()?.1.clone();
                         if resolver.has_attribute && loads_address(&made, &raw.text) {
                             return None;
                         }
                         made
                     }
                     Value::Part(shorthand, raw) => {
-                        is_own |= depends_on_element(&raw.text);
+                        is_own |= raw.is_of_element();
                         let is_same = last.as_ref().is_some_and(|(known, from, _)| {
                             Rc::ptr_eq(known, raw) && from == shorthand
                         });
                         if !is_same {
-                            let mut found = Vec::new();
                             resolver.has_attribute = false;
-                            if let Some(text) = substitute(&raw.text, resolver) {
-                                let context = parse::Context {
-                                    base: &raw.base,
-                                    is_quirky: false,
-                                };
-                                parse::parse(*shorthand, &text, context, &mut found);
-                            }
+                            let text = fill(raw, resolver);
+                            let mut found = text.and_then(|text| raw.read(*shorthand, &text));
                             if resolver.has_attribute
                                 && found
                                     .iter()
+                                    .flat_map(|found| found.iter())
                                     .any(|(_, value)| loads_address(value, &raw.text))
                             {
-                                found.clear();
+                                found = None;
                             }
                             last = Some((raw.clone(), *shorthand, found));
                         }
                         let (_, _, found) = last.as_ref()?;
-                        let mut found = found.iter().rev();
+                        let mut found = found.as_ref()?.iter().rev();
                         let found = found.find(|(own, _)| own.physical(flow) == property)?;
                         found.1.clone()
                     }

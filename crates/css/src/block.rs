@@ -80,10 +80,7 @@ fn read(target: Target, value: &str, context: Context) -> Option<Vec<(Target, Va
                 return Some(vec![(target, word.into())]);
             }
             parse::needs_element(&pieces)?;
-            let raw = Raw {
-                text: text.to_owned(),
-                base: context.base.to_owned(),
-            };
+            let raw = Raw::new(text.to_owned(), context.base.to_owned());
             Some(vec![(target, Value::Raw(Rc::new(raw)))])
         }
         Target::Known(property) => {

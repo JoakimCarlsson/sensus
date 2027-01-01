@@ -1,6 +1,7 @@
 //! Tests of selectors on small documents.
 
 use crate::block::Source;
+use crate::cascade::PseudoKey;
 use crate::cascade::Styles;
 use crate::sheet::Sheet;
 use crate::{Plain, Property, SelectorList, Specificity, query_all};
@@ -253,6 +254,69 @@ fn a_shadow_tree_styles_its_own_parts() {
             let styles = Styles::default();
             styles.set_sheets(root, &[Sheet::parse(source)]);
             let style = styles.style(part, &Plain);
+            assert_eq!(style.get(Property::WIDTH).to_string(), wanted, "{text}");
+        }
+    });
+}
+
+/// Looks at pseudo-elements with and without content, and at one that gets some.
+#[test]
+fn pseudo_elements_without_content_have_styles_for_programs_only() {
+    let heap = Heap::new();
+    heap.pause(|| {
+        let document = html::parse(&heap, "<!DOCTYPE html><p></p>", html::Options::default());
+        let node = query_all(document, &SelectorList::parse("p").unwrap())[0];
+        let source = Source {
+            text: "p::before { width: 7px } .a::before { content: 'x' }".to_owned(),
+            base: String::new(),
+            is_quirky: false,
+        };
+        let styles = Styles::default();
+        styles.set_sheets(document, &[Sheet::parse(source)]);
+        let changes = || document.as_document().unwrap().changes.borrow_mut().take();
+        let _ = changes();
+        let key = PseudoKey::Before;
+        let text = |style: Option<std::rc::Rc<crate::style::Style>>, property| {
+            style.unwrap().get(property).to_string()
+        };
+        let shown = || styles.pseudo(node, key, &Plain);
+        assert_eq!(text(shown(), Property::CONTENT), "normal");
+        let full = styles.pseudo_in_full(node, key, &Plain);
+        assert_eq!(text(full, Property::WIDTH), "7px");
+        node.as_element()
+            .unwrap()
+            .set_attribute(Atom::new("class"), "a");
+        styles.revise(&changes(), &Plain, &Plain);
+        assert_eq!(text(shown(), Property::CONTENT), "\"x\"");
+        assert_eq!(text(shown(), Property::WIDTH), "7px");
+    });
+}
+
+/// Puts values in place of `var()` in sources of several shapes.
+#[test]
+fn sources_are_filled_like_any_text() {
+    let heap = Heap::new();
+    heap.pause(|| {
+        let markup = "<!DOCTYPE html><p style='--a: 1px; --b: red; --c: 2'></p>";
+        let document = html::parse(&heap, markup, html::Options::default());
+        let node = query_all(document, &SelectorList::parse("p").unwrap())[0];
+        for (text, wanted) in [
+            ("width: var(--a)", "1px"),
+            ("width: VAR( --a )", "1px"),
+            ("width: var(--none, 3px)", "3px"),
+            ("width: var(--none, var(--a))", "1px"),
+            ("width: var(--none)", "auto"),
+            ("width: var(--c)px", "auto"),
+            ("width: calc(var(--a) + var(--none, 2px))", "3px"),
+        ] {
+            let source = Source {
+                text: format!("p {{ --a: 1px; --b: red; --c: 2; {text} }}"),
+                base: String::new(),
+                is_quirky: false,
+            };
+            let styles = Styles::default();
+            styles.set_sheets(document, &[Sheet::parse(source)]);
+            let style = styles.style(node, &Plain);
             assert_eq!(style.get(Property::WIDTH).to_string(), wanted, "{text}");
         }
     });
