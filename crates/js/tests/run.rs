@@ -42,6 +42,28 @@ fn large_functions() {
     check(&[(&source, "t1,t69999,x(y),g,z,2")]);
 }
 
+/// Collects while a function with few registers runs, after one with many left
+/// objects where only the function that called both has registers.
+#[test]
+fn collections_during_short_calls() {
+    let source = "
+        function leave() {
+            return [[/a/, [/b/, [/c/, [/d/, [/e/, [/f/, [/g/, [/h/]]]]]]]]].length;
+        }
+        function fill() { for (let i = 0; i < 400000; i++) ({a: 1, b: 2}); }
+        function around() {
+            let sum = 0;
+            for (let turn = 0; turn < 4; turn++) {
+                sum += leave();
+                fill();
+                for (let i = 0; i < 400000; i++) ({a: 1, b: 2});
+            }
+            return sum + [1, [2, [3, [4, [5, [6, [7, [8, [9, [10, [11, [12]]]]]]]]]]]].length;
+        }
+        around()";
+    check(&[(source, "6")]);
+}
+
 #[test]
 fn operators() {
     check(&[

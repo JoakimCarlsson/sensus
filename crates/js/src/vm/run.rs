@@ -115,7 +115,7 @@ impl Vm {
             to: to.unwrap_or(0),
             is_entry: to.is_none(),
         });
-        stack.set_top(base + registers);
+        stack.set_top(old_top.max(base + registers));
         Ok(())
     }
 
