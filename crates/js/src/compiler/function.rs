@@ -123,7 +123,7 @@ pub(super) fn compile_top<'a>(
     template.code.set(Some(code));
     Ok(Top {
         template,
-        globals,
+        globals: unit.vm.heap.alloc(globals),
         scope: info,
     })
 }

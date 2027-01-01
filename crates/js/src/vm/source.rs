@@ -28,12 +28,12 @@ pub(crate) fn global_eval(vm: &Vm, args: &Args) -> Result {
     vm.eval(&text.to_wtf8(), None, None, Surroundings::default(), false)
 }
 
-/// A compiled script. The function must be kept alive by the native stack.
+/// A compiled script. What it holds must be kept alive by the native stack.
 pub struct Program {
     /// What runs it.
     function: Obj,
     /// The names it declares.
-    globals: Globals,
+    globals: Gc<Globals>,
 }
 
 impl Vm {

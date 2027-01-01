@@ -42,6 +42,20 @@ fn large_functions() {
     check(&[(&source, "t1,t69999,x(y),g,z,2")]);
 }
 
+/// Declares so many variables that the script is collected around before they are
+/// all known.
+#[test]
+fn many_global_variables() {
+    let mut source = String::new();
+    for number in 0..250_000 {
+        source.push_str(&format!(
+            "var a_variable_with_a_very_long_name_to_fill_memory_{number};"
+        ));
+    }
+    source.push_str("Object.keys(globalThis).filter((name) => /^a_var.*\\d$/.test(name)).length");
+    check(&[(&source, "250000")]);
+}
+
 /// Collects while a function with few registers runs, after one with many left
 /// objects where only the function that called both has registers.
 #[test]

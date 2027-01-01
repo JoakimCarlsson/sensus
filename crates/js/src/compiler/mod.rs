@@ -18,7 +18,7 @@ use crate::value::Value;
 use crate::vm::{Realm, Vm};
 use dom::FastMap;
 use function::surroundings;
-use gc::Gc;
+use gc::{Gc, Marker, Trace};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -52,6 +52,17 @@ pub struct Globals {
     pub hoisted: Vec<Key>,
     /// `let`, `const` and classes, with whether they are constant.
     pub lexicals: Vec<(Key, bool)>,
+}
+
+unsafe impl Trace for Globals {
+    fn trace(&self, marker: &mut Marker) {
+        self.functions.trace(marker);
+        self.vars.trace(marker);
+        self.hoisted.trace(marker);
+        for (key, _) in &self.lexicals {
+            key.trace(marker);
+        }
+    }
 }
 
 /// What is compiled as the top of a source.
@@ -335,7 +346,7 @@ pub struct Top {
     /// The function to run.
     pub template: Gc<Template>,
     /// Global names it declares.
-    pub globals: Globals,
+    pub globals: Gc<Globals>,
     /// The scope of a module.
     pub scope: Option<Gc<ScopeInfo>>,
 }
