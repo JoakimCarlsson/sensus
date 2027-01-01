@@ -45,10 +45,9 @@ impl Plane {
 
     /// Returns the map of a place.
     pub fn of_place(place: &layout::Place) -> Plane {
-        let moved = Plane::translation(place.x, place.y);
         match &place.map {
-            Some(map) => Plane::of(map).after(&moved),
-            None => moved,
+            Some(map) => Plane::of(map).moved(place.x, place.y),
+            None => Plane::translation(place.x, place.y),
         }
     }
 
@@ -61,6 +60,16 @@ impl Plane {
                 .map(|step| self.0[row + step] * inner.0[step * 3 + column])
                 .sum()
         }))
+    }
+
+    /// Returns the map that moves everything first and then does this one.
+    #[must_use]
+    pub fn moved(&self, x: f64, y: f64) -> Plane {
+        let mut own = self.0;
+        for row in 0..3 {
+            own[row * 3 + 2] += own[row * 3] * x + own[row * 3 + 1] * y;
+        }
+        Plane(own)
     }
 
     /// Returns how many times as long as before a short line gets at the corner of

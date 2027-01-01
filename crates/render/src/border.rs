@@ -435,6 +435,12 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// Reports whether a box may have an outline, or lines its cells share.
+    pub(crate) fn has_frame(&self, spot: u32) -> bool {
+        self.style(spot).word(Property::OUTLINE_STYLE) != Word::NONE
+            || self.spot(spot).fragment.extra.is_some()
+    }
+
     /// Paints the outline of a box, and the lines its cells share.
     pub(crate) fn frame(&mut self, spot: u32) {
         let style = self.style(spot);

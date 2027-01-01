@@ -8,10 +8,11 @@ use css::{Property, Word};
 use layout::fragment::{Shape, TextPart};
 use layout::inline::ItemKind;
 use layout::shaping::{Direction, Shaped, Spacing};
-use layout::tree::{BoxId, flag};
+use layout::tree::{BoxId, LayoutBox, flag};
 use layout::{Fragment, Used};
 use paint::{Area, Blend, Filter, Matrix, Outline, Paint, Point, Rect, Rule, Run, Segment};
 use paint::{Cap, Stroke};
+use std::borrow::Cow;
 use std::rc::Rc;
 
 /// Glyphs of one font with their places.
@@ -335,7 +336,12 @@ fn crossings(outline: &Outline, at: Point, low: f32, high: f32) -> Option<(f32, 
     found
 }
 
-impl Painter<'_> {
+/// Reports whether lines of boxes around one do not go with the text in it.
+fn ends_lines(own: &LayoutBox) -> bool {
+    own.is(flag::FLOATS | flag::OUT) || own.is_inline_level() && !own.is_inline_box()
+}
+
+impl<'a> Painter<'a> {
     /// Gets the glyphs of a text ready, or those of the bytes in `within`.
     fn ready(
         &self,
@@ -463,6 +469,35 @@ impl Painter<'_> {
         ready
     }
 
+    /// Reports whether lines may go with the text in a box, its own or those of
+    /// one around it. That is found out once for each box.
+    fn has_lines(&self, id: BoxId) -> bool {
+        let tree = &self.view.tree;
+        let mut lined = self.lined.borrow_mut();
+        let asks = |style: &Rc<Style>| !style.get(Property::TEXT_DECORATION_LINE).is(Word::NONE);
+        let mut passed = Vec::new();
+        let mut found = false;
+        let mut at = id;
+        while at != BoxId::VIEW {
+            if let Some(known) = lined[at.0 as usize] {
+                found = known;
+                break;
+            }
+            passed.push(at);
+            let own = &tree[at];
+            found = !own.is(flag::ANONYMOUS) && asks(&own.style)
+                || own.first_line.as_ref().is_some_and(asks);
+            if found || ends_lines(own) {
+                break;
+            }
+            at = own.parent;
+        }
+        for own in passed {
+            lined[own.0 as usize] = Some(found);
+        }
+        found
+    }
+
     /// Returns the lines that go with the text of a spot, those of elements
     /// further out first.
     fn lines(&self, spot: u32, is_first: bool) -> Vec<Lines> {
@@ -475,6 +510,9 @@ impl Painter<'_> {
         } else {
             tree[own].parent
         };
+        if !self.has_lines(at) {
+            return found;
+        }
         while at != BoxId::VIEW {
             let own = &tree[at];
             let is_inline = own.is_inline_box();
@@ -527,9 +565,7 @@ impl Painter<'_> {
             if !own.is(flag::ANONYMOUS) {
                 add(&own.style);
             }
-            let is_apart =
-                own.is(flag::FLOATS | flag::OUT) || own.is_inline_level() && !own.is_inline_box();
-            if is_apart {
+            if ends_lines(own) {
                 break;
             }
             at = own.parent;
@@ -1127,7 +1163,7 @@ impl Painter<'_> {
 
     /// Returns a text as it is shown, with the map from it to the pixels. It is
     /// less than its spot has if its line is too long.
-    fn shown_text(&self, spot: u32) -> Option<(Rc<Fragment>, Matrix)> {
+    fn shown_text(&self, spot: u32) -> Option<(Cow<'a, Fragment>, Matrix)> {
         let matrix = self.matrix(spot)?;
         Some(match self.elision.changed.get(&spot) {
             Some((fragment, by)) => {
@@ -1136,9 +1172,10 @@ impl Painter<'_> {
                     dy: by.y.to_f32(),
                     ..Matrix::IDENTITY
                 };
-                (fragment.clone(), matrix.after(&moved))
+                let fragment = Fragment::clone(fragment);
+                (Cow::Owned(fragment), matrix.after(&moved))
             }
-            None => (self.spot(spot).fragment.clone(), matrix),
+            None => (Cow::Borrowed(&self.spot(spot).fragment), matrix),
         })
     }
 

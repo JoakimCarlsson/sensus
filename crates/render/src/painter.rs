@@ -107,6 +107,10 @@ pub(crate) struct Painter<'a> {
     pub base: [u8; 4],
     /// How far pictures of view transitions reach out of their boxes.
     pub(crate) reaches: RefCell<HashMap<BoxId, f32>>,
+    /// Whether lines may go with the text in a box, as far as that is known.
+    pub(crate) lined: RefCell<Vec<Option<bool>>>,
+    /// The style without any declaration.
+    pub(crate) usual: Rc<Style>,
 }
 
 impl<'a> Painter<'a> {
@@ -143,6 +147,8 @@ impl<'a> Painter<'a> {
             pictured: Vec::new(),
             base: shot.base,
             reaches: RefCell::default(),
+            lined: RefCell::new(vec![None; view.tree.boxes.len()]),
+            usual: Style::initial(),
         }
     }
 
@@ -175,7 +181,9 @@ impl<'a> Painter<'a> {
                 }
                 Step::Decor(spot) if self.is_seen(spot) => self.decor(spot),
                 Step::Content(spot) if self.is_seen(spot) => self.content(spot),
-                Step::Outline(spot) if self.is_seen(spot) => self.frame(spot),
+                Step::Outline(spot) if self.has_frame(spot) && self.is_seen(spot) => {
+                    self.frame(spot);
+                }
                 Step::Frozen(spot) => self.frozen(spot),
                 _ => {}
             }
@@ -292,9 +300,11 @@ impl<'a> Painter<'a> {
     /// Returns the map from a spot to the pixels of the layer on top.
     pub fn plane(&self, number: u32) -> Plane {
         let layer = self.layers.last().expect("there is always one");
-        layer
-            .map
-            .after(&Plane::of_place(&self.places[number as usize]))
+        let place = &self.places[number as usize];
+        match &place.map {
+            Some(_) => layer.map.after(&Plane::of_place(place)),
+            None => layer.map.moved(place.x, place.y),
+        }
     }
 
     /// Returns that map if it is flat.

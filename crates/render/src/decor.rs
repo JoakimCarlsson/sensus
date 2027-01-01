@@ -9,7 +9,7 @@ use css::style::Style;
 use css::value::{Function, Value, function_name};
 use css::{Property, Word};
 use dom::NodeRef;
-use layout::fragment::{Extra, Shape};
+use layout::fragment::{Extra, Fragment, Shape};
 use layout::shape::{self, border_box};
 use layout::tree::{Kind, Natural, flag};
 use layout::{Corners, Len, Offset};
@@ -504,13 +504,23 @@ impl<'a> Painter<'a> {
         if spot == 0 {
             return self.page();
         }
-        let Some(matrix) = self.matrix(spot) else {
-            return;
-        };
         let style = self.style(spot);
         let fragment = &self.spot(spot).fragment;
         let own = &self.view.tree[fragment.id];
         if own.is(flag::ANONYMOUS) && !matches!(fragment.extra.as_deref(), Some(Extra::Gaps(_))) {
+            return;
+        }
+        let is_simple = fragment.extra.is_none()
+            && fragment.part.is_none()
+            && style.get(Property::BOX_SHADOW).is(Word::NONE);
+        let is_bare = style.shares_group(&self.usual, Property::BORDER_TOP_WIDTH);
+        if is_simple && is_bare && !has_background(style) {
+            return;
+        }
+        let Some(matrix) = self.matrix(spot) else {
+            return;
+        };
+        if is_simple && self.is_away(fragment, style, &matrix) {
             return;
         }
         let is_empty_cell = matches!(own.kind, layout::tree::Kind::Cell)
@@ -545,6 +555,15 @@ impl<'a> Painter<'a> {
                 painter.gap_rules(style, gaps, fragment, &scrolled);
             });
         }
+    }
+
+    /// Reports whether a box without shadows is painted only where nothing is
+    /// seen.
+    fn is_away(&self, fragment: &Fragment, style: &Style, matrix: &Matrix) -> bool {
+        let is_kept = style.get(Property::BORDER_IMAGE_SOURCE).is(Word::NONE)
+            && style.get(Property::BORDER_SHAPE).is(Word::NONE);
+        let border = border_box(fragment).to_rect().mapped(matrix).grown(2.0);
+        is_kept && Area::around(&border).shared(&self.clip_area()).is_empty()
     }
 
     /// Reports whether something is a piece of a box that was cut whose
