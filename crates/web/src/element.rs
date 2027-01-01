@@ -192,21 +192,21 @@ impl Web {
     /// Returns the node for an attribute an element has.
     pub fn attr_node(&self, node: NodeRef, attribute: &Attribute) -> NodeRef {
         let info = self.info(node);
-        let mut attrs = info.attrs.borrow_mut();
-        let known = attrs.iter().find(|known| {
+        let is_wanted = |known: &NodeRef| {
             known.as_attr().is_some_and(|attr| {
                 let own = attr.attribute.borrow();
                 own.local == attribute.local && own.namespace == attribute.namespace
             })
-        });
+        };
+        let known = info.attrs.borrow().iter().copied().find(is_wanted);
         if let Some(known) = known {
-            return *known;
+            return known;
         }
         let made = Node::attr(&self.heap, node.owner(), attribute.clone());
         if let Some(attr) = made.as_attr() {
             attr.element.set(Some(node));
         }
-        attrs.push(made);
+        info.attrs.borrow_mut().push(made);
         made
     }
 
