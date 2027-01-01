@@ -1384,6 +1384,9 @@ pub struct Styles {
     /// Elements whose styles are to be worked out again although nothing in the
     /// tree changed, with those around them for which that is so too.
     spoiled: RefCell<Vec<(NodeRef, Reach)>>,
+    /// Elements whose styles changed since somebody asked, or nothing if any can
+    /// have.
+    touched: RefCell<Option<Vec<NodeRef>>>,
     /// Grows whenever the boxes of the page can change.
     turn: Cell<u64>,
     /// Whether styles were worked out for boxes that are not those of their
@@ -1937,6 +1940,7 @@ impl Default for Styles {
             spare: RefCell::default(),
             ties: Ties::default(),
             spoiled: RefCell::default(),
+            touched: RefCell::default(),
             turn: Cell::new(0),
             has_lent: Cell::new(false),
         }
@@ -1958,6 +1962,7 @@ impl Styles {
         self.cues.borrow_mut().clear();
         self.ties.clear();
         self.spoiled.borrow_mut().clear();
+        self.touched.borrow_mut().take();
         self.has_lent.set(false);
         self.advance();
     }

@@ -443,6 +443,12 @@ impl Plan<'_> {
 
     /// Follows a node that came or left.
     fn follow_child(&mut self, parent: NodeRef, child: NodeRef, is_last: bool) {
+        let is_unseen = child.kind() != Kind::Element
+            || child.parent().is_none()
+            || HIDDEN.contains(&html_name(child));
+        if !is_unseen || parent.any_shadow().is_some() || host_of(parent).is_some() {
+            self.styles.touched.borrow_mut().take();
+        }
         let is_mute = matches!(child.kind(), Kind::Comment | Kind::Instruction);
         if is_mute {
             return;
@@ -638,6 +644,7 @@ impl Plan<'_> {
         styles.calm_pseudos.borrow_mut().forget(node);
         if was_calm.is_none() && !self.calm.is_still(node, None) {
             self.has_boxes = true;
+            styles.touch(node);
         }
         if let Some(old) = was_calm {
             let parent = around.map(|parent| styles.calm(parent, self.calm));
@@ -665,10 +672,12 @@ impl Plan<'_> {
             if !is_same || !self.calm.is_still(node, Some(key)) {
                 styles.pseudos.borrow_mut().insert(node, key, made);
                 self.has_boxes = true;
+                styles.touch(node);
             }
         }
         if is_changed {
             self.has_boxes = true;
+            styles.touch(node);
         }
         if is_passed {
             self.changed.insert(node);
@@ -721,6 +730,31 @@ impl Styles {
         };
         let own = cache.get(&node).filter(|_| has_same_parent)?;
         calm.is_still(node, None).then(|| own.clone())
+    }
+
+    /// Notes that the style of an element or of its pseudo-elements changed.
+    fn touch(&self, node: NodeRef) {
+        const MOST: usize = 4096;
+        let mut touched = self.touched.borrow_mut();
+        if touched.as_ref().is_some_and(|all| all.len() >= MOST) {
+            *touched = None;
+        }
+        if let Some(all) = &mut *touched {
+            all.push(node);
+        }
+    }
+
+    /// Returns the elements whose styles changed since this was asked last, or
+    /// nothing if any can have.
+    pub fn take_touched(&self) -> Option<Vec<NodeRef>> {
+        let touched = self.touched.replace(Some(Vec::new()))?;
+        let cache = self.cache.borrow();
+        Some(
+            touched
+                .into_iter()
+                .filter(|node| cache.contains_key(node))
+                .collect(),
+        )
     }
 
     /// Says that the boxes of the page can change.
