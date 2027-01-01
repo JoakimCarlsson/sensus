@@ -8,6 +8,7 @@ use crate::web::Web;
 use dom::{Atom, Kind, Namespace, Node, NodeRef, Tree, name};
 use js::object::Obj;
 use js::value::{Result, Value};
+use std::cmp::Ordering;
 
 /// Returns the interface of HTML elements with a name.
 pub fn interface_for_name(local: Atom) -> Interface {
@@ -378,6 +379,39 @@ pub fn is_equal(a: NodeRef, b: NodeRef) -> bool {
         }
     }
     true
+}
+
+/// Returns which of two nodes comes first. A shadow tree comes before the
+/// children of its host, and nodes of trees apart are in any order that stays
+/// the same.
+pub fn order(a: NodeRef, b: NodeRef) -> Ordering {
+    let above = |node: &NodeRef| {
+        let host = node.as_shadow().map(|shadow| shadow.host);
+        node.parent().or(host)
+    };
+    let path = |node: NodeRef| {
+        let mut path: Vec<NodeRef> = std::iter::successors(Some(node), above).collect();
+        path.reverse();
+        path
+    };
+    let (one, other) = (path(a), path(b));
+    let shared = one.iter().zip(&other).take_while(|(a, b)| a == b).count();
+    let (one, other) = match (one.get(shared), other.get(shared)) {
+        (Some(one), Some(other)) => (*one, *other),
+        (one, other) => return one.is_some().cmp(&other.is_some()),
+    };
+    if shared == 0 {
+        return one.as_ptr().cmp(&other.as_ptr());
+    }
+    if one.as_shadow().is_some() || other.as_shadow().is_some() {
+        return other.as_shadow().is_some().cmp(&one.as_shadow().is_some());
+    }
+    let mut later = std::iter::successors(one.next(), |node| node.next());
+    if later.any(|node| node == other) {
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    }
 }
 
 /// Reports whether a node comes before another one in the same tree.

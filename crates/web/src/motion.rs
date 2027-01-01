@@ -181,11 +181,7 @@ fn compare(one: Obj, other: Obj) -> Ordering {
         return Ordering::Equal;
     };
     if place.0 != other_place.0 {
-        return if crate::node::is_before(place.0, other_place.0) {
-            Ordering::Less
-        } else {
-            Ordering::Greater
-        };
+        return crate::node::order(place.0, other_place.0);
     }
     let part = |key: Option<PseudoKey>| match key {
         None => 0,
