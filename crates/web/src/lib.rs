@@ -89,6 +89,7 @@ pub mod pen;
 pub mod picture;
 pub mod pixels;
 pub mod play;
+pub mod plugin;
 pub mod port;
 pub mod print;
 pub mod random;
@@ -175,6 +176,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     identity::CLASSES,
     passkeys::CLASSES,
     devices::CLASSES,
+    plugin::CLASSES,
     model_context::CLASSES,
     origin::CLASSES,
     text::CLASSES,
