@@ -252,8 +252,8 @@ pub struct Shown {
     pub source: Option<NodeRef>,
     /// Whether another one is being chosen or loaded.
     pub is_pending: bool,
-    /// Whether the document waits for it.
-    holds: bool,
+    /// The document that waits for it.
+    holds: Option<NodeRef>,
     /// The base address of the document where it began to wait for the view.
     base: Option<url::Url>,
     /// Promises that wait for it.
@@ -267,6 +267,7 @@ unsafe impl Trace for Shown {
         }
         self.waits.trace(marker);
         self.source.trace(marker);
+        self.holds.trace(marker);
     }
 }
 
@@ -936,11 +937,23 @@ impl Web {
         change(shown.get_or_insert_default())
     }
 
-    /// Lets the document go on that waits for the picture of an element.
-    fn release_picture(&self, node: NodeRef, document: NodeRef) {
-        if self.with_shown(node, |shown| std::mem::take(&mut shown.holds)) {
+    /// Lets the document go on that waits for the picture of an element, which can
+    /// be another one than the element is in by now.
+    fn release_picture(&self, node: NodeRef) {
+        if let Some(document) = self.with_shown(node, |shown| shown.holds.take()) {
             self.release_load(document);
         }
+    }
+
+    /// Makes the document of an element wait for its picture, and no other one.
+    fn hold_picture(&self, node: NodeRef) {
+        let document = node.owner();
+        if self.with_shown(node, |shown| shown.holds == Some(document)) {
+            return;
+        }
+        self.hold_load(document);
+        self.release_picture(node);
+        self.with_shown(node, |shown| shown.holds = Some(document));
     }
 
     /// Chooses the picture of an element anew and loads it.
@@ -987,7 +1000,7 @@ impl Web {
                 self.picture_changed(node);
                 self.move_again(node);
                 self.settle_waits(node, true);
-                self.tell_picture(node, document, "load");
+                self.tell_picture(node, "load");
                 return;
             }
         }
@@ -999,19 +1012,15 @@ impl Web {
             });
         }
         let is_lazy = self.is_lazy(node);
-        let is_new = self.with_shown(node, |shown| {
-            shown.is_pending = true;
-            !std::mem::replace(&mut shown.holds, !is_lazy) && !is_lazy
-        });
-        if is_new {
-            self.hold_load(document);
-        }
+        self.with_shown(node, |shown| shown.is_pending = true);
         if is_lazy {
+            self.release_picture(node);
             let base = self.base_url(document);
             self.with_shown(node, |shown| shown.base = Some(base));
             self.defer_lazy(node);
             return;
         }
+        self.hold_picture(node);
         self.forget_lazy(node);
         self.with_shown(node, |shown| shown.base = None);
         let realm = self.realm_of_window(global);
@@ -1040,13 +1049,8 @@ impl Web {
     /// its load started, so that its document no longer waits for it.
     fn defer_picture(&self, node: NodeRef) {
         let base = self.base_url(node.owner());
-        let was_held = self.with_shown(node, |shown| {
-            shown.base = Some(base);
-            std::mem::replace(&mut shown.holds, false)
-        });
-        if was_held {
-            self.release_load(node.owner());
-        }
+        self.with_shown(node, |shown| shown.base = Some(base));
+        self.release_picture(node);
         self.defer_lazy(node);
     }
 
@@ -1080,20 +1084,19 @@ impl Web {
         }
         self.settle_waits(node, false);
         if tells {
-            self.tell_picture(node, node.owner(), "error");
+            self.tell_picture(node, "error");
         } else {
-            self.release_picture(node, node.owner());
+            self.release_picture(node);
         }
     }
 
     /// Fires an event at an element in a task and lets its document go on.
-    fn tell_picture(&self, node: NodeRef, document: NodeRef, kind: &'static str) {
-        let held: Vec<AnyGc> = vec![node.erase(), document.erase()];
+    fn tell_picture(&self, node: NodeRef, kind: &'static str) {
+        let held: Vec<AnyGc> = vec![node.erase()];
         self.queue_task(held, move |web, held| {
             let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
-            let document: NodeRef = unsafe { Gc::from_ptr(held[1].as_ptr().cast()) };
             event::fire_at(web, node, kind, 0);
-            web.release_picture(node, document);
+            web.release_picture(node);
         });
     }
 
@@ -1132,7 +1135,7 @@ impl Web {
                 shown.loaded = None;
                 shown.is_pending = false;
             });
-            self.release_picture(node, document);
+            self.release_picture(node);
             return self.load_frame(node);
         }
         let (destination, maker) = match () {
@@ -1195,7 +1198,7 @@ impl Web {
                     shown.is_pending = false;
                 });
                 web.picture_changed(node);
-                web.release_picture(node, document);
+                web.release_picture(node);
                 return web.load_frame(node);
             }
             if is_holder(node) {
@@ -1217,7 +1220,7 @@ impl Web {
             web.move_again(node);
             web.settle_waits(node, true);
             event::fire_at(web, node, "load", 0);
-            web.release_picture(node, document);
+            web.release_picture(node);
         });
     }
 
