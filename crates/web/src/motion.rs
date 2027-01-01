@@ -405,6 +405,7 @@ fn is_same(one: &[Keyframe], other: &[Keyframe]) -> bool {
 }
 
 /// How a property changes from one value to another.
+#[derive(Clone)]
 struct Transit {
     /// How long it waits, in milliseconds.
     delay: f64,
@@ -422,7 +423,7 @@ fn transits(style: &Style, before: &Style) -> Vec<(Target, Transit)> {
     let mut found: Vec<(Target, Transit)> = Vec::new();
     let names = style.get(Property::TRANSITION_PROPERTY);
     for (number, name) in names.layers().enumerate() {
-        let transit = || Transit {
+        let transit = Transit {
             delay: milliseconds(&cycled(style, Property::TRANSITION_DELAY, number)).unwrap_or(0.0),
             duration: milliseconds(&cycled(style, Property::TRANSITION_DURATION, number))
                 .unwrap_or(0.0)
@@ -437,7 +438,7 @@ fn transits(style: &Style, before: &Style) -> Vec<(Target, Transit)> {
                 Target::Known(property) => Target::Known(property.physical(flow)),
                 custom => custom,
             };
-            found.push((target, transit()));
+            found.push((target, transit.clone()));
         };
         let Some(name) = name.first() else { continue };
         if name.is(Word::ALL) {
@@ -1754,6 +1755,9 @@ impl Web {
             (!style.get(Property::DISPLAY).is(Word::NONE)).then_some(style)
         });
         let Some(old) = old else { return false };
+        if running.is_empty() && old.is_same(after) {
+            return false;
+        }
         let all = transits(after, &old);
         let mut has_changed = false;
         for object in running.iter() {
