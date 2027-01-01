@@ -116,6 +116,9 @@ impl PseudoKey {
 
     /// Reports whether its box is beside that of its element.
     pub fn is_beside(self) -> bool {
+        let PseudoKey::Other(_) = self else {
+            return false;
+        };
         self.is_scroll_button() || self == PseudoKey::scroll_marker_group()
     }
 
@@ -172,6 +175,24 @@ impl PseudoKey {
             PseudoKey::Transition(part, _) => PseudoKey::Transition(part, None),
             other => other,
         }
+    }
+
+    /// Returns a bit that stands for it, if it is one that many elements are
+    /// asked for.
+    fn bit(self) -> Option<u16> {
+        let number = match self {
+            PseudoKey::Before => 0,
+            PseudoKey::After => 1,
+            PseudoKey::Marker => 2,
+            PseudoKey::Placeholder => 3,
+            PseudoKey::FirstLine => 4,
+            PseudoKey::FirstLetter => 5,
+            PseudoKey::Backdrop => 6,
+            PseudoKey::FileSelectorButton => 7,
+            PseudoKey::DetailsContent => 8,
+            _ => return None,
+        };
+        Some(1 << number)
     }
 
     /// Returns the pseudo-element around a part of a view transition.
@@ -999,6 +1020,9 @@ pub struct Styles {
     quirks: Rc<RuleSet>,
     /// The rules of the document and shadow trees by their root.
     scopes: RefCell<FastMap<NodeRef, Rc<RuleSet>>>,
+    /// Which pseudo-elements some rule can be for, by their bits, once that is
+    /// known.
+    styled: Cell<Option<u16>>,
     /// Styles that were worked out.
     cache: RefCell<FastMap<NodeRef, Rc<Style>>>,
     /// How highlighted parts of elements look.
@@ -1555,6 +1579,7 @@ impl Default for Styles {
             browser,
             quirks,
             scopes: RefCell::default(),
+            styled: Cell::new(None),
             cache: RefCell::default(),
             overlays: RefCell::default(),
             pseudos: RefCell::default(),
@@ -1781,6 +1806,7 @@ impl Styles {
     /// Forgets the rules of all trees.
     pub fn clear_rules(&self) {
         self.scopes.borrow_mut().clear();
+        self.styled.set(None);
         self.clear();
     }
 
@@ -1807,6 +1833,7 @@ impl Styles {
         let is_shadow = root.as_shadow().is_some();
         let set = RuleSet::owned(sheets, roots, is_shadow, &self.device.get(), is_quirky);
         self.scopes.borrow_mut().insert(root, Rc::new(set));
+        self.styled.set(None);
     }
 
     /// Returns the rules of a document or shadow tree.
@@ -1821,6 +1848,33 @@ impl Styles {
         scopes
             .values()
             .any(|rules| rules.pseudos.keys().any(|key| test(*key)))
+    }
+
+    /// Reports whether no rule of the browser or the page can be for a
+    /// pseudo-element, whatever its element is.
+    fn is_unstyled(&self, key: PseudoKey) -> bool {
+        let Some(bit) = key.bit() else {
+            return false;
+        };
+        let known = self.styled.get().unwrap_or_else(|| {
+            let found = self.find_styled();
+            self.styled.set(Some(found));
+            found
+        });
+        known & bit == 0
+    }
+
+    /// Finds the bits of the pseudo-elements some rule can be for. Rules for
+    /// what slots show and for parts can be for all of them.
+    fn find_styled(&self) -> u16 {
+        let bits = |rules: &RuleSet| match rules.slotted.is_empty() && rules.parts.is_empty() {
+            true => rules.pseudos.keys().filter_map(|key| key.bit()).sum(),
+            false => u16::MAX,
+        };
+        let scopes = self.scopes.borrow();
+        let own = [&self.browser, &self.quirks].into_iter();
+        let all = own.chain(scopes.values()).map(|rules| bits(rules));
+        all.fold(CONTROLS.with(|rules| bits(rules)), |all, one| all | one)
     }
 
     /// Reports whether the rules depend on what the page is shown on.
@@ -1884,6 +1938,10 @@ impl Styles {
         key: PseudoKey,
         environment: &dyn Environment,
     ) -> Option<Rc<Style>> {
+        let is_plain = self.is_unstyled(key) && !self.is_starting.get();
+        if is_plain && !environment.is_moving(node, Some(key)) {
+            return None;
+        }
         if let Some(style) = self.pseudos.borrow().get(&(node, key)) {
             return style.clone();
         }
