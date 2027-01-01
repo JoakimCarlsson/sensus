@@ -271,6 +271,8 @@ impl Web {
             name::selected if node.is_html(name::option) && old.is_none() && new.is_some() => {
                 crate::select::follow_selected(self, node);
             }
+            name::rel | name::href | name::disabled | name::type_ | name::media
+                if node.is_html(name::link) && old == new => {}
             name::rel | name::href | name::disabled if node.is_html(name::link) => {
                 if local == name::disabled && old.is_some() && new.is_none() {
                     self.info(node).is_chosen.set(true);
