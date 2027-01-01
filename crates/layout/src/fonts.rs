@@ -132,6 +132,9 @@ impl Used {
     }
 }
 
+/// How many styles with different fonts are compared with a new one.
+const MOST_RECENT: usize = 16;
+
 /// The fonts of a page.
 #[derive(Default)]
 pub struct Book {
@@ -144,6 +147,8 @@ pub struct Book {
     near: RefCell<FastMap<(usize, u64), (Rc<Style>, Rc<FontSet>)>>,
     /// Sets by the text of all values that matter.
     sets: RefCell<FastMap<String, Rc<FontSet>>>,
+    /// The last styles whose values were looked at, with their sets.
+    recent: RefCell<Vec<(Rc<Style>, Rc<FontSet>)>>,
     /// Whether some font of the page is wanted that is not there.
     has_wishes: Rc<Cell<bool>>,
     /// Texts that were turned into glyphs.
@@ -190,6 +195,8 @@ pub struct FontSet {
     used: RefCell<FastMap<usize, Rc<Used>>>,
     /// The fonts of characters.
     found: RefCell<FastMap<(char, bool), Rc<Used>>>,
+    /// Whether the characters of ASCII are certain to be of the first font.
+    plain: [Cell<bool>; 128],
     /// How much closer pairs of letters of different texts are.
     pub(crate) kerns: RefCell<FastMap<(char, char), f32>>,
     /// How wide letters are on their own.
@@ -259,6 +266,7 @@ impl Book {
     /// Forgets what was chosen, because a font came or left.
     pub fn forget(&self) {
         self.near.borrow_mut().clear();
+        self.recent.borrow_mut().clear();
         self.sets.borrow_mut().clear();
         self.runs.clear();
     }
@@ -278,6 +286,31 @@ impl Book {
         if let Some((_, set)) = self.near.borrow().get(&near) {
             return set.clone();
         }
+        let known = self.recall(style);
+        let set = known.unwrap_or_else(|| self.look_up(style));
+        let mut nearest = self.near.borrow_mut();
+        if nearest.len() > 512 {
+            nearest.clear();
+        }
+        nearest.insert(near, (style.clone(), set.clone()));
+        set
+    }
+
+    /// Returns the fonts of another style with the same values, if it is one
+    /// of the last ones.
+    fn recall(&self, style: &Style) -> Option<Rc<FontSet>> {
+        let recent = self.recent.borrow();
+        let quick = [Property::FONT_SIZE, Property::FONT_WEIGHT];
+        let is_alike = |other: &Style| {
+            let mut properties = quick.iter().chain(&PROPERTIES);
+            properties.all(|property| style.get(*property) == other.get(*property))
+        };
+        let found = recent.iter().rev().find(|(other, _)| is_alike(other));
+        found.map(|(_, set)| set.clone())
+    }
+
+    /// Returns the fonts of a style, found by the text of its values.
+    fn look_up(&self, style: &Rc<Style>) -> Rc<FontSet> {
         let mut key = String::new();
         for property in PROPERTIES {
             style.get(property).write(&mut key);
@@ -289,11 +322,11 @@ impl Book {
             self.sets.borrow_mut().insert(key, set.clone());
             set
         });
-        let mut nearest = self.near.borrow_mut();
-        if nearest.len() > 512 {
-            nearest.clear();
+        let mut recent = self.recent.borrow_mut();
+        if recent.len() >= MOST_RECENT {
+            recent.remove(0);
         }
-        nearest.insert(near, (style.clone(), set.clone()));
+        recent.push((style.clone(), set.clone()));
         set
     }
 
@@ -378,6 +411,7 @@ impl Book {
             alternates: style.get(Property::FONT_VARIANT_ALTERNATES).clone(),
             used: RefCell::default(),
             found: RefCell::default(),
+            plain: std::array::from_fn(|_| Cell::new(false)),
             kerns: RefCell::default(),
             letters: RefCell::default(),
             sizes: Cell::default(),
@@ -475,15 +509,34 @@ impl FontSet {
     /// Returns the font for a character. `is_picture` asks for one with
     /// colours.
     pub fn find(&self, c: char, language: &str, is_picture: bool) -> Rc<Used> {
-        if let Some(used) = self.found.borrow().get(&(c, is_picture)) {
-            return used.clone();
+        let known = self.found.borrow().get(&(c, is_picture)).cloned();
+        let is_known = known.is_some();
+        let (used, is_final) = match known {
+            Some(used) => (used, true),
+            None => self.look_for(c, language, is_picture),
+        };
+        if is_final
+            && !is_picture
+            && let Some(is_plain) = self.plain.get(c as usize)
+        {
+            let first = self.first.borrow();
+            is_plain.set(first.as_ref().is_some_and(|first| Rc::ptr_eq(first, &used)));
         }
-        let (used, is_final) = self.look_for(c, language, is_picture);
-        if is_final {
+        if is_final && !is_known {
             let mut found = self.found.borrow_mut();
             found.insert((c, is_picture), used.clone());
         }
         used
+    }
+
+    /// Returns the first font if a text has only characters of ASCII that are
+    /// certain to be of it.
+    pub(crate) fn only_first(&self, text: &str) -> Option<Rc<Used>> {
+        let is_plain = |byte: u8| self.plain.get(usize::from(byte)).is_some_and(Cell::get);
+        if !text.bytes().all(is_plain) {
+            return None;
+        }
+        self.first.borrow().clone()
     }
 
     /// Returns the font whose glyph for a missing character shows control
