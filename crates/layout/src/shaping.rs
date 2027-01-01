@@ -387,7 +387,7 @@ impl Part {
 
     /// Adds space after letters and words.
     fn space(&self, text: &str, glyphs: &mut [Glyph], spacing: Spacing, direction: Direction) {
-        if spacing == Spacing::default() {
+        if spacing.letter == 0.0 && spacing.word == 0.0 {
             return;
         }
         let is_reversed = direction == Direction::Left;

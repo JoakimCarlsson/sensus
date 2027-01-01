@@ -1394,6 +1394,10 @@ impl Engine<'_> {
     /// after each letter, except in the base and note of ruby, which are no
     /// lines of their own.
     fn trailing_spacing(&self, id: BoxId) -> Len {
+        let spacing = self.letter_spacing(id);
+        if spacing == Len::ZERO {
+            return spacing;
+        }
         let mut block = id;
         while !matches!(self.tree[block].kind, Kind::Block) && self.tree[block].parent != block {
             block = self.tree[block].parent;
@@ -1402,11 +1406,7 @@ impl Engine<'_> {
         let is_note = [block, parent]
             .iter()
             .any(|own| self.tree[*own].is(flag::RUBY_COLUMN));
-        if is_note {
-            Len::ZERO
-        } else {
-            self.letter_spacing(id)
-        }
+        if is_note { Len::ZERO } else { spacing }
     }
 
     /// Returns the space after each letter of the text of a box.
