@@ -1687,7 +1687,6 @@ impl Engine<'_> {
         false
     }
 
-
     /// Returns the height of a line of a style. Lines of letters with notes
     /// and of the notes are as high as the letters of the first font.
     pub fn line_height(&self, style: &Style, id: BoxId) -> Len {
