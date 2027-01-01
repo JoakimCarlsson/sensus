@@ -570,6 +570,19 @@ impl FontSet {
         }
         let system = System::get();
         let mut is_final = true;
+    /// Reports whether one of the fonts that the style names has a character.
+    pub fn has_named(&self, c: char) -> bool {
+        self.families.iter().any(|family| match family {
+            Family::Page(faces) => faces.iter().filter(|own| own.is_for(c)).any(
+                |own| matches!(&*own.source.borrow(), Source::Loaded(face) if face.glyph(c) != 0),
+            ),
+            Family::System(number) => {
+                let face = System::get().face(*number);
+                face.is_some_and(|face| face.glyph(c) != 0)
+            }
+        })
+    }
+
         let mut any = None;
         for family in &self.families {
             match family {

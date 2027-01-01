@@ -921,6 +921,20 @@ impl Engine<'_> {
         (point, static_edge(Word::START, axes, room).1)
     }
 
+    /// Returns how far `text-indent` moves the first line of a block, if a
+    /// child that is placed further out would be in that.
+    fn indent_before(&self, id: BoxId, child: BoxId, room: &Room) -> Len {
+        let (indent, hangs, _) = crate::inline::indent_of(self.style(id), Some(room.width));
+        let mut before = self.tree[id]
+            .children
+            .iter()
+            .take_while(|own| **own != child);
+        if hangs || indent == Len::ZERO || before.any(|own| !self.tree[*own].is(flag::OUT)) {
+            return Len::ZERO;
+        }
+        indent
+    }
+
     /// Lays out what is in a block.
     pub fn fill(&self, id: BoxId, room: &Room, flow: &mut Flow, filling: &mut Filling) {
         self.fill_trimmed(id, None, room, flow, filling);
@@ -1294,7 +1308,18 @@ impl Engine<'_> {
             let (left, edge) = if own.is(flag::WAS_INLINE) {
                 let text = self.style(id).word(Property::TEXT_ALIGN);
                 match self.static_word(child, Word::AUTO, axes) {
-                    Word::AUTO => self.static_in_line(text, axes, room, start, flow),
+                    Word::AUTO => {
+                        let (at, edge) = self.static_in_line(text, axes, room, start, flow);
+                        let indent = self.indent_before(id, child, room);
+                        (
+                            if axes.is_reversed {
+                                at - indent
+                            } else {
+                                at + indent
+                            },
+                            edge,
+                        )
+                    }
                     align => static_edge(align, axes, room),
                 }
             } else {

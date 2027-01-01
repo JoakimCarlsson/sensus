@@ -60,6 +60,56 @@ pub struct Shaped {
     pub width: f32,
 }
 
+impl Shaped {
+    /// Returns the glyphs of the letters from byte `start` to byte `end`, as if
+    /// the text started there.
+    pub fn part(&self, start: u32, end: u32) -> Shaped {
+        let mut made = Shaped::default();
+        for piece in &self.pieces {
+            let own = piece.glyphs.iter();
+            let own = own.filter(|glyph| (start..end).contains(&glyph.cluster));
+            let glyphs: Vec<Glyph> = own
+                .map(|glyph| {
+                    let mut glyph = glyph.clone();
+                    glyph.cluster -= start;
+                    glyph
+                })
+                .collect();
+            if glyphs.is_empty() {
+                continue;
+            }
+            let width = glyphs.iter().map(|glyph| glyph.advance).sum();
+            made.width += width;
+            made.pieces.push(Piece {
+                glyphs,
+                width,
+                ..piece.clone()
+            });
+        }
+        made
+    }
+
+    /// Adds space after the last letter of a text that can be seen. `text` is
+    /// what the glyphs are of.
+    pub fn widen_last(&mut self, text: &str, amount: f32) {
+        let mut last: Option<(u32, usize, usize)> = None;
+        for (number, piece) in self.pieces.iter().enumerate() {
+            for (at, glyph) in piece.glyphs.iter().enumerate() {
+                let c = text[glyph.cluster as usize..].chars().next();
+                if !c.is_some_and(font::is_ignorable) {
+                    last = last.max(Some((glyph.cluster, number, at)));
+                }
+            }
+        }
+        if let Some((_, number, at)) = last {
+            let piece = &mut self.pieces[number];
+            piece.glyphs[at].advance += amount;
+            piece.width += amount;
+            self.width += amount;
+        }
+    }
+}
+
 /// A part of a text that is shaped at once.
 struct Part {
     /// Its first byte.
@@ -277,8 +327,8 @@ impl FontSet {
         shaped
     }
 
-    /// Returns how much further the second letter of a pair that runs to the
-    /// right is than its size says, or 0 if they are not two glyphs.
+    /// Returns how much further the second letter of a pair is than its size
+    /// says, or not a number if the font has a single glyph for both.
     pub fn kern(&self, (tail, lead): (char, char)) -> f32 {
         if let Some(known) = self.kerns.borrow().get(&(tail, lead)) {
             return *known;
@@ -287,6 +337,7 @@ impl FontSet {
         let pair = self.shape(&pair, "", Direction::Right, Spacing::default());
         let count: usize = pair.pieces.iter().map(|piece| piece.glyphs.len()).sum();
         let kern = match count {
+            1 => f32::NAN,
             2 => pair.width - self.letter_width(tail) - self.letter_width(lead),
             _ => 0.0,
         };
@@ -400,7 +451,7 @@ impl Part {
             glyph.y *= scale;
             glyph.cluster += self.start as u32;
         }
-        self.space(text, &mut glyphs, spacing, direction);
+        self.space(text, &mut glyphs, spacing);
         Piece {
             used: self.used.clone(),
             size,
@@ -426,23 +477,28 @@ impl Part {
         glyphs
     }
 
-    /// Adds space after letters and words.
-    fn space(&self, text: &str, glyphs: &mut [Glyph], spacing: Spacing, direction: Direction) {
+    /// Adds space at the right of letters with their marks, and of spaces
+    /// between words.
+    fn space(&self, text: &str, glyphs: &mut [Glyph], spacing: Spacing) {
         if spacing.letter == 0.0 && spacing.word == 0.0 {
             return;
         }
-        let is_reversed = direction == Direction::Left;
+        let mut units = Vec::new();
+        if !text.is_ascii() {
+            unicode::segment::graphemes(text, |at| units.push(at as u32));
+        }
+        let unit_of = |glyph: &Glyph| {
+            if text.is_ascii() {
+                return glyph.cluster;
+            }
+            let count = units.partition_point(|start| *start <= glyph.cluster);
+            count.checked_sub(1).map_or(0, |place| units[place])
+        };
         for at in 0..glyphs.len() {
-            let cluster = glyphs[at].cluster;
-            let is_end = if is_reversed {
-                at == 0 || glyphs[at - 1].cluster != cluster
-            } else {
-                glyphs
-                    .get(at + 1)
-                    .is_none_or(|next| next.cluster != cluster)
-            };
-            let c = text[cluster as usize..].chars().next().unwrap_or(' ');
-            if !is_end || font::is_ignorable(c) {
+            let unit = unit_of(&glyphs[at]);
+            let next = glyphs.get(at + 1);
+            let c = text[unit as usize..].chars().next().unwrap_or(' ');
+            if next.is_some_and(|next| unit_of(next) == unit) || font::is_ignorable(c) {
                 continue;
             }
             let mut added = 0.0;
@@ -459,7 +515,7 @@ impl Part {
 
 /// Reports whether letters of the script of a character join, so that no space
 /// may be put between them.
-fn is_joined(c: char) -> bool {
+pub fn is_joined(c: char) -> bool {
     matches!(
         script(c).code(),
         "Arab" | "Syrc" | "Mong" | "Nkoo" | "Phag" | "Mand" | "Mani" | "Rohg" | "Adlm"

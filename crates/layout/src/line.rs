@@ -62,6 +62,8 @@ struct Span {
     /// The level around it, if its direction is apart from that of the text
     /// around it and it starts in the line.
     apart: Option<u8>,
+    /// Whether its text starts at the right.
+    is_reversed: bool,
 }
 
 /// Elements that are put on a line together: those on its base line, or one
@@ -121,6 +123,8 @@ struct Leaf {
 enum Node {
     /// Something without anything in it.
     Leaf(usize),
+    /// Space between letters that is in no element but the one around both.
+    Gap(Len),
     /// A part of an element.
     Span(usize, Vec<Node>),
 }
@@ -154,6 +158,8 @@ struct Placing<'p> {
     axes: Axes,
     /// The size percentages of places are of.
     content: Logical<Option<Len>>,
+    /// The level of the direction of the paragraph.
+    base: u8,
 }
 
 /// A fragment with its place on a line, from its left and top.
@@ -457,6 +463,7 @@ impl Engine<'_> {
             all: 0,
             is_used: false,
             apart: None,
+            is_reversed: self.axes(id).is_reversed,
         });
         placing.spans.len() - 1
     }
@@ -498,6 +505,7 @@ impl Engine<'_> {
                 all: 0,
                 is_used: false,
                 apart: None,
+                is_reversed: axes.is_reversed,
             }],
             groups: vec![Group::new(Word::BASELINE)],
             leaves: Vec::with_capacity(line.items.len()),
@@ -508,20 +516,22 @@ impl Engine<'_> {
             height: Len::ZERO,
             axes,
             content: Logical::new(Some(room.width), room.height),
+            base: 0,
         };
-        self.collect(&mut placing, base);
-        self.find_height(&mut placing);
         let first = line.items.first().map_or(0, |part| part.start);
         let is_reversed = match &line.ellipsis {
             Some(own) => own.is_reversed,
             None => runs_left(paragraph, first, axes),
         };
+        placing.base = is_reversed.into();
+        self.collect(&mut placing, base);
+        self.find_height(&mut placing);
         let mut outs = Vec::new();
         let free = bounds.1 - bounds.0 - line.width;
         let shift = self.align(id, &mut placing, is_reversed, free);
         let start = if is_reversed { shift } else { shift + indent };
         placing.shown = placing.shown_ends();
-        let is_flat = placing.spans.len() == 1 && !placing.has_levels();
+        let is_flat = placing.spans.len() == 1 && line.gaps.is_empty() && !placing.has_levels();
         let mut at = start;
         let mut seen = Vec::with_capacity(placing.leaves.len());
         let has_outs = line
@@ -561,19 +571,30 @@ impl Engine<'_> {
                 seen.extend(parts);
             }
         }
-        let mut before = start;
+        let mut before = if is_reversed {
+            shift + line.hanging + line.width - indent
+        } else {
+            start
+        };
         let mut has_content = false;
         let parts = if has_outs { &line.items[..] } else { &[] };
         for (part, place) in parts.iter().zip(&places) {
             let item = &paragraph.items[part.item];
             if !matches!(item.kind, ItemKind::Out) {
-                if matches!(item.kind, ItemKind::Text(_) | ItemKind::Atom) {
-                    before = if is_reversed {
-                        *place
-                    } else {
-                        *place + part.width
-                    };
-                    has_content |= part.width != Len::ZERO;
+                match item.kind {
+                    ItemKind::Text(_) | ItemKind::Atom => {
+                        before = if is_reversed {
+                            *place
+                        } else {
+                            *place + part.width
+                        };
+                        has_content |= part.width != Len::ZERO;
+                    }
+                    ItemKind::Open | ItemKind::Close | ItemKind::Gap(_) if is_reversed => {
+                        before -= part.width;
+                    }
+                    ItemKind::Open | ItemKind::Close | ItemKind::Gap(_) => before += part.width,
+                    _ => {}
                 }
                 continue;
             }
@@ -601,6 +622,10 @@ impl Engine<'_> {
         fragment.baseline = Some(baseline);
         fragment.last_baseline = Some(baseline);
         self.hold(&mut fragment, seen, &placing);
+        if line.hanging > Len::ZERO && !axes.is_vertical {
+            let content = (shift, shift + line.width + line.hanging);
+            drop_hanging(&mut fragment, content, line.hanging, is_reversed);
+        }
         if counts != [0, 0] {
             self.hide_ellipses(&mut fragment, counts);
         }
@@ -621,6 +646,11 @@ impl Engine<'_> {
         }
         for (at, part) in line.items.iter().enumerate() {
             let item = &paragraph.items[part.item];
+            let level = if part.is_tail {
+                placing.base
+            } else {
+                item.level
+            };
             match &item.kind {
                 ItemKind::Open => {
                     let text = &paragraph.text[item.start as usize..item.end as usize];
@@ -654,7 +684,8 @@ impl Engine<'_> {
                     let span = &mut placing.spans[open];
                     span.is_used = true;
                     span.counts |= part.width != Len::ZERO;
-                    if let Some((up, down)) = other_fonts(run)
+                    let (from, to) = (part.start - item.start, part.end - item.start);
+                    if let Some((up, down)) = other_fonts(run, from, to)
                         && self.style(span.id).word(Property::LINE_HEIGHT) == Word::NORMAL
                     {
                         let (up, down) = balance(up, down, is_central(self.style(span.id)));
@@ -665,7 +696,18 @@ impl Engine<'_> {
                     let leaf = Leaf {
                         span: open,
                         part: Some(at),
-                        level: item.level,
+                        level,
+                        shift: span.shift,
+                        group: span.group,
+                    };
+                    placing.leaves.push(leaf);
+                }
+                ItemKind::Gap(_) => {
+                    let span = &placing.spans[open];
+                    let leaf = Leaf {
+                        span: open,
+                        part: Some(at),
+                        level,
                         shift: span.shift,
                         group: span.group,
                     };
@@ -678,7 +720,7 @@ impl Engine<'_> {
                     let leaf = Leaf {
                         span: open,
                         part: Some(at),
-                        level: item.level,
+                        level,
                         shift: span.shift,
                         group: span.group,
                     };
@@ -697,7 +739,7 @@ impl Engine<'_> {
                     placing.leaves.push(Leaf {
                         span: open,
                         part: Some(at),
-                        level: item.level,
+                        level,
                         shift,
                         group,
                     });
@@ -841,15 +883,7 @@ impl Engine<'_> {
             _ if is_reversed => free,
             _ => Len::ZERO,
         };
-        let is_flipped = placing.line.items.iter().rev().any(|part| {
-            let item = &placing.paragraph.items[part.item];
-            matches!(item.kind, ItemKind::Text(_)) && (item.level % 2 == 1) != is_reversed
-        });
-        if is_reversed == is_flipped {
-            left
-        } else {
-            left - hanging
-        }
+        if is_reversed { left - hanging } else { left }
     }
 
     /// Puts a part of a line at its place and moves on to the right.
@@ -862,14 +896,14 @@ impl Engine<'_> {
         places: &mut [Len],
     ) {
         match node {
+            Node::Gap(gap) => *at += gap,
             Node::Leaf(leaf) => self.place_leaf(leaf, placing, at, seen, places),
             Node::Span(number, nodes) => {
                 let span = &mut placing.spans[number];
                 let is_first = span.parts == span.all;
                 span.parts -= 1;
                 let is_last = span.parts == 0;
-                let is_reversed = self.axes(span.id).is_reversed;
-                let (has_left, has_right) = if is_reversed {
+                let (has_left, has_right) = if span.is_reversed {
                     (is_first && span.has_end, is_last && span.has_start)
                 } else {
                     (is_first && span.has_start, is_last && span.has_end)
@@ -947,6 +981,10 @@ impl Engine<'_> {
             let place = Logical::new(*at + part.margins.left, line - whole + over);
             *at += part.width;
             seen.push((place, fragment.clone()));
+            return;
+        }
+        if let ItemKind::Gap(_) = item.kind {
+            *at += part.width;
             return;
         }
         let span = &placing.spans[leaf.span];
@@ -1129,40 +1167,151 @@ impl Placing<'_> {
         };
         let mut open: Vec<(usize, Vec<Node>)> = vec![(0, Vec::new())];
         let mut chain = Vec::new();
-        for leaf in order {
-            let mut at = self.leaves[leaf].span;
-            if let Some((span, nodes)) = open.last_mut()
-                && *span == at
+        let mut before: Option<(usize, Len, bool)> = None;
+        for (number, leaf) in order.iter().copied().enumerate() {
+            let span = self.leaves[leaf].span;
+            if let Some((place, gap, is_own)) = before
+                && self.is_letter(leaf)
             {
-                nodes.push(Node::Leaf(leaf));
-                continue;
+                let other = self.leaves[order[place]].span;
+                let around = self.span_around(other, span);
+                let is_inside = is_own && !self.has_edge(&order, (place, number), around);
+                let holder = if is_inside { other } else { around };
+                self.put_node(&mut open, &mut chain, holder, Node::Gap(gap));
+                before = None;
             }
-            chain.clear();
-            while at != 0 {
-                chain.push(at);
-                at = self.spans[at].parent;
+            self.put_node(&mut open, &mut chain, span, Node::Leaf(leaf));
+            let part = self.leaves[leaf].part;
+            let gap = part.and_then(|part| self.line.gaps.get(part));
+            if let Some((gap, is_own)) = gap.filter(|(gap, _)| *gap != Len::ZERO) {
+                before = Some((number, *gap, *is_own));
             }
-            chain.reverse();
-            let shared = open[1..]
-                .iter()
-                .zip(&chain)
-                .take_while(|((own, _), wanted)| own == *wanted)
-                .count();
-            while open.len() > shared + 1 {
-                close(&mut open);
-            }
-            for span in &chain[shared..] {
-                open.push((*span, Vec::new()));
-                self.spans[*span].parts += 1;
-                self.spans[*span].all += 1;
-            }
-            let (_, nodes) = open.last_mut().expect("the block is open");
-            nodes.push(Node::Leaf(leaf));
         }
         while open.len() > 1 {
             close(&mut open);
         }
         open.pop().expect("the block is open").1
+    }
+
+    /// Reports whether an element in `around` has a margin, border or padding
+    /// between two places of `order`, the leaves from left to right.
+    fn has_edge(&self, order: &[usize], places: (usize, usize), around: usize) -> bool {
+        let (left, right) = (&order[..places.1], &order[places.0 + 1..]);
+        let mut at = self.leaves[order[places.0]].span;
+        while at != around {
+            let span = &self.spans[at];
+            let ends = if span.is_reversed {
+                span.has_start
+            } else {
+                span.has_end
+            };
+            let size = span.margin.right + span.border.right + span.padding.right;
+            if ends && size != Len::ZERO && !self.is_any_in(right, at) {
+                return true;
+            }
+            at = span.parent;
+        }
+        let mut at = self.leaves[order[places.1]].span;
+        while at != around {
+            let span = &self.spans[at];
+            let starts = if span.is_reversed {
+                span.has_end
+            } else {
+                span.has_start
+            };
+            let size = span.margin.left + span.border.left + span.padding.left;
+            if starts && size != Len::ZERO && !self.is_any_in(left, at) {
+                return true;
+            }
+            at = span.parent;
+        }
+        false
+    }
+
+    /// Reports whether one of some leaves is in an element.
+    fn is_any_in(&self, leaves: &[usize], span: usize) -> bool {
+        leaves
+            .iter()
+            .any(|leaf| self.span_around(span, self.leaves[*leaf].span) == span)
+    }
+
+    /// Reports whether a leaf is letters or a box.
+    fn is_letter(&self, leaf: usize) -> bool {
+        self.leaves[leaf].part.is_some_and(|part| {
+            let part = &self.line.items[part];
+            let is_text = matches!(self.paragraph.items[part.item].kind, ItemKind::Text(_));
+            part.fragment.is_some() || is_text && part.end > part.start
+        })
+    }
+
+    /// Returns the innermost element around two others, or one of those if it is
+    /// around the other.
+    fn span_around(&self, one: usize, other: usize) -> usize {
+        let mut around = one;
+        loop {
+            let mut at = other;
+            while at != around && at != 0 {
+                at = self.spans[at].parent;
+            }
+            if at == around {
+                return around;
+            }
+            around = self.spans[around].parent;
+        }
+    }
+
+    /// Adds something in an element after all that is in `open`, the elements
+    /// around what was added last. `chain` is room to work in.
+    fn put_node(
+        &mut self,
+        open: &mut Vec<(usize, Vec<Node>)>,
+        chain: &mut Vec<usize>,
+        span: usize,
+        node: Node,
+    ) {
+        if let Some((last, nodes)) = open.last_mut()
+            && *last == span
+        {
+            nodes.push(node);
+            return;
+        }
+        chain.clear();
+        let mut at = span;
+        while at != 0 {
+            chain.push(at);
+            at = self.spans[at].parent;
+        }
+        chain.reverse();
+        let shared = open[1..]
+            .iter()
+            .zip(&*chain)
+            .take_while(|((own, _), wanted)| own == *wanted)
+            .count();
+        while open.len() > shared + 1 {
+            close(open);
+        }
+        for span in &chain[shared..] {
+            open.push((*span, Vec::new()));
+            self.spans[*span].parts += 1;
+            self.spans[*span].all += 1;
+        }
+        let (_, nodes) = open.last_mut().expect("the block is open");
+        nodes.push(node);
+    }
+}
+
+/// Leaves spaces that stick out of a line out of what can be scrolled to, if
+/// nothing else goes as far. `content` is where the line starts and ends with
+/// them.
+fn drop_hanging(fragment: &mut Fragment, content: (Len, Len), hanging: Len, is_reversed: bool) {
+    let (left, right) = (fragment.spill.at.x, fragment.spill.right());
+    if is_reversed && left == content.0 {
+        let moved = hanging.min(-left).or_zero();
+        fragment.spill.at.x += moved;
+        fragment.spill.size.width -= moved;
+    } else if !is_reversed && right == content.1 {
+        let rest = (right - fragment.size.width).or_zero();
+        fragment.spill.size.width -= hanging.min(rest);
     }
 }
 
@@ -1171,12 +1320,10 @@ pub fn runs_left(paragraph: &Paragraph, at: u32, axes: Axes) -> bool {
     if !paragraph.is_plain {
         return axes.is_reversed;
     }
-    let start = paragraph.text[..at as usize]
-        .rfind('\n')
-        .map_or(0, |at| at + 1);
-    let text = &paragraph.text[start..];
-    let text = text.split('\n').next().unwrap_or("");
-    bidi::first_direction(text).unwrap_or(0) == 1
+    let found = paragraph.bases.partition_point(|(start, _)| *start <= at);
+    found
+        .checked_sub(1)
+        .map_or(axes.is_reversed, |place| paragraph.bases[place].1)
 }
 
 /// Puts the innermost open element into the one around it.

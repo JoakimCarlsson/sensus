@@ -31,6 +31,10 @@ pub enum WordBreak {
     BreakAll,
     /// Not even between ideographs.
     KeepAll,
+    /// Between ideographs, but not within words of Hangul.
+    KeepHangul,
+    /// Only where the page says so in scripts without spaces between words.
+    Manual,
 }
 
 /// What the page asks for.
@@ -42,6 +46,10 @@ pub struct LineRules {
     pub word_break: WordBreak,
     /// Whether the text is Chinese or Japanese.
     pub is_cjk: bool,
+    /// Whether to do as browsers do where annex 14 alone is of little use:
+    /// lines end at fewer places between characters of ASCII, such as not after
+    /// a slash, and at more between letters of scripts without spaces.
+    pub is_practical: bool,
 }
 
 /// A character as the rules see it.
@@ -55,6 +63,11 @@ struct Item {
     end: u32,
     /// Whether the last character that belongs to it is a zero width joiner.
     is_joined: bool,
+    /// Whether it is a letter of a script without spaces between words, such as
+    /// Thai or Khmer.
+    is_unspaced: bool,
+    /// What marks on such a letter say about breaks beside it.
+    bond: Bond,
 }
 
 /// Settles classes that depend on what the page asks for.
@@ -65,9 +78,10 @@ fn settle(c: char, rules: LineRules) -> LineClass {
         return if is_parted { ID } else { class };
     }
     let class = match line_class(c) {
+        CM if c == '\u{34f}' && rules.is_practical => GL,
         AI | SG | XX => AL,
         SA if category(c).is_mark() => CM,
-        SA => AL,
+        SA if rules.word_break == WordBreak::BreakAll => ID,
         CJ if rules.strictness == Strictness::Strict => NS,
         CJ => ID,
         class => class,
@@ -92,7 +106,17 @@ fn settle(c: char, rules: LineRules) -> LineClass {
         let is_unit = matches!(class, PO | PR) && is_east_asian(c)
             || matches!(
                 c,
-                '\u{b0}' | '\u{2030}' | '\u{2032}' | '\u{2033}' | '\u{20ac}' | '\u{2116}'
+                '\u{a4}'
+                    | '\u{b0}'
+                    | '\u{b1}'
+                    | '\u{2030}'
+                    | '\u{2032}'
+                    | '\u{2033}'
+                    | '\u{2035}'
+                    | '\u{20ac}'
+                    | '\u{2103}'
+                    | '\u{2109}'
+                    | '\u{2116}'
             );
         if is_iteration || class == IN || is_hyphen || rules.is_cjk && (is_wide || is_unit) {
             return ID;
@@ -115,11 +139,83 @@ fn is_end(class: LineClass) -> bool {
     matches!(class, BK | CR | LF | NL)
 }
 
+/// What a mark says about breaks beside the letter of a script without spaces
+/// between words that it is on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Bond {
+    /// Nothing.
+    Free,
+    /// The letter has no vowel, so it belongs to the syllable before it.
+    Before,
+    /// The next letter is stacked under it.
+    After,
+}
+
+/// Returns what a mark of Thai, Lao, Khmer, Burmese or a script like those says
+/// about breaks beside its letter.
+fn bond_of(mark: char) -> Bond {
+    match mark {
+        '\u{e4c}' | '\u{ecc}' | '\u{103a}' | '\u{17cd}' | '\u{1a7a}' => Bond::Before,
+        '\u{17d2}' | '\u{1039}' | '\u{1a60}' => Bond::After,
+        _ => Bond::Free,
+    }
+}
+
+/// Reports whether a line can end between two letters of scripts without spaces
+/// between words. Words are not known, but vowels that are written before or
+/// after their consonant stay with it.
+fn can_part(one: Item, next: Item) -> bool {
+    let leads = matches!(one.c, '\u{e40}'..='\u{e44}' | '\u{ec0}'..='\u{ec4}');
+    let follows = matches!(
+        next.c,
+        '\u{e2f}'
+            | '\u{e30}'
+            | '\u{e32}'
+            | '\u{e33}'
+            | '\u{e45}'
+            | '\u{e46}'
+            | '\u{eaf}'
+            | '\u{eb0}'
+            | '\u{eb2}'
+            | '\u{eb3}'
+            | '\u{ebd}'
+            | '\u{ec6}'
+    );
+    !leads && !follows && one.bond != Bond::After && next.bond != Bond::Before
+}
+
+/// Reports whether browsers end a line between two visible characters of ASCII,
+/// of which `before` is before the first one: after hyphens and question marks,
+/// and before opening brackets that do not follow letters.
+fn breaks_in_ascii(before: Option<char>, one: char, next: char) -> bool {
+    let is_closing = matches!(
+        next,
+        '!' | ')' | ',' | '.' | '/' | ':' | ';' | '?' | ']' | '}'
+    );
+    match one {
+        '-' if next.is_ascii_digit() => before.is_some_and(|c| c.is_ascii_alphanumeric()),
+        '-' => !is_closing && next != '$',
+        '?' => !is_closing && !matches!(next, '"' | '\''),
+        '$' | '\'' | '(' | '/' | '<' | '@' | '[' | '^' | '_' | '`' | '{' => false,
+        _ => !one.is_ascii_alphanumeric() && matches!(next, '(' | '<' | '[' | '{'),
+    }
+}
+
 /// Splits text into characters with the marks that belong to them.
 fn items(text: &str, rules: LineRules) -> Vec<Item> {
     let mut items: Vec<Item> = Vec::with_capacity(text.len());
+    let is_loose = rules.strictness == Strictness::Loose;
     for (start, c) in text.char_indices() {
-        let class = settle(c, rules);
+        let mut class = settle(c, rules);
+        let is_unspaced = class == SA && rules.is_practical;
+        if class == SA {
+            class = AL;
+        } else if is_loose
+            && matches!(c, '\u{2010}' | '\u{2013}')
+            && items.last().is_some_and(|last| last.class == ID)
+        {
+            class = ID;
+        }
         let end = (start + c.len_utf8()) as u32;
         if matches!(class, CM | ZWJ) {
             if let Some(last) = items.last_mut()
@@ -128,6 +224,10 @@ fn items(text: &str, rules: LineRules) -> Vec<Item> {
             {
                 last.end = end;
                 last.is_joined = class == ZWJ;
+                let bond = bond_of(c);
+                if bond != Bond::Free {
+                    last.bond = bond;
+                }
                 continue;
             }
         }
@@ -137,6 +237,8 @@ fn items(text: &str, rules: LineRules) -> Vec<Item> {
             c,
             end,
             is_joined: class == ZWJ,
+            is_unspaced,
+            bond: Bond::Free,
         });
     }
     if rules.is_cjk {
@@ -326,6 +428,24 @@ fn is_number(items: &[Item], at: usize) -> bool {
     }
 }
 
+/// Reports whether a line can end between two characters that are not both of
+/// words.
+fn can_end(text: &str, items: &[Item], at: usize, rules: LineRules) -> bool {
+    let (one, next) = (items[at - 1], items[at]);
+    let is_plain = rules.is_practical
+        && one.c.is_ascii_graphic()
+        && next.c.is_ascii_graphic()
+        && one.c != '|'
+        && one.class != ID
+        && next.class != ID
+        && text.as_bytes().get(one.end as usize - 1) == Some(&(one.c as u8));
+    if !is_plain {
+        return can_break(items, at);
+    }
+    let before = at.checked_sub(2).map(|at| items[at].c);
+    breaks_in_ascii(before, one.c, next.c)
+}
+
 /// Calls `found` with the offset of every place where a line can be broken and
 /// whether it must be. The end of the text is not one of them.
 pub fn line_breaks(text: &str, rules: LineRules, mut found: impl FnMut(usize, bool)) {
@@ -351,15 +471,37 @@ pub fn line_breaks(text: &str, rules: LineRules, mut found: impl FnMut(usize, bo
             found(one.end as usize, true);
             continue;
         }
-        let is_solid = next.class == SP || is_word(one.class) && is_word(next.class);
-        if is_solid || one.class == CR || !can_break(&items, at) {
+        let is_bound = matches!(next.class, SP | ZW | WJ | GL) || is_end(next.class);
+        if one.class == SP && rules.is_practical && !is_bound {
+            found(one.end as usize, false);
             continue;
         }
+        if one.is_unspaced && next.is_unspaced && !one.is_joined {
+            if rules.word_break == WordBreak::Normal && can_part(one, next) {
+                found(one.end as usize, false);
+            }
+            continue;
+        }
+        let is_solid = next.class == SP || is_word(one.class) && is_word(next.class);
+        if is_solid || one.class == CR || !can_end(text, &items, at, rules) {
+            continue;
+        }
+        let is_hangul = |item: Item| matches!(item.class, H2 | H3 | JL | JV | JT);
         let is_letter = |item: Item| {
             matches!(item.class, ID | AL | HL | NU | H2 | H3 | JL | JV | JT | CJ)
                 || item.class == NS && item.c != '\u{3000}'
         };
-        if rules.word_break == WordBreak::KeepAll && is_letter(one) && is_letter(next) {
+        let is_kept = match rules.word_break {
+            WordBreak::KeepAll => {
+                let opens = next.class == OP;
+                let closes =
+                    matches!(one.class, CL | CP) && category(one.c) == Category::ClosePunctuation;
+                (is_letter(one) || closes) && (is_letter(next) || opens) && !(closes && opens)
+            }
+            WordBreak::KeepHangul => is_hangul(one) && is_hangul(next),
+            _ => false,
+        };
+        if is_kept {
             continue;
         }
         found(one.end as usize, false);

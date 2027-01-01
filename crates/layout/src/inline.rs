@@ -10,7 +10,7 @@ use crate::fragment::{Edge, Fragment};
 use crate::geometry::{Axes, Edges, Len, Logical};
 use crate::line::runs_left;
 use crate::runs::Wanted;
-use crate::shaping::{Direction, Shaped, Spacing};
+use crate::shaping::{Direction, Shaped, Spacing, is_joined};
 use crate::tree::{BoxId, Kind, Source, flag};
 use css::style::Style;
 use css::value::Value;
@@ -27,10 +27,13 @@ pub struct Run {
     /// The first bytes of clusters with the width before them, in the order of
     /// the text.
     stops: Vec<(u32, f32)>,
-    /// How far letters of all fonts go up and down, if there are several.
-    others: Option<(Len, Len)>,
+    /// How far letters go up and down that are of other fonts than the first,
+    /// with the bytes where they start and end, in the order of the text.
+    others: Vec<(u32, u32, Len, Len)>,
     /// Whether no letter moves the next one back.
     is_growing: bool,
+    /// The space after the last letter, if that is not the one after the others.
+    tail: Option<Len>,
 }
 
 impl Run {
@@ -38,7 +41,7 @@ impl Run {
     pub(crate) fn new(shaped: Shaped, first: &Rc<Used>) -> Run {
         let count = shaped.pieces.iter().map(|piece| piece.glyphs.len()).sum();
         let mut widths: Vec<(u32, f32)> = Vec::with_capacity(count);
-        let mut others: Option<(Len, Len)> = None;
+        let mut others = Vec::new();
         let mut is_sorted = true;
         for piece in &shaped.pieces {
             for glyph in &piece.glyphs {
@@ -51,16 +54,19 @@ impl Run {
                 }
                 widths.push((glyph.cluster, glyph.advance));
             }
-            if !Rc::ptr_eq(&piece.used, first) {
-                let own = (
-                    Len::px(piece.used.ascent.into()),
-                    Len::px(piece.used.descent.into()),
-                );
-                others = Some(others.map_or(own, |known| (known.0.max(own.0), known.1.max(own.1))));
+            if !Rc::ptr_eq(&piece.used, first) && !piece.glyphs.is_empty() {
+                let places = piece.glyphs.iter().map(|glyph| glyph.cluster);
+                let (from, to) = places.fold((u32::MAX, 0), |(from, to), at| {
+                    (from.min(at), to.max(at + 1))
+                });
+                let up = Len::px(piece.used.ascent.into());
+                let down = Len::px(piece.used.descent.into());
+                others.push((from, to, up, down));
             }
         }
         if !is_sorted {
             widths.sort_by_key(|(cluster, _)| *cluster);
+            others.sort_unstable_by_key(|(from, ..)| *from);
         }
         let mut before = 0.0;
         let mut is_growing = true;
@@ -75,6 +81,7 @@ impl Run {
             stops: widths,
             others,
             is_growing,
+            tail: None,
         }
     }
 
@@ -120,6 +127,8 @@ impl Run {
 pub enum ItemKind {
     /// Letters.
     Text(Rc<Run>),
+    /// The space between letters of different elements, where it is in neither.
+    Gap(Len),
     /// A tab.
     Tab,
     /// The end of a line.
@@ -181,15 +190,36 @@ pub struct Paragraph {
     pub has_bidi: bool,
     /// Whether each paragraph finds its direction by itself.
     pub is_plain: bool,
+    /// Where each of those starts and whether it runs to the left.
+    pub bases: Vec<(u32, bool)>,
     /// Whether it has the styles of a first line.
     pub is_first: bool,
     /// Whether all of the text is known to be ASCII.
     is_ascii: bool,
     /// Whether there are places where words may be parted with a hyphen.
     has_hyphens: bool,
+    /// The ends of things that do not wrap in a box that does, where a line
+    /// may end if nothing else helps, with whether that counts for the least
+    /// width.
+    seams: Vec<(u32, bool)>,
+    /// Where a line may end because a space that wraps was collapsed into one
+    /// before it that does not.
+    openings: Vec<u32>,
+    /// Whether there may be space after letters.
+    has_spacing: bool,
 }
 
 impl Paragraph {
+    /// Returns whether the line may end before a byte if nothing else helps, and
+    /// if so, whether that counts for the least width.
+    fn seam(&self, at: u32) -> Option<bool> {
+        if self.seams.is_empty() {
+            return None;
+        }
+        let found = self.seams.binary_search_by_key(&at, |(end, _)| *end);
+        found.ok().map(|place| self.seams[place].1)
+    }
+
     /// Returns the last place in an item, after byte `start`, where a line can
     /// end and up to which everything fits, if that is easy to tell. `fits`
     /// says whether a width from the start of the item does, and says yes for
@@ -225,9 +255,11 @@ struct Spaces {
 
 /// Reports whether a character keeps a line from ending between it and a box
 /// that is laid out as a whole. The no-break space does not.
+/// A combining grapheme joiner is one too, as it was for Unicode until it
+/// became a mark.
 fn is_glue(c: char) -> bool {
     use unicode::LineClass::{GL, WJ, ZWJ};
-    c != '\u{a0}' && matches!(unicode::line_class(c), GL | WJ | ZWJ)
+    c == '\u{34f}' || c != '\u{a0}' && matches!(unicode::line_class(c), GL | WJ | ZWJ)
 }
 
 /// Sets a text upright across a line that runs down, as one letter as high as
@@ -681,6 +713,53 @@ fn title(c: char) -> impl Iterator<Item = char> {
     first.into_iter().chain(rest)
 }
 
+/// What a character is to an end of a line beside it, which goes in text that is
+/// written without spaces between words.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    /// A letter as wide as an ideograph or used with them, but not Hangul.
+    Wide,
+    /// Punctuation or a symbol like that.
+    WideMark,
+    /// Punctuation that is used with ideographs and with other letters.
+    Mark,
+    /// Anything else.
+    Other,
+}
+
+impl Side {
+    /// Returns what a character is.
+    fn of(c: char) -> Side {
+        if c.is_ascii() {
+            return Side::Other;
+        }
+        let category = unicode::category(c);
+        let is_mark = category != unicode::Category::CurrencySymbol
+            && category.short_name().starts_with(['P', 'S']);
+        if c < '\u{2e80}' {
+            let is_shared = is_mark && !matches!(c, '\u{ab}' | '\u{bb}' | '\u{2010}'..='\u{2012}');
+            return if is_shared { Side::Mark } else { Side::Other };
+        }
+        if !unicode::is_east_asian(c) || unicode::script(c).code() == "Hang" {
+            Side::Other
+        } else if c == '\u{3000}' || is_mark && c <= '\u{ffff}' {
+            Side::WideMark
+        } else {
+            Side::Wide
+        }
+    }
+}
+
+/// Reports whether a character only says something of the direction of text, so
+/// that spaces at both of its sides are next to each other.
+fn is_direction_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+            ..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 /// Collects the text and items of a block.
 struct Collector<'e, 'a> {
     /// The engine.
@@ -691,6 +770,8 @@ struct Collector<'e, 'a> {
     after_space: bool,
     /// The last letter of the word that is open.
     last_letter: Option<char>,
+    /// Whether that last space is in text that does not wrap.
+    is_space_bound: bool,
     /// Whether some element changes the direction of text.
     has_marks: bool,
     /// The language of texts in the element that was asked about last.
@@ -873,11 +954,11 @@ impl Collector<'_, '_> {
             };
             let from = self.made.text.len();
             match c {
-                '\n' | ' ' | '\t' | '\r' | '\x0c' if spaces.collapses => {
+                '\n' | ' ' | '\t' | '\r' if spaces.collapses => {
                     let mut end = at + 1;
                     let mut has_break = matches!(c, '\n');
                     while let Some(byte) = bytes.get(end)
-                        && matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
+                        && matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
                     {
                         has_break |= *byte == b'\n';
                         end += 1;
@@ -893,21 +974,24 @@ impl Collector<'_, '_> {
                         continue;
                     }
                     if self.after_space {
+                        if self.is_space_bound && spaces.wraps {
+                            self.made.openings.push(from as u32);
+                        }
                         continue;
                     }
-                    if has_break && self.joins_lines(&text[end..]) {
+                    if has_break && self.joins_lines(&text[end..], node) {
                         continue;
                     }
                     let is_wide = transform.is_some_and(|transform| transform.is_wide);
                     self.made.text.push(if is_wide { '\u{3000}' } else { ' ' });
                     self.origin(node, from, first + at);
                     self.after_space = true;
+                    self.is_space_bound = !spaces.wraps;
                     self.last_letter = None;
                 }
                 '\n' if spaces.keeps_breaks => {
                     start = self.newline(id, start, node, first + at);
                 }
-                '\r' if spaces.keeps_breaks => {}
                 '\t' if !spaces.collapses && spaces.keeps_breaks => {
                     if from > start {
                         self.text_item(id, start);
@@ -919,7 +1003,7 @@ impl Collector<'_, '_> {
                     self.after_space = false;
                     self.last_letter = None;
                 }
-                '\n' | '\t' | '\r' | '\x0c' => {
+                '\n' | '\t' | '\r' => {
                     self.made.text.push(' ');
                     self.origin(node, from, first + at);
                     self.after_space = false;
@@ -967,7 +1051,7 @@ impl Collector<'_, '_> {
         collapses: bool,
     ) -> usize {
         let bytes = &text.as_bytes()[from..];
-        let is_blank = |byte: u8| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c);
+        let is_blank = |byte: u8| matches!(byte, b' ' | b'\t' | b'\n' | b'\r');
         let mut count = 0;
         while let Some(byte) = bytes.get(count) {
             if *byte > b' ' {
@@ -994,8 +1078,12 @@ impl Collector<'_, '_> {
         let start = self.made.text.len();
         self.made.text.push_str(copied);
         self.origin(node, start, first + from);
-        self.after_space = false;
-        self.last_letter = copied.chars().next_back().filter(|c| *c != ' ');
+        let last = copied.chars().next_back();
+        self.after_space = last.is_some_and(is_direction_mark) && {
+            let rest = copied.trim_end_matches(is_direction_mark);
+            collapses && (rest.ends_with(' ') || rest.is_empty() && self.after_space)
+        };
+        self.last_letter = last.filter(|c| *c != ' ');
         count
     }
 
@@ -1014,19 +1102,28 @@ impl Collector<'_, '_> {
     }
 
     /// Reports whether the end of a line between two texts is no space, as in
-    /// languages without spaces between words.
-    fn joins_lines(&self, after: &str) -> bool {
-        let before = self.made.text.chars().next_back();
-        let (Some(before), Some(after)) = (before, after.chars().next()) else {
+    /// languages without spaces between words. `node` is where the text is from.
+    fn joins_lines(&mut self, after: &str, node: Option<NodeRef>) -> bool {
+        let is_seen = |c: &char| *c == '\u{200b}' || !font::is_ignorable(*c);
+        let before = self.made.text.chars().rev().find(is_seen);
+        let (Some(before), Some(after)) = (before, after.chars().find(is_seen)) else {
             return false;
         };
+        if before.is_ascii() && after.is_ascii() {
+            return false;
+        }
         if before == '\u{200b}' || after == '\u{200b}' {
             return true;
         }
-        let is_wide = |c: char| {
-            c >= '\u{2e80}' && unicode::is_east_asian(c) && unicode::script(c).code() != "Hang"
-        };
-        is_wide(before) && is_wide(after)
+        let sides = [Side::of(before), Side::of(after)];
+        let has = |wanted: Side| sides.contains(&wanted);
+        if sides
+            .iter()
+            .all(|side| matches!(side, Side::Wide | Side::WideMark))
+        {
+            return true;
+        }
+        (has(Side::WideMark) || has(Side::Wide) && has(Side::Mark)) && is_cjk(&self.language(node))
     }
 
     /// Adds an item for letters, which are turned into glyphs later.
@@ -1068,15 +1165,28 @@ fn rules_of(style: &Style, is_cjk: bool) -> LineRules {
         word_break: match word_break {
             Word::BREAK_ALL => WordBreak::BreakAll,
             Word::KEEP_ALL => WordBreak::KeepAll,
+            Word::MANUAL => WordBreak::Manual,
             _ => WordBreak::Normal,
         },
         is_cjk,
+        is_practical: true,
     }
 }
 
-/// Reports whether a language is Chinese, Japanese or Korean.
+/// Reports whether a language is written as Chinese or Japanese is. A script
+/// that is named counts more than the language.
 fn is_cjk(language: &str) -> bool {
-    matches!(language.split('-').next(), Some("zh" | "ja" | "ko"))
+    const SCRIPTS: [&str; 8] = [
+        "Jpan", "Hrkt", "Hira", "Kana", "Hani", "Hans", "Hant", "Bopo",
+    ];
+    let mut parts = language.split('-');
+    let first = parts.next().unwrap_or_default();
+    let is_script = |part: &&str| part.len() == 4 && part.bytes().all(|c| c.is_ascii_alphabetic());
+    let is_among = |names: &[&str], own: &str| names.iter().any(|it| it.eq_ignore_ascii_case(own));
+    match parts.find(is_script) {
+        Some(script) => is_among(&SCRIPTS, script),
+        None => is_among(&["zh", "ja", "yue"], first),
+    }
 }
 
 /// How words may be broken that do not fit into a line.
@@ -1130,6 +1240,9 @@ pub struct LineItem {
     pub margins: Edges,
     /// Whether a mark for a word that goes on follows.
     pub has_hyphen: bool,
+    /// Whether it is spaces at the end of the line, which go with the direction
+    /// of the paragraph rather than with their own.
+    pub is_tail: bool,
 }
 
 /// A line that was found.
@@ -1153,6 +1266,10 @@ pub struct Line {
     pub ellipsis: Option<Ellipsis>,
     /// Whether only the ellipsis is left of what was in it.
     pub is_bare: bool,
+    /// The space between letters after each part and before what is seen at the
+    /// right of it, which is not in the width of the part, and whether it is as
+    /// wide as that in the part. It is empty if there is none.
+    pub gaps: Vec<(Len, bool)>,
 }
 
 impl Line {
@@ -1171,12 +1288,16 @@ impl Line {
             self.width = indent;
             self.hanging = Len::ZERO;
             self.is_bare = true;
+            self.gaps.clear();
         }
         self.is_empty = false;
         self.width += ellipsis.width;
         self.ellipsis = Some(ellipsis);
     }
 }
+
+/// The most lines that are made about equally long.
+const MOST_BALANCED: usize = 6;
 
 /// What a line was like where it could have ended.
 struct Candidate {
@@ -1194,14 +1315,52 @@ struct Candidate {
 pub struct Limits<'f> {
     /// How wide it may be.
     pub width: Len,
+    /// How far its start is from the start of the block, which tabs count from.
+    pub start: Len,
     /// The content box of the block.
     pub room: Room,
     /// Places a box that floats, if there is room next to a line of some width.
-    /// Returns how wide the line may be then.
-    pub float: &'f mut dyn FnMut(BoxId, Len, bool) -> Option<Len>,
+    /// Returns how wide the line may be then and where it starts.
+    pub float: &'f mut dyn FnMut(BoxId, Len, bool) -> Option<(Len, Len)>,
     /// Whether an ellipsis follows, so that what does not fit goes, even if a
     /// line cannot end there.
     pub is_cut: bool,
+}
+
+/// Lines that are to be about equally long.
+struct Balance<'p> {
+    /// The text.
+    paragraph: &'p Paragraph,
+    /// The text with the styles of the first line, if that is among them and
+    /// has some.
+    styled: Option<&'p Paragraph>,
+    /// Where the first of the lines starts.
+    from: &'p Cursor,
+    /// How the lines run.
+    axes: Axes,
+    /// The content box of the block.
+    room: &'p Room,
+    /// How far the first line of the block is moved.
+    indent: Len,
+    /// How many lines count, if not all do. The last of them ends with an
+    /// ellipsis.
+    most: Option<usize>,
+    /// How wide the ellipsis is.
+    ellipsis: Len,
+    /// Where the first of the lines is.
+    top: Len,
+    /// How high a line is taken to be.
+    height: Len,
+}
+
+/// What lines are like that were made narrower.
+struct Balanced {
+    /// How many there are.
+    lines: usize,
+    /// Whether something sticks out or a word is broken.
+    is_over: bool,
+    /// Where the last one ends: the item and the byte.
+    end: (usize, u32),
 }
 
 impl Engine<'_> {
@@ -1214,12 +1373,14 @@ impl Engine<'_> {
             after_space: true,
             last_letter: None,
             has_marks: false,
+            is_space_bound: false,
             language: (None, "".into()),
             empty: Rc::new(Run {
                 shaped: Shaped::default(),
                 stops: Vec::new(),
-                others: None,
+                others: Vec::new(),
                 is_growing: true,
+                tail: None,
             }),
         };
         let bidi_mode = style.word(Property::UNICODE_BIDI);
@@ -1334,10 +1495,9 @@ impl Engine<'_> {
             made.items[at].kind = ItemKind::Text(run);
         }
         if has_spacing {
-            for at in 0..made.items.len() {
-                if matches!(made.items[at].kind, ItemKind::Text(_)) {
-                    self.space_between(&mut made, at);
-                }
+            made.has_spacing = true;
+            if !made.has_bidi {
+                self.space_items(&mut made);
             }
         }
         self.kern_across(&mut made);
@@ -1354,20 +1514,10 @@ impl Engine<'_> {
         if is_plain(own.as_bytes().first()) && is_plain(own.as_bytes().last()) {
             return (false, false);
         }
+        let is_reversed = made.items[at].level % 2 == 1;
         let breaks = |item: &Item| match item.kind {
             ItemKind::Text(_) => false,
-            ItemKind::Open | ItemKind::Close => {
-                let style = self.style(item.id);
-                let isolates = matches!(
-                    style.word(Property::UNICODE_BIDI),
-                    Word::ISOLATE | Word::ISOLATE_OVERRIDE | Word::PLAINTEXT
-                );
-                let edges = self.inline_edges(item.id, self.axes(item.id), None);
-                let is_left =
-                    matches!(item.kind, ItemKind::Open) != (made.items[at].level % 2 == 1);
-                let side = if is_left { edges.left } else { edges.right };
-                isolates || side != Len::ZERO
-            }
+            ItemKind::Open | ItemKind::Close => self.stands_apart(item, is_reversed),
             _ => true,
         };
         let is_solid = |c: &char| joining_type(*c) != JoiningType::Transparent || *c >= '\u{2000}';
@@ -1404,6 +1554,28 @@ impl Engine<'_> {
         )
     }
 
+    /// Reports whether the start or end of an element keeps the letters beside
+    /// it from being shaped as one text, which runs to the left if
+    /// `is_reversed`.
+    fn stands_apart(&self, item: &Item, is_reversed: bool) -> bool {
+        let style = self.style(item.id);
+        let isolates = matches!(
+            style.word(Property::UNICODE_BIDI),
+            Word::ISOLATE | Word::ISOLATE_OVERRIDE | Word::PLAINTEXT
+        );
+        let edges = self.inline_edges(item.id, self.axes(item.id), None);
+        let is_left = matches!(item.kind, ItemKind::Open) != is_reversed;
+        let side = if is_left { edges.left } else { edges.right };
+        isolates || side != Len::ZERO || self.is_shifted(item)
+    }
+
+    /// Reports whether the element an item starts or ends moves its letters up or
+    /// down.
+    fn is_shifted(&self, item: &Item) -> bool {
+        let align = self.style(item.id).get(Property::VERTICAL_ALIGN);
+        !align.is(Word::BASELINE)
+    }
+
     /// Moves letters of neighbouring texts as close as the font wants them.
     /// Texts of different elements are shaped one by one, so the kerning
     /// between the last letter of one and the first of the next is added here,
@@ -1411,28 +1583,85 @@ impl Engine<'_> {
     /// between them.
     fn kern_across(&self, made: &mut Paragraph) {
         let mut before: Option<usize> = None;
+        let mut joined: Option<(usize, usize)> = None;
         for at in 0..made.items.len() {
-            let item = &made.items[at];
-            match item.kind {
+            match made.items[at].kind {
                 ItemKind::Text(_) => {
-                    if let Some(first) = before.replace(at) {
-                        self.trim_pair(made, first, at);
-                        self.kern_pair(made, first, at);
+                    let Some(first) = before.replace(at) else {
+                        continue;
+                    };
+                    self.trim_pair(made, first, at);
+                    let kern = self.kern_between(made, first, at);
+                    if kern.is_nan() {
+                        joined = Some((joined.map_or(first, |all| all.0), at));
+                        continue;
+                    }
+                    if let Some(all) = joined.take() {
+                        self.join_texts(made, all);
+                    }
+                    if kern != 0.0 {
+                        self.kern_pair(made, first, kern);
                     }
                 }
-                ItemKind::Open | ItemKind::Close => {}
-                _ => before = None,
+                ItemKind::Open | ItemKind::Close | ItemKind::Gap(_) => {}
+                _ => {
+                    before = None;
+                    if let Some(all) = joined.take() {
+                        self.join_texts(made, all);
+                    }
+                }
+            }
+        }
+        if let Some(all) = joined {
+            self.join_texts(made, all);
+        }
+    }
+
+    /// Shapes the texts of a range of items as one, because the font has single
+    /// glyphs for letters of more than one of them. Such a glyph belongs to the
+    /// item its first letter is in.
+    fn join_texts(&self, made: &mut Paragraph, (first, last): (usize, usize)) {
+        let one = &made.items[first];
+        let style = self.style(one.id);
+        let set = self.book.set(style);
+        let text = &made.text[one.start as usize..made.items[last].end as usize];
+        let language = self.language_of(one.id);
+        let direction = direction_of(style, self.axes(one.id), one.level);
+        let spacing = spacing_of(style, &set);
+        let joins = (
+            self.joins_across(made, first).0,
+            self.joins_across(made, last).1,
+        );
+        let whole = shape_joined(text, joins, |text| {
+            set.shape(text, &language, direction, spacing)
+        });
+        let start = one.start;
+        for item in &mut made.items[first..=last] {
+            if let ItemKind::Text(run) = &mut item.kind {
+                let own = whole.part(item.start - start, item.end - start);
+                *run = Rc::new(Run::new(own, &set.first()));
             }
         }
     }
 
-    /// Reports whether the element an item starts or ends has margins, borders or
-    /// padding along lines.
+    /// Reports whether the element an item starts or ends has a margin, border or
+    /// padding along lines there.
     fn has_edges(&self, item: &Item) -> bool {
         let style = self.style(item.id);
-        let sides = [Property::MARGIN_LEFT, Property::MARGIN_RIGHT];
-        sides.iter().any(|side| style.px(*side) != 0.0)
-            || self.frame(item.id, None).inline() != Len::ZERO
+        let frame = self.frame(item.id, None);
+        let is_open = matches!(item.kind, ItemKind::Open);
+        let (margin, size) = if is_open != self.axes(item.id).is_reversed {
+            (
+                Property::MARGIN_LEFT,
+                frame.border.left + frame.padding.left,
+            )
+        } else {
+            (
+                Property::MARGIN_RIGHT,
+                frame.border.right + frame.padding.right,
+            )
+        };
+        size != Len::ZERO || style.px(margin) != 0.0
     }
 
     /// Trims a pair of fullwidth punctuation marks of which the first ends the
@@ -1485,20 +1714,31 @@ impl Engine<'_> {
         parent.map_or_else(Default::default, |parent| self.language(parent))
     }
 
-    /// Adds the kerning between the texts of two items to the last glyph of the
-    /// first one, if they touch, run to the right and have the same font.
-    fn kern_pair(&self, made: &mut Paragraph, first: usize, second: usize) {
+    /// Returns the kerning between the texts of two items if they touch and have
+    /// the same font, or not a number if letters of both become one glyph.
+    fn kern_between(&self, made: &Paragraph, first: usize, second: usize) -> f32 {
         let (one, two) = (&made.items[first], &made.items[second]);
         let (ItemKind::Text(run), ItemKind::Text(next)) = (&one.kind, &two.kind) else {
-            return;
+            return 0.0;
         };
-        let (Some(last), Some(head)) = (run.shaped.pieces.last(), next.shaped.pieces.first())
-        else {
-            return;
+        let is_reversed = one.level % 2 == 1;
+        if one.end != two.start
+            || is_reversed != (two.level % 2 == 1)
+            || is_reversed && (made.is_ascii || one.level != two.level)
+        {
+            return 0.0;
+        }
+        let (before, after) = (&run.shaped.pieces, &next.shaped.pieces);
+        let ends = if is_reversed {
+            (before.first(), after.last())
+        } else {
+            (before.last(), after.first())
         };
-        let is_same_font = Rc::ptr_eq(&last.used, &head.used) && last.size == head.size;
-        if one.end != two.start || one.level % 2 != 0 || two.level % 2 != 0 || !is_same_font {
-            return;
+        let (Some(last), Some(head)) = ends else {
+            return 0.0;
+        };
+        if !Rc::ptr_eq(&last.used, &head.used) || last.size != head.size {
+            return 0.0;
         }
         let tail = made.text[one.start as usize..one.end as usize]
             .chars()
@@ -1507,27 +1747,53 @@ impl Engine<'_> {
             .chars()
             .next();
         let (Some(tail), Some(lead)) = (tail, lead) else {
-            return;
+            return 0.0;
         };
+        let is_lam_alef =
+            tail == '\u{644}' && matches!(lead, '\u{622}' | '\u{623}' | '\u{625}' | '\u{627}');
+        if is_reversed && !is_lam_alef {
+            return 0.0;
+        }
         if lead == ' ' {
             let rest = made.text[two.start as usize..].trim_start_matches(' ');
             if rest.is_empty() || rest.starts_with('\n') {
-                return;
+                return 0.0;
             }
         }
         let style = self.style(one.id);
-        if direction_of(style, self.axes(one.id), one.level) != Direction::Right {
-            return;
+        let direction = direction_of(style, self.axes(one.id), one.level);
+        if !matches!(direction, Direction::Right | Direction::Left) {
+            return 0.0;
         }
         let set = self.book.set(style);
         if spacing_of(style, &set).letter != 0.0 {
-            return;
+            return 0.0;
         }
-        let kern = set.kern((tail, lead));
+        let kern = if is_reversed {
+            f32::NAN
+        } else {
+            set.kern((tail, lead))
+        };
         let mut between = made.items[first + 1..second].iter();
-        if kern == 0.0 || between.any(|item| self.has_edges(item)) {
-            return;
+        if kern == 0.0 || between.any(|item| self.stands_apart(item, is_reversed)) {
+            return 0.0;
         }
+        let has_same_fonts = || {
+            let other = self.style(two.id);
+            Rc::ptr_eq(&set, &self.book.set(other)) && spacing_of(other, &set).letter == 0.0
+        };
+        if kern.is_nan() && !has_same_fonts() {
+            return 0.0;
+        }
+        kern
+    }
+
+    /// Adds kerning to the last glyph of an item that runs to the right.
+    fn kern_pair(&self, made: &mut Paragraph, first: usize, kern: f32) {
+        let set = self.book.set(self.style(made.items[first].id));
+        let ItemKind::Text(run) = &mut made.items[first].kind else {
+            return;
+        };
         let mut shaped = run.shaped.clone();
         shaped.width += kern;
         if let Some(piece) = shaped.pieces.last_mut() {
@@ -1536,7 +1802,7 @@ impl Engine<'_> {
                 glyph.advance += kern;
             }
         }
-        made.items[first].kind = ItemKind::Text(Rc::new(Run::new(shaped, &set.first())));
+        *run = Rc::new(Run::new(shaped, &set.first()));
     }
 
     /// Returns the space that is taken off the last letter of a line: that
@@ -1568,66 +1834,233 @@ impl Engine<'_> {
         Len::px(spacing_of(style, &set).letter.into())
     }
 
-    /// Sets the space after the last letter of a text that another one
-    /// follows to that of the innermost box that holds both.
-    fn space_between(&self, made: &mut Paragraph, at: usize) {
+    /// Returns the space that is taken off the last letter of a line if that is
+    /// before byte `end` of an item.
+    fn trailing_at(&self, paragraph: &Paragraph, item: &Item, run: &Run, end: u32) -> Len {
+        if let Some(tail) = run.tail
+            && end >= item.end - item.start
+        {
+            return tail;
+        }
+        let spacing = self.trailing_spacing(item.id);
+        if spacing == Len::ZERO || paragraph.is_ascii {
+            return spacing;
+        }
+        let end = if end == 0 { item.end } else { item.start + end };
+        let text = &paragraph.text[item.start as usize..end as usize];
+        let is_letter = |c: &char| !is_hanging_space(*c) && !unicode::category(*c).is_mark();
+        let last = text.chars().rev().find(is_letter);
+        if last.is_some_and(is_joined) {
+            Len::ZERO
+        } else {
+            spacing
+        }
+    }
+
+    /// Settles the space between letters of a line in which text runs to the left.
+    /// Letters of different texts that are seen next to each other get that of
+    /// the innermost box that holds both, in neither of them, and the last one
+    /// at the right has none. Returns how much shorter all is than it was.
+    fn space_visually(&self, paragraph: &Paragraph, line: &mut Line) -> Len {
+        let is_blank = |part: &LineItem| {
+            let text = &paragraph.text[part.start as usize..part.end as usize];
+            match &paragraph.items[part.item].kind {
+                ItemKind::Text(_) => text.chars().all(is_hanging_space),
+                _ => part.fragment.is_none(),
+            }
+        };
+        let count = line.items.iter().rposition(|part| !is_blank(part));
+        let is_letter = |at: &usize| {
+            let part = &line.items[*at];
+            let is_text = matches!(paragraph.items[part.item].kind, ItemKind::Text(_));
+            part.fragment.is_some() || is_text && part.width != Len::ZERO
+        };
+        let parts: Vec<usize> = (0..count.map_or(0, |last| last + 1))
+            .filter(is_letter)
+            .collect();
+        let item_of = |at: usize| &paragraph.items[line.items[at].item];
+        let levels: Vec<u8> = parts.iter().map(|at| item_of(*at).level).collect();
+        let order = bidi::visual_order(&levels);
+        let mut gaps = vec![(Len::ZERO, false); line.items.len()];
+        let mut taken = Vec::with_capacity(order.len());
+        let mut shorter = Len::ZERO;
+        for (number, place) in order.iter().enumerate() {
+            let at = parts[*place];
+            let item = item_of(at);
+            let own = self.right_space(paragraph, &line.items[at]);
+            let is_box = line.items[at].fragment.is_some();
+            let next = order.get(number + 1).map(|place| parts[*place]);
+            let is_solid = !is_box && own == Len::ZERO && self.letter_spacing(item.id) != Len::ZERO;
+            let next =
+                next.filter(|next| !is_solid && !(is_box && line.items[*next].fragment.is_some()));
+            if let Some(next) = next {
+                let around = self.box_around(item.id, item_of(next).id);
+                let common = self.trailing_spacing(around);
+                gaps[at] = (common, !is_box && common == own);
+            }
+            shorter += own - gaps[at].0;
+            taken.push((at, own));
+        }
+        for (at, own) in taken {
+            line.items[at].width -= own;
+        }
+        if gaps.iter().any(|(gap, _)| *gap != Len::ZERO) {
+            line.gaps = gaps;
+        }
+        shorter
+    }
+
+    /// Returns the space at the right of the letter that is furthest to the right
+    /// in a part of a line.
+    fn right_space(&self, paragraph: &Paragraph, part: &LineItem) -> Len {
+        let item = &paragraph.items[part.item];
+        let ItemKind::Text(_) = item.kind else {
+            return Len::ZERO;
+        };
+        let is_reversed = item.level % 2 == 1;
+        let spacing = self.trailing_spacing(item.id);
+        if spacing == Len::ZERO || part.has_hyphen && !is_reversed {
+            return Len::ZERO;
+        }
+        let text = &paragraph.text[part.start as usize..part.end as usize];
+        let is_letter = |c: &char| !unicode::category(*c).is_mark();
+        let letter = if is_reversed {
+            text.chars().find(is_letter)
+        } else {
+            text.chars().rev().find(is_letter)
+        };
+        if letter.is_some_and(is_joined) {
+            Len::ZERO
+        } else {
+            spacing
+        }
+    }
+
+    /// Makes the space between letters of different elements that of the
+    /// innermost box that holds both.
+    fn space_items(&self, made: &mut Paragraph) {
+        let mut gaps = Vec::new();
+        for at in 0..made.items.len() {
+            let is_letter = match &made.items[at].kind {
+                ItemKind::Text(_) => is_seen(made, at),
+                ItemKind::Atom => true,
+                _ => false,
+            };
+            if is_letter {
+                gaps.extend(self.space_after(made, at));
+            }
+        }
+        for (at, gap) in gaps.into_iter().rev() {
+            made.items.insert(at, gap);
+        }
+    }
+
+    /// Takes the space off the last letter of a text if nothing but ends of
+    /// elements follows, of which some have a width, so that they are next to the
+    /// letter. `end` is the place after them.
+    fn drop_last_space(&self, made: &mut Paragraph, at: usize, end: usize) {
         let item = &made.items[at];
-        let next = made.items[at + 1..].iter().find(|next| {
-            !matches!(
-                next.kind,
-                ItemKind::Open | ItemKind::Close | ItemKind::Out | ItemKind::Float
-            )
-        });
-        let Some(next) = next else {
+        let ItemKind::Text(run) = &item.kind else {
             return;
         };
-        if !matches!(next.kind, ItemKind::Text(_)) || item.level % 2 == 1 || next.level % 2 == 1 {
+        let own = self.letter_spacing(item.id);
+        let mut edges = made.items[at + 1..end].iter();
+        let is_edge = |item: &Item| matches!(item.kind, ItemKind::Open | ItemKind::Close);
+        if own == Len::ZERO
+            || item.level % 2 == 1
+            || !edges.any(|item| is_edge(item) && self.has_edges(item))
+        {
             return;
         }
-        let holds = |outer: BoxId, mut inner: BoxId| {
-            while inner != outer && self.tree[inner].parent != inner {
-                let parent = self.tree[inner].parent;
-                if matches!(self.tree[inner].kind, Kind::Block) {
-                    return false;
-                }
-                inner = parent;
+        let run = self.with_tail(made, item, run, Len::ZERO);
+        made.items[at].kind = ItemKind::Text(run);
+    }
+
+    /// Returns the glyphs of an item with `tail` as the space after the last
+    /// letter.
+    fn with_tail(&self, made: &Paragraph, item: &Item, run: &Run, tail: Len) -> Rc<Run> {
+        let text = &made.text[item.start as usize..item.end as usize];
+        let own = self.letter_spacing(item.id);
+        let mut shaped = run.shaped.clone();
+        shaped.widen_last(text, (tail - own).to_f32());
+        let set = self.book.set(self.style(item.id));
+        let mut run = Run::new(shaped, &set.first());
+        run.tail = Some(tail);
+        Rc::new(run)
+    }
+
+    /// Sets the space after the last letter of an item, which is a text or a box
+    /// that counts as a letter, if another one follows. If the space is in
+    /// neither element, it is returned as an item with where to put that.
+    fn space_after(&self, made: &mut Paragraph, at: usize) -> Option<(usize, Item)> {
+        let item = &made.items[at];
+        let mut has_close = false;
+        let mut place = at + 1;
+        let next = loop {
+            let Some(next) = made.items.get(place) else {
+                self.drop_last_space(made, at, place);
+                return None;
+            };
+            match next.kind {
+                ItemKind::Close => has_close = true,
+                ItemKind::Open | ItemKind::Out | ItemKind::Float => {}
+                ItemKind::Text(_) if !is_seen(made, place) => {}
+                ItemKind::Text(_) | ItemKind::Atom => break next,
+                _ => return None,
             }
-            inner == outer
+            place += 1;
         };
-        let is_unspaced = |id: BoxId| {
-            let style = self.style(id);
-            style.get(Property::LETTER_SPACING).word().is_some()
+        let is_box = matches!(item.kind, ItemKind::Atom);
+        let is_ruby = |item: &Item| self.tree[item.id].is(flag::RUBY_COLUMN);
+        if is_box && matches!(next.kind, ItemKind::Atom)
+            || item.level % 2 == 1
+            || next.level % 2 == 1
+            || is_ruby(item)
+            || is_ruby(next)
+        {
+            return None;
+        }
+        let own = if is_box {
+            Len::ZERO
+        } else {
+            self.letter_spacing(item.id)
         };
-        if is_unspaced(item.id) && is_unspaced(next.id) && is_unspaced(self.tree[item.id].parent) {
-            return;
+        let around = self.box_around(item.id, next.id);
+        let common = self.letter_spacing(around);
+        let has_edges = || {
+            let mut between = made.items[at + 1..place].iter();
+            between.any(|item| {
+                matches!(item.kind, ItemKind::Open | ItemKind::Close) && self.has_edges(item)
+            })
+        };
+        if own == common && common == Len::ZERO {
+            return None;
         }
-        let mut common = self.tree[item.id].parent;
-        while !holds(common, next.id) && self.tree[common].parent != common {
-            common = self.tree[common].parent;
+        let is_apart = is_box || has_close && (own != common || has_edges());
+        if own == common && !is_apart {
+            return None;
         }
-        let between = self.letter_spacing(common) - self.letter_spacing(item.id);
-        if between == Len::ZERO {
-            return;
+        let tail = if is_apart { Len::ZERO } else { common };
+        let level = item.level;
+        if let ItemKind::Text(run) = &item.kind {
+            let run = self.with_tail(made, item, run, tail);
+            made.items[at].kind = ItemKind::Text(run);
         }
-        if let ItemKind::Text(run) = &made.items[at].kind {
-            let mut shaped = run.shaped.clone();
-            let glyphs = shaped
-                .pieces
-                .iter()
-                .enumerate()
-                .flat_map(|(number, piece)| {
-                    let each = piece.glyphs.iter().enumerate();
-                    each.map(move |(at, glyph)| (glyph.cluster, number, at))
-                });
-            if let Some((_, number, glyph)) = glyphs.max() {
-                let piece = &mut shaped.pieces[number];
-                piece.glyphs[glyph].advance += between.to_f32();
-                piece.width += between.to_f32();
-                shaped.width += between.to_f32();
-            }
-            let first = self.book.set(self.style(item.id)).first().clone();
-            made.items[at].kind = ItemKind::Text(Rc::new(Run::new(shaped, &first)));
+        if !is_apart || common == Len::ZERO {
+            return None;
         }
+        while matches!(made.items[place - 1].kind, ItemKind::Open) {
+            place -= 1;
+        }
+        let start = made.items[place].start;
+        let gap = Item {
+            kind: ItemKind::Gap(common),
+            id: around,
+            start,
+            end: start,
+            level,
+        };
+        Some((place, gap))
     }
 
     /// Gets the text of an ellipsis of a block ready.
@@ -1676,16 +2109,24 @@ impl Engine<'_> {
         is_alike.then(|| Rc::new(made))
     }
 
-    /// Finds the levels of directions and splits items where they change.
+    /// Finds the levels of directions and splits items where they change. Of
+    /// paragraphs that find their direction by themselves, those without any
+    /// letters run to the right, and empty ones are like the one before.
     fn split_levels(&self, made: &mut Paragraph, is_reversed: bool, mark: &str) {
         let mut levels: Vec<(u32, u8)> = Vec::new();
         let mut start = 0;
+        let mut last = u8::from(is_reversed);
         for part in made.text.split_inclusive('\n') {
             let base = if made.is_plain {
-                bidi::first_direction(part).unwrap_or(0)
+                let usual = if part.trim().is_empty() { last } else { 0 };
+                bidi::first_direction(part).unwrap_or(usual)
             } else {
-                u8::from(is_reversed)
+                last
             };
+            if made.is_plain {
+                made.bases.push((start as u32, base == 1));
+                last = base;
+            }
             let mut all = bidi::classify(mark);
             let skipped = all.len();
             all.extend(bidi::classify(part));
@@ -1735,7 +2176,7 @@ impl Engine<'_> {
         unicode::line_breaks(&made.text, usual, |at, _| breaks[at] = true);
         let mut others: Vec<(LineRules, Vec<bool>)> = Vec::new();
         let mut last_rules: Option<(u32, LineRules)> = None;
-        let mut has_unwrapped = false;
+        let mut has_unwrapped = !spaces_of(self.style(id)).wraps;
         for item in &made.items {
             let (start, end) = (item.start as usize, item.end as usize);
             let style = self.style(item.id);
@@ -1767,7 +2208,9 @@ impl Engine<'_> {
                             breaks[start + at + 2] = false;
                         }
                     }
-                    if style.word(Property::WHITE_SPACE_COLLAPSE) == Word::BREAK_SPACES {
+                    if spaces.wraps
+                        && style.word(Property::WHITE_SPACE_COLLAPSE) == Word::BREAK_SPACES
+                    {
                         for (at, space) in made.text[start..end].match_indices(is_breaking_space) {
                             breaks[start + at + space.len()] = true;
                         }
@@ -1791,19 +2234,19 @@ impl Engine<'_> {
         }
         if has_unwrapped {
             self.join_unwrapped(made, &mut breaks);
+            made.openings
+                .iter()
+                .for_each(|at| breaks[*at as usize] = true);
         }
         breaks[0] = false;
         made.breaks = breaks;
         language
     }
 
-    /// Keeps lines from ending between things next to each other that both do
-    /// not wrap.
-    fn join_unwrapped(&self, made: &Paragraph, breaks: &mut [bool]) {
-        let wraps = |item: &Item| match item.kind {
-            ItemKind::Atom => spaces_of(self.style(self.tree[item.id].parent)).wraps,
-            _ => spaces_of(self.style(item.id)).wraps,
-        };
+    /// Settles whether lines end between things next to each other where some
+    /// do not wrap: after a space if that wraps, and else if the innermost box
+    /// around both does.
+    fn join_unwrapped(&self, made: &mut Paragraph, breaks: &mut [bool]) {
         let mut before: Option<&Item> = None;
         for item in &made.items {
             if !matches!(
@@ -1812,31 +2255,37 @@ impl Engine<'_> {
             ) {
                 continue;
             }
-            if let Some(before) = before
-                && !wraps(before)
-                && !wraps(item)
-                && !self.may_wrap_beside_atom(&made.text, before, item)
-            {
+            let Some(before) = before.replace(item) else {
+                continue;
+            };
+            let after_space = made.text[..before.end as usize].ends_with(is_breaking_space);
+            let around = self.style(self.box_around(before.id, item.id));
+            let can_wrap = if after_space {
+                spaces_of(self.style(before.id)).wraps
+            } else {
+                spaces_of(around).wraps
+            };
+            if !can_wrap {
                 breaks[before.end as usize..=item.start as usize].fill(false);
+            } else if !after_space && !breaks[item.start as usize] {
+                let cuts = cuts_of(around);
+                if cuts != Cuts::Never {
+                    made.seams.push((before.end, cuts == Cuts::Anywhere));
+                }
             }
-            before = Some(item);
         }
     }
 
-    /// Reports whether a line may be broken between two things next to each
-    /// other, one of them atomic, because what they are both in wraps.
-    fn may_wrap_beside_atom(&self, text: &str, before: &Item, after: &Item) -> bool {
-        let has_atom = [before, after]
-            .iter()
-            .any(|item| matches!(item.kind, ItemKind::Atom));
-        if !has_atom || text[..before.end as usize].ends_with(is_breaking_space) {
-            return false;
+    /// Returns the innermost box around two others.
+    fn box_around(&self, one: BoxId, other: BoxId) -> BoxId {
+        let mut around = self.tree[one].parent;
+        if around == self.tree[other].parent {
+            return around;
         }
-        let mut around = self.tree[before.id].parent;
-        while around != BoxId::VIEW && !self.is_inside(after.id, around) {
+        while around != BoxId::VIEW && !self.is_inside(other, around) {
             around = self.tree[around].parent;
         }
-        spaces_of(self.style(around)).wraps
+        around
     }
 
     /// Reports whether a box is inside of another one.
@@ -1906,11 +2355,7 @@ impl Engine<'_> {
                     }
                     let length = item.end - item.start;
                     let mut before = run.before(0);
-                    let spacing = if item.level % 2 == 0 {
-                        self.trailing_spacing(item.id)
-                    } else {
-                        Len::ZERO
-                    };
+                    let spacing = self.trailing_at(&paragraph, item, run, 0);
                     while from < length {
                         let mut to = from + 1;
                         while to < length && !is_break(item.start + to) {
@@ -1936,15 +2381,23 @@ impl Engine<'_> {
                             Len::ZERO
                         };
                         before = place;
-                        let spaced = if trimmed > 0 { spacing } else { Len::ZERO };
+                        let spaced = if trimmed == 0 || part.ends_with('\u{ad}') {
+                            Len::ZERO
+                        } else if from + trimmed == length {
+                            run.tail.unwrap_or(spacing)
+                        } else {
+                            spacing
+                        };
                         tail += spaced;
                         if cuts {
                             let mut last = 0;
-                            unicode::segment::graphemes(part, |at| {
+                            unicode::segment::graphemes(&part[..trimmed as usize], |at| {
                                 let own = run.width(from + last, from + at as u32);
                                 range.min = range.min.max(Len::above(own));
                                 last = at as u32;
                             });
+                            let own = run.width(from + last, from + trimmed);
+                            range.min = range.min.max(Len::above(own) - spaced);
                             word = Len::ZERO;
                         } else {
                             word += width;
@@ -1958,13 +2411,20 @@ impl Engine<'_> {
                         } else {
                             own_tail
                         };
-                        if is_break(item.start + to) {
+                        let is_seam = to == length && paragraph.seam(item.end) == Some(true);
+                        if is_seam || is_break(item.start + to) {
                             range.min = range.min.max(word - trailing.0);
                             word = Len::ZERO;
                             trailing.0 = Len::ZERO;
                         }
                         from = to;
                     }
+                }
+                ItemKind::Gap(gap) => {
+                    word += *gap;
+                    line += *gap;
+                    trailing.0 += *gap;
+                    trailing.1 += *gap;
                 }
                 ItemKind::Tab => {
                     if let Some(next) = self.next_tab(item.id, line) {
@@ -2145,13 +2605,26 @@ impl Engine<'_> {
     fn next_tab(&self, id: BoxId, at: Len) -> Option<Len> {
         let stop = self.tab_stop(id);
         (stop > Len::ZERO).then(|| {
-            let next = Len((at.0 / stop.0 + 1) * stop.0);
-            let set = self.book.set(self.style(id));
-            let zero = set.find('0', "", false);
-            let width = zero.font.width(zero.font.glyph('0')) * zero.scale();
-            let least = Len::px(f64::from(width) / 2.0);
+            let next = Len((at.0.div_euclid(stop.0) + 1) * stop.0);
+            let least = self.zero_width(id).half();
             if next - at < least { next + stop } else { next }
         })
+    }
+
+    /// Returns how far a `0` goes along lines. If no font that the style names
+    /// has one, that is half the font size, or all of it in lines of upright
+    /// letters that run down.
+    fn zero_width(&self, id: BoxId) -> Len {
+        let style = self.style(id);
+        let set = self.book.set(style);
+        if set.has_named('0') {
+            let zero = set.find('0', "", false);
+            let width = zero.font.width(zero.font.glyph('0')) * zero.scale();
+            return Len::px(width.into());
+        }
+        let is_upright = direction_of(style, self.axes(id), 0) == Direction::DownUpright;
+        let share = if is_upright { 1.0 } else { 0.5 };
+        Len::px(style.font_size() * share)
     }
 
     /// Returns how far tabs are apart. A count of spaces is of those of the
@@ -2253,7 +2726,11 @@ impl Engine<'_> {
             let item = &paragraph.items[part.item];
             match &item.kind {
                 ItemKind::Text(run) if part.end > part.start => Some(Some((part, item, run))),
-                ItemKind::Text(_) | ItemKind::Open | ItemKind::Close | ItemKind::Newline => None,
+                ItemKind::Text(_)
+                | ItemKind::Open
+                | ItemKind::Close
+                | ItemKind::Gap(_)
+                | ItemKind::Newline => None,
                 _ => Some(None),
             }
         });
@@ -2286,6 +2763,7 @@ impl Engine<'_> {
         let mut cursor = cursor.clone();
         let mut width = indent;
         let mut candidate: Option<Candidate> = None;
+        let mut seam: Option<Candidate> = None;
         let mut has_content = false;
         let mut is_full = false;
         line.is_last = true;
@@ -2299,6 +2777,7 @@ impl Engine<'_> {
                 fragment: None,
                 margins: Edges::default(),
                 has_hyphen: false,
+                is_tail: false,
             };
             match &item.kind {
                 ItemKind::Text(run) => {
@@ -2322,12 +2801,9 @@ impl Engine<'_> {
                     line.items.push(part);
                     let from = run.before(start - item.start);
                     let width_to = |at: u32| Len::above(run.before(at - item.start) - from) - lead;
-                    let spacing = if item.level % 2 == 0 {
-                        self.trailing_spacing(item.id)
-                    } else {
-                        Len::ZERO
-                    };
-                    let can_skip = spacing == Len::ZERO && !line.is_too_long;
+                    let spacing = self.trailing_at(paragraph, item, run, 0);
+                    let has_spacing = spacing != Len::ZERO || run.tail.is_some();
+                    let can_skip = !has_spacing && !line.is_too_long;
                     let fits = |own: f32| before + Len::above(own - from) - lead <= limits.width;
                     let skipped = can_skip.then(|| paragraph.last_break(item, run, start, fits));
                     if let Some(place) = skipped.flatten() {
@@ -2371,12 +2847,25 @@ impl Engine<'_> {
                         } else {
                             Len::ZERO
                         };
-                        let spaced = if shown > 0 { spacing } else { Len::ZERO };
+                        let spaced = if shown == 0 || is_soft {
+                            Len::ZERO
+                        } else if at + shown == item.end {
+                            run.tail.unwrap_or(spacing)
+                        } else {
+                            spacing
+                        };
                         let needed = before + width_to(at + shown) + hyphen - spaced;
                         let fits = needed <= limits.width
                             || shown == 0
                             || needed - self.end_trim(paragraph, item, run, at + shown)
                                 <= limits.width;
+                        if !fits
+                            && candidate.is_none()
+                            && seam.is_some()
+                            && !(spaces.wraps && cuts_of(style) != Cuts::Never)
+                        {
+                            candidate = seam.take();
+                        }
                         let can_wrap = spaces.wraps || candidate.is_some() || limits.is_cut;
                         if !fits && can_wrap {
                             if candidate.is_some() {
@@ -2441,21 +2930,39 @@ impl Engine<'_> {
                                 is_full = true;
                                 break;
                             }
+                        } else if at == item.end && paragraph.seam(at).is_some() {
+                            seam = Some(Candidate {
+                                count: line.items.len(),
+                                last: line.items.last().cloned(),
+                                cursor: Cursor {
+                                    item: cursor.item + 1,
+                                    at: 0,
+                                    ..cursor.clone()
+                                },
+                                width,
+                            });
                         }
                     }
                     if is_full {
                         break;
                     }
                 }
+                ItemKind::Gap(gap) => {
+                    if has_content {
+                        part.width = *gap;
+                        width += *gap;
+                        line.items.push(part);
+                    }
+                }
                 ItemKind::Tab => {
-                    if let Some(next) = self.next_tab(item.id, width) {
-                        part.width = next - width;
+                    if let Some(next) = self.next_tab(item.id, width + limits.start) {
+                        part.width = next - width - limits.start;
                     }
                     let style = self.style(item.id);
                     let wraps = spaces_of(style).wraps;
                     let hangs =
                         wraps && style.word(Property::WHITE_SPACE_COLLAPSE) != Word::BREAK_SPACES;
-                    let can_end = candidate.is_some() && wraps && !hangs || limits.is_cut;
+                    let can_end = candidate.is_some() && !hangs || limits.is_cut;
                     if width + part.width > limits.width && can_end {
                         is_full = true;
                         break;
@@ -2483,8 +2990,7 @@ impl Engine<'_> {
                     line.items.push(part);
                     cursor.item += 1;
                     cursor.at = 0;
-                    self.end_line(paragraph, &mut line, width, false, limits.is_cut);
-                    self.trim_line_end(paragraph, &mut line, limits.width);
+                    self.finish_line(paragraph, &mut line, width, false, axes, limits);
                     line.is_empty = false;
                     return (line, cursor);
                 }
@@ -2532,6 +3038,7 @@ impl Engine<'_> {
                     part.width = fragment.logical(axes).inline + part.margins.inline();
                     part.fragment = Some(fragment);
                     if width + part.width > limits.width {
+                        candidate = candidate.or_else(|| seam.take());
                         if candidate.is_some() || limits.is_cut {
                             is_full = true;
                             break;
@@ -2559,14 +3066,14 @@ impl Engine<'_> {
                 }
                 ItemKind::Float => {
                     let own = width - self.tail(paragraph, &line);
-                    if let Some(left) = (limits.float)(item.id, own, has_content) {
-                        limits.width = left;
+                    if let Some((left, start)) = (limits.float)(item.id, own, has_content) {
+                        (limits.width, limits.start) = (left, start);
                     }
                 }
                 ItemKind::Out => line.items.push(part),
                 ItemKind::Block => {
                     if has_content || line.items.iter().any(|item| item.width != Len::ZERO) {
-                        self.end_line(paragraph, &mut line, width, false, limits.is_cut);
+                        self.finish_line(paragraph, &mut line, width, false, axes, limits);
                         return (line, cursor);
                     }
                     line.items.push(part);
@@ -2610,9 +3117,110 @@ impl Engine<'_> {
             }
         }
         let is_wrapped = is_full && !line.is_last;
-        self.end_line(paragraph, &mut line, width, is_wrapped, limits.is_cut);
-        self.trim_line_end(paragraph, &mut line, limits.width);
+        self.finish_line(paragraph, &mut line, width, is_wrapped, axes, limits);
         (line, cursor)
+    }
+
+    /// Works out the width of a line once all is in it: what of its end sticks
+    /// out or goes.
+    fn finish_line(
+        &self,
+        paragraph: &Paragraph,
+        line: &mut Line,
+        width: Len,
+        is_wrapped: bool,
+        axes: Axes,
+        limits: &Limits,
+    ) {
+        if paragraph.has_bidi && !limits.is_cut {
+            let start = line.items.first().map_or(0, |part| part.start);
+            self.split_tail(paragraph, line, runs_left(paragraph, start, axes).into());
+        }
+        self.end_line(paragraph, line, width, is_wrapped, limits.is_cut);
+        if !is_wrapped && !limits.is_cut && line.width > limits.width {
+            let tail = self.overflowing_spaces(paragraph, line);
+            let tail = tail.min(line.width - limits.width);
+            line.width -= tail;
+            line.hanging += tail;
+        }
+        self.trim_line_end(paragraph, line, limits.width);
+    }
+
+    /// Parts the spaces at the end of a line from text that runs in another
+    /// direction than the paragraph, because they go with that of the paragraph,
+    /// whose level is `base`. Spaces that take up room as letters do stay.
+    fn split_tail(&self, paragraph: &Paragraph, line: &mut Line, base: u8) {
+        for at in (0..line.items.len()).rev() {
+            let part = &mut line.items[at];
+            let item = &paragraph.items[part.item];
+            let is_other = item.level != base;
+            match &item.kind {
+                ItemKind::Text(run) if !part.has_hyphen => {
+                    let style = self.style(item.id);
+                    let text = &paragraph.text[part.start as usize..part.end as usize];
+                    let shown = text.trim_end_matches(is_hanging_space).len();
+                    if style.word(Property::WHITE_SPACE_COLLAPSE) == Word::BREAK_SPACES {
+                        return;
+                    }
+                    if shown == 0 {
+                        part.is_tail = is_other;
+                        continue;
+                    }
+                    if shown < text.len() && is_other {
+                        let mut tail = part.clone();
+                        tail.start += shown as u32;
+                        let (from, to) = (tail.start - item.start, tail.end - item.start);
+                        tail.width = Len::above(run.width(from, to));
+                        tail.margins = Edges::default();
+                        tail.is_tail = true;
+                        part.end = tail.start;
+                        part.width -= tail.width;
+                        line.items.insert(at + 1, tail);
+                    }
+                    return;
+                }
+                ItemKind::Tab => part.is_tail = is_other,
+                ItemKind::Newline
+                | ItemKind::Open
+                | ItemKind::Close
+                | ItemKind::Gap(_)
+                | ItemKind::Out => {}
+                _ => return,
+            }
+        }
+    }
+
+    /// Returns the width of the preserved spaces before a forced break that
+    /// stick out of the line if there is no room for them.
+    fn overflowing_spaces(&self, paragraph: &Paragraph, line: &Line) -> Len {
+        let mut all = Len::ZERO;
+        for part in line.items.iter().rev() {
+            let item = &paragraph.items[part.item];
+            if !matches!(item.kind, ItemKind::Text(_) | ItemKind::Tab) {
+                if part.width == Len::ZERO && part.fragment.is_none() {
+                    continue;
+                }
+                break;
+            }
+            let style = self.style(item.id);
+            let spaces = spaces_of(style);
+            let keeps = style.word(Property::WHITE_SPACE_COLLAPSE) == Word::BREAK_SPACES;
+            if spaces.collapses || !spaces.wraps || keeps {
+                break;
+            }
+            let ItemKind::Text(run) = &item.kind else {
+                all += part.width;
+                continue;
+            };
+            let text = &paragraph.text[part.start as usize..part.end as usize];
+            let shown = text.trim_end_matches(is_hanging_space).len() as u32;
+            let from = part.start - item.start;
+            all += part.width - Len::above(run.width(from, from + shown));
+            if shown > 0 {
+                break;
+            }
+        }
+        all
     }
 
     /// Adds the ends of elements that directly follow a line to it.
@@ -2640,6 +3248,7 @@ impl Engine<'_> {
                 fragment: None,
                 margins: edges,
                 has_hyphen: false,
+                is_tail: false,
             });
             *width += own;
             Rc::make_mut(&mut cursor.open).pop();
@@ -2671,13 +3280,12 @@ impl Engine<'_> {
                     let from = part.start - item.start;
                     tail += part.width - Len::above(run.width(from, from + shown));
                     if shown > 0 {
-                        if item.level % 2 == 0 {
-                            tail += self.trailing_spacing(item.id);
-                        }
+                        tail += self.trailing_at(paragraph, item, run, from + shown);
                         break;
                     }
                 }
                 ItemKind::Open | ItemKind::Close => {}
+                ItemKind::Gap(_) => tail += part.width,
                 _ if part.width == Len::ZERO => {}
                 _ => break,
             }
@@ -2714,8 +3322,9 @@ impl Engine<'_> {
                         && text.ends_with(|c: char| c.is_ascii_graphic())
                         && part.margins.left == Len::ZERO
                     {
-                        if !part.has_hyphen && item.level % 2 == 0 {
-                            trailing = self.trailing_spacing(item.id);
+                        if !part.has_hyphen {
+                            trailing =
+                                self.trailing_at(paragraph, item, run, part.end - item.start);
                         }
                         break;
                     }
@@ -2744,13 +3353,15 @@ impl Engine<'_> {
                         hanging += part.width - new + others;
                     }
                     if bare > 0 {
-                        if item.level % 2 == 0 {
-                            trailing = self.trailing_spacing(item.id);
-                        }
+                        trailing = self.trailing_at(paragraph, item, run, from + bare);
                         break;
                     }
                 }
                 ItemKind::Newline => {}
+                ItemKind::Gap(_) => {
+                    removed += part.width;
+                    part.width = Len::ZERO;
+                }
                 ItemKind::Tab => {
                     let style = self.style(item.id);
                     let wraps = spaces_of(style).wraps;
@@ -2769,6 +3380,9 @@ impl Engine<'_> {
                 _ if part.width == Len::ZERO && part.fragment.is_none() => {}
                 _ => break,
             }
+        }
+        if paragraph.has_spacing && paragraph.has_bidi {
+            trailing = self.space_visually(paragraph, line);
         }
         line.width = width - removed - hanging - trailing;
         line.hanging = hanging;
@@ -2831,73 +3445,89 @@ impl Engine<'_> {
         best.min(text.len() as u32)
     }
 
-    /// Returns how much narrower than its block the lines up to the next
+    /// Returns how much narrower than their room the lines up to the next
     /// forced break are made so that all are about equally long without there
     /// being more of them. Texts of more than six lines stay as they are, as do
     /// those with more lines than are shown and those that would stick out or
-    /// break inside words. `from` is where the first of the lines starts. If
-    /// `most` is given, only so many lines count, and the last of them ends with
-    /// an ellipsis of a width.
-    fn balancing_shrink(
-        &self,
-        paragraph: &Paragraph,
-        from: &Cursor,
-        axes: Axes,
-        room: &Room,
-        indent: Len,
-        most: Option<usize>,
-        ellipsis: Len,
-    ) -> Len {
-        const MOST: usize = 6;
-        if most == Some(0) {
+    /// break inside words. `flow` tells the room beside floating boxes.
+    fn balancing_shrink(&self, balance: &Balance, flow: &Flow) -> Len {
+        if balance.most == Some(0) {
             return Len::ZERO;
         }
-        let count = |width: Len| {
-            let mut cursor = from.clone();
-            let (mut lines, mut is_over) = (0, false);
-            while cursor.item < paragraph.items.len() && lines <= MOST {
-                let is_first = lines == 0 && from.item == 0 && from.at == 0;
-                let own_indent = if is_first { indent } else { Len::ZERO };
-                let is_cut = most == Some(lines + 1);
-                let width = if is_cut { width - ellipsis } else { width };
-                let mut float = |_, _, _| None;
-                let mut limits = Limits {
-                    width,
-                    room: *room,
-                    is_cut: is_cut && ellipsis > Len::ZERO,
-                    float: &mut float,
-                };
-                let (line, next) =
-                    self.fill_line(paragraph, &cursor, axes, own_indent, &mut limits);
-                lines += usize::from(!line.is_empty);
-                is_over |= line.width > width || next.at > 0 && !paragraph.breaks[next.at as usize];
-                if next.item == cursor.item && next.at == cursor.at {
-                    cursor.item += 1;
-                    cursor.at = 0;
-                } else {
-                    cursor = next;
-                }
-                if line.is_last || most == Some(lines) {
-                    break;
-                }
-            }
-            (lines, is_over, (cursor.item, cursor.at))
-        };
-        let (lines, is_over, end) = count(room.width);
-        if !(2..=MOST).contains(&lines) || is_over {
+        let usual = self.balanced(balance, flow, Len::ZERO);
+        let is_fitting = (2..=MOST_BALANCED).contains(&usual.lines) && !usual.is_over;
+        if !is_fitting {
             return Len::ZERO;
         }
-        let (mut narrow, mut wide) = (Len::ZERO, room.width);
+        let (mut narrow, mut wide) = (Len::ZERO, balance.room.width);
         while wide - narrow > Len::px(1.0) {
             let middle = narrow + (wide - narrow).half();
-            let (made, is_over, own_end) = count(middle);
-            if made > lines || is_over || own_end != end {
+            let made = self.balanced(balance, flow, balance.room.width - middle);
+            if made.lines > usual.lines || made.is_over || made.end != usual.end {
                 narrow = middle;
             } else {
                 wide = middle;
             }
         }
-        room.width - wide
+        balance.room.width - wide
+    }
+
+    /// Finds the lines of a text if each is a bit narrower than its room.
+    fn balanced(&self, balance: &Balance, flow: &Flow, shrink: Len) -> Balanced {
+        let (room, most) = (balance.room, balance.most);
+        let (left, right) = (room.left, room.left + room.width);
+        let mut cursor = balance.from.clone();
+        let (mut lines, mut is_over) = (0, false);
+        let mut top = balance.top;
+        while cursor.item < balance.paragraph.items.len() && lines <= MOST_BALANCED {
+            let is_first = lines == 0 && balance.from.item == 0 && balance.from.at == 0;
+            let indent = if is_first { balance.indent } else { Len::ZERO };
+            let is_cut = most == Some(lines + 1);
+            let bounds = if flow.has_floats() {
+                flow.line_room(top, top + balance.height, left, right)
+            } else {
+                (left, right)
+            };
+            let mut width = bounds.1 - bounds.0 - shrink;
+            if is_cut {
+                width -= balance.ellipsis;
+            }
+            let mut float = |_, _, _| None;
+            let mut limits = Limits {
+                width,
+                start: Len::ZERO,
+                room: *room,
+                is_cut: is_cut && balance.ellipsis > Len::ZERO,
+                float: &mut float,
+            };
+            let styled = balance.styled.filter(|_| lines == 0);
+            let paragraph = styled.unwrap_or(balance.paragraph);
+            self.is_first.set(styled.is_some());
+            let (line, next) =
+                self.fill_line(paragraph, &cursor, balance.axes, indent, &mut limits);
+            self.is_first.set(false);
+            if !line.is_empty {
+                lines += 1;
+                top += balance.height;
+            }
+            let is_torn = next.at > 0 && !paragraph.breaks[next.at as usize];
+            is_over |= line.width > width || is_torn && !limits.is_cut;
+            let is_stuck = next.item == cursor.item && next.at == cursor.at;
+            if is_stuck && !limits.is_cut {
+                cursor.item += 1;
+                cursor.at = 0;
+            } else if !is_torn || !limits.is_cut {
+                cursor = next;
+            }
+            if line.is_last || limits.is_cut || most == Some(lines) {
+                break;
+            }
+        }
+        Balanced {
+            lines,
+            is_over,
+            end: (cursor.item, cursor.at),
+        }
     }
 
     /// Returns the ellipsis of the next line if that is the last one that is
@@ -2913,6 +3543,7 @@ impl Engine<'_> {
         let mut float = |_, _, _| None;
         let mut limits = Limits {
             width: room.width,
+            start: Len::ZERO,
             room: *room,
             is_cut: false,
             float: &mut float,
@@ -2975,6 +3606,34 @@ impl Engine<'_> {
         flow.is_bad |= is_parted && (on(tops.first()) < orphans || on(tops.last()) < widows);
     }
 
+    /// Places the boxes that float before anything else of a line, so that it is
+    /// known how much room there is beside them.
+    fn place_leading_floats(
+        &self,
+        (paragraph, cursor): (&Paragraph, &Cursor),
+        axes: Axes,
+        room: &Room,
+        flow: &mut Flow,
+        filling: &mut Filling,
+        placed: &mut Vec<BoxId>,
+    ) {
+        if cursor.at > 0 {
+            return;
+        }
+        for item in &paragraph.items[cursor.item..] {
+            match item.kind {
+                ItemKind::Float if !placed.contains(&item.id) => {
+                    placed.push(item.id);
+                    let start = flow.next();
+                    let start = flow.start_of_float(start);
+                    self.fill_float(item.id, axes, room, start, flow, filling);
+                }
+                ItemKind::Float | ItemKind::Open | ItemKind::Out => {}
+                _ => return,
+            }
+        }
+    }
+
     /// Lays out the lines of a block and returns where each starts. A page
     /// ends before the line numbered `force`.
     fn fill_lines_breaking(
@@ -3001,11 +3660,30 @@ impl Engine<'_> {
         let mut shrink = Len::ZERO;
         while cursor.item < usual.items.len() && !flow.is_over() {
             let mut was_hiding = flow.is_hiding();
-            if is_balanced && after_break && !flow.has_floats() {
+            if is_balanced && after_break {
+                self.place_leading_floats(
+                    (&usual, &cursor),
+                    axes,
+                    room,
+                    flow,
+                    filling,
+                    &mut placed,
+                );
                 let most = flow.balanced_lines();
                 let ellipsis = most.and_then(|_| self.block_ellipsis(id, axes.is_reversed));
-                let ellipsis = ellipsis.map_or(Len::ZERO, |own| own.width);
-                shrink = self.balancing_shrink(&usual, &cursor, axes, room, indent, most, ellipsis);
+                let balance = Balance {
+                    paragraph: &usual,
+                    styled: first.as_deref().filter(|_| is_first),
+                    from: &cursor,
+                    axes,
+                    room,
+                    indent,
+                    most,
+                    ellipsis: ellipsis.map_or(Len::ZERO, |own| own.width),
+                    top: flow.next(),
+                    height: self.line_height(&style, id),
+                };
+                shrink = self.balancing_shrink(&balance, flow);
             }
             let is_clamped = flow.is_at_last_line();
             let ellipsis = is_clamped
@@ -3022,6 +3700,13 @@ impl Engine<'_> {
             let mut height = Len::ZERO;
             let mut later: Vec<BoxId> = Vec::new();
             let (left, right) = (room.left, room.left + room.width);
+            let offset = |bounds: (Len, Len)| {
+                if axes.is_reversed {
+                    right - bounds.1
+                } else {
+                    bounds.0 - left
+                }
+            };
             let mut tries = 0;
             let (line, next, made) = loop {
                 tries += 1;
@@ -3049,10 +3734,11 @@ impl Engine<'_> {
                     self.fill_float(child, axes, room, place, flow, filling);
                     let bounds = flow.line_room(start, start + height, left, right);
                     now.set(bounds);
-                    Some(bounds.1 - bounds.0 - cut)
+                    Some((bounds.1 - bounds.0 - shrink - cut, offset(bounds)))
                 };
                 let mut limits = Limits {
                     width: bounds.1 - bounds.0 - shrink - cut,
+                    start: offset(bounds),
                     room: *room,
                     is_cut: ellipsis.is_some(),
                     float: &mut float,
@@ -3065,6 +3751,7 @@ impl Engine<'_> {
                 let bounds = now.get();
                 let is_narrow = bounds != (left, right);
                 let is_over = is_narrow
+                    && spaces_of(&style).wraps
                     && line.width > bounds.1 - bounds.0
                     && line.width + line.hanging - self.tail(paragraph, &line)
                         > bounds.1 - bounds.0;
@@ -3199,6 +3886,13 @@ impl Engine<'_> {
     }
 }
 
+/// Reports whether an item has letters that can be seen or spaces.
+fn is_seen(paragraph: &Paragraph, at: usize) -> bool {
+    let item = &paragraph.items[at];
+    let text = &paragraph.text[item.start as usize..item.end as usize];
+    text.chars().any(|c| !font::is_ignorable(c))
+}
+
 /// Returns how many bytes the first letter of a text has.
 fn first_letter(text: &str) -> u32 {
     let mut end = text.len();
@@ -3242,7 +3936,7 @@ fn follows_break(paragraph: &Paragraph, number: usize, at: u32) -> bool {
 
 /// Reads `text-indent`: how far, whether other lines are moved instead and
 /// whether that is after each end of a line.
-fn indent_of(style: &Style, base: Option<Len>) -> (Len, bool, bool) {
+pub fn indent_of(style: &Style, base: Option<Len>) -> (Len, bool, bool) {
     let value = style.get(Property::TEXT_INDENT);
     if *value == Value::ZERO {
         return (Len::ZERO, false, false);
@@ -3302,7 +3996,16 @@ pub fn is_central(style: &Style) -> bool {
     ) && style.word(Property::TEXT_ORIENTATION) != Word::SIDEWAYS
 }
 
-/// Returns the letters of all other fonts of a text.
-pub fn other_fonts(run: &Run) -> Option<(Len, Len)> {
-    run.others
+/// Returns how far up and down the letters of other fonts than the first go in
+/// a part of a text.
+pub fn other_fonts(run: &Run, start: u32, end: u32) -> Option<(Len, Len)> {
+    if run.others.is_empty() {
+        return None;
+    }
+    let first = run.others.partition_point(|(_, to, ..)| *to <= start);
+    let others = run.others[first..].iter();
+    others
+        .take_while(|(from, ..)| *from < end)
+        .map(|(_, _, up, down)| (*up, *down))
+        .reduce(|one, other| (one.0.max(other.0), one.1.max(other.1)))
 }
