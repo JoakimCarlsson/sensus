@@ -313,6 +313,12 @@ impl Style {
 
     /// Reports whether everything is the same.
     pub fn is_same(&self, other: &Style) -> bool {
+        self.has_same_values(other) && self.has_same_custom(other)
+    }
+
+    /// Reports whether everything but the properties of the page is the same, so
+    /// that a box looks and is laid out as with the other one.
+    pub fn has_same_values(&self, other: &Style) -> bool {
         let has_same_tried = match (&self.tried, &other.tried) {
             (None, None) => true,
             (Some(own), Some(other)) => {
@@ -331,7 +337,6 @@ impl Style {
             && self.has_fixed_size == other.has_fixed_size
             && self.zoom == other.zoom
             && groups.all(|(own, other)| Rc::ptr_eq(own, other) || own == other)
-            && self.has_same_custom(other)
     }
 
     /// Reports whether a box with this style is laid out like one with another,

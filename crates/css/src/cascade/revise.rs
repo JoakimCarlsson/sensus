@@ -619,6 +619,7 @@ impl Plan<'_> {
             return (true, true);
         }
         let mut is_changed = !made.is_same(&old);
+        let mut has_other_box = !made.has_same_values(&old);
         let mut is_deep = false;
         let mut is_passed = false;
         if is_changed {
@@ -653,6 +654,7 @@ impl Plan<'_> {
             let made = made.expect("elements always have one");
             if !Rc::ptr_eq(&made, &old) {
                 is_changed |= !made.is_same(&old);
+                has_other_box |= !made.has_same_values(&old);
                 is_passed |= self.is_passed_on(&made, &old);
                 styles.calm.borrow_mut().insert(node, made);
             }
@@ -664,21 +666,24 @@ impl Plan<'_> {
                 break;
             }
             let made = styles.compute(node, Some(key), Some(&own), self.live);
-            let is_same = match (&made, &old) {
-                (Some(made), Some(old)) => made.is_same(old),
+            let compare = |test: fn(&Style, &Style) -> bool| match (&made, &old) {
+                (Some(made), Some(old)) => test(made, old),
                 (None, None) => true,
                 _ => false,
             };
-            if !is_same || !self.calm.is_still(node, Some(key)) {
+            let is_still = self.calm.is_still(node, Some(key));
+            let (is_same, looks_same) = (compare(Style::is_same), compare(Style::has_same_values));
+            if !is_same || !is_still {
                 styles.pseudos.borrow_mut().insert(node, key, made);
-                self.has_boxes = true;
+                has_other_box |= !looks_same || !is_still;
                 styles.touch(node);
             }
         }
         if is_changed {
-            self.has_boxes = true;
+            has_other_box |= styles.has_lent.get();
             styles.touch(node);
         }
+        self.has_boxes |= has_other_box;
         if is_passed {
             self.changed.insert(node);
         }
@@ -742,6 +747,12 @@ impl Styles {
         if let Some(all) = &mut *touched {
             all.push(node);
         }
+    }
+
+    /// Reports whether styles changed since somebody asked which.
+    pub fn is_touched(&self) -> bool {
+        let touched = self.touched.borrow();
+        touched.as_ref().is_none_or(|all| !all.is_empty())
     }
 
     /// Returns the elements whose styles changed since this was asked last, or

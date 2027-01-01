@@ -1279,7 +1279,7 @@ impl Web {
         }
         let looks = self.looks(document);
         let turn = looks.styles.turn();
-        if motion.turned.get() == Some(turn) {
+        if motion.turned.get() == Some(turn) && !looks.styles.is_touched() {
             motion.seen.set(Some(now));
             return;
         }
