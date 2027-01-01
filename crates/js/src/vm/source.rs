@@ -119,6 +119,15 @@ impl Vm {
         self.run_program(&program)
     }
 
+    /// Reports whether a source can be read as a script, without compiling it.
+    pub fn is_script(&self, source: &[u8]) -> bool {
+        let options = Options {
+            stack_limit: self.stack_limit,
+            ..Options::default()
+        };
+        parse(source, &Arena::default(), options).is_ok()
+    }
+
     /// Compiles a script for the current realm.
     ///
     /// # Errors

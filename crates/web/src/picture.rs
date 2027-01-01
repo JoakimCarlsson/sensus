@@ -1332,6 +1332,9 @@ impl Web {
     /// Reads a picture that was loaded.
     pub fn read_picture(&self, outcome: Outcome) -> Option<Loaded> {
         let response = outcome.ok()?;
+        if self.holds_back(&response, None) {
+            return None;
+        }
         let is_clean = response.tainting != Tainting::Opaque;
         let kind = response.mime().map(|mime| mime.essence);
         if kind.as_deref() == Some("image/svg+xml") {

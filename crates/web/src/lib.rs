@@ -83,6 +83,7 @@ pub mod node;
 pub mod object;
 pub mod observable;
 pub mod observer;
+pub mod opaque;
 pub mod origin;
 pub mod passkeys;
 pub mod pen;

@@ -800,13 +800,16 @@ impl Web {
                     let named = named.and_then(Encoding::for_label);
                     let text = encoding::decode(&response.body, named.unwrap_or(fallback));
                     let is_hidden = response.tainting == Tainting::Opaque;
-                    Source::Classic(Rc::new(Classic {
-                        text,
-                        name: response.url.to_string(),
-                        line: 1,
-                        base: is_hidden.then(|| "about:blank".to_owned()),
-                        is_hidden,
-                    }))
+                    match web.holds_back(&response, Some(&text)) {
+                        true => Source::Missing,
+                        false => Source::Classic(Rc::new(Classic {
+                            text,
+                            name: response.url.to_string(),
+                            line: 1,
+                            base: is_hidden.then(|| "about:blank".to_owned()),
+                            is_hidden,
+                        })),
+                    }
                 }
                 _ => Source::Missing,
             };
