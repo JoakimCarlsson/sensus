@@ -624,7 +624,8 @@ impl<'e> Matcher<'e> {
 }
 
 /// Reports whether a namespace is the wanted one.
-fn fits(rule: NamespaceRule, namespace: Namespace) -> bool {
+#[inline]
+pub(crate) fn fits(rule: NamespaceRule, namespace: Namespace) -> bool {
     match rule {
         NamespaceRule::Any | NamespaceRule::Every => true,
         NamespaceRule::Only(wanted) | NamespaceRule::Prefixed(_, wanted) => wanted == namespace,

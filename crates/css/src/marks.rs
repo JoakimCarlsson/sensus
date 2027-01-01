@@ -1,8 +1,8 @@
 //! A quick test whether an element or those around it have what a selector
 //! names. It says yes too often, but never no by mistake.
 
-use crate::selector::{Combinator, Compound, Selector, Simple};
-use dom::{Atom, NodeRef};
+use crate::selector::{Combinator, Compound, Selector, Simple, State};
+use dom::{Atom, NodeRef, name};
 
 /// Two of 256 bits for each name, id, class and attribute, one in each half.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -30,16 +30,43 @@ impl Marks {
         (wanted.0[0] & !self.0[0]) | (wanted.0[1] & !self.0[1]) == 0
     }
 
+    /// Returns a number that is most often another one for other marks.
+    #[inline]
+    pub fn digest(self) -> u64 {
+        let [one, other] = self.0;
+        let mix = |all: u64, part: u128| {
+            let all = (all.rotate_left(5) ^ part as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+            (all.rotate_left(5) ^ (part >> 64) as u64).wrapping_mul(0x517c_c1b7_2722_0a95)
+        };
+        mix(mix(0, one), other)
+    }
+
     /// Returns what an element has.
     pub fn of(node: NodeRef) -> Marks {
+        let marks = Marks::without_id(node);
+        match node.as_element() {
+            Some(element) => marks.with_id(element.id()),
+            None => marks,
+        }
+    }
+
+    /// Adds an id, unless it is empty.
+    #[inline]
+    #[must_use]
+    pub fn with_id(mut self, id: Atom) -> Marks {
+        if !id.is_empty() {
+            self.add(1, id);
+        }
+        self
+    }
+
+    /// Returns what an element has apart from its id.
+    pub fn without_id(node: NodeRef) -> Marks {
         let mut marks = Marks::default();
         let Some(element) = node.as_element() else {
             return marks;
         };
         marks.add(0, element.local);
-        if !element.id().is_empty() {
-            marks.add(1, element.id());
-        }
         for class in element.classes().iter() {
             marks.add(2, *class);
         }
@@ -47,6 +74,21 @@ impl Marks {
             marks.add(3, attribute.local);
         }
         marks
+    }
+
+    /// Calls a function with the ids an element must have to pass a compound.
+    pub fn each_id(compound: &Compound, visit: &mut dyn FnMut(Atom)) {
+        for simple in &compound.0 {
+            match simple {
+                Simple::Id(id) => visit(*id),
+                Simple::Is(list) | Simple::Where(list) | Simple::Parent(list) => {
+                    if let [only] = &list.0[..] {
+                        Marks::each_id(&only.parts[0].0, visit);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Adds what an element must have to pass a compound. If `is_quirky`, the
@@ -60,6 +102,7 @@ impl Marks {
                 Simple::Attribute(test) if test.name.exact == test.name.lower => {
                     self.add(3, test.name.lower);
                 }
+                Simple::State(State::Link | State::AnyLink) => self.add(3, name::href),
                 Simple::Is(list) | Simple::Where(list) | Simple::Parent(list) => {
                     if let [only] = &list.0[..] {
                         self.require(&only.parts[0].0, is_quirky);

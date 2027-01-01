@@ -9,7 +9,7 @@ use crate::generated::BOUNDS;
 use crate::generated::LONGHANDS;
 use crate::hints;
 use crate::marks::Marks;
-use crate::matching::{Environment, Matcher, Moved, names_host, names_scope};
+use crate::matching::{Environment, Matcher, Moved, fits, names_host, names_scope};
 use crate::media::{self, Device, Feature, compare, compare_word, number_of};
 use crate::parse;
 use crate::property::{Flow, Property};
@@ -23,7 +23,7 @@ use crate::style::{Basis, Custom, FontSizes, Style, compute, compute_font_size, 
 use crate::substitute::{Values, substitute};
 use crate::value::{Raw, Value};
 use crate::word::Word;
-use dom::{Atom, FastMap, Kind, Namespace, NodeRef, Quirks};
+use dom::{Atom, FastHasher, FastMap, FastSet, Kind, Namespace, NodeRef, Quirks};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -177,10 +177,11 @@ impl PseudoKey {
         }
     }
 
-    /// Returns a bit that stands for it, if it is one that many elements are
+    /// Returns its number below [`USUAL`], if it is one that many elements are
     /// asked for.
-    fn bit(self) -> Option<u16> {
-        let number = match self {
+    #[inline]
+    fn usual(self) -> Option<usize> {
+        Some(match self {
             PseudoKey::Before => 0,
             PseudoKey::After => 1,
             PseudoKey::Marker => 2,
@@ -191,8 +192,14 @@ impl PseudoKey {
             PseudoKey::FileSelectorButton => 7,
             PseudoKey::DetailsContent => 8,
             _ => return None,
-        };
-        Some(1 << number)
+        })
+    }
+
+    /// Returns a bit that stands for it, if it is one that many elements are
+    /// asked for.
+    #[inline]
+    fn bit(self) -> Option<u16> {
+        self.usual().map(|number| 1 << number)
     }
 
     /// Returns the pseudo-element around a part of a view transition.
@@ -416,17 +423,154 @@ impl Entry {
     }
 }
 
+/// How many classes an element can have to be looked up by what it is like.
+const MOST_CLASSES: usize = 4;
+
+/// How many numbers [`Buckets`] keep for what elements are like.
+const MOST_KNOWN: usize = 1 << 20;
+
+/// How many pseudo-elements many elements are asked for.
+const USUAL: usize = 9;
+
+/// What elements have in common that the same selectors can match, as far as
+/// that follows from the elements alone.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Likeness {
+    /// What the elements have, without their ids.
+    marks: Marks,
+    /// The classes, with empty ones at the end.
+    classes: [Atom; MOST_CLASSES],
+    /// The name.
+    local: Atom,
+    /// The namespace.
+    namespace: Namespace,
+    /// Whether they are the root of their document.
+    is_root: bool,
+}
+
+impl Hash for Likeness {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.marks.digest());
+    }
+}
+
+impl Likeness {
+    /// Returns the classes.
+    fn classes(&self) -> &[Atom] {
+        let count = self.classes.iter().take_while(|own| !own.is_empty());
+        &self.classes[..count.count()]
+    }
+
+    /// Reports whether a test of an element like this can hold, and whether it
+    /// is sure to.
+    fn judge(&self, simple: &Simple) -> (bool, bool) {
+        match simple {
+            Simple::Any(namespace) => {
+                let fits = fits(*namespace, self.namespace);
+                (fits, fits)
+            }
+            Simple::Name(namespace, name) => {
+                let fits = fits(*namespace, self.namespace);
+                let is_same = name.exact == name.lower && self.local == name.exact;
+                (fits, fits && is_same)
+            }
+            Simple::Class(class) => (true, self.classes().contains(class)),
+            Simple::Root => (self.is_root, self.is_root),
+            _ => (true, false),
+        }
+    }
+}
+
+/// What is asked about an element whose rules are looked for.
+#[derive(Clone, Copy, Debug)]
+struct Looked {
+    /// The element.
+    node: NodeRef,
+    /// The root of its tree.
+    root: NodeRef,
+    /// What it has.
+    own: Marks,
+    /// Its id.
+    id: Atom,
+    /// What it is like, unless it has too many classes.
+    likeness: Option<Likeness>,
+}
+
+impl Looked {
+    /// Looks at a node.
+    fn at(node: NodeRef) -> Looked {
+        let plain = Marks::without_id(node);
+        let mut looked = Looked {
+            node,
+            root: root_of(node),
+            own: plain,
+            id: Atom::EMPTY,
+            likeness: None,
+        };
+        let Some(element) = node.as_element() else {
+            return looked;
+        };
+        looked.id = element.id();
+        looked.own = plain.with_id(looked.id);
+        let own = element.classes();
+        if own.len() <= MOST_CLASSES {
+            let mut classes = [Atom::EMPTY; MOST_CLASSES];
+            classes[..own.len()].copy_from_slice(&own);
+            looked.likeness = Some(Likeness {
+                marks: plain,
+                classes,
+                local: element.local,
+                namespace: element.namespace,
+                is_root: is_root_element(node),
+            });
+        }
+        looked
+    }
+}
+
+/// A selector that elements like some can match, by its number.
+#[derive(Clone, Copy, Debug)]
+struct Candidate(u32);
+
+impl Candidate {
+    /// Set if all those elements match it.
+    const SURE: u32 = 1 << 31;
+    /// Set if it asks for something around the element.
+    const AROUND: u32 = 1 << 30;
+
+    /// Returns the number of the selector.
+    #[inline]
+    fn number(self) -> usize {
+        (self.0 & !(Candidate::SURE | Candidate::AROUND)) as usize
+    }
+}
+
+/// The selectors elements can match, by what those are like.
+#[derive(Default, Debug)]
+struct Known {
+    /// The selectors.
+    lists: FastMap<Likeness, Rc<[Candidate]>>,
+    /// How much is kept.
+    size: usize,
+}
+
 /// Selectors by what the element must have.
 #[derive(Default, Debug)]
 struct Buckets {
+    /// All selectors. The other lists have their numbers.
+    entries: Vec<Entry>,
     /// By id.
-    ids: FastMap<Atom, Vec<Entry>>,
+    ids: FastMap<Atom, Vec<u32>>,
     /// By class.
-    classes: FastMap<Atom, Vec<Entry>>,
+    classes: FastMap<Atom, Vec<u32>>,
     /// By name.
-    names: FastMap<Atom, Vec<Entry>>,
+    names: FastMap<Atom, Vec<u32>>,
     /// All others.
-    others: Vec<Entry>,
+    others: Vec<u32>,
+    /// The ids that selectors name for the element itself.
+    named_ids: FastSet<Atom>,
+    /// What was found for elements.
+    known: RefCell<Known>,
 }
 
 /// What a selector is looked up by.
@@ -473,58 +617,119 @@ fn keys_of(compound: &Compound, is_quirky: bool) -> Vec<Key> {
 impl Buckets {
     /// Adds a selector.
     fn add(&mut self, entry: Entry, is_quirky: bool) {
-        let keys = keys_of(&entry.selector().parts[0].0, is_quirky);
+        let number = self.entries.len() as u32;
+        let subject = &entry.selector().parts[0].0;
+        Marks::each_id(subject, &mut |id| {
+            self.named_ids.insert(id);
+        });
+        let keys = keys_of(subject, is_quirky);
+        self.entries.push(entry);
         if keys.is_empty() {
-            self.others.push(entry);
+            self.others.push(number);
             return;
         }
         for key in keys {
             let list = match key {
-                Key::Id(id) => self.ids.entry(id).or_default(),
+                Key::Id(id) => {
+                    self.named_ids.insert(id);
+                    self.ids.entry(id).or_default()
+                }
                 Key::Class(class) => self.classes.entry(class).or_default(),
                 Key::Name(name) => self.names.entry(name).or_default(),
             };
-            list.push(entry.clone());
+            list.push(number);
         }
     }
 
+    /// Calls a function with the number of every selector that can match an
+    /// element with an id, classes and a name.
+    fn each_number(&self, id: Atom, classes: &[Atom], local: Atom, visit: &mut dyn FnMut(u32)) {
+        if !id.is_empty()
+            && let Some(list) = self.ids.get(&id)
+        {
+            list.iter().for_each(|number| visit(*number));
+        }
+        if !self.classes.is_empty() {
+            for class in classes {
+                if let Some(list) = self.classes.get(class) {
+                    list.iter().for_each(|number| visit(*number));
+                }
+            }
+        }
+        if let Some(list) = self.names.get(&local) {
+            list.iter().for_each(|number| visit(*number));
+        } else if !self.names.is_empty() {
+            let lower = local.to_lowercase();
+            if lower != local
+                && let Some(list) = self.names.get(&lower)
+            {
+                list.iter().for_each(|number| visit(*number));
+            }
+        }
+        self.others.iter().for_each(|number| visit(*number));
+    }
+
     /// Calls a function with every selector that can match an element.
-    #[inline]
     fn each(&self, node: NodeRef, mut visit: impl FnMut(&Entry)) {
         let Some(element) = node.as_element() else {
             return;
         };
-        if !element.id().is_empty()
-            && let Some(list) = self.ids.get(&element.id())
-        {
-            list.iter().for_each(&mut visit);
+        let classes = element.classes();
+        self.each_number(element.id(), &classes, element.local, &mut |number| {
+            visit(&self.entries[number as usize]);
+        });
+    }
+
+    /// Returns a selector if an element like some can match it.
+    fn judge(&self, number: u32, likeness: &Likeness) -> Option<Candidate> {
+        let entry = &self.entries[number as usize];
+        if !likeness.marks.have(entry.wanted.0) {
+            return None;
         }
-        if !self.classes.is_empty() {
-            for class in element.classes().iter() {
-                if let Some(list) = self.classes.get(class) {
-                    list.iter().for_each(&mut visit);
-                }
+        let parts = &entry.selector().parts;
+        let is_visited = |simple: &Simple| matches!(simple, Simple::State(State::Visited));
+        if parts.iter().any(|part| part.0.0.iter().any(is_visited)) {
+            return None;
+        }
+        let mut is_sure = parts.len() == 1 && entry.setting.scope.is_none();
+        for simple in &parts[0].0.0 {
+            let (can_hold, holds) = likeness.judge(simple);
+            if !can_hold {
+                return None;
             }
+            is_sure &= holds;
         }
-        if let Some(list) = self.names.get(&element.local) {
-            list.iter().for_each(&mut visit);
-        } else if !self.names.is_empty() {
-            let lower = element.local.to_lowercase();
-            if lower != element.local
-                && let Some(list) = self.names.get(&lower)
-            {
-                list.iter().for_each(&mut visit);
-            }
+        let sure = if is_sure { Candidate::SURE } else { 0 };
+        let around = match entry.wanted.1 == Marks::default() {
+            true => 0,
+            false => Candidate::AROUND,
+        };
+        Some(Candidate(number | sure | around))
+    }
+
+    /// Returns the selectors that elements like some can match. None of them
+    /// names the id of the element.
+    fn candidates(&self, likeness: &Likeness) -> Rc<[Candidate]> {
+        if let Some(list) = self.known.borrow().lists.get(likeness) {
+            return list.clone();
         }
-        self.others.iter().for_each(&mut visit);
+        let mut list = Vec::new();
+        let classes = likeness.classes();
+        self.each_number(Atom::EMPTY, classes, likeness.local, &mut |number| {
+            list.extend(self.judge(number, likeness));
+        });
+        let list: Rc<[Candidate]> = list.into();
+        let mut known = self.known.borrow_mut();
+        known.size += list.len() + 32;
+        if known.size <= MOST_KNOWN {
+            known.lists.insert(*likeness, list.clone());
+        }
+        list
     }
 
     /// Reports whether there is nothing.
     fn is_empty(&self) -> bool {
-        self.ids.is_empty()
-            && self.classes.is_empty()
-            && self.names.is_empty()
-            && self.others.is_empty()
+        self.entries.is_empty()
     }
 }
 
@@ -544,8 +749,14 @@ struct Layer {
 pub struct RuleSet {
     /// Rules for elements.
     elements: Buckets,
+    /// The places in `lists` of the rules for pseudo-elements.
+    pseudos: FastMap<PseudoKey, usize>,
+    /// The same for the pseudo-elements that many elements are asked for.
+    places: [Option<usize>; USUAL],
     /// Rules for pseudo-elements.
-    pseudos: FastMap<PseudoKey, Buckets>,
+    lists: Vec<Buckets>,
+    /// The bits of the pseudo-elements there are rules for.
+    usual: u16,
     /// Rules for the host.
     hosts: Vec<Entry>,
     /// Rules for what slots show.
@@ -633,6 +844,20 @@ impl RuleSet {
         }
         set.order_layers();
         set
+    }
+
+    /// Returns the rules for elements or for a pseudo-element, if there are
+    /// any.
+    #[inline]
+    fn buckets(&self, key: Option<PseudoKey>) -> Option<&Buckets> {
+        let Some(key) = key else {
+            return Some(&self.elements);
+        };
+        let at = match key.usual() {
+            Some(number) => self.places[number],
+            None => self.pseudos.get(&key.for_rules()).copied(),
+        };
+        at.map(|at| &self.lists[at])
     }
 
     /// Returns the number of a layer inside of another one.
@@ -724,8 +949,17 @@ impl RuleSet {
                     let Some(key) = PseudoKey::of_rules(pseudo) else {
                         continue;
                     };
+                    self.usual |= key.bit().unwrap_or(0);
                     let is_quirky = self.is_quirky;
-                    self.pseudos.entry(key).or_default().add(entry, is_quirky);
+                    let next = self.lists.len();
+                    let at = *self.pseudos.entry(key).or_insert(next);
+                    if at == next {
+                        self.lists.push(Buckets::default());
+                    }
+                    if let Some(number) = key.usual() {
+                        self.places[number] = Some(at);
+                    }
+                    self.lists[at].add(entry, is_quirky);
                 }
             }
         }
@@ -990,25 +1224,88 @@ fn has_host(compound: &Compound) -> bool {
     compound.0.iter().any(names_host)
 }
 
-/// What a style that several elements share is found by.
-#[derive(Clone, PartialEq, Eq, Debug)]
-struct ShareKey {
+/// A style that several elements share, with what it was made from.
+struct Shared {
     /// The pseudo-element it is for, if it is for one.
     key: Option<PseudoKey>,
     /// The style of the parent.
-    parent: usize,
+    parent: Rc<Style>,
     /// The blocks that match, with where they come from.
     blocks: Box<[(usize, u32)]>,
+    /// The style.
+    style: Rc<Style>,
 }
 
-impl Hash for ShareKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.key.hash(state);
-        state.write_usize(self.parent);
-        for (block, level) in &self.blocks {
-            state.write_usize(*block);
-            state.write_u32(*level);
+impl Shared {
+    /// Returns what stands for a selector that matches among those a shared
+    /// style was made from.
+    #[inline]
+    fn part_of(each: &Match) -> (usize, u32) {
+        (Rc::as_ptr(&each.block) as usize, each.level.layer)
+    }
+
+    /// Returns a number that is most often another one for other styles.
+    fn digest(key: Option<PseudoKey>, parent: &Rc<Style>, matches: &[Match]) -> u64 {
+        let mut state = FastHasher::default();
+        key.hash(&mut state);
+        state.write_usize(Rc::as_ptr(parent) as usize);
+        for (block, level) in matches.iter().map(Shared::part_of) {
+            state.write_usize(block);
+            state.write_u32(level);
         }
+        state.finish()
+    }
+
+    /// Reports whether it was made from the same.
+    fn is_of(&self, key: Option<PseudoKey>, parent: &Rc<Style>, matches: &[Match]) -> bool {
+        Rc::ptr_eq(&self.parent, parent)
+            && self.key == key
+            && self.blocks.len() == matches.len()
+            && matches
+                .iter()
+                .zip(&self.blocks)
+                .all(|(each, own)| Shared::part_of(each) == *own)
+    }
+}
+
+/// Styles of pseudo-elements; nothing for those no rule is for.
+#[derive(Default)]
+struct PseudoStyles {
+    /// Those of the pseudo-elements that many elements are asked for.
+    usual: [FastMap<NodeRef, Option<Rc<Style>>>; USUAL],
+    /// Those of others.
+    others: FastMap<(NodeRef, PseudoKey), Option<Rc<Style>>>,
+}
+
+impl PseudoStyles {
+    /// Returns a style if it is known.
+    fn get(&self, node: NodeRef, key: PseudoKey) -> Option<&Option<Rc<Style>>> {
+        match key.usual() {
+            Some(number) => self.usual[number].get(&node),
+            None => self.others.get(&(node, key)),
+        }
+    }
+
+    /// Keeps a style.
+    fn insert(&mut self, node: NodeRef, key: PseudoKey, style: Option<Rc<Style>>) {
+        match key.usual() {
+            Some(number) => self.usual[number].insert(node, style),
+            None => self.others.insert((node, key), style),
+        };
+    }
+
+    /// Forgets the styles of the pseudo-elements of an element.
+    fn forget(&mut self, node: NodeRef) {
+        for styles in &mut self.usual {
+            styles.remove(&node);
+        }
+        self.others.retain(|(known, _), _| *known != node);
+    }
+
+    /// Forgets all styles.
+    fn clear(&mut self) {
+        self.usual.iter_mut().for_each(FastMap::clear);
+        self.others.clear();
     }
 }
 
@@ -1028,9 +1325,9 @@ pub struct Styles {
     /// How highlighted parts of elements look.
     overlays: RefCell<FastMap<(NodeRef, PseudoKey), Option<Overlay>>>,
     /// Those of pseudo-elements.
-    pseudos: RefCell<FastMap<(NodeRef, PseudoKey), Option<Rc<Style>>>>,
-    /// Styles by what they were made from, with the parent to keep it alive.
-    shared: RefCell<FastMap<ShareKey, (Rc<Style>, Rc<Style>)>>,
+    pseudos: RefCell<PseudoStyles>,
+    /// Styles by a number for what they were made from.
+    shared: RefCell<FastMap<u64, Vec<Shared>>>,
     /// The declarations attributes stand for, for elements that share them.
     hints: RefCell<Vec<Rc<LazyBlock>>>,
     /// What the page is shown on.
@@ -1050,13 +1347,17 @@ pub struct Styles {
     /// The pseudo-element rules are tested for.
     tested: Cell<Option<PseudoKey>>,
     /// Styles of pseudo-elements without what animations change.
-    calm_pseudos: RefCell<FastMap<(NodeRef, PseudoKey), Option<Rc<Style>>>>,
+    calm_pseudos: RefCell<PseudoStyles>,
     /// Styles without what animations change.
     calm: RefCell<FastMap<NodeRef, Rc<Style>>>,
     /// What elements and all around them have.
     marks: RefCell<FastMap<NodeRef, Marks>>,
     /// Declarations for cues without those that mean nothing there.
     cues: RefCell<Vec<Rc<LazyBlock>>>,
+    /// The element whose rules were looked for last.
+    looked: Cell<Option<Looked>>,
+    /// Places for values that are not in use.
+    spare: RefCell<Vec<Picked>>,
 }
 
 thread_local! {
@@ -1596,6 +1897,8 @@ impl Default for Styles {
             tested: Cell::new(None),
             calm_pseudos: RefCell::default(),
             cues: RefCell::default(),
+            looked: Cell::new(None),
+            spare: RefCell::default(),
         }
     }
 }
@@ -1610,6 +1913,7 @@ impl Styles {
         self.hints.borrow_mut().clear();
         self.calm.borrow_mut().clear();
         self.calm_pseudos.borrow_mut().clear();
+        self.looked.set(None);
         self.marks.borrow_mut().clear();
         self.cues.borrow_mut().clear();
     }
@@ -1618,10 +1922,9 @@ impl Styles {
     /// of it must have one yet.
     pub fn forget(&self, node: NodeRef) {
         self.cache.borrow_mut().remove(&node);
+        self.looked.set(None);
         self.overlays.borrow_mut().clear();
-        self.pseudos
-            .borrow_mut()
-            .retain(|(known, _), _| *known != node);
+        self.pseudos.borrow_mut().forget(node);
     }
 
     /// Reports whether there are rules for how elements start.
@@ -1686,14 +1989,14 @@ impl Styles {
         node: NodeRef,
         key: PseudoKey,
         outer: Rc<Style>,
-        cache: &RefCell<FastMap<(NodeRef, PseudoKey), Option<Rc<Style>>>>,
+        cache: &RefCell<PseudoStyles>,
         environment: &dyn Environment,
     ) -> Option<Rc<Style>> {
         let parts = environment.parts(node);
         let mut open = vec![key];
         let mut style = Some(outer.clone());
         while let Some(next) = open[open.len() - 1].around(parts.as_deref()) {
-            if let Some(known) = cache.borrow().get(&(node, next)) {
+            if let Some(known) = cache.borrow().get(node, next) {
                 style = known.clone();
                 break;
             }
@@ -1702,7 +2005,7 @@ impl Styles {
         while let Some(key) = open.pop() {
             let around = style.unwrap_or_else(|| outer.clone());
             style = self.compute(node, Some(key), Some(&around), environment);
-            cache.borrow_mut().insert((node, key), style.clone());
+            cache.borrow_mut().insert(node, key, style.clone());
         }
         style
     }
@@ -1868,7 +2171,7 @@ impl Styles {
     /// what slots show and for parts can be for all of them.
     fn find_styled(&self) -> u16 {
         let bits = |rules: &RuleSet| match rules.slotted.is_empty() && rules.parts.is_empty() {
-            true => rules.pseudos.keys().filter_map(|key| key.bit()).sum(),
+            true => rules.usual,
             false => u16::MAX,
         };
         let scopes = self.scopes.borrow();
@@ -1942,7 +2245,7 @@ impl Styles {
         if is_plain && !environment.is_moving(node, Some(key)) {
             return None;
         }
-        if let Some(style) = self.pseudos.borrow().get(&(node, key)) {
+        if let Some(style) = self.pseudos.borrow().get(node, key) {
             return style.clone();
         }
         if matches!(key, PseudoKey::Transition(..)) {
@@ -1951,7 +2254,7 @@ impl Styles {
         }
         let parent = self.style(node, environment);
         let style = self.compute(node, Some(key), Some(&parent), environment);
-        self.pseudos.borrow_mut().insert((node, key), style.clone());
+        self.pseudos.borrow_mut().insert(node, key, style.clone());
         style
     }
 
@@ -2060,14 +2363,27 @@ impl Styles {
         marks
     }
 
+    /// Returns what is asked about an element whose rules are looked for.
+    #[inline]
+    fn look(&self, node: NodeRef) -> Looked {
+        if let Some(looked) = self.looked.get()
+            && looked.node == node
+        {
+            return looked;
+        }
+        let looked = Looked::at(node);
+        self.looked.set(Some(looked));
+        looked
+    }
+
     /// Collects the rules of a set that match an element.
     #[allow(clippy::too_many_arguments)]
     fn collect(
         &self,
         rules: &RuleSet,
         buckets: &Buckets,
-        node: NodeRef,
-        seen: &OnceCell<(Marks, Marks)>,
+        looked: &Looked,
+        around: &OnceCell<Marks>,
         matcher: &Matcher,
         base: Level,
         environment: &dyn Environment,
@@ -2076,16 +2392,50 @@ impl Styles {
         if buckets.is_empty() {
             return;
         }
-        let (own, all) = *seen.get_or_init(|| (Marks::of(node), self.marks(node)));
+        let node = looked.node;
+        let all = || *around.get_or_init(|| self.marks(node));
+        let is_named = !looked.id.is_empty() && buckets.named_ids.contains(&looked.id);
+        if let Some(likeness) = looked.likeness.as_ref().filter(|_| !is_named) {
+            for candidate in &*buckets.candidates(likeness) {
+                let entry = &buckets.entries[candidate.number()];
+                if candidate.0 & Candidate::AROUND != 0 && !all().have(entry.wanted.1) {
+                    continue;
+                }
+                let is_sure = candidate.0 & Candidate::SURE != 0;
+                self.check(
+                    rules,
+                    entry,
+                    node,
+                    None,
+                    is_sure,
+                    matcher,
+                    base,
+                    environment,
+                    out,
+                );
+            }
+            return;
+        }
         buckets.each(node, |entry| {
-            if own.have(entry.wanted.0) && all.have(entry.wanted.1) {
-                self.check(rules, entry, node, None, matcher, base, environment, out);
+            if looked.own.have(entry.wanted.0) && all().have(entry.wanted.1) {
+                self.check(
+                    rules,
+                    entry,
+                    node,
+                    None,
+                    false,
+                    matcher,
+                    base,
+                    environment,
+                    out,
+                );
             }
         });
     }
 
     /// Adds the declarations of a selector if it matches. `part` is the element
-    /// in a shadow tree of the browser that its pseudo-element stands for.
+    /// in a shadow tree of the browser that its pseudo-element stands for, and
+    /// `is_sure` tells that the element is known to match.
     #[allow(clippy::too_many_arguments)]
     fn check(
         &self,
@@ -2093,6 +2443,7 @@ impl Styles {
         entry: &Entry,
         node: NodeRef,
         part: Option<NodeRef>,
+        is_sure: bool,
         matcher: &Matcher,
         base: Level,
         environment: &dyn Environment,
@@ -2110,7 +2461,7 @@ impl Styles {
         let mut nearness = 0;
         match &entry.setting.scope {
             None => {
-                if !matcher.matches_one(selector, node) {
+                if !is_sure && !matcher.matches_one(selector, node) {
                     return;
                 }
             }
@@ -2393,24 +2744,15 @@ impl Styles {
     ) -> Vec<Match> {
         let was_inside = self.is_inside.replace(is_around(node, tested));
         let was_tested = self.tested.replace(tested);
-        let mut out = Vec::with_capacity(16);
+        let mut out = Vec::with_capacity(if key.is_none() { 16 } else { 0 });
         let matcher = Matcher::new(environment);
-        let seen = OnceCell::new();
+        let looked = self.look(node);
+        let around = OnceCell::new();
         let level = |origin, context| Level {
             origin,
             context,
             is_inline: false,
             layer: 0,
-        };
-        let empty = Buckets::default();
-        let buckets = |rules: &'_ RuleSet| -> *const Buckets {
-            match key {
-                None => &rules.elements,
-                Some(key) => rules
-                    .pseudos
-                    .get(&key.for_rules())
-                    .map_or(&raw const empty, |found| found),
-            }
         };
         let is_quirky = node
             .owner()
@@ -2421,17 +2763,18 @@ impl Styles {
             .into_iter()
             .flatten()
         {
-            let found = unsafe { &*buckets(rules) };
-            self.collect(
-                rules,
-                found,
-                node,
-                &seen,
-                &matcher,
-                browser,
-                environment,
-                &mut out,
-            );
+            if let Some(found) = rules.buckets(key) {
+                self.collect(
+                    rules,
+                    found,
+                    &looked,
+                    &around,
+                    &matcher,
+                    browser,
+                    environment,
+                    &mut out,
+                );
+            }
         }
         let own = match key {
             Some(PseudoKey::Transition(part, Some(name))) => {
@@ -2453,7 +2796,7 @@ impl Styles {
             });
         }
         let scopes = self.scopes.borrow();
-        let root = root_of(node);
+        let root = looked.root;
         let mut depth = 0;
         let mut at = root;
         while let Some(shadow) = at.as_shadow() {
@@ -2467,21 +2810,22 @@ impl Styles {
         if let Some(shadow) = browsers {
             let matcher = matcher.with_host(Some(shadow.host));
             let rules = CONTROLS.with(Rc::clone);
-            let found = unsafe { &*buckets(&rules) };
             let own = Level {
                 context: browser.context + 1,
                 ..browser
             };
-            self.collect(
-                &rules,
-                found,
-                node,
-                &seen,
-                &matcher,
-                own,
-                environment,
-                &mut out,
-            );
+            if let Some(found) = rules.buckets(key) {
+                self.collect(
+                    &rules,
+                    found,
+                    &looked,
+                    &around,
+                    &matcher,
+                    own,
+                    environment,
+                    &mut out,
+                );
+            }
             if key.is_none() {
                 let outer = level(Origin::Page, context(depth - 1));
                 self.collect_named(node, shadow.host, outer, &scopes, environment, &mut out);
@@ -2489,18 +2833,19 @@ impl Styles {
         } else if let Some(rules) = scopes.get(&root) {
             let host = root.as_shadow().map(|shadow| shadow.host);
             let matcher = matcher.with_host(host);
-            let found = unsafe { &*buckets(rules) };
             let base = level(Origin::Page, context(depth));
-            self.collect(
-                rules,
-                found,
-                node,
-                &seen,
-                &matcher,
-                base,
-                environment,
-                &mut out,
-            );
+            if let Some(found) = rules.buckets(key) {
+                self.collect(
+                    rules,
+                    found,
+                    &looked,
+                    &around,
+                    &matcher,
+                    base,
+                    environment,
+                    &mut out,
+                );
+            }
         }
         if let Some(shadow) = node.shadow()
             && let Some(rules) = scopes.get(&shadow)
@@ -2514,14 +2859,14 @@ impl Styles {
                         entry,
                         node,
                         None,
+                        false,
                         &matcher,
                         base,
                         environment,
                         &mut out,
                     );
                 }
-            } else {
-                let found = unsafe { &*buckets(rules) };
+            } else if let Some(found) = rules.buckets(key) {
                 found.each(node, |entry| {
                     if has_host(&entry.selector().parts[0].0) {
                         self.check(
@@ -2529,6 +2874,7 @@ impl Styles {
                             entry,
                             node,
                             None,
+                            false,
                             &matcher,
                             base,
                             environment,
@@ -2624,13 +2970,14 @@ impl Styles {
                     entry,
                     host,
                     Some(node),
+                    false,
                     &matcher,
                     base,
                     environment,
                     out,
                 );
             };
-            if let Some(found) = rules.pseudos.get(&key) {
+            if let Some(found) = rules.buckets(Some(key)) {
                 found.each(host, &mut check);
             }
             if name != CUE_PART {
@@ -2807,18 +3154,15 @@ impl Styles {
                 (each.level, each.specificity, each.nearness, each.order)
             });
         }
-        let share = can_share.then(|| ShareKey {
-            key,
-            parent: parent.map_or(0, |parent| Rc::as_ptr(parent) as usize),
-            blocks: matches
-                .iter()
-                .map(|each| (Rc::as_ptr(&each.block) as usize, each.level.layer))
-                .collect(),
+        let share = parent.filter(|_| can_share).map(|parent| {
+            let number = Shared::digest(key, parent, &matches);
+            (number, parent)
         });
-        if let Some(share) = &share
-            && let Some((style, _)) = self.shared.borrow().get(share)
+        if let Some((number, parent)) = &share
+            && let Some(list) = self.shared.borrow().get(number)
+            && let Some(own) = list.iter().find(|own| own.is_of(key, parent, &matches))
         {
-            return Some(style.clone());
+            return Some(own.style.clone());
         }
         let is_root = key.is_none() && is_root_element(node);
         let pick =
@@ -2841,13 +3185,17 @@ impl Styles {
         if !tried.is_empty() {
             Rc::make_mut(&mut style).tried = Some(tried.into());
         }
-        if let Some(share) = share
+        if let Some((number, parent)) = share
             && !is_own
-            && let Some(parent) = parent
         {
-            self.shared
-                .borrow_mut()
-                .insert(share, (style.clone(), parent.clone()));
+            let made = Shared {
+                key,
+                parent: parent.clone(),
+                blocks: matches.iter().map(Shared::part_of).collect(),
+                style: style.clone(),
+            };
+            let mut shared = self.shared.borrow_mut();
+            shared.entry(number).or_default().push(made);
         }
         Some(style)
     }
@@ -2955,7 +3303,7 @@ impl Styles {
         let parent = parent.unwrap_or(&initial);
         let device = self.device.get();
         let mut style = Style::child_of(parent);
-        let mut picked = Picked::new();
+        let mut picked = self.spare_picked();
         let mut custom: FastMap<Atom, Pick> = FastMap::default();
         let flow = {
             let mut has_flow = false;
@@ -2975,7 +3323,7 @@ impl Styles {
         };
         let mut is_own = false;
         if flow {
-            let mut first = Picked::new();
+            let mut first = self.spare_picked();
             let mut none = FastMap::default();
             pick_values(
                 matches,
@@ -3001,6 +3349,7 @@ impl Styles {
                     style.set(property, value);
                 }
             }
+            self.keep_picked(first);
         }
         pick_values(
             matches,
@@ -3361,7 +3710,7 @@ impl Styles {
                 style.set(width, Value::px(3.0 * zoom));
             }
         }
-        for number in std::mem::take(&mut picked.touched) {
+        for number in picked.touched.iter().copied() {
             if let Some(value) = picked.values[number as usize]
                 .take()
                 .and_then(|pick| pick.value)
@@ -3382,7 +3731,23 @@ impl Styles {
         style.is_dressed = key.is_none()
             && style.word(Property::APPEARANCE) != Word::NONE
             && matches.iter().any(dresses);
+        self.keep_picked(picked);
         (style, is_own || asked.get())
+    }
+
+    /// Returns places for values without any.
+    fn spare_picked(&self) -> Picked {
+        let spare = self.spare.borrow_mut().pop();
+        spare.unwrap_or_else(Picked::new)
+    }
+
+    /// Keeps the places for values to be used again.
+    fn keep_picked(&self, mut picked: Picked) {
+        for number in &picked.touched {
+            picked.values[*number as usize] = None;
+        }
+        picked.touched.clear();
+        self.spare.borrow_mut().push(picked);
     }
 }
 
