@@ -429,6 +429,8 @@ pub struct Web {
     /// Whether nothing is skipped for being far from the view, as more than that
     /// is drawn.
     pub shows_all: crate::info::Noted<bool>,
+    /// The fonts that were read and are in use, by the hash of their files.
+    pub read_fonts: RefCell<dom::FastMap<Vec<u8>, std::sync::Weak<font::Face>>>,
     /// Whether programs want to be told about animations of style sheets.
     pub hears_motion: Cell<bool>,
     /// Whether there was a shadow root.
@@ -524,6 +526,7 @@ impl Web {
             notifies: Cell::new(false),
             is_unseen: Cell::new(false),
             shows_all: crate::info::Noted::new(false),
+            read_fonts: RefCell::default(),
             hears_motion: Cell::new(false),
             has_shadows: Cell::new(false),
             has_chosen_copies: Cell::new(false),
