@@ -14,6 +14,8 @@ use std::ops::Range;
 pub enum Container {
     /// A grid.
     Grid,
+    /// Lanes items are stacked in.
+    Lanes,
     /// A box with flexible items.
     Flex,
     /// A box with columns.
@@ -29,6 +31,8 @@ pub struct Joint {
     pub far: Len,
     /// The number of the gap that crosses here.
     pub cross: Option<usize>,
+    /// The number of another one that does, from the other side.
+    pub other: Option<usize>,
 }
 
 /// A gap between two joints.
@@ -40,6 +44,8 @@ pub struct Stretch {
     pub before: bool,
     /// Whether there is something on the side after it.
     pub after: bool,
+    /// Whether there is something in the lanes on its sides, here or elsewhere.
+    pub is_near: bool,
 }
 
 /// A stretch with something on both sides.
@@ -47,6 +53,7 @@ const OPEN: Stretch = Stretch {
     is_blocked: false,
     before: true,
     after: true,
+    is_near: true,
 };
 
 /// One gap.
@@ -60,6 +67,9 @@ pub struct Gap {
     pub joints: Vec<Joint>,
     /// What is between each joint and the next.
     pub stretches: Vec<Stretch>,
+    /// Which of how many gaps it is when values are given out, if that does not
+    /// follow from its place in the list.
+    pub turn: Option<(usize, usize)>,
 }
 
 /// The gaps of a box.
@@ -101,7 +111,7 @@ impl Gaps {
     /// seen. One that meets the end of a column or page is not.
     pub fn shows_row(&self, gap: &Gap) -> bool {
         let start = gap.at - gap.space.half();
-        start >= self.seen.0 && start + gap.space < self.seen.1
+        start > self.seen.0 && start + gap.space < self.seen.1
     }
 }
 
@@ -117,6 +127,7 @@ fn end(at: Len) -> Joint {
         near: at,
         far: at,
         cross: None,
+        other: None,
     }
 }
 
@@ -146,6 +157,7 @@ pub fn between_tracks(
             near: pair[0].0 + pair[0].1,
             far: pair[1].0,
             cross: Some(number),
+            other: None,
         });
     }
     joints.push(end(last.0 + last.1));
@@ -160,9 +172,11 @@ pub fn between_tracks(
                     }),
                     before: taken[number * along.len() + row],
                     after: taken[(number + 1) * along.len() + row],
+                    is_near: false,
                 })
                 .collect();
             Gap {
+                turn: None,
                 at: (pair[0].0 + pair[0].1 + pair[1].0).half(),
                 space: pair[1].0 - pair[0].0 - pair[0].1,
                 joints: joints.clone(),
@@ -176,116 +190,204 @@ pub fn between_tracks(
 pub struct Laid {
     /// The lanes it is in.
     pub lanes: Range<usize>,
-    /// Where it starts in the direction items are stacked in.
+    /// Where it was put in the direction items are stacked in.
     pub start: Len,
-    /// Where it ends there.
-    pub end: Len,
+    /// Where it starts and ends there with its margins once it is aligned.
+    pub place: (Len, Len),
+    /// The lanes some part of it is in.
+    pub reached: Range<usize>,
 }
 
-/// Returns the gaps between grid lanes, and those between the items in them.
-/// `lanes` are where each lane starts with its size, `gap` the space between two
-/// items in a lane and `size` how far the lanes go. A gap between lanes ends
-/// where an item spans it.
+/// The items in one of some grid lanes.
+struct Lane<'a> {
+    /// The items, from start to end.
+    items: Vec<&'a Laid>,
+    /// Those with a gap before them, which are numbered from `first` on.
+    followers: Vec<&'a Laid>,
+    /// The number of its first gap among those of all lanes.
+    first: usize,
+}
+
+/// Returns places without those that overlap others, which are joined to them.
+fn joined(places: impl Iterator<Item = (Len, Len)>) -> Vec<(Len, Len)> {
+    let mut all: Vec<(Len, Len)> = places.filter(|own| own.1 > own.0).collect();
+    all.sort_unstable();
+    let mut found: Vec<(Len, Len)> = Vec::with_capacity(all.len());
+    for own in all {
+        match found.last_mut() {
+            Some(last) if own.0 <= last.1 => last.1 = last.1.max(own.1),
+            _ => found.push(own),
+        }
+    }
+    found
+}
+
+/// Reports whether one of some places, which are in order and do not overlap,
+/// has a part between two others.
+fn has_part(places: &[(Len, Len)], from: Len, to: Len) -> bool {
+    let next = places.partition_point(|own| own.1 <= from);
+    places.get(next).is_some_and(|own| own.0 < to)
+}
+
+/// Puts the joints of a gap that runs from `from` to `to` in order. Those that
+/// overlap become one.
+fn in_order(mut all: Vec<Joint>, (from, to): (Len, Len)) -> Vec<Joint> {
+    all.sort_unstable_by_key(|joint| (joint.near, std::cmp::Reverse(joint.far)));
+    let mut joints = vec![end(from)];
+    for mut joint in all {
+        if joint.far <= from || joint.near >= to {
+            continue;
+        }
+        joint.near = joint.near.max(from);
+        joint.far = joint.far.min(to);
+        let is_edge = joint.near == joint.far && joint.cross.is_none();
+        let is_only = joints.len() == 1;
+        match joints.last_mut() {
+            Some(last) if is_edge && joint.near <= last.far => {}
+            Some(last) if !is_only && (joint.near < last.far || joint.near == last.near) => {
+                last.far = last.far.max(joint.far);
+                if last.cross.is_none() {
+                    last.cross = joint.cross;
+                } else {
+                    last.other = joint.cross.or(last.other);
+                }
+            }
+            _ => joints.push(joint),
+        }
+    }
+    joints.push(end(to));
+    joints
+}
+
+/// Returns the gap between two lanes next to each other, which are `number` and
+/// the one after it. `gap` is the space between two items in a lane.
+fn beside_lanes(
+    pair: &[(Len, Len)],
+    sides: &[Lane],
+    number: usize,
+    gap: Len,
+    ends: (Len, Len),
+) -> Gap {
+    let spans = |item: &&&Laid| item.lanes.contains(&number) && item.lanes.contains(&(number + 1));
+    let mut all = Vec::new();
+    for side in sides {
+        for (at, item) in side.followers.iter().enumerate() {
+            all.push(Joint {
+                near: item.start - gap,
+                far: item.start,
+                cross: Some(side.first + at),
+                other: None,
+            });
+        }
+        let places = side.items.iter().map(|item| item.place);
+        let edges = places.filter(|own| own.1 > own.0);
+        all.extend(edges.flat_map(|own| [end(own.0), end(own.1)]));
+    }
+    let spanning = joined(sides[0].items.iter().filter(spans).map(|item| item.place));
+    for own in &spanning {
+        for near in [own.0 - gap, own.1] {
+            all.push(Joint {
+                near,
+                far: near + gap,
+                cross: None,
+                other: None,
+            });
+        }
+    }
+    let joints = in_order(all, ends);
+    let taken = [0, 1].map(|side: usize| {
+        let mut own = sides[side].items.clone();
+        own.retain(|item| item.reached.contains(&(number + side)));
+        joined(own.iter().map(|item| item.place))
+    });
+    let is_near = sides.iter().any(|side| !side.items.is_empty());
+    let stretches = joints.windows(2).map(|own| {
+        let (from, to) = (own[0].far, own[1].near);
+        Stretch {
+            is_blocked: has_part(&spanning, from, to),
+            before: has_part(&taken[0], from, to),
+            after: has_part(&taken[1], from, to),
+            is_near,
+        }
+    });
+    Gap {
+        at: (pair[0].0 + pair[0].1 + pair[1].0).half(),
+        space: pair[1].0 - pair[0].0 - pair[0].1,
+        stretches: stretches.collect(),
+        joints,
+        turn: None,
+    }
+}
+
+/// Returns the gaps between grid lanes, and those between the items in them, of
+/// which each lane has its own. `lanes` are where each lane starts with its size,
+/// `gap` the space between two items in a lane and `ends` where the lanes start
+/// and end. A gap between lanes ends where an item spans it.
 pub fn between_lanes(
     lanes: &[(Len, Len)],
     items: &[Laid],
     gap: Len,
-    size: Len,
+    ends: (Len, Len),
 ) -> (Vec<Gap>, Vec<Gap>) {
-    let is_after = |item: &Laid| {
-        let mut others = items.iter();
-        others.any(|other| {
-            other.start < item.start
-                && other.lanes.start < item.lanes.end
-                && item.lanes.start < other.lanes.end
-        })
+    let mut sorted: Vec<&Laid> = items.iter().collect();
+    sorted.sort_by_key(|item| item.start);
+    let new_lane = || Lane {
+        items: Vec::new(),
+        followers: Vec::new(),
+        first: 0,
     };
-    let followers: Vec<&Laid> = items.iter().filter(|item| is_after(item)).collect();
-    let inner = followers.iter().map(|item| {
-        let own = &lanes[item.lanes.clone()];
-        let (first, last) = (own[0], own[own.len() - 1]);
-        let crossing = own.windows(2).enumerate().map(|(at, pair)| Joint {
-            near: pair[0].0 + pair[0].1,
-            far: pair[1].0,
-            cross: Some(item.lanes.start + at),
+    let mut sides: Vec<Lane> = lanes.iter().map(|_| new_lane()).collect();
+    for item in sorted {
+        let own = &mut sides[item.lanes.clone()];
+        let is_after = own.iter().any(|lane| {
+            lane.items
+                .first()
+                .is_some_and(|other| other.start < item.start)
         });
-        let before = item.lanes.start.checked_sub(1).map(|lane| Joint {
-            near: lanes[lane].0 + lanes[lane].1,
-            far: first.0,
-            cross: Some(lane),
+        for lane in own {
+            lane.items.push(item);
+            if is_after {
+                lane.followers.push(item);
+            }
+        }
+    }
+    let mut inner = Vec::new();
+    for (number, lane) in sides.iter_mut().enumerate() {
+        lane.first = inner.len();
+        let (from, to) = (lanes[number].0, lanes[number].0 + lanes[number].1);
+        let before = number.checked_sub(1).map(|other| Joint {
+            near: lanes[other].0 + lanes[other].1,
+            far: from,
+            cross: Some(other),
+            other: None,
         });
-        let after = lanes.get(item.lanes.end).map(|lane| Joint {
-            near: last.0 + last.1,
-            far: lane.0,
-            cross: Some(item.lanes.end - 1),
+        let after = lanes.get(number + 1).map(|next| Joint {
+            near: to,
+            far: next.0,
+            cross: Some(number),
+            other: None,
         });
-        let mut joints = vec![before.unwrap_or(end(first.0))];
-        joints.extend(crossing);
-        joints.push(after.unwrap_or(end(last.0 + last.1)));
-        Gap {
+        let joints = [before.unwrap_or(end(from)), after.unwrap_or(end(to))];
+        let count = lane.followers.len();
+        let first = lane.items.first().map_or(Len::ZERO, |item| item.start);
+        inner.extend(lane.followers.iter().enumerate().map(|(at, item)| Gap {
             at: item.start - gap.half(),
             space: gap,
-            stretches: vec![OPEN; joints.len() - 1],
-            joints,
-        }
-    });
-    let outer = lanes.windows(2).enumerate().map(|(number, pair)| {
-        let touches =
-            |item: &Laid| item.lanes.contains(&number) || item.lanes.contains(&(number + 1));
-        let spans =
-            |item: &Laid| item.lanes.contains(&number) && item.lanes.contains(&(number + 1));
-        let mut crossing: Vec<Joint> = Vec::new();
-        for (cross, item) in followers.iter().enumerate().filter(|own| touches(own.1)) {
-            crossing.push(Joint {
-                near: item.start - gap,
-                far: item.start,
-                cross: Some(cross),
-            });
-        }
-        for item in items.iter().filter(|item| spans(item) && item.end < size) {
-            let has_next = crossing.iter().any(|joint| joint.near == item.end);
-            if !has_next {
-                crossing.push(Joint {
-                    near: item.end,
-                    far: (item.end + gap).min(size),
-                    cross: None,
-                });
-            }
-        }
-        crossing.sort_unstable_by_key(|joint| (joint.near, joint.far));
-        let mut joints = vec![end(Len::ZERO)];
-        for joint in crossing {
-            match joints.last_mut() {
-                Some(last) if last.far > Len::ZERO && joint.near < last.far => {
-                    last.far = last.far.max(joint.far);
-                }
-                _ => joints.push(joint),
-            }
-        }
-        joints.push(end(size));
-        let stretches = joints.windows(2).map(|own| {
-            let (from, to) = (own[0].far, own[1].near);
-            let seen = |item: &&Laid| item.start < to && item.end > from;
-            let has = |lane: usize| {
-                items
-                    .iter()
-                    .filter(seen)
-                    .any(|item| item.lanes.contains(&lane))
-            };
-            Stretch {
-                is_blocked: items.iter().filter(seen).any(spans),
-                before: has(number),
-                after: has(number + 1),
-            }
-        });
-        Gap {
-            at: (pair[0].0 + pair[0].1 + pair[1].0).half(),
-            space: pair[1].0 - pair[0].0 - pair[0].1,
-            stretches: stretches.collect(),
-            joints,
-        }
-    });
-    (outer.collect(), inner.collect())
+            joints: joints.to_vec(),
+            stretches: vec![Stretch {
+                is_blocked: false,
+                before: first < item.start,
+                after: true,
+                is_near: true,
+            }],
+            turn: Some((at, count)),
+        }));
+    }
+    let outer = lanes
+        .windows(2)
+        .enumerate()
+        .map(|(number, pair)| beside_lanes(pair, &sides[number..number + 2], number, gap, ends));
+    (outer.collect(), inner)
 }
 
 /// A line of flexible items.
@@ -323,6 +425,7 @@ pub fn between_items(
         near: near.min(far),
         far: near.max(far),
         cross: Some(cross),
+        other: None,
     };
     let mut inner = Vec::new();
     let mut spaces = Vec::new();
@@ -349,6 +452,7 @@ pub fn between_items(
             };
             spaces.push((before.1, after.0));
             inner.push(Gap {
+                turn: None,
                 at: (before.1 + after.0).half(),
                 space: after.0 - before.1,
                 joints: vec![low, high],
@@ -381,6 +485,7 @@ pub fn between_items(
             }
             joints.push(end(size.0));
             Gap {
+                turn: None,
                 at: (*near + *far).half(),
                 space: *far - *near,
                 stretches: vec![OPEN; joints.len() - 1],
@@ -391,38 +496,129 @@ pub fn between_items(
     (inner, outer)
 }
 
+/// The space between two rows of columns.
+#[derive(Clone, Copy, Debug)]
+pub struct RowGap {
+    /// Its number.
+    pub number: usize,
+    /// Where it starts.
+    pub from: Len,
+    /// Where it ends.
+    pub to: Len,
+    /// Whether it is seen, and not where a column or page around it ends.
+    pub is_shown: bool,
+}
+
+/// A row of columns.
+#[derive(Clone, Copy, Debug)]
+pub struct Row {
+    /// Where it starts.
+    pub start: Len,
+    /// How high it is.
+    pub height: Len,
+    /// How many of its columns have content.
+    pub columns: usize,
+    /// The gap before it, if it does not follow a spanning box.
+    pub before: Option<RowGap>,
+}
+
 /// Returns the gaps between columns. `columns` are where each starts with its
-/// width, `parts` the stretches of columns between spanning boxes: where each
-/// starts, its height and how many columns have content.
-pub fn between_columns(columns: &[(Len, Len)], parts: &[(Len, Len, usize)]) -> Vec<Gap> {
-    let joints: Vec<Joint> = parts
-        .iter()
-        .flat_map(|(top, height, _)| [end(*top), end(*top + *height)])
-        .collect();
+/// width, `rows` the rows of them.
+pub fn between_columns(columns: &[(Len, Len)], rows: &[Row]) -> Vec<Gap> {
+    let mut joints: Vec<Joint> = Vec::new();
+    let mut parts: Vec<Option<usize>> = Vec::new();
+    for row in rows {
+        if let Some(last) = joints.pop() {
+            match row.before.filter(|gap| gap.from <= last.near) {
+                Some(gap) => joints.push(Joint {
+                    near: last.near,
+                    far: row.start,
+                    cross: gap.is_shown.then_some(gap.number),
+                    other: None,
+                }),
+                None => {
+                    joints.push(last);
+                    joints.push(end(row.start));
+                    parts.push(None);
+                }
+            }
+        } else {
+            joints.push(end(row.start));
+        }
+        joints.push(end(row.start + row.height));
+        parts.push(Some(row.columns));
+    }
     columns
         .windows(2)
         .enumerate()
         .map(|(number, pair)| {
-            let mut stretches = Vec::with_capacity(joints.len());
-            for (_, _, used) in parts {
-                if !stretches.is_empty() {
-                    stretches.push(Stretch {
-                        is_blocked: true,
-                        ..OPEN
-                    });
-                }
-                stretches.push(Stretch {
+            let stretches = parts.iter().map(|used| match used {
+                Some(used) => Stretch {
                     is_blocked: false,
                     before: number < *used,
                     after: number + 1 < *used,
-                });
-            }
+                    is_near: false,
+                },
+                None => Stretch {
+                    is_blocked: true,
+                    ..OPEN
+                },
+            });
             Gap {
+                turn: None,
                 at: (pair[0].0 + pair[0].1 + pair[1].0).half(),
                 space: pair[1].0 - pair[0].0 - pair[0].1,
                 joints: joints.clone(),
-                stretches,
+                stretches: stretches.collect(),
             }
         })
         .collect()
+}
+
+/// Returns the gaps between rows of columns in a content box of a width.
+/// `columns` are where each starts with its width.
+pub fn between_rows(columns: &[(Len, Len)], width: Len, rows: &[Row]) -> Vec<Gap> {
+    let mut joints = vec![end(Len::ZERO)];
+    for (number, pair) in columns.windows(2).enumerate() {
+        joints.push(Joint {
+            near: pair[0].0 + pair[0].1,
+            far: pair[1].0,
+            cross: Some(number),
+            other: None,
+        });
+    }
+    joints.push(end(width));
+    let mut gaps: Vec<Gap> = Vec::new();
+    let mut above = 0;
+    for row in rows {
+        if let Some(gap) = row.before {
+            gaps.resize_with(gap.number, || Gap {
+                turn: None,
+                at: Len::ZERO,
+                space: Len::ZERO,
+                joints: Vec::new(),
+                stretches: Vec::new(),
+            });
+            let stretches = (0..columns.len()).map(|column| Stretch {
+                is_blocked: false,
+                before: column < above,
+                after: column < row.columns,
+                is_near: false,
+            });
+            let is_shown = gap.is_shown;
+            gaps.push(Gap {
+                turn: None,
+                at: (gap.from + gap.to).half(),
+                space: gap.to - gap.from,
+                joints: if is_shown { joints.clone() } else { Vec::new() },
+                stretches: if is_shown {
+                    stretches.collect()
+                } else {
+                    Vec::new()
+                },
+            });
+        }
+        above = row.columns;
+    }
+    gaps
 }

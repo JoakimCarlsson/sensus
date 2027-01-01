@@ -15,6 +15,7 @@ use dom::{FastMap, NodeRef};
 use gc::{AnyGc, Gc, Marker, Trace};
 use js::object::Obj;
 use js::string::JsStr;
+use js::symbol::Key;
 use js::value::{Kind, Result, Thrown, Value};
 use js::vm::{Module, Realm, Vm};
 use std::cell::{Cell, RefCell};
@@ -63,6 +64,8 @@ pub struct Scope {
     pub nesting: Cell<u32>,
     /// What it sees of windows and locations of other origins.
     pub strangers: RefCell<Vec<(Obj, Obj)>>,
+    /// The `blob:` addresses it gave out, which go when it does.
+    pub blob_urls: RefCell<Vec<String>>,
     /// What it does before the next picture.
     pub callbacks: crate::frame::Callbacks,
     /// What it measured.
@@ -266,12 +269,22 @@ pub struct Roots {
     pub reactions: RefCell<Vec<Vec<NodeRef>>>,
     /// Elements whose reactions run in a microtask.
     pub late_reactions: RefCell<Vec<NodeRef>>,
+    /// What servers allowed when they were asked before requests.
+    pub grants: RefCell<Vec<crate::fetching::Grant>>,
+    /// Whether the documents of each origin have agents of their own, as the
+    /// first of them decided.
+    pub clusters: RefCell<FastMap<String, bool>>,
+    /// The form-associated custom elements, which changes of the tree may
+    /// have something to tell.
+    pub faces: RefCell<Vec<NodeRef>>,
     /// The constructors that run for definitions, with their registries.
     pub constructing: RefCell<Vec<(Value, Gc<crate::custom::Registry>)>>,
     /// Observers of mutations.
     pub observers: RefCell<Vec<Obj>>,
     /// Observers of places and sizes.
     pub lookers: crate::sight::Lookers,
+    /// Smooth scrolls that are under way.
+    pub glides: crate::glide::Glides,
     /// Slots whose nodes changed.
     pub slots: RefCell<Vec<NodeRef>>,
     /// Ranges that follow changes.
@@ -332,6 +345,7 @@ unsafe impl Trace for Roots {
             list.trace(marker);
         }
         self.late_reactions.borrow().trace(marker);
+        self.faces.borrow().trace(marker);
         for (class, registry) in &*self.constructing.borrow() {
             class.trace(marker);
             registry.trace(marker);
@@ -339,6 +353,7 @@ unsafe impl Trace for Roots {
         self.observers.borrow().trace(marker);
         self.drawings.borrow().trace(marker);
         self.lookers.trace(marker);
+        self.glides.trace(marker);
         self.slots.borrow().trace(marker);
         self.ranges.trace(marker);
         self.iterators.trace(marker);
@@ -588,6 +603,7 @@ impl Web {
                     visitor: Cell::new(0),
                     nesting: Cell::new(0),
                     strangers: RefCell::default(),
+                    blob_urls: RefCell::default(),
                     callbacks: crate::frame::Callbacks::default(),
                     timeline: crate::timing::Timeline::default(),
                     queries: RefCell::default(),
@@ -669,6 +685,24 @@ impl Web {
     /// Reports whether the current program can share memory with others.
     pub fn is_isolated(&self) -> bool {
         self.scope().is_isolated.get()
+    }
+
+    /// Reports whether a global object is not to have a name, as one without
+    /// memory to share has no `SharedArrayBuffer`.
+    pub fn is_withheld(&self, global: Obj, key: Key) -> bool {
+        key == self.key("SharedArrayBuffer")
+            && self
+                .scope_of(global)
+                .is_some_and(|scope| !scope.is_isolated.get())
+    }
+
+    /// Takes `SharedArrayBuffer` from a new global object whose program cannot
+    /// share memory with others, as other browsers do, if it has one already.
+    pub fn hide_shared_memory(&self, global: Obj, is_isolated: bool) {
+        let key = self.key("SharedArrayBuffer");
+        if !is_isolated && global.find(key).is_some() {
+            global.remove(self, key);
+        }
     }
 
     /// Runs a program of the page in a realm and what is to be done after it.

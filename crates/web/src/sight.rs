@@ -282,6 +282,25 @@ fn shared(one: Rect, other: Rect) -> Option<Rect> {
     (right >= x && bottom >= y).then(|| [x, y, right - x, bottom - y])
 }
 
+/// Takes what is seen of an element back into the coordinates of its own
+/// window, where it lies at `own` there and at `whole` in the outermost one.
+fn returned(seen: Rect, whole: Rect, own: Rect) -> Rect {
+    let scale = |at: usize| {
+        if whole[at] == 0.0 {
+            1.0
+        } else {
+            own[at] / whole[at]
+        }
+    };
+    let (across, down) = (scale(2), scale(3));
+    [
+        own[0] + (seen[0] - whole[0]) * across,
+        own[1] + (seen[1] - whole[1]) * down,
+        seen[2] * across,
+        seen[3] * down,
+    ]
+}
+
 /// What was found out about an element and a root.
 struct Look {
     /// Where the root is, if a program may know.
@@ -333,10 +352,16 @@ impl Web {
             seen: None,
         };
         let Some((scene, view)) = self.view_of(document) else {
+            look.root = look.root.map(|_| [0.0; 4]);
             return look;
         };
         let rects = crate::boxes::element_rects(&scene, &view, target);
-        if rects.is_empty() || !crate::node::is_connected(target) {
+        let is_apart = own.root.is_some() && root_node.owner() != document;
+        if is_apart || rects.is_empty() || !crate::node::is_connected(target) {
+            look.root = look.root.map(|_| [0.0; 4]);
+            if !is_apart && !rects.is_empty() {
+                look.target = crate::boxes::union(&rects);
+            }
             return look;
         }
         look.target = crate::boxes::union(&rects);
@@ -377,7 +402,8 @@ impl Web {
     }
 
     /// Cuts a rectangle by all that hides parts of it up to a root. Returns
-    /// nothing if nothing is left, or the root is not around the element.
+    /// nothing if nothing is left, or the root is not around the element. What
+    /// is left is given in the coordinates of the element's own window.
     fn clipped(
         &self,
         own: &SeerData,
@@ -389,7 +415,10 @@ impl Web {
     ) -> Option<Rect> {
         let mut document = target.owner();
         let mut seen = rect;
-        let mut at = view.first_spot(target)?;
+        let mut whole = rect;
+        let mut boxed = std::iter::successors(Some(target), |node| node.parent());
+        let mut at = boxed.find_map(|node| view.first_spot(node))?;
+        let mut is_inside = view.box_of(target).is_none();
         let mut kept = None;
         loop {
             let (scene, view) = match kept.take() {
@@ -397,13 +426,15 @@ impl Web {
                 None => self.view_of(document)?,
             };
             while at != 0 {
-                at = view.spot(at).parent;
+                if !std::mem::take(&mut is_inside) {
+                    at = view.spot(at).parent;
+                }
                 let id = view.spot(at).fragment.id;
                 if view.tree[id].node == Some(root_node) {
-                    return shared(seen, root);
+                    return Some(returned(shared(seen, root)?, whole, rect));
                 }
                 if at != 0 && view.is_clipping(at) {
-                    let mut port = pixels(&view.spot(at).fragment.padding_box());
+                    let mut port = view.clip_area(at);
                     if view.is_scroller(at) {
                         port = grown(port, &own.scroll_margins);
                     }
@@ -411,7 +442,7 @@ impl Web {
                 }
             }
             if root_node == document {
-                return shared(seen, root);
+                return Some(returned(shared(seen, root)?, whole, rect));
             }
             if root_node.owner() == document && root_node.kind() != Kind::Document {
                 return None;
@@ -429,8 +460,10 @@ impl Web {
             at = view.first_spot(frame)?;
             let inner = pixels(&view.spot(at).fragment.content_box());
             let place = view.place(&scene, at);
-            let moved = [inner[0] + seen[0], inner[1] + seen[1], seen[2], seen[3]];
-            seen = place.bounds(moved);
+            let moved =
+                |own: Rect| place.bounds([inner[0] + own[0], inner[1] + own[1], own[2], own[3]]);
+            seen = moved(seen);
+            whole = moved(whole);
             kept = Some((scene, view));
         }
     }
@@ -656,6 +689,9 @@ impl Web {
         let count = own.seen.borrow().len();
         for at in 0..count {
             let target = own.seen.borrow()[at].target;
+            if own.root.is_none() && self.global_for(target.owner()).is_none() {
+                continue;
+            }
             let look = self.look(own, target);
             let area = look.target[2] * look.target[3];
             let ratio = match look.seen {

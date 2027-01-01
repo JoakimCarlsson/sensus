@@ -484,22 +484,51 @@ fn read_offers(text: &str) -> Vec<Offer> {
     }
 }
 
-/// Splits text at commas that are not inside of brackets.
-fn split_commas(text: &str) -> Vec<&str> {
+/// Splits the attribute `sizes` at the commas that are outside of brackets,
+/// strings and escapes, as CSS reads it: comments become spaces and what is
+/// still open at the end is closed.
+fn split_sizes(text: &str) -> Vec<String> {
     let mut parts = Vec::new();
-    let (mut depth, mut start) = (0i32, 0);
-    for (at, c) in text.char_indices() {
+    let mut part = String::new();
+    let mut open = Vec::new();
+    let mut quote = None;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            part.push(c);
+            part.extend(chars.next());
+            continue;
+        }
+        if let Some(end) = quote {
+            quote = quote.filter(|_| c != end);
+            part.push(c);
+            continue;
+        }
         match c {
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth -= 1,
-            ',' if depth == 0 => {
-                parts.push(&text[start..at]);
-                start = at + 1;
+            '/' if chars.next_if_eq(&'*').is_some() => {
+                let mut is_starred = false;
+                chars.find(|&next| std::mem::replace(&mut is_starred, next == '*') && next == '/');
+                part.push(' ');
+                continue;
+            }
+            '"' | '\'' => quote = Some(c),
+            '(' => open.push(')'),
+            '[' => open.push(']'),
+            '{' => open.push('}'),
+            ')' | ']' | '}' if open.last() == Some(&c) => {
+                open.pop();
+            }
+            ',' if open.is_empty() => {
+                parts.push(std::mem::take(&mut part));
+                continue;
             }
             _ => {}
         }
+        part.push(c);
     }
-    parts.push(&text[start..]);
+    part.extend(quote);
+    part.extend(open.into_iter().rev());
+    parts.push(part);
     parts
 }
 
@@ -529,7 +558,7 @@ pub fn length(text: &str, device: &Device) -> Option<f64> {
 
 /// Reads the attribute `sizes`: how wide the picture will be.
 fn read_sizes(text: &str, device: &Device) -> f64 {
-    for part in split_commas(text) {
+    for part in split_sizes(text) {
         let part = part.trim_matches(is_space);
         if part.is_empty() {
             continue;
@@ -552,11 +581,22 @@ fn read_sizes(text: &str, device: &Device) -> f64 {
             continue;
         };
         let condition = condition.trim_matches(is_space);
-        if condition.is_empty() || MediaList::parse(condition).matches(device) {
+        if condition.is_empty()
+            || is_condition(condition) && MediaList::parse(condition).matches(device)
+        {
             return size;
         }
     }
     device.width
+}
+
+/// Reports whether text has the form of a media condition: a media query that
+/// names a type of media is none.
+fn is_condition(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    let rest = text.strip_prefix("not ").unwrap_or(&text);
+    let first = rest.trim_start_matches(is_space).split(is_space).next();
+    first.is_some_and(|first| first.contains('('))
 }
 
 /// Returns whether pictures of a type can be shown.
@@ -657,6 +697,14 @@ fn is_document_at_hand(url: &Url) -> bool {
     url.scheme() == "about" || url.scheme() == "data" && is_document_type(kind.trim())
 }
 
+/// Reports whether an element is in a video or a sound, which show nothing
+/// that is written in them.
+fn is_in_media(node: NodeRef) -> bool {
+    let around = std::iter::successors(node.parent(), |at| at.parent());
+    let mut media = around.filter(|at| at.is_html(name::video) || at.is_html(name::audio));
+    media.next().is_some()
+}
+
 /// Reports whether an element is in an object that shows something else than
 /// what is in it, or may do so once it is loaded.
 fn is_in_object(node: NodeRef) -> bool {
@@ -696,6 +744,21 @@ pub fn is_picture(node: NodeRef) -> bool {
     node.is_html(name::img) || is_svg_image(node) || is_holder(node) || is_image_button(node)
 }
 
+/// Returns what an element of a drawing links to.
+fn linked_from(node: NodeRef) -> Option<String> {
+    attribute(node, name::href).or_else(|| {
+        let linked = node.as_element()?;
+        let linked = linked.attribute_ns(dom::Namespace::XLink, name::href);
+        linked.map(|own| own.to_string())
+    })
+}
+
+/// Reports whether an element is the picture of a filter.
+pub fn is_filter_image(node: NodeRef) -> bool {
+    node.as_element()
+        .is_some_and(|own| own.namespace == dom::Namespace::Svg && own.local.as_str() == "feImage")
+}
+
 /// Returns the address an element names for its picture, as it was written.
 fn source_of(node: NodeRef) -> Option<String> {
     if !is_svg_image(node) {
@@ -704,11 +767,7 @@ fn source_of(node: NodeRef) -> Option<String> {
             false => attribute(node, name::src),
         };
     }
-    attribute(node, name::href).or_else(|| {
-        let linked = node.as_element()?;
-        let linked = linked.attribute_ns(dom::Namespace::XLink, name::href);
-        linked.map(|own| own.to_string())
-    })
+    linked_from(node)
 }
 
 /// Has a drawing that says how large it is but not what of it is shown grow and
@@ -891,8 +950,11 @@ impl Web {
             return;
         };
         let kind = attribute(node, name::type_).unwrap_or_default();
-        let is_other = !kind.is_empty() && !is_shown_type(&kind);
-        if is_holder(node) && (is_other || !crate::node::is_connected(node)) {
+        let essence = kind.split(';').next().unwrap_or_default().trim();
+        let is_other = !kind.is_empty()
+            && !is_shown_type(&kind)
+            && !is_document_type(&essence.to_ascii_lowercase());
+        if is_holder(node) && (is_other || !crate::node::is_connected(node) || is_in_media(node)) {
             return;
         }
         if is_holder(node) && is_in_object(node) {
@@ -904,6 +966,7 @@ impl Web {
         let own = self.info(node);
         let ticket = own.ticket.get() + 1;
         own.ticket.set(ticket);
+        self.settle_waits(node, false);
         let src = source_of(node).unwrap_or_default();
         let has_offers = attribute(node, name::srcset).is_some() || picture_around(node).is_some();
         if !src.is_empty()
@@ -958,7 +1021,12 @@ impl Web {
                     let web = Web::of(vm);
                     let node = web.as_node(args.capture(0)).expect("it is an element");
                     let ticket = args.capture(1).as_number().unwrap_or(0.0) as u32;
-                    if web.info(node).ticket.get() == ticket {
+                    if web.info(node).ticket.get() != ticket {
+                        return Ok(Value::UNDEFINED);
+                    }
+                    if web.is_lazy(node) {
+                        web.defer_picture(node);
+                    } else {
                         web.load_picture(node, ticket);
                     }
                     Ok(Value::UNDEFINED)
@@ -966,6 +1034,20 @@ impl Web {
                 vec![self.wrap(node), ticket.into()],
             );
         });
+    }
+
+    /// Makes a picture wait for the view whose element was made lazy before
+    /// its load started, so that its document no longer waits for it.
+    fn defer_picture(&self, node: NodeRef) {
+        let base = self.base_url(node.owner());
+        let was_held = self.with_shown(node, |shown| {
+            shown.base = Some(base);
+            std::mem::replace(&mut shown.holds, false)
+        });
+        if was_held {
+            self.release_load(node.owner());
+        }
+        self.defer_lazy(node);
     }
 
     /// Loads the picture of an element that waited for the view.
@@ -1137,6 +1219,22 @@ impl Web {
             event::fire_at(web, node, "load", 0);
             web.release_picture(node, document);
         });
+    }
+
+    /// Starts to load the picture an `feImage` element shows, so that it is
+    /// there when the filter is painted and the document's load waits for it.
+    /// Other elements and links to elements of the page are left alone.
+    pub fn load_filter_picture(&self, node: NodeRef) {
+        if !is_filter_image(node) {
+            return;
+        }
+        let Some(link) = linked_from(node).filter(|link| !link.trim().starts_with('#')) else {
+            return;
+        };
+        let document = node.owner();
+        if let Some(url) = self.resolve_url(document, link.trim()) {
+            self.style_picture(document, &url.to_string(), None);
+        }
     }
 
     /// Returns the picture at an address a style names, or an element of a kind.
@@ -1324,20 +1422,57 @@ impl Web {
     /// Answers the promises that wait for the picture of an element.
     fn settle_waits(&self, node: NodeRef, is_there: bool) {
         let waits = self.with_shown(node, |shown| std::mem::take(&mut shown.waits));
-        if waits.is_empty() {
-            return;
+        for promise in waits {
+            self.settle_wait(node, promise, is_there);
         }
-        let waits = gc::List::from_vec(&self.heap, waits);
-        self.in_realm(self.realm_for(node), || {
-            for promise in waits.iter() {
-                if is_there {
-                    self.resolve_promise(*promise, Value::UNDEFINED);
+    }
+
+    /// Keeps or refuses, in a task, a promise that waited for the picture of
+    /// an element. It is refused too if the document is not shown anymore.
+    fn settle_wait(&self, node: NodeRef, promise: Obj, is_there: bool) {
+        let held: Vec<AnyGc> = vec![node.erase(), promise.erase()];
+        self.queue_task(held, move |web, held| {
+            let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
+            let promise: Obj = unsafe { Gc::from_ptr(held[1].as_ptr().cast()) };
+            web.in_realm(web.realm_for(node), || {
+                if is_there && web.is_shown_document(node.owner()) {
+                    web.resolve_promise(promise, Value::UNDEFINED);
                 } else {
-                    let error = self.broken_picture();
-                    self.reject_promise(*promise, error);
+                    web.reject_promise(promise, web.broken_picture());
                 }
-            }
+            });
         });
+    }
+
+    /// Reports whether a document is the one its window shows.
+    fn is_shown_document(&self, document: NodeRef) -> bool {
+        self.global_for(document)
+            .is_some_and(|global| !self.is_gone(global))
+    }
+
+    /// Does what `decode()` does once the program that called it is over. A
+    /// promise is refused at once if nothing can come anymore, and waits for
+    /// the picture otherwise. The `ticket` is that of the picture at the call:
+    /// another one asked for since then refuses the promise.
+    fn await_picture(&self, node: NodeRef, promise: Obj, ticket: u32) {
+        let (is_pending, is_there, is_broken) = with_picture(node, |shown| {
+            (
+                shown.is_pending,
+                shown.progress == Progress::Complete,
+                shown.progress == Progress::Broken,
+            )
+        })
+        .unwrap_or_default();
+        let is_changed = self.info(node).ticket.get() != ticket;
+        if !self.is_shown_document(node.owner()) || is_broken && !is_pending && !is_changed {
+            self.reject_promise(promise, self.broken_picture());
+        } else if is_changed && (is_pending || !is_there) {
+            self.settle_wait(node, promise, false);
+        } else if is_pending {
+            self.with_shown(node, |shown| shown.waits.push(promise));
+        } else {
+            self.settle_wait(node, promise, is_there);
+        }
     }
 
     /// Returns the error about a picture that cannot be shown.
@@ -1364,7 +1499,11 @@ impl Web {
         } else if node.is_html(name::source)
             && let Some(parent) = parent.filter(|parent| parent.is_html(Atom::new("picture")))
         {
-            let images = parent.children().filter(|child| child.is_html(name::img));
+            let is_inside = node.parent() == Some(parent);
+            let after = parent
+                .children()
+                .skip_while(|child| is_inside && *child != node);
+            let images = after.filter(|child| child.is_html(name::img));
             for image in self.hold(images.collect()).iter() {
                 self.update_picture(*image);
             }
@@ -1387,6 +1526,22 @@ fn side(web: &Web, this: Obj, local: Atom, pick: fn((f64, f64)) -> f64) -> Resul
         return Ok((own as u32).into());
     }
     natural(web, this, pick)
+}
+
+/// Returns a side of a button with a picture: as it is drawn, or for one that
+/// is not drawn from its attribute or the picture. The position says which of
+/// the sides of a client rectangle it is.
+pub(crate) fn button_side(web: &Web, this: Obj, local: Atom, position: usize) -> Result {
+    let node = web.node(this);
+    let view = web.view_of(node.owner());
+    if view.is_some_and(|(_, view)| view.first_spot(node).is_some()) {
+        return Ok((crate::boxes::client_rect(web, this)[position] as u32).into());
+    }
+    let pick: fn((f64, f64)) -> f64 = match position {
+        2 => |size| size.0,
+        _ => |size| size.1,
+    };
+    side(web, this, local, pick)
 }
 
 /// Returns a side of the picture itself.
@@ -1412,17 +1567,21 @@ pub fn is_complete(node: NodeRef) -> bool {
 fn decode(web: &Web, this: Obj, _: &[Value]) -> Result {
     let node = web.node(this);
     let promise = web.new_promise();
-    let (is_pending, is_there) = with_picture(node, |shown| {
-        (shown.is_pending, shown.progress == Progress::Complete)
-    })
-    .unwrap_or_default();
-    if is_pending {
-        web.with_shown(node, |shown| shown.waits.push(promise));
-    } else if is_there {
-        web.resolve_promise(promise, Value::UNDEFINED);
-    } else {
-        web.reject_promise(promise, web.broken_picture());
-    }
+    let ticket = web.info(node).ticket.get();
+    web.queue_microtask(
+        |vm, args| {
+            let web = Web::of(vm);
+            let node = web.as_node(args.capture(0)).expect("it is an element");
+            let promise = args.capture(1).as_object().expect("it is a promise");
+            web.await_picture(
+                node,
+                promise,
+                args.capture(2).as_number().unwrap_or(0.0) as u32,
+            );
+            Ok(Value::UNDEFINED)
+        },
+        vec![this.into(), promise.into(), ticket.into()],
+    );
     Ok(promise.into())
 }
 

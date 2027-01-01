@@ -766,6 +766,21 @@ fn compute_shape(value: &Value, basis: &Basis) -> Value {
     }
 }
 
+/// Returns the `superellipse()` a keyword for the shape of a corner is computed
+/// to, or nothing for a value that is no such keyword.
+fn superellipse(value: &Value) -> Option<Value> {
+    let power = match value.word()? {
+        Word::ROUND => Value::Number(1.0),
+        Word::SCOOP => Value::Number(-1.0),
+        Word::BEVEL => Value::Number(0.0),
+        Word::SQUIRCLE => Value::Number(2.0),
+        Word::SQUARE => Word::INFINITY.into(),
+        Word::NOTCH => Word::NEGATIVE_INFINITY.into(),
+        _ => return None,
+    };
+    Some(Value::function(Word::SUPERELLIPSE, vec![power]))
+}
+
 /// Returns the `inset()` that covers what `rect()` or `xywh()` cover.
 fn inset_of(shape: &Function, basis: &Basis) -> Option<Value> {
     let sides: Vec<Value> = shape
@@ -777,7 +792,8 @@ fn inset_of(shape: &Function, basis: &Basis) -> Option<Value> {
     let rest = shape.items[4..].iter().map(|item| generic(item, basis));
     let from_whole = |parts: &[&Value]| {
         let mut sum = vec![Calc::Leaf(Value::Percent(100.0))];
-        sum.extend(parts.iter().map(|part| {
+        let given = parts.iter().filter(|part| ***part != Value::ZERO);
+        sum.extend(given.map(|part| {
             let part = match part {
                 Value::Calc(calc) => (**calc).clone(),
                 other => Calc::Leaf((*other).clone()),
@@ -855,13 +871,54 @@ fn rule_widths(value: &Value, basis: &Basis) -> Value {
     }
 }
 
+/// Works out one function of `filter`: what was left out is filled in, and
+/// amounts become numbers in the range they can have.
+fn compute_filter(item: &Value, basis: &Basis) -> Value {
+    let Some(function) = item.as_function() else {
+        return generic(item, basis);
+    };
+    let first = function.items.first().map(|own| generic(own, basis));
+    let share = || {
+        first
+            .as_ref()
+            .and_then(Value::share)
+            .unwrap_or(1.0)
+            .max(0.0)
+    };
+    let made = match function.name {
+        Word::DROP_SHADOW => {
+            let items = Value::list(function.items.clone());
+            let shadow = compute_shadow(Property::TEXT_SHADOW, &items, basis);
+            return Value::function(function.name, shadow.items().to_vec());
+        }
+        Word::BLUR => {
+            let length = first.as_ref().and_then(|own| own.resolve(0.0));
+            Value::px(length.unwrap_or(0.0).max(0.0))
+        }
+        Word::HUE_ROTATE => first.unwrap_or(Value::Size(0.0, Unit::Deg)),
+        Word::BRIGHTNESS | Word::CONTRAST | Word::SATURATE => Value::Number(share()),
+        Word::GRAYSCALE | Word::INVERT | Word::OPACITY | Word::SEPIA => {
+            Value::Number(share().min(1.0))
+        }
+        _ => return generic(item, basis),
+    };
+    Value::function(function.name, vec![made])
+}
+
 /// Works out the value of a property from what was declared.
 pub fn compute(property: Property, value: &Value, basis: &Basis) -> Value {
     if is_line_width(property) {
         return line_width(value, basis);
     }
     match property {
+        Property::SCROLL_MARKER_GROUP if value.is(Word::BEFORE) || value.is(Word::AFTER) => {
+            Value::list(vec![value.clone(), Word::LINKS.into()])
+        }
         Property::COLUMN_RULE_WIDTH | Property::ROW_RULE_WIDTH => rule_widths(value, basis),
+        Property::FILTER | Property::BACKDROP_FILTER if value.word().is_none() => {
+            let items = value.items().iter();
+            Value::list(items.map(|item| compute_filter(item, basis)).collect())
+        }
         Property::FONT_WEIGHT => match value.word() {
             Some(Word::NORMAL) => Value::Number(400.0),
             Some(Word::BOLD) => Value::Number(700.0),
@@ -912,7 +969,21 @@ pub fn compute(property: Property, value: &Value, basis: &Basis) -> Value {
         | Property::TRANSFORM_ORIGIN
         | Property::OFFSET_ANCHOR
         | Property::OFFSET_POSITION => {
-            let layers = value.layers().map(|layer| compute_position(layer, basis));
+            let is_axis = matches!(
+                property,
+                Property::BACKGROUND_POSITION_X | Property::BACKGROUND_POSITION_Y
+            );
+            let layers = value.layers().map(|layer| {
+                let is_pair = layer.len() == 2 || property == Property::TRANSFORM_ORIGIN;
+                if is_pair && !is_axis {
+                    layer
+                        .iter()
+                        .flat_map(|item| compute_position(std::slice::from_ref(item), basis))
+                        .collect()
+                } else {
+                    compute_position(layer, basis)
+                }
+            });
             let mut items = crate::parse::join_layers(layers.collect());
             if property == Property::TRANSFORM_ORIGIN && items.len() == 3 && items[2] == Value::ZERO
             {
@@ -936,8 +1007,30 @@ pub fn compute(property: Property, value: &Value, basis: &Basis) -> Value {
                 value => each(value),
             }
         }
-        Property::CLIP_PATH | Property::SHAPE_OUTSIDE | Property::OBJECT_VIEW_BOX => {
-            compute_shape(value, basis)
+        Property::CLIP_PATH
+        | Property::SHAPE_OUTSIDE
+        | Property::OBJECT_VIEW_BOX
+        | Property::BORDER_SHAPE => compute_shape(value, basis),
+        Property::BACKGROUND_SIZE | Property::MASK_SIZE => {
+            let clamped = |item: &Value| match item {
+                Value::Size(length, unit) => Value::Size(length.max(0.0), *unit),
+                Value::Percent(share) => Value::Percent(share.max(0.0)),
+                other => other.clone(),
+            };
+            match generic(value, basis) {
+                Value::List(items) => Value::list(items.iter().map(clamped).collect()),
+                one => clamped(&one),
+            }
+        }
+        Property::CORNER_TOP_LEFT_SHAPE
+        | Property::CORNER_TOP_RIGHT_SHAPE
+        | Property::CORNER_BOTTOM_RIGHT_SHAPE
+        | Property::CORNER_BOTTOM_LEFT_SHAPE
+        | Property::CORNER_START_START_SHAPE
+        | Property::CORNER_START_END_SHAPE
+        | Property::CORNER_END_START_SHAPE
+        | Property::CORNER_END_END_SHAPE => {
+            superellipse(value).unwrap_or_else(|| generic(value, basis))
         }
         Property::CONTAIN => {
             let items = value.items();
@@ -1002,6 +1095,17 @@ pub fn compute(property: Property, value: &Value, basis: &Basis) -> Value {
         Property::ZOOM => {
             let share = generic(value, basis).share().unwrap_or(1.0);
             Value::Number(if share == 0.0 { 1.0 } else { share })
+        }
+        Property::OFFSET_ROTATE => {
+            let made = generic(value, basis);
+            if !made.items().iter().any(|item| item.is(Word::REVERSE)) {
+                return made;
+            }
+            let angle = made.items().iter().find_map(Value::canonical);
+            Value::list(vec![
+                Word::AUTO.into(),
+                Value::Size(angle.unwrap_or(0.0) + 180.0, Unit::Deg),
+            ])
         }
         Property::MARGIN_TOP
         | Property::MARGIN_RIGHT

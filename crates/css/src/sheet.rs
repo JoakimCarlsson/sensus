@@ -212,12 +212,26 @@ impl<'a> Scanner<'a> {
         self.at = rest.find("*/").map_or(self.end, |end| self.at + end + 4);
     }
 
+    /// Reports whether an at-keyword starts here. An `@` that no name follows
+    /// is part of whatever rule it is in.
+    fn is_at_keyword(&self) -> bool {
+        let mut next = self.rest().bytes();
+        next.next() == Some(b'@')
+            && matches!(
+                next.next(),
+                Some(b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'-' | b'\\' | 128..)
+            )
+    }
+
     /// Skips a string.
     fn skip_string(&mut self, quote: u8) {
         self.at += 1;
         while self.at < self.end {
             match self.byte() {
-                b'\\' => self.at += 1,
+                b'\\' => {
+                    self.at += 1;
+                    self.skip_hex_escape();
+                }
                 b'\n' => return,
                 byte if byte == quote => {
                     self.at += 1;
@@ -228,6 +242,23 @@ impl<'a> Scanner<'a> {
             self.at += 1;
         }
         self.at = self.end;
+    }
+
+    /// Moves to the last byte of an escape in hex digits that starts here, if
+    /// one does, so that a space or new line which ends it is part of it.
+    fn skip_hex_escape(&mut self) {
+        let bytes = self.text.as_bytes();
+        let digits = bytes[self.at.min(self.end)..self.end]
+            .iter()
+            .take(6)
+            .take_while(|byte| byte.is_ascii_hexdigit())
+            .count();
+        if digits == 0 {
+            return;
+        }
+        self.at += digits;
+        let is_ended = self.at < self.end && matches!(self.byte(), b' ' | b'\t' | b'\n');
+        self.at -= usize::from(!is_ended);
     }
 
     /// Goes on to one of the wanted bytes outside of brackets, or to the end,
@@ -334,6 +365,9 @@ struct Rules<'s> {
     namespaces: Namespaces,
     /// The selectors of the rule around.
     around: Option<SelectorList>,
+    /// Whether the rules are right in `@scope`, where selectors may be
+    /// relative to its root.
+    is_scoped: bool,
     /// How deep the rules are.
     depth: usize,
 }
@@ -455,7 +489,7 @@ impl Rules<'_> {
                     scanner.at += 1;
                     continue;
                 }
-                b'@' => {
+                b'@' if scanner.is_at_keyword() => {
                     let rule = self.at_rule(&mut scanner, has_declarations);
                     if let Some(rule) = rule {
                         flush(&mut block, out);
@@ -503,7 +537,7 @@ impl Rules<'_> {
         }
         let inside = scanner.block();
         let tokens = tokens(self.source.text[prelude].trim_end());
-        let selectors = SelectorList::from_tokens(&tokens, &self.namespaces, self.around.as_ref())?;
+        let selectors = self.selectors(&tokens)?;
         Some(self.style_with(selectors, inside))
     }
 
@@ -516,6 +550,7 @@ impl Rules<'_> {
         }
         let mut inner = Rules {
             around: Some(selectors.clone()),
+            is_scoped: false,
             depth: self.depth + 1,
             ..self.clone()
         };
@@ -695,8 +730,8 @@ impl Rules<'_> {
             return match name {
                 "property" => property_statement(prelude)
                     .map(|(name, list)| make(RuleKind::Property(name, list), Vec::new())),
-                "import" => self.import(prelude),
-                "namespace" => self.namespace(prelude),
+                "import" if self.depth == 0 && !is_nested => self.import(prelude),
+                "namespace" if self.depth == 0 && !is_nested => self.namespace(prelude),
                 "layer" => {
                     let names = prelude
                         .split(',')
@@ -707,7 +742,6 @@ impl Rules<'_> {
                 _ => None,
             };
         };
-        let lazy = |inside: Range<usize>| Rc::new(LazyBlock::new(self.source.clone(), inside));
         match name {
             "media" => {
                 let media = MediaList::parse(prelude);
@@ -740,6 +774,7 @@ impl Rules<'_> {
                 let (start, end) = self.scope(prelude)?;
                 let mut inner = Rules {
                     around: None,
+                    is_scoped: true,
                     depth: self.depth + 1,
                     ..self.clone()
                 };
@@ -754,7 +789,7 @@ impl Rules<'_> {
                 let rules = self.inner(inside, is_nested);
                 Some(make(RuleKind::Starting, rules))
             }
-            _ if is_nested => None,
+            _ if is_nested && !(self.is_scoped && self.around.is_none()) => None,
             "function" => {
                 let mut function = crate::function::read_prelude(prelude)?;
                 function.body = self.statements(inside, 0);
@@ -828,13 +863,26 @@ impl Rules<'_> {
             }
             "position-try" => {
                 let name = only_name(prelude).filter(|name| is_dashed(*name))?;
-                Some(make(RuleKind::PositionTry(name, lazy(inside)), Vec::new()))
+                let block = Rc::new(LazyBlock::fallback(self.source.clone(), inside));
+                Some(make(RuleKind::PositionTry(name, block), Vec::new()))
             }
-            "view-transition" => Some(make(
-                RuleKind::ViewTransition(self.descriptors(inside)),
-                Vec::new(),
-            )),
+            "view-transition" => {
+                if !prelude.is_empty() {
+                    return None;
+                }
+                let list = self.descriptors_as(inside, crate::descriptor::view_transition);
+                Some(make(RuleKind::ViewTransition(list), Vec::new()))
+            }
             _ => None,
+        }
+    }
+
+    /// Reads selectors as what is around them has it: relative to the rule
+    /// around, or to the scoping root in `@scope`.
+    fn selectors(&self, tokens: &[Token]) -> Option<SelectorList> {
+        match &self.around {
+            None if self.is_scoped => SelectorList::scoped(tokens, &self.namespaces),
+            around => SelectorList::from_tokens(tokens, &self.namespaces, around.as_ref()),
         }
     }
 
@@ -842,26 +890,33 @@ impl Rules<'_> {
     fn scope(&self, prelude: &str) -> Option<(Option<SelectorList>, Option<SelectorList>)> {
         let pieces = split(prelude);
         let mut input = Input::new(prelude, &pieces);
-        let list = |input: &mut Input, around: Option<&SelectorList>| {
+        let list = |input: &mut Input, is_end: bool| {
             if !input.eat(&Token::ParenOpen) {
                 return None;
             }
             let from = input.offset();
             let end = input.skip_group();
             let tokens = tokens(input.between(from, end).trim());
-            SelectorList::from_tokens(&tokens, &self.namespaces, around)
+            let list = if is_end {
+                SelectorList::scoped(&tokens, &self.namespaces)?
+            } else {
+                self.selectors(&tokens)?
+            };
+            list.0
+                .iter()
+                .all(|selector| selector.pseudo.is_none())
+                .then_some(list)
         };
         input.skip_space();
         let mut start = None;
         if input.peek() == Some(&Token::ParenOpen) {
-            start = Some(list(&mut input, None)?);
+            start = Some(list(&mut input, false)?);
         }
         input.skip_space();
         let mut end = None;
         if input.eat_word(crate::Word::TO) {
             input.skip_space();
-            let scope = SelectorList::parse(":scope")?;
-            end = Some(list(&mut input, Some(&scope))?);
+            end = Some(list(&mut input, true)?);
             input.skip_space();
         }
         input.is_done().then_some((start, end))
@@ -1258,6 +1313,7 @@ impl Sheet {
             source: &source,
             namespaces: Namespaces::default(),
             around: None,
+            is_scoped: false,
             depth: 0,
         };
         let mut rules = Vec::new();
@@ -1291,6 +1347,7 @@ impl Sheet {
         drop(own);
         let mut nesting = None;
         let mut is_nested = false;
+        let mut is_scoped = false;
         let mut at = around.cloned();
         while let Some(rule) = at {
             match &rule.kind {
@@ -1301,6 +1358,7 @@ impl Sheet {
                 }
                 RuleKind::Scope(..) => {
                     is_nested = true;
+                    is_scoped = true;
                     break;
                 }
                 _ => {}
@@ -1312,6 +1370,7 @@ impl Sheet {
             source: &source,
             namespaces: self.namespaces.borrow().clone(),
             around: nesting,
+            is_scoped,
             depth: 0,
         };
         let rule = reader.single(is_nested).ok_or(RuleError::Syntax)?;
@@ -1402,7 +1461,7 @@ impl Rules<'_> {
                 scanner.at += 3;
                 continue;
             }
-            let rule = if scanner.byte() == b'@' {
+            let rule = if scanner.is_at_keyword() {
                 let before = self.namespaces.clone();
                 let rule = self.at_rule(&mut scanner, false);
                 let is_late = match rule.as_deref().map(|rule| &rule.kind) {
@@ -1417,7 +1476,6 @@ impl Rules<'_> {
                     rule
                 }
             } else {
-                stage = Stage::Body;
                 self.style(&mut scanner, false)
             };
             if let Some(rule) = rule {
@@ -1466,18 +1524,22 @@ impl Rules<'_> {
 /// Reads the selectors of a rule again, as scripts set them.
 pub fn read_selectors(sheet: Option<&Sheet>, rule: &Rule, text: &str) -> Option<SelectorList> {
     let namespaces = sheet.map(|sheet| sheet.namespaces.borrow().clone());
-    let mut around = None;
+    let namespaces = namespaces.unwrap_or_default();
+    let tokens = tokens(text.trim());
     let mut at = rule.parent.borrow().upgrade();
     while let Some(rule) = at {
-        if let RuleKind::Style(selectors, _) = &rule.kind {
-            around = Some(selectors.borrow().clone());
-            break;
+        match &rule.kind {
+            RuleKind::Style(selectors, _) => {
+                let around = selectors.borrow();
+                return SelectorList::from_tokens(&tokens, &namespaces, Some(&around));
+            }
+            RuleKind::Scope(..) => return SelectorList::scoped(&tokens, &namespaces),
+            _ => {}
         }
         let parent = rule.parent.borrow().upgrade();
         at = parent;
     }
-    let tokens = tokens(text.trim());
-    SelectorList::from_tokens(&tokens, &namespaces.unwrap_or_default(), around.as_ref())
+    SelectorList::from_tokens(&tokens, &namespaces, None)
 }
 
 /// Writes the rules inside of another one.
@@ -1562,21 +1624,8 @@ fn write_scope(out: &mut String, start: Option<&SelectorList>, end: Option<&Sele
         let _ = write!(out, " ({start})");
     }
     if let Some(end) = end {
-        let _ = write!(out, " to ({})", scope_end_text(end));
+        let _ = write!(out, " to ({end})");
     }
-}
-
-/// Writes where a scope ends, without what was only implied.
-pub fn scope_end_text(end: &SelectorList) -> String {
-    let texts = end.0.iter().map(|selector| {
-        let text = selector.to_string();
-        match text.strip_prefix("& ") {
-            Some(rest) if !rest.starts_with(['>', '+', '~']) => rest.to_owned(),
-            Some(rest) => rest.to_owned(),
-            None => text,
-        }
-    });
-    texts.collect::<Vec<_>>().join(", ")
 }
 
 impl Rule {

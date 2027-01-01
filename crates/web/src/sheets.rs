@@ -107,8 +107,15 @@ pub struct Looks {
     pub asks: Cell<bool>,
     /// What was found out about the containers.
     pub seen: RefCell<FastMap<NodeRef, Seen>>,
+    /// What was found out about scroll buttons and scroll markers.
+    pub carousel: RefCell<crate::carousel::Carousel>,
     /// The boxes that was found out from.
     pub fitted: Cell<*const layout::View>,
+    /// The fallbacks boxes placed by anchors had when the page was last
+    /// shown.
+    pub options: RefCell<Options>,
+    /// Whether such a fallback was ever asked for.
+    pub has_options: Cell<bool>,
 }
 
 impl Default for Looks {
@@ -122,10 +129,16 @@ impl Default for Looks {
             counters: RefCell::default(),
             asks: Cell::default(),
             seen: RefCell::default(),
+            carousel: RefCell::default(),
+            options: RefCell::default(),
+            has_options: Cell::default(),
             fitted: Cell::new(std::ptr::null()),
         }
     }
 }
+
+/// The fallbacks of anchor positioning, by element and pseudo-element.
+pub type Options = dom::FastMap<(NodeRef, Option<css::cascade::PseudoKey>), layout::Choice>;
 
 /// How a container was laid out.
 #[derive(Clone, Copy, PartialEq)]
@@ -134,12 +147,21 @@ pub struct Seen {
     pub size: (f64, f64),
     /// How it is scrolled.
     pub scroll: css::container::ScrollState,
+    /// Which fallback of anchor positioning it has, if it can be asked for
+    /// that.
+    pub anchored: Option<css::container::Anchored>,
 }
 
 /// Reports whether the rules of a sheet depend on how containers are laid out.
 fn asks_containers(sheet: &Sheet) -> bool {
     let source = sheet.source.borrow();
     let bytes = source.text.as_bytes();
+    let has_carousel = [":target-", "::scroll-button", "::column"]
+        .iter()
+        .any(|name| source.text.contains(name));
+    if has_carousel {
+        return true;
+    }
     let mut places = source.text.match_indices(['@', 'c', 'C']);
     places.any(|(at, _)| {
         let starts = |word: &[u8]| {
@@ -160,6 +182,17 @@ fn is_style(node: NodeRef) -> bool {
                 dom::Namespace::Html | dom::Namespace::Svg
             )
     })
+}
+
+/// Returns where a scope without a start begins in the sheet of an element of
+/// the tree under `top`: at its parent, or at the host if that is the shadow
+/// root.
+fn scope_root_of(owner: NodeRef, top: NodeRef) -> NodeRef {
+    match owner.parent() {
+        Some(parent) if parent.as_element().is_some() => parent,
+        Some(parent) => parent.as_shadow().map_or(top, |shadow| shadow.host),
+        None => top,
+    }
 }
 
 /// Returns the words of the `rel` attribute that matter: whether there is a
@@ -340,8 +373,12 @@ impl Web {
             tops.extend(nodes.filter(|node| node.as_shadow().is_some()));
         }
         for top in tops {
-            let owned = owners_in(top).into_iter().filter_map(owned);
-            let mut sheets: Vec<Rc<Sheet>> = owned.map(|owned| owned.sheet.clone()).collect();
+            let owned = owners_in(top)
+                .into_iter()
+                .filter_map(|node| Some((scope_root_of(node, top), owned(node)?)));
+            let (mut roots, mut sheets): (Vec<NodeRef>, Vec<Rc<Sheet>>) = owned
+                .map(|(root, owned)| (root, owned.sheet.clone()))
+                .unzip();
             let adopted = self.adopted_sheets(top);
             for sheet in &adopted {
                 self.read_motion(document, sheet);
@@ -349,9 +386,10 @@ impl Web {
             for sheet in sheets.iter().chain(&adopted) {
                 looks.asks.set(looks.asks.get() || asks_containers(sheet));
             }
+            roots.resize(roots.len() + adopted.len(), top);
             sheets.extend(adopted);
             if !sheets.is_empty() {
-                styles.set_sheets(top, &sheets);
+                styles.set_owned_sheets(top, &sheets, &roots);
             }
             all.extend(sheets);
         }
@@ -368,6 +406,15 @@ impl Web {
             let _ = self.view_of(document);
         } else {
             self.flush_motion(document);
+        }
+    }
+
+    /// Lays a document out if its styles depend on that, so that states that do
+    /// are known.
+    pub fn settle_looks(&self, document: NodeRef) {
+        let looks = info(document).and_then(|info| info.looks.borrow().clone());
+        if looks.is_some_and(|looks| looks.asks.get()) {
+            let _ = self.view_of(document);
         }
     }
 
@@ -398,6 +445,7 @@ impl Web {
             if key.is_highlight() {
                 return styles.highlight(node, key, &live).map(|own| own.style);
             }
+            let key = key.settled(styles.style(node, &live).flow());
             styles.pseudo(node, key, &live)
         })
     }
@@ -616,8 +664,9 @@ impl Web {
             .is_some_and(|mime| mime.essence == "text/css");
         let is_local = response.url.scheme() == "file" || response.url.scheme() == "data";
         let is_basic = response.tainting == Tainting::Basic;
-        let has_none = response.header("content-type").is_none();
-        if !(is_css || is_quirky && is_basic || has_none) || !(response.is_ok() || is_local) {
+        let may_guess = !crate::script::forbids_sniffing(&response);
+        let is_guessed = may_guess && (response.mime().is_none() || is_quirky && is_basic);
+        if !(is_css || is_guessed) || !(response.is_ok() || is_local) {
             return None;
         }
         let kind = response.header("content-type").unwrap_or("").to_owned();

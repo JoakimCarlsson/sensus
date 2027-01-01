@@ -109,6 +109,11 @@ fn at_corners([top, right, bottom, left]: [f32; 4]) -> Radii {
 }
 
 impl Corners {
+    /// Reports whether some corner is rounded and all of them are round.
+    pub fn is_rounded(&self) -> bool {
+        self.bends.is_none() && self.radii != Radii::default()
+    }
+
     /// Returns the corners a style asks for in a rectangle.
     pub fn of(style: &Style, rect: &Rect) -> Corners {
         let read = |property: Property| {
@@ -124,7 +129,7 @@ impl Corners {
             }
         };
         let radii = RADII.map(read);
-        if radii == Radii::default() {
+        if radii == Radii::default() || !style.get(Property::BORDER_SHAPE).is(Word::NONE) {
             return Corners::default();
         }
         let mut made = Corners::round(rect, radii);
@@ -189,6 +194,12 @@ impl Corners {
                 ..bends
             }),
         }
+    }
+
+    /// Reports whether the corners have shapes other than round ones, whose
+    /// outlines may cross themselves.
+    pub fn is_bent(&self) -> bool {
+        self.bends.is_some()
     }
 
     /// Adds a rectangle with these corners to an outline.

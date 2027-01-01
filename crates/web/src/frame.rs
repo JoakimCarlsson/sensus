@@ -81,17 +81,21 @@ impl Web {
 
     /// Does what happens before each picture.
     pub fn run_frame(&self) {
+        self.step_glides();
         let globals = self.roots.globals.borrow().clone();
         let mut is_held = false;
         for global in globals {
             let Some(scope) = self.scope_of(global) else {
                 continue;
             };
-            if scope.window.is_some() && self.is_holding_frames(scope.document()) {
+            if scope.window.is_some()
+                && (self.is_holding_frames(scope.document()) || self.is_paused(scope.document()))
+            {
                 is_held = true;
                 continue;
             }
             if scope.window.is_some() {
+                self.tell_reveal(global, scope.document());
                 self.enter(scope.realm(), || {
                     self.tell_scrolls(scope.document());
                     if crate::document::info(scope.document())
@@ -134,6 +138,7 @@ impl Web {
                 self.plan_motion(scope.document());
                 self.settle_skipping(scope.document());
                 self.fix_focus(scope.document());
+                self.note_options(scope.document());
             }
         }
         self.follow_processors();

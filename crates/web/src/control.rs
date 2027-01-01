@@ -6,6 +6,7 @@ use crate::event::{self, flag};
 use crate::form::{attribute, control_type, is_checked, labeled, own_text, owner_of, value_of};
 use crate::idl::Interface;
 use crate::info::{Selected, info};
+use crate::iterate::STORE;
 use crate::node::{root, unit_count};
 use crate::object::data;
 use crate::reflect::parse_double;
@@ -271,6 +272,46 @@ fn is_off_step(number: f64, step: f64, base: f64) -> bool {
     off > 1e-7 && off * step > f64::EPSILON * number.abs()
 }
 
+/// Writes a CSS colour as the value of a colour control: `#rrggbb`, or with the
+/// `color()` function where the control wants `display-p3` or how opaque the
+/// colour is. Text that is no colour of its own gives black.
+fn color_value(node: NodeRef, value: &str) -> String {
+    let parsed = css::parse::parse_longhand(css::Property::COLOR, value);
+    let own = parsed.filter(|parsed| {
+        !parsed.word().is_some_and(css::Word::is_global) && !matches!(parsed, css::Value::Raw(_))
+    });
+    let around = css::color::Surroundings {
+        basis: None,
+        current: css::color::Rgba::BLACK.into(),
+        is_dark: false,
+    };
+    let exact = own.and_then(|own| css::color::resolve(&own, &around));
+    let exact = exact.unwrap_or_else(|| css::color::Rgba::BLACK.into());
+    let wants_alpha = attribute(node, Atom::new("alpha")).is_some();
+    let is_wide = attribute(node, Atom::new("colorspace"))
+        .is_some_and(|space| space.eq_ignore_ascii_case("display-p3"));
+    if !wants_alpha && !is_wide {
+        let [red, green, blue, _] = exact.to_rgba().0;
+        return format!("#{red:02x}{green:02x}{blue:02x}");
+    }
+    let (space, name) = match is_wide {
+        true => (css::color::Space::DisplayP3, "display-p3"),
+        false => (css::color::Space::Srgb, "srgb"),
+    };
+    let number = |part: f64| {
+        let part = if part.is_nan() { 0.0 } else { part };
+        let text = format!("{part:.6}");
+        let text = text.trim_end_matches('0').trim_end_matches('.');
+        if text == "-0" { "0" } else { text }.to_owned()
+    };
+    let [first, second, third] = exact.to(space).parts.map(number);
+    let alpha = match wants_alpha && exact.alpha < 1.0 {
+        true => format!(" / {}", number(exact.alpha)),
+        false => String::new(),
+    };
+    format!("color({name} {first} {second} {third}{alpha})")
+}
+
 /// Brings a value into the form its type wants.
 fn sanitize(node: NodeRef, kind: &str, value: &str) -> String {
     let plain = || value.replace(['\n', '\r'], "");
@@ -300,16 +341,7 @@ fn sanitize(node: NodeRef, kind: &str, value: &str) -> String {
             }
             None => String::new(),
         },
-        "color" => {
-            let is_color = value.len() == 7
-                && value.starts_with('#')
-                && value[1..].bytes().all(|byte| byte.is_ascii_hexdigit());
-            if is_color {
-                value.to_ascii_lowercase()
-            } else {
-                "#000000".to_owned()
-            }
-        }
+        "color" => color_value(node, value),
         "range" => {
             let (min, max) = range(node, kind);
             let (min, max) = (min.unwrap_or(0.0), max.unwrap_or(100.0));
@@ -389,6 +421,10 @@ pub fn follow_type(web: &Web, node: NodeRef, old: Option<&str>) {
         own.is_edited.set(false);
         own.selected.set(Selected::default());
         return;
+    }
+    let is_selectable = |kind: &str| matches!(kind, "text" | "search" | "tel" | "url" | "password");
+    if !is_selectable(&old) && is_selectable(&kind) {
+        own.selected.set(Selected::default());
     }
     let Some(known) = known else { return };
     let value = sanitize(node, &old, &known);
@@ -487,7 +523,8 @@ fn is_checked_at_all(node: NodeRef) -> bool {
         node.is_html(name::select) || is_form_custom(node)
     };
     is_candidate
-        && !css::is_disabled(node)
+        && !crate::form::is_disabled(node)
+        && !(is_form_custom(node) && attribute(node, name::readonly).is_some())
         && !node.ancestors().any(|node| node.is_html(name::datalist))
 }
 
@@ -1076,6 +1113,27 @@ fn form_inner(web: &Web, this: Obj) -> Result<NodeRef> {
     Err(web.fail_dom("NotSupportedError", message))
 }
 
+/// The data of a `CustomStateSet`: the set behind it and the element whose
+/// states it holds.
+pub struct StatesData {
+    /// The words.
+    store: Obj,
+    /// The element.
+    pub node: NodeRef,
+}
+
+unsafe impl Trace for StatesData {
+    fn trace(&self, marker: &mut Marker) {
+        self.store.trace(marker);
+        self.node.trace(marker);
+    }
+}
+
+/// Returns the data of a `CustomStateSet`.
+fn states(this: &Obj) -> &StatesData {
+    data::<StatesData>(this).expect("the interface was checked")
+}
+
 /// Gives a custom element access to what only it may change.
 fn attach_internals(web: &Web, this: Obj, _: &[Value]) -> Result {
     let node = web.node(this);
@@ -1503,8 +1561,21 @@ pub const CLASSES: &[Class] = &[
     ),
     ("HTMLElement", &[call("attachInternals", attach_internals)]),
     (
+        "CustomStateSet",
+        &[call(STORE, |_, this, _| Ok(states(&this).store.into()))],
+    ),
+    (
         "ElementInternals",
         &[
+            call("states", |web, this, _| {
+                web.kept(this, "states", || {
+                    let node = inner(this);
+                    let store = web.new_collection(false);
+                    web.info(node).states.set(Some(store));
+                    let interface = Interface::named("CustomStateSet");
+                    Ok(web.new_platform(interface, StatesData { store, node }))
+                })
+            }),
             call("shadowRoot", |web, this, _| {
                 Ok(web.wrap_or_null(inner(this).shadow()))
             }),

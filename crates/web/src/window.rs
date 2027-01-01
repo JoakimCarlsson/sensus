@@ -10,7 +10,7 @@ use crate::idl::MemberKind;
 use crate::navigation::{How, Place, Source};
 use crate::object::Platform;
 use crate::origin::Origin;
-use crate::web::{WINDOW, Web};
+use crate::web::{Scope, WINDOW, Web};
 use dom::{Mode, NodeRef, Tree, name};
 use gc::{Gc, List, Marker, Trace};
 use js::object::{Obj, Object};
@@ -56,6 +56,9 @@ pub struct Window {
     pub confines: Cell<Confines>,
     /// The part of that its server asked for.
     pub declared: Cell<Confines>,
+    /// The origins around its document as it may tell them, noted when that
+    /// was made. Without them they are those of the windows around it.
+    pub ancestors: RefCell<Option<Vec<String>>>,
 }
 
 unsafe impl Trace for Window {
@@ -88,6 +91,7 @@ impl Window {
             is_keyed: Cell::new(false),
             worlds: RefCell::default(),
             confines: Cell::default(),
+            ancestors: RefCell::default(),
             declared: Cell::default(),
         }
     }
@@ -163,6 +167,50 @@ static FRAMES: Rules = Rules {
 };
 
 impl Web {
+    /// Returns the origins of the documents around that of a window, the
+    /// nearest first, as its own may tell them.
+    pub fn ancestor_origins(&self, global: Obj) -> Vec<String> {
+        let own = |global| Some(self.scope_of(global)?.window());
+        let Some(window) = own(global) else {
+            return Vec::new();
+        };
+        if let Some(noted) = window.ancestors.borrow().clone() {
+            return noted;
+        }
+        let Some(parent) = window.parent.get() else {
+            return Vec::new();
+        };
+        let mut list = vec![self.origin_of(parent)];
+        list.extend(self.ancestor_origins(parent));
+        list
+    }
+
+    /// Settles what the new document of a frame may tell about those around
+    /// it, as the `referrerpolicy` of its element says. A hidden origin stays
+    /// hidden where it repeats further out.
+    pub fn note_ancestor_origins(&self, global: Obj) {
+        let Some(window) = self.scope_of(global).map(Scope::window) else {
+            return;
+        };
+        let (Some(parent), Some(frame)) = (window.parent.get(), window.frame.get()) else {
+            return;
+        };
+        let policy = crate::form::attribute(frame, name::referrerpolicy).unwrap_or_default();
+        let around = self.origin_of(parent);
+        let mut is_hidden = policy.eq_ignore_ascii_case("no-referrer")
+            || policy.eq_ignore_ascii_case("same-origin") && self.origin_of(global) != around;
+        let hidden = |is_hidden: bool, origin: &str| match is_hidden {
+            true => "null".to_owned(),
+            false => origin.to_owned(),
+        };
+        let mut list = vec![hidden(is_hidden, &around)];
+        for origin in self.ancestor_origins(parent) {
+            is_hidden &= origin == around;
+            list.push(hidden(is_hidden, &origin));
+        }
+        *window.ancestors.borrow_mut() = Some(list);
+    }
+
     /// Makes the object between the prototypes of windows and event targets.
     pub fn new_window_properties(&self, parent: Obj, owner: Obj) -> Obj {
         let platform = Platform {
@@ -397,6 +445,7 @@ impl Web {
         self.drop_codecs(global);
         self.drop_players(global);
         self.stop_workers(Some(global));
+        self.drop_blob_urls(&gone);
     }
 
     /// Returns the object that stands for a window.
@@ -767,6 +816,62 @@ fn content_document(web: &Web, this: Obj) -> Result {
     Ok(web.wrap(window(web, inner).document()))
 }
 
+/// Checks a scheme and an address that are to be registered as the handler of
+/// links. Nothing is kept: there is nowhere to choose such a handler.
+///
+/// # Errors
+///
+/// Fails with `SecurityError` if the scheme may not be taken over or the address
+/// is of another origin, and with `SyntaxError` if it is no address with `%s`.
+fn check_handler(web: &Web, scheme: Value, address: Value) -> Result {
+    const SAFE: [&str; 24] = [
+        "bitcoin",
+        "ftp",
+        "ftps",
+        "geo",
+        "im",
+        "irc",
+        "ircs",
+        "magnet",
+        "mailto",
+        "matrix",
+        "mms",
+        "news",
+        "nntp",
+        "openpgp4fpr",
+        "sftp",
+        "sip",
+        "sms",
+        "smsto",
+        "ssh",
+        "tel",
+        "urn",
+        "webcal",
+        "wtai",
+        "xmpp",
+    ];
+    let scheme = web.string(scheme).to_ascii_lowercase();
+    let is_own = scheme
+        .strip_prefix("web+")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_lowercase()));
+    if !is_own && !SAFE.contains(&scheme.as_str()) {
+        let message = "The scheme may not be handled by a page.";
+        return Err(web.fail_dom("SecurityError", message));
+    }
+    let text = web.string(address);
+    let base = web.base_url(web.document());
+    let url = text.contains("%s").then(|| Url::parse(&text, Some(&base)));
+    let Some(url) = url.flatten() else {
+        let message = "The address is no URL with %s in it.";
+        return Err(web.fail_dom("SyntaxError", message));
+    };
+    if !matches!(url.scheme(), "http" | "https") || url.origin() != base.origin() {
+        let message = "Only a page of the same origin can handle links.";
+        return Err(web.fail_dom("SecurityError", message));
+    }
+    Ok(Value::UNDEFINED)
+}
+
 /// The members.
 pub const CLASSES: &[Class] = &[
     (
@@ -1068,6 +1173,12 @@ pub const CLASSES: &[Class] = &[
             }),
             call("hardwareConcurrency", |_, _, _| Ok(processors().into())),
             call("javaEnabled", |_, _, _| Ok(Value::FALSE)),
+            call("registerProtocolHandler", |web, _, args| {
+                check_handler(web, args[0], args[1])
+            }),
+            call("unregisterProtocolHandler", |web, _, args| {
+                check_handler(web, args[0], args[1])
+            }),
         ],
     ),
     (
@@ -1152,9 +1263,7 @@ pub const CLASSES: &[Class] = &[
                     });
                 }
                 web.kept(global, "ancestorOrigins", || {
-                    let up = |at: &Obj| window(web, *at).parent.get();
-                    let above = std::iter::successors(up(&global), up);
-                    let list = above.map(|above| web.origin_of(above)).collect();
+                    let list = web.ancestor_origins(global);
                     web.in_realm(web.realm_of_window(global), || {
                         Ok(crate::dialog::new_texts(web, list))
                     })

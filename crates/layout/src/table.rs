@@ -3,11 +3,11 @@
 use crate::engine::{Builder, Engine, Frame, Pages, Range, Space, length, size_names};
 use crate::fragment::{Extra, Fragment, Lattice, Stroke};
 use crate::geometry::{Axes, Bounds, Edges, Len, Logical};
-use crate::paging::{Band, Piece};
+use crate::paging::{Band, DEEPEST, Piece};
 use crate::tree::{BoxId, Kind, Section, flag};
 use css::value::Value;
 use css::{Property, Word};
-use dom::name;
+use dom::{FastMap, name};
 use std::rc::Rc;
 
 /// The largest number of columns a cell can take.
@@ -57,7 +57,7 @@ pub struct Plan {
     /// The halves of those lines that are in the table, by side.
     border: Edges,
     /// The halves that are in cells.
-    cell_borders: Vec<Edges>,
+    cell_borders: FastMap<BoxId, Edges>,
 }
 
 /// How the rows of a table are cut into columns or pages.
@@ -87,6 +87,9 @@ struct Column {
     percent: f64,
     /// Whether a width is given.
     is_fixed: bool,
+    /// The borders and padding that are added to a share in a table whose
+    /// cells do not decide about its columns.
+    edges: Len,
 }
 
 /// Reads how many rows or columns something takes.
@@ -481,12 +484,13 @@ impl Engine<'_> {
                 let last = cell.column + cell.columns;
                 let last = widest(&mut lines.iter().map(|line| width(&line[last])));
                 let (left, right) = turn(after(first), before(last));
-                Edges {
+                let edges = Edges {
                     left,
                     right,
                     start: after(start),
                     end: before(end),
-                }
+                };
+                (cell.id, edges)
             })
             .collect();
     }
@@ -502,9 +506,7 @@ impl Engine<'_> {
                 if !matches!(self.tree[table].kind, Kind::Table) || !self.collapses(table) {
                     return None;
                 }
-                let plan = self.plan_of(table);
-                let number = plan.cells.iter().position(|cell| cell.id == id)?;
-                Some(plan.cell_borders[number])
+                self.plan_of(table).cell_borders.get(&id).copied()
             }
             _ => None,
         }
@@ -579,6 +581,7 @@ impl Engine<'_> {
             max: max.max(min),
             percent,
             is_fixed: asked.is_some(),
+            edges: Len::ZERO,
         }
     }
 
@@ -725,6 +728,9 @@ impl Engine<'_> {
             let asked = asked.map(|own| (own - Len(gap.0 * (count - 1))).or_zero());
             for column in own {
                 column.percent = percent / f64::from(count);
+                if percent > 0.0 {
+                    column.edges = Len(frame.inline().0 / count);
+                }
                 if let Some(asked) = asked {
                     let part = Len(asked.0 / count);
                     (column.min, column.max, column.is_fixed) = (part, part, true);
@@ -783,12 +789,11 @@ impl Engine<'_> {
         let widths = self.column_widths(id, &plan, axes, gap.inline, room);
         let whole = widths.iter().copied().sum::<Len>() + gaps;
         let inline = inline.max(whole + frame.inline());
-        let mut lefts = Vec::with_capacity(plan.count + 1);
-        let mut at = gap.inline;
-        for width in &widths {
-            lefts.push(at);
-            at += *width + gap.inline;
-        }
+        let hidden = self.collapsed_columns(&plan);
+        let gone: Len = collapsed(&widths, &hidden, gap.inline);
+        let inline = inline - gone;
+        let whole = whole - gone;
+        let lefts = starts(&widths, &[], gap.inline);
         let width_of = |cell: &Cell| {
             let last = cell.column + cell.columns - 1;
             lefts[last] + widths[last] - lefts[cell.column]
@@ -805,7 +810,7 @@ impl Engine<'_> {
             let mut own = own;
             own.is_tight = false;
             let mut fragment = self.layout(caption, &own);
-            if let Some(pages) = space.pages.filter(|_| !is_below) {
+            if let Some(pages) = space.pages.as_ref().filter(|_| !is_below) {
                 own.pages = self.pages_of(caption, axes, pages, above + margins.start);
                 fragment = self.layout(caption, &own);
             }
@@ -820,7 +825,7 @@ impl Engine<'_> {
             list.push((at, fragment, caption, own));
             *sum += height;
         }
-        let mut own_space = *space;
+        let mut own_space = space.clone();
         if let Some(fixed) = &mut own_space.fixed.block {
             *fixed = (*fixed - above - below).or_zero();
         }
@@ -837,14 +842,35 @@ impl Engine<'_> {
             .filter(|_| !is_open);
         let mut rows = self.row_heights(id, &plan, axes, &width_of, known, &frame, gap.block);
         let start = above + frame.start();
-        let mut tops = Vec::with_capacity(rows.len());
-        let mut at = gap.block;
-        for (height, _) in &rows {
-            tops.push(at);
-            at += *height + gap.block;
-        }
+        let folded = self.collapsed_rows(&plan);
         let natural = rows.iter().map(|row| row.0).sum::<Len>();
-        let paged = space.pages.map(|pages| {
+        let heights: Vec<Len> = rows.iter().map(|row| row.0).collect();
+        let lost = collapsed(&heights, &folded, gap.block);
+        for (row, is_folded) in rows.iter_mut().zip(&folded) {
+            if *is_folded {
+                *row = (Len::ZERO, None);
+            }
+        }
+        let heights: Vec<Len> = rows.iter().map(|row| row.0).collect();
+        let mut tops = starts(&heights, &folded, gap.block);
+        tops.truncate(heights.len());
+        let mut widths = widths.clone();
+        for (width, is_hidden) in widths.iter_mut().zip(&hidden) {
+            if *is_hidden {
+                *width = Len::ZERO;
+            }
+        }
+        let lefts = starts(&widths, &hidden, gap.inline);
+        let width_of = |cell: &Cell| {
+            let range = cell.column..cell.column + cell.columns;
+            let shown = range
+                .rev()
+                .find(|column| !hidden.get(*column).is_some_and(|own| *own));
+            shown.map_or(Len::ZERO, |last| {
+                lefts[last] + widths[last] - lefts[cell.column]
+            })
+        };
+        let paged = space.pages.as_ref().map(|pages| {
             let space_of = |cell: &Cell, height: Len| {
                 self.cell_space(cell, axes, width_of(cell), Some(height))
             };
@@ -862,7 +888,7 @@ impl Engine<'_> {
         let content = content + down + frame.block();
         let block = known.map_or(content, |known| known.max(content));
         let (least, _) = self.block_limits(id, &own_space, &frame, content);
-        let block = block.max(least);
+        let block = (block.max(least) - lost).or_zero();
         let is_definite = known.is_some();
         let mut builder = Builder::new(id, axes, frame);
         for (at, fragment, ..) in top {
@@ -889,12 +915,12 @@ impl Engine<'_> {
             builder.add(at, Rc::new(fragment));
         });
         let inside = |down: Len, row: usize| {
-            let mut own = *space;
+            let mut own = space.clone();
             own.pages = paged.as_ref().map(|paged| {
                 let pages = if row < paged.head {
-                    paged.pages
+                    &paged.pages
                 } else {
-                    paged.body
+                    &paged.body
                 };
                 pages.from(down)
             });
@@ -904,7 +930,7 @@ impl Engine<'_> {
         let mut next = 0;
         for (part, range) in &plan.parts {
             let mut section = Builder::new(*part, axes, Frame::default());
-            let first = tops.get(range.start).copied().unwrap_or(at);
+            let first = tops.get(range.start).copied().unwrap_or(gap.block);
             let mut high = Len::ZERO;
             for row in range.clone() {
                 let (height, line) = rows[row];
@@ -914,7 +940,10 @@ impl Engine<'_> {
                     let cell = plan.cells[next];
                     next += 1;
                     let last = (cell.row + cell.rows - 1).max(cell.row);
-                    let tall = tops[last] + rows[last].0 - tops[row];
+                    let shown = (cell.row..=last).rev().find(|row| !folded[*row]);
+                    let tall = shown.map_or(Len::ZERO, |last| {
+                        (tops[last] + rows[last].0 - tops[row]).or_zero()
+                    });
                     let width = width_of(&cell);
                     let mut room = self.cell_space(&cell, axes, width, Some(tall));
                     room.is_definite = is_definite
@@ -924,7 +953,12 @@ impl Engine<'_> {
                     room.pages = inside(tops[row], row)
                         .pages
                         .filter(|_| !self.is_unbroken(cell.id, axes));
-                    let fragment = self.layout(cell.id, &room);
+                    let mut fragment = self.layout(cell.id, &room);
+                    let taken = fragment.logical(axes);
+                    if taken.inline > width && self.is_fixed_table(id) {
+                        Rc::make_mut(&mut fragment).size =
+                            axes.physical(Logical::new(width, taken.block));
+                    }
 
                     let from = place(lefts[cell.column], width) - gap.inline;
                     own.add(Logical::new(from, Len::ZERO), fragment);
@@ -941,6 +975,11 @@ impl Engine<'_> {
                 let at = Logical::new(Len::ZERO, tops[row] - first);
                 section.add_with_baseline(at, Rc::new(fragment));
                 high = at.block + height;
+            }
+            for child in &self.tree[*part].children {
+                if self.tree[*child].is(flag::OUT) {
+                    section.add_out(*child, Logical::default(), Logical::default());
+                }
             }
             let line = section.baseline.is_some();
             let space = inside(first, range.start);
@@ -963,7 +1002,7 @@ impl Engine<'_> {
         }
         for (at, mut fragment, caption, own) in bottom {
             let at = Logical::new(at.inline, at.block + above + block);
-            if let Some(pages) = space.pages {
+            if let Some(pages) = &space.pages {
                 let mut own = own;
                 own.pages = self.pages_of(caption, axes, pages, at.block);
                 fragment = self.layout(caption, &own);
@@ -1024,17 +1063,17 @@ impl Engine<'_> {
             && range.end < rows.len();
         let body = Pages {
             before: pages.before + if is_repeated { head } else { Len::ZERO },
-            ..pages
+            ..pages.clone()
         };
         let mut paged = Paged {
             header: header.map(|(part, _)| *part).filter(|_| is_repeated),
             head: if is_repeated { range.end } else { 0 },
-            pages,
-            body,
+            pages: pages.clone(),
+            body: body.clone(),
             added: Len::ZERO,
             repeats: Vec::new(),
         };
-        for (span, pages) in [(0..paged.head, pages), (paged.head..rows.len(), body)] {
+        for (span, pages) in [(0..paged.head, &pages), (paged.head..rows.len(), &body)] {
             if span.is_empty() {
                 continue;
             }
@@ -1067,6 +1106,7 @@ impl Engine<'_> {
                         last: last - span.start,
                         top: tops[cell.row] + paged.added,
                         height,
+                        after: Len::ZERO,
                         grows: true,
                         is_whole: self.avoids_break(own.id)
                             || self.avoids_break(plan.parts[own.part].0),
@@ -1074,7 +1114,7 @@ impl Engine<'_> {
                     }
                 })
                 .collect();
-            let moved = self.page_rows(pages, axes, &bands, &pieces);
+            let moved = self.page_rows(pages, axes, (&bands, Len::ZERO), &pieces);
             for (at, row) in span.enumerate() {
                 tops[row] += paged.added + moved.rows[at];
                 rows[row].0 += moved.grown[at];
@@ -1085,7 +1125,7 @@ impl Engine<'_> {
             let end = *top + row.0;
             let mut at = tops[0] + head;
             loop {
-                at += pages.height - pages.into(at);
+                at += pages.height_at(at) - pages.depth(at);
                 if at >= end {
                     break;
                 }
@@ -1143,6 +1183,7 @@ impl Engine<'_> {
         let mut below = vec![Len::ZERO; plan.rows.len()];
         let mut tall = Vec::new();
         let mut is_open = vec![true; plan.rows.len()];
+        let mut hollow: Vec<Option<Len>> = vec![None; plan.rows.len()];
         for (row, own) in plan.rows.iter().enumerate() {
             if let Some(height) = self.asked_height(own.id, axes, whole) {
                 rows[row].0 = height;
@@ -1153,8 +1194,14 @@ impl Engine<'_> {
             let room = self.cell_space(cell, axes, width_of(cell), None);
             let fragment = self.layout(cell.id, &room);
             let mut height = fragment.logical(axes).block;
+            let content = height;
             let own_frame = self.frame(cell.id, None);
             if let Some(asked) = self.asked_height(cell.id, axes, whole) {
+                if height > asked && self.has_height_parts(cell.id, DEEPEST) {
+                    let mut free = room.clone();
+                    free.is_item = true;
+                    height = height.min(self.layout(cell.id, &free).logical(axes).block);
+                }
                 let has_border = self.style(cell.id).word(Property::BOX_SIZING) == Word::BORDER_BOX
                     || self.tree.is_quirky;
                 let asked = if has_border {
@@ -1167,13 +1214,20 @@ impl Engine<'_> {
                     is_open[cell.row] = false;
                 }
             }
-            if self.is_on_line(cell.id) {
+            let is_empty = fragment.baseline.is_none() && fragment.children.is_empty();
+            let is_on_line = self.is_on_line(cell.id);
+            if is_empty && is_on_line {
+                let under = own_frame.end();
+                let known = hollow[cell.row];
+                hollow[cell.row] = Some(known.map_or(under, |known| known.min(under)));
+            }
+            if !is_empty && is_on_line {
                 let line = fragment.baseline;
-                let line = line.unwrap_or(height - own_frame.end());
+                let line = line.unwrap_or(content.min(height) - own_frame.end());
                 let row = &mut rows[cell.row];
                 row.1 = Some(row.1.map_or(line, |known| known.max(line)));
                 if cell.rows == 1 {
-                    below[cell.row] = below[cell.row].max(height - line);
+                    below[cell.row] = below[cell.row].max(content.min(height) - line);
                 }
             }
             if cell.rows > 1 {
@@ -1213,12 +1267,6 @@ impl Engine<'_> {
             let open: Vec<usize> = range.clone().collect();
             grow_rows(&mut rows, &open, height - gaps - used);
         }
-        for (row, own) in plan.rows.iter().enumerate() {
-            if self.style(own.id).word(Property::VISIBILITY) == Word::COLLAPSE {
-                rows[row] = (Len::ZERO, None);
-                is_open[row] = false;
-            }
-        }
         if let Some(whole) = whole {
             let gaps = Len(gap.0 * (rows.len() as i32 + 1));
             let used: Len = rows.iter().map(|row| row.0).sum();
@@ -1238,7 +1286,35 @@ impl Engine<'_> {
             };
             grow_rows(&mut rows, &chosen, whole - gaps - used);
         }
+        for (row, under) in rows.iter_mut().zip(hollow) {
+            row.1 = row.1.or(under.map(|under| row.0 - under));
+        }
         rows
+    }
+
+    /// Returns for each column whether it or the group around it is collapsed
+    /// by `visibility`.
+    fn collapsed_columns(&self, plan: &Plan) -> Vec<bool> {
+        let columns = plan.columns.iter();
+        columns
+            .map(|(own, group)| {
+                let ids = [*own, *group];
+                ids.into_iter().flatten().any(|id| self.is_folded(id))
+            })
+            .collect()
+    }
+
+    /// Returns for each row whether it or the group around it is collapsed by
+    /// `visibility`.
+    fn collapsed_rows(&self, plan: &Plan) -> Vec<bool> {
+        let rows = plan.rows.iter();
+        rows.map(|row| self.is_folded(row.id) || self.is_folded(plan.parts[row.part].0))
+            .collect()
+    }
+
+    /// Reports whether `visibility` collapses a part of a table.
+    fn is_folded(&self, id: BoxId) -> bool {
+        self.style(id).word(Property::VISIBILITY) == Word::COLLAPSE
     }
 
     /// Reports whether a cell is on the base line of its row.
@@ -1248,6 +1324,28 @@ impl Engine<'_> {
             Value::Word(Word::TOP | Word::MIDDLE | Word::BOTTOM)
         )
     }
+}
+
+/// Returns where columns or rows of some sizes start, with a gap before each
+/// that is not collapsed away. The last entry is where one more would start.
+fn starts(sizes: &[Len], collapsed: &[bool], gap: Len) -> Vec<Len> {
+    let mut at = gap;
+    let mut starts = Vec::with_capacity(sizes.len() + 1);
+    for (number, size) in sizes.iter().enumerate() {
+        starts.push(at);
+        if !collapsed.get(number).is_some_and(|own| *own) {
+            at += *size + gap;
+        }
+    }
+    starts.push(at);
+    starts
+}
+
+/// Returns how much smaller a table is without the columns or rows that are
+/// collapsed away, with the gaps that go with them.
+fn collapsed(sizes: &[Len], collapsed: &[bool], gap: Len) -> Len {
+    let gone = sizes.iter().zip(collapsed).filter(|(_, own)| **own);
+    gone.map(|(size, _)| *size + gap).sum()
 }
 
 /// Makes some rows higher, together by `more`.
@@ -1316,7 +1414,7 @@ fn spread_fixed(columns: &[Column], room: Len) -> Vec<Len> {
             if column.is_fixed {
                 column.max
             } else {
-                room.times(column.percent / 100.0)
+                room.times(column.percent / 100.0) + column.edges
             }
         })
         .collect();

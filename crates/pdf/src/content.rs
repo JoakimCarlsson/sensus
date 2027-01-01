@@ -792,7 +792,7 @@ impl<'a> Content<'a> {
                 dy: point.y,
                 ..Matrix::IDENTITY
             });
-            let layers = face.layers(*glyph, 0);
+            let layers = face.layers(*glyph, None);
             for layer in &layers {
                 let outline = glyph_outline(run, layer.glyph);
                 let own = Paint {

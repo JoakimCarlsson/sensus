@@ -86,6 +86,16 @@ fn weights(text: &str) -> Vec<(i64, String)> {
     found
 }
 
+/// Returns how many characters a text has as readers see them.
+fn seen(text: &str) -> usize {
+    if text.is_ascii() {
+        return text.len();
+    }
+    let mut between = 0;
+    unicode::segment::graphemes(text, |_| between += 1);
+    between + usize::from(!text.is_empty())
+}
+
 /// Splits a text at commas that are not in quotes.
 fn split_commas(text: &str) -> Vec<&str> {
     let mut parts = Vec::new();
@@ -211,7 +221,7 @@ impl CounterStyle {
                 .any(|(low, high)| (*low..=*high).contains(&number)),
             (None, System::Alphabetic | System::Symbolic | System::Ethiopic) => number >= 1,
             (None, System::Additive) => number >= 0,
-            (None, System::Chinese(..)) => number.abs() < 10_000,
+            (None, System::Chinese(..)) => number.unsigned_abs() < 10_000_000_000_000_000,
             _ => true,
         }
     }
@@ -285,11 +295,11 @@ impl CounterStyle {
         let mut text = self.digits(size)?;
         let (before, after) = &self.negative;
         let signs = if is_negative {
-            before.chars().count() + after.chars().count()
+            seen(before) + seen(after)
         } else {
             0
         };
-        let missing = self.pad.0.saturating_sub(text.chars().count() + signs);
+        let missing = self.pad.0.saturating_sub(seen(&text) + signs);
         if missing > 0 && missing < 1000 {
             text.insert_str(0, &self.pad.1.repeat(missing));
         }
@@ -301,7 +311,8 @@ impl CounterStyle {
     }
 }
 
-/// Writes a number the Chinese way.
+/// Writes a number below ten thousand trillion the Chinese way: in groups of
+/// four digits, each followed by what it counts.
 fn chinese(number: i64, is_formal: bool, is_traditional: bool) -> String {
     let digits: Vec<char> = match (is_formal, is_traditional) {
         (false, _) => "零一二三四五六七八九",
@@ -310,25 +321,53 @@ fn chinese(number: i64, is_formal: bool, is_traditional: bool) -> String {
     }
     .chars()
     .collect();
-    let units: Vec<char> = if is_formal { "拾佰仟" } else { "十百千" }
-        .chars()
-        .collect();
     if number == 0 {
         return digits[0].to_string();
     }
+    let markers = if is_traditional {
+        ["", "萬", "億", "兆"]
+    } else {
+        ["", "万", "亿", "万亿"]
+    };
     let mut out = String::new();
+    let mut has_skipped = false;
+    for (at, marker) in markers.iter().enumerate().rev() {
+        let group = number / 10_000i64.pow(at as u32) % 10_000;
+        if group == 0 {
+            has_skipped = !out.is_empty();
+            continue;
+        }
+        if !out.is_empty() && (has_skipped || group < 1000) {
+            out.push(digits[0]);
+        }
+        has_skipped = false;
+        chinese_group(group, &digits, is_formal, &mut out);
+        out.push_str(marker);
+    }
+    out
+}
+
+/// Writes a group of up to four digits of a Chinese number after `out`.
+/// `digits` are the signs from zero to nine. An informal number leaves out the
+/// one before a ten that the group starts with.
+fn chinese_group(number: i64, digits: &[char], is_formal: bool, out: &mut String) {
+    let units: Vec<char> = if is_formal { "拾佰仟" } else { "十百千" }
+        .chars()
+        .collect();
+    let mut has_digit = false;
     let mut has_gap = false;
     for place in (0..4).rev() {
         let digit = number / 10i64.pow(place) % 10;
         if digit == 0 {
-            has_gap = !out.is_empty();
+            has_gap = has_digit;
             continue;
         }
         if has_gap {
             out.push(digits[0]);
             has_gap = false;
         }
-        let is_plain_ten = place == 1 && digit == 1 && out.is_empty() && !is_formal;
+        let is_plain_ten = place == 1 && digit == 1 && !has_digit && !is_formal;
+        has_digit = true;
         if !is_plain_ten {
             out.push(digits[digit as usize]);
         }
@@ -336,7 +375,6 @@ fn chinese(number: i64, is_formal: bool, is_traditional: bool) -> String {
             out.push(units[place as usize - 1]);
         }
     }
-    out
 }
 
 /// Writes a number the Ethiopic way.
@@ -377,9 +415,9 @@ fn ethiopic(number: i64) -> String {
 /// the Ethiopic ones.
 fn special(name: Atom) -> Option<CounterStyle> {
     let chinese = match name.as_str() {
-        "simp-chinese-informal" => Some((false, false)),
+        "simp-chinese" | "simp-chinese-informal" => Some((false, false)),
         "simp-chinese-formal" => Some((true, false)),
-        "trad-chinese-informal" | "cjk-ideographic" => Some((false, true)),
+        "trad-chinese" | "trad-chinese-informal" | "cjk-ideographic" => Some((false, true)),
         "trad-chinese-formal" => Some((true, true)),
         _ => None,
     };
@@ -589,17 +627,94 @@ struct Counter {
 }
 
 /// The counters while a page is walked through.
-#[derive(Default)]
 pub struct Counters {
     /// Those that can be seen, the innermost last.
     open: Vec<Counter>,
     /// How deep the walk is.
     depth: u32,
+    /// How many of the open counters were there when the walk went into an
+    /// element that contains its style. Those are read but not changed.
+    floor: usize,
+    /// The name of the counter of lists.
+    list_item: Atom,
+}
+
+impl Default for Counters {
+    fn default() -> Self {
+        Counters {
+            open: Vec::new(),
+            depth: 0,
+            floor: 0,
+            list_item: Atom::new("list-item"),
+        }
+    }
+}
+
+/// What the elements in the scope of a counter that counts down do to it,
+/// from which its first number follows.
+#[derive(Default)]
+pub(crate) struct Tally {
+    /// What they take from it together.
+    pub sum: i64,
+    /// The last amount they took that was not zero.
+    pub last: i64,
+    /// Whether one of them sets it, after which nothing counts.
+    pub is_over: bool,
+}
+
+impl Tally {
+    /// Counts an element with this style. `own_value` is the number its own
+    /// attribute sets a counter of items to.
+    pub fn add(
+        &mut self,
+        style: &css::style::Style,
+        name: Atom,
+        is_item: bool,
+        own_value: Option<i64>,
+    ) {
+        use css::Property;
+        if self.is_over {
+            return;
+        }
+        let is_list = name.as_str() == "list-item";
+        let amount = |property: Property, usual: i64| {
+            let value = style.get(property);
+            let found = pairs(value, usual)
+                .into_iter()
+                .filter(|pair| pair.0 == name);
+            found.fold(None, |sum: Option<i64>, pair| {
+                Some(sum.unwrap_or(0).saturating_add(pair.1.unwrap_or(pair.3)))
+            })
+        };
+        let own_value = own_value.filter(|_| is_list);
+        let set = own_value.or_else(|| amount(Property::COUNTER_SET, 0));
+        let usual = (is_item && is_list).then_some(-1);
+        let taken = amount(Property::COUNTER_INCREMENT, 1)
+            .or(usual)
+            .unwrap_or(0)
+            .saturating_neg();
+        self.sum = self.sum.saturating_add(taken);
+        if let Some(set) = set {
+            let last = if taken == 0 { self.last } else { 0 };
+            self.sum = self.sum.saturating_add(set).saturating_add(last);
+            self.is_over = true;
+        } else if taken != 0 {
+            self.last = taken;
+        }
+    }
+
+    /// Returns the first number of the counter: what was taken and, unless
+    /// an element set it, the last amount once more. The element that sets it
+    /// has seen to that itself.
+    pub fn total(&self) -> i64 {
+        let once_more = if self.is_over { 0 } else { self.last };
+        self.sum.saturating_add(once_more)
+    }
 }
 
 /// Returns the names and numbers of a value such as `a 1 b`, each with whether
 /// it is reversed and whether a number was given.
-fn pairs(value: &Value, usual: i64) -> Vec<(Atom, Option<i64>, bool, i64)> {
+pub(crate) fn pairs(value: &Value, usual: i64) -> Vec<(Atom, Option<i64>, bool, i64)> {
     let mut found: Vec<(Atom, Option<i64>, bool, i64)> = Vec::new();
     for item in value.items() {
         match item {
@@ -651,10 +766,26 @@ impl Counters {
         });
     }
 
-    /// Returns the innermost counter with a name, which is started if there is
-    /// none.
+    /// Keeps the counters open so far from being changed, as going into an
+    /// element that contains its style does. Returns what [`Counters::release`]
+    /// wants on the way out.
+    pub fn contain(&mut self) -> usize {
+        std::mem::replace(&mut self.floor, self.open.len())
+    }
+
+    /// Ends what [`Counters::contain`] began.
+    pub fn release(&mut self, floor: usize) {
+        self.floor = floor;
+    }
+
+    /// Returns the innermost counter with a name that may be changed, which is
+    /// started if there is none.
     fn innermost(&mut self, name: Atom) -> &mut Counter {
-        if !self.open.iter().any(|counter| counter.name == name) {
+        let floor = self.floor.min(self.open.len());
+        if !self.open[floor..]
+            .iter()
+            .any(|counter| counter.name == name)
+        {
             self.start(name, 0, false);
         }
         let found = self.open.iter_mut().rev();
@@ -673,11 +804,12 @@ impl Counters {
         count: impl Fn(Atom) -> i64,
     ) {
         use css::Property;
-        let list_item = Atom::new("list-item");
+        let list_item = self.list_item;
         let reset = style.get(Property::COUNTER_RESET);
         if !reset.is(Word::NONE) {
             for (name, number, is_reversed, usual) in pairs(reset, 0) {
-                let own = own_start.filter(|_| name == list_item && number.is_none());
+                let own = own_start
+                    .filter(|own| name == list_item && number.is_none() && own.1 == is_reversed);
                 match own {
                     Some((number, is_reversed)) => self.start(name, number, is_reversed),
                     None if is_reversed && number.is_none() => {
@@ -693,7 +825,12 @@ impl Counters {
             for (name, number, _, usual) in pairs(increment, 1) {
                 has_item |= name == list_item;
                 let counter = self.innermost(name);
-                counter.number = counter.number.saturating_add(number.unwrap_or(usual));
+                let step = number.unwrap_or(usual);
+                counter.number = counter
+                    .number
+                    .checked_add(step)
+                    .filter(|sum| i32::try_from(*sum).is_ok())
+                    .unwrap_or(counter.number);
             }
         }
         if is_item && !has_item {
@@ -715,6 +852,11 @@ impl Counters {
     pub fn number(&mut self, name: Atom) -> i64 {
         let found = self.open.iter().rev().find(|counter| counter.name == name);
         found.map_or(0, |counter| counter.number)
+    }
+
+    /// Returns the number of the innermost counter of lists.
+    pub fn item(&mut self) -> i64 {
+        self.number(self.list_item)
     }
 
     /// Returns the numbers of all counters with a name, the outermost first.

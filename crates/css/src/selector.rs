@@ -1,5 +1,6 @@
 //! Selectors, Level 4: their parts and how they are parsed.
 
+use crate::stage::{Part, PartTest};
 use crate::token::{Token, Tokenizer, preprocess};
 use dom::{Atom, Namespace};
 use std::ops::{Add, AddAssign};
@@ -185,6 +186,8 @@ states! {
     Fullscreen "fullscreen"
     /// It is a part of a cue whose time has not come yet.
     Future "future"
+    /// It is a slot that shows something.
+    HasSlotted "has-slotted"
     /// The mouse is over it.
     Hover "hover"
     /// Its value is within its limits.
@@ -209,6 +212,20 @@ states! {
     PopoverOpen "popover-open"
     /// It is a part of a cue whose time is over.
     Past "past"
+    /// It is media that would play but waits for data.
+    Buffering "buffering"
+    /// It is media that makes no sound.
+    Muted "muted"
+    /// It is media that does not play.
+    Paused "paused"
+    /// It is media that plays.
+    Playing "playing"
+    /// It is media whose position is being changed.
+    Seeking "seeking"
+    /// It is media that waits for data that stopped coming.
+    Stalled "stalled"
+    /// It is media whose volume cannot be changed.
+    VolumeLocked "volume-locked"
     /// It cannot be edited.
     ReadOnly "read-only"
     /// It can be edited.
@@ -217,6 +234,12 @@ states! {
     Required "required"
     /// The address points at it.
     Target "target"
+    /// It is a scroll marker after the one of what is seen now.
+    TargetAfter "target-after"
+    /// It is a scroll marker before the one of what is seen now.
+    TargetBefore "target-before"
+    /// It is the scroll marker of what is seen now.
+    TargetCurrent "target-current"
     /// Its value breaks a rule and the user touched it.
     UserInvalid "user-invalid"
     /// Its value breaks no rule and the user touched it.
@@ -254,6 +277,10 @@ pub enum Simple {
     Only(bool),
     /// `&` in a nested rule: the selectors of the rule around it.
     Parent(SelectorList),
+    /// `&` where no rule is around: the scoping root, without weight.
+    Nesting,
+    /// The scoping root that a relative selector leaves out.
+    Implied,
     /// `:is()`
     Is(SelectorList),
     /// `:where()`
@@ -309,14 +336,17 @@ pub enum PseudoElement {
     FileSelectorButton,
     /// `::details-content`
     DetailsContent,
-    /// `::slotted()`
-    Slotted(Compound),
+    /// `::slotted()`, and the pseudo-element of the slotted element after it.
+    Slotted(Compound, Option<Box<PseudoElement>>),
     /// `::part()`
-    Part(Box<[Atom]>),
+    Part(Box<PartSelector>),
     /// `::cue()`
     Cue(Box<[Compound]>),
     /// `::highlight()` with the name programs gave it, or for all names.
     Highlight(Option<Atom>),
+    /// A part of a view transition, with the groups it is for unless it is
+    /// that around all of them.
+    Transition(Part, Option<Box<PartTest>>),
     /// One that is valid but never rendered here.
     Other(Atom),
 }
@@ -326,12 +356,21 @@ impl PseudoElement {
     /// transition, and else whether it takes an argument.
     fn transition_part(&self) -> Option<bool> {
         match self {
-            PseudoElement::Other(name) if name.as_str().starts_with("view-transition") => {
-                Some(name.as_str().ends_with(')'))
-            }
+            PseudoElement::Transition(_, test) => Some(test.is_some()),
             _ => None,
         }
     }
+}
+
+/// What a selector says after `::part(`.
+#[derive(Clone, PartialEq, Debug)]
+pub struct PartSelector {
+    /// The names the part has to have.
+    pub names: Box<[Atom]>,
+    /// The pseudo-classes the part has to match.
+    pub tests: Vec<Simple>,
+    /// The pseudo-element of the part.
+    pub inner: Option<PseudoElement>,
 }
 
 /// Compounds joined by combinators.
@@ -374,8 +413,47 @@ impl SelectorList {
             namespaces,
             parent,
             in_has: false,
+            has_dropped: false,
         };
         let list = parser.list(parent.is_some())?;
+        (parser.at == tokens.len()).then_some(list)
+    }
+
+    /// Reports whether `@supports selector()` holds: the text has to be one
+    /// selector that nothing is left out of, and no pseudo-element that is
+    /// only let through for old pages.
+    pub fn is_supported_selector(tokens: &[Token], namespaces: &Namespaces) -> bool {
+        let mut parser = Parser {
+            tokens,
+            at: 0,
+            namespaces,
+            parent: None,
+            in_has: false,
+            has_dropped: false,
+        };
+        let list = parser.list(false);
+        !parser.has_dropped
+            && parser.at == tokens.len()
+            && list.is_some_and(|list| {
+                let is_unknown = |pseudo: &PseudoElement| {
+                    matches!(pseudo, PseudoElement::Other(name) if name.as_str().starts_with("-webkit-"))
+                };
+                list.0.len() == 1 && !list.0[0].pseudo.as_ref().is_some_and(is_unknown)
+            })
+    }
+
+    /// Parses the selectors of a rule in `@scope`, which may start with a
+    /// combinator that follows the scoping root.
+    pub fn scoped(tokens: &[Token], namespaces: &Namespaces) -> Option<SelectorList> {
+        let mut parser = Parser {
+            tokens,
+            at: 0,
+            namespaces,
+            parent: None,
+            in_has: false,
+            has_dropped: false,
+        };
+        let list = parser.list(true)?;
         (parser.at == tokens.len()).then_some(list)
     }
 
@@ -398,7 +476,9 @@ pub struct Namespaces {
 /// Returns the specificity of one test.
 fn specificity_of(simple: &Simple) -> Specificity {
     match simple {
-        Simple::Any(_) | Simple::Where(_) | Simple::Anchor => Specificity::default(),
+        Simple::Any(_) | Simple::Where(_) | Simple::Anchor | Simple::Nesting | Simple::Implied => {
+            Specificity::default()
+        }
         Simple::Name(..) => Specificity::NAME,
         Simple::Id(_) => Specificity::ID,
         Simple::Is(list) | Simple::Not(list) | Simple::Has(list) | Simple::Parent(list) => {
@@ -427,6 +507,8 @@ struct Parser<'t, 'a> {
     parent: Option<&'t SelectorList>,
     /// Whether this is inside `:has()`, which cannot contain another.
     in_has: bool,
+    /// Whether a forgiving list has left a selector out.
+    has_dropped: bool,
 }
 
 /// Reports whether a pseudo-element can be written with one colon.
@@ -499,6 +581,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                     selectors.push(selector);
                 }
                 _ => {
+                    self.has_dropped = true;
                     self.at = start;
                     self.skip_argument();
                 }
@@ -567,9 +650,12 @@ impl<'t, 'a> Parser<'t, 'a> {
         }
         if relative {
             let nested = self.tokens[start..self.at].contains(&Token::Delim('&'));
-            if self.in_has || leading.is_some() || !nested {
+            let is_implied = self.parent.is_none() && !self.in_has;
+            if self.in_has || leading.is_some() || !is_implied && !nested {
                 let anchor = if self.in_has {
                     Simple::Anchor
+                } else if is_implied {
+                    Simple::Implied
                 } else {
                     self.parent_selector()
                 };
@@ -581,9 +667,20 @@ impl<'t, 'a> Parser<'t, 'a> {
         }
         specificity += match &pseudo {
             None => Specificity::default(),
-            Some(PseudoElement::Slotted(compound)) => {
-                let inner = compound.0.iter().map(specificity_of);
-                inner.fold(Specificity::NAME, Specificity::add)
+            Some(PseudoElement::Slotted(compound, inner)) => {
+                let own = compound.0.iter().map(specificity_of);
+                let after = inner
+                    .as_ref()
+                    .map_or(Specificity::default(), |_| Specificity::NAME);
+                own.fold(Specificity::NAME, Specificity::add) + after
+            }
+            Some(PseudoElement::Part(part)) => {
+                let own = part.tests.iter().map(specificity_of);
+                let after = part
+                    .inner
+                    .as_ref()
+                    .map_or(Specificity::default(), |_| Specificity::NAME);
+                own.fold(Specificity::NAME, Specificity::add) + after
             }
             Some(PseudoElement::Cue(all)) => {
                 let inner = all.iter().map(|one| {
@@ -591,6 +688,9 @@ impl<'t, 'a> Parser<'t, 'a> {
                     inner.fold(Specificity::NAME, Specificity::add)
                 });
                 inner.max().unwrap_or(Specificity::NAME)
+            }
+            Some(PseudoElement::Transition(_, Some(test))) if test.is_universal() => {
+                Specificity::default()
             }
             Some(_) => Specificity::NAME,
         };
@@ -608,7 +708,7 @@ impl<'t, 'a> Parser<'t, 'a> {
     fn parent_selector(&self) -> Simple {
         match self.parent {
             Some(list) => Simple::Parent(list.clone()),
-            None => Simple::Scope,
+            None => Simple::Nesting,
         }
     }
 
@@ -693,7 +793,12 @@ impl<'t, 'a> Parser<'t, 'a> {
             .namespaces
             .default
             .map_or(NamespaceRule::Any, NamespaceRule::Only);
-        let namespace = prefix.unwrap_or(usual);
+        let namespace = match prefix.unwrap_or(usual) {
+            NamespaceRule::Prefixed(_, uri) if self.namespaces.default == Some(uri) => {
+                NamespaceRule::Only(uri)
+            }
+            rule => rule,
+        };
         if self.eat(&Token::Delim('*')) {
             return Some(Some(Simple::Any(namespace)));
         }
@@ -706,7 +811,9 @@ impl<'t, 'a> Parser<'t, 'a> {
     /// Reads a test for an attribute after its opening bracket.
     fn attribute(&mut self) -> Option<Simple> {
         self.skip_space();
-        let namespace = self.prefix()?;
+        let namespace = self.prefix()?.filter(
+            |rule| !matches!(rule, NamespaceRule::Prefixed(prefix, _) if *prefix == Atom::EMPTY),
+        );
         let name = new_name(self.ident()?);
         let mut test = AttributeTest {
             namespace: namespace.unwrap_or(NamespaceRule::Only(Namespace::None)),
@@ -768,8 +875,14 @@ impl<'t, 'a> Parser<'t, 'a> {
         let name = name.to_ascii_lowercase();
         let is_function = matches!(token, Token::Function(_));
         if double || (!is_function && is_old_pseudo_element(&name)) {
-            if pseudo.is_some() {
-                return None;
+            let is_column =
+                matches!(pseudo, Some(PseudoElement::Other(own)) if own.as_str() == "column");
+            if is_column && states.is_empty() && !is_function && name == "scroll-marker" {
+                *pseudo = Some(PseudoElement::Other(Atom::new("column::scroll-marker")));
+                return Some(());
+            }
+            if let Some(outer) = pseudo {
+                return self.inner_pseudo_element(outer, &name, is_function);
             }
             *pseudo = Some(if is_function {
                 let element = self.pseudo_element_function(&name)?;
@@ -781,30 +894,7 @@ impl<'t, 'a> Parser<'t, 'a> {
             return Some(());
         }
         if let Some(element) = pseudo {
-            if is_function {
-                return None;
-            }
-            let is_plain = match element {
-                PseudoElement::Highlight(_) => true,
-                PseudoElement::Selection => name != "window-inactive",
-                PseudoElement::Other(own) => {
-                    matches!(
-                        own.as_str(),
-                        "target-text" | "spelling-error" | "grammar-error"
-                    )
-                }
-                _ => false,
-            };
-            if is_plain {
-                return None;
-            }
-            let state = State::from_name(&name)?;
-            let fits = match element.transition_part() {
-                Some(has_argument) => has_argument && state == State::OnlyChild,
-                None => state != State::OnlyChild,
-            };
-            fits.then(|| states.push(state))?;
-            return Some(());
+            return self.state_after(element, &name, is_function, states);
         }
         let test = if is_function {
             let test = self.pseudo_class_function(&name)?;
@@ -817,12 +907,104 @@ impl<'t, 'a> Parser<'t, 'a> {
         Some(())
     }
 
+    /// Reads a pseudo-element after `::part()` or `::slotted()`, the only ones
+    /// that another one can follow.
+    fn inner_pseudo_element(
+        &mut self,
+        outer: &mut PseudoElement,
+        name: &str,
+        is_function: bool,
+    ) -> Option<()> {
+        let element = if is_function {
+            let element = self.pseudo_element_function(name)?;
+            self.close()?;
+            element
+        } else {
+            pseudo_element(name)?
+        };
+        match outer {
+            PseudoElement::Part(part) if part.inner.is_none() => {
+                let is_allowed = !matches!(
+                    element,
+                    PseudoElement::Part(_) | PseudoElement::Slotted(..) | PseudoElement::Cue(_)
+                );
+                is_allowed.then(|| part.inner = Some(element))
+            }
+            PseudoElement::Slotted(_, inner) if inner.is_none() => {
+                let is_allowed = match &element {
+                    PseudoElement::Before
+                    | PseudoElement::After
+                    | PseudoElement::Marker
+                    | PseudoElement::Placeholder
+                    | PseudoElement::FileSelectorButton
+                    | PseudoElement::DetailsContent => true,
+                    PseudoElement::Other(own) => {
+                        matches!(own.as_str(), "checkmark" | "picker-icon")
+                    }
+                    _ => false,
+                };
+                is_allowed.then(|| *inner = Some(Box::new(element)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Reads a pseudo-class after a pseudo-element. Those of a part are tests
+    /// of the element that is the part.
+    fn state_after(
+        &mut self,
+        element: &mut PseudoElement,
+        name: &str,
+        is_function: bool,
+        states: &mut Vec<State>,
+    ) -> Option<()> {
+        if let PseudoElement::Part(part) = element {
+            if part.inner.is_some() {
+                return None;
+            }
+            let test = if !is_function {
+                let state = State::from_name(name).filter(|state| *state != State::OnlyChild)?;
+                Simple::State(state)
+            } else if matches!(
+                name,
+                "dir" | "lang" | "state" | "active-view-transition-type"
+            ) {
+                let test = self.pseudo_class_function(name)?;
+                self.close()?;
+                test
+            } else {
+                return None;
+            };
+            part.tests.push(test);
+            return Some(());
+        }
+        let is_plain = match element {
+            PseudoElement::Highlight(_) | PseudoElement::Slotted(..) => true,
+            PseudoElement::Selection => name != "window-inactive",
+            PseudoElement::Other(own) => {
+                matches!(
+                    own.as_str(),
+                    "target-text" | "spelling-error" | "grammar-error" | "column"
+                )
+            }
+            _ => false,
+        };
+        if is_function || is_plain {
+            return None;
+        }
+        let state = State::from_name(name)?;
+        let fits = match element.transition_part() {
+            Some(has_argument) => has_argument && state == State::OnlyChild,
+            None => state != State::OnlyChild,
+        };
+        fits.then(|| states.push(state))
+    }
+
     /// Takes the closing parenthesis, which may be missing at the end.
     fn close(&mut self) -> Option<()> {
         self.skip_space();
         (self.eat(&Token::ParenClose) || self.peek().is_none()).then_some(())
     }
-
     /// Reads the arguments of a pseudo-element.
     fn pseudo_element_function(&mut self, name: &str) -> Option<PseudoElement> {
         self.skip_space();
@@ -831,7 +1013,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                 let (mut pseudo, mut states) = (None, Vec::new());
                 let compound = Compound(self.compound(&mut pseudo, &mut states)?.into());
                 match pseudo {
-                    None => Some(PseudoElement::Slotted(compound)),
+                    None => Some(PseudoElement::Slotted(compound, None)),
                     Some(_) => None,
                 }
             }
@@ -857,22 +1039,37 @@ impl<'t, 'a> Parser<'t, 'a> {
                     names.push(Atom::new(name));
                     self.skip_space();
                 }
-                (!names.is_empty()).then(|| PseudoElement::Part(names.into()))
+                (!names.is_empty()).then(|| {
+                    PseudoElement::Part(Box::new(PartSelector {
+                        names: names.into(),
+                        tests: Vec::new(),
+                        inner: None,
+                    }))
+                })
             }
             "highlight" if self.eat(&Token::Delim('*')) => Some(PseudoElement::Highlight(None)),
             "highlight" => Some(PseudoElement::Highlight(Some(Atom::new(self.ident()?)))),
-            "view-transition-group"
-            | "view-transition-image-pair"
-            | "view-transition-old"
-            | "view-transition-new"
-            | "view-transition-group-children" => self.transition_argument(name),
-            _ => None,
+            "scroll-button" => {
+                let side = if self.eat(&Token::Delim('*')) {
+                    "*".to_owned()
+                } else {
+                    self.ident()?.to_ascii_lowercase()
+                };
+                let is_known = side == "*" || BUTTON_SIDES.iter().flatten().any(|own| *own == side);
+                let name = format!("scroll-button({side})");
+                is_known.then(|| PseudoElement::Other(Atom::new(&name)))
+            }
+            _ => {
+                let part = Part::with_argument(name)?;
+                let test = self.transition_argument()?;
+                Some(PseudoElement::Transition(part, Some(Box::new(test))))
+            }
         }
     }
 
     /// Reads which parts of a view transition a pseudo-element is for: a name
     /// or `*`, classes after periods, or both.
-    fn transition_argument(&mut self, function: &str) -> Option<PseudoElement> {
+    fn transition_argument(&mut self) -> Option<PartTest> {
         let reserved = [
             "default",
             "unset",
@@ -882,25 +1079,26 @@ impl<'t, 'a> Parser<'t, 'a> {
             "revert-layer",
         ];
         let is_allowed = |name: &str| !reserved.iter().any(|own| own.eq_ignore_ascii_case(name));
-        let mut text = format!("{function}(");
-        let mut is_empty = true;
-        if self.eat(&Token::Delim('*')) {
-            text.push('*');
-            is_empty = false;
-        } else if let Some(name) = self.ident() {
+        let mut test = PartTest {
+            name: None,
+            has_star: self.eat(&Token::Delim('*')),
+            classes: Box::default(),
+        };
+        if !test.has_star
+            && let Some(name) = self.ident()
+        {
             is_allowed(name).then_some(())?;
-            text.push_str(name);
-            is_empty = false;
+            test.name = Some(Atom::new(name));
         }
+        let mut classes = Vec::new();
         while self.eat(&Token::Delim('.')) {
             let class = self.ident()?;
             is_allowed(class).then_some(())?;
-            text.push('.');
-            text.push_str(class);
-            is_empty = false;
+            classes.push(Atom::new(class));
         }
-        text.push(')');
-        (!is_empty).then(|| PseudoElement::Other(Atom::new(&text)))
+        test.classes = classes.into();
+        let is_empty = !test.has_star && test.is_universal();
+        (!is_empty).then_some(test)
     }
 
     /// Reads the arguments of a pseudo-class.
@@ -1117,6 +1315,13 @@ fn pseudo_class(name: &str) -> Option<Simple> {
     })
 }
 
+/// The names of the buttons that scroll: those of the sides clockwise from the
+/// top, and those of block start, block end, inline start and inline end.
+pub(crate) const BUTTON_SIDES: [[&str; 4]; 2] = [
+    ["up", "right", "down", "left"],
+    ["block-start", "block-end", "inline-start", "inline-end"],
+];
+
 /// Returns the pseudo-element with a name and no arguments.
 fn pseudo_element(name: &str) -> Option<PseudoElement> {
     Some(match name {
@@ -1130,14 +1335,15 @@ fn pseudo_element(name: &str) -> Option<PseudoElement> {
         "backdrop" => PseudoElement::Backdrop,
         "file-selector-button" | "-webkit-file-upload-button" => PseudoElement::FileSelectorButton,
         "details-content" => PseudoElement::DetailsContent,
+        "view-transition" => PseudoElement::Transition(Part::Whole, None),
         "cue"
         | "grammar-error"
         | "spelling-error"
         | "target-text"
-        | "view-transition"
         | "search-text"
         | "checkmark"
         | "picker-icon"
+        | "column"
         | "scroll-marker"
         | "scroll-marker-group" => PseudoElement::Other(Atom::new(name)),
         _ if name.starts_with("-webkit-") => PseudoElement::Other(Atom::new(name)),

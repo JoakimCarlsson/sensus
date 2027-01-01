@@ -1,11 +1,33 @@
 //! The shapes boxes are cut to by `clip-path`.
 
+use crate::cut::Cut;
 use crate::painter::Painter;
-use css::value::Value;
+use css::value::{Function, Value};
 use css::{Property, Word};
 use layout::Corners;
 use layout::shape::{self, basic};
 use paint::{Matrix, Outline, Rect, Rule};
+
+/// Returns the outline of a basic shape in a box of a page. The lengths of a
+/// `path()` are those of the page before it was zoomed.
+pub(crate) fn shape_outline(
+    function: &Function,
+    around: &Rect,
+    zoom: f32,
+) -> Option<(Outline, Rule)> {
+    if function.name != Word::PATH || zoom == 1.0 {
+        return basic(function, around, None);
+    }
+    let (mut outline, rule) = basic(function, &Rect::default(), None)?;
+    outline.transform(&Matrix {
+        xx: zoom,
+        yy: zoom,
+        dx: around.x,
+        dy: around.y,
+        ..Matrix::IDENTITY
+    });
+    Some((outline, rule))
+}
 
 impl Painter<'_> {
     /// Returns the rectangle `clip` cuts a box to.
@@ -34,7 +56,7 @@ impl Painter<'_> {
     }
 
     /// Returns the outline a spot is cut to by `clip-path`, in the spot.
-    pub(crate) fn clip_outline(&self, spot: u32, value: &Value) -> Option<(Outline, Rule)> {
+    pub(crate) fn clip_outline(&self, spot: u32, value: &Value) -> Option<Cut> {
         let fragment = &self.spot(spot).fragment;
         let style = self.style(spot);
         let border = shape::border_box(fragment).to_rect();
@@ -44,17 +66,22 @@ impl Painter<'_> {
             let target = self.reference(node, value)?;
             let view = &self.view.size;
             let view = (view.width.to_f64(), view.height.to_f64());
-            let (mut outline, rule) = self.clip_element(target, border, view, 0)?;
+            let mut left = crate::svg::MOST_SHAPES;
+            let mut cut = self.clip_element(target, border, view, 0, &mut left)?;
             let is_relative = crate::svg::attribute(target, "clipPathUnits").as_deref()
                 == Some("objectBoundingBox");
             if !is_relative {
-                outline.transform(&Matrix {
+                let zoom = style.zoom as f32;
+                let shift = Matrix {
+                    xx: zoom,
+                    yy: zoom,
                     dx: border.x,
                     dy: border.y,
                     ..Matrix::IDENTITY
-                });
+                };
+                cut.map(&shift, false);
             }
-            return Some((outline, rule));
+            return Some(cut);
         }
         let mut function = None;
         let mut box_word = None;
@@ -77,6 +104,17 @@ impl Painter<'_> {
                 let both = std::array::from_fn(|at| sides[at] + paddings[at]);
                 (fragment.content_box().to_rect(), own.inside(both))
             }
+            Some(Word::HALF_BORDER_BOX) => {
+                let halves = sides.map(|side| side / 2.0);
+                let [top, right, bottom, left] = halves;
+                let rect = Rect::new(
+                    border.x + left,
+                    border.y + top,
+                    border.width - left - right,
+                    border.height - top - bottom,
+                );
+                (rect, own.inside(halves))
+            }
             Some(Word::MARGIN_BOX) => {
                 let margins = shape::sides(&fragment.margin);
                 let [top, right, bottom, left] = margins;
@@ -92,11 +130,14 @@ impl Painter<'_> {
             _ => (border, own),
         };
         match function {
-            Some(function) => basic(function, &around, None),
+            Some(function) => {
+                let (outline, rule) = shape_outline(function, &around, style.zoom as f32)?;
+                Some(Cut::of(outline, rule))
+            }
             None => {
                 let mut outline = Outline::default();
                 corners.add(&mut outline, &around);
-                Some((outline, Rule::NonZero))
+                Some(Cut::of(outline, Rule::NonZero))
             }
         }
     }

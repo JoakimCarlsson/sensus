@@ -21,12 +21,13 @@ pub struct TextPart {
     pub end: u32,
     /// How much wider each space between words is made.
     pub stretch: f32,
+    /// How much of its start and of its end is spaces at an end of the line,
+    /// which decorations may leave out.
+    pub spacers: (f32, f32),
     /// How far up from the bottom, or right from the left, its base line is.
     pub baseline: Len,
     /// Whether a mark for a word that goes on is shown after it.
     pub has_hyphen: bool,
-    /// Where it is cut off, with the block whose dots are shown there.
-    pub cut: Option<(u32, Option<BoxId>)>,
 }
 
 impl TextPart {
@@ -93,8 +94,14 @@ pub enum Extra {
     Table(Bounds, Option<Lattice>),
     /// The gaps of a flexible box or of columns, which have lines.
     Gaps(Gaps),
+    /// How many columns there are, and how far one is from the next.
+    Columns(u32, Len),
     /// The place of a picture in its box.
     Picture(Bounds),
+    /// What may be shown at the left and right side of a line in place of what
+    /// does not fit: how many of the last fragments in it are of the first, and
+    /// how many of the second.
+    Ellipses([usize; 2]),
 }
 
 /// What a fragment is.
@@ -120,6 +127,8 @@ pub struct Child {
     pub moved: Offset,
     /// The fragment.
     pub fragment: Rc<Fragment>,
+    /// Whether it is not seen, because the box around it ended before it.
+    pub is_hidden: bool,
 }
 
 impl Child {
@@ -157,6 +166,19 @@ pub enum Edge {
     End,
 }
 
+/// What a piece of a box that was cut knows about the whole box.
+#[derive(Clone, Copy, Debug)]
+pub struct Part {
+    /// Where the piece starts in the whole box.
+    pub at: Offset,
+    /// The size of the whole with borders.
+    pub size: Size,
+    /// The widths of all its borders.
+    pub border: Sides,
+    /// All its paddings.
+    pub padding: Sides,
+}
+
 /// A box, or a part of one, that has its size.
 #[derive(Clone, Debug)]
 pub struct Fragment {
@@ -184,8 +206,19 @@ pub struct Fragment {
     pub spill: Bounds,
     /// More about it.
     pub extra: Option<Box<Extra>>,
+    /// The whole box, if this is only a piece of it whose decorations go on in
+    /// others.
+    pub part: Option<Box<Part>>,
+    /// Whether a column or page ends in it where something asks that none does.
+    pub is_bad: bool,
     /// How its lines run.
     pub axes: Axes,
+    /// Whether neither it nor anything in it is seen or hit, as
+    /// `position-visibility` asks for.
+    pub is_hidden: bool,
+    /// Whether something in it is turned, moved or made larger by a transform, so
+    /// that it was elsewhere when it was laid out.
+    pub is_turned: bool,
 }
 
 impl Fragment {
@@ -204,7 +237,23 @@ impl Fragment {
             outs: Vec::new(),
             spill: Bounds::new(Offset::default(), size),
             extra: None,
+            part: None,
+            is_bad: false,
             axes,
+            is_hidden: false,
+            is_turned: false,
+        }
+    }
+
+    /// Returns the rectangle around it and all that can be scrolled to in it,
+    /// from its corner.
+    #[inline]
+    pub fn whole(&self) -> Bounds {
+        let own = Bounds::new(Offset::default(), self.size);
+        if self.spill == own {
+            own
+        } else {
+            own.joined(&self.spill)
         }
     }
 

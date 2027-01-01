@@ -20,7 +20,7 @@ title {
   display: none
 }
 
-[hidden]:not([hidden=until-found i]) {
+[hidden]:not([hidden=until-found i], embed) {
   display: none
 }
 
@@ -486,9 +486,12 @@ ul {
 
 ol,
 ul,
-menu,
-dir {
+menu {
   counter-reset: list-item
+}
+
+ol[reversed] {
+  counter-reset: reversed(list-item)
 }
 
 ol {
@@ -636,6 +639,10 @@ input {
   overflow: clip
 }
 
+input:is([type=checkbox i], [type=radio i]) {
+  overflow: visible
+}
+
 textarea {
   font-family: monospace;
   white-space: pre-wrap;
@@ -690,7 +697,8 @@ input::file-selector-button,
   align-items: flex-start;
   text-align: center;
   cursor: default;
-  padding: 1px 6px;
+  padding-block: 1px;
+  padding-inline: 6px;
   border: 2px outset ButtonBorder;
   box-sizing: border-box;
   background-color: ButtonFace;
@@ -726,15 +734,15 @@ input[type=range i] {
   padding: initial;
   border: initial;
   background-color: initial;
-  width: 129px;
-  height: 16px;
+  inline-size: 129px;
+  block-size: 16px;
   cursor: default;
   color: light-dark(#101010, #ffffff)
 }
 
 input[type=color i] {
-  width: 50px;
-  height: 27px;
+  inline-size: 50px;
+  block-size: 27px;
   box-sizing: border-box;
   border: 1px solid;
   padding: 1px 2px;
@@ -771,6 +779,44 @@ button {
 :is(input, button):is([type=reset i], [type=button i], [type=submit i]):disabled,
 button:disabled {
   color: light-dark(rgba(16, 16, 16, 0.3), rgba(255, 255, 255, 0.3))
+}
+
+::scroll-button(*) {
+  appearance: auto;
+  display: inline-block;
+  margin: 0;
+  letter-spacing: initial;
+  word-spacing: initial;
+  line-height: initial;
+  text-transform: initial;
+  text-indent: initial;
+  text-shadow: initial;
+  font: 13.3333px sans-serif;
+  align-items: flex-start;
+  text-align: center;
+  cursor: default;
+  padding-block: 1px;
+  padding-inline: 6px;
+  border: 2px outset ButtonBorder;
+  box-sizing: border-box;
+  background-color: ButtonFace;
+  color: ButtonText;
+}
+
+::scroll-button(*):disabled {
+  color: light-dark(rgba(16, 16, 16, 0.3), rgba(255, 255, 255, 0.3))
+}
+
+::scroll-marker,
+::column::scroll-marker {
+  color: -webkit-link;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+::scroll-marker-group {
+  display: block;
+  contain: layout size !important;
 }
 
 ::placeholder {
@@ -857,13 +903,13 @@ progress {
   appearance: auto;
   box-sizing: border-box;
   display: inline-block;
-  height: 1em;
-  width: 10em;
+  block-size: 1em;
+  inline-size: 10em;
   vertical-align: -0.2em
 }
 
 meter {
-  width: 5em
+  inline-size: 5em
 }
 
 marquee {
@@ -1078,4 +1124,75 @@ math|mn,
 math|mtext,
 math|ms {
   display: math
+}
+
+::view-transition {
+  position: absolute;
+  inset: 0
+}
+
+::view-transition-group(*) {
+  position: absolute;
+  top: 0;
+  left: 0;
+  animation-duration: 0.25s;
+  animation-fill-mode: both
+}
+
+::view-transition-group-children(*) {
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  border-style: solid;
+  border-width: 0;
+  border-color: transparent
+}
+
+::view-transition-image-pair(*) {
+  position: absolute;
+  inset: 0
+}
+
+::view-transition-old(*),
+::view-transition-new(*) {
+  display: block;
+  position: absolute;
+  inset-block-start: 0;
+  inline-size: 100%;
+  block-size: auto
+}
+
+::view-transition-group-children(*),
+::view-transition-image-pair(*),
+::view-transition-old(*),
+::view-transition-new(*) {
+  animation-duration: inherit;
+  animation-fill-mode: inherit;
+  animation-delay: inherit;
+  animation-timing-function: inherit;
+  animation-iteration-count: inherit;
+  animation-direction: inherit;
+  animation-play-state: inherit
+}
+
+@keyframes -ua-view-transition-fade-out {
+  to {
+    opacity: 0
+  }
+}
+
+@keyframes -ua-view-transition-fade-in {
+  from {
+    opacity: 0
+  }
+}
+
+@keyframes -ua-mix-blend-mode-plus-lighter {
+  from {
+    mix-blend-mode: plus-lighter
+  }
+
+  to {
+    mix-blend-mode: plus-lighter
+  }
 }

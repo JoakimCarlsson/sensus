@@ -951,7 +951,7 @@ pub const CLASSES: &[Class] = &[
             call("pipeThrough", pipe::pipe_through),
             call("pipeTo", pipe::pipe_to),
             call("tee", |web, this, _| {
-                let [first, second] = tee::tee(web, this)?;
+                let [first, second] = tee::tee(web, this, false)?;
                 Ok(web.new_array(&[first.into(), second.into()]).into())
             }),
         ],

@@ -1,39 +1,56 @@
 //! Finding out how large boxes are, whatever is in them.
 
+use crate::anchor::Choice;
 use crate::fonts::Book;
 use crate::fragment::{Child, Edge, Extra, Fragment, Out, Shape};
 use crate::geometry::{Axes, Bounds, Edges, Len, Logical, Offset, Sides, Size};
 use crate::inline::Paragraph;
+use crate::paging::Run;
 use crate::subgrid::Lent;
 use crate::table::Plan;
 use crate::tree::{BoxId, Control, Kind, Natural, Page, Tree, flag};
 use css::media::Device;
 use css::style::Style;
-use css::value::Value;
+use css::value::{Function, Value};
 use css::{Property, Word};
+use dom::{FastMap, NodeRef};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-/// Where columns or pages end, for what is laid out in them.
+/// The last column or page of a box whose frame is repeated in each. What goes
+/// on after its end is not kept off that frame.
 #[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Ending {
+    /// How far down in all of them that one starts.
+    pub top: Len,
+    /// How much the frames around the box take at the start of those after it.
+    pub before: Len,
+    /// How much they take at the end of it and of those after it.
+    pub after: Len,
+}
+
+/// Where columns or pages end, for what is laid out in them.
+#[derive(Clone, PartialEq, Debug)]
 pub struct Pages {
-    /// How high one is.
+    /// How high the highest one is.
     pub height: Len,
-    /// How high the first ones are, and how far down the last of those ends.
-    pub first: (Len, Len),
-    /// How far down the first of the last ones starts, and how high those are.
-    pub last: (Len, Len),
+    /// All of them. The last run has no end.
+    pub runs: Rc<[Run]>,
     /// How far down in all of them the box starts.
     pub at: Len,
     /// How much at the start of each the frames of boxes take that are not cut.
     pub before: Len,
     /// How much they take at the end of each.
     pub after: Len,
+    /// Where the box whose frame is taken off ends, if that is known.
+    pub ending: Option<Ending>,
+    /// Where one ends early so that what follows stays together.
+    pub stop: Option<Len>,
 }
 
 /// The room a box is given, by how its own lines run.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct Space {
     /// The room along lines.
     pub available: Len,
@@ -192,6 +209,12 @@ struct Whole {
 pub struct Engine<'a> {
     /// The boxes.
     pub tree: &'a Tree,
+    /// How the lines of each box run.
+    axes: Vec<Axes>,
+    /// The style without any declaration.
+    usual: Rc<Style>,
+    /// Whether any box asks for its first or last lines to be trimmed.
+    pub trims_text: bool,
     /// The page.
     pub page: &'a dyn Page,
     /// The fonts.
@@ -207,11 +230,15 @@ pub struct Engine<'a> {
     pub lent: RefCell<HashMap<u32, Logical<Option<Lent>>>>,
     /// The parts of grids that boxes further in are placed in, by box.
     pub areas: RefCell<HashMap<u32, Bounds>>,
+    /// The fallbacks boxes placed by anchors were given, by box.
+    pub chosen: RefCell<FastMap<u32, Choice>>,
     /// What percentages of heights are of in the box that is asked for its
     /// sizes, if one is. That may not be known.
     whole: Cell<Option<Whole>>,
     /// Whether something asked for that.
     asked: Cell<bool>,
+    /// The languages of nodes.
+    languages: RefCell<FastMap<NodeRef, Rc<str>>>,
 }
 
 /// Reports whether a value asks for the size of the content.
@@ -220,6 +247,44 @@ pub fn is_content_size(value: &Value) -> bool {
         value,
         Value::Word(Word::MIN_CONTENT | Word::MAX_CONTENT | Word::FIT_CONTENT)
     )
+}
+
+/// Returns the `calc-size()` a value is, if it is one.
+pub fn as_calc_size(value: &Value) -> Option<&Function> {
+    value
+        .as_function()
+        .filter(|function| function.name == Word::CALC_SIZE)
+}
+
+/// Returns what a `calc-size()` is based on in the end, behind all others it
+/// is wrapped around.
+pub fn size_basis(function: &Function) -> &Value {
+    let mut basis = &function.items[0];
+    while let Some(inner) = as_calc_size(basis) {
+        basis = &inner.items[0];
+    }
+    basis
+}
+
+/// Reports whether a value is a `calc-size()` based on `auto`.
+pub fn is_sized_auto(value: &Value) -> bool {
+    as_calc_size(value).is_some_and(|function| size_basis(function).is(Word::AUTO))
+}
+
+/// Works out the second part of a `calc-size()`, where `size` is what it is
+/// based on and 100% are `whole`.
+fn sized_by(value: &Value, size: f64, whole: f64) -> Option<f64> {
+    match value {
+        Value::Word(Word::SIZE) => Some(size),
+        Value::Calc(calc) => {
+            let known = calc.map(&|leaf| match leaf {
+                Value::Word(Word::SIZE) => Value::px(size),
+                other => other.clone(),
+            });
+            Value::Calc(Rc::new(known)).resolve(whole)
+        }
+        other => other.resolve(whole),
+    }
 }
 
 /// Returns the length of a value, where 100% are `whole`. Nothing is returned
@@ -296,6 +361,8 @@ pub struct Builder {
     pub axes: Axes,
     /// What is in it, with places along lines.
     pub children: Vec<(Logical, Rc<Fragment>)>,
+    /// The numbers of children that are hidden.
+    pub hidden: Vec<usize>,
     /// The sizes that percentages of how far children are moved are of, by
     /// number, where those are not that of the content.
     pub areas: Vec<Logical<Option<Len>>>,
@@ -309,29 +376,57 @@ pub struct Builder {
     pub frame: Frame,
     /// Whether percentages of the height mean something.
     pub is_definite: bool,
+    /// Where its content ends across lines, with the margins there.
+    pub reach: Option<Len>,
     /// More about it.
     pub extra: Option<Box<Extra>>,
+    /// Whether a column or page ends in it where something asks that none does.
+    pub is_bad: bool,
 }
 
 impl Builder {
+    /// Moves everything that was put into the box down.
+    pub fn shift(&mut self, down: Len) {
+        for (at, _) in &mut self.children {
+            at.block += down;
+        }
+        for (at, _) in &mut self.outs {
+            at.block += down;
+        }
+        self.baseline = self.baseline.map(|line| line + down);
+        self.last_baseline = self.last_baseline.map(|line| line + down);
+        if let Some(Extra::Gaps(gaps)) = self.extra.as_deref_mut() {
+            gaps.origin.block += down;
+        }
+    }
+
     /// Starts a box.
     pub fn new(id: BoxId, axes: Axes, frame: Frame) -> Builder {
         Builder {
             id,
             axes,
             children: Vec::new(),
+            hidden: Vec::new(),
             areas: Vec::new(),
             outs: Vec::new(),
             baseline: None,
             last_baseline: None,
             frame,
             is_definite: false,
+            reach: None,
             extra: None,
+            is_bad: false,
         }
     }
 
     /// Adds a fragment.
     pub fn add(&mut self, at: Logical, fragment: Rc<Fragment>) {
+        self.children.push((at, fragment));
+    }
+
+    /// Adds a fragment that is not seen.
+    pub fn add_hidden(&mut self, at: Logical, fragment: Rc<Fragment>) {
+        self.hidden.push(self.children.len());
         self.children.push((at, fragment));
     }
 
@@ -381,10 +476,23 @@ impl<'a> Engine<'a> {
     pub fn new(tree: &'a Tree, page: &'a dyn Page) -> Engine<'a> {
         let mut known = Vec::new();
         known.resize_with(tree.boxes.len(), Known::default);
+        let mut last: Option<(&Style, Axes)> = None;
+        let ways = tree.boxes.iter().map(|own| match last {
+            Some((style, axes)) if style.shares_group(&own.style, Property::DIRECTION) => axes,
+            _ => {
+                let axes = Axes::of(&own.style);
+                last = Some((&own.style, axes));
+                axes
+            }
+        });
+        let axes = ways.collect();
         let book = page.book();
         book.runs.turn();
         Engine {
             tree,
+            axes,
+            usual: Style::initial(),
+            trims_text: crate::trim::has_trims(tree),
             page,
             book,
             device: page.device(),
@@ -392,6 +500,8 @@ impl<'a> Engine<'a> {
             known: RefCell::new(known),
             lent: RefCell::default(),
             areas: RefCell::default(),
+            chosen: RefCell::default(),
+            languages: RefCell::default(),
             whole: Cell::new(None),
             asked: Cell::new(false),
         }
@@ -409,7 +519,31 @@ impl<'a> Engine<'a> {
 
     /// Returns how the lines of a box run.
     pub fn axes(&self, id: BoxId) -> Axes {
-        Axes::of(&self.tree[id].style)
+        self.axes[id.0 as usize]
+    }
+
+    /// Returns the language of a node, empty if it is unknown. It is remembered
+    /// for the nodes that say it and for those around the one asked for.
+    pub fn language(&self, node: NodeRef) -> Rc<str> {
+        let mut known = self.languages.borrow_mut();
+        let mut open = Vec::new();
+        let mut next = Some(node);
+        let mut found = None;
+        while let Some(at) = next.filter(|_| found.is_none()) {
+            found = known.get(&at).cloned();
+            if found.is_none() {
+                found = css::own_language(at).map(Rc::from);
+                if at != node || found.is_some() {
+                    open.push(at);
+                }
+            }
+            next = css::language_parent(at);
+        }
+        let found = found.unwrap_or_else(|| css::pragma_language(node).into());
+        for at in open {
+            known.insert(at, found.clone());
+        }
+        found
     }
 
     /// Returns the lines of a box, which are prepared once.
@@ -460,8 +594,8 @@ impl<'a> Engine<'a> {
             };
             return Frame { border, padding };
         }
-        if style.shares_group(&Style::initial(), Property::PADDING_TOP)
-            && style.shares_group(&Style::initial(), Property::BORDER_TOP_WIDTH)
+        if style.shares_group(&self.usual, Property::PADDING_TOP)
+            && style.shares_group(&self.usual, Property::BORDER_TOP_WIDTH)
         {
             return Frame::default();
         }
@@ -493,7 +627,7 @@ impl<'a> Engine<'a> {
     pub fn margins(&self, id: BoxId, axes: Axes, base: Option<Len>) -> Edges<Option<Len>> {
         let style = self.style(id);
         let own = &self.tree[id];
-        if style.shares_group(&Style::initial(), Property::MARGIN_TOP)
+        if style.shares_group(&self.usual, Property::MARGIN_TOP)
             || own.is_table_part()
             || matches!(own.kind, Kind::Cell)
         {
@@ -632,6 +766,43 @@ impl<'a> Engine<'a> {
         })
     }
 
+    /// Returns the size with borders that a `calc-size()` stands for, where
+    /// percentages are of `percent` and the frame is `frame` thick on this
+    /// side. `basis` returns the size with borders that a keyword stands for,
+    /// or `auto` for a percentage of something unknown. Nothing is returned if
+    /// what it is based on cannot be known.
+    pub fn calc_size(
+        &self,
+        id: BoxId,
+        function: &Function,
+        percent: Option<Len>,
+        frame: Len,
+        basis: &dyn Fn(&Value) -> Option<Len>,
+    ) -> Option<Len> {
+        let [first, .., sum] = function.items.as_slice() else {
+            return None;
+        };
+        let based = match first {
+            Value::Word(Word::ANY) => Some(frame),
+            Value::Word(_) => basis(first),
+            _ => match as_calc_size(first) {
+                Some(inner) => self.calc_size(id, inner, percent, frame, basis),
+                None => match length(first, percent) {
+                    Some(size) => Some(self.with_frame(id, size, frame)),
+                    None => basis(&Value::Word(Word::AUTO)),
+                },
+            },
+        }?;
+        let inner = if self.counts_borders(id) {
+            based
+        } else {
+            (based - frame).or_zero()
+        };
+        let whole = percent.unwrap_or(Len::ZERO).to_f64();
+        let size = sized_by(sum, inner.to_f64(), whole)?;
+        Some(self.with_frame(id, Len::px(size.max(0.0)), frame))
+    }
+
     /// Returns the size with borders along lines that a value stands for, or
     /// nothing for `auto`, `none` and what cannot be known.
     pub fn inline_of(
@@ -649,6 +820,20 @@ impl<'a> Engine<'a> {
             let own = self.sized_range(id, space, frame);
             own.plus(frame.inline())
         };
+        if let Some(function) = as_calc_size(value) {
+            let percent = space.percent.inline;
+            if percent.is_none() && value.has_percent() {
+                return None;
+            }
+            let keyword = |basis: &Value| match basis {
+                Value::Word(Word::AUTO) => Some(self.auto_inline(id, space, frame, room)),
+                Value::Word(Word::CONTENT) => {
+                    self.inline_of(id, &Value::Word(Word::MAX_CONTENT), space, frame, room)
+                }
+                basis => self.inline_of(id, basis, space, frame, room),
+            };
+            return self.calc_size(id, function, percent, frame.inline(), &keyword);
+        }
         match value {
             Value::Word(Word::MIN_CONTENT) => Some(content().min),
             Value::Word(Word::MAX_CONTENT) => Some(content().max),
@@ -695,7 +880,7 @@ impl<'a> Engine<'a> {
 
     /// Reports whether percentages of heights in a box are of what those of the
     /// box itself are of.
-    fn passes_height(&self, id: BoxId) -> bool {
+    pub fn passes_height(&self, id: BoxId) -> bool {
         let own = &self.tree[id];
         if !matches!(own.kind, Kind::Block) || own.control.is_some() {
             return false;
@@ -714,8 +899,13 @@ impl<'a> Engine<'a> {
         if self.tree[id].is(flag::ANONYMOUS) && self.passes_height(id) {
             return space.percent.block;
         }
+        let own = &self.tree[id];
+        let is_cell = matches!(own.kind, Kind::Cell) && own.control.is_none();
+        if is_cell && space.is_item && space.fixed.block.is_none() {
+            return None;
+        }
         let known = if space.fixed.block.is_some() && !space.is_definite {
-            let mut free = *space;
+            let mut free = space.clone();
             free.fixed.block = None;
             self.known_block(id, &free, frame).and(space.fixed.block)
         } else {
@@ -777,6 +967,15 @@ impl<'a> Engine<'a> {
         self.range(id, self.height_inside(id, space, frame)).min + frame.inline()
     }
 
+    /// Returns the table a cell is in, whose lines decide how its rows run.
+    fn table_of(&self, cell: BoxId) -> BoxId {
+        let mut at = self.tree[cell].parent;
+        while at != BoxId::VIEW && self.tree[at].is_table_part() {
+            at = self.tree[at].parent;
+        }
+        at
+    }
+
     /// Returns the smallest and largest size with borders along lines that a box
     /// that keeps a ratio has because of its limits across them.
     pub fn shared_limits(
@@ -813,9 +1012,22 @@ impl<'a> Engine<'a> {
         let ((_, least, most), _) = size_names(self.axes(id));
         let max = self.inline_of(id, style.get(most), space, frame, room);
         let value = style.get(least);
-        let min = if value.is(Word::AUTO) {
+        let automatic = || {
             let least = self.automatic_least(id, space, frame);
             max.map_or(least, |max| least.min(max))
+        };
+        let min = if value.is(Word::AUTO) {
+            automatic()
+        } else if let Some(function) = as_calc_size(value).filter(|_| is_sized_auto(value)) {
+            let percent = space.percent.inline;
+            self.calc_size(
+                id,
+                function,
+                percent,
+                frame.inline(),
+                &|_| Some(automatic()),
+            )
+            .unwrap_or(frame.inline())
         } else {
             self.inline_of(id, value, space, frame, room)
                 .unwrap_or(frame.inline())
@@ -861,6 +1073,16 @@ impl<'a> Engine<'a> {
             let margins = self.filled_margins(id, space.base);
             return Some((height - margins.block()).max(frame.block()));
         }
+        if let Some(function) = as_calc_size(value) {
+            let percent = space.percent.block;
+            let keyword = |basis: &Value| match basis {
+                Value::Word(Word::STRETCH | Word::WEBKIT_FILL_AVAILABLE) => {
+                    self.block_of(id, basis, space, frame)
+                }
+                _ => None,
+            };
+            return self.calc_size(id, function, percent, frame.block(), &keyword);
+        }
         if let Value::Function(function) = value
             && function.name == Word::STRETCH
         {
@@ -882,21 +1104,25 @@ impl<'a> Engine<'a> {
     ) -> (Len, Option<Len>) {
         let style = self.style(id);
         let (_, (_, least, most)) = size_names(self.axes(id));
-        let read = |value: &Value| {
+        let read = |value: &Value, is_least: bool| {
             self.block_of(id, value, space, frame).or_else(|| {
-                matches!(
-                    value,
-                    Value::Word(Word::MIN_CONTENT | Word::MAX_CONTENT | Word::FIT_CONTENT)
-                )
-                .then_some(content)
+                if let Some(function) = as_calc_size(value) {
+                    let percent = space.percent.block;
+                    let based = |basis: &Value| match basis {
+                        Value::Word(Word::AUTO) if is_least => Some(frame.block()),
+                        _ => Some(content),
+                    };
+                    return self.calc_size(id, function, percent, frame.block(), &based);
+                }
+                is_content_size(value).then_some(content)
             })
         };
-        let max = read(style.get(most));
+        let max = read(style.get(most), false);
         let cyclic = || {
             let least = length(style.get(least), Some(Len::ZERO))?;
             Some(self.with_frame(id, least, frame.block()))
         };
-        let min = read(style.get(least)).or_else(cyclic);
+        let min = read(style.get(least), true).or_else(cyclic);
         let min = min.unwrap_or(frame.block());
         (min.max(frame.block()), max)
     }
@@ -924,6 +1150,11 @@ impl<'a> Engine<'a> {
             Some(least) if value.is(Word::AUTO) => content.max(least),
             _ => content,
         };
+        let content = if self.tree[id].is(flag::SIZED_BLOCK) {
+            self.contained_size(id, false) + frame.block()
+        } else {
+            content
+        };
         let known = known.or_else(|| {
             let is_open = matches!(value, Value::Word(_) | Value::Percent(_) | Value::Calc(_));
             if !is_open {
@@ -935,11 +1166,24 @@ impl<'a> Engine<'a> {
                 && !self.tree[id].is_replaced();
             Some(if holds { own.max(content) } else { own })
         });
-        let content = if self.tree[id].is(flag::SIZED_BLOCK) {
-            self.contained_size(id, false) + frame.block()
-        } else {
-            content
-        };
+        let known = known.or_else(|| {
+            let function = as_calc_size(value)?;
+            let based = |_: &Value| {
+                let shaped = (self.asked_ratio(id).is_some() && !self.tree[id].is_replaced())
+                    .then(|| self.from_inline(id, frame, inline))
+                    .flatten();
+                Some(shaped.unwrap_or(content))
+            };
+            let percent = space.percent.block;
+            self.calc_size(id, function, percent, frame.block(), &based)
+        });
+        let cell = &self.tree[id];
+        if matches!(cell.kind, Kind::Cell)
+            && cell.control.is_none()
+            && self.axes(id).is_parallel(self.axes(self.table_of(id)))
+        {
+            return content.max(frame.block());
+        }
         let own = Some(id).filter(|id| {
             let is_open = is_content_size(value) || value.is(Word::AUTO);
             is_open && self.asked_ratio(*id).is_some() && !self.tree[*id].is_replaced()
@@ -974,6 +1218,12 @@ impl<'a> Engine<'a> {
         };
         let value = self.style(id).get(property);
         let own = &self.tree[id];
+        if own.is(flag::HELD)
+            && let Some(node) = own.node
+            && let Some((width, height)) = self.page.held_size(node)
+        {
+            return Len::px(if is_across { width } else { height });
+        }
         if own.is(flag::SKIPS)
             && let Some(node) = own.node
         {
@@ -990,10 +1240,49 @@ impl<'a> Engine<'a> {
         size.unwrap_or_else(|| {
             if is_inline && own.is(flag::COLUMNS) {
                 self.columns_around(id, Range::default()).max
+            } else if matches!(own.kind, Kind::Grid) {
+                self.empty_grid_range(id, is_inline).max
             } else {
                 Len::ZERO
             }
         })
+    }
+
+    /// Returns the sizes a box whose content must not matter asks for along
+    /// lines. A grid without a size of its own for this asks for what its
+    /// tracks do.
+    fn contained_range(&self, id: BoxId) -> Range {
+        let property = match self.axes(id).is_vertical {
+            false => Property::CONTAIN_INTRINSIC_WIDTH,
+            true => Property::CONTAIN_INTRINSIC_HEIGHT,
+        };
+        let value = self.style(id).get(property);
+        let is_given = value
+            .items()
+            .iter()
+            .any(|item| length(item, None).is_some());
+        if matches!(self.tree[id].kind, Kind::Grid) && !is_given {
+            return self.empty_grid_range(id, true);
+        }
+        Range::just(self.contained_size(id, true))
+    }
+
+    /// Returns the size with borders along lines of a box that asks for none,
+    /// where `room` is what there is for it: what its content asks for, or all
+    /// of the room.
+    fn auto_inline(&self, id: BoxId, space: &Space, frame: &Frame, room: Len) -> Len {
+        let own = &self.tree[id];
+        let is_tight = space.is_tight
+            || self.self_justify(id).is_some()
+            || own.is(flag::OUTSIDE)
+            || matches!(own.kind, Kind::Table)
+            || own.control.is_some()
+            || own.is(flag::LEGEND);
+        if is_tight || room.is_endless() {
+            let range = self.sized_range(id, space, frame);
+            return range.plus(frame.inline()).fit(room);
+        }
+        room
     }
 
     /// Returns the size with borders along lines.
@@ -1001,7 +1290,6 @@ impl<'a> Engine<'a> {
         if let Some(fixed) = space.fixed.inline {
             return fixed.max(frame.inline());
         }
-        let own = &self.tree[id];
         let axes = self.axes(id);
         let margins = self.plain_margins(id, axes, space.base);
         let room = if space.available.is_endless() {
@@ -1013,23 +1301,11 @@ impl<'a> Engine<'a> {
         let value = self.style(id).get(size);
         let size = self.inline_of(id, value, space, frame, room);
         let size = size.unwrap_or_else(|| {
-            let is_tight = space.is_tight
-                || self.self_justify(id).is_some()
-                || own.is(flag::OUTSIDE)
-                || matches!(own.kind, Kind::Table)
-                || own.control.is_some()
-                || own.is(flag::LEGEND);
-            if self.asked_ratio(id).is_some()
-                && let Some(block) = self.known_block(id, space, frame)
-                && let Some(inline) = self.from_block(id, frame, block)
-            {
-                return inline;
-            }
-            if is_tight || room.is_endless() {
-                let range = self.sized_range(id, space, frame);
-                return range.plus(frame.inline()).fit(room);
-            }
-            room
+            let shaped = self
+                .asked_ratio(id)
+                .and_then(|_| self.known_block(id, space, frame))
+                .and_then(|block| self.from_block(id, frame, block));
+            shaped.unwrap_or_else(|| self.auto_inline(id, space, frame, room))
         });
         let (min, max) = self.inline_limits(id, space, frame, room);
         max.map_or(size, |max| size.min(max)).max(min)
@@ -1058,7 +1334,7 @@ impl<'a> Engine<'a> {
         let was_asked = self.asked.replace(is_grid);
         let range = if own.is(flag::SIZED_INLINE) {
             self.asked.set(false);
-            Range::just(self.contained_size(id, true))
+            self.contained_range(id)
         } else {
             self.find_range(id, height)
         };
@@ -1155,7 +1431,7 @@ impl<'a> Engine<'a> {
         let legend = own.marker.filter(|_| own.is(flag::FIELDSET));
         for child in own.children.iter().copied().chain(legend) {
             let inner = &self.tree[child];
-            if inner.is(flag::OUT) {
+            if inner.is(flag::OUT) || inner.is(flag::SPANS) && self.is_spanner(child) {
                 continue;
             }
             let size = self.outer_range(child, axes);
@@ -1229,7 +1505,9 @@ impl<'a> Engine<'a> {
             let size = length(style.get(name), whole)?;
             Some(self.with_frame(id, size, frame))
         };
-        let height = read(size)?;
+        let Some(height) = read(size) else {
+            return self.line_height_of(id).map(|own| (own - frame).or_zero());
+        };
         let height = read(most).map_or(height, |most| height.min(most));
         let height = read(least).map_or(height, |least| height.max(least));
         Some((height - frame).or_zero())
@@ -1252,7 +1530,8 @@ impl<'a> Engine<'a> {
         space.is_tight = true;
         if !axes.is_parallel(around) {
             let view = Size::new(Len::px(self.device.width), Len::px(self.device.height));
-            space.available = axes.size(view).inline;
+            let limit = self.orthogonal_limit(id, axes);
+            space.available = limit.unwrap_or(axes.size(view).inline);
             let fragment = self.layout(id, &space);
             return Range::just(fragment.logical(around).inline);
         }
@@ -1264,9 +1543,36 @@ impl<'a> Engine<'a> {
         if heights.any(|name| style.get(name).has_percent()) || self.passes_height(id) {
             space.percent.block = self.whole_of(id);
         }
+        if self.asked_ratio(id).is_some() || own.is_replaced() {
+            space.fixed.block = self.line_height_of(id);
+            space.is_definite |= own.is_replaced() && space.fixed.block.is_some();
+        } else if self.has_height_parts(id, 0)
+            && let Some(height) = self.line_height_of(id)
+        {
+            space.fixed.block = Some(height);
+            space.is_definite = true;
+        }
         let value = style.get(size);
         let is_replaced = own.is_replaced();
         let mut range = match self.inline_of(id, value, &space, &frame, Len::MAX) {
+            Some(_) if let Some(function) = as_calc_size(value) => {
+                let own = self.sized_range(id, &space, &frame).plus(frame.inline());
+                let extreme = |end: Len| {
+                    let based = |basis: &Value| {
+                        Some(match basis {
+                            Value::Word(Word::MIN_CONTENT) => own.min,
+                            Value::Word(Word::MAX_CONTENT | Word::CONTENT) => own.max,
+                            _ => end,
+                        })
+                    };
+                    let size = self.calc_size(id, function, None, frame.inline(), &based);
+                    size.unwrap_or(end)
+                };
+                Range {
+                    min: extreme(own.min),
+                    max: extreme(own.max),
+                }
+            }
             Some(_) if value.is(Word::FIT_CONTENT) => {
                 self.sized_range(id, &space, &frame).plus(frame.inline())
             }
@@ -1492,6 +1798,34 @@ impl<'a> Engine<'a> {
         Logical::new(made.0, made.1)
     }
 
+    /// Returns the most room that lines of a box have across those of the box
+    /// around it, where that one has no size in their direction: what its
+    /// `max-height` or `max-width` allows, if that is a length smaller than
+    /// the window.
+    fn orthogonal_limit(&self, child: BoxId, axes: Axes) -> Option<Len> {
+        let parent = self.tree[child].parent;
+        let style = self.style(parent);
+        let (name, least_name) = if axes.is_vertical {
+            (Property::MAX_HEIGHT, Property::MIN_HEIGHT)
+        } else {
+            (Property::MAX_WIDTH, Property::MIN_WIDTH)
+        };
+        let most = length(style.get(name), None)?;
+        let most = length(style.get(least_name), None).map_or(most, |least| most.max(least));
+        let view = Size::new(Len::px(self.device.width), Len::px(self.device.height));
+        let taken = if style.word(Property::BOX_SIZING) == Word::BORDER_BOX {
+            let frame = self.frame(parent, None);
+            if axes.is_vertical == self.axes(parent).is_vertical {
+                frame.inline()
+            } else {
+                frame.block()
+            }
+        } else {
+            Len::ZERO
+        };
+        Some((most - taken).or_zero().min(axes.size(view).inline))
+    }
+
     /// Returns the room for a box in the content of another one.
     pub fn space_in(&self, child: BoxId, around: Axes, content: Logical<Option<Len>>) -> Space {
         let axes = self.axes(child);
@@ -1504,10 +1838,13 @@ impl<'a> Engine<'a> {
         }
         let view = Size::new(Len::px(self.device.width), Len::px(self.device.height));
         let fallback = axes.size(view).inline;
+        let along = content
+            .block
+            .unwrap_or_else(|| self.orthogonal_limit(child, axes).unwrap_or(fallback));
         Space {
-            available: content.block.unwrap_or(fallback),
+            available: along,
             height: content.inline,
-            percent: Logical::new(content.block, content.inline),
+            percent: Logical::new(Some(along), content.inline),
             base: content.inline,
             is_tight: true,
             ..Space::of(Len::ZERO, None)
@@ -1562,7 +1899,7 @@ impl<'a> Engine<'a> {
         if layouts.len() >= 4 {
             layouts.remove(0);
         }
-        layouts.push((*space, fragment.clone()));
+        layouts.push((space.clone(), fragment.clone()));
         fragment
     }
 
@@ -1575,13 +1912,7 @@ impl<'a> Engine<'a> {
             Kind::Grid => self.layout_grid(id, space),
             Kind::Table => self.layout_table(id, space),
             _ if own.is(flag::COLUMNS) => self.layout_columns(id, space),
-            _ => {
-                let mut fragment = self.layout_block(id, space);
-                if let Some(count) = crate::clamp::lines_of(&own.style) {
-                    self.clamp(&mut fragment, count, space);
-                }
-                fragment
-            }
+            _ => self.layout_block(id, space),
         }
     }
 
@@ -1594,6 +1925,12 @@ impl<'a> Engine<'a> {
         let content = size.inline - frame.inline();
         let content = Logical::new(content.or_zero(), (size.block - frame.block()).or_zero());
         for child in &self.tree[id].children {
+            if self.tree[*child].is(flag::OUT) {
+                let at = Logical::new(frame.left(), frame.start());
+                let edges = Logical::new(Edge::Start, Edge::Start);
+                builder.add_out(*child, at, edges);
+                continue;
+            }
             let around = Logical::new(Some(content.inline), Some(content.block));
             let mut space = self.space_in(*child, axes, around);
             space.is_definite = true;
@@ -1657,13 +1994,16 @@ impl<'a> Engine<'a> {
             id,
             axes,
             children,
+            hidden,
             areas,
             outs,
             baseline,
             last_baseline,
             frame,
             is_definite,
+            reach,
             extra,
+            is_bad,
         } = builder;
         let outer = axes.physical(size);
         let mut fragment = Fragment::new(id, Shape::Block, outer, axes);
@@ -1676,18 +2016,24 @@ impl<'a> Engine<'a> {
             true => line.max(Len::ZERO).min(size.block),
             false => line,
         };
-        fragment.baseline = baseline.map(seen);
-        fragment.last_baseline = last_baseline.map(seen);
+        let own = &self.tree[id];
+        if !(own.is(flag::HOLDS_FIXED) && own.is_contained(Word::LAYOUT)) {
+            fragment.baseline = baseline.map(seen);
+            fragment.last_baseline = last_baseline.map(seen);
+        }
         fragment.extra = extra;
+        fragment.is_bad = is_bad;
         let content = Logical::new(
             Some((size.inline - frame.inline()).or_zero()),
             is_definite.then(|| (size.block - frame.block()).or_zero()),
         );
         fragment.children.reserve_exact(children.len());
+        let mut hidden = hidden.into_iter().peekable();
         for (number, (at, child)) in children.into_iter().enumerate() {
             let at = axes.offset(at, child.size, outer);
             let area = areas.get(number).copied().unwrap_or(content);
-            let moved = self.moved(&child, axes, area);
+            let moved = self.moved(&child, axes, area) + self.moved_in_line(&child, axes, area);
+            fragment.is_bad |= child.is_bad;
             for out in &child.outs {
                 let mut out = out.clone();
                 out.at += at + moved;
@@ -1697,6 +2043,7 @@ impl<'a> Engine<'a> {
                 at,
                 moved,
                 fragment: child,
+                is_hidden: hidden.next_if_eq(&number).is_some(),
             });
         }
         for (at, mut out) in outs {
@@ -1704,7 +2051,7 @@ impl<'a> Engine<'a> {
             fragment.outs.push(out);
         }
         self.place_outs(&mut fragment, space);
-        self.find_spill(&mut fragment);
+        self.find_spill_to(&mut fragment, reach);
         fragment
     }
 
@@ -1715,6 +2062,35 @@ impl<'a> Engine<'a> {
         if !own.is(flag::MOVED) || matches!(child.shape, Shape::Text(_) | Shape::Line(_)) {
             return Offset::default();
         }
+        self.moved_box(child.id, around, content)
+    }
+
+    /// Returns how far a block or something that floats is moved because of
+    /// `position: relative` of the elements in lines it is in.
+    fn moved_in_line(
+        &self,
+        child: &Fragment,
+        around: Axes,
+        content: Logical<Option<Len>>,
+    ) -> Offset {
+        let mut all = Offset::default();
+        let own = &self.tree[child.id];
+        if !matches!(child.shape, Shape::Block) || own.is(flag::OUT) || own.is_inline_level() {
+            return all;
+        }
+        let mut holder = own.parent;
+        while self.tree[holder].is_inline_box() {
+            if self.tree[holder].is(flag::MOVED) {
+                all += self.moved_box(holder, around, content);
+            }
+            holder = self.tree[holder].parent;
+        }
+        all
+    }
+
+    /// Returns how far a box is moved because of `position: relative`, if it is.
+    fn moved_box(&self, id: BoxId, around: Axes, content: Logical<Option<Len>>) -> Offset {
+        let own = &self.tree[id];
         let (width, height) = if around.is_vertical {
             (content.block, content.inline)
         } else {
@@ -1743,44 +2119,222 @@ impl<'a> Engine<'a> {
         )
     }
 
+    /// Returns where a rectangle in a child of a fragment is once the child is
+    /// turned or made larger, both from the corner of the child, or nothing if it
+    /// is not.
+    fn turned(&self, own: Bounds, child: &Child, around: &Fragment) -> Option<Bounds> {
+        let inner = &self.tree[child.fragment.id];
+        if !inner.is(flag::HOLDS_FIXED) {
+            return None;
+        }
+        let around = crate::motion::Around {
+            fragment: around,
+            style: &self.tree[around.id].style,
+            at: child.place(),
+        };
+        let map = crate::view::map_of(inner, &child.fragment, &around)?;
+        let place = crate::view::Place {
+            x: 0.0,
+            y: 0.0,
+            map: Some(map),
+        };
+        let [x, y, width, height] = place.bounds(crate::view::pixels(&own));
+        Some(Bounds::new(
+            Offset::new(Len::px(x), Len::px(y)),
+            Size::new(Len::px(width), Len::px(height)),
+        ))
+    }
+
     /// Finds the rectangle around everything in a fragment.
     pub fn find_spill(&self, fragment: &mut Fragment) {
-        let own = Bounds::new(Offset::default(), fragment.size);
-        let mut spill = own;
-        let id = fragment.id;
-        let is_scroller = self.tree[id].is(flag::CLIPS) && matches!(fragment.shape, Shape::Block);
-        if is_scroller {
-            spill = fragment.padding_box();
+        self.find_spill_to(fragment, None);
+    }
+
+    /// Returns the rectangle around what is in the flow of a line, with margins.
+    fn line_flow(&self, line: &Fragment) -> Option<Bounds> {
+        let rects = line.children.iter().filter_map(|child| {
+            let own = &child.fragment;
+            let inner = &self.tree[own.id];
+            let is_hanging = matches!(own.shape, Shape::Text(_))
+                && inner.style.word(Property::WHITE_SPACE_COLLAPSE) != Word::COLLAPSE
+                && inner.style.word(Property::TEXT_WRAP_MODE) == Word::WRAP;
+            if child.is_hidden || is_hanging || inner.is(flag::OUT) {
+                return None;
+            }
+            if matches!(own.shape, Shape::Inline(..) | Shape::Line(_)) {
+                return self.line_flow(own).map(|flow| flow.moved(child.at));
+            }
+            let sides = match own.shape {
+                Shape::Block => Sides::from_fn(|side| own.margin[side].or_zero()),
+                _ => Sides::from_fn(|_| Len::ZERO),
+            };
+            let around = Bounds::new(Offset::default(), own.size).outside(&sides);
+            Some(around.moved(child.at))
+        });
+        rects.reduce(|all, own| all.joined(&own))
+    }
+
+    /// Returns the rectangle around a child in the flow of a scroll container,
+    /// with margins, but without those across lines if `is_ended`.
+    fn flow_around(&self, child: &Child, axes: Axes, is_ended: bool) -> Bounds {
+        let own = &child.fragment;
+        let around = Bounds::new(Offset::default(), own.size);
+        if matches!(own.shape, Shape::Line(_)) {
+            let mut inner = self.line_flow(own).unwrap_or(around);
+            if axes.is_vertical {
+                (inner.at.x, inner.size.width) = (Len::ZERO, own.size.width);
+            } else {
+                (inner.at.y, inner.size.height) = (Len::ZERO, own.size.height);
+            }
+            return around.joined(&inner).moved(child.at);
         }
-        let axes = fragment.axes;
-        let mut flow: Option<Bounds> = None;
-        for child in &fragment.children {
-            let inner = &self.tree[child.fragment.id];
-            let place = child.place();
-            let mut own = Bounds::new(Offset::default(), child.fragment.size);
-            if !self.hides_spill(&child.fragment) {
-                own = own.joined(&child.fragment.spill);
+        let sides = Sides::from_fn(|side| {
+            let is_across = (side % 2 == 0) != axes.is_vertical;
+            if is_ended && is_across {
+                Len::ZERO
+            } else {
+                own.margin[side].or_zero()
             }
-            let is_hidden = own.is_empty() && child.fragment.children.is_empty();
-            if is_scroller && !inner.is(flag::OUT) {
-                let margin = child.fragment.margin;
-                let around = Bounds::new(Offset::default(), child.fragment.size);
-                let positive = Sides::from_fn(|side| margin[side].or_zero());
-                let around = around.outside(&positive).moved(child.at);
-                flow = Some(flow.map_or(around, |known| known.joined(&around)));
-            }
-            if is_hidden {
-                continue;
-            }
-            spill = spill.joined(&own.moved(place));
+        });
+        around.outside(&sides).moved(child.at)
+    }
+
+    /// Returns from where a box can be scrolled: whether that is its right side,
+    /// and whether it is its bottom.
+    fn starts(&self, id: BoxId, axes: Axes) -> (bool, bool) {
+        let own = &self.tree[id];
+        let mut across = axes.is_vertical && axes.is_flipped;
+        let mut along = match axes.is_vertical {
+            true => axes.is_reversed != axes.is_rising,
+            false => axes.is_reversed,
+        };
+        if matches!(own.kind, Kind::Flex) {
+            let direction = own.style.word(Property::FLEX_DIRECTION);
+            let is_row = matches!(direction, Word::ROW | Word::ROW_REVERSE);
+            let is_turned = matches!(direction, Word::ROW_REVERSE | Word::COLUMN_REVERSE);
+            let wrap = own.style.get(Property::FLEX_WRAP);
+            let is_wrap_turned = wrap.items().iter().any(|item| item.is(Word::WRAP_REVERSE));
+            along ^= if is_row { is_turned } else { is_wrap_turned };
+            across ^= if is_row { is_wrap_turned } else { is_turned };
         }
+        if axes.is_vertical {
+            (across, along)
+        } else {
+            (along, across)
+        }
+    }
+
+    /// Returns the rectangle a child of a fragment takes there with all that can
+    /// be scrolled to in it, and whether it is turned or has something in it that
+    /// is. Returns nothing for one that takes no room.
+    fn child_spill(&self, child: &Child, around: &Fragment) -> Option<(Bounds, bool)> {
+        let inner = &self.tree[child.fragment.id];
+        let place = child.place();
+        let is_block = matches!(child.fragment.shape, Shape::Block);
+        let mut own = match is_block && inner.is(flag::HIDES) {
+            true => Bounds::new(Offset::default(), child.fragment.size),
+            false => child.fragment.whole(),
+        };
+        if self.tree.has_clamps && inner.is(flag::FLOATS) && self.tree.clamp_around(inner).is_some()
+        {
+            own = cut_below(own.moved(place), around.size, around.axes)
+                .moved(Offset::new(-place.x, -place.y));
+        }
+        if own.is_empty() && child.fragment.children.is_empty() {
+            return None;
+        }
+        let turned = self.turned(own, child, around);
+        let is_turned = turned.is_some() || child.fragment.is_turned;
+        Some((turned.unwrap_or(own).moved(place), is_turned))
+    }
+
+    /// Finds the rectangle around everything in a fragment. `reach` is where its
+    /// content ends across lines with the margins there, if that is known.
+    fn find_spill_to(&self, fragment: &mut Fragment, reach: Option<Len>) {
+        let is_scroller =
+            matches!(fragment.shape, Shape::Block) && self.tree[fragment.id].is(flag::CLIPS);
         if is_scroller {
-            if let Some(flow) = flow {
-                spill = spill.joined(&flow.outside(&fragment.padding));
+            self.find_scrolled_spill(fragment, reach);
+            return;
+        }
+        let mut spill = Bounds::new(Offset::default(), fragment.size);
+        let mut is_turned = false;
+        for child in fragment.children.iter().filter(|child| !child.is_hidden) {
+            let own = if matches!(child.fragment.shape, Shape::Text(_)) {
+                let own = child.fragment.whole();
+                if own.is_empty() {
+                    continue;
+                }
+                own.moved(child.place())
+            } else {
+                let Some((own, turned)) = self.child_spill(child, fragment) else {
+                    continue;
+                };
+                is_turned |= turned;
+                own
+            };
+            if !spill.holds(&own) {
+                spill = spill.joined(&own);
             }
-            spill = clip_unreachable(spill, fragment.padding_box(), axes);
         }
         fragment.spill = spill;
+        fragment.is_turned = is_turned;
+    }
+
+    /// Finds the rectangle around everything that can be scrolled to in a scroll
+    /// container, for `find_spill_to`.
+    fn find_scrolled_spill(&self, fragment: &mut Fragment, reach: Option<Len>) {
+        let id = fragment.id;
+        let axes = fragment.axes;
+        let view = fragment.padding_box();
+        let starts = self.starts(id, axes);
+        let mut spill = view;
+        let mut flow: Option<Bounds> = None;
+        let mut is_turned = false;
+        for child in fragment.children.iter().filter(|child| !child.is_hidden) {
+            let inner = &self.tree[child.fragment.id];
+            let is_fixed =
+                || inner.is(flag::OUT) && inner.style.word(Property::POSITION) == Word::FIXED;
+            if id == BoxId::VIEW && is_fixed() {
+                continue;
+            }
+            if !inner.is(flag::OUT) {
+                let around = self.flow_around(child, axes, reach.is_some());
+                flow = Some(flow.map_or(around, |known| known.joined(&around)));
+            }
+            let Some((own, turned)) = self.child_spill(child, fragment) else {
+                continue;
+            };
+            is_turned |= turned;
+            if !is_unreachable(own, view, starts) {
+                spill = spill.joined(&own);
+            }
+        }
+        if let Some(flow) = flow {
+            spill = spill.joined(&flow.outside(&fragment.padding));
+        }
+        if let Some(reach) = reach {
+            let content = fragment.logical(axes);
+            let padding = axes.edges(&fragment.padding).end;
+            let size = axes.physical(Logical::new(content.inline, reach + padding));
+            let at = axes.offset(Logical::default(), size, fragment.size);
+            let mut ended = Bounds::new(at, size);
+            let is_long = if axes.is_vertical {
+                size.width > fragment.size.width - fragment.border[1]
+            } else {
+                size.height > fragment.size.height - fragment.border[2]
+            };
+            if is_long {
+                if axes.is_vertical {
+                    (ended.at.y, ended.size.height) = (view.at.y, view.size.height);
+                } else {
+                    (ended.at.x, ended.size.width) = (view.at.x, view.size.width);
+                }
+                spill = spill.joined(&ended);
+            }
+        }
+        fragment.spill = clip_unreachable(spill, view, starts);
+        fragment.is_turned = is_turned;
     }
 
     /// Reports whether what sticks out of a fragment cannot be seen.
@@ -1789,14 +2343,43 @@ impl<'a> Engine<'a> {
     }
 }
 
-/// Cuts off what nobody can scroll to: what is before the start of a box.
-fn clip_unreachable(spill: Bounds, view: Bounds, axes: Axes) -> Bounds {
-    let from_right = if axes.is_vertical {
-        axes.is_flipped
+/// Cuts off what of a rectangle is after the end of a box of a size.
+fn cut_below(own: Bounds, size: Size, axes: Axes) -> Bounds {
+    let (mut left, mut right) = (own.at.x, own.right());
+    let mut bottom = own.bottom();
+    match (axes.is_vertical, axes.is_flipped) {
+        (false, _) => bottom = bottom.min(size.height).max(own.at.y),
+        (true, false) => right = right.min(size.width).max(left),
+        (true, true) => left = left.max(Len::ZERO).min(right),
+    }
+    Bounds::new(
+        Offset::new(left, own.at.y),
+        Size::new(right - left, bottom - own.at.y),
+    )
+}
+
+/// Reports whether a rectangle is wholly before the start of a box, where nobody
+/// can scroll to.
+fn is_unreachable(own: Bounds, view: Bounds, (from_right, from_bottom): (bool, bool)) -> bool {
+    let is_aside = if from_right {
+        own.at.x >= view.right()
     } else {
-        axes.is_reversed
+        own.right() <= view.at.x
     };
-    let from_bottom = axes.is_vertical && (axes.is_reversed != axes.is_rising);
+    let is_above = if from_bottom {
+        own.at.y >= view.bottom()
+    } else {
+        own.bottom() <= view.at.y
+    };
+    is_aside || is_above
+}
+
+/// Cuts off what nobody can scroll to: what is before the start of a box.
+fn clip_unreachable(
+    spill: Bounds,
+    view: Bounds,
+    (from_right, from_bottom): (bool, bool),
+) -> Bounds {
     let (left, right) = if from_right {
         (spill.at.x, view.right())
     } else {

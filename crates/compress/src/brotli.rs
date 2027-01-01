@@ -537,7 +537,7 @@ pub fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     loop {
         let last = reader.take(1)? == 1;
         if last && reader.take(1)? == 1 {
-            return Ok(state.out);
+            break;
         }
         let nibbles = reader.take(2)?;
         if nibbles == 3 {
@@ -566,9 +566,14 @@ pub fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
             }
         }
         if last {
-            return Ok(state.out);
+            break;
         }
     }
+    reader.align();
+    if reader.position() < data.len() {
+        return Err(Error::Invalid);
+    }
+    Ok(state.out)
 }
 
 /// Reads the size of the window as a power of two.

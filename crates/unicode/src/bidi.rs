@@ -12,7 +12,8 @@ const MOST_DEPTH: u8 = 125;
 
 /// Reports whether text may have parts that run from right to left.
 pub fn needs_reordering(text: &str) -> bool {
-    text.bytes().any(|byte| byte >= 0xd6)
+    !text.is_ascii()
+        && text.bytes().any(|byte| byte >= 0xd6)
         && text
             .chars()
             .any(|c| c >= '\u{590}' && matches!(bidi_class(c), R | AL | AN | RLE | RLO | RLI))

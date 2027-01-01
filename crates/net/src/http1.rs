@@ -5,6 +5,8 @@ use crate::{Error, Head, Headers, Request, Version};
 
 /// The largest status line and headers accepted.
 const MOST_HEAD: usize = 256 * 1024;
+/// The most stray bytes skipped before a status line, as many as browsers do.
+const MOST_STRAY: usize = 4;
 
 /// Writes a request. `absolute` puts the whole address in the first line, as
 /// proxies want it.
@@ -152,11 +154,11 @@ impl Reader {
             let rest = &input[used..];
             match self.state {
                 State::Head => {
-                    let Some(length) = head_length(rest)? else {
+                    let Some((start, end)) = find_head(rest)? else {
                         return Ok((used, None));
                     };
-                    used += length;
-                    let head = parse_head(&rest[..length])?;
+                    used += end;
+                    let head = parse_head(&rest[start..end])?;
                     if (100..200).contains(&head.status) && head.status != 101 {
                         return Ok((used, Some(Item::Interim)));
                     }
@@ -265,21 +267,25 @@ impl Reader {
     }
 }
 
-/// Returns the length given by `Content-Length`, which may be repeated.
+/// Returns the length given by `Content-Length`, which may be repeated. A
+/// value that is no number gives no length.
+///
+/// # Errors
+///
+/// Fails when the header gives values that differ.
 fn content_length(headers: &Headers) -> Result<Option<u64>, Error> {
-    let mut found = None;
-    for value in headers.all("content-length").flat_map(|all| all.split(',')) {
-        let value = value.trim();
-        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-            continue;
-        }
-        let length: u64 = value.parse().unwrap_or(u64::MAX);
-        if found.is_some_and(|found| found != length) {
-            return Err(Error::Protocol("different content lengths"));
-        }
-        found = Some(length);
+    let mut values = headers
+        .all("content-length")
+        .flat_map(|all| all.split(','))
+        .map(str::trim);
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.any(|value| value != first) {
+        return Err(Error::Protocol("different content lengths"));
     }
-    Ok(found)
+    let is_number = !first.is_empty() && first.bytes().all(|byte| byte.is_ascii_digit());
+    Ok(is_number.then(|| first.parse().unwrap_or(u64::MAX)))
 }
 
 /// Parses the line before a chunk.
@@ -293,6 +299,21 @@ fn chunk_size(text: &[u8]) -> Result<u64, Error> {
         .ok()
         .and_then(|digits| u64::from_str_radix(digits, 16).ok())
         .ok_or(Error::Protocol("bad chunk"))
+}
+
+/// Returns where a status line starts and the headers with the empty line end,
+/// if they are complete. As browsers do, it skips a few stray bytes, which
+/// servers send as the body of an earlier response that has none.
+///
+/// # Errors
+///
+/// Fails when the bytes are not HTTP.
+fn find_head(input: &[u8]) -> Result<Option<(usize, usize)>, Error> {
+    let most = input.len().min(MOST_STRAY);
+    let start = (0..=most).find(|start| head_length(&input[*start..]).is_ok());
+    let start = start.unwrap_or(0);
+    let length = head_length(&input[start..])?;
+    Ok(length.map(|length| (start, start + length)))
 }
 
 /// Returns the length of the status line and headers with the empty line, if
@@ -317,9 +338,24 @@ fn head_length(input: &[u8]) -> Result<Option<usize>, Error> {
     Ok(None)
 }
 
+/// Reports whether a header line has a carriage return in its name or amid its
+/// value. Those around a value are dropped with its space, as browsers do.
+fn has_lone_return(line: &[u8]) -> bool {
+    let is_around = |byte: &u8| matches!(byte, b'\r' | b' ' | b'\t');
+    let colon = line.iter().position(|byte| *byte == b':');
+    let (name, value) = line.split_at(colon.map_or(line.len(), |colon| colon + 1));
+    let start = value.iter().position(|byte| !is_around(byte));
+    let end = value.iter().rposition(|byte| !is_around(byte));
+    let inner = start.zip(end).map(|(start, end)| &value[start..=end]);
+    name.contains(&b'\r') || inner.is_some_and(|inner| inner.contains(&b'\r'))
+}
+
 /// Parses a status line and headers.
 pub(crate) fn parse_head(input: &[u8]) -> Result<Head, Error> {
     let (status_line, mut at) = line(input).ok_or(Error::Protocol("no status line"))?;
+    if status_line.contains(&b'\r') {
+        return Err(Error::Protocol("bad status"));
+    }
     let mut parts = status_line.splitn(3, |byte| *byte == b' ');
     let version = match parts.next() {
         Some(version) if version.ends_with(b"1.0") => Version::Http10,
@@ -328,8 +364,10 @@ pub(crate) fn parse_head(input: &[u8]) -> Result<Head, Error> {
     let status = parts
         .next()
         .and_then(|status| std::str::from_utf8(status).ok())
-        .and_then(|status| status.trim().parse().ok())
-        .filter(|status| (100..1000).contains(status))
+        .map(str::trim)
+        .filter(|status| (1..=3).contains(&status.len()))
+        .filter(|status| status.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|status| status.parse().ok())
         .ok_or(Error::Protocol("bad status"))?;
     let reason = widen(trim(parts.next().unwrap_or_default()));
     let mut fields: Vec<(String, String)> = Vec::with_capacity(16);
@@ -337,6 +375,9 @@ pub(crate) fn parse_head(input: &[u8]) -> Result<Head, Error> {
         at += length;
         if text.is_empty() {
             break;
+        }
+        if has_lone_return(text) {
+            return Err(Error::Protocol("bad header"));
         }
         if matches!(text[0], b' ' | b'\t') {
             if let Some((_, value)) = fields.last_mut() {

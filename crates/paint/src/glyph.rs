@@ -270,7 +270,8 @@ fn draw_colors(
     clip: &Clip,
 ) -> bool {
     let face = &run.font.face;
-    let layers = face.layers(glyph, 0);
+    let palette = run.font.palette.as_deref().map(Vec::as_slice);
+    let layers = face.layers(glyph, palette);
     let moved = matrix.after(&Matrix {
         dx: point.x,
         dy: point.y,

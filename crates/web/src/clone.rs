@@ -632,7 +632,7 @@ impl Packer<'_> {
             Kind::Platform | Kind::Host => return self.pack_platform(object),
             _ => return Err(self.fail(object.into())),
         }
-        if object.is_plain() {
+        if object.is_plain() || object == web.proto(Proto::Object) {
             return self.pack_fields(object).map(Record::Plain);
         }
         if let Some(inner) = object.data::<Value>() {

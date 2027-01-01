@@ -3,6 +3,7 @@
 use crate::features::Caps;
 use crate::fonts::{FontSet, SMALL, Used};
 use font::{Feature, Glyph, Request};
+use std::borrow::Cow;
 use std::rc::Rc;
 use unicode::{Category, Orientation, Script, category, script};
 
@@ -20,13 +21,15 @@ pub enum Direction {
     DownUpright,
 }
 
-/// Space that is added.
+/// Space that is added or taken away.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Spacing {
     /// After each letter.
     pub letter: f32,
     /// After each space between words.
     pub word: f32,
+    /// Whether fullwidth punctuation beside other punctuation is trimmed.
+    pub trims: bool,
 }
 
 /// Glyphs of one font.
@@ -43,6 +46,9 @@ pub struct Piece {
     pub is_upright: bool,
     /// How long they are along the line.
     pub width: f32,
+    /// How much narrower than the font makes them upright letters are drawn,
+    /// 1 for those that are not.
+    pub squeeze: f32,
 }
 
 /// A text as glyphs.
@@ -87,6 +93,20 @@ fn is_word_space(c: char) -> bool {
     )
 }
 
+/// Rounds a number, halves away from zero, without a call for the usual ones.
+#[inline]
+fn rounded(number: f32) -> f32 {
+    if number.abs() >= 4_194_304.0 || number.is_nan() {
+        return number.round();
+    }
+    let whole = number as i32 as f32;
+    let rest = number - whole;
+    whole + f32::from(i8::from(rest >= 0.5)) - f32::from(i8::from(rest <= -0.5))
+}
+
+/// How many pairs of letters the kerning is remembered of.
+const MOST_KERNS: usize = 4096;
+
 impl FontSet {
     /// Reports whether a character is shown as a picture.
     fn is_picture(&self, c: char, next: Option<char>) -> bool {
@@ -101,8 +121,30 @@ impl FontSet {
         }
     }
 
+    /// Returns the only part of a text in a line that runs across, if it is
+    /// plain to see that the text has no more.
+    fn only_part(&self, text: &str, direction: Direction) -> Option<Part> {
+        let is_across = matches!(direction, Direction::Right | Direction::Left);
+        if !is_across || self.caps != Caps::Usual || text.is_empty() {
+            return None;
+        }
+        let used = self.only_first(text)?;
+        let letter = text.bytes().find(u8::is_ascii_alphabetic);
+        Some(Part {
+            start: 0,
+            end: text.len(),
+            used,
+            script: script(letter.map_or(' ', char::from)),
+            is_upright: false,
+            is_small: false,
+        })
+    }
+
     /// Splits a text where the font, script or way letters stand changes.
     fn parts(&self, text: &str, language: &str, direction: Direction) -> Vec<Part> {
+        if let Some(part) = self.only_part(text, direction) {
+            return vec![part];
+        }
         let mut parts: Vec<Part> = Vec::new();
         let mut chars = text.char_indices().peekable();
         while let Some((start, c)) = chars.next() {
@@ -119,7 +161,11 @@ impl FontSet {
             }
             let next = chars.peek().map(|(_, c)| *c);
             let (shown, is_small) = self.capital(c);
-            let used = self.find(shown, language, self.is_picture(c, next));
+            let wanted = match next {
+                Some(letter) if c == '\u{200d}' && parts.is_empty() => letter,
+                _ => shown,
+            };
+            let used = self.find(wanted, language, self.is_picture(c, next));
             let own = script(c);
             let is_upright = match direction {
                 Direction::Right | Direction::Left => false,
@@ -155,7 +201,10 @@ impl FontSet {
             });
         }
         let mut around = parts.iter().map(|part| part.script);
-        let mut around = around.find(|script| !script.is_open());
+        let mut around = around.find(|script| !script.is_open()).or_else(|| {
+            let is_cjk = ["zh", "ja"].iter().any(|own| language.starts_with(own));
+            (is_cjk && crate::punctuation::may_trim(text)).then(|| script('\u{56fd}'))
+        });
         for part in &mut parts {
             if part.script.is_open() {
                 part.script = around.unwrap_or(part.script);
@@ -169,6 +218,9 @@ impl FontSet {
     /// Returns the letter a character is shown as and whether it is made
     /// smaller, for fonts without small capitals of their own.
     fn capital(&self, c: char) -> (char, bool) {
+        if self.caps == Caps::Usual {
+            return (c, false);
+        }
         let is_letter = c.is_alphabetic();
         let changes = match self.caps {
             Caps::Usual => false,
@@ -225,6 +277,43 @@ impl FontSet {
         shaped
     }
 
+    /// Returns how much further the second letter of a pair that runs to the
+    /// right is than its size says, or 0 if they are not two glyphs.
+    pub fn kern(&self, (tail, lead): (char, char)) -> f32 {
+        if let Some(known) = self.kerns.borrow().get(&(tail, lead)) {
+            return *known;
+        }
+        let pair = String::from_iter([tail, lead]);
+        let pair = self.shape(&pair, "", Direction::Right, Spacing::default());
+        let count: usize = pair.pieces.iter().map(|piece| piece.glyphs.len()).sum();
+        let kern = match count {
+            2 => pair.width - self.letter_width(tail) - self.letter_width(lead),
+            _ => 0.0,
+        };
+        let mut kerns = self.kerns.borrow_mut();
+        if kerns.len() >= MOST_KERNS {
+            kerns.clear();
+        }
+        kerns.insert((tail, lead), kern);
+        kern
+    }
+
+    /// Returns how wide a letter is on its own in a text that runs to the right.
+    fn letter_width(&self, letter: char) -> f32 {
+        if let Some(known) = self.letters.borrow().get(&letter) {
+            return *known;
+        }
+        let mut text = [0; 4];
+        let text = letter.encode_utf8(&mut text);
+        let shaped = self.shape(text, "", Direction::Right, Spacing::default());
+        let mut letters = self.letters.borrow_mut();
+        if letters.len() >= MOST_KERNS {
+            letters.clear();
+        }
+        letters.insert(letter, shaped.width);
+        shaped.width
+    }
+
     /// Shapes a text that runs in one direction.
     pub fn shape(
         &self,
@@ -233,17 +322,33 @@ impl FontSet {
         direction: Direction,
         spacing: Spacing,
     ) -> Shaped {
-        let mut features = self.features.clone();
+        let mut features = Cow::Borrowed(&self.features);
         if spacing.letter != 0.0 {
             for tag in [*b"liga", *b"clig"] {
-                features.insert(0, Feature { tag, value: 0 });
+                features.to_mut().insert(0, Feature { tag, value: 0 });
             }
         }
         let mut shaped = Shaped::default();
-        for part in self.parts(text, language, direction) {
+        let parts = self.parts(text, language, direction);
+        let trims =
+            spacing.trims && direction != Direction::Left && crate::punctuation::may_trim(text);
+        let script = parts
+            .iter()
+            .map(|part| part.script)
+            .find(|own| !own.is_open())
+            .or_else(|| parts.first().map(|part| part.script));
+        for part in parts {
             let piece = part.shape(text, language, direction, spacing, &features, self.is_exact);
             shaped.width += piece.width;
             shaped.pieces.push(piece);
+        }
+        if let Some(script) = script.filter(|_| trims) {
+            let is_sized = features.iter().any(|feature| {
+                feature.value != 0 && matches!(&feature.tag, b"pwid" | b"palt" | b"vpal")
+            });
+            if !is_sized {
+                crate::punctuation::trim_pairs(&mut shaped, text, language, script);
+            }
         }
         if direction == Direction::Left {
             shaped.pieces.reverse();
@@ -270,8 +375,10 @@ impl Part {
         is_exact: bool,
     ) -> Piece {
         let own = &text[self.start..self.end];
-        let mut all = self.used.features.clone();
-        all.extend_from_slice(features);
+        let mut all = Cow::Borrowed(features);
+        if !self.used.features.is_empty() {
+            all = Cow::Owned([&self.used.features, features].concat());
+        }
         let request = Request {
             script: self.script,
             language,
@@ -279,7 +386,7 @@ impl Part {
             is_vertical: self.is_upright,
             features: &all,
         };
-        let place = |own: f32| if is_exact { own } else { own.round() };
+        let place = |own: f32| if is_exact { own } else { rounded(own) };
         let size = self.used.size * if self.is_small { SMALL } else { 1.0 };
         let scale = size / self.used.font.face.units;
         let mut glyphs = if self.is_small {
@@ -300,6 +407,7 @@ impl Part {
             width: glyphs.iter().map(|glyph| glyph.advance).sum(),
             glyphs,
             is_upright: self.is_upright,
+            squeeze: 1.0,
         }
     }
 
@@ -320,7 +428,7 @@ impl Part {
 
     /// Adds space after letters and words.
     fn space(&self, text: &str, glyphs: &mut [Glyph], spacing: Spacing, direction: Direction) {
-        if spacing == Spacing::default() {
+        if spacing.letter == 0.0 && spacing.word == 0.0 {
             return;
         }
         let is_reversed = direction == Direction::Left;
@@ -345,9 +453,6 @@ impl Part {
                 added += spacing.word;
             }
             glyphs[at].advance += added;
-            if is_reversed {
-                glyphs[at].x += added;
-            }
         }
     }
 }

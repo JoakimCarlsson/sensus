@@ -509,6 +509,7 @@ fn open_popover(web: &Web, node: NodeRef, source: Option<NodeRef>, tells: bool) 
     }
     info.opened_as.set(kind.unwrap_or_default());
     info.focus_before.set(None);
+    info.opened_by.set(source);
     let before = focused_in(node);
     info.is_popover_open.set(true);
     web.put_in_front(node);

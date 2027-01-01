@@ -2,8 +2,9 @@
 
 use crate::cff::Cff;
 use crate::data::Data;
+use crate::layout::Classes;
 use crate::path::{Outline, Point, Segment};
-use crate::read::{from, i16_at, index_at, offset_at, u8_at, u16_at, u32_at};
+use crate::read::{from, i16_at, index_at, linked, offset_at, u8_at, u16_at, u32_at};
 use crate::variation::{self, Axis, Store};
 use crate::{cff, glyf};
 use std::ops::Range;
@@ -80,6 +81,9 @@ pub struct Face {
     tables: Tables,
     /// Whether its letters are plain rectangles, once somebody asked.
     is_blocky: OnceLock<bool>,
+    /// The glyphs of the characters of ASCII with their kinds, once somebody
+    /// asked.
+    plain: OnceLock<Box<[(u16, u8); 128]>>,
     /// How many units the size of the font is.
     pub units: f32,
     /// How many glyphs there are.
@@ -144,6 +148,7 @@ impl Face {
         }
         let mut face = Face {
             is_blocky: OnceLock::new(),
+            plain: OnceLock::new(),
             data,
             tables,
             units: 1000.0,
@@ -182,6 +187,7 @@ impl Face {
     pub fn nothing() -> Face {
         Face {
             is_blocky: OnceLock::new(),
+            plain: OnceLock::new(),
             data: Arc::new(Data::Owned(Vec::new())),
             tables: Tables::default(),
             units: 1000.0,
@@ -231,6 +237,33 @@ impl Face {
 
     /// Returns the glyph of a character, or 0 if there is none.
     pub fn glyph(&self, c: char) -> u16 {
+        match self.plain().get(c as usize) {
+            Some((glyph, _)) => *glyph,
+            None => self.find_glyph(c),
+        }
+    }
+
+    /// Returns the glyph of each character of ASCII, or 0 if there is none,
+    /// with its kind: 1 for letters, 2 for several in one, 3 for marks.
+    #[inline]
+    pub(crate) fn plain(&self) -> &[(u16, u8); 128] {
+        self.plain.get_or_init(|| {
+            let classes = Classes(self.gdef());
+            let has_kinds = classes.has_kinds();
+            Box::new(std::array::from_fn(|code| {
+                let glyph = self.find_glyph(char::from(code as u8));
+                let kind = if has_kinds {
+                    classes.kind(glyph) as u8
+                } else {
+                    1
+                };
+                (glyph, kind)
+            }))
+        })
+    }
+
+    /// Looks for the glyph of a character. Returns 0 if there is none.
+    fn find_glyph(&self, c: char) -> u16 {
         let code = u32::from(c);
         let found = self.look_up(code);
         if found == 0 && self.is_symbol && code < 0x100 {
@@ -423,6 +456,31 @@ impl Face {
                 self.widths * 4 + (at - self.widths.min(at)) * 2,
             ))
         }
+    }
+
+    /// Returns how far above the base line of letters the line is that the
+    /// font names `tag` for horizontal lines, such as `ideo`, the bottom of
+    /// its ideographs, or `icft`, the top of their ink. It is in units of the
+    /// font and comes from the `BASE` table, of the default script if that is
+    /// listed and of the first one otherwise.
+    pub fn baseline_mark(&self, tag: &[u8; 4]) -> Option<f32> {
+        let base = self.base();
+        let axis = linked(base, 4)?;
+        let tags = linked(axis, 0)?;
+        let tag = u32::from_be_bytes(*tag);
+        let at = (0..index_at(tags, 0)).find(|at| u32_at(tags, 2 + at * 4) == tag)?;
+        let scripts = linked(axis, 2)?;
+        let wanted = u32::from_be_bytes(*b"DFLT");
+        let script = (0..index_at(scripts, 0))
+            .find(|number| u32_at(scripts, 2 + number * 6) == wanted)
+            .unwrap_or(0);
+        let script = linked(scripts, 2 + script * 6 + 4)?;
+        let values = linked(script, 0)?;
+        if at >= index_at(values, 2) {
+            return None;
+        }
+        let coordinate = linked(values, 4 + at * 2)?;
+        Some(f32::from(i16_at(coordinate, 2)))
     }
 
     /// Reports whether glyphs have sizes for vertical lines.

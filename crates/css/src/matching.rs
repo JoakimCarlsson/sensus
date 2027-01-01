@@ -2,12 +2,13 @@
 
 use crate::block::{Block, LazyBlock};
 use crate::cascade::PseudoKey;
-use crate::container::ScrollState;
+use crate::container::{Anchored, ScrollState};
 use crate::parse::Context;
 use crate::selector::{
     AttributeTest, CaseRule, Combinator, Comparison, Compound, NamespaceRule, Nth, Selector,
     SelectorList, Simple, State,
 };
+use crate::stage::Parts;
 use crate::style::{FontSizes, Style};
 use crate::token::preprocess;
 use dom::{Atom, Element, Kind, Mode, Namespace, NodeRef, Quirks, Tree, name};
@@ -30,6 +31,12 @@ pub trait Environment {
         None
     }
 
+    /// Reports whether a pseudo-element is in a state, or nothing if that is what
+    /// is true of its element.
+    fn part_state(&self, _node: NodeRef, _key: PseudoKey, _state: State) -> Option<bool> {
+        None
+    }
+
     /// Reports whether a custom element set a state of its own.
     fn has_custom_state(&self, _node: NodeRef, _name: Atom) -> bool {
         false
@@ -47,6 +54,17 @@ pub trait Environment {
     /// Reports whether an element has a view transition with one of the types.
     fn has_transition_type(&self, _node: NodeRef, _types: &[Atom]) -> bool {
         false
+    }
+
+    /// Reports whether an element that is not the root has a view transition
+    /// of its own.
+    fn is_scope(&self, _node: NodeRef) -> bool {
+        false
+    }
+
+    /// Returns the view transition of an element while it is shown.
+    fn parts(&self, _node: NodeRef) -> Option<Rc<Parts>> {
+        None
     }
 
     /// Returns the whole address of a text in an attribute.
@@ -88,6 +106,12 @@ pub trait Environment {
         None
     }
 
+    /// Returns which fallback of anchor positioning an element that is a
+    /// container has.
+    fn anchored(&self, _node: NodeRef) -> Option<Anchored> {
+        None
+    }
+
     /// Reports whether something animates an element or pseudo-element.
     fn is_moving(&self, _node: NodeRef, _pseudo: Option<PseudoKey>) -> bool {
         false
@@ -125,6 +149,46 @@ pub struct Matcher<'e> {
     /// Whether elements are taken for one that is alone and has no name,
     /// namespace or attributes, as in the style sheets of cues.
     is_nameless: bool,
+}
+
+/// Reports whether a simple selector speaks of the root of the scope, itself
+/// or inside of `:is()`, `:where()` and `:not()`.
+pub(crate) fn names_scope(simple: &Simple) -> bool {
+    match simple {
+        Simple::Scope | Simple::Nesting | Simple::Implied | Simple::Parent(_) => true,
+        Simple::Is(list) | Simple::Where(list) | Simple::Not(list) => list.0.iter().any(|own| {
+            own.parts
+                .iter()
+                .any(|(compound, _)| compound.0.iter().any(names_scope))
+        }),
+        _ => false,
+    }
+}
+
+/// Reports whether a simple selector tests for the host of a shadow tree,
+/// itself or inside of `:is()`, `:where()` and `:not()`.
+pub(crate) fn names_host(simple: &Simple) -> bool {
+    match simple {
+        Simple::Host(_) | Simple::HostContext(_) => true,
+        Simple::Is(list) | Simple::Where(list) | Simple::Not(list) | Simple::Parent(list) => {
+            list.0.iter().any(|own| {
+                own.parts
+                    .first()
+                    .is_some_and(|(compound, _)| compound.0.iter().any(names_host))
+            })
+        }
+        _ => false,
+    }
+}
+
+/// How many slots that show each other are followed before what the last one
+/// shows is taken to be something.
+const MOST_NESTED_SLOTS: usize = 32;
+
+/// Returns the host of the shadow tree a node is in.
+fn host_of(node: NodeRef) -> Option<NodeRef> {
+    node.ancestors()
+        .find_map(|around| around.as_shadow().map(|shadow| shadow.host))
 }
 
 /// Returns a node and its ancestors, the nearest first.
@@ -284,22 +348,23 @@ impl<'e> Matcher<'e> {
 
     /// Returns the parent element, or the host above a shadow tree the
     /// selectors come from.
-    fn parent(&self, node: NodeRef) -> Option<NodeRef> {
+    pub(crate) fn parent(&self, node: NodeRef) -> Option<NodeRef> {
         if Some(node) == self.host {
             return None;
         }
         let parent = node.parent()?;
+        let is_top = self.scope == Some(parent) || self.anchor == Some(parent);
         match parent.kind() {
             Kind::Element => Some(parent),
-            Kind::Shadow => self.host.filter(|host| {
-                parent
-                    .as_shadow()
-                    .is_some_and(|shadow| shadow.host == *host)
-            }),
-            Kind::Fragment if self.scope == Some(parent) || self.anchor == Some(parent) => {
-                Some(parent)
-            }
-            _ => None,
+            Kind::Shadow => self
+                .host
+                .filter(|host| {
+                    parent
+                        .as_shadow()
+                        .is_some_and(|shadow| shadow.host == *host)
+                })
+                .or(is_top.then_some(parent)),
+            _ => is_top.then_some(parent),
         }
     }
 
@@ -307,7 +372,7 @@ impl<'e> Matcher<'e> {
     pub fn matches_compound(&self, compound: &Compound, node: NodeRef) -> bool {
         let Some(element) = node.as_element() else {
             return compound.0.iter().all(|simple| match simple {
-                Simple::Scope => self.scope == Some(node),
+                Simple::Scope | Simple::Nesting | Simple::Implied => self.scope == Some(node),
                 Simple::Anchor => self.anchor == Some(node),
                 _ => false,
             });
@@ -319,9 +384,8 @@ impl<'e> Matcher<'e> {
                 .all(|simple| self.fits_nameless(simple, node));
         }
         if self.host == Some(node) {
-            let is_host =
-                |simple: &Simple| matches!(simple, Simple::Host(_) | Simple::HostContext(_));
-            if !compound.0.iter().any(is_host) {
+            let is_root = self.scope == Some(node) && compound.0.iter().any(names_scope);
+            if !is_root && !compound.0.iter().any(names_host) {
                 return false;
             }
         }
@@ -331,13 +395,24 @@ impl<'e> Matcher<'e> {
             .all(|simple| self.matches_simple(simple, node, element))
     }
 
+    /// Reports whether an element passes all of some tests, such as those that
+    /// follow `::part()`.
+    pub fn matches_tests(&self, tests: &[Simple], node: NodeRef) -> bool {
+        node.as_element().is_some_and(|element| {
+            tests
+                .iter()
+                .all(|test| self.matches_simple(test, node, element))
+        })
+    }
+
     /// Reports whether an element without a name passes one test.
     fn fits_nameless(&self, simple: &Simple, node: NodeRef) -> bool {
         match simple {
             Simple::Any(namespace) => fits(*namespace, Namespace::None),
             Simple::Is(list) | Simple::Where(list) => self.matches(list, node),
             Simple::Not(list) => !self.matches(list, node),
-            Simple::Root | Simple::Empty | Simple::Scope | Simple::Only(_) => true,
+            Simple::Root | Simple::Empty | Simple::Only(_) => true,
+            Simple::Scope | Simple::Nesting | Simple::Implied => true,
             _ => false,
         }
     }
@@ -370,6 +445,7 @@ impl<'e> Matcher<'e> {
                             .any(|other| other.as_str().eq_ignore_ascii_case(class.as_str())))
             }
             Simple::Attribute(test) => matches_attribute(test, node, element),
+            Simple::State(State::HasSlotted) => self.has_slotted(node, 0),
             Simple::State(state) => self
                 .environment
                 .state(node, *state)
@@ -384,7 +460,7 @@ impl<'e> Matcher<'e> {
                     .is_none_or(|text| text.data().is_empty()),
                 _ => true,
             }),
-            Simple::Scope => match self.scope {
+            Simple::Scope | Simple::Nesting | Simple::Implied => match self.scope {
                 Some(scope) => scope == node,
                 None => node
                     .parent()
@@ -443,13 +519,50 @@ impl<'e> Matcher<'e> {
         }
     }
 
+    /// Reports whether an element is a slot that shows something: a node that
+    /// is assigned to it and is, if it is a slot itself, not empty once it is
+    /// replaced by what it shows. `depth` counts the slots followed to it.
+    fn has_slotted(&self, slot: NodeRef, depth: usize) -> bool {
+        if !slot.is_html(name::slot) {
+            return false;
+        }
+        host_of(slot).is_some_and(|host| {
+            host.children().any(|child| {
+                self.environment.slot(child) == Some(slot) && self.shows_something(child, depth)
+            })
+        })
+    }
+
+    /// Reports whether something is left of a node once slots are replaced by
+    /// what they show, or by their own content if they show nothing.
+    fn shows_something(&self, node: NodeRef, depth: usize) -> bool {
+        match node.kind() {
+            Kind::Element if node.is_html(name::slot) && host_of(node).is_some() => {
+                depth >= MOST_NESTED_SLOTS
+                    || self.has_slotted(node, depth + 1)
+                    || node
+                        .children()
+                        .any(|child| self.shows_something(child, depth + 1))
+            }
+            Kind::Element | Kind::Text | Kind::CData => true,
+            _ => false,
+        }
+    }
+
     /// Reports whether anything around `anchor` matches a selector that starts
-    /// there.
+    /// there. The host of a shadow tree is looked into that tree.
     fn has(&self, selector: &Selector, anchor: NodeRef) -> bool {
         let below = |top: NodeRef| {
             top.descendants()
                 .any(|node| node.kind() == Kind::Element && self.matches_one(selector, node))
         };
+        let Some((_, leading)) = selector.parts.iter().rev().nth(1) else {
+            return false;
+        };
+        if matches!(leading, Combinator::Descendant | Combinator::Child) {
+            let tree = anchor.any_shadow().filter(|_| self.host == Some(anchor));
+            return below(tree.unwrap_or(anchor));
+        }
         let Some((_, leading)) = selector.parts.iter().rev().nth(1) else {
             return false;
         };
@@ -511,7 +624,8 @@ impl<'e> Matcher<'e> {
 }
 
 /// Reports whether a namespace is the wanted one.
-fn fits(rule: NamespaceRule, namespace: Namespace) -> bool {
+#[inline]
+pub(crate) fn fits(rule: NamespaceRule, namespace: Namespace) -> bool {
     match rule {
         NamespaceRule::Any | NamespaceRule::Every => true,
         NamespaceRule::Only(wanted) | NamespaceRule::Prefixed(_, wanted) => wanted == namespace,
@@ -636,34 +750,37 @@ fn compare(comparison: Comparison, value: &str, wanted: &str, ignore: bool) -> b
     }
 }
 
+/// Returns the node to ask for the language of one that does not say it: the
+/// parent, or the host of a shadow root.
+pub fn language_parent(node: NodeRef) -> Option<NodeRef> {
+    let host = || node.as_shadow().map(|shadow| shadow.host);
+    node.parent().or_else(host)
+}
+
+/// Returns the language a node itself says. The plain `lang` attribute counts
+/// only on HTML and SVG elements.
+pub fn own_language(node: NodeRef) -> Option<String> {
+    let element = node.as_element()?;
+    let is_plain = matches!(element.namespace, Namespace::Html | Namespace::Svg);
+    let value = element
+        .attribute_ns(Namespace::Xml, name::lang)
+        .or_else(|| element.attribute(name::lang).filter(|_| is_plain));
+    value.map(|value| value.to_string())
+}
+
 /// Returns the language of an element, empty if unknown.
 ///
-/// The search goes up the tree and from a shadow root to its host. The plain
-/// `lang` attribute counts only on HTML and SVG elements.
+/// The search goes up the tree and from a shadow root to its host.
 pub fn language(node: NodeRef) -> String {
-    let mut next = Some(node);
-    while let Some(node) = next {
-        next = node
-            .parent()
-            .or_else(|| node.as_shadow().map(|shadow| shadow.host));
-        let Some(element) = node.as_element() else {
-            continue;
-        };
-        let plain = matches!(element.namespace, Namespace::Html | Namespace::Svg);
-        let value = element
-            .attribute_ns(Namespace::Xml, name::lang)
-            .or_else(|| element.attribute(name::lang).filter(|_| plain));
-        if let Some(value) = value {
-            return value.to_string();
-        }
-    }
-    pragma_language(node)
+    let mut around = std::iter::successors(Some(node), |node| language_parent(*node));
+    let own = around.find_map(own_language);
+    own.unwrap_or_else(|| pragma_language(node))
 }
 
 /// Returns the default language a `meta` element with `http-equiv` of
 /// `content-language` declares in the document of a node, if it names exactly
 /// one language.
-fn pragma_language(node: NodeRef) -> String {
+pub fn pragma_language(node: NodeRef) -> String {
     let document = node.owner();
     let found = document.descendants().find(|node| {
         node.is_html(name::meta)
@@ -790,12 +907,13 @@ fn push_auto_text(node: NodeRef, out: &mut String) {
     }
 }
 
-/// Reports whether the first letter with a direction runs from right to left.
+/// Reports whether the first character with a strong direction, a letter or a
+/// direction mark, runs from right to left.
 fn starts_right_to_left(text: &str) -> bool {
     text.chars()
-        .find(|c| c.is_alphabetic())
+        .find(|c| c.is_alphabetic() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}'))
         .is_some_and(|c| {
-            matches!(u32::from(c), 0x590..=0x8ff | 0xfb1d..=0xfdff | 0xfe70..=0xfeff | 0x10800..=0x10fff | 0x1e800..=0x1efff)
+            matches!(u32::from(c), 0x200f | 0x590..=0x8ff | 0xfb1d..=0xfdff | 0xfe70..=0xfeff | 0x10800..=0x10fff | 0x1e800..=0x1efff)
         })
 }
 

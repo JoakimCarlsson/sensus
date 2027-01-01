@@ -77,6 +77,15 @@ pub fn map(style: &Style, size: (f64, f64), origin: (f64, f64), around: &Around)
         ))
 }
 
+/// Returns the `path()` of the shape of an element, which unlike a written one
+/// starts at the corner of the box of the containing block.
+fn as_path(function: &Function) -> Function {
+    Function {
+        name: Word::PATH,
+        items: function.items.clone(),
+    }
+}
+
 /// Returns the point of the containing block a box is at on its path, and the
 /// angle of the path there. An address that leads to no shape stands for the
 /// place of the box itself.
@@ -113,7 +122,10 @@ fn on_path(
                 false => rect,
             };
             let middle = position.map(|(x, y)| (x - corner.0, y - corner.1));
-            let (mut outline, _) = shape::basic(function, &rect, middle)?;
+            let (mut outline, _) = match function.name {
+                Word::URL => shape::basic(&as_path(function), &rect, middle)?,
+                _ => shape::basic(function, &rect, middle)?,
+            };
             let is_closed = matches!(outline.segments.last(), Some(Segment::Close));
             if matches!(function.name, Word::INSET | Word::RECT | Word::XYWH) {
                 start_after_corner(&mut outline);

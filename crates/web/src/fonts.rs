@@ -17,6 +17,7 @@ use font::{Data, Face, Slant, System, Traits, Wish};
 use gc::{Gc, Marker, Trace};
 use js::object::Obj;
 use js::value::{Result, Value};
+use layout::font_values::FontValues;
 use layout::fonts::{Overrides, PageFace, Source};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -1051,6 +1052,7 @@ impl Web {
         if rules.is_empty() && known.is_none_or(|known| set(&known).ruled.borrow().is_empty()) {
             return;
         }
+        scope.book.set_values(FontValues::read(&rules));
         let holder = self.font_set(scope);
         let fonts = set(&holder);
         let before = web_list(self, &fonts.ruled);
@@ -1137,6 +1139,23 @@ impl Web {
                 load(self, own);
             }
         });
+    }
+
+    /// Asks for the fonts that the text of a document needs before the document
+    /// is complete, which keeps it from being complete until they are there. A
+    /// document whose rules describe no fonts is not laid out for it.
+    pub fn seek_fonts(&self, document: NodeRef) {
+        let Some(global) = self.global_for(document) else {
+            return;
+        };
+        if self.is_unseen.get() {
+            return;
+        }
+        self.sync_fonts(global);
+        let holder = self.known_font_set(global);
+        if holder.is_some_and(|holder| has_unloaded(set(&holder))) {
+            let _ = self.view_of(document);
+        }
     }
 
     /// Looks whether all fonts of a document are there now that it is further.

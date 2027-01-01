@@ -269,6 +269,7 @@ fn is_dead(node: NodeRef) -> bool {
     around.any(|node| {
         let is_control = [name::button, name::input, name::select, name::textarea];
         is_control.iter().any(|local| node.is_html(*local)) && css::is_disabled(node)
+            || crate::form::is_face(node) && crate::form::is_face_disabled(node)
     })
 }
 

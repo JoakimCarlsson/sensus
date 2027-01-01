@@ -143,7 +143,8 @@ fn computed<'w>(web: &'w Web, node: NodeRef, target: Target) -> List<'w, Value> 
             }
         }
         Target::Known(property) if property.is_shorthand() => {
-            let text = web.shown_value(node, None, target);
+            let text = shared_by_sides(&style, property)
+                .unwrap_or_else(|| web.shown_value(node, None, target));
             if has_unsupported_computed(target, &text) {
                 let made = opaque_object(web, Some(target), &text, false);
                 all.push(made.into());
@@ -167,6 +168,22 @@ fn computed<'w>(web: &'w Web, node: NodeRef, target: Target) -> List<'w, Value> 
         }
     }
     all
+}
+
+/// Returns the computed value that all sides of a shorthand for edges have, if
+/// they have the same one. Unlike what is shown for them, its percentages are
+/// not worked out.
+fn shared_by_sides(style: &css::style::Style, property: Property) -> Option<String> {
+    let name = property.name();
+    if !(["margin", "padding", "inset"].iter()).any(|own| name.starts_with(own)) {
+        return None;
+    }
+    let mut sides = property
+        .longhands()
+        .iter()
+        .map(|side| style.get(side.physical(style.flow())).to_string());
+    let first = sides.next()?;
+    sides.all(|side| side == first).then_some(first)
 }
 
 /// Returns all values of a property of a map.

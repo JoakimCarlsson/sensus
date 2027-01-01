@@ -161,7 +161,7 @@ pub fn set(web: &Web, object: Obj, key: Key, value: Value) -> Result<bool> {
         return Ok(false);
     };
     if let (Some(index), Some(set)) = (key.as_index(), rules.set_item) {
-        set(web, object, index, value)?;
+        web.with_reactions(|| set(web, object, index, value))?;
         return Ok(true);
     }
     if let (Some(set), Some(name)) = (rules.set_named, name_of(key)) {
@@ -187,7 +187,7 @@ pub fn define(web: &Web, object: Obj, key: Key, wanted: Descriptor) -> Result<bo
         let (Some(set), Some(value)) = (rules.set_item, wanted.value) else {
             return Ok(false);
         };
-        set(web, object, index, value)?;
+        web.with_reactions(|| set(web, object, index, value))?;
         return Ok(true);
     }
     if let (Some(_), Some(name)) = (rules.named, name_of(key))

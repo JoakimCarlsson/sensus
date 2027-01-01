@@ -69,6 +69,8 @@ pub struct Start {
     prelude: String,
     /// What it starts with as a worklet for sound.
     audio: Option<worklet::Seed>,
+    /// What was behind the address of its script, if that is a `blob:` one.
+    blob: Option<crate::files::Blob>,
 }
 
 impl Start {
@@ -98,6 +100,7 @@ impl Start {
             embedding: Embedding::Open,
             prelude,
             audio: None,
+            blob: None,
         }
     }
 
@@ -127,6 +130,7 @@ impl Start {
             client: scope.visitor.get(),
             service: None,
             prelude: String::new(),
+            blob: None,
             audio: Some(seed),
         }
     }
@@ -273,11 +277,7 @@ fn construct(web: &Web, proto: Obj, args: &[Value], is_shared: bool) -> Result {
     let (name, is_module, credentials) = read_options(web, args[1]);
     let scope = web.scope();
     let origin = scope.origin.borrow().clone();
-    let is_own = ["data", "blob"].contains(&url.scheme()) || origin.text() == url.origin();
-    if !is_own && !(url.scheme() == "file" && origin.text() == "file://") {
-        let message = format!("Script at '{url}' cannot be accessed from another origin.");
-        return Err(web.fail_dom("SecurityError", &message));
-    }
+
     let number = web.next_port.get() + 1;
     web.next_port.set(number);
     let (near, far) = End::pair();
@@ -350,6 +350,7 @@ fn construct(web: &Web, proto: Obj, args: &[Value], is_shared: bool) -> Result {
     } else {
         Vec::new()
     };
+    let blob = web.blob_behind(&url);
     web.client.spawn(Start {
         url,
         name,
@@ -371,6 +372,7 @@ fn construct(web: &Web, proto: Obj, args: &[Value], is_shared: bool) -> Result {
         service: None,
         audio: None,
         prelude: String::new(),
+        blob,
     });
     Ok(object.into())
 }
@@ -402,6 +404,7 @@ pub fn spawn_service(web: &Web, version: Arc<Version>, shown: Shown) {
         service: Some((version, shown)),
         audio: None,
         prelude: String::new(),
+        blob: None,
     });
 }
 
@@ -543,6 +546,7 @@ impl Web {
         *scope.trusted.policies.borrow_mut() = start.policies;
         scope.is_secure.set(start.is_secure);
         scope.is_isolated.set(start.is_isolated);
+        web.hide_shared_memory(global, start.is_isolated);
         scope.embedding.set(Some(start.embedding));
         let document = web.new_document(dom::Mode::Html, start.url.clone(), "text/html");
         let info = crate::document::info(document).expect("just made");
@@ -590,16 +594,15 @@ impl Web {
             web.enter_visitor(global, seen, above.filter(|_| is_local));
         }
         let mut request = Request::get(start.url, destination);
+        request.blob = start.blob;
         start.origin.text().clone_into(&mut request.origin);
         request.referrer = Some(start.referrer);
         request.policy = start.policy;
-        if start.is_module {
-            request.mode = Mode::Cors;
-            request.credentials = start.credentials;
-        } else {
-            request.mode = Mode::SameOrigin;
-            request.credentials = Credentials::SameOrigin;
-        }
+        request.mode = Mode::SameOrigin;
+        request.credentials = match start.is_module {
+            true => start.credentials,
+            false => Credentials::SameOrigin,
+        };
         request.client = start.client;
         request.embedding = start.embedding;
         if is_service {
@@ -768,12 +771,11 @@ impl Web {
         if !own.is_shared {
             return own.parent.0.put(Note::Failed(own.parent.1));
         }
+        let mut all = lock(&self.shared.workers);
         self.mailbox.stop();
-        for one in lock(&self.shared.workers).iter() {
-            if Arc::ptr_eq(&one.mailbox, &self.mailbox) {
-                for (mailbox, number) in &one.clients {
-                    mailbox.put(Note::Failed(*number));
-                }
+        for one in all.extract_if(.., |one| Arc::ptr_eq(&one.mailbox, &self.mailbox)) {
+            for (mailbox, number) in one.clients {
+                mailbox.put(Note::Failed(number));
             }
         }
     }
@@ -839,6 +841,7 @@ impl Web {
         service::end(self);
         self.drop_services(self.realm().global);
         self.drop_sources(self.realm().global, false);
+        self.drop_blob_urls(&[self.realm().global]);
         let parent = &self.scope().worker().parent;
         parent.0.put(Note::Ended(parent.1));
         self.interrupt
@@ -917,7 +920,13 @@ fn import_scripts(web: &Web, _: Obj, args: &[Value]) -> Result {
             Ok(None) => {
                 let request = web.request(document, url.clone(), "script");
                 match web.fetch_now(request.made_by("other")) {
-                    Ok(response) if is_script(&response) => response,
+                    Ok(response)
+                        if is_script(&response)
+                            && (response.url.scheme() == "file"
+                                || response.mime().is_some_and(|mime| mime.is_script())) =>
+                    {
+                        response
+                    }
                     _ => return Err(fail()),
                 }
             }

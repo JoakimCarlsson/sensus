@@ -496,7 +496,9 @@ fn block_of(web: &Web, data: &StyleData) -> Option<Rc<LazyBlock>> {
 fn count(web: &Web, this: Obj) -> u32 {
     let own = style(&this);
     match own {
-        StyleData::Computed(node, _) if is_styled(web, *node) => Property::longs().count() as u32,
+        StyleData::Computed(node, pseudo) if is_styled(web, *node) => {
+            (computed_properties().len() + custom_names(web, *node, *pseudo).len()) as u32
+        }
         StyleData::Rule(object) if descriptors_of(&rule(object).rule).is_some() => {
             let rule = rule(object);
             descriptors_of(&rule.rule).map_or(0, |list| list.borrow().len() as u32)
@@ -509,9 +511,15 @@ fn count(web: &Web, this: Obj) -> u32 {
 fn item(web: &Web, this: Obj, index: usize) -> Option<String> {
     let own = style(&this);
     match own {
-        StyleData::Computed(node, _) if is_styled(web, *node) => Property::longs()
-            .nth(index)
-            .map(|property| property.name().to_owned()),
+        StyleData::Computed(node, pseudo) if is_styled(web, *node) => {
+            let known = computed_properties();
+            match index.checked_sub(known.len()) {
+                None => known.get(index).map(|property| property.name().to_owned()),
+                Some(at) => custom_names(web, *node, *pseudo)
+                    .get(at)
+                    .map(|name| name.as_str().to_owned()),
+            }
+        }
         StyleData::Rule(object) if descriptors_of(&rule(object).rule).is_some() => {
             let rule = rule(object);
             let list = descriptors_of(&rule.rule)?.borrow();
@@ -526,6 +534,27 @@ fn item(web: &Web, this: Obj, index: usize) -> Option<String> {
                 .map(|each| each.target.name().to_owned())
         }
     }
+}
+
+/// Returns the longhands a computed style lists: by name, those with a vendor
+/// prefix last.
+fn computed_properties() -> &'static [Property] {
+    static SORTED: OnceLock<Vec<Property>> = OnceLock::new();
+    SORTED.get_or_init(|| {
+        let mut all: Vec<Property> = Property::longs().collect();
+        all.sort_by_key(|property| (property.name().starts_with('-'), property.name()));
+        all
+    })
+}
+
+/// Returns the names of the custom properties that have a value on an element
+/// or one of its pseudo-elements.
+fn custom_names(web: &Web, node: NodeRef, pseudo: Option<PseudoKey>) -> Vec<dom::Atom> {
+    let style = match pseudo.and_then(|key| web.pseudo_style(node, key)) {
+        Some(style) => style,
+        None => web.style_of(node),
+    };
+    style.custom.names()
 }
 
 /// Reports whether an element has styles: it is in a document that is shown.
@@ -614,6 +643,7 @@ fn edit(web: &Web, own: &StyleData, change: impl FnOnce(&mut Block) -> bool) {
             if let Some(block) = own.rule.block()
                 && change(&mut block.get_mut())
             {
+                block.keep_allowed();
                 changed(web, *object);
             }
         }
@@ -1161,7 +1191,24 @@ impl Web {
     }
 
     /// Returns the value of a property that is no shorthand as it is used.
+    /// `zoom` makes boxes larger but is not seen in the lengths.
     pub(crate) fn used_value(
+        &self,
+        node: NodeRef,
+        pseudo: Option<PseudoKey>,
+        style: &css::style::Style,
+        property: Property,
+    ) -> css::Value {
+        let value = self.zoomed_value(node, pseudo, style, property);
+        match style.zoom {
+            1.0 => value,
+            zoom => unzoomed(&value, zoom),
+        }
+    }
+
+    /// Returns the used value of a property with its lengths as large as they
+    /// are drawn.
+    fn zoomed_value(
         &self,
         node: NodeRef,
         pseudo: Option<PseudoKey>,
@@ -1179,6 +1226,14 @@ impl Web {
             return value;
         }
         let value = style.get(property);
+        let is_drawn_alone = property == Property::OUTLINE_COLOR
+            && style.word(Property::OUTLINE_STYLE) == css::Word::AUTO;
+        if matches!(property, Property::CARET_COLOR | Property::OUTLINE_COLOR)
+            && value.is(css::Word::AUTO)
+            && !is_drawn_alone
+        {
+            return settle_value(style.get(Property::COLOR), style);
+        }
         if property == Property::ANIMATION_DURATION {
             let items = value.items().iter().map(|item| match item.word() {
                 Some(css::Word::AUTO) => css::Value::Size(0.0, css::Unit::S),
@@ -1209,6 +1264,22 @@ impl Web {
             return across.clone();
         }
         settle_value(value, style)
+    }
+}
+
+/// Returns a value with its lengths made smaller by a `zoom`.
+fn unzoomed(value: &css::Value, zoom: f64) -> css::Value {
+    let each = |items: &[css::Value]| items.iter().map(|item| unzoomed(item, zoom)).collect();
+    match value {
+        css::Value::Size(length, css::Unit::Px) => {
+            css::Value::px((length / zoom * 10000.0).round() / 10000.0)
+        }
+        css::Value::Calc(calc) => css::Value::Calc(Rc::new(calc.map(&|leaf| unzoomed(leaf, zoom)))),
+        css::Value::Function(function) => {
+            css::Value::function(function.name, each(&function.items))
+        }
+        css::Value::List(items) => css::Value::List(Rc::new(each(items))),
+        _ => value.clone(),
     }
 }
 
@@ -1256,7 +1327,7 @@ fn computed_style(web: &Web, args: &[Value]) -> Result {
     let made = if name.starts_with(':') {
         let is_one = |key: &PseudoKey| match key {
             PseudoKey::Highlight(name) => name.is_some(),
-            _ => !name.contains('*'),
+            _ => true,
         };
         match PseudoKey::find(&name).filter(is_one) {
             Some(key) => StyleData::Computed(node, Some(key)),
@@ -1914,7 +1985,7 @@ pub const CLASSES: &[Class] = &[
                 let RuleKind::Scope(_, end) = &own.rule.kind else {
                     return Ok(Value::NULL);
                 };
-                scope_text(web, end.as_ref().map(css::sheet::scope_end_text))
+                scope_text(web, end.as_ref().map(ToString::to_string))
             }),
         ],
     ),
@@ -2157,9 +2228,11 @@ pub const CLASSES: &[Class] = &[
                 web.kept(this, "types", || {
                     let value = descriptor(web, this, "types")?;
                     let text = web.string(value);
-                    let words = text.split_ascii_whitespace().filter(|word| *word != "none");
-                    let words: Vec<Value> = words.map(|word| web.text(word)).collect();
-                    Ok(web.new_array(&words))
+                    let words = css::descriptor::transition_types(&text).unwrap_or_default();
+                    let words: Vec<Value> = words.iter().map(|word| web.text(word)).collect();
+                    let list = web.new_array(&words);
+                    web.freeze(list);
+                    Ok(list)
                 })
             }),
         ],

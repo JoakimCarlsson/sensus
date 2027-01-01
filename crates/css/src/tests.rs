@@ -1,6 +1,9 @@
 //! Tests of selectors on small documents.
 
-use crate::{SelectorList, Specificity, query_all};
+use crate::block::Source;
+use crate::cascade::Styles;
+use crate::sheet::Sheet;
+use crate::{Plain, SelectorList, Specificity, query_all};
 use dom::{Atom, NodeRef};
 use gc::Heap;
 
@@ -161,4 +164,60 @@ fn nested_selectors_stand_below_their_parent() {
             assert_eq!(id, Atom::new(wanted), "{nested}");
         }
     });
+}
+
+/// Checks that a rule with each of some selectors styles the elements that
+/// selector finds, alone and together with the others.
+fn check_rules(markup: &str, selectors: &[&str]) {
+    let heap = Heap::new();
+    heap.pause(|| {
+        let document = html::parse(&heap, markup, html::Options::default());
+        let quirks = document.as_document().unwrap().quirks.get();
+        let rules = selectors.iter().enumerate();
+        let rules = rules.map(|(at, selector)| format!("{selector} {{ --own-{at}: yes }}"));
+        let source = Source {
+            text: rules.collect::<Vec<_>>().join("\n"),
+            base: String::new(),
+            is_quirky: quirks == dom::Quirks::Yes,
+        };
+        let styles = Styles::default();
+        styles.set_sheets(document, &[Sheet::parse(source)]);
+        for (at, selector) in selectors.iter().enumerate() {
+            let list = SelectorList::parse(selector).unwrap();
+            let wanted = query_all(document, &list);
+            let name = Atom::new(&format!("--own-{at}"));
+            for node in query_all(document, &SelectorList::parse("*").unwrap()) {
+                let parent = node.parent().filter(|parent| parent.as_element().is_some());
+                let around = parent.map(|parent| styles.style(parent, &Plain));
+                let value = styles.style(node, &Plain).custom.get(name);
+                let is_inherited = around.is_some_and(|around| around.custom.get(name).is_some());
+                let is_found = wanted.contains(&node);
+                assert_eq!(value.is_some(), is_found || is_inherited, "{selector}");
+            }
+        }
+    });
+}
+
+#[test]
+fn rules_style_what_their_selectors_find() {
+    let body = "<div class='a b'><p id=x class=a>1<p id=y class=a>2<p id=X class=A>3\
+        <p class=a>4<a href=q class=a>5</a><a class=a>6</a></div>\
+        <section><p class='a b c d e f' id=z>7<p lang=en>8</section>";
+    let selectors = [
+        "p#x",
+        ":is(#x, .b)",
+        ":is(#y)",
+        "section > p.f",
+        "div.a > p.a:not(#y)",
+        "p:where(.b, #X)",
+        ":link",
+        ":not(:link).a",
+        ":visited",
+        "a:not(:visited)",
+        ":root > body p:first-child",
+        "p[lang]",
+        "P.a",
+    ];
+    check_rules(&format!("<!DOCTYPE html>{body}"), &selectors);
+    check_rules(body, &selectors);
 }

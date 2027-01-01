@@ -8,10 +8,11 @@ use css::{Property, Word};
 use layout::fragment::{Shape, TextPart};
 use layout::inline::ItemKind;
 use layout::shaping::{Direction, Shaped, Spacing};
-use layout::tree::{BoxId, flag};
+use layout::tree::{BoxId, LayoutBox, flag};
 use layout::{Fragment, Used};
 use paint::{Area, Blend, Filter, Matrix, Outline, Paint, Point, Rect, Rule, Run, Segment};
 use paint::{Cap, Stroke};
+use std::borrow::Cow;
 use std::rc::Rc;
 
 /// Glyphs of one font with their places.
@@ -27,6 +28,24 @@ struct Letters {
     texts: Vec<Box<str>>,
     /// Whether they stand in a line that runs down.
     is_upright: bool,
+    /// How much narrower they are drawn, and the place that stays where it
+    /// is.
+    squeeze: (f32, f32),
+}
+
+impl Letters {
+    /// Returns what draws them with a map for upright or sideways letters.
+    fn map(&self, upright: &Matrix, sideways: &Matrix) -> Matrix {
+        if !self.is_upright {
+            return *sideways;
+        }
+        let (scale, middle) = self.squeeze;
+        upright.after(&Matrix {
+            xx: scale,
+            dx: middle * (1.0 - scale),
+            ..Matrix::IDENTITY
+        })
+    }
 }
 
 /// A text ready to be painted.
@@ -45,9 +64,6 @@ struct Ready {
     descent: f32,
     /// The map from the line to the corner of the text.
     line: Matrix,
-    /// The dots after text that is cut off, with their color, which are those
-    /// of the block that cuts it off.
-    dots: Option<(Box<Ready>, [u8; 4])>,
 }
 
 /// Lines that go with a text, from the element that asks for them.
@@ -72,6 +88,8 @@ struct Lines {
     ascent: f32,
     /// Where they start and end along the text, if not with it.
     span: Option<(f32, f32)>,
+    /// How much of the start and end of the text they leave out.
+    trim: (f32, f32),
     /// Whether base lines go through the middle of letters.
     is_central: bool,
     /// Whether the one under the text is on the other side.
@@ -90,6 +108,26 @@ struct Lit {
     lines_through: Vec<Lines>,
     /// The styles of highlights, those further down first.
     styles: Vec<Rc<Style>>,
+}
+
+/// Returns where the first text or box of a line starts and the last one
+/// ends, along the line.
+fn reach_of(around: &Fragment) -> (f32, f32) {
+    let axes = around.axes;
+    let (mut low, mut high) = (f32::MAX, f32::MIN);
+    for child in &around.children {
+        let (at, size) = (child.at, child.fragment.size);
+        let (from, length) = match (axes.is_vertical, axes.is_rising) {
+            (false, _) => (at.x, size.width),
+            (true, false) => (at.y, size.height),
+            (true, true) => (around.size.height - at.y - size.height, size.height),
+        };
+        if length > layout::Len::ZERO {
+            low = low.min(from.to_f32());
+            high = high.max((from + length).to_f32());
+        }
+    }
+    (low, high.max(low))
 }
 
 /// Reports whether a character gets a mark beside it: spaces, controls and
@@ -192,6 +230,7 @@ fn collect(
                 glyphs,
                 texts,
                 is_upright: piece.is_upright,
+                squeeze: (piece.squeeze, base.dx),
             });
         }
     }
@@ -297,7 +336,12 @@ fn crossings(outline: &Outline, at: Point, low: f32, high: f32) -> Option<(f32, 
     found
 }
 
-impl Painter<'_> {
+/// Reports whether lines of boxes around one do not go with the text in it.
+fn ends_lines(own: &LayoutBox) -> bool {
+    own.is(flag::FLOATS | flag::OUT) || own.is_inline_level() && !own.is_inline_box()
+}
+
+impl<'a> Painter<'a> {
     /// Gets the glyphs of a text ready, or those of the bytes in `within`.
     fn ready(
         &self,
@@ -350,14 +394,13 @@ impl Painter<'_> {
                 baseline
             },
             line,
-            dots: None,
         };
         let item = &part.paragraph.items[part.item as usize];
         let ItemKind::Text(run) = &item.kind else {
             return ready;
         };
         let (from, to) = (part.start - item.start, part.end - item.start);
-        let to = part.cut.map_or(to, |(cut, _)| cut - item.start);
+
         let text = &part.paragraph.text[item.start as usize..item.end as usize];
         let mut at = 0.0;
         let more = |cluster: u32| {
@@ -383,6 +426,11 @@ impl Painter<'_> {
             more,
             is_marked,
         );
+        if !ready.middles.is_empty() {
+            let set = self.book.set(style);
+            let half = layout::inline::spacing_of(style, &set).letter / 2.0;
+            ready.middles.iter_mut().for_each(|middle| *middle -= half);
+        }
         let is_last = within.is_none_or(|(_, end)| end == part.end);
         if part.has_hyphen && is_last {
             let set = self.book.set(style);
@@ -392,7 +440,11 @@ impl Painter<'_> {
                 _ if has('\u{2010}') => "\u{2010}".to_owned(),
                 _ => "-".to_owned(),
             };
-            let made = set.shape(&text, "", Direction::Right, Spacing::default());
+            let spaced = Spacing {
+                letter: layout::inline::spacing_of(style, &set).letter,
+                ..Spacing::default()
+            };
+            let made = set.shape(&text, "", Direction::Right, spaced);
             if item.level % 2 == 1 {
                 at = -made.width;
             }
@@ -413,39 +465,37 @@ impl Painter<'_> {
             let first = self.book.set(style).first();
             ready.line.dx -= (first.ascent - first.descent) / 2.0;
         }
-        let block = part.cut.and_then(|(_, block)| block).filter(|_| is_last);
-        if let Some(block) = block.map(|id| &self.view.tree[id].style)
-            && block.word(Property::VISIBILITY) == Word::VISIBLE
-        {
-            let made =
-                self.book
-                    .set(block)
-                    .shape("\u{2026}", "", Direction::Right, Spacing::default());
-            if item.level % 2 == 1 {
-                at = -made.width;
-            }
-            let mut dots = Ready {
-                letters: Vec::new(),
-                middles: Vec::new(),
-                dots: None,
-                ..ready
-            };
-            let line = ready.line;
-            collect(
-                &mut dots,
-                &made,
-                line,
-                &mut at,
-                self.is_noting().then_some("\u{2026}"),
-                |_| true,
-                |_| true,
-                |_| 0.0,
-                |_| false,
-            );
-            let color = block.rgba(Property::WEBKIT_TEXT_FILL_COLOR).0;
-            ready.dots = Some((Box::new(dots), color));
-        }
+
         ready
+    }
+
+    /// Reports whether lines may go with the text in a box, its own or those of
+    /// one around it. That is found out once for each box.
+    fn has_lines(&self, id: BoxId) -> bool {
+        let tree = &self.view.tree;
+        let mut lined = self.lined.borrow_mut();
+        let asks = |style: &Rc<Style>| !style.get(Property::TEXT_DECORATION_LINE).is(Word::NONE);
+        let mut passed = Vec::new();
+        let mut found = false;
+        let mut at = id;
+        while at != BoxId::VIEW {
+            if let Some(known) = lined[at.0 as usize] {
+                found = known;
+                break;
+            }
+            passed.push(at);
+            let own = &tree[at];
+            found = !own.is(flag::ANONYMOUS) && asks(&own.style)
+                || own.first_line.as_ref().is_some_and(asks);
+            if found || ends_lines(own) {
+                break;
+            }
+            at = own.parent;
+        }
+        for own in passed {
+            lined[own.0 as usize] = Some(found);
+        }
+        found
     }
 
     /// Returns the lines that go with the text of a spot, those of elements
@@ -454,7 +504,15 @@ impl Painter<'_> {
         let tree = &self.view.tree;
         let mut found = Vec::new();
         let mut holder = spot;
-        let mut at = tree[self.spot(spot).fragment.id].parent;
+        let own = self.spot(spot).fragment.id;
+        let mut at = if self.view.is_ellipsis(spot) {
+            own
+        } else {
+            tree[own].parent
+        };
+        if !self.has_lines(at) {
+            return found;
+        }
         while at != BoxId::VIEW {
             let own = &tree[at];
             let is_inline = own.is_inline_box();
@@ -482,6 +540,20 @@ impl Painter<'_> {
                         made.is_over |= is_eastern && !is_left;
                     }
                     self.fit_lines(&mut made, spot, holder, is_inline, style);
+                    if let Shape::Text(part) = &self.spot(spot).fragment.shape {
+                        let skipped = style.get(Property::TEXT_DECORATION_SKIP_SPACES).items();
+                        let has = |word: Word| {
+                            skipped
+                                .iter()
+                                .any(|item| item.is(word) || item.is(Word::ALL))
+                        };
+                        if has(Word::START) {
+                            made.trim.0 = part.spacers.0;
+                        }
+                        if has(Word::END) {
+                            made.trim.1 = part.spacers.1;
+                        }
+                    }
                     found.push(made);
                 }
             };
@@ -493,9 +565,7 @@ impl Painter<'_> {
             if !own.is(flag::ANONYMOUS) {
                 add(&own.style);
             }
-            let is_apart =
-                own.is(flag::FLOATS | flag::OUT) || own.is_inline_level() && !own.is_inline_box();
-            if is_apart {
+            if ends_lines(own) {
                 break;
             }
             at = own.parent;
@@ -576,6 +646,7 @@ impl Painter<'_> {
         };
         let (padding, border) = (&around.padding, &around.border);
         let edge = |side: usize| (padding[side] + border[side]).to_f32();
+        let is_cloned = style.word(Property::BOX_DECORATION_BREAK) == Word::CLONE;
         let (left, right) = if is_inline {
             let (whole, first, last) = match (axes.is_vertical, axes.is_rising) {
                 (false, _) => (around.size.width, 3, 1),
@@ -584,13 +655,17 @@ impl Painter<'_> {
             };
             (edge(first), whole.to_f32() - edge(last))
         } else {
-            self.reach_of_line(whole)
+            reach_of(around)
         };
-        let all = if is_inline {
-            let parts = self.view.spots_of(around.id);
-            parts.map(|part| self.inner_length(part)).sum()
-        } else {
-            right - left
+        let (all, starts, ends) = match (is_inline, is_cloned) {
+            (true, true) => (self.outer_length(whole), true, true),
+            (true, false) => {
+                let parts = self.view.spots_of(around.id);
+                let all = parts.map(|part| self.outer_length(part)).sum();
+                (all, starts, ends)
+            }
+            (false, true) => (right - left, true, true),
+            (false, false) => self.lines_around(whole),
         };
         let share = |at: usize| {
             let items = inset.items();
@@ -599,12 +674,16 @@ impl Painter<'_> {
             own.map_or(lines.width, |own| own as f32)
         };
         let (mut first, mut last) = (share(0), share(1));
-        if self.view.tree[around.id].style.flow().is_reversed {
+        let (mut starts, mut ends) = (starts, ends);
+        let is_backwards = self.view.tree[around.id].style.word(Property::DIRECTION) == Word::RTL;
+        if is_backwards {
             (first, last) = (last, first);
+            if !is_inline {
+                (starts, ends) = (ends, starts);
+            }
         }
-        let is_whole = !is_inline || style.word(Property::BOX_DECORATION_BREAK) == Word::CLONE;
-        let first = if starts || is_whole { first } else { 0.0 };
-        let last = if ends || is_whole { last } else { 0.0 };
+        let first = if starts { first } else { 0.0 };
+        let last = if ends { last } else { 0.0 };
         let from = if before <= left + 0.05 {
             left + first
         } else {
@@ -618,37 +697,34 @@ impl Painter<'_> {
         lines.span = Some((from - before, to - before));
     }
 
-    /// Returns how long the content of a part of an inline box is along its line.
-    fn inner_length(&self, part: u32) -> f32 {
+    /// Returns how long a part of an inline box is along its line, its padding
+    /// and borders with it.
+    fn outer_length(&self, part: u32) -> f32 {
         let own = &self.spot(part).fragment;
-        let (size, first, last) = if own.axes.is_vertical {
-            (own.size.height, 0, 2)
+        if own.axes.is_vertical {
+            own.size.height.to_f32()
         } else {
-            (own.size.width, 3, 1)
-        };
-        let edge = |side: usize| own.padding[side] + own.border[side];
-        (size - edge(first) - edge(last)).to_f32()
+            own.size.width.to_f32()
+        }
     }
 
-    /// Returns where the first text or box of a line starts and the last one
-    /// ends, along the line.
-    fn reach_of_line(&self, line: u32) -> (f32, f32) {
-        let around = &self.spot(line).fragment;
-        let axes = around.axes;
-        let (mut low, mut high) = (f32::MAX, f32::MIN);
-        for child in &around.children {
-            let (at, size) = (child.at, child.fragment.size);
-            let (from, length) = match (axes.is_vertical, axes.is_rising) {
-                (false, _) => (at.x, size.width),
-                (true, false) => (at.y, size.height),
-                (true, true) => (around.size.height - at.y - size.height, size.height),
-            };
-            if length > layout::Len::ZERO {
-                low = low.min(from.to_f32());
-                high = high.max((from + length).to_f32());
+    /// Returns how long the lines of the block of a line are together, and
+    /// whether that line is the first and the last of them.
+    fn lines_around(&self, line: u32) -> (f32, bool, bool) {
+        let block = &self.spot(self.spot(line).parent).fragment;
+        let this = &self.spot(line).fragment;
+        let mut all = 0.0;
+        let (mut first, mut last) = (None, None);
+        for child in &block.children {
+            if matches!(child.fragment.shape, Shape::Line(_)) {
+                let (low, high) = reach_of(&child.fragment);
+                all += high - low;
+                first = first.or(Some(&child.fragment));
+                last = Some(&child.fragment);
             }
         }
-        (low, high.max(low))
+        let is_this = |own: Option<&Rc<Fragment>>| own.is_some_and(|own| Rc::ptr_eq(own, this));
+        (all, is_this(first), is_this(last))
     }
 
     /// Reads the lines a style asks for.
@@ -692,6 +768,7 @@ impl Painter<'_> {
             down: 0.0,
             ascent: used.ascent.round(),
             span: None,
+            trim: (0.0, 0.0),
             is_central,
             is_over: is_central && is_at(Word::RIGHT),
         }
@@ -729,8 +806,8 @@ impl Painter<'_> {
                 glyphs: &own.glyphs,
                 text: &own.texts,
             };
-            let matrix = if own.is_upright { matrix } else { &line };
-            paint::draw_glyphs(&mut layer.surface, &run, matrix, paint, clip);
+            let matrix = own.map(matrix, &line);
+            paint::draw_glyphs(&mut layer.surface, &run, &matrix, paint, clip);
         }
     }
 
@@ -750,7 +827,7 @@ impl Painter<'_> {
                 glyphs: &own.glyphs,
                 text: &[],
             };
-            let matrix = if own.is_upright { matrix } else { &line };
+            let matrix = own.map(matrix, &line);
             let scale = matrix.xx.hypot(matrix.yx);
             for (glyph, point) in &own.glyphs {
                 let outline = paint::glyph_outline(&run, *glyph);
@@ -793,7 +870,14 @@ impl Painter<'_> {
             _ => -own.middle - width / 2.0,
         };
         let whole = (ready.from, ready.from + ready.width);
-        let (from, to) = own.span.unwrap_or(whole);
+        let (mut from, mut to) = own.span.unwrap_or(whole);
+        let (lead, trail) = own.trim;
+        if own.span.is_none() && (lead > 0.0 || trail > 0.0) {
+            (from, to) = (from + lead, to - trail);
+            if to <= from {
+                return;
+            }
+        }
         let rows: &[f32] = if own.look == Word::DOUBLE {
             match which {
                 1 => &[0.0, -2.0],
@@ -886,31 +970,35 @@ impl Painter<'_> {
             return;
         };
         let color = tint.unwrap_or_else(|| style.rgba(Property::TEXT_EMPHASIS_COLOR).0);
-        let set = self.book.set(style);
+        let mut small = (**style).clone();
+        let size = Value::Size(style.font_size() / 2.0, css::Unit::Px);
+        small.set(Property::FONT_SIZE, size);
+        let small = self.book.set(&Rc::new(small));
         let is_upright = layout::inline::is_central(style);
         let direction = if is_upright {
             Direction::DownUpright
         } else {
             Direction::Right
         };
-        let shaped = set.shape(&text, "", direction, Spacing::default());
+        let shaped = small.shape(&text, "", direction, Spacing::default());
         let position = style.get(Property::TEXT_EMPHASIS_POSITION).items();
-        let is_under = position.iter().any(|item| item.is(Word::UNDER))
-            || is_vertical && position.iter().any(|item| item.is(Word::LEFT));
-        let half = shaped.width / 4.0;
+        let is_under = layout::is_marked_under(position, is_vertical);
+        let half = shaped.width / 2.0;
         let mut letters = Vec::new();
-        let first = set.first();
+
+        let near = small.first();
         let down = if is_under {
-            ready.descent + (first.ascent / 2.0).round()
+            ready.descent + near.ascent.round()
         } else {
-            -ready.ascent - (first.descent / 2.0).round()
+            -ready.ascent - near.descent.round()
         };
-        let quarter = style.font_size() as f32 / 4.0;
+        let beside = (near.ascent + near.descent) / 2.0;
         let side = if is_under {
-            -ready.descent - quarter
+            -ready.descent - beside
         } else {
-            ready.ascent + quarter
+            ready.ascent + beside
         };
+        let first = self.book.set(style).first().clone();
         let column = ready.line.dx + (first.ascent - first.descent) / 2.0 + side;
         for piece in &shaped.pieces {
             let mut glyphs = Vec::new();
@@ -918,26 +1006,26 @@ impl Painter<'_> {
                 let mut at = middle - half;
                 for glyph in &piece.glyphs {
                     let place = if piece.is_upright {
-                        Point::new(column + glyph.x / 2.0, at - glyph.y / 2.0)
+                        Point::new(column + glyph.x, at - glyph.y)
                     } else {
-                        Point::new(at + glyph.x / 2.0, down - glyph.y / 2.0)
+                        Point::new(at + glyph.x, down - glyph.y)
                     };
                     glyphs.push((glyph.id, place));
-                    at += glyph.advance / 2.0;
+                    at += glyph.advance;
                 }
             }
             letters.push(Letters {
                 used: piece.used.clone(),
-                size: piece.size / 2.0,
+                size: piece.size,
                 glyphs,
                 texts: Vec::new(),
                 is_upright: piece.is_upright,
+                squeeze: (1.0, 0.0),
             });
         }
         let own = Ready {
             letters,
             middles: Vec::new(),
-            dots: None,
             ..*ready
         };
         self.letters(&own, matrix, &Paint::color(color));
@@ -951,9 +1039,6 @@ impl Painter<'_> {
             }
         }
         self.letters(ready, matrix, &Paint::color(color));
-        if let Some((dots, _)) = &ready.dots {
-            self.letters(dots, matrix, &Paint::color(color));
-        }
         for own in lines {
             self.text_line(ready, own, 2, matrix, Some(color));
         }
@@ -1076,12 +1161,29 @@ impl Painter<'_> {
         pieces.collect()
     }
 
+    /// Returns a text as it is shown, with the map from it to the pixels. It is
+    /// less than its spot has if its line is too long.
+    fn shown_text(&self, spot: u32) -> Option<(Cow<'a, Fragment>, Matrix)> {
+        let matrix = self.matrix(spot)?;
+        Some(match self.elision.changed.get(&spot) {
+            Some((fragment, by)) => {
+                let moved = Matrix {
+                    dx: by.x.to_f32(),
+                    dy: by.y.to_f32(),
+                    ..Matrix::IDENTITY
+                };
+                let fragment = Fragment::clone(fragment);
+                (Cow::Owned(fragment), matrix.after(&moved))
+            }
+            None => (Cow::Borrowed(&self.spot(spot).fragment), matrix),
+        })
+    }
+
     /// Paints a text.
     pub(crate) fn text(&mut self, spot: u32) {
-        let Some(matrix) = self.matrix(spot) else {
+        let Some((fragment, matrix)) = self.shown_text(spot) else {
             return;
         };
-        let fragment = &self.spot(spot).fragment;
         let Shape::Text(part) = &fragment.shape else {
             return;
         };
@@ -1095,8 +1197,8 @@ impl Painter<'_> {
         if value.is(Word::NONE) && area.shared(&self.clip_area()).is_empty() {
             return;
         }
-        let ready = self.ready(fragment, part, style, None);
-        let lit = self.lit(fragment, part, style);
+        let ready = self.ready(&fragment, part, style, None);
+        let lit = self.lit(&fragment, part, style);
         for own in &lit {
             for style in &own.styles {
                 let paint = Paint::color(style.rgba(Property::BACKGROUND_COLOR).0);
@@ -1148,10 +1250,9 @@ impl Painter<'_> {
         if has_edge && !is_edge_first {
             self.edges(&ready, &matrix, edge, &Paint::color(edge_color));
         }
-        if let Some((dots, color)) = &ready.dots {
-            self.letters(dots, &matrix, &Paint::color(*color));
+        if !self.view.is_ellipsis(spot) {
+            self.marks(&ready, style, fragment.axes.is_vertical, &matrix, None);
         }
-        self.marks(&ready, style, fragment.axes.is_vertical, &matrix, None);
         for own in &lines {
             self.text_line(&ready, own, 2, &matrix, None);
         }
@@ -1164,17 +1265,16 @@ impl Painter<'_> {
     /// Paints the glyphs of a spot in black, if it is a text that is seen.
     pub(crate) fn text_mask(&mut self, spot: u32) {
         let style = self.style(spot);
-        let fragment = &self.spot(spot).fragment;
+        if style.word(Property::VISIBILITY) != Word::VISIBLE || self.elision.hides(spot) {
+            return;
+        }
+        let Some((fragment, matrix)) = self.shown_text(spot) else {
+            return;
+        };
         let Shape::Text(part) = &fragment.shape else {
             return;
         };
-        if style.word(Property::VISIBILITY) != Word::VISIBLE {
-            return;
-        }
-        let Some(matrix) = self.matrix(spot) else {
-            return;
-        };
-        let ready = self.ready(fragment, part, style, None);
+        let ready = self.ready(&fragment, part, style, None);
         let lines = self.lines(spot, part.paragraph.is_first);
         self.whole_text(&ready, &lines, &matrix, [0, 0, 0, 255]);
         let black = Some([0, 0, 0, 255]);
@@ -1184,7 +1284,7 @@ impl Painter<'_> {
 
 /// Returns the parts of a line that do not touch letters.
 fn gaps(ready: &Ready, rect: &Rect, width: f32) -> Vec<(f32, f32)> {
-    let (low, high) = (rect.y - width / 2.0, rect.bottom() + width / 2.0);
+    let (low, high) = (rect.y, rect.bottom());
     let mut holes: Vec<(f32, f32)> = Vec::new();
     for own in ready.letters.iter().filter(|own| !own.is_upright) {
         if own.used.font.face.has_colors() {

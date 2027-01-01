@@ -66,12 +66,13 @@ fn button_kind(node: NodeRef) -> &'static str {
     }
 }
 
-/// Reads a length such as `width` of an image.
-fn length(web: &Web, this: Obj, local: Atom) -> Result {
-    let value = attribute(web.node(this), local);
-    let number = value.and_then(|value| parse_integer(&value));
-    let number = number.filter(|number| (0..=i64::from(i32::MAX)).contains(number));
-    Ok((number.unwrap_or(0) as u32).into())
+/// Returns `width` or `height` of a field: the size of a button with a
+/// picture, and 0 for every other field.
+fn input_side(web: &Web, this: Obj, local: Atom, position: usize) -> Result {
+    if crate::form::control_type(web.node(this)) == "image" {
+        return crate::picture::button_side(web, this, local, position);
+    }
+    Ok(Value::int(0))
 }
 
 /// Shows how fields are filled in, the way it is written in one style.
@@ -203,8 +204,12 @@ pub const CLASSES: &[Class] = &[
     (
         "HTMLInputElement",
         &[
-            call("width", |web, this, _| length(web, this, name::width)),
-            call("height", |web, this, _| length(web, this, name::height)),
+            call("width", |web, this, _| {
+                input_side(web, this, name::width, 2)
+            }),
+            call("height", |web, this, _| {
+                input_side(web, this, name::height, 3)
+            }),
         ],
     ),
     (

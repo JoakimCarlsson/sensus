@@ -76,6 +76,9 @@ fn read(web: &Web, args: &[Value]) -> (String, Entry) {
     let is_file = crate::object::is_a(object, Interface::named("File"));
     let file = match given {
         None if is_file => object,
+        Some(given) if is_file => {
+            web.new_file_of(blob.blob.clone(), &given.to_string(), blob.modified)
+        }
         Some(given) => web.new_file(blob.blob.clone(), &given.to_string()),
         None => web.new_file(blob.blob.clone(), "blob"),
     };
@@ -130,7 +133,7 @@ impl Web {
         let is_button = (is_input || node.is_html(name::button))
             && ["submit", "image", "reset", "button"].contains(&kind.as_str());
         let is_box = is_input && ["checkbox", "radio"].contains(&kind.as_str());
-        let is_left_out = css::is_disabled(node)
+        let is_left_out = crate::form::is_disabled(node)
             || node.ancestors().any(|node| node.is_html(name::datalist))
             || is_button && Some(node) != button
             || is_box && !is_checked(node)
@@ -320,10 +323,14 @@ impl Web {
         let mut rest = &bytes[find(bytes, mark)?..];
         loop {
             rest = rest.strip_prefix(mark)?;
-            if rest.starts_with(b"--") {
-                return Some(entries);
+            if let Some(after) = rest.strip_prefix(b"--") {
+                let is_closed = after
+                    .first()
+                    .is_none_or(|byte| matches!(byte, b'\r' | b' ' | b'\t'));
+                return is_closed.then_some(entries);
             }
-            rest = rest.strip_prefix(b"\r\n")?;
+            let padding = rest.iter().take_while(|byte| matches!(byte, b' ' | b'\t'));
+            rest = rest[padding.count()..].strip_prefix(b"\r\n")?;
             let (mut name, mut file, mut kind) = (None, None, None);
             loop {
                 let end = find(rest, b"\r\n")?;

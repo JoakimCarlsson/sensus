@@ -226,6 +226,16 @@ fn name_length(text: &str) -> usize {
     text.find('(').map_or(text.len(), |at| at + 1)
 }
 
+/// Returns an argument without the curly brackets around the whole of it.
+fn unbraced(argument: &str) -> &str {
+    let argument = argument.trim();
+    argument
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+        .unwrap_or(argument)
+        .trim()
+}
+
 /// Writes what a function stands for.
 fn replace(
     name: &str,
@@ -303,12 +313,40 @@ fn replace(
         };
     }
     let (first, fallback) = split_first(inside, &Token::Comma);
+    let first = if name.eq_ignore_ascii_case("var") {
+        unbraced(first)
+    } else {
+        first
+    };
+    let mut named = String::new();
+    let is_made = name.eq_ignore_ascii_case("var")
+        && split(first)
+            .into_iter()
+            .any(|piece| matches!(&piece.token, Token::Function(inner) if is_replaced(inner)));
+    let first = if is_made {
+        match write(first, values, &mut named, depth + 1) {
+            Some(()) => named.as_str(),
+            None => "",
+        }
+    } else {
+        first
+    };
     let mut words = split(first)
         .into_iter()
         .filter(|piece| piece.token != Token::Whitespace);
-    let Some(Token::Ident(own)) = words.next().map(|piece| piece.token) else {
-        return None;
+    let own = match words.next().map(|piece| piece.token) {
+        Some(Token::Ident(own)) if !is_made || own.starts_with("--") && words.next().is_none() => {
+            own
+        }
+        _ if name.eq_ignore_ascii_case("var") => {
+            return write(unbraced(fallback?), values, out, depth + 1);
+        }
+        _ => return None,
     };
+    let mut words = split(first)
+        .into_iter()
+        .filter(|piece| piece.token != Token::Whitespace)
+        .skip(1);
     let found;
     if name.eq_ignore_ascii_case("var") {
         found = values
@@ -345,7 +383,7 @@ fn replace(
             out.push_str(&value);
             (out.len() < MOST_LENGTH).then_some(())
         }
-        (None, Some(fallback)) => write(fallback.trim(), values, out, depth + 1),
+        (None, Some(fallback)) => write(unbraced(fallback), values, out, depth + 1),
         (None, None) => None,
     }
 }

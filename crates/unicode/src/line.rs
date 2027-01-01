@@ -59,6 +59,11 @@ struct Item {
 
 /// Settles classes that depend on what the page asks for.
 fn settle(c: char, rules: LineRules) -> LineClass {
+    if c.is_ascii() {
+        let class = line_class(c);
+        let is_parted = rules.word_break == WordBreak::BreakAll && matches!(class, AL | HL | NU);
+        return if is_parted { ID } else { class };
+    }
     let class = match line_class(c) {
         AI | SG | XX => AL,
         SA if category(c).is_mark() => CM,
@@ -134,7 +139,23 @@ fn items(text: &str, rules: LineRules) -> Vec<Item> {
             is_joined: class == ZWJ,
         });
     }
+    if rules.is_cjk {
+        part_quotes(&mut items);
+    }
     items
+}
+
+/// Makes quotation marks that open after an East Asian character open as
+/// brackets do, as is usual for text in Chinese and Japanese, so that a line
+/// can end before them.
+fn part_quotes(items: &mut [Item]) {
+    for at in 1..items.len() {
+        let item = items[at];
+        let opens = item.class == QU && category(item.c) == Category::InitialPunctuation;
+        if opens && is_east_asian(items[at - 1].c) {
+            items[at].class = OP;
+        }
+    }
 }
 
 /// Reports whether a character is a quotation mark that opens or closes.
@@ -318,6 +339,7 @@ pub fn line_breaks(text: &str, rules: LineRules, mut found: impl FnMut(usize, bo
         return;
     }
     let items = items(text, rules);
+    let is_word = |class: LineClass| matches!(class, AL | HL | NU);
     for at in 1..items.len() {
         let (one, next) = (items[at - 1], items[at]);
         let must = match one.class {
@@ -329,7 +351,8 @@ pub fn line_breaks(text: &str, rules: LineRules, mut found: impl FnMut(usize, bo
             found(one.end as usize, true);
             continue;
         }
-        if one.class == CR || !can_break(&items, at) {
+        let is_solid = next.class == SP || is_word(one.class) && is_word(next.class);
+        if is_solid || one.class == CR || !can_break(&items, at) {
             continue;
         }
         let is_letter = |item: Item| {

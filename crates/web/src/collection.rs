@@ -31,6 +31,8 @@ pub enum Filter {
     Goes(fn(NodeRef, &str) -> bool, Atom),
     /// The nodes a function returns for the root.
     Listed(fn(NodeRef) -> Vec<NodeRef>),
+    /// The nodes a function returns for the root that go by a name.
+    ListedNamed(fn(NodeRef) -> Vec<NodeRef>, Atom),
     /// Always the same nodes.
     Fixed,
 }
@@ -71,6 +73,10 @@ impl ListData {
                 nodes.extend(root.children().filter(|node| node.kind() == Kind::Element));
             }
             Filter::Listed(list) => *nodes = list(root),
+            Filter::ListedNamed(list, wanted) => {
+                *nodes = list(root);
+                nodes.retain(|node| has_name(*node, wanted.as_str()));
+            }
             filter => nodes.extend(root.descendants().filter(|node| fits(filter, root, *node))),
         }
     }

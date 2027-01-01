@@ -1,6 +1,7 @@
 //! The fonts a style asks for, among those of the page and the system.
 
 use crate::features::{self, Caps};
+use crate::font_values::{Colors, FontValues, family_name, palette_of};
 use css::Property;
 use css::Word;
 use css::style::{FontSizes, Style};
@@ -17,6 +18,17 @@ const LEAN: f32 = 0.25;
 const BOLD: f32 = 1.0 / 24.0;
 /// How large small capitals are that are made from large ones.
 pub const SMALL: f32 = 0.7;
+
+/// The names of generic families, which in quotes name a font of that name.
+const GENERIC: [&str; 7] = [
+    "serif",
+    "sans-serif",
+    "system-ui",
+    "cursive",
+    "fantasy",
+    "math",
+    "monospace",
+];
 
 /// What a font of the page is made of.
 #[derive(Clone, Debug, Default)]
@@ -120,15 +132,23 @@ impl Used {
     }
 }
 
+/// How many styles with different fonts are compared with a new one.
+const MOST_RECENT: usize = 16;
+
 /// The fonts of a page.
 #[derive(Default)]
 pub struct Book {
     /// Those it brought itself.
     faces: RefCell<Vec<Rc<PageFace>>>,
-    /// Sets by the address of the values they were made for, which are kept.
-    near: RefCell<FastMap<usize, (Rc<Style>, Rc<FontSet>)>>,
+    /// The names it gave to palettes and values of features.
+    values: RefCell<Rc<FontValues>>,
+    /// Sets by the address of the values they were made for, which are kept,
+    /// and the way of writing.
+    near: RefCell<FastMap<(usize, u64), (Rc<Style>, Rc<FontSet>)>>,
     /// Sets by the text of all values that matter.
     sets: RefCell<FastMap<String, Rc<FontSet>>>,
+    /// The last styles whose values were looked at, with their sets.
+    recent: RefCell<Vec<(Rc<Style>, Rc<FontSet>)>>,
     /// Whether some font of the page is wanted that is not there.
     has_wishes: Rc<Cell<bool>>,
     /// Texts that were turned into glyphs.
@@ -166,20 +186,37 @@ pub struct FontSet {
     adjust: Option<(Word, Option<f32>)>,
     /// Whether letters may start between pixels.
     pub is_exact: bool,
+    /// Whether lines go down the page with letters upright, so that letters
+    /// take up their height along them.
+    is_upright: bool,
     /// Whether pictures are preferred, or text, or neither.
     pub emoji: Option<bool>,
     /// The fonts by their face.
     used: RefCell<FastMap<usize, Rc<Used>>>,
     /// The fonts of characters.
     found: RefCell<FastMap<(char, bool), Rc<Used>>>,
+    /// Whether the characters of ASCII are certain to be of the first font.
+    plain: [Cell<bool>; 128],
+    /// How much closer pairs of letters of different texts are.
+    pub(crate) kerns: RefCell<FastMap<(char, char), f32>>,
+    /// How wide letters are on their own.
+    pub(crate) letters: RefCell<FastMap<char, f32>>,
+    /// The sizes units stand for, once the first font is certain.
+    sizes: Cell<Option<FontSizes>>,
     /// The first font, which gives lines their height.
     first: RefCell<Option<Rc<Used>>>,
     /// Where to note that a font of the page is wanted.
     has_wishes: Rc<Cell<bool>>,
+    /// The colours asked of fonts with colours of their own.
+    colors: Colors,
+    /// The names the page gave to values of features.
+    values: Rc<FontValues>,
+    /// What `font-variant-alternates` says.
+    alternates: Value,
 }
 
 /// The properties fonts depend on.
-const PROPERTIES: [Property; 23] = [
+const PROPERTIES: [Property; 24] = [
     Property::FONT_FAMILY,
     Property::FONT_FEATURE_SETTINGS,
     Property::FONT_KERNING,
@@ -202,6 +239,7 @@ const PROPERTIES: [Property; 23] = [
     Property::FONT_WEIGHT,
     Property::FONT_WIDTH,
     Property::TEXT_RENDERING,
+    Property::TEXT_ORIENTATION,
     Property::WRITING_MODE,
 ];
 
@@ -217,9 +255,18 @@ impl Book {
         self.faces.borrow().clone()
     }
 
+    /// Replaces the names the page gave to palettes and values of features.
+    pub fn set_values(&self, values: FontValues) {
+        if **self.values.borrow() != values {
+            *self.values.borrow_mut() = Rc::new(values);
+            self.forget();
+        }
+    }
+
     /// Forgets what was chosen, because a font came or left.
     pub fn forget(&self) {
         self.near.borrow_mut().clear();
+        self.recent.borrow_mut().clear();
         self.sets.borrow_mut().clear();
         self.runs.clear();
     }
@@ -231,10 +278,39 @@ impl Book {
 
     /// Returns the fonts of a style.
     pub fn set(&self, style: &Rc<Style>) -> Rc<FontSet> {
-        let near = style.address(Property::FONT_FAMILY);
+        let way = match style.word(Property::WRITING_MODE) {
+            Word::HORIZONTAL_TB => 0,
+            way => u64::from(way.0) << 32 | u64::from(style.word(Property::TEXT_ORIENTATION).0),
+        };
+        let near = (style.address(Property::FONT_FAMILY), way);
         if let Some((_, set)) = self.near.borrow().get(&near) {
             return set.clone();
         }
+        let known = self.recall(style);
+        let set = known.unwrap_or_else(|| self.look_up(style));
+        let mut nearest = self.near.borrow_mut();
+        if nearest.len() > 512 {
+            nearest.clear();
+        }
+        nearest.insert(near, (style.clone(), set.clone()));
+        set
+    }
+
+    /// Returns the fonts of another style with the same values, if it is one
+    /// of the last ones.
+    fn recall(&self, style: &Style) -> Option<Rc<FontSet>> {
+        let recent = self.recent.borrow();
+        let quick = [Property::FONT_SIZE, Property::FONT_WEIGHT];
+        let is_alike = |other: &Style| {
+            let mut properties = quick.iter().chain(&PROPERTIES);
+            properties.all(|property| style.get(*property) == other.get(*property))
+        };
+        let found = recent.iter().rev().find(|(other, _)| is_alike(other));
+        found.map(|(_, set)| set.clone())
+    }
+
+    /// Returns the fonts of a style, found by the text of its values.
+    fn look_up(&self, style: &Rc<Style>) -> Rc<FontSet> {
         let mut key = String::new();
         for property in PROPERTIES {
             style.get(property).write(&mut key);
@@ -246,11 +322,11 @@ impl Book {
             self.sets.borrow_mut().insert(key, set.clone());
             set
         });
-        let mut nearest = self.near.borrow_mut();
-        if nearest.len() > 512 {
-            nearest.clear();
+        let mut recent = self.recent.borrow_mut();
+        if recent.len() >= MOST_RECENT {
+            recent.remove(0);
         }
-        nearest.insert(near, (style.clone(), set.clone()));
+        recent.push((style.clone(), set.clone()));
         set
     }
 
@@ -282,15 +358,14 @@ impl Book {
         let system = System::get();
         let mut families = Vec::new();
         for item in style.get(Property::FONT_FAMILY).items() {
-            let name = match item {
-                Value::Word(word) => word.name().to_owned(),
-                Value::Name(name) | Value::Phrase(name) => name.as_str().to_lowercase(),
-                Value::Text(name) => name.to_lowercase(),
-                _ => continue,
+            let Some(name) = family_name(item) else {
+                continue;
             };
             let own = self.page_family(&name);
             if !own.is_empty() && item.word().is_none() {
                 families.push(Family::Page(best_faces(own, &wish)));
+            } else if matches!(item, Value::Text(_)) && GENERIC.contains(&name.as_str()) {
+                continue;
             } else if let Some(number) = system.choose(&name, &wish) {
                 families.push(Family::System(number));
             }
@@ -321,13 +396,25 @@ impl Book {
             ),
             adjust,
             is_exact: style.word(Property::TEXT_RENDERING) == Word::GEOMETRICPRECISION,
+            is_upright: style.word(Property::TEXT_ORIENTATION) == Word::UPRIGHT
+                && style
+                    .word(Property::WRITING_MODE)
+                    .name()
+                    .starts_with("vertical"),
             emoji: match style.word(Property::FONT_VARIANT_EMOJI) {
                 Word::EMOJI => Some(true),
                 Word::TEXT => Some(false),
                 _ => None,
             },
+            colors: self.values.borrow().colors(style),
+            values: self.values.borrow().clone(),
+            alternates: style.get(Property::FONT_VARIANT_ALTERNATES).clone(),
             used: RefCell::default(),
             found: RefCell::default(),
+            plain: std::array::from_fn(|_| Cell::new(false)),
+            kerns: RefCell::default(),
+            letters: RefCell::default(),
+            sizes: Cell::default(),
             first: RefCell::default(),
             has_wishes: self.has_wishes.clone(),
         }
@@ -384,11 +471,28 @@ impl FontSet {
 
     /// Returns the sizes units such as `ex` stand for.
     pub fn sizes(&self) -> FontSizes {
+        if let Some(known) = self.sizes.get() {
+            return known;
+        }
+        let sizes = self.measure();
+        if self.first.borrow().is_some() {
+            self.sizes.set(Some(sizes));
+        }
+        sizes
+    }
+
+    /// Works out the sizes units such as `ex` stand for.
+    fn measure(&self) -> FontSizes {
         let first = self.first();
         let scale = first.scale();
         let width = |used: &Used, c: char| {
             let glyph = used.font.glyph(c);
-            let width = f64::from(used.font.width(glyph) * used.scale());
+            let advance = if self.is_upright {
+                used.font.face.height(glyph, &used.font.places)
+            } else {
+                used.font.width(glyph)
+            };
+            let width = f64::from(advance * used.scale());
             (glyph != 0).then(|| if self.is_exact { width } else { width.round() })
         };
         let size = f64::from(self.size);
@@ -405,15 +509,34 @@ impl FontSet {
     /// Returns the font for a character. `is_picture` asks for one with
     /// colours.
     pub fn find(&self, c: char, language: &str, is_picture: bool) -> Rc<Used> {
-        if let Some(used) = self.found.borrow().get(&(c, is_picture)) {
-            return used.clone();
+        let known = self.found.borrow().get(&(c, is_picture)).cloned();
+        let is_known = known.is_some();
+        let (used, is_final) = match known {
+            Some(used) => (used, true),
+            None => self.look_for(c, language, is_picture),
+        };
+        if is_final
+            && !is_picture
+            && let Some(is_plain) = self.plain.get(c as usize)
+        {
+            let first = self.first.borrow();
+            is_plain.set(first.as_ref().is_some_and(|first| Rc::ptr_eq(first, &used)));
         }
-        let (used, is_final) = self.look_for(c, language, is_picture);
-        if is_final {
+        if is_final && !is_known {
             let mut found = self.found.borrow_mut();
             found.insert((c, is_picture), used.clone());
         }
         used
+    }
+
+    /// Returns the first font if a text has only characters of ASCII that are
+    /// certain to be of it.
+    pub(crate) fn only_first(&self, text: &str) -> Option<Rc<Used>> {
+        let is_plain = |byte: u8| self.plain.get(usize::from(byte)).is_some_and(Cell::get);
+        if !text.bytes().all(is_plain) {
+            return None;
+        }
+        self.first.borrow().clone()
     }
 
     /// Returns the font whose glyph for a missing character shows control
@@ -565,13 +688,22 @@ impl FontSet {
             } else {
                 0.0
             },
-            font: Font::new(face.clone(), places),
+            font: {
+                let mut font = Font::new(face.clone(), places);
+                let family = own.map_or("", |own| &own.family);
+                font.palette = palette_of(&self.colors, face, family);
+                font
+            },
             size,
             ascent: part(overrides.ascent, metrics.ascent).round(),
             descent: part(overrides.descent, metrics.descent).round(),
             line_gap: part(overrides.line_gap, metrics.line_gap).round(),
             metrics,
-            features: own.map_or_else(Vec::new, |own| own.features.clone()),
+            features: own.map_or_else(Vec::new, |own| {
+                let mut features = own.features.clone();
+                features.extend(self.values.features(&self.alternates, &own.family));
+                features
+            }),
         }
     }
 }

@@ -328,10 +328,13 @@ fn find_origin(web: &Web, value: Value) -> Option<Origin> {
         return Some(scope.origin.borrow().clone());
     }
     if let Some(node) = web.as_node(value) {
-        let href = node
-            .as_element()
-            .filter(|_| node.is_html(dom::name::a) || node.is_html(dom::name::area))?;
-        let href = href.attribute(dom::name::href)?.to_string();
+        let is_math = node.as_element().is_some_and(|element| {
+            element.namespace == dom::Namespace::MathMl && element.local == dom::name::a
+        });
+        let href = match is_math {
+            true => crate::form::attribute(node, dom::name::href),
+            false => crate::activation::address_of(node),
+        }?;
         let url = web.resolve_url(node.owner(), &href)?;
         return Some(Origin::of(&url).unwrap_or_default());
     }
@@ -380,12 +383,11 @@ pub const CLASSES: &[Class] = &[(
     ],
 )];
 
-/// Returns the domain of a document.
+/// Returns the domain of a document. One that no window shows has that of the
+/// programs asking.
 pub fn domain_of(web: &Web, document: NodeRef) -> String {
-    let scope = web
-        .global_for(document)
-        .and_then(|global| web.scope_of(global));
-    let Some(scope) = scope else {
+    let global = web.global_for(document);
+    let Some(scope) = web.scope_of(global.unwrap_or(web.realm().global)) else {
         return String::new();
     };
     let origin = scope.origin.borrow();

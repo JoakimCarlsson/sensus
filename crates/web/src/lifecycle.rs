@@ -11,6 +11,25 @@ use js::value::Value;
 /// A function that does nothing, for members without effect here.
 pub const NOTHING: Func = |_, _, _| Ok(Value::UNDEFINED);
 
+/// Returns which state a value of `crossorigin` puts an element in.
+fn shared_state(value: Option<&str>) -> u8 {
+    match value {
+        None => 0,
+        Some(mode) if mode.eq_ignore_ascii_case("use-credentials") => 2,
+        Some(_) => 1,
+    }
+}
+
+/// Returns the policy a value of `referrerpolicy` states, which is none for a
+/// value that names none.
+fn stated_policy(value: Option<&str>) -> String {
+    let policy = value.unwrap_or_default().to_ascii_lowercase();
+    match crate::fetching::is_policy(&policy) {
+        true => policy,
+        false => String::new(),
+    }
+}
+
 impl Web {
     /// Follows an element that came into a document.
     pub fn element_connected(&self, node: NodeRef) {
@@ -59,6 +78,7 @@ impl Web {
                     }
                 });
             }
+            self.load_filter_picture(node);
             let is_new = info(node).is_none_or(|info| info.picture.borrow().is_none());
             if is_new && crate::picture::is_picture(node) {
                 self.update_picture(node);
@@ -208,6 +228,9 @@ impl Web {
         if node.is_html(name::select) && matches!(local, name::multiple | name::size) {
             crate::select::follow_kind(self, node);
         }
+        if local == name::muted && crate::media::is_media(node) {
+            self.follow_muted(node);
+        }
         if node.is_html(name::input) && local == name::type_ {
             crate::control::follow_type(self, node, old);
         }
@@ -247,6 +270,9 @@ impl Web {
                 crate::select::follow_selected(self, node);
             }
             name::rel | name::href | name::disabled if node.is_html(name::link) => {
+                if local == name::disabled && old.is_some() && new.is_none() {
+                    self.info(node).is_chosen.set(true);
+                }
                 self.update_sheet(node);
             }
             _ if local.as_str() == "blocking" => self.follow_blocking(node),
@@ -286,6 +312,7 @@ impl Web {
             name::href | name::crossorigin if crate::picture::is_svg_image(node) => {
                 self.update_picture(node);
             }
+            name::href if crate::picture::is_filter_image(node) => self.load_filter_picture(node),
             name::src | name::type_
                 if crate::picture::is_picture(node) && !node.is_html(name::img) =>
             {
@@ -303,7 +330,12 @@ impl Web {
             | name::type_
                 if node.is_html(name::img) || node.is_html(name::source) =>
             {
-                let has_changed = old != new || local == name::src;
+                let has_changed = match local {
+                    name::src | name::srcset | name::sizes => true,
+                    name::crossorigin => shared_state(old) != shared_state(new),
+                    name::referrerpolicy => stated_policy(old) != stated_policy(new),
+                    _ => old != new,
+                };
                 if has_changed {
                     self.picture_moved(node, node.parent());
                 }

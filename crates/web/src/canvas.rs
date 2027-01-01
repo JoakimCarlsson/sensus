@@ -28,6 +28,9 @@ pub struct Canvas {
     size: Cell<(u32, u32)>,
     /// The pixels, or nothing while they are all transparent.
     surface: RefCell<Option<Arc<Surface>>>,
+    /// The pixels the page shows while layers are open: what was there before
+    /// the outermost one was begun.
+    covered: RefCell<Option<Arc<Surface>>>,
     /// Whether programs may look at them.
     pub is_clean: Cell<bool>,
     /// What draws on it.
@@ -58,6 +61,7 @@ impl Canvas {
         Canvas {
             size: Cell::new((width, height)),
             surface: RefCell::default(),
+            covered: RefCell::default(),
             is_clean: Cell::new(true),
             context: Cell::new(None),
             is_opaque: Cell::new(false),
@@ -141,9 +145,14 @@ impl Canvas {
         }
         let result = change(Arc::make_mut(surface));
         if let Some(shared) = &mut shared {
-            **shared = Some(surface.clone());
+            **shared = Some(self.covered.borrow().as_ref().unwrap_or(surface).clone());
         }
         result
+    }
+
+    /// Keeps what the page shows while layers are drawn, or ends that.
+    pub fn cover(&self, shown: Option<Arc<Surface>>) {
+        *self.covered.borrow_mut() = shown;
     }
 
     /// Returns what draws on it, if that is WebGL.
@@ -163,6 +172,9 @@ impl Canvas {
 
     /// Returns the pixels as the page shows them.
     pub fn shown(&self) -> Arc<Surface> {
+        if let Some(covered) = &*self.covered.borrow() {
+            return covered.clone();
+        }
         match self.drawing() {
             Some(drawing) if !self.is_hollow() => drawing.shown(),
             _ => self.snapshot(),
@@ -203,6 +215,7 @@ impl Canvas {
     pub fn reset(&self, width: u32, height: u32) {
         self.size.set((width, height));
         self.surface.borrow_mut().take();
+        self.covered.borrow_mut().take();
         self.is_clean.set(true);
         if let Some(drawing) = self.drawing() {
             drawing.resize(width, height);

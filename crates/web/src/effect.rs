@@ -452,6 +452,31 @@ pub struct Values<'a> {
     pub current: css::color::Exact,
     /// Returns the syntax of a registered property.
     pub syntax: &'a dyn Fn(dom::Atom) -> Option<String>,
+    /// Whether there is something between a keyword for a size and a length,
+    /// as `interpolate-size` asks.
+    pub sizes_keywords: bool,
+}
+impl Values<'_> {
+    /// Returns two values of a property as they are mixed, which for sizes
+    /// depends on `interpolate-size`: without it a keyword only goes with a
+    /// `calc-size()`.
+    fn paired(
+        &self,
+        property: Property,
+        one: &css::Value,
+        other: &css::Value,
+    ) -> (css::Value, css::Value) {
+        let is_calc_size = |value: &css::Value| {
+            value
+                .as_function()
+                .is_some_and(|own| own.name == css::Word::CALC_SIZE)
+        };
+        if self.sizes_keywords || is_calc_size(one) || is_calc_size(other) {
+            css::animate::with_keyword_sizes(property, one, other)
+        } else {
+            (one.clone(), other.clone())
+        }
+    }
 }
 
 /// Returns a value of a property of the page as it is kept.
@@ -503,7 +528,8 @@ impl Values<'_> {
         match target {
             Target::Known(Property::DISPLAY | Property::CONTENT_VISIBILITY) => false,
             Target::Known(property) => {
-                css::animate::between(property, one, other, 0.5, self.current).is_some()
+                let (one, other) = self.paired(property, one, other);
+                css::animate::between(property, &one, &other, 0.5, self.current).is_some()
             }
             Target::Custom(name) => {
                 let way = css::animate::Way::Between(0.5);
@@ -522,7 +548,8 @@ impl Values<'_> {
     ) -> css::Value {
         match target {
             Target::Known(property) => {
-                css::animate::step(property, one, other, share, self.current)
+                let (one, other) = self.paired(property, one, other);
+                css::animate::step(property, &one, &other, share, self.current)
             }
             Target::Custom(name) => self
                 .custom(name, one, other, css::animate::Way::Between(share))
@@ -1042,24 +1069,46 @@ impl Web {
         ])
     }
 
-    /// Returns the keyframes as programs see them.
+    /// Returns the keyframes as programs see them. Those of styles have the
+    /// values things begin and end with if they do not say them.
     fn shown_keyframes(&self, own: &EffectData) -> Value {
         let list = self.new_array(&[]);
-        for keyframe in &*own.keyframes.borrow() {
-            let composite = keyframe
-                .composite
-                .map_or("auto", |composite| name_in(&COMPOSITES, composite));
+        let add = |place: Option<f64>, at: f64, easing: &str, way: &str, shown: &[_]| {
             let made = self.object_with(&[
-                ("offset", keyframe.offset.map_or(Value::NULL, Value::from)),
-                ("computedOffset", keyframe.place.into()),
-                ("easing", self.text(&keyframe.easing.text)),
-                ("composite", self.text(composite)),
+                ("offset", place.map_or(Value::NULL, Value::from)),
+                ("computedOffset", at.into()),
+                ("easing", self.text(easing)),
+                ("composite", self.text(way)),
             ]);
-            for (target, text) in &keyframe.shown {
+            for (target, text) in shown {
+                let target: &Target = target;
+                let text: &String = text;
                 let key = self.key_from(&shown_name(*target));
                 self.put(made, key, self.text(text), Attributes::ALL);
             }
             self.push(list, made.into());
+        };
+        let edge = |at: f64| {
+            let (easing, shown) = self.missing_values(own, at)?;
+            (!shown.is_empty()).then_some((easing, shown))
+        };
+        if let Some((easing, shown)) = edge(0.0) {
+            add(Some(0.0), 0.0, &easing, "replace", &shown);
+        }
+        for keyframe in &*own.keyframes.borrow() {
+            let composite = keyframe
+                .composite
+                .map_or("auto", |composite| name_in(&COMPOSITES, composite));
+            add(
+                keyframe.offset,
+                keyframe.place,
+                &keyframe.easing.text,
+                composite,
+                &keyframe.shown,
+            );
+        }
+        if let Some((easing, shown)) = edge(1.0) {
+            add(Some(1.0), 1.0, &easing, "replace", &shown);
         }
         list.into()
     }

@@ -305,7 +305,10 @@ impl Loader {
             held: RefCell::default(),
             documents: RefCell::default(),
             tap: RefCell::default(),
-            overrides: RefCell::default(),
+            overrides: RefCell::new(Overrides {
+                cache: Some(Arc::default()),
+                ..Overrides::default()
+            }),
         }
     }
 
@@ -974,6 +977,31 @@ impl Loader {
             .header(&request.url, false, context, &partition)
     }
 
+    /// Asks the server for a newer form of a response that was just used past
+    /// its lifetime. Nothing waits for the answer but the cache.
+    fn refresh_kept(&self, request: &Request, mut sent: net::Request, entry: Entry) {
+        let Some(cache) = self.cache() else {
+            return;
+        };
+        for (name, value) in entry.conditions() {
+            sent.headers.set_default(name, value);
+        }
+        let request = request.clone();
+        let headers = sent.headers.clone();
+        let mut entry = Some(entry);
+        let (mut head, mut body) = (None, Vec::new());
+        self.client.start(sent, move |event| match event {
+            Event::Head(came) => head = Some(*came),
+            Event::Data(data) if body.len() <= MOST_BYTES => body.extend_from_slice(&data),
+            Event::End(_) if body.len() <= MOST_BYTES => {
+                if let (Some(head), Some(entry)) = (&head, entry.take()) {
+                    lock(&cache).revalidate(&request, &headers, entry, head, &body);
+                }
+            }
+            _ => {}
+        });
+    }
+
     /// Returns where responses are kept, if some are.
     fn cache(&self) -> Option<Arc<Mutex<Cache>>> {
         let overrides = self.overrides.borrow();
@@ -1070,8 +1098,13 @@ impl Loader {
             headers.push(name.as_str(), value.as_str());
         }
         if request.api != "EventSource" {
-            headers.set_default("Accept-Encoding", ACCEPT_ENCODING);
+            let coding = match headers.contains("range") {
+                true => "identity",
+                false => ACCEPT_ENCODING,
+            };
+            headers.set_default("Accept-Encoding", coding);
         }
+        say_cache_mode(&request, &mut headers);
         let cookies = self.cookies_for(&request);
         if !cookies.is_empty() {
             headers.push("Cookie", cookies);
@@ -1087,11 +1120,19 @@ impl Loader {
             Some(cache) if !is_anew => lock(cache).find(&request, &sent.headers),
             _ => Found::Nothing,
         };
+        if request.cache == "only-if-cached" && !matches!(found, Found::Fresh(_)) {
+            return refuse("net::ERR_CACHE_MISS");
+        }
         let is_strict =
             request.url.scheme() == "http" && self.jar.lock().is_strict(&request.url.hostname());
         let (stale, fresh) = match found {
             _ if is_strict => (None, Some((upgrade(&request.url), Vec::new()))),
             Found::Fresh(entry) => (None, Some((entry.head, entry.body.to_vec()))),
+            Found::Aging(entry) => {
+                let kept = (entry.head.clone(), entry.body.to_vec());
+                self.refresh_kept(&request, sent.clone(), entry);
+                (None, Some(kept))
+            }
             Found::Stale(entry) => (Some(entry), None),
             Found::Nothing => (None, None),
         };
@@ -1208,6 +1249,35 @@ fn length_of(head: &Head) -> usize {
     length.unwrap_or(0).min(MOST_RESERVED)
 }
 
+/// Adds the headers that say how a request that is not a visit wants caches on
+/// the way to treat it. A request with conditions of its own goes past them.
+fn say_cache_mode(request: &Request, headers: &mut Headers) {
+    if request.mode == Mode::Navigate || !matches!(request.url.scheme(), "http" | "https") {
+        return;
+    }
+    let is_conditional = [
+        "if-modified-since",
+        "if-none-match",
+        "if-unmodified-since",
+        "if-match",
+        "if-range",
+    ]
+    .iter()
+    .any(|name| headers.contains(name));
+    match request.cache.as_str() {
+        "no-cache" if !is_conditional => headers.set_default("Cache-Control", "max-age=0"),
+        "no-store" | "reload" => {
+            headers.set_default("Pragma", "no-cache");
+            headers.set_default("Cache-Control", "no-cache");
+        }
+        "default" if is_conditional => {
+            headers.set_default("Pragma", "no-cache");
+            headers.set_default("Cache-Control", "no-cache");
+        }
+        _ => {}
+    }
+}
+
 /// Returns the answer the browser itself gives to a request without encryption
 /// for a host that wants it.
 fn upgrade(url: &Url) -> Head {
@@ -1292,6 +1362,7 @@ fn script_context(partition: &Partition) -> SiteContext {
 /// is packed, leads elsewhere or gives permission.
 fn needs_all(transfer: &Transfer, head: &Head) -> bool {
     transfer.request.asker.is_some()
+        || matches!(head.status, 204 | 205)
         || head.status == 304 && transfer.stale.is_some()
         || head.headers.contains("content-encoding")
         || (300..400).contains(&head.status) && head.headers.contains("location")

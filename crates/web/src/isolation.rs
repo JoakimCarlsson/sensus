@@ -77,11 +77,12 @@ pub fn lets_in(response: &Response, request: &Request) -> bool {
     }
     let value = response.all("cross-origin-resource-policy");
     let value = value.collect::<Vec<_>>().join(", ");
-    let is_own = url.origin() == request.origin;
+    let origin = request.untainted_origin.as_ref().unwrap_or(&request.origin);
+    let is_own = url.origin() == *origin;
     match value.trim_matches([' ', '\t']) {
         "cross-origin" => true,
         "same-origin" => is_own,
-        "same-site" => is_own || is_same_site(url, &request.origin),
+        "same-site" => is_own || is_same_site(url, origin),
         _ => {
             let is_demanded = match request.embedding {
                 Embedding::Open => false,

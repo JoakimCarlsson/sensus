@@ -389,6 +389,12 @@ impl Reader<'_, '_> {
                     return false;
                 }
                 self.input.next();
+                if *word == Word::CALC_SIZE {
+                    let items = self.calc_size(0);
+                    let is_found = items.is_some();
+                    out.extend(items.map(|items| Value::function(*word, items)));
+                    return is_found;
+                }
                 let mut items = Vec::new();
                 if !self.node(inner, &mut items) {
                     return false;
@@ -402,12 +408,35 @@ impl Reader<'_, '_> {
                 }
                 drop_decimal_style(*word, &mut items);
                 drop_default_radii(*word, &mut items);
+                tidy_shape(*word, &mut items);
+                let is_filter =
+                    matches!(self.property, Property::FILTER | Property::BACKDROP_FILTER);
+                if is_filter && !tidy_filter(*word, &mut items) {
+                    return false;
+                }
                 if is_gradient(*word) {
+                    let is_radial = word.name().ends_with("radial-gradient");
+                    if is_radial && !is_sound_radial(&items) {
+                        return false;
+                    }
                     drop_shape(&mut items);
                     tidy_gradient(&mut items);
                 }
                 if *word == Word::PALETTE_MIX {
                     tidy_palette_mix(&mut items);
+                }
+                if *word == Word::FILTER && !items.iter().all(is_sound_filter) {
+                    return false;
+                }
+                if matches!(
+                    *word,
+                    Word::IMAGE_SET | Word::WEBKIT_IMAGE_SET | Word::IMAGE | Word::FILTER
+                ) {
+                    for item in &mut items {
+                        if let Value::Text(text) = item {
+                            *item = address(text, self.context.base);
+                        }
+                    }
                 }
                 out.push(Value::function(*word, items));
                 true
@@ -538,6 +567,70 @@ impl Reader<'_, '_> {
         out.extend(words.into_iter().map(Value::Word));
         true
     }
+    /// Reads the arguments of `calc-size()` and its closing bracket: what the
+    /// size is based on and what is worked out from that. `depth` counts the
+    /// functions of this kind around it.
+    fn calc_size(&mut self, depth: usize) -> Option<Vec<Value>> {
+        self.input.skip_space();
+        let basis = self.size_basis(depth)?;
+        self.input.skip_space();
+        if !self.input.eat(&Token::Comma) {
+            return None;
+        }
+        let names: &[Word] = if basis.is(Word::ANY) {
+            &[]
+        } else {
+            &[Word::SIZE]
+        };
+        let (calc, shape) = calc::read(&mut self.input, Word::CALC, true, names)?;
+        let is_length = shape.is(Measure::Length) || shape.is_percent();
+        is_length.then(|| vec![basis, Value::Mark(','), Value::Calc(Rc::new(calc))])
+    }
+
+    /// Reads what a `calc-size()` is based on: a keyword for a size, `any`, a
+    /// length or another such function.
+    fn size_basis(&mut self, depth: usize) -> Option<Value> {
+        const MOST_NESTED: usize = 32;
+        let is_largest = matches!(
+            self.property,
+            Property::MAX_WIDTH
+                | Property::MAX_HEIGHT
+                | Property::MAX_BLOCK_SIZE
+                | Property::MAX_INLINE_SIZE
+        );
+        let is_flexed = matches!(self.property, Property::FLEX | Property::FLEX_BASIS);
+        if let Some(Token::Function(_)) = self.input.peek()
+            && self.input.peek_word() == Some(Word::CALC_SIZE)
+        {
+            self.input.next();
+            let items = (depth < MOST_NESTED).then(|| self.calc_size(depth + 1))?;
+            return items.map(|items| Value::function(Word::CALC_SIZE, items));
+        }
+        if let Some(Token::Ident(_)) = self.input.peek() {
+            let word = self.input.word()?;
+            let is_known = match word {
+                Word::AUTO => !is_largest,
+                Word::CONTENT => is_flexed,
+                Word::ANY
+                | Word::MIN_CONTENT
+                | Word::MAX_CONTENT
+                | Word::FIT_CONTENT
+                | Word::STRETCH
+                | Word::WEBKIT_FILL_AVAILABLE => true,
+                _ => false,
+            };
+            return is_known.then_some(Value::Word(word));
+        }
+        if matches!(self.input.peek(), Some(Token::Number(..))) {
+            return None;
+        }
+        let value = self.numeric(Kind::LengthPercentage, Range(0.0, f64::INFINITY))?;
+        Some(match value {
+            Value::Size(number, unit) if unit.factor() != 0.0 => Value::px(number * unit.factor()),
+            other => other,
+        })
+    }
+
     /// Reads the alternative that takes the most.
     fn one(&mut self, parts: &[Node], out: &mut Vec<Value>) -> bool {
         self.input.skip_space();
@@ -680,7 +773,9 @@ impl Reader<'_, '_> {
                     !is_line
                         && !matches!(
                             self.property,
-                            Property::FONT_FAMILY | Property::COLOR_SCHEME
+                            Property::FONT_FAMILY
+                                | Property::COLOR_SCHEME
+                                | Property::VIEW_TRANSITION_GROUP
                         )
                 }
                 _ if self.property == Property::FONT_FAMILY => false,
@@ -1062,10 +1157,32 @@ impl Reader<'_, '_> {
                 Word::find(name.as_str())
                     .is_some_and(|word| word.is_global() || word == Word::DEFAULT)
             }),
+            Property::OFFSET_PATH => items.iter().any(|item| {
+                let function = item.as_function();
+                is_empty_path(item)
+                    || function.is_some_and(|own| {
+                        own.name == Word::PATH
+                            && own.items.iter().any(|part| {
+                                matches!(part.word(), Some(Word::NONZERO | Word::EVENODD))
+                            })
+                    })
+            }),
+            Property::CLIP_PATH | Property::SHAPE_OUTSIDE => items.iter().any(is_empty_path),
             _ => false,
         };
         (found && !items.is_empty() && !is_broken).then(|| tidy(property, items))
     }
+}
+
+/// Reports whether a value is `path()` with data that draws nothing, which has
+/// to begin by moving somewhere.
+fn is_empty_path(value: &Value) -> bool {
+    let function = value.as_function().filter(|own| own.name == Word::PATH);
+    function.is_some_and(|own| {
+        !own.items.iter().any(
+            |item| matches!(item, Value::Text(text) if text.trim_start().starts_with(['M', 'm'])),
+        )
+    })
 }
 
 /// Sorts the parts of a position into horizontal and vertical ones.
@@ -1157,6 +1274,25 @@ fn is_of_kind(shape: Shape, kind: Kind, measure: Option<Measure>) -> bool {
         Kind::Percentage => shape.is_percent(),
         Kind::LengthPercentage => shape.is(Measure::Length) || shape.is_percent(),
         _ => measure.is_some_and(|measure| shape.is(measure)),
+    }
+}
+
+/// Brings the sides named by `text-box-edge` into the shortest form: a side
+/// that a single name stands for is left out.
+fn shorten_text_edge(items: &mut Vec<Value>) {
+    let [over, under] = items.as_slice() else {
+        return;
+    };
+    let (over, under) = (over.word(), under.word());
+    let is_same = matches!(
+        over,
+        Some(Word::TEXT | Word::IDEOGRAPHIC | Word::IDEOGRAPHIC_INK)
+    ) && over == under;
+    let is_over_text = matches!(over, Some(Word::CAP | Word::EX)) && under == Some(Word::TEXT);
+    if is_same || is_over_text {
+        items.pop();
+    } else if over == Some(Word::TEXT) && under == Some(Word::ALPHABETIC) {
+        items.remove(0);
     }
 }
 
@@ -1278,6 +1414,95 @@ fn tidy_palette_mix(items: &mut Vec<Value>) {
         .join(&Value::Mark(','));
 }
 
+/// Reports whether an argument of `filter()` is sound: a filter function in
+/// it must take what it takes in `filter`.
+fn is_sound_filter(item: &Value) -> bool {
+    match item {
+        Value::Function(function) if !is_gradient(function.name) => {
+            tidy_filter(function.name, &mut function.items.clone())
+        }
+        _ => true,
+    }
+}
+
+/// Brings a function of `filter` into its form: shares that cannot be more
+/// than all are cut off there. Fails for what is negative and must not be.
+fn tidy_filter(name: Word, items: &mut [Value]) -> bool {
+    match name {
+        Word::HUE_ROTATE => true,
+        Word::DROP_SHADOW => {
+            let mut lengths = items
+                .iter()
+                .filter(|item| matches!(item, Value::Size(..) | Value::Calc(_)));
+            !matches!(lengths.nth(2), Some(Value::Size(blur, _)) if *blur < 0.0)
+        }
+        _ => {
+            let has_limit = matches!(
+                name,
+                Word::GRAYSCALE | Word::INVERT | Word::OPACITY | Word::SEPIA
+            );
+            match items.first_mut() {
+                Some(Value::Size(amount, _)) => *amount >= 0.0,
+                Some(Value::Number(amount)) => {
+                    let is_fine = *amount >= 0.0;
+                    if has_limit {
+                        *amount = amount.min(1.0);
+                    }
+                    is_fine
+                }
+                Some(Value::Percent(amount)) => {
+                    let is_fine = *amount >= 0.0;
+                    if has_limit {
+                        *amount = amount.min(100.0);
+                    }
+                    is_fine
+                }
+                _ => true,
+            }
+        }
+    }
+}
+
+/// Reports whether the sizes of a radial gradient fit its shape: a circle has
+/// at most one, which is a length, and a single one that is a percentage needs
+/// an ellipse with another.
+fn is_sound_radial(items: &[Value]) -> bool {
+    let prefix = items
+        .split(|item| *item == Value::Mark(',') || item.is(Word::AT))
+        .next()
+        .unwrap_or_default();
+    let is_size =
+        |item: &&Value| matches!(item, Value::Size(..) | Value::Percent(_) | Value::Calc(_));
+    let is_extent = |item: &&Value| {
+        matches!(
+            item.word(),
+            Some(
+                Word::CLOSEST_SIDE
+                    | Word::CLOSEST_CORNER
+                    | Word::FARTHEST_SIDE
+                    | Word::FARTHEST_CORNER
+            )
+        )
+    };
+    if prefix
+        .iter()
+        .any(|item| !is_size(&item) && item.word().is_none())
+    {
+        return true;
+    }
+    let sizes: Vec<&Value> = prefix.iter().filter(is_size).collect();
+    let extents = prefix.iter().filter(is_extent).count();
+    let has = |word: Word| prefix.iter().any(|item| item.is(word));
+    let lone_percent = sizes.len() == 1 && extents == 0 && sizes[0].has_percent();
+    if has(Word::CIRCLE) {
+        sizes.len() + extents <= 1 && !sizes.iter().any(|size| size.has_percent())
+    } else if has(Word::ELLIPSE) {
+        sizes.len() != 1 || extents == 1
+    } else {
+        !lone_percent
+    }
+}
+
 /// Reports whether a function makes a gradient.
 fn is_gradient(word: Word) -> bool {
     word.name().ends_with("gradient")
@@ -1393,6 +1618,41 @@ fn with_counter_numbers(items: Vec<Value>, usual: f64) -> Vec<Value> {
     made
 }
 
+/// Brings `border-shape` into its form: the boxes its shapes have without
+/// being written are left out, and two shapes that are the same in the same box
+/// are one.
+fn tidy_border_shape(items: &mut Vec<Value>) {
+    let mut shapes: Vec<(Value, Option<Word>)> = Vec::new();
+    for item in items.iter() {
+        match (item, shapes.last_mut()) {
+            (Value::Word(word), Some(last)) => last.1 = Some(*word),
+            _ => shapes.push((item.clone(), None)),
+        }
+    }
+    let is_one = matches!(
+        &shapes[..],
+        [(one, first), (other, second)] if one == other
+            && first.unwrap_or(Word::BORDER_BOX) == second.unwrap_or(Word::PADDING_BOX)
+    );
+    if is_one {
+        shapes[0].1 = Some(shapes[0].1.unwrap_or(Word::BORDER_BOX));
+        shapes.truncate(1);
+    }
+    let usual: &[Word] = if shapes.len() == 2 {
+        &[Word::BORDER_BOX, Word::PADDING_BOX]
+    } else {
+        &[Word::HALF_BORDER_BOX]
+    };
+    *items = shapes
+        .into_iter()
+        .enumerate()
+        .flat_map(|(at, (shape, word))| {
+            let word = word.filter(|word| usual.get(at) != Some(word));
+            std::iter::once(shape).chain(word.map(Value::Word))
+        })
+        .collect();
+}
+
 /// Brings a value into the shortest form.
 fn tidy(property: Property, mut items: Vec<Value>) -> Value {
     match property {
@@ -1496,7 +1756,12 @@ fn tidy(property: Property, mut items: Vec<Value>) -> Value {
         Property::BACKGROUND_SIZE | Property::MASK_SIZE => {
             let layers = items.split(|item| *item == Value::Mark(','));
             let layers = layers.map(|layer| match layer {
-                [first, second] if second.is(Word::AUTO) => vec![first.clone()],
+                [one] if !matches!(one.word(), Some(Word::AUTO | Word::COVER | Word::CONTAIN)) => {
+                    vec![one.clone(), Word::AUTO.into()]
+                }
+                [first, second] if first.is(Word::AUTO) && second.is(Word::AUTO) => {
+                    vec![first.clone()]
+                }
                 other => other.to_vec(),
             });
             items = join_layers(layers.collect());
@@ -1508,6 +1773,7 @@ fn tidy(property: Property, mut items: Vec<Value>) -> Value {
             items.retain(|item| !item.is(Word::FILLED));
         }
         Property::TEXT_EMPHASIS_POSITION => items.retain(|item| !item.is(Word::RIGHT)),
+        Property::TEXT_BOX_EDGE => shorten_text_edge(&mut items),
         Property::GRID_AUTO_FLOW if items.len() == 2 => items.retain(|item| !item.is(Word::ROW)),
         Property::SCROLL_SNAP_TYPE if items.len() == 2 => {
             items.retain(|item| !item.is(Word::PROXIMITY));
@@ -1548,6 +1814,7 @@ fn tidy(property: Property, mut items: Vec<Value>) -> Value {
             };
             items.retain(|item| !item.is(default));
         }
+        Property::BORDER_SHAPE => tidy_border_shape(&mut items),
         Property::OFFSET_PATH if items.len() == 2 => {
             items.retain(|item| !item.is(Word::BORDER_BOX));
         }
@@ -1576,11 +1843,16 @@ fn tidy(property: Property, mut items: Vec<Value>) -> Value {
                 items[0] = Word::AUTO.into();
             }
         }
-        Property::OVERFLOW_CLIP_MARGIN if items.len() == 2 => {
-            if items[1] == Value::ZERO {
-                items.pop();
-            } else {
-                items.retain(|item| !item.is(Word::PADDING_BOX));
+        Property::OVERFLOW_CLIP_MARGIN => {
+            let is_padding = items[0].is(Word::PADDING_BOX);
+            if items.len() == 2 {
+                if items[1] == Value::ZERO && !is_padding {
+                    items.pop();
+                } else {
+                    items.retain(|item| !item.is(Word::PADDING_BOX));
+                }
+            } else if is_padding {
+                items[0] = Value::ZERO;
             }
         }
         _ => {}
@@ -1654,6 +1926,136 @@ fn drop_default_radii(name: Word, items: &mut Vec<Value>) {
     {
         items.drain(..count);
     }
+}
+
+/// Leaves out what a `shape()` has without being written: `nonzero`, small
+/// arcs that run counterclockwise and are not turned, and a second radius that
+/// equals the first.
+fn tidy_drawing(items: &mut Vec<Value>) {
+    if items.first().is_some_and(|item| item.is(Word::NONZERO)) {
+        items.remove(0);
+        if items.first() == Some(&Value::Mark(',')) {
+            items.remove(0);
+        }
+    }
+    items.retain(|item| !item.is(Word::SMALL) && !item.is(Word::CCW));
+    let mut at = 0;
+    while at < items.len() {
+        let is_still = matches!(
+            items.get(at + 1),
+            Some(Value::Size(angle, _)) if *angle == 0.0
+        );
+        if items[at].is(Word::ROTATE) && is_still {
+            items.drain(at..at + 2);
+            continue;
+        }
+        if items[at].is(Word::OF) && at + 2 < items.len() && items[at + 1] == items[at + 2] {
+            items.remove(at + 2);
+        }
+        at += 1;
+    }
+}
+
+/// Brings a basic shape into its shortest form: `nonzero` and a rounding of
+/// nothing are what `polygon()` and `path()` have without being written, the
+/// vertical radii of `inset()` are left out where they equal the horizontal
+/// ones, and the data of a path is written with single spaces.
+fn tidy_shape(name: Word, items: &mut Vec<Value>) {
+    match name {
+        Word::SHAPE => tidy_drawing(items),
+        Word::RAY => items.retain(|item| !item.is(Word::CLOSEST_SIDE)),
+        Word::POLYGON | Word::PATH => {
+            let mut at = 0;
+            if items.first().is_some_and(|item| item.is(Word::NONZERO)) {
+                items.remove(0);
+            }
+            if items.first().is_some_and(|item| item.is(Word::ROUND)) {
+                if matches!(items.get(1), Some(Value::Size(size, _)) if *size == 0.0) {
+                    items.drain(0..2);
+                } else {
+                    at = 2;
+                }
+            }
+            if at == 0 && items.first() == Some(&Value::Mark(',')) {
+                items.remove(0);
+            }
+            if name == Word::PATH {
+                for item in items.iter_mut() {
+                    if let Value::Text(data) = item {
+                        *item = Value::text(spaced_path(data));
+                    }
+                }
+            }
+        }
+        Word::INSET => {
+            let round = items.iter().position(|item| item.is(Word::ROUND));
+            let slash = items.iter().position(|item| *item == Value::Mark('/'));
+            if let (Some(round), Some(slash)) = (round, slash) {
+                let mut across = items[round + 1..slash].to_vec();
+                let mut down = items[slash + 1..].to_vec();
+                shorten_sides(&mut across);
+                shorten_sides(&mut down);
+                items.truncate(round + 1);
+                let is_same = across == down;
+                items.extend(across);
+                if !is_same {
+                    items.push(Value::Mark('/'));
+                    items.extend(down);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Returns the data of a path with one space between its commands and numbers.
+/// The two flags of an arc may be written without anything between them and
+/// what follows. What cannot be read is returned as it is.
+fn spaced_path(data: &str) -> String {
+    let bytes = data.as_bytes();
+    let mut out: Vec<&str> = Vec::new();
+    let (mut at, mut command, mut count) = (0, b' ', 0usize);
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if byte.is_ascii_whitespace() || byte == b',' {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        if byte.is_ascii_alphabetic() {
+            (command, count) = (byte, 0);
+            at += 1;
+        } else if matches!(command, b'a' | b'A') && matches!(count % 7, 3 | 4) {
+            if !matches!(byte, b'0' | b'1') {
+                return data.to_owned();
+            }
+            count += 1;
+            at += 1;
+        } else {
+            let digits = |at: &mut usize| {
+                while bytes.get(*at).is_some_and(u8::is_ascii_digit) {
+                    *at += 1;
+                }
+            };
+            at += usize::from(matches!(byte, b'+' | b'-'));
+            digits(&mut at);
+            if bytes.get(at) == Some(&b'.') {
+                at += 1;
+                digits(&mut at);
+            }
+            if matches!(bytes.get(at), Some(b'e' | b'E')) {
+                at += 1;
+                at += usize::from(matches!(bytes.get(at), Some(b'+' | b'-')));
+                digits(&mut at);
+            }
+            if !bytes[start..at].iter().any(u8::is_ascii_digit) {
+                return data.to_owned();
+            }
+            count += 1;
+        }
+        out.push(&data[start..at]);
+    }
+    out.join(" ")
 }
 
 /// Puts layers together with commas between them.
@@ -1833,6 +2235,63 @@ fn has_key_and_items(pieces: &[Piece]) -> bool {
     commas > 0 && open.iter().all(|closer| *closer != Token::CurlyClose)
 }
 
+/// Reports whether there is a `!` or `;` outside of all brackets, which no
+/// value may have.
+fn has_own_mark(pieces: &[Piece]) -> bool {
+    let mut depth = 0_i64;
+    pieces.iter().any(|piece| {
+        match piece.token {
+            Token::Function(_) | Token::ParenOpen | Token::SquareOpen | Token::CurlyOpen => {
+                depth += 1;
+            }
+            Token::ParenClose | Token::SquareClose | Token::CurlyClose => depth -= 1,
+            Token::Delim('!') | Token::Semicolon => return depth == 0,
+            _ => {}
+        }
+        false
+    })
+}
+
+/// Reports whether the pieces after the opening parenthesis of `var()` have
+/// arguments that are allowed: up to the parenthesis that closes the call,
+/// brackets match, there is no `!` or `;` outside of them, and curly brackets
+/// outside of others hold the whole of an argument.
+fn is_fallback(pieces: &[Piece]) -> bool {
+    let mut open = Vec::new();
+    let (mut commas, mut held, mut is_block) = (0, false, false);
+    for piece in pieces {
+        if open.is_empty() {
+            match &piece.token {
+                Token::Whitespace => continue,
+                Token::ParenClose => return true,
+                Token::Comma if commas == 0 => {
+                    (commas, held, is_block) = (1, false, false);
+                    continue;
+                }
+                Token::CurlyOpen if held => return false,
+                Token::CurlyOpen => is_block = true,
+                _ if is_block => return false,
+                _ => {}
+            }
+            held = true;
+        }
+        match &piece.token {
+            Token::BadString | Token::BadUrl => return false,
+            Token::Semicolon | Token::Delim('!') if open.is_empty() => return false,
+            Token::Function(_) | Token::ParenOpen => open.push(Token::ParenClose),
+            Token::SquareOpen => open.push(Token::SquareClose),
+            Token::CurlyOpen => open.push(Token::CurlyClose),
+            token @ (Token::ParenClose | Token::SquareClose | Token::CurlyClose) => {
+                if open.pop().as_ref() != Some(token) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 /// Reports whether a value has parts that are only known for an element.
 /// Returns nothing if those are not valid.
 pub fn needs_element(pieces: &[Piece]) -> Option<bool> {
@@ -1872,18 +2331,15 @@ pub fn needs_element(pieces: &[Piece]) -> Option<bool> {
         let is_fine = match first {
             None | Some(Token::ParenClose) => is_sibling,
             Some(_) if is_sibling => false,
-            Some(Token::Ident(name)) => !is_var || name.starts_with("--") && name.len() > 2,
-            _ => !is_var && name.eq_ignore_ascii_case("if"),
+            Some(Token::Comma) if is_var => false,
+            Some(_) if is_var => true,
+            Some(Token::Ident(_)) => true,
+            _ => name.eq_ignore_ascii_case("if"),
         };
         if !is_fine {
             return None;
         }
-        if is_var
-            && !matches!(
-                rest.next().map(|piece| &piece.token),
-                None | Some(Token::Comma | Token::ParenClose)
-            )
-        {
+        if is_var && !is_fallback(&pieces[at + 1..]) {
             return None;
         }
         let has_block = || {
@@ -1895,6 +2351,9 @@ pub fn needs_element(pieces: &[Piece]) -> Option<bool> {
         {
             return None;
         }
+    }
+    if found && has_own_mark(pieces) {
+        return None;
     }
     Some(found)
 }

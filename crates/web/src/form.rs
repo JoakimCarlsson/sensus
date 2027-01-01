@@ -3,6 +3,7 @@
 use crate::bind::{Class, both, call};
 use crate::collection::{self, Filter, elements_as};
 use crate::confines::Confines;
+use crate::custom::{Callback, CustomState};
 use crate::event::{self, flag};
 use crate::exotic::Rules;
 use crate::fetching::Request;
@@ -46,9 +47,7 @@ pub fn is_listed(node: NodeRef) -> bool {
     ]
     .iter()
     .any(|local| node.is_html(*local))
-        || info(node)
-            .and_then(|info| info.definition.get())
-            .is_some_and(|definition| definition.is_form)
+        || is_face(node)
 }
 
 /// Returns the form a control belongs to.
@@ -67,6 +66,85 @@ pub fn owner_of(node: NodeRef) -> Option<NodeRef> {
         return Some(form);
     }
     node.ancestors().find(|node| node.is_html(name::form))
+}
+
+/// Reports whether an element is a custom one that takes part in forms.
+pub fn is_face(node: NodeRef) -> bool {
+    info(node).is_some_and(|info| {
+        info.custom.get() == CustomState::Custom
+            && info
+                .definition
+                .get()
+                .is_some_and(|definition| definition.is_form)
+    })
+}
+
+/// Reports whether a form-associated custom element is disabled, by itself or
+/// by a group around it.
+pub fn is_face_disabled(node: NodeRef) -> bool {
+    let has = |node: NodeRef| {
+        node.as_element()
+            .is_some_and(|element| element.has_attribute(name::disabled))
+    };
+    if has(node) {
+        return true;
+    }
+    let mut below = node;
+    for ancestor in node.ancestors() {
+        if ancestor.is_html(name::fieldset) && has(ancestor) {
+            let legend = ancestor
+                .children()
+                .find(|child| child.is_html(name::legend));
+            if legend != Some(below) {
+                return true;
+            }
+        }
+        below = ancestor;
+    }
+    false
+}
+
+/// Reports whether a control of either kind is disabled.
+pub fn is_disabled(node: NodeRef) -> bool {
+    css::is_disabled(node) || is_face(node) && is_face_disabled(node)
+}
+
+impl Web {
+    /// Follows a form-associated custom element that was just made, telling it
+    /// of the form it has and whether it is disabled.
+    pub fn watch_face(&self, node: NodeRef) {
+        self.roots.faces.borrow_mut().push(node);
+        self.settle_face(node);
+    }
+
+    /// Tells all form-associated custom elements whose form or disabledness
+    /// changed.
+    pub fn settle_faces(&self) {
+        let count = self.roots.faces.borrow().len();
+        for at in 0..count {
+            let node = self.roots.faces.borrow()[at];
+            self.settle_face(node);
+        }
+    }
+
+    /// Tells one form-associated custom element what changed for it.
+    fn settle_face(&self, node: NodeRef) {
+        if !is_face(node) {
+            return;
+        }
+        let own = self.info(node);
+        let form = owner_of(node);
+        if own.face_form.replace(form) != form {
+            let told = [self.wrap_or_null(form)];
+            self.tell_custom(node, Callback::FormAssociated, &told);
+            node.touch();
+        }
+        let is_disabled = is_face_disabled(node);
+        if own.face_disabled.replace(is_disabled) != is_disabled {
+            self.tell_custom(node, Callback::FormDisabled, &[is_disabled.into()]);
+            node.touch();
+        }
+    }
 }
 
 /// Notes which forms the parser gave controls that are not inside of them.
@@ -117,6 +195,7 @@ pub fn control_type(node: NodeRef) -> String {
             Some("button") => "button",
             Some("submit") => "submit",
             _ if commands => "button",
+            _ if node.parent().is_some_and(|it| it.is_html(name::select)) => "button",
             _ => "submit",
         }
         .to_owned();
@@ -531,7 +610,7 @@ pub fn named_controls(web: &Web, object: Obj, wanted: &str) -> Option<Value> {
         [one] => Some(web.wrap(one)),
         _ => {
             let root = collection::root_of(object)?;
-            let filter = Filter::Goes(collection::has_name, Atom::new(wanted));
+            let filter = Filter::ListedNamed(listed, Atom::new(wanted));
             let interface = Interface::named("RadioNodeList");
             Some(elements_as(web, interface, root, filter).into())
         }
@@ -551,7 +630,8 @@ fn form_named(web: &Web, object: Obj, wanted: &str) -> Option<Value> {
     let form = web.node(object);
     let mut nodes = shown(object, web);
     nodes.retain(|node| collection::has_name(*node, wanted));
-    if nodes.is_empty() {
+    let are_images = nodes.is_empty();
+    if are_images {
         let images = root(form).descendants();
         nodes = images
             .filter(|node| node.is_html(name::img) && owner_of(*node) == Some(form))
@@ -562,7 +642,11 @@ fn form_named(web: &Web, object: Obj, wanted: &str) -> Option<Value> {
         [] => None,
         [one] => Some(web.wrap(one)),
         _ => {
-            let filter = Filter::Goes(collection::has_name, Atom::new(wanted));
+            let filter = if are_images {
+                Filter::Goes(collection::has_name, Atom::new(wanted))
+            } else {
+                Filter::ListedNamed(listed, Atom::new(wanted))
+            };
             let interface = Interface::named("RadioNodeList");
             Some(elements_as(web, interface, form, filter).into())
         }

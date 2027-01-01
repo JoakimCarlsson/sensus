@@ -47,8 +47,32 @@ impl Face {
         Some([red, green, blue, alpha])
     }
 
+    /// Returns all colours of a palette, of the first one if there is none
+    /// with that number.
+    pub fn palette(&self, palette: usize) -> Vec<[u8; 4]> {
+        let count = index_at(self.cpal(), 2) as u16;
+        (0..count)
+            .filter_map(|number| self.palette_color(palette, number))
+            .collect()
+    }
+
+    /// Returns the number of the first palette made for a dark or a light
+    /// background, if the font tells.
+    pub fn palette_for(&self, is_dark: bool) -> Option<usize> {
+        let cpal = self.cpal();
+        let count = index_at(cpal, 4);
+        if u16_at(cpal, 0) == 0 {
+            return None;
+        }
+        let types = offset_at(cpal, 12 + count * 2);
+        let flag = if is_dark { 2 } else { 1 };
+        (types != 0).then_some(())?;
+        (0..count).find(|at| u32_at(cpal, types + at * 4) & flag != 0)
+    }
+
     /// Returns the layers of a glyph from bottom to top, none if it has none.
-    pub fn layers(&self, glyph: u16, palette: usize) -> Vec<Layer> {
+    /// Their colours are those of `palette`, or of the first one of the font.
+    pub fn layers(&self, glyph: u16, palette: Option<&[[u8; 4]]>) -> Vec<Layer> {
         let colr = self.colr();
         let bases = from(colr, offset_at(colr, 4));
         let (mut low, mut high) = (0, index_at(colr, 2));
@@ -67,9 +91,13 @@ impl Face {
         let count = index_at(bases, low * 6 + 4);
         let layers = from(colr, offset_at(colr, 8));
         (first..first + count)
-            .map(|at| Layer {
-                glyph: u16_at(layers, at * 4),
-                color: self.palette_color(palette, u16_at(layers, at * 4 + 2)),
+            .map(|at| {
+                let number = u16_at(layers, at * 4 + 2);
+                let given = palette.and_then(|palette| palette.get(usize::from(number)));
+                Layer {
+                    glyph: u16_at(layers, at * 4),
+                    color: given.copied().or_else(|| self.palette_color(0, number)),
+                }
             })
             .collect()
     }

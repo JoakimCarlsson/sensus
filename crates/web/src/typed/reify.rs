@@ -498,6 +498,13 @@ pub(super) fn reify_value(web: &Web, target: Target, value: &Css, is_computed: b
     };
     let is_custom = matches!(target, Target::Custom(_));
     let is_plain = !is_custom && !is_unsupported(target);
+    if is_plain
+        && matches!(target.name(), "background-size" | "mask-size")
+        && let [one, other] = value.items()
+        && other.is(css::Word::AUTO)
+    {
+        return reify_value(web, target, one, is_computed);
+    }
     match value {
         Css::Percent(percent)
             if is_plain && matches!(target.name(), "font-stretch" | "font-width") =>

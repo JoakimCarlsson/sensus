@@ -470,6 +470,13 @@ fn own(property: Property, reader: &mut Reader, out: &mut Pairs) -> Option<()> {
             for (part, value) in longhands.iter().zip(found) {
                 out.push((*part, value.unwrap_or_else(|| part.initial())));
             }
+            let height = if slash(reader) {
+                reader.longhand(longhands[2])?
+            } else {
+                longhands[2].initial()
+            };
+            out.push((longhands[2], height));
+            out.push((longhands[3], longhands[3].initial()));
             Some(())
         }
         Property::MARKER => {
@@ -518,6 +525,14 @@ fn own(property: Property, reader: &mut Reader, out: &mut Pairs) -> Option<()> {
                 value
             };
             out.push((longhands[0], value));
+            Some(())
+        }
+        Property::LINE_CLAMP => {
+            let mut items = Vec::new();
+            if !reader.node(property.grammar(), &mut items) {
+                return None;
+            }
+            out.extend(longhands.iter().copied().zip(clamp_parts(items)));
             Some(())
         }
         Property::WEBKIT_LINE_CLAMP => {
@@ -1181,6 +1196,64 @@ fn list_style(reader: &mut Reader, longhands: &[Property], out: &mut Pairs) -> O
     Some(())
 }
 
+/// Returns what `max-lines`, `block-ellipsis` and `continue` are for the parts
+/// of a `line-clamp`.
+fn clamp_parts(items: Vec<Value>) -> [Value; 3] {
+    if items.first().is_some_and(|item| item.is(Word::NONE)) {
+        return [Word::AUTO, Word::NO_ELLIPSIS, Word::NORMAL].map(Value::from);
+    }
+    let has = |word: Word| items.iter().any(|item| item.is(word));
+    let continuing = if has(Word::WEBKIT_LEGACY) {
+        Word::WEBKIT_LEGACY
+    } else {
+        Word::COLLAPSE
+    };
+    let has_auto = has(Word::AUTO);
+    let (mut lines, mut ellipsis) = (Vec::new(), None);
+    for item in items {
+        match item {
+            Value::Word(Word::AUTO | Word::WEBKIT_LEGACY) => {}
+            Value::Word(_) | Value::Text(_) => ellipsis = Some(item),
+            _ => lines.push(item),
+        }
+    }
+    if has_auto || lines.is_empty() {
+        lines.push(Word::AUTO.into());
+    }
+    let ellipsis = ellipsis.unwrap_or(Word::ELLIPSIS.into());
+    [Value::list(lines), ellipsis, continuing.into()]
+}
+
+/// Writes `line-clamp` as short as it can be, if it can stand for the values of
+/// its longhands.
+fn clamp_text(values: &[Value]) -> Option<String> {
+    let [lines, ellipsis, continuing] = values else {
+        return None;
+    };
+    let is_auto = lines.is(Word::AUTO);
+    let ending = match continuing.word()? {
+        Word::NORMAL => {
+            return (is_auto && ellipsis.is(Word::NO_ELLIPSIS)).then(|| "none".to_owned());
+        }
+        Word::COLLAPSE => "",
+        Word::WEBKIT_LEGACY => " -webkit-legacy",
+        _ => return None,
+    };
+    let is_usual = ellipsis.is(Word::ELLIPSIS);
+    let is_bare = is_auto && ellipsis.is(Word::NO_ELLIPSIS);
+    let mut text = String::new();
+    if !is_bare {
+        text = lines.to_string();
+    }
+    if !is_usual {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(&ellipsis.to_string());
+    }
+    Some(text + ending)
+}
+
 /// Reads `grid-template`.
 fn grid_template(reader: &mut Reader, out: &mut Pairs) -> Option<()> {
     let start = reader.input.mark();
@@ -1367,6 +1440,11 @@ pub fn contract(property: Property, get: &dyn Fn(Property) -> Option<Value>) -> 
                 items.pop();
             }
             Some(Value::list(items).to_string())
+        }
+        Way::Any if property == Property::OUTLINE => {
+            let turned: Vec<Property> = longhands.iter().rev().copied().collect();
+            let values: Vec<Value> = values.into_iter().rev().collect();
+            Some(some(&turned, &values))
         }
         Way::Any => Some(some(longhands, &values)),
         Way::Own => contract_own(property, longhands, values),
@@ -1637,7 +1715,13 @@ fn contract_own(property: Property, longhands: &[Property], values: Vec<Value>) 
         } else {
             format!("{} / {}", values[0], values[1])
         }),
-        Property::COLUMNS => Some(some(longhands, &values)),
+        Property::COLUMNS => {
+            let size = some(&longhands[..2], &values[..2]);
+            is_initial(3).then(|| match is_initial(2) {
+                true => size,
+                false => format!("{size} / {}", values[2]),
+            })
+        }
         Property::MARKER => {
             let is_same = values.iter().all(|value| *value == values[0]);
             is_same.then(|| values[0].to_string())
@@ -1674,6 +1758,7 @@ fn contract_own(property: Property, longhands: &[Property], values: Vec<Value>) 
                 _ => None,
             }
         }
+        Property::LINE_CLAMP => clamp_text(&values),
         Property::WEBKIT_LINE_CLAMP => {
             let [lines, ellipsis, continuing] = &values[..] else {
                 return None;

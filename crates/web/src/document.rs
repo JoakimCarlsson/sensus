@@ -70,6 +70,8 @@ pub struct DocumentInfo {
     pub is_focus_chosen: Cell<bool>,
     /// The element the address points at.
     pub target: Noted<Option<NodeRef>>,
+    /// The parts of its text the address asks to be shown.
+    pub directives: RefCell<Vec<crate::directive::TextDirective>>,
     /// What reads its source.
     pub parser: RefCell<Option<Parser>>,
     /// What reads its source if that is XML.
@@ -103,6 +105,9 @@ pub struct DocumentInfo {
     pub policy: RefCell<String>,
     /// The content security policies it is under.
     pub csp: RefCell<Vec<Rc<crate::csp::Policy>>>,
+    /// Whether those include all it takes from where it came from, so that the
+    /// documents around it add none.
+    pub has_inherited_csp: Cell<bool>,
     /// When it changed last, as text.
     pub modified: RefCell<String>,
     /// How many scripts must not write.
@@ -127,6 +132,9 @@ pub struct DocumentInfo {
     pub status: Cell<u16>,
     /// What addresses are relative to if its own does not help.
     pub fallback: RefCell<Option<Url>>,
+    /// The base address a copy of a document took from the one it was made
+    /// from, which holds while it has no `base` element of its own.
+    pub copied: RefCell<Option<Url>>,
     /// The colour schemes of its `meta` elements and the version of the
     /// document they were read for.
     pub scheme: Cell<Option<(u64, u8)>>,
@@ -146,12 +154,21 @@ pub struct DocumentInfo {
     pub scrolled_to: Cell<[bool; 4]>,
     /// The elements that are scrolled.
     pub scrolled: RefCell<Vec<NodeRef>>,
+    /// What scroll containers were scrolled to last because a program or a link
+    /// asked for it, with the place that brought them to.
+    pub aims: RefCell<Vec<Aim>>,
     /// What was scrolled since programs were told last.
     pub scroll_events: RefCell<Vec<NodeRef>>,
     /// What scroll containers in it came to rest at.
     pub snaps: RefCell<Vec<crate::snap::Snap>>,
     /// The view transitions in it that are not over, as `ViewTransition`s.
     pub transitions: RefCell<Vec<Obj>>,
+    /// Whether it was told that it is shown.
+    pub is_revealed: Cell<bool>,
+    /// What the document before it left for a view transition to it.
+    pub crossing: RefCell<Option<crate::transition::Crossing>>,
+    /// How it came to be shown.
+    pub arrival: RefCell<Option<crate::crossing::Arrival>>,
     /// What reads the streams of markup that go into it.
     pub flows: RefCell<Vec<Obj>>,
     /// Elements with `content-visibility: auto` or a remembered size.
@@ -177,6 +194,17 @@ pub struct DocumentInfo {
     pub script_line: Cell<u32>,
 }
 
+/// What a scroll container was scrolled to because that was asked for.
+#[derive(Clone, Copy, Debug)]
+pub struct Aim {
+    /// The element that is scrolled, or the document.
+    pub scroller: NodeRef,
+    /// What it was scrolled to.
+    pub target: NodeRef,
+    /// How far it was scrolled then.
+    pub scroll: (f64, f64),
+}
+
 unsafe impl Trace for DocumentInfo {
     fn trace(&self, marker: &mut Marker) {
         self.global.trace(marker);
@@ -191,6 +219,10 @@ unsafe impl Trace for DocumentInfo {
         self.target.get().trace(marker);
         self.holders.borrow().trace(marker);
         self.scrolled.borrow().trace(marker);
+        for aim in self.aims.borrow().iter() {
+            aim.scroller.trace(marker);
+            aim.target.trace(marker);
+        }
         self.scroll_events.borrow().trace(marker);
         self.snaps
             .borrow()
@@ -198,6 +230,9 @@ unsafe impl Trace for DocumentInfo {
             .for_each(|snap| snap.trace(marker));
         self.changes.trace(marker);
         self.transitions.borrow().trace(marker);
+        if let Some(crossing) = &*self.crossing.borrow() {
+            crossing.trace(marker);
+        }
         self.flows.borrow().trace(marker);
         self.skipping.borrow().trace(marker);
         self.album.trace(marker);
@@ -276,6 +311,7 @@ impl Web {
             popovers: RefCell::default(),
             is_focus_chosen: Cell::new(false),
             target: Noted::new(None),
+            directives: RefCell::default(),
             parser: RefCell::default(),
             xml: RefCell::default(),
             writing: Cell::new(0),
@@ -292,6 +328,7 @@ impl Web {
             referrer: RefCell::default(),
             policy: RefCell::default(),
             csp: RefCell::default(),
+            has_inherited_csp: Cell::new(false),
             modified: RefCell::default(),
             no_write: Cell::new(0),
             bars_write: Cell::new(0),
@@ -303,6 +340,7 @@ impl Web {
             is_hidden: Cell::new(false),
             status: Cell::new(200),
             fallback: RefCell::default(),
+            copied: RefCell::default(),
             scheme: Cell::new(None),
             is_dark: Cell::new(None),
             looks: RefCell::default(),
@@ -320,9 +358,13 @@ impl Web {
             modals: RefCell::default(),
             scrolled_to: Cell::default(),
             scrolled: RefCell::default(),
+            aims: RefCell::default(),
             scroll_events: RefCell::default(),
             snaps: RefCell::default(),
             transitions: RefCell::default(),
+            is_revealed: Cell::new(false),
+            crossing: RefCell::default(),
+            arrival: RefCell::default(),
             flows: RefCell::default(),
             skipping: RefCell::default(),
             changes: crate::changes::Changes::default(),
@@ -344,6 +386,8 @@ impl Web {
         made_info.encoding.set(old.encoding.get());
         let takes_shadows = old.takes_shadows.get() || old.global.get().is_some();
         made_info.takes_shadows.set(takes_shadows);
+        *made_info.fallback.borrow_mut() = old.fallback.borrow().clone();
+        *made_info.copied.borrow_mut() = Some(self.base_url(from));
         document_of(to).info.set(document_of(made).info.get());
     }
 
@@ -376,7 +420,9 @@ impl Web {
             Url::parse(&href, Some(&fallback))
         });
         let href = href.filter(|url| !["data", "javascript"].contains(&url.scheme()));
-        let url = href.unwrap_or(fallback);
+        let url = href
+            .or_else(|| info.copied.borrow().clone())
+            .unwrap_or(fallback);
         *info.base.borrow_mut() = Some((version, url.clone()));
         url
     }

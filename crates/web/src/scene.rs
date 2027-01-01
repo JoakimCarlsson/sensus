@@ -270,10 +270,25 @@ impl Page for Scene<'_> {
         self.looks.styles.style_in(node, around, &live)
     }
 
+    fn pseudo_in(&self, node: NodeRef, key: PseudoKey, around: &Rc<Style>) -> Option<Rc<Style>> {
+        let live = Live::new(self.web, node);
+        self.looks.styles.pseudo_in(node, key, around, &live)
+    }
+
     fn pseudo(&self, node: NodeRef, key: PseudoKey) -> Option<Rc<Style>> {
         self.looks
             .styles
             .pseudo(node, key, &Live::new(self.web, node))
+    }
+
+    fn has_rules_for(&self, test: &dyn Fn(PseudoKey) -> bool) -> bool {
+        self.looks.styles.has_rules_for(test)
+    }
+
+    fn columns(&self, node: NodeRef) -> u32 {
+        self.looks.asks.set(true);
+        let known = self.looks.carousel.borrow();
+        known.columns.get(&node).copied().unwrap_or(0)
     }
 
     fn children(&self, node: NodeRef) -> Vec<NodeRef> {
@@ -301,6 +316,26 @@ impl Page for Scene<'_> {
         element_info(node).map_or((None, None), |own| own.remembered.get())
     }
 
+    fn has_parts(&self) -> bool {
+        self.web.has_transitions(self.document, true)
+    }
+
+    fn parts(&self, node: NodeRef) -> Option<Rc<css::stage::Parts>> {
+        self.web.parts_of(node)
+    }
+
+    fn has_scopes(&self) -> bool {
+        self.web.has_transitions(self.document, false)
+    }
+
+    fn is_scope(&self, node: NodeRef) -> bool {
+        self.web.is_scope(node)
+    }
+
+    fn held_size(&self, node: NodeRef) -> Option<(f64, f64)> {
+        self.web.held_size(node)
+    }
+
     fn forget(&self, node: NodeRef, is_inline: bool) {
         let Some(own) = element_info(node) else {
             return;
@@ -313,7 +348,7 @@ impl Page for Scene<'_> {
         });
     }
 
-    fn content(&self, node: NodeRef) -> Content {
+    fn content(&self, node: NodeRef, style: &Rc<Style>) -> Content {
         let Some(element) = node.as_element() else {
             return Content::Children;
         };
@@ -327,7 +362,6 @@ impl Page for Scene<'_> {
         if element.namespace != Namespace::Html {
             return Content::Children;
         }
-        let style = self.style(node);
         if let Value::Url(address) = style.get(Property::CONTENT)
             && let Some(loaded) = self.web.style_picture(self.document, &address.full, None)
         {
@@ -341,12 +375,12 @@ impl Page for Scene<'_> {
         let content = match element.local.as_str() {
             "br" => Content::Break,
             "wbr" => Content::WordBreak,
-            "img" => image_content(node, &style),
+            "img" => image_content(node, style),
             "canvas" => Content::Replaced(canvas_size(node)),
             "video" => Content::Replaced(self.web.video_natural(node).unwrap_or(framed)),
             "audio" => Content::Replaced(Natural::sized(SOUND_SIZE.0, SOUND_SIZE.1)),
-            "object" | "embed" if styled_picture(node, &style).is_some() => {
-                image_content(node, &style)
+            "object" | "embed" if styled_picture(node, style).is_some() => {
+                image_content(node, style)
             }
             "embed" if !has(node, name::src) && !has(node, name::type_) => Content::Nothing,
             "iframe" | "embed" | "frame" => Content::Replaced(framed),
@@ -358,7 +392,7 @@ impl Page for Scene<'_> {
                 "button" => Content::Control(Rc::new(Control::Button)),
                 _ => Content::Children,
             },
-            "input" => input_content(node, &style),
+            "input" => input_content(node, style),
             "button" => Content::Control(Rc::new(Control::Button)),
             "select" => Content::Control(Rc::new(select_content(node))),
             "textarea" => {
@@ -410,7 +444,7 @@ impl Page for Scene<'_> {
                     | Control::Radio(_)
                     | Control::Range(_)
             )
-        ) && self.style(node).word(Property::APPEARANCE) == Word::NONE;
+        ) && style.word(Property::APPEARANCE) == Word::NONE;
         if is_plain {
             return Content::Children;
         }
@@ -476,6 +510,16 @@ impl Page for Scene<'_> {
 
     fn device(&self) -> Device {
         self.looks.styles.device.get()
+    }
+
+    fn invoker(&self, node: NodeRef) -> Option<NodeRef> {
+        let own = element_info(node).filter(|own| own.is_popover_open.get())?;
+        own.opened_by.get()
+    }
+
+    fn last_option(&self, node: NodeRef, pseudo: Option<PseudoKey>) -> Option<layout::Choice> {
+        self.looks.has_options.set(true);
+        self.looks.options.borrow().get(&(node, pseudo)).cloned()
     }
 
     fn scroll(&self, node: NodeRef) -> (f64, f64) {
@@ -662,10 +706,14 @@ impl Web {
                 return;
             }
             let seen = self.measure_containers(&scene, &view);
-            if *scene.looks.seen.borrow() == seen {
+            let carousel = self.measure_carousel(&scene, &view);
+            let is_same =
+                *scene.looks.seen.borrow() == seen && *scene.looks.carousel.borrow() == carousel;
+            if is_same {
                 return;
             }
             *scene.looks.seen.borrow_mut() = seen;
+            *scene.looks.carousel.borrow_mut() = carousel;
             crate::info::bump();
         }
     }

@@ -102,6 +102,18 @@ impl Matrix {
         })
     }
 
+    /// Returns the map that shows on a plane what this one does to a plane, for
+    /// things that lie in it without depth of their own.
+    #[must_use]
+    pub fn flattened(&self) -> Matrix {
+        let mut own = *self;
+        for at in [2, 6, 8, 9, 11, 14] {
+            own.0[at] = 0.0;
+        }
+        own.0[10] = 1.0;
+        own
+    }
+
     /// Reports whether it maps the plane onto itself.
     pub fn is_flat(&self) -> bool {
         let own = &self.0;

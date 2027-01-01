@@ -18,8 +18,8 @@ const { properties, types, functions } = JSON.parse(readFileSync(input, "utf8"))
 const UNKNOWN = `background-position-block background-position-inline background-repeat-block background-repeat-inline
 block-step bookmark- border-block-clip border-block-end-clip border-block-start-clip border-bottom-clip
 border-boundary border-clip border-inline-clip border-inline-end-clip border-inline-start-clip border-left-clip
-border-limit border-right-clip border-top-clip border-shape box-shadow-
-box-snap caret-animation caret-shape$ caret$ column-wrap copy-into
+border-limit border-right-clip border-top-clip box-shadow-
+box-snap caret-animation caret-shape$ caret$ copy-into
 cue environment fill-break fill-color fill-image fill-origin fill-position fill-repeat fill-size
 float-defer float-offset float-reference flow- footnote- front-limit
 image-animation initial-letter-align initial-letter-wrap inline-sizing input-security
@@ -33,8 +33,8 @@ text-group-align text-spacing$ voice- white-space-trim window-drag word-space-tr
 size$ hyphenate-limit-last hyphenate-limit-lines
 hyphenate-limit-zone inset-front inset-back
 display-visibility overscroll-container-type animation-delay- animation-range-center animation-trigger
-event-trigger pointer-timeline timeline-trigger trigger-scope column-height inset-top inset-right inset-bottom$
-inset-left overflow-clip-margin- path-length reading- math-shift$ view-transition-scope
+event-trigger pointer-timeline timeline-trigger trigger-scope inset-top inset-right inset-bottom$
+inset-left overflow-clip-margin- path-length reading- math-shift$
 glyph-orientation hanging-punctuation hyphenate-limit-chars line-clamp
 scroll-initial-target baseline-source -webkit-user-select`.split(/\s+/);
 

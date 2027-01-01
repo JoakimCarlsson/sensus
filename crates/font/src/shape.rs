@@ -56,6 +56,9 @@ pub struct Font {
     pub face: Arc<Face>,
     /// The places of its axes, empty if they are the usual ones.
     pub places: Vec<f32>,
+    /// The colours of glyphs that have colours of their own, if they are
+    /// others than those of the first palette of the font.
+    pub palette: Option<Arc<Vec<[u8; 4]>>>,
     /// What was found for scripts and features so far.
     plans: Mutex<Vec<(PlanKey, Shared<Plan>)>>,
 }
@@ -66,6 +69,7 @@ impl Clone for Font {
         Font {
             face: Arc::clone(&self.face),
             places: self.places.clone(),
+            palette: self.palette.clone(),
             plans: Mutex::default(),
         }
     }
@@ -194,6 +198,8 @@ struct Shaping<'a> {
     request: &'a Request<'a>,
     /// How many lookups can still be applied.
     budget: usize,
+    /// All glyphs there are or were.
+    seen: Digest,
 }
 
 /// Features that are on without being asked for.
@@ -209,6 +215,7 @@ impl Font {
         Font {
             face,
             places: if is_usual { Vec::new() } else { places },
+            palette: None,
             plans: Mutex::default(),
         }
     }
@@ -348,6 +355,7 @@ impl Font {
             joined: 0,
             request,
             budget: text.len() * 64 + 4096,
+            seen: Digest::default(),
         };
         shaping.map(text, &plan);
         shaping.replace(&plan);
@@ -454,7 +462,7 @@ impl Shaping<'_> {
                     .unwrap_or(c);
             }
             if is_plain {
-                self.push(face.glyph(c), c, cluster);
+                self.push_plain(c, cluster);
                 continue;
             }
             if let Some((_, selector)) = chars.peek().copied().filter(|(_, c)| is_selector(*c)) {
@@ -539,6 +547,33 @@ impl Shaping<'_> {
         true
     }
 
+    /// Adds the glyph of a character of ASCII.
+    fn push_plain(&mut self, c: char, cluster: u32) {
+        let (id, kind) = self.font.face.plain()[c as usize & 127];
+        if kind == 3 || c.is_ascii_control() {
+            self.push(id, c, cluster);
+            return;
+        }
+        self.seen.insert(id);
+        self.items.push(Item {
+            id,
+            c,
+            cluster,
+            mask: ALL,
+            kind,
+            mark_class: 0,
+            joined: 0,
+            part: 0,
+            parts: 1,
+            joiner: Joiner::None,
+            is_hidden: false,
+            is_replaced: false,
+            syllable: 0,
+            role: 0,
+            position: 0,
+        });
+    }
+
     /// Adds a glyph. Control characters other than tabs and line ends show as
     /// the glyph of a missing character, whatever the font has for them.
     fn push(&mut self, id: u16, c: char, cluster: u32) {
@@ -570,6 +605,7 @@ impl Shaping<'_> {
             let is_mark = !c.is_ascii() && !is_hidden && category(c) == Category::NonspacingMark;
             item.kind = if is_mark { 3 } else { 1 };
         }
+        self.seen.insert(item.id);
         self.items.push(item);
     }
 
@@ -647,6 +683,9 @@ impl Shaping<'_> {
 
     /// Applies a lookup to all glyphs.
     fn apply_step(&mut self, step: &Step) {
+        if !step.digest.may_meet(&self.seen) {
+            return;
+        }
         let Some(lookup) = Lookup::new(self.table, step.lookup, self.is_moving) else {
             return;
         };
@@ -665,10 +704,10 @@ impl Shaping<'_> {
         }
         let mut at = 0;
         while at < self.items.len() {
-            let item = self.items[at];
+            let item = &self.items[at];
             let can_start = item.mask & step.mask != 0
                 && step.digest.may_have(item.id)
-                && !self.is_ignored(&lookup, &item);
+                && !self.is_ignored(&lookup, item);
             let end = if can_start {
                 self.apply(&lookup, at, step.value, 0)
             } else {
@@ -767,6 +806,7 @@ impl Shaping<'_> {
     fn set(&mut self, at: usize, id: u16) {
         let mut item = self.items[at];
         item.id = id;
+        self.seen.insert(id);
         item.is_replaced = true;
         self.classify(&mut item);
         self.items[at] = item;

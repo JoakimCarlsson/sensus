@@ -518,7 +518,9 @@
     ],
     "columns": [
       "column-width",
-      "column-count"
+      "column-count",
+      "column-height",
+      "column-wrap"
     ],
     "column-rule": [
       "column-rule-width",
@@ -710,6 +712,11 @@
     "page-break-inside": [
       "break-inside"
     ],
+    "line-clamp": [
+      "max-lines",
+      "block-ellipsis",
+      "continue"
+    ],
     "-webkit-line-clamp": [
       "max-lines",
       "block-ellipsis",
@@ -721,6 +728,11 @@
     "all": []
   },
   "properties": {
+    "view-transition-name": [
+      false,
+      "none",
+      "none | auto | match-element | <custom-ident>"
+    ],
     "cursor": [
       true,
       "auto",
@@ -739,7 +751,7 @@
     "columns": [
       false,
       "auto",
-      "<'column-width'> || <'column-count'>"
+      "[ <'column-width'> || <'column-count'> ] [ / <'column-height'> ]?"
     ],
     "border-top-color": [
       false,
@@ -809,7 +821,7 @@
     "text-align": [
       true,
       "start",
-      "start | end | left | right | center | justify | match-parent | -webkit-center | -webkit-left | -webkit-right"
+      "start | end | left | right | center | justify | match-parent | -webkit-center | -webkit-left | -webkit-right | justify-all"
     ],
     "white-space": [
       true,
@@ -890,6 +902,16 @@
       false,
       "normal",
       "normal | <length-percentage [0,∞]>"
+    ],
+    "column-height": [
+      false,
+      "auto",
+      "auto | <length [0,∞]>"
+    ],
+    "column-wrap": [
+      false,
+      "auto",
+      "auto | nowrap | wrap"
     ],
     "column-fill": [
       false,
@@ -1004,7 +1026,7 @@
     "text-overflow": [
       false,
       "clip",
-      "clip | ellipsis | <string>"
+      "[ clip | ellipsis | <string> ]{1,2}"
     ],
     "text-indent": [
       true,
@@ -1031,6 +1053,11 @@
       "none",
       "none | [ capitalize | uppercase | lowercase ] || full-width || full-size-kana | math-auto"
     ],
+    "word-space-transform": [
+      true,
+      "none",
+      "none | [ space | ideographic-space ] && auto-phrase?"
+    ],
     "text-spacing-trim": [
       true,
       "normal",
@@ -1040,6 +1067,11 @@
       true,
       "no-autospace",
       "normal | no-autospace"
+    ],
+    "text-decoration-skip-spaces": [
+      true,
+      "start end",
+      "none | all | [ start || end ]"
     ],
     "text-decoration-inset": [
       false,
@@ -1066,6 +1098,11 @@
       "space-around",
       "start | center | space-between | space-around"
     ],
+    "ruby-overhang": [
+      true,
+      "auto",
+      "auto | spaces | none"
+    ],
     "ruby-position": [
       true,
       "over",
@@ -1074,7 +1111,7 @@
     "initial-letter": [
       false,
       "normal",
-      "normal | <number [1,∞]> <integer [1,∞]>?"
+      "normal | <number [1,∞]> && [ <integer [1,∞]> | drop | raise ]?"
     ],
     "visibility": [
       true,
@@ -1129,7 +1166,7 @@
     "outline-offset": [
       false,
       "0px",
-      "<length>"
+      "<length> | inset"
     ],
     "overflow-x": [
       false,
@@ -1149,32 +1186,37 @@
     "overscroll-behavior": [
       false,
       "auto",
-      "[ auto | contain | none ]{1,2}"
+      "[ auto | contain | none | chain ]{1,2}"
     ],
     "overscroll-behavior-x": [
       false,
       "auto",
-      "auto | contain | none"
+      "auto | contain | none | chain"
     ],
     "overscroll-behavior-y": [
       false,
       "auto",
-      "auto | contain | none"
+      "auto | contain | none | chain"
     ],
     "overscroll-behavior-block": [
       false,
       "auto",
-      "auto | contain | none"
+      "auto | contain | none | chain"
     ],
     "overscroll-behavior-inline": [
       false,
       "auto",
-      "auto | contain | none"
+      "auto | contain | none | chain"
+    ],
+    "zoom": [
+      false,
+      "1",
+      "normal | <number [0,∞]> | <percentage [0,∞]>"
     ],
     "line-clamp": [
       false,
       "none",
-      "none | <integer [1,∞]>"
+      "none | [ <integer [1,∞]> || auto || [ no-ellipsis | ellipsis | <string> ] ] -webkit-legacy?"
     ],
     "break-before": [
       false,
@@ -1250,6 +1292,11 @@
       false,
       "normal",
       "normal | none | auto | <anchor-name> | match-parent"
+    ],
+    "position-visibility": [
+      false,
+      "anchor-visible",
+      "always | [ anchor-valid || anchor-visible || no-overflow ]"
     ],
     "math-depth": [
       true,
@@ -1436,6 +1483,16 @@
       "auto",
       "auto | <color>"
     ],
+    "caret-shape": [
+      true,
+      "auto",
+      "auto | bar | block | underscore"
+    ],
+    "caret-animation": [
+      true,
+      "auto",
+      "auto | manual"
+    ],
     "scale": [
       false,
       "none",
@@ -1448,8 +1505,8 @@
     ],
     "text-emphasis-position": [
       true,
-      "over",
-      "[ over | under ] && [ right | left ]?"
+      "auto",
+      "auto | [ over | under ] && [ right | left ]?"
     ],
     "text-anchor": [
       true,
@@ -1479,7 +1536,12 @@
     "clip-path": [
       false,
       "none",
-      "none | <url> | [ <basic-shape> || <geometry-box> ]"
+      "none | <url> | [ <basic-shape> || [ <geometry-box> | half-border-box ] ]"
+    ],
+    "border-shape": [
+      false,
+      "none",
+      "none | [ <basic-shape> [ <geometry-box> | half-border-box ]? ]{1,2}"
     ],
     "shape-outside": [
       false,
@@ -1504,12 +1566,13 @@
   },
   "types": {
     "display-inside": "flow | flow-root | table | flex | grid | grid-lanes | ruby",
+    "text-edge": "[ text | ideographic | ideographic-ink | cap | ex ] [ text | ideographic | ideographic-ink | alphabetic ]? | alphabetic",
     "display-legacy": "inline-block | inline-table | inline-flex | inline-grid | -webkit-box | -webkit-inline-box | -webkit-flex | -webkit-inline-flex",
     "content-item": "<string> | <counter()> | <counters()> | <quote> | <attr()>",
     "alt-text": "[ <string> | <counter()> | <counters()> | <attr()> ]+",
     "counter-style": "<symbols()> | <custom-ident>",
     "box-size": "<length-percentage [0,∞]> | stretch | stretch( <length-percentage [0,∞]> ) | -webkit-fill-available | min-content | max-content | fit-content | fit-content( <length-percentage [0,∞]> ) | <calc-size()>",
-    "image": "<url> | <gradient> | <image-set()> | <cross-fade()> | <light-dark-image>",
+    "image": "<url> | <gradient> | <image-set()> | <image()> | <filter()> | <cross-fade()> | <light-dark-image>",
     "gradient": "<linear-gradient()> | <repeating-linear-gradient()> | <radial-gradient()> | <repeating-radial-gradient()> | <conic-gradient()> | <repeating-conic-gradient()>",
     "position-one": "left | center | right | top | bottom | x-start | x-end | y-start | y-end | <length-percentage>",
     "track-size": "<track-breadth> | minmax( <inflexible-breadth> , <track-breadth> ) | fit-content( <length-percentage [0,∞]> )",
@@ -1528,7 +1591,7 @@
     "url-modifier": "<ident>",
     "timeline-range-name": "cover | contain | entry | exit | entry-crossing | exit-crossing | scroll",
     "clip-rect()": "rect( [ <length> | auto ]#{4} | [ <length> | auto ]{4} )",
-    "path()": "path( [ [ nonzero | evenodd ] , ]? <string> )",
+    "path()": "path( <'fill-rule'>? , <string> )",
     "image-set-option": "[ <image> | <string> ] [ <resolution> || type( <string> ) ]?",
     "counter-name": "<custom-ident>",
     "anchor-name": "<dashed-ident>",
@@ -1536,6 +1599,7 @@
     "cross-fade()": "cross-fade( <cf-image># ) | -webkit-cross-fade( <image> , <image> , <alpha-value> )",
     "generic-font-script-specific": "fangsong",
     "image-set()": "image-set( <image-set-option># ) | -webkit-image-set( <image-set-option># )",
+    "image()": "image( <color> ) | image( [ <url> | <string> ] , <color> ) | image( <url> | <string> )",
     "calc-size()": "calc-size( [ auto | min-content | max-content | fit-content | stretch | any | <length-percentage> | content ] , <declaration-value> )",
     "attr()": "attr( <declaration-value> )",
     "symbols()": "symbols( <symbols-type>? <string>+ )",
@@ -1648,6 +1712,9 @@
     ]
   ],
   "words": [
+    "rec2100-pq",
+    "rec2100-hlg",
+    "rec2100-linear",
     "-webkit-box",
     "-webkit-inline-box",
     "-webkit-flex",

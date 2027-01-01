@@ -94,7 +94,10 @@ fn spread(stops: &[Stop], space: Space, way: HueWay) -> Vec<(f32, [f32; 4])> {
         };
         if let Some((from, before)) = last {
             let length = at - from;
-            let is_simple = space == Space::Srgb && middle.is_none();
+            let has_none = [before, color]
+                .iter()
+                .any(|own| own.parts.iter().any(|part| part.is_nan()) || own.alpha.is_nan());
+            let is_simple = space == Space::Srgb && middle.is_none() && !has_none;
             if !is_simple && length > 0.0 {
                 let hint = middle.map(|own| ((own - from) / length).clamp(0.0, 1.0));
                 let curve = |share: f64| match hint {
@@ -103,8 +106,14 @@ fn spread(stops: &[Stop], space: Space, way: HueWay) -> Vec<(f32, [f32; 4])> {
                     Some(hint) if hint >= 1.0 => 0.0,
                     Some(hint) => share.powf(0.5f64.ln() / hint.ln()),
                 };
-                for step in 0..=STEPS {
-                    let share = step as f64 / STEPS as f64;
+                let middle_of = |way: HueWay| numbers(color::mix(before, color, 0.5, space, way));
+                let steps = if middle_of(way) == middle_of(HueWay::Shorter) {
+                    STEPS
+                } else {
+                    2 * STEPS
+                };
+                for step in 0..=steps {
+                    let share = step as f64 / steps as f64;
                     let own = color::mix(before, color, curve(share), space, way);
                     made.push(((from + length * share) as f32, numbers(own)));
                 }

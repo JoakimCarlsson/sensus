@@ -3,15 +3,22 @@
 mod border;
 mod change;
 mod control;
+mod cut;
 mod decor;
 mod gaps;
 pub mod gradient;
 mod outline;
 mod painter;
 pub mod plane;
+mod primitives;
+mod shaped;
+mod snapshot;
+mod source;
 pub mod svg;
 mod text;
 pub mod trace;
+
+pub use snapshot::{Grain, pictures};
 
 use css::Property;
 use css::style::Style;
@@ -33,6 +40,15 @@ pub struct Highlighted {
     pub overlay: css::cascade::Overlay,
 }
 
+/// The pixels of a part of a page.
+#[derive(Clone, Debug)]
+pub struct Picture {
+    /// The pixels.
+    pub surface: Arc<Surface>,
+    /// Where they are in the box they are of, as `x`, `y`, width and height.
+    pub rect: [f64; 4],
+}
+
 /// What painting asks about a page.
 pub trait Stage: Page {
     /// Returns what an element such as a picture, drawing or frame shows.
@@ -46,6 +62,10 @@ pub trait Stage: Page {
 
     /// Returns the highlighted parts of a text, those painted first in front.
     fn highlights(&self, node: NodeRef) -> Vec<Highlighted>;
+
+    /// Reports whether the text in an element is being changed: it has the focus
+    /// and is a field or can be edited.
+    fn is_edited(&self, node: NodeRef) -> bool;
 
     /// Draws a document made of shapes with a size in pixels of the page, onto
     /// some number of pixels. `is_dark` says whether what shows it is dark.
@@ -62,6 +82,18 @@ pub trait Stage: Page {
 
     /// Returns the element an address such as `#name` points to.
     fn target(&self, near: Option<NodeRef>, address: &str) -> Option<NodeRef>;
+
+    /// Returns the picture of an element as it was before the page is changed for
+    /// its view transition.
+    fn frozen_picture(&self, _node: NodeRef) -> Option<Picture> {
+        None
+    }
+
+    /// Returns the picture a view transition of an element has of something with
+    /// a name, as that was before.
+    fn old_picture(&self, _node: NodeRef, _name: dom::Atom) -> Option<Picture> {
+        None
+    }
 }
 
 /// What part of a page is painted, and how.

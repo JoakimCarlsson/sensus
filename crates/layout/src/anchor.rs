@@ -10,7 +10,7 @@ use css::calc::Calc;
 use css::style::Style;
 use css::transform::Matrix;
 use css::value::{Function, Value};
-use css::{Property, Word};
+use css::{Flow, Property, Word};
 use dom::Atom;
 
 /// The properties of sizes: width and height, then the smallest and the largest.
@@ -23,13 +23,11 @@ const SIZES: [Property; 6] = [
     Property::MAX_HEIGHT,
 ];
 
-/// The cells of `position-area` in one direction, as the first line and the
-/// last of the four around the containing block and the anchor.
-type Cells = (u8, u8);
+use css::position_area::Cells;
 
 /// The values that say where a box goes and how large it is, which the
 /// fallbacks of `position-try-fallbacks` change.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Placing {
     /// The insets, clockwise from the top.
     inset: [Value; 4],
@@ -41,6 +39,71 @@ pub struct Placing {
     align: [Value; 2],
     /// The cells of `position-area` across and down.
     area: Option<[Cells; 2]>,
+    /// `position-anchor`.
+    anchor: Value,
+}
+
+/// The fallback a box placed by an anchor was given.
+#[derive(Clone, PartialEq)]
+pub struct Choice {
+    /// Its place in `position-try-fallbacks`, counted from 1, or 0 for the
+    /// values of the box itself.
+    pub entry: usize,
+    /// How the lines of the containing block run.
+    pub around: Flow,
+    /// What the fallbacks were when it was chosen. It counts only while they
+    /// stay the same.
+    stamp: Stamp,
+}
+
+/// The values of `position-try-fallbacks` and `position-try-order` and what
+/// the named rules of `@position-try` come to.
+#[derive(Clone, PartialEq)]
+struct Stamp {
+    /// The value of `position-try-fallbacks`.
+    fallbacks: Value,
+    /// The value of `position-try-order`.
+    order: Value,
+    /// What the named rules make of the values that place the box.
+    rules: Vec<Placing>,
+}
+
+impl Stamp {
+    /// Reads the stamp of a style, in a holder whose lines run as `axes` says.
+    fn of(style: &Style, axes: Axes) -> Stamp {
+        let tried = style.tried.iter().flat_map(|list| list.iter());
+        Stamp {
+            fallbacks: style.get(Property::POSITION_TRY_FALLBACKS).clone(),
+            order: style.get(Property::POSITION_TRY_ORDER).clone(),
+            rules: tried.map(|(_, own)| Placing::of(own, axes)).collect(),
+        }
+    }
+}
+
+impl Choice {
+    /// Returns the choice of an entry for a box with a style, in a holder
+    /// whose lines run as `axes` says.
+    pub fn new(entry: usize, style: &Style, axes: Axes) -> Choice {
+        Choice {
+            entry,
+            around: flow_of(axes),
+            stamp: Stamp::of(style, axes),
+        }
+    }
+
+    /// Reports whether the choice still counts for a box with a style.
+    pub fn counts(&self, style: &Style, axes: Axes) -> bool {
+        self.stamp == Stamp::of(style, axes)
+    }
+}
+
+/// Returns how lines run the way styles say it.
+fn flow_of(axes: Axes) -> Flow {
+    Flow {
+        is_vertical: axes.is_vertical,
+        is_flipped: axes.is_flipped,
+        is_reversed: axes.is_reversed != axes.is_rising,
+    }
 }
 
 /// What a [`Placing`] comes to for a box and its anchor.
@@ -49,6 +112,11 @@ pub struct Resolved {
     pub area: Bounds,
     /// The insets.
     pub inset: Sides<Option<Len>>,
+    /// How far the edges of a `position-area` are inside the containing block,
+    /// which a box that overflows may be moved into.
+    pub spill: Sides<Len>,
+    /// Whether it is placed by `position-area`.
+    pub is_area: bool,
     /// The margins that are not `auto`.
     pub margin: Sides<Option<Len>>,
     /// The width and height that are taken from the anchor.
@@ -57,6 +125,9 @@ pub struct Resolved {
     pub align: [Placement; 2],
     /// The middle of the anchor, for `anchor-center`.
     pub center: Option<Offset>,
+    /// The least and most width and height, where they are taken from the
+    /// anchor or differ from those of the box.
+    pub limits: [[Option<Len>; 2]; 2],
 }
 
 /// What values are worked out against.
@@ -73,6 +144,9 @@ pub struct Context<'a> {
     pub page: &'a dyn Page,
     /// How the lines of the holder run.
     pub axes: Axes,
+    /// What `position-anchor` of the placed box is for the values at hand, if
+    /// a fallback says something else than its style.
+    pub position_anchor: Option<&'a Value>,
 }
 
 /// Reports whether a value has `anchor()` or `anchor-size()` in it.
@@ -101,10 +175,76 @@ pub fn is_used(style: &Style) -> bool {
     let mut values = properties.map(|property| style.get(*property));
     !style.get(Property::POSITION_AREA).is(Word::NONE)
         || !style.get(Property::POSITION_TRY_FALLBACKS).is(Word::NONE)
-        || [Property::ALIGN_SELF, Property::JUSTIFY_SELF]
-            .into_iter()
-            .any(|property| align::read(style.get(property)).word == Word::ANCHOR_CENTER)
+        || matches!(style.get(Property::POSITION_ANCHOR), Value::Name(_))
+        || asks(style, Word::NO_OVERFLOW)
+        || is_anchor_centered(style)
         || values.any(has_anchor)
+}
+
+/// Reports whether a box is put in the middle of its anchor on a direction.
+fn is_anchor_centered(style: &Style) -> bool {
+    [Property::ALIGN_SELF, Property::JUSTIFY_SELF]
+        .into_iter()
+        .any(|property| align::read(style.get(property)).word == Word::ANCHOR_CENTER)
+}
+
+/// Reports whether `position-visibility` of a style has a keyword.
+fn asks(style: &Style, word: Word) -> bool {
+    let items = style.get(Property::POSITION_VISIBILITY).items();
+    items.iter().any(|item| item.is(word))
+}
+
+/// Reports whether a value refers to the default anchor: whether it has
+/// `anchor()` or `anchor-size()` without a name.
+fn refers_to_default(value: &Value) -> bool {
+    let is_unnamed = |function: &Function| {
+        !function
+            .items
+            .iter()
+            .take_while(|item| **item != Value::Mark(','))
+            .any(|item| matches!(item, Value::Name(_)))
+    };
+    match value {
+        Value::Function(function) if has_anchor(value) => is_unnamed(function),
+        Value::Calc(calc) if calc_has_anchor(calc) => {
+            let found = std::cell::Cell::new(false);
+            let _ = calc.map(&|leaf| {
+                found.set(found.get() || refers_to_default(leaf));
+                leaf.clone()
+            });
+            found.get()
+        }
+        _ => false,
+    }
+}
+
+/// What an anchor is looked for as.
+#[derive(Clone, Copy)]
+enum Wanted {
+    /// The last box with a name, among those a scope limits it to.
+    Named(Atom, Option<BoxId>),
+    /// A certain box.
+    Box(BoxId),
+}
+
+/// An anchor that was found.
+#[derive(Clone, Copy)]
+struct Found {
+    /// Its box.
+    id: BoxId,
+    /// Its border box, from the corner of the holder.
+    bounds: Bounds,
+    /// Whether any of it can be seen.
+    is_seen: bool,
+}
+
+/// What is around the boxes that are looked through for an anchor.
+#[derive(Clone, Copy)]
+struct Around {
+    /// Where they are.
+    place: Place,
+    /// The sides that cut them off, from the left one on, if any do.
+    clip: Option<[f64; 4]>,
 }
 
 impl Placing {
@@ -115,25 +255,32 @@ impl Placing {
             inset: INSETS.map(|property| style.get(property).clone()),
             margin: MARGINS.map(|property| style.get(property).clone()),
             size: SIZES.map(|property| style.get(property).clone()),
-            area: read_area(style.get(Property::POSITION_AREA).items(), axes),
+            area: css::position_area::cells(
+                style.get(Property::POSITION_AREA).items(),
+                flow_of(axes),
+                style.flow(),
+            ),
             align: if axes.is_vertical {
                 [Property::ALIGN_SELF, Property::JUSTIFY_SELF]
             } else {
                 [Property::JUSTIFY_SELF, Property::ALIGN_SELF]
             }
             .map(|property| style.get(property).clone()),
+            anchor: style.get(Property::POSITION_ANCHOR).clone(),
         }
     }
 
     /// Returns the placings to try one after the other: this one and what
-    /// `position-try-fallbacks` of a style makes of it.
-    pub fn with_fallbacks(self, style: &Style, axes: Axes) -> Vec<Placing> {
+    /// `position-try-fallbacks` of a style makes of it, each with its place in
+    /// that value, counted from 1, and 0 for this one.
+    pub fn with_fallbacks(self, style: &Style, axes: Axes) -> Vec<(usize, Placing)> {
         let value = style.get(Property::POSITION_TRY_FALLBACKS);
-        let mut made = vec![self];
+        let mut made = vec![(0, self)];
         if value.is(Word::NONE) {
             return made;
         }
-        for entry in value.items().split(|item| *item == Value::Mark(',')) {
+        let entries = value.items().split(|item| *item == Value::Mark(','));
+        for (at, entry) in entries.enumerate() {
             let entry = match entry {
                 [Value::List(items)] => &items[..],
                 entry => entry,
@@ -150,12 +297,16 @@ impl Placing {
                     };
                     Placing::of(other, axes)
                 }
-                None => made[0].clone(),
+                None => made[0].1.clone(),
             };
             let tactics = entry.iter().filter_map(Value::word).filter(|word| {
                 matches!(
                     *word,
-                    Word::FLIP_BLOCK | Word::FLIP_INLINE | Word::FLIP_START
+                    Word::FLIP_BLOCK
+                        | Word::FLIP_INLINE
+                        | Word::FLIP_START
+                        | Word::FLIP_X
+                        | Word::FLIP_Y
                 )
             });
             let mut is_known = false;
@@ -164,18 +315,21 @@ impl Placing {
                 match tactic {
                     Word::FLIP_START => own.swap_axes(),
                     Word::FLIP_BLOCK => own.mirror(axes.is_vertical),
+                    Word::FLIP_X => own.mirror(true),
+                    Word::FLIP_Y => own.mirror(false),
                     _ => own.mirror(!axes.is_vertical),
                 }
             }
             if !is_known && name.is_none() {
-                let Some(area) = read_area(entry, axes) else {
+                let cells = css::position_area::cells(entry, flow_of(axes), style.flow());
+                let Some(area) = cells else {
                     continue;
                 };
                 own.area = Some(area);
                 is_known = true;
             }
             if is_known || name.is_some() {
-                made.push(own);
+                made.push((at + 1, own));
             }
         }
         made
@@ -212,8 +366,10 @@ impl Placing {
             *cells = (3 - cells.1, 3 - cells.0);
         }
         let mirrored = |function: &Function| mirrored(function, is_x);
-        for value in self.inset.iter_mut().chain(&mut self.margin) {
-            *value = mapped(value, &mirrored);
+        for sides in [&mut self.inset, &mut self.margin] {
+            for side in [one, other] {
+                sides[side] = mapped(&sides[side], &mirrored);
+            }
         }
         let align = &mut self.align[usize::from(!is_x)];
         *align = match &*align {
@@ -233,6 +389,10 @@ impl Placing {
 
     /// Works out what the values come to.
     pub fn resolve(&self, context: &Context, style: &Style) -> Resolved {
+        let context = &Context {
+            position_anchor: Some(&self.anchor),
+            ..*context
+        };
         let anchor = context.anchor(style, None);
         let mut area = context.area;
         let cells = self.area.filter(|_| anchor.is_some());
@@ -314,7 +474,10 @@ impl Placing {
         let size = std::array::from_fn(|axis| {
             let value = &self.size[axis];
             let limits = [&self.size[axis + 2], &self.size[axis + 4]];
-            if !has_anchor(value) && !limits.into_iter().any(has_anchor) {
+            let is_own = [axis, axis + 2, axis + 4]
+                .into_iter()
+                .all(|at| !has_anchor(&self.size[at]) && self.size[at] == *style.get(SIZES[at]));
+            if is_own {
                 return None;
             }
             let whole = [area.size.width, area.size.height][axis];
@@ -329,38 +492,133 @@ impl Placing {
             let own = most.map_or(own, |most| own.min(most));
             Some(own.max(read(limits[0]).unwrap_or(Len::ZERO)))
         });
+        let limits = std::array::from_fn(|axis| {
+            let whole = [area.size.width, area.size.height][axis];
+            let side = if axis == 0 { 3 } else { 0 };
+            [axis + 2, axis + 4].map(|at| {
+                let value = &self.size[at];
+                let is_own = !has_anchor(value) && *value == *style.get(SIZES[at]);
+                let found = (!is_own && value.word().is_none())
+                    .then(|| context.length(value, style, area, side, whole));
+                found.flatten()
+            })
+        });
+        let room = Sides::from_fn(|side| match side {
+            0 => area.at.y - context.area.at.y,
+            1 => context.area.right() - area.right(),
+            2 => context.area.bottom() - area.bottom(),
+            _ => area.at.x - context.area.at.x,
+        });
+        let spill = Sides::from_fn(|side| {
+            let is_inside = room[side] >= Len::ZERO && room[(side + 2) % 4] >= Len::ZERO;
+            if cells.is_some() && is_inside {
+                room[side]
+            } else {
+                Len::ZERO
+            }
+        });
         Resolved {
             area,
             inset,
             margin,
             size,
             align,
+            spill,
+            is_area: cells.is_some(),
             center,
+            limits,
         }
     }
 }
 
 impl Context<'_> {
+    /// Reports whether a box that was placed is to be hidden, given whether it
+    /// fits where it is.
+    pub fn hides(&self, style: &Style, fits: bool) -> bool {
+        if asks(style, Word::NO_OVERFLOW) && !fits {
+            return true;
+        }
+        if asks(style, Word::ANCHOR_VISIBLE)
+            && self.anchor(style, None).is_some()
+            && self.found(None).is_some_and(|found| !found.is_seen)
+        {
+            return true;
+        }
+        let values = INSETS.iter().chain(&MARGINS).chain(&SIZES);
+        asks(style, Word::ANCHOR_VALID)
+            && self.found(None).is_none()
+            && (!style.get(Property::POSITION_AREA).is(Word::NONE)
+                || is_anchor_centered(style)
+                || values
+                    .into_iter()
+                    .any(|property| refers_to_default(style.get(*property))))
+    }
+
     /// Returns the border box of an anchor, from the corner of the holder: that
-    /// of `name`, or else of the one `position-anchor` says.
-    fn anchor(&self, style: &Style, name: Option<Atom>) -> Option<Bounds> {
-        let name = name.or_else(|| match style.get(Property::POSITION_ANCHOR) {
-            Value::Name(name) => Some(*name),
-            _ => None,
-        })?;
-        let scope = self.scope(self.id, name);
-        let mut found: Option<(BoxId, Bounds)> = None;
+    /// of `name`, or else the default one.
+    fn anchor(&self, _: &Style, name: Option<Atom>) -> Option<Bounds> {
+        self.found(name).map(|found| found.bounds)
+    }
+
+    /// Finds the anchor with a name, or else the default one.
+    fn found(&self, name: Option<Atom>) -> Option<Found> {
+        let wanted = match name {
+            Some(name) => Wanted::Named(name, self.scope(self.id, name)),
+            None => self.default_anchor()?,
+        };
         let scroll = match self.holder.id == BoxId::VIEW && self.is_window_fixed(self.id) {
             true => self.page.window_scroll(),
             false => (0.0, 0.0),
         };
-        let start = Place {
-            x: -scroll.0,
-            y: -scroll.1,
-            map: None,
+        let start = Around {
+            place: Place {
+                x: -scroll.0,
+                y: -scroll.1,
+                map: None,
+            },
+            clip: None,
         };
-        self.find(self.holder, start, name, scope, &mut found);
-        found.map(|(_, bounds)| bounds)
+        let mut found = None;
+        self.find(self.holder, start, wanted, &mut found);
+        found
+    }
+
+    /// Returns what `position-anchor` of the placed box says its anchor is.
+    fn default_anchor(&self) -> Option<Wanted> {
+        let mut at = self.id;
+        loop {
+            let style = &self.tree[at].style;
+            let given = self.position_anchor.filter(|_| at == self.id);
+            let value = given.unwrap_or_else(|| style.get(Property::POSITION_ANCHOR));
+            if let Value::Name(name) = value {
+                return Some(Wanted::Named(*name, self.scope(self.id, *name)));
+            }
+            match value.word()? {
+                Word::MATCH_PARENT => {
+                    at = self.tree[at].parent;
+                    if at == BoxId::VIEW || !self.tree[at].is(flag::OUT) {
+                        return None;
+                    }
+                }
+                Word::AUTO => return self.implicit_anchor(at),
+                Word::NORMAL if !style.get(Property::POSITION_AREA).is(Word::NONE) => {
+                    return self.implicit_anchor(at);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Returns the anchor a box has without naming one: the element a
+    /// pseudo-element is of, or what opened a popover.
+    fn implicit_anchor(&self, id: BoxId) -> Option<Wanted> {
+        let own = &self.tree[id];
+        let node = own.node?;
+        let node = match own.pseudo {
+            Some(_) => node,
+            None => self.page.invoker(node)?,
+        };
+        self.tree.by_node.get(&node).map(|id| Wanted::Box(*id))
     }
 
     /// Reports whether a box stays where it is when the window is scrolled.
@@ -368,23 +626,16 @@ impl Context<'_> {
         self.tree[id].style.word(Property::POSITION) == Word::FIXED
     }
 
-    /// Looks in a fragment for the last box with a name of an anchor.
-    fn find(
-        &self,
-        fragment: &Fragment,
-        around: Place,
-        name: Atom,
-        scope: Option<BoxId>,
-        found: &mut Option<(BoxId, Bounds)>,
-    ) {
+    /// Looks in a fragment for the last box that is wanted.
+    fn find(&self, fragment: &Fragment, around: Around, wanted: Wanted, found: &mut Option<Found>) {
         for child in &fragment.children {
             let own = &child.fragment;
-            let mut place = around;
+            let mut place = around.place;
             place.x += child.place().x.to_f64();
             place.y += child.place().y.to_f64();
             if fragment.id == BoxId::VIEW && self.is_window_fixed(child.fragment.id) {
-                place.x -= around.x;
-                place.y -= around.y;
+                place.x -= around.place.x;
+                place.y -= around.place.y;
             }
             let id = own.id;
             let style = &self.tree[id].style;
@@ -401,24 +652,68 @@ impl Context<'_> {
                     map: Some(place.matrix().after(&map)),
                 };
             }
-            let is_named = matches!(own.shape, Shape::Block | Shape::Inline(..))
-                && !self.tree[id].is(flag::ANONYMOUS)
-                && names(style.get(Property::ANCHOR_NAME), name);
-            if is_named && id != self.id && self.scope(id, name) == scope {
-                let size = [own.size.width.to_f64(), own.size.height.to_f64()];
+            let is_part = matches!(own.shape, Shape::Block | Shape::Inline(..))
+                && !self.tree[id].is(flag::ANONYMOUS | flag::MARKER);
+            let is_wanted = is_part
+                && id != self.id
+                && match wanted {
+                    Wanted::Named(name, scope) => {
+                        names(style.get(Property::ANCHOR_NAME), name)
+                            && self.scope(id, name) == scope
+                    }
+                    Wanted::Box(other) => other == id,
+                };
+            let size = [own.size.width.to_f64(), own.size.height.to_f64()];
+            if is_wanted {
                 let [x, y, width, height] = place.bounds([0.0, 0.0, size[0], size[1]]);
+                let is_seen = !own.is_hidden
+                    && style.word(Property::VISIBILITY) == Word::VISIBLE
+                    && around.clip.is_none_or(|[left, top, right, bottom]| {
+                        x < right && x + width > left && y < bottom && y + height > top
+                            || (width == 0.0 || height == 0.0)
+                                && x <= right
+                                && x + width >= left
+                                && y <= bottom
+                                && y + height >= top
+                    });
                 let bounds = Bounds::new(
                     Offset::new(Len::px(x), Len::px(y)),
                     Size::new(Len::px(width), Len::px(height)),
                 );
                 match found {
-                    Some((known, all)) if *known == id => *all = joined(*all, bounds),
-                    Some((known, _)) if known.0 > id.0 => {}
-                    _ => *found = Some((id, bounds)),
+                    Some(known) if known.id == id => {
+                        known.bounds = joined(known.bounds, bounds);
+                        known.is_seen |= is_seen;
+                    }
+                    Some(known) if known.id.0 > id.0 => {}
+                    _ => {
+                        *found = Some(Found {
+                            id,
+                            bounds,
+                            is_seen,
+                        });
+                    }
                 }
             }
             if self.tree[id].is(flag::SKIPS) && !self.is_inside(self.id, id) {
                 continue;
+            }
+            let mut clip = around.clip;
+            if is_box && self.tree[id].is(flag::CLIPS) {
+                let port = own.padding_box();
+                let [x, y, width, height] = place.bounds(crate::view::pixels(&port));
+                let [left, top, right, bottom] = clip.unwrap_or([
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                    f64::INFINITY,
+                ]);
+                clip = Some([
+                    left.max(x),
+                    top.max(y),
+                    right.min(x + width),
+                    bottom.min(y + height),
+                ]);
             }
             let scroll = match self.tree[id].node {
                 Some(node) if is_box && self.tree[id].is(flag::CLIPS) => self.page.scroll(node),
@@ -426,7 +721,7 @@ impl Context<'_> {
             };
             place.x -= scroll.0;
             place.y -= scroll.1;
-            self.find(own, place, name, scope, found);
+            self.find(own, Around { place, clip }, wanted, found);
         }
     }
 
@@ -584,12 +879,7 @@ impl Context<'_> {
 /// Reports whether the first edge of a direction is at the right, or at the
 /// bottom.
 fn is_reversed(axes: Axes, is_x: bool) -> bool {
-    match (axes.is_vertical, is_x) {
-        (true, true) => axes.is_flipped,
-        (false, true) => axes.is_reversed,
-        (true, false) => axes.is_reversed != axes.is_rising,
-        (false, false) => false,
-    }
+    css::position_area::is_reversed(flow_of(axes), is_x)
 }
 
 /// Reports whether a value of `anchor-name` or `anchor-scope` has a name.
@@ -691,73 +981,4 @@ fn swapped_word(word: Word) -> Word {
         Word::INLINE => Word::BLOCK,
         other => other,
     }
-}
-
-/// Reads the value of `position-area` as cells across and down, for a holder
-/// whose lines run as `axes` says.
-fn read_area(items: &[Value], axes: Axes) -> Option<[Cells; 2]> {
-    let mut words = items.iter().filter_map(Value::word).map(|word| {
-        let name = word.name();
-        let name = name.strip_prefix("self-").unwrap_or(name);
-        let (is_span, name) = match name.strip_prefix("span-") {
-            Some(rest) => (true, rest.strip_prefix("self-").unwrap_or(rest)),
-            None => (false, name),
-        };
-        let (axis, side) = match name {
-            "left" | "right" => (Some(0), name),
-            "top" | "bottom" => (Some(1), name),
-            "x-start" => (Some(0), "start"),
-            "x-end" => (Some(0), "end"),
-            "y-start" => (Some(1), "start"),
-            "y-end" => (Some(1), "end"),
-            "block-start" => (Some(usize::from(!axes.is_vertical)), "start"),
-            "block-end" => (Some(usize::from(!axes.is_vertical)), "end"),
-            "inline-start" => (Some(usize::from(axes.is_vertical)), "start"),
-            "inline-end" => (Some(usize::from(axes.is_vertical)), "end"),
-            other => (None, other),
-        };
-        (axis, is_span, side)
-    });
-    let first = words.next()?;
-    let second = words.next();
-    if first.2 == "none" {
-        return None;
-    }
-    let (block, inline) = (
-        usize::from(!axes.is_vertical),
-        usize::from(axes.is_vertical),
-    );
-    let cells = |axis: usize, (_, is_span, side): (Option<usize>, bool, &str)| {
-        let low: Cells = if is_span { (0, 2) } else { (0, 1) };
-        let high: Cells = if is_span { (1, 3) } else { (2, 3) };
-        match side {
-            "left" | "top" => low,
-            "right" | "bottom" => high,
-            "start" if is_reversed(axes, axis == 0) => high,
-            "start" => low,
-            "end" if is_reversed(axes, axis == 0) => low,
-            "end" => high,
-            "center" => (1, 2),
-            _ => (0, 3),
-        }
-    };
-    let mut made = [(0, 3); 2];
-    match second {
-        Some(second) => {
-            let one = first
-                .0
-                .or_else(|| second.0.map(|axis| 1 - axis))
-                .unwrap_or(block);
-            made[one] = cells(one, first);
-            made[1 - one] = cells(1 - one, second);
-        }
-        None => match first.0 {
-            Some(axis) => made[axis] = cells(axis, first),
-            None => {
-                made[block] = cells(block, first);
-                made[inline] = cells(inline, first);
-            }
-        },
-    }
-    Some(made)
 }

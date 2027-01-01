@@ -19,6 +19,12 @@ impl Stage for Scene<'_> {
         self.highlighted(node)
     }
 
+    fn is_edited(&self, node: NodeRef) -> bool {
+        let focused = crate::document::info(node.owner()).and_then(|info| info.focused.get());
+        let is_field = || node.is_html(name::input) || node.is_html(name::textarea);
+        focused == Some(node) && (is_field() || crate::html::is_host(node))
+    }
+
     fn shown(&self, node: NodeRef, size: (u32, u32), is_smooth: bool) -> Option<Arc<Surface>> {
         let is_looking = self.web.plays.is_looking();
         if node.is_html(name::canvas) {
@@ -57,6 +63,14 @@ impl Stage for Scene<'_> {
                 .shown_pixels(&loaded, if is_smooth { size } else { own });
         };
         Some(draw(document))
+    }
+
+    fn old_picture(&self, node: NodeRef, name: dom::Atom) -> Option<render::Picture> {
+        self.web.old_picture(node, name)
+    }
+
+    fn frozen_picture(&self, node: NodeRef) -> Option<render::Picture> {
+        self.web.frozen_picture(node)
     }
 
     fn pixels(&self, address: &str, style: &Rc<Style>) -> Option<Arc<Surface>> {
@@ -137,7 +151,10 @@ impl Web {
 
     /// Paints a part of a document, if a window shows it.
     pub fn shoot(&self, document: NodeRef, shot: &Shot) -> Option<Surface> {
-        let (scene, view) = self.view_of(document)?;
+        let (scene, view) = match self.paused_view(document) {
+            Some(view) => (self.scene(document)?, view),
+            None => self.view_of(document)?,
+        };
         if self.plays.is_looking() {
             render::record(&view, &scene, shot, true);
             return None;

@@ -636,6 +636,8 @@ pub struct Departure {
     /// The name of the frame element that wanted it, or nothing if something
     /// else did.
     pub owner: &'static str,
+    /// Whether the browser itself asked for it, as for an address the user typed.
+    pub is_typed: bool,
 }
 
 impl Departure {
@@ -644,6 +646,7 @@ impl Departure {
         Departure {
             start: Instant::now(),
             owner: "",
+            is_typed: false,
         }
     }
 }

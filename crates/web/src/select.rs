@@ -183,7 +183,7 @@ pub fn option_text(option: NodeRef) -> String {
     let mut text = String::new();
     let mut walk = option.descendants();
     while let Some(node) = walk.next() {
-        if crate::script::is_script(node) {
+        if crate::script::is_script(node) || node.is_html(name::img) {
             walk.skip_children(node);
         } else if let Some(own) = node.as_text() {
             text.push_str(&own);

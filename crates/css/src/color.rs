@@ -7,6 +7,7 @@ use crate::style::Basis;
 use crate::token::Token;
 use crate::value::{Unit, Value, write_number};
 use crate::word::Word;
+use std::cell::Cell;
 use std::fmt::Write;
 
 /// A colour of sRGB with 8 bits each for red, green, blue and opacity.
@@ -62,6 +63,9 @@ pub enum Space {
     A98,
     ProPhoto,
     Rec2020,
+    Rec2100Pq,
+    Rec2100Hlg,
+    Rec2100Linear,
     XyzD50,
     XyzD65,
     Lab,
@@ -83,6 +87,9 @@ impl Space {
             Word::A98_RGB => Space::A98,
             Word::PROPHOTO_RGB => Space::ProPhoto,
             Word::REC2020 => Space::Rec2020,
+            Word::REC2100_PQ => Space::Rec2100Pq,
+            Word::REC2100_HLG => Space::Rec2100Hlg,
+            Word::REC2100_LINEAR => Space::Rec2100Linear,
             Word::XYZ_D50 => Space::XyzD50,
             Word::XYZ | Word::XYZ_D65 => Space::XyzD65,
             Word::LAB => Space::Lab,
@@ -105,6 +112,9 @@ impl Space {
             Space::A98 => "a98-rgb",
             Space::ProPhoto => "prophoto-rgb",
             Space::Rec2020 => "rec2020",
+            Space::Rec2100Pq => "rec2100-pq",
+            Space::Rec2100Hlg => "rec2100-hlg",
+            Space::Rec2100Linear => "rec2100-linear",
             Space::XyzD50 => "xyz-d50",
             Space::XyzD65 => "xyz-d65",
             Space::Lab => "lab",
@@ -449,6 +459,66 @@ const OKLAB_LMS: [[f64; 3]; 3] = [
 /// The white of D50.
 const WHITE_D50: [f64; 3] = [0.3457 / 0.3585, 1.0, (1.0 - 0.3457 - 0.3585) / 0.3585];
 
+/// The constants of the perceptual quantizer of BT.2100: the two exponents
+/// and the three of the ratio.
+const PQ: [f64; 5] = [
+    2610.0 / 16384.0,
+    2523.0 / 32.0,
+    3424.0 / 4096.0,
+    2413.0 / 128.0,
+    2392.0 / 128.0,
+];
+
+/// The luminance in cd/m² that standard white has in high dynamic range.
+const PQ_WHITE: f64 = 203.0 / 10000.0;
+
+/// The constants `a`, `b` and `c` of the hybrid log-gamma curve of BT.2100.
+const HLG: [f64; 3] = [0.178_832_77, 0.284_668_92, 0.559_910_73];
+
+/// Returns the light of a `rec2100-pq` signal, where 1 is standard white.
+fn pq_to_linear(value: f64) -> f64 {
+    let [m1, m2, c1, c2, c3] = PQ;
+    let root = value.abs().powf(1.0 / m2);
+    let light = ((root - c1).max(0.0) / (c2 - c3 * root)).powf(1.0 / m1);
+    (light / PQ_WHITE).copysign(value)
+}
+
+/// Returns the `rec2100-pq` signal of some light.
+fn linear_to_pq(value: f64) -> f64 {
+    let [m1, m2, c1, c2, c3] = PQ;
+    let power = (value.abs() * PQ_WHITE).powf(m1);
+    let signal = ((c1 + c2 * power) / (1.0 + c3 * power)).powf(m2);
+    signal.copysign(value)
+}
+
+/// Returns the scene light of a hybrid log-gamma signal, up to 1.
+fn hlg_scene(signal: f64) -> f64 {
+    let [a, b, c] = HLG;
+    if signal <= 0.5 {
+        signal * signal / 3.0
+    } else {
+        (((signal - c) / a).exp() + b) / 12.0
+    }
+}
+
+/// Returns the light of a `rec2100-hlg` signal. A signal of 0.75 is standard
+/// white, which is 1.
+fn hlg_to_linear(value: f64) -> f64 {
+    (hlg_scene(value.abs()) / hlg_scene(0.75)).copysign(value)
+}
+
+/// Returns the `rec2100-hlg` signal of some light.
+fn linear_to_hlg(value: f64) -> f64 {
+    let [a, b, c] = HLG;
+    let scene = value.abs() * hlg_scene(0.75);
+    let signal = if scene <= 1.0 / 12.0 {
+        (3.0 * scene).sqrt()
+    } else {
+        a * (12.0 * scene - b).ln() + c
+    };
+    signal.copysign(value)
+}
+
 /// Removes the curve of sRGB.
 pub fn to_linear(value: f64) -> f64 {
     let size = value.abs();
@@ -592,6 +662,9 @@ impl Exact {
                 let linear = parts.map(|part| part.abs().powf(2.4).copysign(part));
                 multiply(&REC2020_XYZ, linear)
             }
+            Space::Rec2100Pq => multiply(&REC2020_XYZ, parts.map(pq_to_linear)),
+            Space::Rec2100Hlg => multiply(&REC2020_XYZ, parts.map(hlg_to_linear)),
+            Space::Rec2100Linear => multiply(&REC2020_XYZ, parts),
             Space::XyzD50 => multiply(&D50_D65, parts),
             Space::XyzD65 => parts,
             Space::Lab | Space::Lch => {
@@ -672,6 +745,9 @@ impl Exact {
                 let linear = multiply(&XYZ_REC2020, xyz);
                 linear.map(|part| part.abs().powf(1.0 / 2.4).copysign(part))
             }
+            Space::Rec2100Pq => multiply(&XYZ_REC2020, xyz).map(linear_to_pq),
+            Space::Rec2100Hlg => multiply(&XYZ_REC2020, xyz).map(linear_to_hlg),
+            Space::Rec2100Linear => multiply(&XYZ_REC2020, xyz),
             Space::XyzD50 => multiply(&D65_D50, xyz),
             Space::XyzD65 => xyz,
             Space::Lab | Space::Lch => {
@@ -904,6 +980,29 @@ pub fn mix(one: Exact, other: Exact, share: f64, space: Space, way: HueWay) -> E
     }
 }
 
+thread_local! {
+    /// The accent of the element whose values are being computed, unless
+    /// `accent-color` leaves it to the system.
+    static ACCENT: Cell<Option<Rgba>> = const { Cell::new(None) };
+}
+
+/// Sets what the system colors of the accent stand for while values are
+/// computed, and returns what they stood for.
+pub fn set_accent(accent: Option<Rgba>) -> Option<Rgba> {
+    ACCENT.replace(accent)
+}
+
+/// Returns black or white, whichever is easier to read on an accent.
+fn on_accent(accent: Rgba) -> Rgba {
+    let [red, green, blue, _] = accent.0.map(f64::from);
+    let brightness = 0.299 * red + 0.587 * green + 0.114 * blue;
+    if brightness > 150.0 {
+        Rgba::BLACK
+    } else {
+        Rgba::WHITE
+    }
+}
+
 /// What colours are worked out with.
 #[derive(Clone, Copy, Debug)]
 pub struct Surroundings<'a> {
@@ -962,6 +1061,12 @@ impl Color {
                 let (name, light, dark) = SYSTEM[*place];
                 if name == "highlight" {
                     return Some(Rgba([0, 65, 198, 204]).into());
+                }
+                if let Some(accent) = ACCENT.get().filter(|_| name.starts_with("accentcolor")) {
+                    return Some(match name {
+                        "accentcolor" => accent.into(),
+                        _ => on_accent(accent).into(),
+                    });
                 }
                 Some(Rgba::opaque(if around.is_dark { dark } else { light }).into())
             }

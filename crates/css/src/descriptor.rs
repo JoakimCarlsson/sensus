@@ -188,6 +188,68 @@ fn call(text: &str) -> Option<(String, &str, &str)> {
     None
 }
 
+/// Returns the types in the text of a descriptor of `@view-transition`, or
+/// nothing if it is wrong.
+pub fn transition_types(text: &str) -> Option<Vec<String>> {
+    let words = words(text);
+    if let [Token::Ident(word)] = &words[..]
+        && word.eq_ignore_ascii_case("none")
+    {
+        return Some(Vec::new());
+    }
+    let read = |token: &Token| match token {
+        Token::Ident(name) => {
+            let is_word = Word::find(name)
+                .is_some_and(|word| word.is_global() || matches!(word, Word::NONE | Word::DEFAULT));
+            (!is_word && !name.starts_with("-ua-")).then(|| name.to_string())
+        }
+        _ => None,
+    };
+    words.iter().map(read).collect()
+}
+
+/// Returns the types that a rule `@view-transition` with some descriptors gives
+/// the view transitions between documents, or nothing if it wants none.
+pub fn crossing(list: &[(Box<str>, Box<str>)]) -> Option<Vec<String>> {
+    let find = |name: &str| {
+        let found = list.iter().rfind(|(known, _)| **known == *name);
+        found.map(|(_, value)| &**value)
+    };
+    if find("navigation") != Some("auto") {
+        return None;
+    }
+    Some(find("types").and_then(transition_types).unwrap_or_default())
+}
+
+/// Returns the value of a descriptor of `@view-transition` as it is written,
+/// unless it is wrong.
+pub fn view_transition(name: &str, value: &str) -> Option<String> {
+    match name {
+        "navigation" => match &words(value)[..] {
+            [Token::Ident(word)] => {
+                let word = word.to_ascii_lowercase();
+                matches!(word.as_str(), "auto" | "none").then_some(word)
+            }
+            _ => None,
+        },
+        "types" => {
+            let types = transition_types(value)?;
+            if types.is_empty() {
+                return Some("none".to_owned());
+            }
+            let mut out = String::new();
+            for (at, kind) in types.iter().enumerate() {
+                if at > 0 {
+                    out.push(' ');
+                }
+                crate::value::write_name(&mut out, kind);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
 /// Returns the tokens of a text without the spaces.
 fn words(text: &str) -> Vec<Token<'_>> {
     split(text)
@@ -316,14 +378,30 @@ fn palette_families(text: &str) -> Option<String> {
     (!has_generic).then(|| value.to_string())
 }
 
+/// Splits a pair of `override-colors` at the first space that is in no
+/// parentheses.
+pub fn split_index(pair: &str) -> Option<(&str, &str)> {
+    let mut depth = 0_u32;
+    let at = pair.find(|c: char| {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0 && c.is_whitespace()
+    })?;
+    Some((&pair[..at], &pair[at..]))
+}
+
 /// Returns the pairs of a color and the number of its place that
 /// `override-colors` takes.
 fn palette_colors(text: &str) -> Option<String> {
     let mut pairs = Vec::new();
     for pair in split_outside(text, |letter| letter == ',') {
         let pair = pair.trim();
-        let (index, color) = pair.split_once(char::is_whitespace)?;
-        if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) {
+        let (index, color) = split_index(pair)?;
+        let is_calc = index.to_ascii_lowercase().starts_with("calc(");
+        if !is_calc && (index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit())) {
             return None;
         }
         let color = color.trim();

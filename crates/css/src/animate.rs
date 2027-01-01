@@ -32,8 +32,11 @@ impl Way {
         }
     }
 
-    /// Mixes two numbers.
+    /// Mixes two numbers. What is between equal ones is exactly the same.
     pub(crate) fn mix(self, one: f64, other: f64) -> f64 {
+        if one == other && matches!(self, Way::Between(_)) {
+            return one;
+        }
         let (first, second) = self.weights();
         one * first + other * second
     }
@@ -91,6 +94,78 @@ fn is_length(value: &Value) -> bool {
         value,
         Value::Size(_, Unit::Px) | Value::Percent(_) | Value::Calc(_)
     )
+}
+
+/// Reports whether a keyword stands for a size that depends on something.
+fn is_size_keyword(word: Word) -> bool {
+    matches!(
+        word,
+        Word::AUTO
+            | Word::MIN_CONTENT
+            | Word::MAX_CONTENT
+            | Word::FIT_CONTENT
+            | Word::STRETCH
+            | Word::WEBKIT_FILL_AVAILABLE
+            | Word::CONTENT
+    )
+}
+
+/// Returns what a `calc-size()` based on a length works out: its calculation
+/// with that length wherever `size` stands.
+fn with_size(calc: &Value, length: &Value) -> Value {
+    let put = |leaf: &Value| {
+        if leaf.is(Word::SIZE) {
+            length.clone()
+        } else {
+            leaf.clone()
+        }
+    };
+    match calc {
+        Value::Calc(calc) => Value::Calc(Rc::new(calc.map(&put))),
+        leaf => put(leaf),
+    }
+}
+
+/// Reports whether a value is a `calc-size()`.
+fn is_calc_size(value: &Value) -> bool {
+    value
+        .as_function()
+        .is_some_and(|own| own.name == Word::CALC_SIZE)
+}
+
+/// Returns two values of a property with a keyword for a size made into the
+/// `calc-size()` it stands for, where the other is a length or one of those,
+/// so that there is something between them. That is what
+/// `interpolate-size: allow-keywords` asks for.
+pub fn with_keyword_sizes(property: Property, one: &Value, other: &Value) -> (Value, Value) {
+    let is_size = matches!(
+        property,
+        Property::WIDTH
+            | Property::HEIGHT
+            | Property::MIN_WIDTH
+            | Property::MIN_HEIGHT
+            | Property::MAX_WIDTH
+            | Property::MAX_HEIGHT
+            | Property::BLOCK_SIZE
+            | Property::INLINE_SIZE
+            | Property::MIN_BLOCK_SIZE
+            | Property::MIN_INLINE_SIZE
+            | Property::MAX_BLOCK_SIZE
+            | Property::MAX_INLINE_SIZE
+            | Property::FLEX_BASIS
+    );
+    let wrapped = |value: &Value, against: &Value| match value {
+        Value::Word(word)
+            if is_size
+                && is_size_keyword(*word)
+                && (is_length(against) || is_calc_size(against)) =>
+        {
+            let items = vec![value.clone(), Value::Mark(','), Word::SIZE.into()];
+            Value::function(Word::CALC_SIZE, items)
+        }
+        _ => value.clone(),
+    };
+    (wrapped(one, other), wrapped(other, one))
 }
 
 /// Reports whether a value is a colour.
@@ -151,18 +226,18 @@ fn divisor(one: usize, other: usize) -> usize {
 impl Mixer {
     /// Mixes two lengths that may have percentages.
     fn length(&self, one: &Value, other: &Value) -> Option<Value> {
-        if self.way == Way::Between(1.0) {
+        let is_percent = |value: &Value| matches!(value, Value::Percent(_));
+        let has = (one.has_percent(), other.has_percent());
+        if self.way == Way::Between(1.0) && (has.1 || !has.0) {
             return Some(other.clone());
         }
         let (first, second) = self.way.weights();
         if let (Some(own), Some(to)) = (linear(one), linear(other)) {
             let pixels = own.0 * first + to.0 * second;
             let percent = own.1 * first + to.1 * second;
-            let has = (one.has_percent(), other.has_percent());
-            let is_percent = |value: &Value| matches!(value, Value::Percent(_));
             return Some(if has == (false, false) {
                 Value::px(pixels)
-            } else if is_percent(one) && is_percent(other) {
+            } else if is_percent(one) && is_percent(other) || pixels == 0.0 {
                 Value::Percent(percent)
             } else {
                 sum(pixels, percent)
@@ -217,6 +292,29 @@ impl Mixer {
         ])))
     }
 
+    /// Mixes two shapes of corners by where their curves cross the diagonal of
+    /// the corner, which is what changes evenly between them.
+    fn superellipse(&self, one: &Function, other: &Function) -> Option<Function> {
+        let crossing = |shape: &Function| match shape.items.first()? {
+            Value::Number(power) => Some(0.5_f64.powf(0.5_f64.powf(*power))),
+            Value::Word(Word::INFINITY) => Some(1.0),
+            Value::Word(Word::NEGATIVE_INFINITY) => Some(0.0),
+            _ => None,
+        };
+        let mixed = self.way.mix(crossing(one)?, crossing(other)?);
+        let power = if mixed >= 1.0 {
+            Word::INFINITY.into()
+        } else if mixed <= 0.0 {
+            Word::NEGATIVE_INFINITY.into()
+        } else {
+            Value::Number(-(mixed.ln() / 0.5_f64.ln()).log2())
+        };
+        Some(Function {
+            name: one.name,
+            items: vec![power],
+        })
+    }
+
     /// Mixes two values without knowing what they are for.
     fn any(&self, one: &Value, other: &Value) -> Option<Value> {
         if is_color(one) && is_color(other) {
@@ -227,6 +325,7 @@ impl Mixer {
             (Value::Size(own, unit), Value::Size(to, other)) if unit == other => {
                 Some(Value::Size(self.way.mix(*own, *to), *unit))
             }
+            _ if is_calc_size(one) || is_calc_size(other) => self.calc_sizes(one, other),
             _ if is_length(one) && is_length(other) => self.length(one, other),
             (Value::List(own), Value::List(to)) => self.items(own, to).map(Value::list),
             (Value::Function(own), Value::Function(to)) => self
@@ -245,10 +344,56 @@ impl Mixer {
         pairs.map(|(one, other)| self.any(one, other)).collect()
     }
 
+    /// Mixes two sizes of which one at least is a `calc-size()`: they must be
+    /// based on the same, or one on `any`, and what is worked out from that is
+    /// added up by the parts each side has.
+    fn calc_sizes(&self, one: &Value, other: &Value) -> Option<Value> {
+        let split = |value: &Value| match value {
+            Value::Function(own) if own.name == Word::CALC_SIZE => {
+                let (basis, calc) = (own.items.first()?, own.items.last()?);
+                Some(match basis {
+                    Value::Word(_) | Value::Function(_) => (basis.clone(), calc.clone()),
+                    length => (Word::ANY.into(), with_size(calc, length)),
+                })
+            }
+            Value::Word(word) if is_size_keyword(*word) => Some((value.clone(), Word::SIZE.into())),
+            _ if is_length(value) => Some((Word::ANY.into(), value.clone())),
+            _ => None,
+        };
+        let ((own_basis, own), (to_basis, to)) = (split(one)?, split(other)?);
+        let basis = if own_basis == to_basis || to_basis.is(Word::ANY) {
+            own_basis
+        } else if own_basis.is(Word::ANY) {
+            to_basis
+        } else {
+            return None;
+        };
+        let part = |value: Value, share: f64| {
+            let calc = match value {
+                Value::Calc(calc) => (*calc).clone(),
+                leaf => Calc::Leaf(leaf),
+            };
+            Calc::Product(vec![calc, Calc::Leaf(Value::Number(share))])
+        };
+        let sum = Calc::Sum(vec![
+            part(own, self.way.mix(1.0, 0.0)),
+            part(to, self.way.mix(0.0, 1.0)),
+        ]);
+        let items = vec![
+            basis,
+            Value::Mark(','),
+            Value::Calc(Rc::new(sum.simplify())),
+        ];
+        Some(Value::function(Word::CALC_SIZE, items))
+    }
+
     /// Mixes the arguments of functions with the same name.
     fn function(&self, one: &Function, other: &Function) -> Option<Function> {
         if one.name != other.name {
             return None;
+        }
+        if one.name == Word::SUPERELLIPSE {
+            return self.superellipse(one, other);
         }
         if one.name == Word::PATH {
             return self.path(one, other);
@@ -289,8 +434,10 @@ impl Mixer {
         let count = own.len() * to.len() / divisor(own.len(), to.len());
         let layers = (0..count).map(|at| {
             let (own, to) = (own[at % own.len()], to[at % to.len()]);
+            let is_single = own.len() == 1 && to.len() == 1;
             let (own, to) = (doubled(own), doubled(to));
-            self.items(&own, &to).map(halved)
+            self.items(&own, &to)
+                .map(|made| if is_single { halved(made) } else { made })
         });
         let layers: Option<Vec<Vec<Value>>> = layers.collect();
         Some(Value::list(join_layers(layers?)))
@@ -948,7 +1095,99 @@ fn limited(property: Property, value: Value) -> Value {
 
 /// Returns the value a property has between two others. They must have been
 /// worked out. Nothing is returned if there is nothing between them.
+///
+/// The drawings of `offset-path` are written with places from their start, and
+/// its circles and ellipses keep leaving out a position that neither end has.
 pub fn between(
+    property: Property,
+    one: &Value,
+    other: &Value,
+    share: f64,
+    current: Exact,
+) -> Option<Value> {
+    if property != Property::OFFSET_PATH {
+        return between_values(property, one, other, share, current);
+    }
+    let is_placed = |value: &Value| {
+        shapes_of(value).iter().any(|shape| {
+            let function = shape.as_function();
+            function.is_some_and(|own| own.items.iter().any(|item| item.is(Word::AT)))
+        })
+    };
+    let has_place = is_placed(one) || is_placed(other);
+    let from_start = |value: &Value| {
+        each_shape(value, &|function| {
+            if function.name != Word::PATH {
+                return None;
+            }
+            let Some(Value::Text(text)) = function.items.last() else {
+                return None;
+            };
+            let commands = read_path(text)?;
+            let mut items = function.items.clone();
+            *items.last_mut()? = Value::text(write_path(&absolute(commands)));
+            Some(Value::function(function.name, items))
+        })
+    };
+    let made = between_values(
+        property,
+        &from_start(one),
+        &from_start(other),
+        share,
+        current,
+    )?;
+    if has_place {
+        return Some(made);
+    }
+    Some(each_shape(&made, &|function| {
+        if !matches!(function.name, Word::CIRCLE | Word::ELLIPSE) {
+            return None;
+        }
+        let at = function.items.iter().position(|item| item.is(Word::AT))?;
+        Some(Value::function(
+            function.name,
+            function.items[..at].to_vec(),
+        ))
+    }))
+}
+
+/// Returns the items of a value, which may be a list or a single one.
+fn shapes_of(value: &Value) -> &[Value] {
+    value.items()
+}
+
+/// Returns a value with each function in it, or that it is, replaced by what
+/// `change` makes of it.
+fn each_shape(value: &Value, change: &dyn Fn(&Function) -> Option<Value>) -> Value {
+    let one = |item: &Value| {
+        let made = item.as_function().and_then(change);
+        made.unwrap_or_else(|| item.clone())
+    };
+    match value {
+        Value::List(items) => Value::list(items.iter().map(one).collect()),
+        other => one(other),
+    }
+}
+
+/// Writes the commands of a drawing.
+fn write_path(commands: &[(char, Vec<f64>)]) -> String {
+    let mut made = String::new();
+    for (command, numbers) in commands {
+        if !made.is_empty() {
+            made.push(' ');
+        }
+        made.push(*command);
+        for number in numbers {
+            made.push(' ');
+            crate::value::write_number(&mut made, *number);
+        }
+    }
+    made
+}
+
+/// Returns the value a property has between two others, as most properties are
+/// mixed.
+fn between_values(
     property: Property,
     one: &Value,
     other: &Value,
@@ -992,6 +1231,7 @@ pub fn between(
             | Property::BORDER_IMAGE_SOURCE
             | Property::LIST_STYLE_IMAGE
             | Property::CONTENT
+            | Property::OVERFLOW_CLIP_MARGIN
     );
     if is_discrete {
         return None;

@@ -1,6 +1,7 @@
 //! The shapes of boxes: their round corners and the sides of backgrounds.
 
 use crate::corners::Corners;
+use crate::drawn_shape::drawn_shape;
 use crate::fragment::{Extra, Fragment, Shape};
 use crate::geometry::{Bounds, Offset, Sides};
 use crate::view::View;
@@ -74,13 +75,40 @@ pub fn place(items: &[Value], size: (f64, f64)) -> (f64, f64) {
     (x.unwrap_or(size.0 / 2.0), y.unwrap_or(size.1 / 2.0))
 }
 
-/// Returns the radius of a circle or ellipse along one direction. `sides` are
-/// the distances to both sides.
+/// Returns the radius of an ellipse along one direction. `sides` are the
+/// distances to both sides. A radius to a corner is that to the side of the
+/// same nearness, grown so the ellipse goes through the corner.
 fn radius(value: Option<&Value>, sides: (f64, f64), whole: f64) -> f64 {
+    let nearest = sides.0.abs().min(sides.1.abs());
+    let farthest = sides.0.abs().max(sides.1.abs());
     match value {
-        Some(Value::Word(Word::FARTHEST_SIDE)) => sides.0.abs().max(sides.1.abs()),
-        Some(Value::Word(_)) | None => sides.0.abs().min(sides.1.abs()),
+        Some(Value::Word(Word::FARTHEST_SIDE)) => farthest,
+        Some(Value::Word(Word::CLOSEST_CORNER)) => nearest * std::f64::consts::SQRT_2,
+        Some(Value::Word(Word::FARTHEST_CORNER)) => farthest * std::f64::consts::SQRT_2,
+        Some(Value::Word(_)) | None => nearest,
         Some(other) => other.resolve(whole).unwrap_or(0.0),
+    }
+}
+
+/// Reports whether a radius is one that reaches a corner.
+fn is_corner(value: &Value) -> bool {
+    value.is(Word::CLOSEST_CORNER) || value.is(Word::FARTHEST_CORNER)
+}
+
+/// Returns the radius of a circle. `across` and `down` are the distances to
+/// both sides in the two directions.
+fn circle_radius(value: Option<&Value>, across: (f64, f64), down: (f64, f64), whole: f64) -> f64 {
+    let nearest = |sides: (f64, f64)| sides.0.abs().min(sides.1.abs());
+    let farthest = |sides: (f64, f64)| sides.0.abs().max(sides.1.abs());
+    match value.and_then(Value::word) {
+        Some(Word::CLOSEST_CORNER) => nearest(across).hypot(nearest(down)),
+        Some(Word::FARTHEST_CORNER) => farthest(across).hypot(farthest(down)),
+        Some(Word::FARTHEST_SIDE) => farthest(across).max(farthest(down)),
+        Some(_) => nearest(across).min(nearest(down)),
+        None => value.map_or_else(
+            || nearest(across).min(nearest(down)),
+            |own| own.resolve(whole).unwrap_or(0.0),
+        ),
     }
 }
 
@@ -183,17 +211,20 @@ pub fn basic(
             let (across, down) = ((x, width - x), (y, height - y));
             let radii = if function.name == Word::CIRCLE {
                 let whole = width.hypot(height) / std::f64::consts::SQRT_2;
-                let (one, other) = (
-                    radius(own.first(), across, whole),
-                    radius(own.first(), down, whole),
-                );
-                let is_far = own.first().is_some_and(|own| own.is(Word::FARTHEST_SIDE));
-                let own = if is_far {
-                    one.max(other)
-                } else {
-                    one.min(other)
-                };
+                let own = circle_radius(own.first(), across, down, whole);
                 (own, own)
+            } else if own.first().is_some_and(is_corner) && own.len() < 2 {
+                let is_far = own.first().is_some_and(|own| own.is(Word::FARTHEST_CORNER));
+                let pick = |sides: (f64, f64)| {
+                    let (one, other) = (sides.0.abs(), sides.1.abs());
+                    let side = if is_far {
+                        one.max(other)
+                    } else {
+                        one.min(other)
+                    };
+                    side * std::f64::consts::SQRT_2
+                };
+                (pick(across), pick(down))
             } else {
                 (
                     radius(own.first(), across, width),
@@ -236,6 +267,14 @@ pub fn basic(
                 _ => None,
             })?;
             (outline, _) = paint::read_commands(text);
+            outline.transform(&Matrix {
+                dx: around.x,
+                dy: around.y,
+                ..Matrix::IDENTITY
+            });
+        }
+        Word::SHAPE => {
+            (outline, rule) = drawn_shape(function, (width, height))?;
             outline.transform(&Matrix {
                 dx: around.x,
                 dy: around.y,

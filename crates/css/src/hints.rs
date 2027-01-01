@@ -50,7 +50,6 @@ struct Hints<'a> {
 /// Reads a length or percentage of old attributes.
 pub fn dimension(text: &str) -> Option<Value> {
     let text = text.trim_start_matches([' ', '\t', '\n', '\x0C', '\r']);
-    let text = text.strip_prefix('+').unwrap_or(text);
     let bytes = text.as_bytes();
     let digits = |from: usize| {
         let rest = bytes.get(from..).unwrap_or_default().iter();
@@ -564,12 +563,15 @@ impl Hints<'_> {
     /// Sets the marks of a list.
     fn marks(&mut self) {
         let Some(text) = self.get("type") else { return };
+        let is_unordered = self.element.local == name::ul;
+        let is_ordered = self.element.local == name::ol;
         let name = match text.as_str() {
-            "1" => "decimal",
-            "a" => "lower-alpha",
-            "A" => "upper-alpha",
-            "i" => "lower-roman",
-            "I" => "upper-roman",
+            "1" if !is_unordered => "decimal",
+            "a" if !is_unordered => "lower-alpha",
+            "A" if !is_unordered => "upper-alpha",
+            "i" if !is_unordered => "lower-roman",
+            "I" if !is_unordered => "upper-roman",
+            _ if is_ordered => return,
             _ => match text.to_ascii_lowercase().as_str() {
                 "none" => "none",
                 "disc" => "disc",
@@ -759,9 +761,8 @@ impl Hints<'_> {
                 base: "",
                 is_quirky: false,
             };
-            let is_plain = text.trim().parse::<f64>().is_ok();
             let is_read = parse::parse(property, &text, context, &mut found)
-                || is_plain && parse::parse(property, &format!("{text}px"), context, &mut found);
+                || parse::parse(property, &in_pixels(&text), context, &mut found);
             if is_read {
                 for (property, value) in found {
                     self.set(property, value);
@@ -894,6 +895,19 @@ pub fn numbers(text: &str) -> Option<Vec<f64>> {
         }
         out.push(text[start..at].parse().ok()?);
     }
+}
+
+/// Returns a presentation attribute with its numbers that have no unit taken
+/// as pixels.
+fn in_pixels(text: &str) -> String {
+    let parts = text.split_ascii_whitespace().map(|part| {
+        if part.parse::<f64>().is_ok() {
+            format!("{part}px")
+        } else {
+            part.to_owned()
+        }
+    });
+    parts.collect::<Vec<String>>().join(" ")
 }
 
 /// Reports whether an attribute of SVG is also a property.

@@ -20,6 +20,22 @@ pub struct Live<'w> {
     pub is_calm: bool,
 }
 
+/// Reports whether a node is another, or holds it in its shadow tree or in
+/// one below that.
+fn hosts(node: NodeRef, inner: NodeRef) -> bool {
+    let mut at = inner;
+    loop {
+        if at == node {
+            return true;
+        }
+        let root = crate::node::root(at);
+        let Some(shadow) = root.as_shadow() else {
+            return false;
+        };
+        at = shadow.host;
+    }
+}
+
 /// Reports whether an element is known to selectors as defined.
 fn is_defined(node: NodeRef) -> bool {
     let Some(element) = node.as_element() else {
@@ -39,32 +55,48 @@ impl Environment for Live<'_> {
         sides.iter().any(Option::is_some).then_some(sides)
     }
 
+    fn has_custom_state(&self, node: NodeRef, name: Atom) -> bool {
+        let vm: &js::vm::Vm = self.web;
+        let store = info(node).and_then(|info| info.states.get());
+        store
+            .and_then(|store| vm.collection_entries(store))
+            .is_some_and(|(_, entries)| {
+                entries.iter().any(|(word, _)| {
+                    word.as_string()
+                        .is_some_and(|word| word.to_string() == name.as_str())
+                })
+            })
+    }
+
     fn state(&self, node: NodeRef, state: State) -> Option<bool> {
         let is_of_part = matches!(
-            state.name(),
-            "focus" | "focus-visible" | "active" | "past" | "future"
+            state,
+            State::Focus | State::FocusVisible | State::Active | State::Past | State::Future
         );
         if is_of_part && self.web.is_browsers_part(node) {
-            match state.name() {
-                "focus" => return Some(self.web.is_focused_part(node)),
-                "focus-visible" => {
+            match state {
+                State::Focus => return Some(self.web.is_focused_part(node)),
+                State::FocusVisible => {
                     let by_keys = !self.web.roots.hand.by_mouse.get();
                     return Some(by_keys && self.web.is_focused_part(node));
                 }
-                "active" => return Some(self.web.is_pressed_part(node)),
-                "past" | "future" => {
-                    return Some(crate::media::is_when(node, state.name()));
-                }
-                _ => {}
+                State::Active => return Some(self.web.is_pressed_part(node)),
+                _ => return Some(crate::media::is_when(node, state.name())),
             }
         }
-        match state.name() {
-            "defined" => Some(is_defined(node)),
-            "checked" => {
+        match state {
+            State::Defined => Some(is_defined(node)),
+            State::Disabled if crate::form::is_face(node) => {
+                Some(crate::form::is_face_disabled(node))
+            }
+            State::Enabled if crate::form::is_face(node) => {
+                Some(!crate::form::is_face_disabled(node))
+            }
+            State::Checked => {
                 let is_box = node.is_html(name::input) || node.is_html(name::option);
                 (is_box && info(node).is_some()).then(|| crate::form::is_checked(node))
             }
-            "indeterminate" if node.is_html(name::input) => {
+            State::Indeterminate if node.is_html(name::input) => {
                 Some(match crate::form::control_type(node).as_str() {
                     "checkbox" => info(node).is_some_and(|info| info.indeterminate.get()),
                     "radio" => {
@@ -74,49 +106,70 @@ impl Environment for Live<'_> {
                     _ => false,
                 })
             }
-            "default" if node.is_html(name::button) || node.is_html(name::input) => {
+            State::Default if node.is_html(name::button) || node.is_html(name::input) => {
                 let kind = crate::form::control_type(node);
                 matches!(kind.as_str(), "submit" | "image").then(|| {
                     let form = crate::form::owner_of(node);
                     form.and_then(crate::form::default_button) == Some(node)
                 })
             }
-            "read-write" | "read-only" => {
+            State::ReadWrite | State::ReadOnly => {
                 let is_field = node.is_html(name::input) || node.is_html(name::textarea);
                 let is_on = crate::document::info(node.owner())?.is_editable.get();
-                (is_on && !is_field).then_some(state.name() == "read-write")
+                (is_on && !is_field).then_some(state == State::ReadWrite)
             }
-            "in-range" => Some(crate::control::is_in_range(node) == Some(true)),
-            "out-of-range" => Some(crate::control::is_in_range(node) == Some(false)),
-            "focus" => Some(self.focused(node) == Some(node) && !self.has_focus_inside(node)),
-            "focus-visible" => {
+            State::InRange => Some(crate::control::is_in_range(node) == Some(true)),
+            State::OutOfRange => Some(crate::control::is_in_range(node) == Some(false)),
+            State::Focus => Some(
+                self.focused(node)
+                    .is_some_and(|focused| hosts(node, focused))
+                    && !self.has_focus_inside(node),
+            ),
+            State::FocusVisible => {
                 let is_seen = !self.web.roots.hand.by_mouse.get() || crate::editing::is_field(node);
                 Some(is_seen && self.focused(node) == Some(node))
             }
-            "hover" => Some(crate::input::is_hovered(self.web, node)),
-            "active" => Some(crate::input::is_pressed(self.web, node)),
-            "focus-within" => {
+            State::Hover => Some(crate::input::is_hovered(self.web, node)),
+            State::Active => Some(crate::input::is_pressed(self.web, node)),
+            State::FocusWithin => {
                 let focused = self.focused(node);
                 Some(
                     focused
                         .is_some_and(|focused| crate::node::contains_with_shadows(node, focused)),
                 )
             }
-            "valid" => Some(crate::control::is_valid(node) == Some(true)),
-            "invalid" => Some(crate::control::is_valid(node) == Some(false)),
-            "fullscreen" => {
+            State::Valid => Some(crate::control::is_valid(node) == Some(true)),
+            State::Invalid => Some(crate::control::is_valid(node) == Some(false)),
+            State::Fullscreen => {
                 let info = crate::document::info(node.owner())?;
                 Some(info.fullscreen.get() == Some(node))
             }
-            "modal" => Some(info(node).is_some_and(|info| info.is_modal.get())),
-            "popover-open" => Some(info(node).is_some_and(|info| info.is_popover_open.get())),
-            "active-view-transition" => Some(self.web.has_transition(node, None)),
-            "target" => {
+            State::Modal => Some(info(node).is_some_and(|info| info.is_modal.get())),
+            State::PopoverOpen => Some(info(node).is_some_and(|info| info.is_popover_open.get())),
+            State::ActiveViewTransition => Some(self.web.has_transition(node, None)),
+            State::TargetCurrent | State::TargetBefore | State::TargetAfter => {
+                Some(self.web.is_link_at(node, state))
+            }
+            State::Target => {
                 let document = crate::document::info(node.owner())?;
                 Some(document.target.get() == Some(node))
             }
+            State::Playing
+            | State::Paused
+            | State::Seeking
+            | State::Buffering
+            | State::Stalled
+            | State::Muted
+                if node.is_html(name::audio) || node.is_html(name::video) =>
+            {
+                Some(self.web.media_is(node, state))
+            }
             _ => None,
         }
+    }
+
+    fn part_state(&self, node: NodeRef, key: PseudoKey, state: State) -> Option<bool> {
+        self.web.scroll_part_state(node, key, state)
     }
 
     fn directed_value(&self, node: NodeRef) -> Option<String> {
@@ -130,6 +183,14 @@ impl Environment for Live<'_> {
 
     fn has_transition_type(&self, node: NodeRef, types: &[dom::Atom]) -> bool {
         self.web.has_transition(node, Some(types))
+    }
+
+    fn is_scope(&self, node: NodeRef) -> bool {
+        self.web.is_scope(node)
+    }
+
+    fn parts(&self, node: NodeRef) -> Option<Rc<css::stage::Parts>> {
+        self.web.parts_of(node)
     }
 
     fn slot(&self, node: NodeRef) -> Option<NodeRef> {
@@ -161,6 +222,10 @@ impl Environment for Live<'_> {
 
     fn scroll_state(&self, node: NodeRef) -> Option<css::container::ScrollState> {
         self.seen(node).map(|seen| seen.scroll)
+    }
+
+    fn anchored(&self, node: NodeRef) -> Option<css::container::Anchored> {
+        self.seen(node).and_then(|seen| seen.anchored)
     }
 
     fn is_moving(&self, node: NodeRef, pseudo: Option<PseudoKey>) -> bool {

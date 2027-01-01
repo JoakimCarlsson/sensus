@@ -80,6 +80,9 @@ pub struct ElementInfo {
     pub binding: Cell<Binding>,
     /// The name given with `is`.
     pub is: Cell<Atom>,
+    /// Whether the parser made it for a name that was defined, so that the
+    /// programs its construction runs must not write into its document.
+    pub bars_markup: Cell<bool>,
     /// Reactions of the custom element that wait.
     pub reactions: RefCell<VecDeque<Reaction>>,
     /// Attributes programs saw as nodes.
@@ -142,6 +145,8 @@ pub struct ElementInfo {
     pub focus_before: Cell<Option<NodeRef>>,
     /// The element a program set as what a button opens or closes.
     pub invoked: Cell<Option<NodeRef>>,
+    /// The element that opened a popover, as far as it was last told.
+    pub opened_by: Cell<Option<NodeRef>>,
     /// The attribute of the button it was set for.
     pub invoked_by: Cell<Option<dom::Atom>>,
     /// How many `toggle` events wait, for a dialog and for a popover.
@@ -152,6 +157,12 @@ pub struct ElementInfo {
     pub is_collecting: Cell<bool>,
     /// What a custom element adds to what a form sends.
     pub submission: Cell<Option<Value>>,
+    /// The form a form-associated custom element was last told of.
+    pub face_form: Cell<Option<NodeRef>>,
+    /// Whether it was last told that it is disabled.
+    pub face_disabled: Cell<bool>,
+    /// The set behind the custom states of an element, if it has one.
+    pub states: Cell<Option<Obj>>,
     /// The chosen files as a `FileList`.
     pub files: Cell<Option<Obj>>,
     /// What a program said is wrong with the control.
@@ -196,7 +207,7 @@ pub struct ElementInfo {
     pub holds_scripts: Cell<bool>,
     /// Whether the page is not drawn before its sheet is there.
     pub is_blocking: Cell<bool>,
-    /// Whether a program chose the sheet among others.
+    /// Whether a program chose the sheet among others, by enabling its `link`.
     pub is_chosen: Cell<bool>,
     /// The picture it shows.
     pub picture: RefCell<Option<Box<crate::picture::Shown>>>,
@@ -215,6 +226,8 @@ pub struct ElementInfo {
     pub was_skipping: Cell<Option<bool>>,
     /// The sizes along and across lines its content had when it was seen last.
     pub remembered: Cell<(Option<f64>, Option<f64>)>,
+    /// The number in the names view transitions make for it, or 0.
+    pub number: Cell<u32>,
 }
 
 unsafe impl Trace for ElementInfo {
@@ -237,7 +250,10 @@ unsafe impl Trace for ElementInfo {
         self.flow.trace(marker);
         self.focus_before.trace(marker);
         self.invoked.trace(marker);
+        self.opened_by.trace(marker);
         self.submission.trace(marker);
+        self.face_form.trace(marker);
+        self.states.trace(marker);
         self.files.trace(marker);
         self.sheet_object.trace(marker);
         self.media.trace(marker);

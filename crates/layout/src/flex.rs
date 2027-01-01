@@ -3,13 +3,14 @@
 use crate::align::{self, Placement, Spread};
 use crate::baseline::{Baseline, Offers};
 use crate::engine::{
-    Builder, Engine, Frame, Pages, Range, Space, is_content_size, length, size_names,
+    Builder, Engine, Frame, Pages, Range, Space, as_calc_size, is_content_size, is_sized_auto,
+    length, size_names,
 };
 use crate::fragment::{Edge, Extra, Fragment};
 use crate::gaps::{Container, FlexLine, Gap, Gaps, between_items, has_rules};
 use crate::geometry::{Axes, Edges, Len, Logical};
-use crate::paging::{Band, Piece};
-use crate::tree::{BoxId, flag};
+use crate::paging::{Band, DEEPEST, Piece};
+use crate::tree::{BoxId, Kind, flag};
 use css::value::Value;
 use css::{Property, Word};
 use std::rc::Rc;
@@ -135,6 +136,10 @@ pub fn gap(value: &Value, whole: Option<Len>) -> Len {
         .or_zero()
 }
 
+/// What the lines of a flexible box are made for: the room of the box, its
+/// frame, its size along lines and that of its content.
+type Around<'a> = (&'a Space, &'a Frame, Len, Logical<Option<Len>>);
+
 impl Engine<'_> {
     /// Returns the items of a box in the order they are shown, and what is
     /// placed further out.
@@ -148,6 +153,41 @@ impl Engine<'_> {
             items.sort_by_key(order);
         }
         (items, outs)
+    }
+
+    /// Returns the items at the start or the end of a box that wraps or has its
+    /// items below each other: with columns of a known height one of each.
+    pub fn flex_edge_items(&self, id: BoxId, is_start: bool) -> Vec<BoxId> {
+        let (mut items, _) = self.ordered_items(id);
+        let content = Logical::new(None, self.styled_height(id));
+        let way = self.way(id, content);
+        if way.is_reversed && !way.is_row {
+            items.reverse();
+        }
+        let only = if is_start {
+            items.first()
+        } else {
+            items.last()
+        };
+        let only = only.copied().into_iter().collect();
+        let Some(limit) = content.block.filter(|_| !way.is_row && way.wraps) else {
+            return only;
+        };
+        let (ordered, _) = self.ordered_items(id);
+        let made: Vec<Item> = ordered
+            .iter()
+            .map(|child| self.flex_item(id, *child, &way, content, None))
+            .collect();
+        let at_start = is_start != way.is_reversed;
+        let edge = |row: Row| {
+            let own = &ordered[row.items];
+            let found = if at_start { own.first() } else { own.last() };
+            found.copied()
+        };
+        split(&way, &made, limit)
+            .into_iter()
+            .filter_map(edge)
+            .collect()
     }
 
     /// Reads how the items of a box follow each other.
@@ -179,6 +219,25 @@ impl Engine<'_> {
         }
     }
 
+    /// Reports whether something in a box takes percentages of how high the box
+    /// is. `depth` is how many boxes in each other are asked.
+    pub fn has_height_parts(&self, id: BoxId, depth: usize) -> bool {
+        self.tree[id].children.iter().any(|child| {
+            let style = self.style(*child);
+            let (_, (size, min, max)) = size_names(self.axes(*child));
+            let is_shifted = style.word(Property::POSITION) == Word::RELATIVE
+                && (style.get(Property::TOP).has_percent()
+                    || style.get(Property::BOTTOM).has_percent());
+            is_shifted
+                || [size, min, max, Property::FLEX_BASIS]
+                    .iter()
+                    .any(|name| style.get(*name).has_percent())
+                || depth > 0
+                    && self.passes_height(*child)
+                    && self.has_height_parts(*child, depth - 1)
+        })
+    }
+
     /// Returns the sizes a box with flexible items asks for.
     pub fn flex_range(&self, id: BoxId) -> Range {
         let way = self.way(id, Logical::new(None, None));
@@ -199,6 +258,9 @@ impl Engine<'_> {
         let mut range = Range::default();
         let mut sizes = Vec::with_capacity(children.len());
         for child in children {
+            if self.is_collapsed(child) {
+                continue;
+            }
             let own = self.item_range(id, child, &way);
             sizes.push(own.max.or_zero());
             range.max += own.max;
@@ -245,6 +307,37 @@ impl Engine<'_> {
             range.min = item.main + margins;
         }
         range
+    }
+
+    /// Returns the height with borders of an item that is as high as the only line
+    /// of the box it is in, as far as styles alone tell it.
+    pub fn line_height_of(&self, id: BoxId) -> Option<Len> {
+        let parent = self.tree[id].parent;
+        let is_item = matches!(self.tree[parent].kind, Kind::Flex) && self.tree[id].is_in_flow();
+        let (_, (size, least, most)) = size_names(self.axes(id));
+        let style = self.style(id);
+        if !is_item || !style.get(size).is(Word::AUTO) || self.axes(id).is_vertical {
+            return None;
+        }
+        let height = self.styled_height(parent)?;
+        let way = self.way(parent, Logical::new(None, Some(height)));
+        let names = (Property::ALIGN_SELF, Property::ALIGN_ITEMS);
+        let place = align::of_item(style, self.style(parent), names);
+        let margins = self.margins(id, way.axes, None);
+        let fills = matches!(place.word, Word::STRETCH | Word::NORMAL)
+            && margins.start.is_some()
+            && margins.end.is_some();
+        if !way.is_row || way.wraps || !fills {
+            return None;
+        }
+        let frame = self.frame(id, None).block();
+        let own = height - margins.start.unwrap_or_default() - margins.end.unwrap_or_default();
+        let read = |name: Property| {
+            let size = length(style.get(name), Some(height))?;
+            Some(self.with_frame(id, size, frame))
+        };
+        let own = read(most).map_or(own, |most| own.min(most));
+        Some(read(least).map_or(own, |least| own.max(least)).max(frame))
     }
 
     /// Returns the size along its lines a box with columns of items asks for, if
@@ -389,6 +482,18 @@ impl Engine<'_> {
         item.align.word == Word::STRETCH && has_margins && size.is(Word::AUTO)
     }
 
+    /// Reports whether the smallest or largest size of an item across the
+    /// lines of the flex box is that of its line, which is only known once the
+    /// lines are made.
+    fn is_limited_by_line(&self, item: &Item) -> bool {
+        let (along, across) = size_names(self.axes(item.id));
+        let (_, least, most) = if item.is_along { across } else { along };
+        [least, most].into_iter().any(|name| {
+            let size = self.style(item.id).get(name);
+            size.is(Word::STRETCH) || size.is(Word::WEBKIT_FILL_AVAILABLE)
+        })
+    }
+
     /// Returns the size with borders of an item that fills a line.
     fn stretched(&self, way: &Way, item: &Item, line: Len, space: &Space) -> Len {
         let size = (line - way.cross_margins(item)).or_zero();
@@ -448,7 +553,7 @@ impl Engine<'_> {
         };
         let content = |is_least: bool| {
             if own.is_replaced() {
-                let mut free = *space;
+                let mut free = space.clone();
                 if item.is_along {
                     free.fixed.inline = None;
                 } else {
@@ -465,8 +570,11 @@ impl Engine<'_> {
                 let size = most.map_or(size, |most| size.min(most));
                 least.map_or(size, |least| size.max(least))
             } else {
-                let mut free = *space;
+                let mut free = space.clone();
                 free.is_item = true;
+                if style.get(size).has_percent() {
+                    free.percent.block = None;
+                }
                 self.layout(id, &free).logical(self.axes(id)).block
             }
         };
@@ -477,7 +585,35 @@ impl Engine<'_> {
             basis
         };
         let is_open = wanted.is(Word::AUTO) || wanted.is(Word::CONTENT);
-        let base = if is_open { None } else { read(wanted) };
+        let percent = if item.is_along {
+            space.percent.inline
+        } else {
+            space.percent.block
+        };
+        let edges = if item.is_along {
+            frame.inline()
+        } else {
+            frame.block()
+        };
+        let calculated = |value: &Value, based: &dyn Fn(&Value) -> Option<Len>| {
+            let function = as_calc_size(value)?;
+            self.calc_size(id, function, percent, edges, based)
+        };
+        let based_on_wanted = |keyword: &Value| {
+            let found = match keyword {
+                Value::Word(Word::CONTENT) => None,
+                Value::Word(Word::AUTO) => Some(style.get(size))
+                    .filter(|_| !basis.is(Word::AUTO))
+                    .and_then(read),
+                keyword => read(keyword),
+            };
+            Some(found.unwrap_or_else(|| content(false)))
+        };
+        let base = match as_calc_size(wanted) {
+            _ if is_open => None,
+            Some(_) => calculated(wanted, &based_on_wanted),
+            None => read(wanted),
+        };
         item.base = base.unwrap_or_else(|| {
             let shared = known_cross.filter(|_| self.asked_ratio(id).is_some());
             shared
@@ -485,20 +621,23 @@ impl Engine<'_> {
                 .unwrap_or_else(|| content(false))
         });
         let read_limit = |value: &Value| {
-            read(value).or_else(|| {
-                let is_content = !item.is_along && is_content_size(value);
-                is_content.then(|| content(true))
-            })
+            read(value)
+                .or_else(|| calculated(value, &|_| (!item.is_along).then(|| content(true))))
+                .or_else(|| {
+                    let is_content = !item.is_along && is_content_size(value);
+                    is_content.then(|| content(true))
+                })
         };
         item.max = read_limit(style.get(most)).unwrap_or(Len::MAX);
         let value = style.get(least);
-        item.min = if !value.is(Word::AUTO) {
+        let is_automatic = value.is(Word::AUTO) || is_sized_auto(value);
+        item.min = if !is_automatic {
             read_limit(value).unwrap_or_default()
         } else if self.scrolls_along(id, size) {
-            Len::ZERO
+            calculated(value, &|_| Some(Len::ZERO)).unwrap_or_default()
         } else {
             let specified = Some(style.get(size))
-                .filter(|value| !value.is(Word::AUTO))
+                .filter(|value| !value.is(Word::AUTO) && !is_sized_auto(value))
                 .and_then(read);
             let mut least = content(true);
             if !item.is_along && !own.is_replaced() && self.asked_ratio(id).is_some() {
@@ -520,7 +659,8 @@ impl Engine<'_> {
             } else if let Some(shared) = shared {
                 least = least.max(shared.min(item.base));
             }
-            specified.map_or(least, |own| own.min(least)).min(item.max)
+            let least = specified.map_or(least, |own| own.min(least)).min(item.max);
+            calculated(value, &|_| Some(least)).unwrap_or(least)
         };
         let border = if item.is_along {
             frame.inline()
@@ -569,7 +709,7 @@ impl Engine<'_> {
             }
             size.inline + frame.inline()
         } else {
-            let mut free = *space;
+            let mut free = space.clone();
             free.is_item = true;
             self.replaced_size(id, &free, frame).block
         }
@@ -667,16 +807,19 @@ impl Engine<'_> {
 
     /// Moves lines of items, or items in a column, that would be cut by the end
     /// of a column or page of what is around the box. `space_of` returns the
-    /// room an item was laid out in, and `main` is the size of the box along the
-    /// items. Returns how much higher all became.
+    /// room an item was laid out in, `main` is the size of the box along the items,
+    /// `end` that of its frame after them and `is_open` tells whether it is as high
+    /// as they are. Returns how much higher all became, and whether something is
+    /// parted that asks not to be.
     fn page_flex(
         &self,
         way: &Way,
         (rows, items, made): (&mut [Row], &mut [Item], &mut [(usize, Logical)]),
         pages: Pages,
-        main: Len,
+        (main, end, is_open): (Len, Len, bool),
         space_of: impl Fn(&Item) -> Space,
-    ) -> Len {
+    ) -> (Len, bool) {
+        let mut is_bad = false;
         let axes = way.axes;
         let mut all = None;
         let height = |item: &Item| if way.is_row { item.cross } else { item.main };
@@ -718,6 +861,7 @@ impl Engine<'_> {
                     spans.push(Band {
                         start: top,
                         size: rows[*at].cross,
+                        is_open,
                         before: Len::ZERO,
                         after: Len::ZERO,
                         ..Band::default()
@@ -749,22 +893,34 @@ impl Engine<'_> {
                     last: row,
                     top: place.block,
                     height: height(item),
-                    grows: true,
+                    after: match way.is_row {
+                        true => way.margins(item)[3].unwrap_or_default().or_zero(),
+                        false => Len::ZERO,
+                    },
+                    grows: self.follows_content(way, item, is_open),
                     is_whole: false,
                     space: space_of(item),
                 });
             }
-            let moved = self.page_rows(pages, axes, &spans, &places);
+            let moved = self.page_rows(&pages, axes, (&spans, end), &places);
+            is_bad |= moved.is_bad;
             for ((at, piece), grown) in group.iter().zip(&places).zip(&moved.pieces) {
+                let mut grown = *grown;
+                let item = &items[made[*at].0];
+                if way.is_row && self.stretches(way, item) {
+                    let (top, row) = (made[*at].1.block, &spans[piece.first]);
+                    let end = row.start + row.size + moved.grown[piece.first] - piece.after;
+                    grown = grown.max(end - top - item.cross);
+                }
                 let down = piece.top + moved.rows[piece.first];
                 made[*at].1.block = down;
-                let own = self.pages_of(piece.id, axes, pages, down);
+                let own = self.pages_of(piece.id, axes, &pages, down);
                 let item = &mut items[made[*at].0];
-                item.fragment = Some(self.repaged(piece.id, &piece.space, axes, own, *grown));
+                item.fragment = Some(self.repaged(piece.id, &piece.space, axes, own, grown));
                 if way.is_row {
-                    item.cross += *grown;
+                    item.cross += grown;
                 } else {
-                    item.main += *grown;
+                    item.main += grown;
                 }
             }
             if way.is_row {
@@ -776,24 +932,42 @@ impl Engine<'_> {
             let end = extent + moved.all;
             all = Some(all.map_or(end, |all: Len| all.max(end)));
         }
-        all.unwrap_or_default()
+        (all.unwrap_or_default(), is_bad)
     }
 
-    /// Lays out a box with flexible items.
-    pub fn layout_flex(&self, id: BoxId, space: &Space) -> Fragment {
-        let axes = self.axes(id);
-        let frame = self.frame(id, space.base);
-        let inline = self.inline_size(id, space, &frame);
-        let width = (inline - frame.inline()).or_zero();
-        let height = self.inner_height(id, space, &frame);
-        let content = Logical::new(Some(width), height);
-        let way = self.way(id, content);
-        let (children, outs) = self.ordered_items(id);
+    /// Reports whether an item is as high as its content, so that it becomes higher
+    /// where that is cut. `is_open` says whether the box around it is, too.
+    fn follows_content(&self, way: &Way, item: &Item, is_open: bool) -> bool {
+        let style = self.style(item.id);
+        let name = size_names(way.axes).1.0;
+        let is_auto = style.get(name).is(Word::AUTO);
+        if way.is_row {
+            return is_auto;
+        }
+        match style.get(Property::FLEX_BASIS) {
+            Value::Word(Word::CONTENT) => true,
+            basis => is_auto && (is_open || basis.is(Word::AUTO)),
+        }
+    }
+
+    /// Reads the items of a box, puts them into lines and finds their sizes and
+    /// those of the lines. Returns the size of the box along them, too. `around` is
+    /// the room of the box, its frame, its size along lines and that of its
+    /// content.
+    fn flex_lines(
+        &self,
+        id: BoxId,
+        way: &Way,
+        children: &[BoxId],
+        (space, frame, inline, content): Around,
+    ) -> (Vec<Item>, Vec<Row>, Len) {
+        let width = content.inline.unwrap_or_default();
+        let height = content.block;
         let known_cross = if way.is_row { height } else { Some(width) };
         let line_cross = known_cross.filter(|_| !way.wraps);
         let mut items: Vec<Item> = children
             .iter()
-            .map(|child| self.flex_item(id, *child, &way, content, line_cross))
+            .map(|child| self.flex_item(id, *child, way, content, line_cross))
             .collect();
         let limit = if way.is_row {
             width
@@ -806,28 +980,28 @@ impl Engine<'_> {
             let fixed = fixed.map(|fixed| (fixed - frame.block()).or_zero());
             fixed.or(height).or_else(most).unwrap_or(Len::MAX)
         };
-        let mut rows = split(&way, &items, limit);
+        let mut rows = split(way, &items, limit);
         let main = if way.is_row {
             width
         } else {
             let longest = rows
                 .iter()
-                .map(|row| main_sum(&way, &items[row.items.clone()]));
+                .map(|row| main_sum(way, &items[row.items.clone()]));
             let content = longest.max().unwrap_or_default() + frame.block();
             let size = self.block_size(id, space, &frame, inline, content);
             (size - frame.block()).or_zero()
         };
         for row in &rows {
-            self.flex_line(&way, &mut items[row.items.clone()], main);
+            self.flex_line(way, &mut items[row.items.clone()], main);
         }
         let is_definite = way.is_row || height.is_some();
         for item in &mut items {
-            let mut own = self.item_space(&way, item, content, Some(item.main), None);
+            let mut own = self.item_space(way, item, content, Some(item.main), None);
             own.is_definite = is_definite;
             if let Some(cross) = line_cross
-                && self.stretches(&way, item)
+                && self.stretches(way, item)
             {
-                let size = self.stretched(&way, item, cross, &own);
+                let size = self.stretched(way, item, cross, &own);
                 if item.is_along {
                     own.fixed.block = Some(size);
                 } else {
@@ -836,12 +1010,68 @@ impl Engine<'_> {
                 own.is_definite = true;
             }
             let fragment = self.layout(item.id, &own);
-            item.cross = way.sizes(fragment.logical(axes)).1;
+            item.cross = way.sizes(fragment.logical(way.axes)).1;
             item.fragment = Some(fragment);
         }
         for row in &mut rows {
-            self.find_cross(id, &way, row, &mut items);
+            self.find_cross(id, way, row, &mut items);
         }
+        (items, rows, main)
+    }
+
+    /// Returns the items of a box that are not collapsed. With each other one
+    /// comes how many of those are up to it, but itself, and the size of its
+    /// line, which stays as large.
+    fn without_collapsed(
+        &self,
+        id: BoxId,
+        way: &Way,
+        children: Vec<BoxId>,
+        around: Around,
+    ) -> (Vec<BoxId>, Vec<(usize, Len)>) {
+        if !children.iter().any(|child| self.is_collapsed(*child)) {
+            return (children, Vec::new());
+        }
+        let (_, rows, _) = self.flex_lines(id, way, &children, around);
+        let mut kept = Vec::with_capacity(children.len());
+        let mut struts = Vec::new();
+        for row in &rows {
+            for child in &children[row.items.clone()] {
+                if self.is_collapsed(*child) {
+                    struts.push((kept.len().saturating_sub(1), row.cross));
+                } else {
+                    kept.push(*child);
+                }
+            }
+        }
+        (kept, struts)
+    }
+
+    /// Reports whether an item takes no room along its line.
+    fn is_collapsed(&self, id: BoxId) -> bool {
+        self.style(id).word(Property::VISIBILITY) == Word::COLLAPSE
+    }
+
+    /// Lays out a box with flexible items.
+    pub fn layout_flex(&self, id: BoxId, space: &Space) -> Fragment {
+        let axes = self.axes(id);
+        let frame = self.frame(id, space.base);
+        let inline = self.inline_size(id, space, &frame);
+        let width = (inline - frame.inline()).or_zero();
+        let height = self.inner_height(id, space, &frame);
+        let content = Logical::new(Some(width), height);
+        let way = self.way(id, content);
+        let (children, outs) = self.ordered_items(id);
+        let around = (space, &frame, inline, content);
+        let (children, struts) = self.without_collapsed(id, &way, children, around);
+        let (mut items, mut rows, main) = self.flex_lines(id, &way, &children, around);
+        for (at, strut) in struts {
+            let row = rows.iter_mut().find(|row| at < row.items.end || at == 0);
+            if let Some(row) = row {
+                row.cross = row.cross.max(strut);
+            }
+        }
+        let is_definite = way.is_row || height.is_some();
         let count = rows.len();
         let gaps = Len(way.cross_gap.0 * (count as i32 - 1).max(0));
         let used: Len = rows.iter().map(|row| row.cross).sum::<Len>() + gaps;
@@ -879,15 +1109,14 @@ impl Engine<'_> {
         let (left, start) = (frame.left(), frame.start());
         builder.baseline = builder.baseline.map(|line| line + start);
         builder.last_baseline = builder.last_baseline.map(|line| line + start);
-        let mut higher = Len::ZERO;
         let mut block = block;
-        if let Some(pages) = space.pages {
+        if let Some(pages) = &space.pages {
             let pages = self.pages_inside(id, &frame, pages).from(start);
-            let more = self.page_flex(
+            let (more, is_bad) = self.page_flex(
                 &way,
                 (&mut rows, &mut items, &mut made),
                 pages,
-                main,
+                (main, frame.end(), height.is_none()),
                 |item| {
                     let mut own = self.item_space(&way, item, content, Some(item.main), None);
                     own.is_definite = true;
@@ -900,20 +1129,21 @@ impl Engine<'_> {
                     own
                 },
             );
-            higher = more;
+            builder.is_bad = is_bad;
             block = if height.is_none() {
                 block + more
             } else if space.fixed.block.is_some() {
                 block
             } else {
-                self.paged_block(id, &frame, space.pages, Len::ZERO, block)
+                self.paged_block(id, &frame, space.pages.as_ref(), Len::ZERO, block)
             };
         }
         if has_rules(self.style(id)) {
+            let down = (block - frame.block()).or_zero();
             let size = if way.is_row {
-                (main, inner_cross + higher)
+                (main, down)
             } else {
-                (main + higher, inner_cross)
+                (down, inner_cross)
             };
             let gaps = self.flex_gaps(&way, &rows, &items, &made, size);
             builder.extra = Some(Box::new(Extra::Gaps(Gaps {
@@ -1071,12 +1301,25 @@ impl Engine<'_> {
     ) {
         for item in &mut items[row.items.clone()] {
             if !self.stretches(way, item) {
+                if self.is_limited_by_line(item) {
+                    let mut own = self.item_space(way, item, content, Some(item.main), None);
+                    own.is_definite = is_definite;
+                    if item.is_along {
+                        own.height = Some(row.cross);
+                    } else {
+                        own.available = row.cross;
+                    }
+                    let fragment = self.layout(item.id, &own);
+                    item.cross = way.sizes(fragment.logical(way.axes)).1;
+                    item.fragment = Some(fragment);
+                }
                 continue;
             }
             let mut own = self.item_space(way, item, content, Some(item.main), None);
             own.is_definite = is_definite;
             let size = self.stretched(way, item, row.cross, &own);
-            if size == item.cross {
+            let is_done = size == item.cross;
+            if is_done && !(item.is_along && self.has_height_parts(item.id, DEEPEST)) {
                 continue;
             }
             if item.is_along {
@@ -1084,7 +1327,7 @@ impl Engine<'_> {
             } else {
                 own.fixed.inline = Some(size);
             }
-            own.is_definite = true;
+            own.is_definite |= item.is_along;
             let fragment = self.layout(item.id, &own);
             item.cross = way.sizes(fragment.logical(way.axes)).1;
             item.fragment = Some(fragment);

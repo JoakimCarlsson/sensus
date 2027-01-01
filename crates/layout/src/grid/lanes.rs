@@ -80,9 +80,13 @@ fn spots(plan: &Plan, item: &Item, is_column: bool) -> Vec<Span<usize>> {
     }
 }
 
+/// What items need by the first and last track they are in, and whether they can
+/// be in others.
+type Shared = HashMap<(usize, usize, bool), Need>;
+
 /// Adds what an item needs to what is known for the same tracks.
-fn join_need(shared: &mut HashMap<(usize, usize), Need>, span: Span<usize>, need: &Need) {
-    let place = (span.start, span.end);
+fn join_need(shared: &mut Shared, span: Span<usize>, need: &Need) {
+    let place = (span.start, span.end, need.is_free);
     let known = shared.entry(place).or_insert_with(|| Need {
         span,
         ..need.clone()
@@ -90,36 +94,36 @@ fn join_need(shared: &mut HashMap<(usize, usize), Need>, span: Span<usize>, need
     known.least = known.least.max(need.least);
     known.min = known.min.max(need.min);
     known.max = known.max.max(need.max);
-    known.is_free |= need.is_free;
 }
 
 /// Collects what all items need from the columns, with `is_column`, or rows.
 /// `find` tells it for one item with its place and what comes with it. Items
 /// that can be in any lane are asked for all of them. What is in those that
-/// `borrows` says borrow the tracks counts for all tracks, wherever it is.
+/// `spreads` tells counts for all tracks, wherever it is.
 pub(super) fn gather<'a, T: Copy>(
     plan: &Plan,
     is_column: bool,
     items: impl Iterator<Item = (&'a Item, T)>,
-    borrows: impl Fn(&Item) -> bool,
+    spreads: impl Fn(&Item) -> bool,
     mut find: impl FnMut(&Item, T) -> Vec<Need>,
 ) -> Vec<Need> {
     let tracks = if is_column { &plan.columns } else { &plan.rows };
     let mut made = Vec::new();
-    let mut shared: HashMap<(usize, usize), Need> = HashMap::new();
+    let mut shared: Shared = HashMap::new();
     for (item, more) in items {
         if !item.is_free {
             made.extend(find(item, more));
             continue;
         }
-        let is_spread = borrows(item);
-        let mut longest: HashMap<(usize, usize), Need> = HashMap::new();
+        let is_spread = spreads(item);
+        let mut longest: Shared = HashMap::new();
         let mut last: Option<(Span<usize>, Vec<Need>)> = None;
-        for spot in spots(plan, item, is_column) {
+        let spots = spots(plan, item, is_column);
+        let is_free = spots.len() > 1;
+        for spot in spots {
             let same = last
                 .take()
                 .filter(|(old, _)| tracks[old.clone()] == tracks[spot.clone()]);
-            let is_new = same.is_none();
             let needs = match same {
                 Some((old, mut needs)) => {
                     for need in &mut needs {
@@ -139,10 +143,14 @@ pub(super) fn gather<'a, T: Copy>(
                 }
             };
             for need in &needs {
-                if !is_spread {
-                    join_need(&mut shared, need.span.clone(), need);
-                } else if is_new {
-                    join_need(&mut longest, 0..need.span.len(), need);
+                let free = Need {
+                    is_free: is_free || need.is_free,
+                    ..need.clone()
+                };
+                if is_spread {
+                    join_need(&mut longest, 0..need.span.len(), &free);
+                } else {
+                    join_need(&mut shared, need.span.clone(), &free);
                 }
             }
             last = Some((spot, needs));
@@ -154,7 +162,7 @@ pub(super) fn gather<'a, T: Copy>(
         }
     }
     let mut shared: Vec<Need> = shared.into_values().collect();
-    shared.sort_by_key(|need| (need.span.start, need.span.end));
+    shared.sort_by_key(|need| (need.span.start, need.span.end, need.is_free));
     made.append(&mut shared);
     made
 }
@@ -178,11 +186,12 @@ impl Lane {
                 .any(|(start, stop)| *start <= at && end <= *stop)
     }
 
-    /// Takes the room from a place to an end.
-    fn take(&mut self, at: Len, end: Len) {
+    /// Takes the room from a place to an end. `free` is the place without what
+    /// is lost because a column or page ends.
+    fn take(&mut self, at: Len, end: Len, free: Len) {
         if at >= self.next {
-            if at > self.next {
-                self.holes.push((self.next, at));
+            if free > self.next {
+                self.holes.push((self.next, free));
             }
             self.next = end;
             return;
@@ -267,8 +276,9 @@ impl Stacking {
             };
             let is_moved = hole.is_some();
             let (span, at) = hole.unwrap_or((span, at));
+            let free = if is_moved { at } else { at - down.or_zero() };
             for lane in &mut lanes[span.clone()] {
-                lane.take(at, at + whole);
+                lane.take(at, at + whole, free);
             }
             if item.is_free && !is_moved {
                 cursor = span.end;
@@ -300,7 +310,9 @@ impl Stacking {
                 let fits = starts.filter(|start| {
                     let end = *start + whole;
                     let is_hole = lanes.iter().any(|lane| *start < lane.next);
-                    *start < at && is_hole && lanes.iter().all(|lane| lane.has_room(*start, end))
+                    (*start, span.start) < (at, own.start)
+                        && is_hole
+                        && lanes.iter().all(|lane| lane.has_room(*start, end))
                 });
                 fits.min().map(|start| (span, start))
             })
@@ -675,10 +687,14 @@ impl Engine<'_> {
         };
         let inside = space
             .pages
+            .as_ref()
             .map(|pages| self.pages_inside(id, &frame, pages).from(start));
-        let paged = |item: &Item, room: &mut Space, at: Len| {
-            if let Some(pages) = inside {
-                room.pages = self.pages_of(item.id, axes, pages.from(at), Len::ZERO);
+        let paged = |item: &Item, room: &mut Space, at: Len, stop: Option<Len>| {
+            if let Some(pages) = &inside {
+                room.pages = self.pages_of(item.id, axes, &pages.from(at), Len::ZERO);
+                if let Some(own) = room.pages.as_mut().filter(|_| stop.is_some()) {
+                    own.stop = stop.map(|stop| pages.at + stop);
+                }
             }
         };
         let gap = if is_column { gaps.block } else { gaps.inline };
@@ -694,11 +710,14 @@ impl Engine<'_> {
         };
         let stacking = self.stacking(id, gap, Some(along));
         let mut early = vec![false; plan.items.len()];
+        let mut stops: Vec<Option<Len>> = vec![None; plan.items.len()];
+        let mut is_bad;
         let stacked = loop {
             let tracks = if is_column { &columns } else { &rows };
             let mut last: Vec<Option<usize>> = vec![None; count];
             let mut is_first = vec![false; plan.items.len()];
             let mut asked = None;
+            is_bad = false;
             let made = stacking.run(&plan, is_column, tracks, |number, span, at| {
                 let item = &plan.items[number];
                 lend(&rows, item, span);
@@ -710,7 +729,7 @@ impl Engine<'_> {
                     return (Len::ZERO, size.inline + margins.inline());
                 }
                 let mut down = Len::ZERO;
-                if let Some(pages) = inside {
+                if let Some(pages) = &inside {
                     let before: Vec<usize> = last[span.clone()].iter().flatten().copied().collect();
                     let others: Vec<BoxId> = before.iter().map(|at| plan.items[*at].id).collect();
                     let edges = (gap, margins.start);
@@ -722,22 +741,35 @@ impl Engine<'_> {
                     down = more;
                     is_first[number] = before.is_empty();
                     if is_parted && asked.is_none() {
-                        let mut kept = before.into_iter().filter(|other| {
-                            let other = *other;
-                            !early[other]
-                                && !is_first[other]
-                                && self.is_kept(plan.items[other].id, item.id)
+                        let mut kept = before
+                            .into_iter()
+                            .filter(|other| self.is_kept(plan.items[*other].id, item.id))
+                            .peekable();
+                        is_bad |= kept.peek().is_some();
+                        asked = kept.find(|other| {
+                            !early[*other] && stops[*other].is_none() && !is_first[*other]
                         });
-                        asked = kept.next();
                     }
                     last[span.clone()].fill(Some(number));
                 }
-                paged(item, &mut room, at + down + margins.start);
+                paged(item, &mut room, at + down + margins.start, stops[number]);
                 let size = self.layout(item.id, &room).logical(axes);
                 (down, size.block + margins.block())
             });
             match asked {
-                Some(number) => early[number] = true,
+                Some(number) => {
+                    let item = &plan.items[number];
+                    let area = area_of(&rows, &made[number].span);
+                    let mut room = self.area_space(id, item.id, axes, area);
+                    let margin = self.plain_margins(item.id, axes, area.inline).start;
+                    let top = made[number].at + margin;
+                    paged(item, &mut room, top, None);
+                    if let Some(pages) = &inside {
+                        let fragment = self.layout(item.id, &room);
+                        self.last_break(&fragment, top, axes, pages, &mut stops[number]);
+                    }
+                    early[number] = stops[number].is_none();
+                }
                 None => break made,
             }
         };
@@ -754,14 +786,14 @@ impl Engine<'_> {
             }
         }
         if !is_column && !is_lent {
-            let more = self.page_grid(id, &plan, (&columns, &mut rows), space, &frame);
+            let (more, _) = self.page_grid(id, &plan, (&columns, &mut rows), space, &frame);
             if height.is_none() {
                 block += more;
             }
         }
         let inner = (block - frame.block()).or_zero();
         if height.is_some() && space.fixed.block.is_none() && !is_lent {
-            block = self.paged_block(id, &frame, space.pages, Len::ZERO, block);
+            block = self.paged_block(id, &frame, space.pages.as_ref(), Len::ZERO, block);
         }
         let whole = if is_column { inner } else { width };
         let shift = self.stack_shift(id, is_column, whole - end);
@@ -785,9 +817,12 @@ impl Engine<'_> {
         let first_row = plan.items.iter().map(|item| item.rows.start).min();
         let mut builder = Builder::new(id, axes, frame);
         builder.is_definite = height.is_some();
+        builder.is_bad |= is_bad;
         let mut offers = [Offers::default(); 2];
         let mut lines: [Option<Len>; 2] = [None; 2];
         let mut guessed = lines;
+        let has_lines = has_rules(self.style(id));
+        let mut places_along: Vec<((Len, Len), (Len, Len))> = Vec::new();
         for (number, item) in plan.items.iter().enumerate() {
             let own = &stacked[number];
             lend(&rows, item, &own.span);
@@ -800,7 +835,7 @@ impl Engine<'_> {
             } else {
                 rows.area(&own.span).0
             };
-            paged(item, &mut room, top);
+            paged(item, &mut room, top, stops[number]);
             if free > own.size {
                 let area = if is_column {
                     Logical::new(area.inline, Some(free))
@@ -809,6 +844,12 @@ impl Engine<'_> {
                 };
                 let both = Logical::new(true, true);
                 room.fixed = self.stretched_space(id, item.id, axes, area, both).fixed;
+                if let Some(block) = room.fixed.block.filter(|_| is_column) {
+                    let own = self.frame(item.id, area.inline);
+                    let pages = room.pages.as_ref();
+                    let block = self.paged_block(item.id, &own, pages, Len::ZERO, block);
+                    room.fixed.block = Some(block);
+                }
             }
             let fragment = self.layout(item.id, &room);
             let size = fragment.logical(axes);
@@ -835,6 +876,18 @@ impl Engine<'_> {
                 spot.inline
             };
             let at = Logical::new(left + across, start + spot.block);
+            if has_lines {
+                let margins = self.plain_margins(item.id, axes, area.inline);
+                places_along.push(if is_column {
+                    let from = spot.block - margins.start;
+                    let across = (spot.inline, spot.inline + size.inline);
+                    ((from, from + size.block + margins.block()), across)
+                } else {
+                    let from = spot.inline - margins.left;
+                    let across = (spot.block, spot.block + size.block);
+                    ((from, from + size.inline + margins.inline()), across)
+                });
+            }
             for is_last in [false, true] {
                 let which = usize::from(is_last);
                 let edge = [
@@ -915,7 +968,7 @@ impl Engine<'_> {
             },
             names: plan.names,
         };
-        let drawn = has_rules(self.style(id)).then(|| {
+        let drawn = has_lines.then(|| {
             let gone = if is_column {
                 &plan.gone_columns
             } else {
@@ -925,20 +978,38 @@ impl Engine<'_> {
             let shown = shown.into_iter().zip(gone).filter(|own| !*own.1);
             let shown: Vec<_> = shown.map(|own| own.0).collect();
             let before = |end: usize| gone[..end].iter().filter(|gone| !**gone).count();
-            let laid = stacked.iter().map(|own| Laid {
-                lanes: before(own.span.start)..before(own.span.end),
-                start: own.at + shift,
-                end: own.at + own.size + shift,
-            });
+            let laid = stacked
+                .iter()
+                .zip(places_along)
+                .map(|(own, (place, across))| {
+                    let lanes = before(own.span.start)..before(own.span.end);
+                    let is_in = |lane: &usize| {
+                        let (from, size) = shown[*lane];
+                        from < across.1 && from + size > across.0
+                    };
+                    let first = lanes.clone().find(is_in).unwrap_or(lanes.start);
+                    let after = lanes.clone().rfind(is_in).map_or(first, |lane| lane + 1);
+                    Laid {
+                        lanes,
+                        start: own.at + shift,
+                        place,
+                        reached: first..after,
+                    }
+                });
             let laid: Vec<Laid> = laid.filter(|own| !own.lanes.is_empty()).collect();
-            let (outer, inner) = between_lanes(&shown, &laid, gap, whole);
+            let ends = (shift.min(Len::ZERO), last + shift);
+            let ends = match content.word {
+                Word::NORMAL | Word::STRETCH => ends,
+                _ => (shift, last + shift),
+            };
+            let (outer, inner) = between_lanes(&shown, &laid, gap, ends);
             let (columns, rows) = if is_column {
                 (outer, inner)
             } else {
                 (inner, outer)
             };
             Gaps {
-                container: Container::Grid,
+                container: Container::Lanes,
                 origin: Logical::new(left, start),
                 width,
                 columns,

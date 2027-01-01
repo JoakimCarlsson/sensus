@@ -173,6 +173,9 @@ struct Layer {
     depth: usize,
     /// The pixels under it.
     below: Arc<Surface>,
+    /// Whether it was begun with a map that cannot be undone, so that nothing
+    /// of it is ever seen.
+    is_void: bool,
 }
 
 /// The data of a context.
@@ -282,14 +285,20 @@ impl Context {
     /// layer is ended.
     fn begin_layer(&self) {
         let state = self.state.borrow().clone();
+        let is_void = paint::invert(&flat(state.matrix)).is_none();
         self.saved.borrow_mut().push(state);
         let below = self.canvas.change(|surface| {
             let empty = Surface::new(surface.width, surface.height);
             std::mem::replace(surface, empty)
         });
+        let below = Arc::new(below);
+        if !self.has_layers() {
+            self.canvas.cover(Some(below.clone()));
+        }
         self.layers.borrow_mut().push(Layer {
             depth: self.saved.borrow().len(),
-            below: Arc::new(below),
+            below,
+            is_void,
         });
         self.canvas.is_opaque.set(false);
         let usual = State::default();
@@ -318,16 +327,20 @@ impl Context {
             let message = "There is no layer to end.";
             return Err(web.fail_dom("InvalidStateError", message));
         };
+        if !self.has_layers() {
+            self.canvas.cover(None);
+            self.canvas.is_opaque.set(!self.settings.has_alpha);
+        }
         let below = Arc::unwrap_or_clone(layer.below);
         let made = self
             .canvas
             .change(|surface| std::mem::replace(surface, below));
-        if !self.has_layers() {
-            self.canvas.is_opaque.set(!self.settings.has_alpha);
-        }
         let before = self.saved.borrow_mut().pop();
         if let Some(state) = before {
             *self.state.borrow_mut() = state;
+        }
+        if layer.is_void {
+            return Ok(());
         }
         let (width, height) = (made.width, made.height);
         let source = Source::Tile(Tile {
@@ -446,7 +459,7 @@ impl Context {
                 paint::apply_filter(&mut layer, &filters);
                 (layer, -margin as i32)
             };
-            let shadow = has_shadow.then(|| {
+            let shadow = (has_shadow && state.blend.0 != Blend::Copy).then(|| {
                 let deviation = (state.shadow_blur / 2.0) as f32;
                 let margin = spread + deviation * 3.0;
                 let (own, at) = layer(margin, x as f32, y as f32);
@@ -458,9 +471,7 @@ impl Context {
             if let Some((shadow, at)) = &shadow {
                 surface.draw(shadow, *at, *at, 1.0, state.blend.0, &clip);
             }
-            if !(has_shadow && state.blend.0 == Blend::Copy) {
-                surface.draw(&Arc::new(own), at, at, 1.0, state.blend.0, &clip);
-            }
+            surface.draw(&Arc::new(own), at, at, 1.0, state.blend.0, &clip);
             if self.canvas.is_opaque.get() {
                 surface.pixels.iter_mut().for_each(|pixel| pixel[3] = 255);
             }
@@ -1129,10 +1140,6 @@ fn set_font(web: &Web, this: Obj, args: &[Value]) -> Result {
         for property in [Property::FONT_KERNING, Property::TEXT_RENDERING] {
             style.set(property, before.get(property).clone());
         }
-        if style.word(Property::FONT_VARIANT_CAPS) == Word::NORMAL {
-            let caps = before.get(Property::FONT_VARIANT_CAPS).clone();
-            style.set(Property::FONT_VARIANT_CAPS, caps);
-        }
         let device = web.device.get();
         let style = Rc::new(style);
         let basis = basis_for(&style, &device, web);
@@ -1223,10 +1230,12 @@ fn lay_out(web: &Web, own: &Context, text: &str) -> Line {
     let spacing = Spacing {
         letter: lettering.letter.1,
         word: lettering.word.1,
+        trims: false,
     };
     let is_space = |c: char| matches!(c, '\t' | '\n' | '\x0b' | '\x0c' | '\r');
     let text: String = text
         .chars()
+        .filter(|c| *c != '\0')
         .map(|c| if is_space(c) { ' ' } else { c })
         .collect();
     let direction = if is_reversed {

@@ -4,6 +4,10 @@ use unicode::Category;
 
 use crate::shaping::Shaped;
 
+/// The first character that can be an ideograph. Texts without any from here on
+/// get no space.
+pub const FIRST: char = '\u{2e80}';
+
 /// What a character is to the spacing around it.
 #[derive(Clone, Copy, PartialEq)]
 enum Class {

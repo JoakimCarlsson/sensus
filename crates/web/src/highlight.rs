@@ -275,6 +275,15 @@ impl Web {
                 add(range(&object), PseudoKey::Highlight(Some(name)));
             }
         }
+        if let Some(own) = crate::document::info(document) {
+            let directives = own.directives.borrow();
+            if !directives.is_empty() {
+                let key = PseudoKey::Other(Atom::new("target-text"));
+                for (node, from, to) in crate::directive::spans(document, &directives) {
+                    lit.entry(node).or_default().push((from, to, key));
+                }
+            }
+        }
         if let Some((anchor, focus)) = self.selected(document)
             && anchor != focus
         {

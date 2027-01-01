@@ -10,7 +10,7 @@ use layout::fragment::{Extra, Fragment, Lattice, Stroke as Line};
 use layout::geometry::Len;
 use layout::shape::border_box;
 use layout::shape::four;
-use layout::tree::flag;
+use layout::tree::{Kind, flag};
 use paint::{Blend, Cap, Matrix, Outline, Paint, Point, Projection, Rect, Rule, Segment, Source};
 use paint::{Stroke, Tile};
 
@@ -124,7 +124,7 @@ fn wedge(outer: &Rect, corners: &Corners, sides: [f32; 4], side: usize, outline:
 
 /// Returns the lengths of dashes and gaps for a line, so that it starts and
 /// ends with a dash.
-fn dashes(length: f32, width: f32, is_dotted: bool) -> Stroke {
+pub(crate) fn dashes(length: f32, width: f32, is_dotted: bool) -> Stroke {
     let is_round = is_dotted && width > 1.5;
     let (dash, gap) = if is_dotted {
         (width, width)
@@ -153,6 +153,9 @@ impl<'a> Painter<'a> {
     /// Paints the borders of a box.
     pub(crate) fn border(&mut self, spot: u32, boxes: &Boxes, matrix: &Matrix) {
         let style = self.style(spot);
+        if let Some(shaped) = self.shaped(spot, boxes) {
+            return self.shaped_border(&shaped, matrix);
+        }
         if !style.get(Property::BORDER_IMAGE_SOURCE).is(Word::NONE)
             && self.border_image(spot, boxes, matrix)
         {
@@ -185,6 +188,29 @@ impl<'a> Painter<'a> {
             boxes.sides,
             looks,
             colors,
+            matrix,
+        );
+    }
+
+    /// Paints what the borders of a box cover in an opaque color, whatever
+    /// their colors are.
+    pub(crate) fn border_mask(&mut self, spot: u32, boxes: &Boxes, matrix: &Matrix) {
+        const OPAQUE: [u8; 4] = [255, 255, 255, 255];
+        if let Some(mut shaped) = self.shaped(spot, boxes) {
+            shaped.color = OPAQUE;
+            return self.shaped_border(&shaped, matrix);
+        }
+        let style = self.style(spot);
+        let looks = STYLES.map(|property| match style.word(property) {
+            look @ (Word::NONE | Word::HIDDEN | Word::DASHED | Word::DOTTED | Word::DOUBLE) => look,
+            _ => Word::SOLID,
+        });
+        self.sides(
+            &boxes.border,
+            &boxes.corners,
+            boxes.sides,
+            looks,
+            [OPAQUE; 4],
             matrix,
         );
     }
@@ -409,6 +435,12 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// Reports whether a box may have an outline, or lines its cells share.
+    pub(crate) fn has_frame(&self, spot: u32) -> bool {
+        self.style(spot).word(Property::OUTLINE_STYLE) != Word::NONE
+            || self.spot(spot).fragment.extra.is_some()
+    }
+
     /// Paints the outline of a box, and the lines its cells share.
     pub(crate) fn frame(&mut self, spot: u32) {
         let style = self.style(spot);
@@ -416,11 +448,13 @@ impl<'a> Painter<'a> {
         if let Some(Extra::Table(grid, Some(lattice))) = fragment.extra.as_deref()
             && let Some(matrix) = self.matrix(spot)
         {
-            self.lattice(lattice, &grid.to_rect(), fragment, &matrix);
+            self.table_lines(spot, lattice, &grid.to_rect(), &matrix);
         }
         let look = style.word(Property::OUTLINE_STYLE);
         let width = style.px(Property::OUTLINE_WIDTH) as f32;
-        if look == Word::NONE || width <= 0.0 || self.view.tree[fragment.id].is(flag::ANONYMOUS) {
+        let kind = &self.view.tree[fragment.id];
+        let is_column = matches!(kind.kind, Kind::Column | Kind::ColumnGroup);
+        if look == Word::NONE || width <= 0.0 || kind.is(flag::ANONYMOUS) || is_column {
             return;
         }
         let Some(matrix) = self.matrix(spot) else {
@@ -435,17 +469,28 @@ impl<'a> Painter<'a> {
             Value::Word(Word::AUTO) => style.color().to_rgba().0,
             _ => style.rgba(Property::OUTLINE_COLOR).0,
         };
-        let by = self.px(spot, Property::OUTLINE_OFFSET) + width;
+        let offset = match style.word(Property::OUTLINE_OFFSET) {
+            Word::INSET => -width,
+            _ => self.px(spot, Property::OUTLINE_OFFSET),
+        };
+        if !style.get(Property::BORDER_SHAPE).is(Word::NONE) {
+            let boxes = self.boxes(spot, &matrix);
+            if let Some(shaped) = self.shaped(spot, &boxes) {
+                return self.shaped_outline(&shaped, (offset, width), look, color, &matrix);
+            }
+        }
+        let by = offset + width;
         let border = self.snap(&border_box(fragment).to_rect(), &matrix);
         let corners = Corners::of(style, &border);
-        let by = by.max(width - border.width.min(border.height) / 2.0);
+        let across = by.max(width - border.width / 2.0);
+        let down = by.max(width - border.height / 2.0);
         let rect = Rect::new(
-            border.x - by,
-            border.y - by,
-            border.width + by * 2.0,
-            border.height + by * 2.0,
+            border.x - across,
+            border.y - down,
+            border.width + across * 2.0,
+            border.height + down * 2.0,
         );
-        let corners = corners.inside([-by; 4]);
+        let corners = corners.inside([-down, -across, -down, -across]);
         self.sides(&rect, &corners, [width; 4], [look; 4], [color; 4], &matrix);
     }
 
@@ -478,6 +523,27 @@ impl<'a> Painter<'a> {
         };
         let none = Corners::default();
         self.sides(&rect, &none, widths, [look; 4], [color; 4], matrix);
+    }
+
+    /// Paints the lines the cells of a table share, or of a piece of one that was
+    /// cut only those that are in it.
+    fn table_lines(&mut self, spot: u32, own: &Lattice, grid: &Rect, matrix: &Matrix) {
+        let fragment = &self.spot(spot).fragment;
+        let Some(part) = &fragment.part else {
+            return self.lattice(own, grid, fragment, matrix);
+        };
+        let Some(piece) = self.piece_outline(spot, matrix) else {
+            return;
+        };
+        let moved = matrix.after(&Matrix {
+            dx: -part.at.x.to_f32(),
+            dy: -part.at.y.to_f32(),
+            ..Matrix::IDENTITY
+        });
+        self.within(&piece, matrix, Rule::NonZero, |painter| {
+            let whole = layout::Bounds::new(Default::default(), part.size);
+            painter.lattice(own, &whole.to_rect(), fragment, &moved);
+        });
     }
 
     /// Paints the lines cells share.
@@ -569,6 +635,19 @@ impl<'a> Painter<'a> {
                     None => return true,
                 }
             }
+            Image::Filtered(source, filters) => {
+                let natural = source.natural();
+                let own = Rect::new(
+                    0.0,
+                    0.0,
+                    natural.width.map_or(area.width, |own| own as f32),
+                    natural.height.map_or(area.height, |own| own as f32),
+                );
+                match self.filtered(spot.into(), source, filters, &own) {
+                    Some(surface) => std::sync::Arc::new(surface),
+                    None => return true,
+                }
+            }
             _ => {
                 let own = Rect::new(0.0, 0.0, area.width, area.height);
                 let scale = Matrix {
@@ -590,11 +669,11 @@ impl<'a> Painter<'a> {
         };
         let (width, height) = (surface.width as f32, surface.height as f32);
         let by = match &image {
-            Image::Pixels(_, natural) | Image::File(_, natural) | Image::Vector(_, natural) => {
-                let own = natural.width.unwrap_or(f64::from(width)) as f32;
+            Image::Plain(_) | Image::Gradient(_) => self.scale as f32,
+            _ => {
+                let own = image.natural().width.unwrap_or(f64::from(width)) as f32;
                 if own > 0.0 { width / own } else { 1.0 }
             }
-            _ => self.scale as f32,
         };
         let slices = style.get(Property::BORDER_IMAGE_SLICE).items();
         let is_filled = slices.iter().any(|own| own.is(Word::FILL));

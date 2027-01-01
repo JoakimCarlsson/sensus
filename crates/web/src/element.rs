@@ -84,7 +84,7 @@ pub fn is_html(node: NodeRef) -> bool {
 }
 
 /// Returns the attribute with a full name.
-fn find_attribute(node: NodeRef, name: &str) -> Option<Attribute> {
+pub(crate) fn find_attribute(node: NodeRef, name: &str) -> Option<Attribute> {
     let name = if is_html(node) && name.bytes().any(|byte| byte.is_ascii_uppercase()) {
         name.to_ascii_lowercase()
     } else {
@@ -746,6 +746,7 @@ pub const CLASSES: &[Class] = &[
             call("closest", closest),
             call("matches", |web, this, args| {
                 let node = web.node(this);
+                web.settle_looks(node.owner());
                 let list = web.selectors(&web.string(args[0]))?;
                 let environment = crate::state::Live::new(web, node);
                 let matcher = Matcher::new(&environment).with_scope(node);

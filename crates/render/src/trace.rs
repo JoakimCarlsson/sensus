@@ -112,11 +112,12 @@ impl Tracer<'_, '_> {
         }
         let fill = painter.bounds_of(node, &style, scope);
         let matrix = matrix.after(&transform(&style, fill.as_ref(), scope.view));
-        let clip = painter.svg_clip(node, &style, fill.as_ref(), scope);
-        let cuts = match clip {
-            Some((outline, rule)) => add_cut(cuts, outline, matrix, rule),
-            None => cuts.clone(),
-        };
+        let mut cuts = cuts.clone();
+        if let Some(clip) = painter.svg_clip(node, &style, fill.as_ref(), scope) {
+            for (outline, rule) in clip.outlines() {
+                cuts = add_cut(&cuts, outline, matrix, rule);
+            }
+        }
         self.add(node, &style, &matrix, scope, fill, &cuts);
         let inner = scope.inside(&style);
         match name {

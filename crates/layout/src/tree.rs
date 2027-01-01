@@ -1,11 +1,13 @@
 //! The boxes elements make.
 
-use crate::counters::{CounterStyles, Counters};
+use crate::anchor::Choice;
+use crate::counters::{CounterStyles, Counters, Tally, pairs};
 use crate::fonts::Book;
 use css::cascade::{PseudoKey, as_block};
 use css::media::Device;
+use css::stage::{Named, Part, Parts};
 use css::style::Style;
-use css::value::Value;
+use css::value::{Unit, Value};
 use css::{Property, Word};
 use dom::{Atom, FastMap, Kind as NodeKind, Namespace, NodeRef, name};
 use paint::{Rect, Surface};
@@ -123,6 +125,10 @@ pub trait Page {
     /// Returns the style an element has in something that is not its parent.
     fn style_in(&self, node: NodeRef, around: &Rc<Style>) -> Rc<Style>;
 
+    /// Returns the style of a pseudo-element of an element as it would be
+    /// inside of something with the style `around`, if rules are for it.
+    fn pseudo_in(&self, node: NodeRef, key: PseudoKey, around: &Rc<Style>) -> Option<Rc<Style>>;
+
     /// Returns the style of a pseudo-element, if rules are for it.
     fn pseudo(&self, node: NodeRef, key: PseudoKey) -> Option<Rc<Style>>;
 
@@ -130,7 +136,8 @@ pub trait Page {
     fn children(&self, node: NodeRef) -> Vec<NodeRef>;
 
     /// Returns what is in an element instead of its children.
-    fn content(&self, node: NodeRef) -> Content;
+    /// `style` is the one the element has.
+    fn content(&self, node: NodeRef, style: &Rc<Style>) -> Content;
 
     /// Returns the picture at an address as a style wants it.
     fn picture(&self, address: &str, style: &Rc<Style>) -> Option<Picture>;
@@ -150,6 +157,14 @@ pub trait Page {
 
     /// Returns the ways counters are written.
     fn counter_styles(&self) -> Rc<CounterStyles>;
+
+    /// Reports whether rules of the page are for a pseudo-element that a test holds
+    /// for.
+    fn has_rules_for(&self, test: &dyn Fn(PseudoKey) -> bool) -> bool;
+
+    /// Returns how many columns the content of an element had when it was laid
+    /// out last.
+    fn columns(&self, node: NodeRef) -> u32;
 
     /// Returns what the page is shown on.
     fn device(&self) -> Device;
@@ -180,9 +195,45 @@ pub trait Page {
     /// when it was seen last, as far as they are remembered.
     fn remembered(&self, node: NodeRef) -> (Option<f64>, Option<f64>);
 
+    /// Reports whether a view transition of the page or an element is shown.
+    fn has_parts(&self) -> bool {
+        false
+    }
+
+    /// Returns the view transition of an element while it is shown.
+    fn parts(&self, _node: NodeRef) -> Option<Rc<Parts>> {
+        None
+    }
+    /// Reports whether elements that are not the root have view transitions of
+    /// their own.
+    fn has_scopes(&self) -> bool {
+        false
+    }
+
+    /// Reports whether an element that is not the root has a view transition
+    /// of its own.
+    fn is_scope(&self, _node: NodeRef) -> bool {
+        false
+    }
+
+    /// Returns the size of the content of an element that keeps it while its
+    /// view transition waits for a change of the page.
+    fn held_size(&self, _node: NodeRef) -> Option<(f64, f64)> {
+        None
+    }
+
     /// Forgets the size along lines, with `is_inline`, or across them that the
     /// content of an element had when it was seen last.
     fn forget(&self, node: NodeRef, is_inline: bool);
+
+    /// Returns the element that opened a popover, if it is shown.
+    fn invoker(&self, node: NodeRef) -> Option<NodeRef>;
+
+    /// Returns the fallback a box placed by an anchor was given when the page
+    /// was last shown.
+    fn last_option(&self, _node: NodeRef, _pseudo: Option<PseudoKey>) -> Option<Choice> {
+        None
+    }
 }
 
 /// Where the text of a box comes from.
@@ -321,6 +372,17 @@ pub mod flag {
     pub const RUBY_COLUMN: u32 = 1 << 25;
     /// It is shown in front of the whole page.
     pub const TOP: u32 = 1 << 26;
+    /// It runs into the block that follows it.
+    pub const RUN_IN: u32 = 1 << 27;
+    /// It ends after some of its content.
+    pub const CLAMPS: u32 = 1 << 28;
+    /// It holds the pictures of a view transition.
+    pub const OVER: u32 = 1 << 29;
+    /// It keeps its size while the page is changed for a view transition.
+    pub const HELD: u32 = 1 << 30;
+    /// Nothing in its style gives it a turn of its own when the page is painted,
+    /// or turns or moves it or what is in it. Boxes without it may still be so.
+    pub const PLAIN: u32 = 1 << 31;
 }
 
 /// A box.
@@ -371,6 +433,22 @@ impl LayoutBox {
     #[inline]
     pub fn is_inline_box(&self) -> bool {
         matches!(self.kind, Kind::Inline | Kind::Ruby | Kind::RubyText)
+    }
+
+    /// Reports whether its style asks for a kind of containment that applies to
+    /// a box of this kind: none but that of style applies to letters in lines or
+    /// to rows and columns, and that of size to no table or cell either.
+    pub fn is_contained(&self, wanted: Word) -> bool {
+        let is_exempt = match wanted {
+            Word::STYLE => false,
+            Word::SIZE | Word::INLINE_SIZE => {
+                self.is_inline_box()
+                    || self.is_table_part()
+                    || matches!(self.kind, Kind::Table | Kind::Cell)
+            }
+            _ => self.is_inline_box() || self.is_table_part(),
+        };
+        !is_exempt && contains(&self.style, wanted)
     }
 
     /// Reports whether it is a row or column of a table, or several.
@@ -424,6 +502,42 @@ impl LayoutBox {
     }
 }
 
+/// What a picture of a view transition shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Shown {
+    /// The whole page.
+    Page,
+    /// The box of an element.
+    Box(BoxId),
+}
+
+/// The boxes that are shown as pictures and not where they are.
+#[derive(Clone, Debug, Default)]
+pub struct Captured {
+    /// The boxes of elements.
+    pub boxes: FastMap<BoxId, ()>,
+    /// Whether the page itself is.
+    pub has_page: bool,
+}
+
+impl Captured {
+    /// Adds an element with its box. `is_root` is whether it is the root
+    /// element, which stands for the page.
+    pub fn add(&mut self, id: BoxId, is_root: bool) -> Shown {
+        if is_root {
+            self.has_page = true;
+            return Shown::Page;
+        }
+        self.boxes.insert(id, ());
+        Shown::Box(id)
+    }
+
+    /// Reports whether nothing is.
+    pub fn is_empty(&self) -> bool {
+        !self.has_page && self.boxes.is_empty()
+    }
+}
+
 /// The boxes of a page.
 #[derive(Debug, Default)]
 pub struct Tree {
@@ -440,6 +554,12 @@ pub struct Tree {
     /// Whether there is a box whose content is not seen because of
     /// `content-visibility`.
     pub has_skipped: bool,
+    /// Whether there is a box that ends after some of its content.
+    pub has_clamps: bool,
+    /// What takes part in view transitions and is not painted where it is.
+    pub captured: Captured,
+    /// What the pictures of view transitions show as it is now.
+    pub shows: FastMap<BoxId, Shown>,
 }
 
 impl std::ops::Index<BoxId> for Tree {
@@ -459,6 +579,19 @@ impl std::ops::IndexMut<BoxId> for Tree {
 }
 
 impl Tree {
+    /// Returns the box that ends after some of its content that a box is in, if
+    /// both mix with each other.
+    pub fn clamp_around(&self, own: &LayoutBox) -> Option<BoxId> {
+        let mut at = own.parent;
+        while !self[at].is(flag::CLAMPS) {
+            if self[at].is(flag::CONTEXT) || at == BoxId::VIEW {
+                return None;
+            }
+            at = self[at].parent;
+        }
+        Some(at)
+    }
+
     /// Returns the box that places another one that is out of the flow.
     pub fn holder(&self, id: BoxId) -> BoxId {
         if self[id].is(flag::TOP) {
@@ -472,9 +605,27 @@ impl Tree {
         };
         let mut at = self[id].parent;
         while at != BoxId::VIEW && !self[at].is(wanted) {
-            at = self[at].parent;
+            let spanned = Some(at).filter(|at| self[*at].is(flag::SPANS));
+            let columns = spanned.and_then(|at| self.columns_of(at));
+            at = columns.unwrap_or(self[at].parent);
         }
         at
+    }
+
+    /// Returns the box with the columns that a box asking to span all of them is
+    /// in, if there is one.
+    pub fn columns_of(&self, spanner: BoxId) -> Option<BoxId> {
+        let mut at = self[spanner].parent;
+        loop {
+            let own = &self[at];
+            if own.is(flag::COLUMNS) {
+                return Some(at);
+            }
+            if at == BoxId::VIEW || !own.is_in_flow() || own.is(flag::CONTEXT) {
+                return None;
+            }
+            at = own.parent;
+        }
     }
 
     /// Reports whether a box is another one or in it.
@@ -501,6 +652,8 @@ struct Display {
     inner: Word,
     /// Whether it has a marker.
     is_item: bool,
+    /// Whether it runs into the block that follows it.
+    is_run_in: bool,
 }
 
 /// How an element goes with what is around it.
@@ -524,6 +677,7 @@ fn read_display(value: &Value) -> Display {
         outer: Outer::Block,
         inner: Word::FLOW,
         is_item: false,
+        is_run_in: false,
     };
     let mut has_outer = false;
     for word in value.items().iter().filter_map(Value::word) {
@@ -537,6 +691,10 @@ fn read_display(value: &Value) -> Display {
             Word::INLINE_GRID => (Outer::Inline, Word::GRID),
             Word::INLINE_GRID_LANES => (Outer::Inline, Word::GRID_LANES),
             Word::INLINE_TABLE => (Outer::Inline, Word::TABLE),
+            Word::RUN_IN => {
+                display.is_run_in = true;
+                continue;
+            }
             Word::LIST_ITEM => {
                 display.is_item = true;
                 continue;
@@ -584,6 +742,18 @@ pub fn is_transformed(style: &Style) -> bool {
         || crate::motion::is_moved(style)
 }
 
+/// Reports whether a box with a style and flags is painted in its turn and
+/// stays where it is, without looking at everything that could change that.
+fn is_plain(style: &Style, flags: u32) -> bool {
+    const OTHER: u32 =
+        flag::HOLDS_OUT | flag::HOLDS_FIXED | flag::WILL_STACK | flag::ITEM | flag::ROOT;
+    flags & OTHER == 0
+        && style.shares_group(&Style::initial(), Property::TRANSFORM)
+        && style.number(Property::OPACITY) >= 1.0
+        && style.get(Property::CONTAIN).is(Word::NONE)
+        && style.get(Property::CONTENT_VISIBILITY).is(Word::VISIBLE)
+}
+
 /// Reports whether a kind of containment is asked for.
 pub fn contains(style: &Style, wanted: Word) -> bool {
     let is_apart = matches!(
@@ -607,10 +777,114 @@ pub fn contains(style: &Style, wanted: Word) -> bool {
     })
 }
 
+/// Returns how many bytes of a text `::first-letter` takes: the first letter
+/// with the punctuation before and after it, and the spaces between them.
+/// `is_dutch` text takes both letters of the digraph `ij`.
+fn first_letter_length(text: &str, is_dutch: bool) -> usize {
+    use unicode::Category::{
+        ClosePunctuation, ConnectorPunctuation, DashPunctuation, FinalPunctuation,
+        InitialPunctuation, OpenPunctuation, OtherPunctuation, SpaceSeparator,
+    };
+    let is_mark = |c: char| {
+        matches!(
+            unicode::category(c),
+            ClosePunctuation
+                | ConnectorPunctuation
+                | DashPunctuation
+                | FinalPunctuation
+                | InitialPunctuation
+                | OpenPunctuation
+                | OtherPunctuation
+        )
+    };
+    let is_space = |c: char| unicode::category(c) == SpaceSeparator && c != '\u{3000}';
+    let mut before = 0;
+    for (at, c) in text.char_indices() {
+        if is_mark(c) {
+            before = at + c.len_utf8();
+        } else if before == 0 || !is_space(c) {
+            break;
+        }
+    }
+    let spaced = text[before..].trim_start_matches(is_space);
+    let before = text.len() - spaced.len();
+    let mut end = text.len();
+    unicode::segment::graphemes(spaced, |at| {
+        if at > 0 && end == text.len() {
+            end = before + at;
+        }
+    });
+    if is_dutch && (spaced.starts_with("IJ") || spaced.starts_with("ij")) {
+        end = before + 2;
+    }
+    let mut length = end;
+    for (at, c) in text[end..].char_indices() {
+        let follows =
+            is_mark(c) && !matches!(unicode::category(c), OpenPunctuation | DashPunctuation);
+        if follows {
+            length = end + at + c.len_utf8();
+        } else if !is_space(c) || matches!(c, ' ' | '\u{a0}') {
+            break;
+        }
+    }
+    length
+}
+
 /// Reports whether only `white-space` characters that can go are in a text.
 fn is_blank(text: &str) -> bool {
     text.bytes()
         .all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c))
+}
+
+/// The properties whose change, if `will-change` names it, makes a box hold what
+/// is fixed.
+const HOLDING: [&str; 10] = [
+    "transform",
+    "-webkit-transform",
+    "translate",
+    "rotate",
+    "scale",
+    "perspective",
+    "-webkit-perspective",
+    "transform-style",
+    "offset-path",
+    "contain",
+];
+
+/// The properties whose change, if `will-change` names it, makes a box be
+/// painted as a whole.
+const STACKING: [&str; 20] = [
+    "opacity",
+    "transform",
+    "-webkit-transform",
+    "translate",
+    "rotate",
+    "scale",
+    "perspective",
+    "-webkit-perspective",
+    "transform-style",
+    "offset-path",
+    "view-transition-name",
+    "filter",
+    "backdrop-filter",
+    "position",
+    "clip-path",
+    "mask",
+    "mask-image",
+    "mix-blend-mode",
+    "isolation",
+    "contain",
+];
+
+/// Which pseudo-elements that have to do with scrolling rules are for.
+#[derive(Clone, Copy, Debug)]
+struct Wants {
+    /// Buttons that scroll.
+    buttons: bool,
+    /// Marks of elements.
+    markers: bool,
+    /// Marks of columns.
+    columns: bool,
 }
 
 /// Builds the boxes of a page.
@@ -619,6 +893,8 @@ struct Builder<'p> {
     page: &'p dyn Page,
     /// What was built.
     tree: Tree,
+    /// The values without any declaration.
+    initial: Rc<Style>,
     /// The counters.
     counters: Counters,
     /// How many quotes are open.
@@ -633,6 +909,20 @@ struct Builder<'p> {
     firsts: Vec<BoxId>,
     /// How many boxes around the current one have content that is not seen.
     skipped: u32,
+    /// The style texts take from an element without a box of its own.
+    inherited: Option<Rc<Style>>,
+    /// Which pseudo-elements that have to do with scrolling rules are for.
+    wants: Wants,
+    /// The scroll containers around the current box that have scroll markers,
+    /// with the boxes those go to.
+    groups: Vec<(BoxId, BoxId)>,
+    /// Whether a view transition is shown.
+    has_parts: bool,
+    /// Whether elements have view transitions of their own.
+    has_scopes: bool,
+    /// The elements that view transitions show, with the boxes of the pictures
+    /// of them as they are now.
+    pictures: Vec<(Option<BoxId>, Named)>,
 }
 
 /// Builds the boxes of a page.
@@ -667,6 +957,7 @@ pub fn build(page: &dyn Page, root: Option<NodeRef>) -> Tree {
             is_quirky: page.is_quirky(),
             ..Tree::default()
         },
+        initial: Style::initial(),
         counters: Counters::default(),
         quotes: 0,
         styles: page.counter_styles(),
@@ -674,6 +965,17 @@ pub fn build(page: &dyn Page, root: Option<NodeRef>) -> Tree {
         passes,
         firsts: Vec::new(),
         skipped: 0,
+        inherited: None,
+        wants: Wants {
+            buttons: page.has_rules_for(&PseudoKey::is_scroll_button),
+            markers: page.has_rules_for(&|key| key == PseudoKey::scroll_marker()),
+            columns: page
+                .has_rules_for(&|key| key.is_scroll_marker() && key != PseudoKey::scroll_marker()),
+        },
+        groups: Vec::new(),
+        has_parts: page.has_parts(),
+        has_scopes: page.has_scopes(),
+        pictures: Vec::new(),
     };
     builder.tree.boxes.push(LayoutBox {
         kind: Kind::Block,
@@ -694,7 +996,11 @@ pub fn build(page: &dyn Page, root: Option<NodeRef>) -> Tree {
     });
     if let Some(root) = root {
         builder.element(BoxId::VIEW, root);
+        if builder.has_parts {
+            builder.transition(BoxId::VIEW, root);
+        }
         builder.settle_block(BoxId::VIEW);
+        builder.note_captured();
         for id in std::mem::take(&mut builder.firsts).into_iter().rev() {
             builder.spread_first(id);
         }
@@ -705,7 +1011,11 @@ pub fn build(page: &dyn Page, root: Option<NodeRef>) -> Tree {
 /// Returns the `body` of a page with its style, if that decides how the view
 /// runs.
 fn root_body(page: &dyn Page, node: NodeRef, root: &Style) -> Option<(NodeRef, Rc<Style>)> {
-    let is_open = |style: &Style| style.get(Property::CONTAIN).is(Word::NONE);
+    let is_open = |style: &Style| {
+        let kinds = style.get(Property::CONTAINER_TYPE).items();
+        let is_sized = |item: &Value| item.is(Word::SIZE) || item.is(Word::INLINE_SIZE);
+        style.get(Property::CONTAIN).is(Word::NONE) && !kinds.iter().any(is_sized)
+    };
     if !node.is_html(name::html) || !is_open(root) {
         return None;
     }
@@ -759,12 +1069,19 @@ impl Builder<'_> {
         style
     }
 
+    /// Returns the style of a text in a box: that of the box, unless an
+    /// element without a box of its own is between them.
+    fn text_style(&self, parent: BoxId) -> Rc<Style> {
+        let inherited = self.inherited.clone();
+        inherited.unwrap_or_else(|| self.tree[parent].style.clone())
+    }
+
     /// Adds a text of the browser.
     fn add_text(&mut self, parent: BoxId, text: &str) {
         if text.is_empty() {
             return;
         }
-        let style = self.tree[parent].style.clone();
+        let style = self.text_style(parent);
         self.add(
             parent,
             Kind::Text(Source::Own(text.into())),
@@ -776,12 +1093,16 @@ impl Builder<'_> {
     /// Adds the box of a node.
     fn node(&mut self, parent: BoxId, node: NodeRef) {
         match node.kind() {
-            NodeKind::Element => self.element(parent, node),
+            NodeKind::Element => {
+                let around = self.inherited.take();
+                self.element(parent, node);
+                self.inherited = around;
+            }
             NodeKind::Text | NodeKind::CData => {
                 if node.as_text().is_none_or(|text| text.is_empty()) {
                     return;
                 }
-                let style = self.tree[parent].style.clone();
+                let style = self.text_style(parent);
                 let id = self.add(parent, Kind::Text(Source::Node(node)), style, flag::INLINE);
                 self.tree[id].node = Some(node);
                 self.tree.by_node.insert(node, id);
@@ -790,10 +1111,34 @@ impl Builder<'_> {
         }
     }
 
+    /// Returns the style the box of the root element has. It runs the way the
+    /// view does, which may be as `body` says, though the style of the element
+    /// itself and what inherits from it stay as they are.
+    fn runs_as_view(&self, style: Rc<Style>) -> Rc<Style> {
+        let view = &self.tree[BoxId::VIEW].style;
+        let ways = [Property::WRITING_MODE, Property::DIRECTION];
+        if ways.iter().all(|way| style.get(*way) == view.get(*way)) {
+            return style;
+        }
+        let mut own = (*style).clone();
+        for way in ways {
+            own.set(way, view.get(way).clone());
+        }
+        Rc::new(own)
+    }
+
     /// Adds the boxes of an element.
     fn element(&mut self, parent: BoxId, node: NodeRef) {
-        let style = self.page.style(node);
-        let display = read_display(style.get(Property::DISPLAY));
+        let mut style = self.page.style(node);
+        if parent == BoxId::VIEW {
+            style = self.runs_as_view(style);
+        }
+        style = crate::motion_url::resolved(node, style);
+        let mut display = read_display(style.get(Property::DISPLAY));
+        if display.outer == Outer::Table && node.is_html(name::fieldset) {
+            display.outer = Outer::Block;
+            display.inner = Word::FLOW;
+        }
         if display.outer == Outer::Nothing {
             return;
         }
@@ -801,7 +1146,7 @@ impl Builder<'_> {
         if self.skipped > 0 && front.is_some() {
             return;
         }
-        let content = self.page.content(node);
+        let content = self.page.content(node, &style);
         if matches!(content, Content::Nothing) {
             return;
         }
@@ -811,7 +1156,11 @@ impl Builder<'_> {
                 matches!(&content, Content::Control(own) if matches!(**own, Control::Button));
             if is_button || matches!(content, Content::Children) {
                 self.counters.enter();
+                self.scroll_marker(parent, node);
+                let buttons = self.scroll_buttons(parent, node);
+                self.inherited = Some(self.plain_style(&style));
                 self.contents(parent, node, &style);
+                self.tree[parent].children.extend(buttons);
                 self.counters.leave();
             }
             return;
@@ -826,17 +1175,25 @@ impl Builder<'_> {
         }
         self.tree[id].node = Some(node);
         self.tree.by_node.insert(node, id);
-        self.set_flags(id, Some(node));
         if let Content::Control(control) = &content {
             self.tree[id].control = Some(control.clone());
         }
+        self.set_flags(id, Some(node));
         let is_skipping = self.tree[id].is(flag::SKIPS);
         self.skipped += u32::from(is_skipping);
         self.counters.enter();
+        let is_scoped = contains(&style, Word::STYLE);
+        let outer_scope = is_scoped.then(|| (self.counters.contain(), self.quotes));
+        let outer = self.tree[id].parent;
+        self.scroll_marker(self.scroll_parent(id), node);
+        let holder = if outer == BoxId::VIEW { id } else { outer };
+        let buttons = self.scroll_buttons(holder, node);
+        let group = self.scroll_marker_group(id, holder, node, &style);
+        let marks = group.map_or(Vec::new(), |group| self.column_markers(group, node));
         match &content {
             Content::Children => {
                 if display.is_item {
-                    self.marker(id, node, &style);
+                    self.marker(id, node, &style, true);
                 }
                 self.contents(id, node, &style);
             }
@@ -849,8 +1206,31 @@ impl Builder<'_> {
             }
             _ => {}
         }
+        if let Some(group) = group {
+            self.tree[group].children.extend(marks);
+            self.groups.pop();
+        }
+        if self.has_parts && !self.tree[id].is(flag::ROOT) {
+            self.transition(id, node);
+        }
+        if let Some((floor, quotes)) = outer_scope {
+            self.counters.release(floor);
+            self.quotes = quotes;
+        }
         self.counters.leave();
         self.skipped -= u32::from(is_skipping);
+        self.tree[holder].children.extend(buttons);
+        if let Some(group) = group {
+            self.settle(group);
+            if style
+                .get(Property::SCROLL_MARKER_GROUP)
+                .items()
+                .iter()
+                .any(|item| item.is(Word::AFTER))
+            {
+                self.tree[holder].children.push(group);
+            }
+        }
         self.settle(id);
         if matches!(self.tree[id].kind, Kind::Block | Kind::Cell | Kind::Caption) {
             self.tree[id].first_line = self.page.pseudo(node, PseudoKey::FirstLine);
@@ -859,6 +1239,237 @@ impl Builder<'_> {
             }
             if let Some(letter) = self.page.pseudo(node, PseudoKey::FirstLetter) {
                 self.first_letter(id, node, &letter);
+            }
+        }
+    }
+
+    /// Returns the box that is next on the way out from a box to what scrolls it.
+    fn scroll_parent(&self, id: BoxId) -> BoxId {
+        if self.tree[id].is(flag::OUT) {
+            self.tree.holder(id)
+        } else {
+            self.tree[id].parent
+        }
+    }
+
+    /// Reports whether the content of a box can be scrolled.
+    fn is_scroller(&self, id: BoxId) -> bool {
+        let own = &self.tree[id];
+        let is_cut = |property: Property| own.style.word(property) == Word::CLIP;
+        own.is(flag::CLIPS)
+            && !(is_cut(Property::OVERFLOW_X) || is_cut(Property::OVERFLOW_Y))
+            && !matches!(own.kind, Kind::Inline)
+    }
+
+    /// Adds the box for the scroll markers of an element with the box `id`, if it
+    /// scrolls and has one. The box goes in `holder`, before the element unless
+    /// it has to be put there later.
+    fn scroll_marker_group(
+        &mut self,
+        id: BoxId,
+        holder: BoxId,
+        node: NodeRef,
+        style: &Style,
+    ) -> Option<BoxId> {
+        let place = style.get(Property::SCROLL_MARKER_GROUP);
+        let is_root = holder == id;
+        if place.is(Word::NONE) || !(is_root || self.is_scroller(id)) {
+            return None;
+        }
+        let key = PseudoKey::scroll_marker_group();
+        let own = self.page.pseudo(node, key)?;
+        let display = read_display(own.get(Property::DISPLAY));
+        if matches!(display.outer, Outer::Nothing | Outer::Contents) {
+            return None;
+        }
+        let group = self.make(holder, &own, display, &Content::Children);
+        self.tree[group].node = Some(node);
+        self.tree[group].pseudo = Some(key);
+        self.tree.by_pseudo.insert((node, key), group);
+        self.set_flags(group, None);
+        self.tree[holder].children.pop();
+        if !place.items().iter().any(|item| item.is(Word::AFTER)) {
+            let children = &mut self.tree[holder].children;
+            let at = children.iter().rposition(|own| *own == id);
+            children.insert(at.unwrap_or(0), group);
+        }
+        let scroller = if is_root { BoxId::VIEW } else { id };
+        self.groups.push((scroller, group));
+        Some(group)
+    }
+
+    /// Adds the scroll marker of an element to those of what scrolls it. `from`
+    /// is the box to look for that from.
+    fn scroll_marker(&mut self, from: BoxId, node: NodeRef) {
+        if !self.wants.markers || self.groups.is_empty() {
+            return;
+        }
+        let mut at = from;
+        while at != BoxId::VIEW && !self.is_scroller(at) {
+            at = self.scroll_parent(at);
+        }
+        let group = self.groups.iter().rev().find(|own| own.0 == at);
+        if let Some((_, group)) = group.copied() {
+            self.pseudo(group, node, PseudoKey::scroll_marker());
+        }
+    }
+
+    /// Makes the scroll markers of the columns of an element. They still have to
+    /// be put in `group`, after those of what is in the element.
+    fn column_markers(&mut self, group: BoxId, node: NodeRef) -> Vec<BoxId> {
+        let first = self.tree[group].children.len();
+        let has_columns = |own: &BoxId| {
+            let own = &self.tree[*own];
+            own.is(flag::COLUMNS)
+        };
+        let is_wanted = self.wants.columns && self.tree.by_node.get(&node).is_some_and(has_columns);
+        if is_wanted {
+            for number in 0..self.page.columns(node) {
+                self.pseudo(group, node, PseudoKey::ColumnMarker(number));
+            }
+        }
+        self.tree[group].children.split_off(first)
+    }
+
+    /// Makes the buttons that scroll an element. They still have to be put in
+    /// `holder`.
+    fn scroll_buttons(&mut self, holder: BoxId, node: NodeRef) -> Vec<BoxId> {
+        if !self.wants.buttons {
+            return Vec::new();
+        }
+        let first = self.tree[holder].children.len();
+        let flow = self.page.style(node).flow();
+        for part in [0, 2, 3, 1] {
+            self.scroll_button(holder, node, PseudoKey::scroll_button(flow.side(part)));
+        }
+        self.tree[holder].children.split_off(first)
+    }
+
+    /// Adds a button that scrolls an element.
+    fn scroll_button(&mut self, holder: BoxId, node: NodeRef, key: PseudoKey) {
+        let Some(style) = self.page.pseudo(node, key) else {
+            return;
+        };
+        let content = style.get(Property::CONTENT);
+        let display = read_display(style.get(Property::DISPLAY));
+        if matches!(content.word(), Some(Word::NONE | Word::NORMAL))
+            || matches!(display.outer, Outer::Nothing | Outer::Contents)
+        {
+            return;
+        }
+        self.count(node, &style, display.is_item);
+        let control = Rc::new(Control::Button);
+        let id = self.make(holder, &style, display, &Content::Control(control.clone()));
+        let own = &mut self.tree[id];
+        own.node = Some(node);
+        own.pseudo = Some(key);
+        own.control = Some(control);
+        self.tree.by_pseudo.insert((node, key), id);
+        self.set_flags(id, None);
+        self.counters.enter();
+        self.generated(id, node, &style, content);
+        self.counters.leave();
+        self.settle(id);
+    }
+
+    /// Adds the view transition of an element to a box.
+    fn transition(&mut self, parent: BoxId, node: NodeRef) {
+        let Some(parts) = self.page.parts(node) else {
+            return;
+        };
+        let key = |part: Part, name: Option<Atom>| PseudoKey::Transition(part, name);
+        let first = self.pictures.len();
+        let nodes = parts.groups.iter().filter_map(|group| group.node);
+        self.pictures.extend(nodes.map(|node| (None, node)));
+        let Some(whole) = self.part(parent, node, key(Part::Whole, None), None) else {
+            return;
+        };
+        self.tree[whole].flags |= flag::OVER;
+        let mut next = first;
+        let mut inside: Vec<Option<BoxId>> = Vec::with_capacity(parts.groups.len());
+        for group in &parts.groups {
+            let name = Some(group.name);
+            let around = match group.around {
+                Some(around) => inside[around],
+                None => Some(whole),
+            };
+            let own =
+                around.and_then(|around| self.part(around, node, key(Part::Group, name), None));
+            let pair = own.and_then(|own| self.part(own, node, key(Part::Pair, name), None));
+            let picture = pair.and_then(|pair| self.pictures_of(pair, node, group));
+            if group.node.is_some() {
+                self.pictures[next].0 = picture;
+                next += 1;
+            }
+            inside.push(match own.filter(|_| group.has_inner) {
+                Some(own) => self.part(own, node, key(Part::Children, name), None),
+                None => None,
+            });
+        }
+        for id in (whole.0..self.tree.boxes.len() as u32).rev() {
+            self.settle(BoxId(id));
+        }
+    }
+
+    /// Adds the pictures of something in a view transition as it was and as it
+    /// is. Returns the box of the latter.
+    fn pictures_of(
+        &mut self,
+        pair: BoxId,
+        node: NodeRef,
+        group: &css::stage::Group,
+    ) -> Option<BoxId> {
+        let mut made = [(Part::Old, group.old), (Part::New, group.new)].map(|(part, size)| {
+            let (width, height) = size?;
+            let natural = Natural::sized(width, height);
+            let key = PseudoKey::Transition(part, Some(group.name));
+            self.part(pair, node, key, Some(natural))
+        });
+        made[1].take()
+    }
+
+    /// Adds a pseudo-element of a view transition, which is a picture if it has
+    /// a size of its own.
+    fn part(
+        &mut self,
+        parent: BoxId,
+        node: NodeRef,
+        key: PseudoKey,
+        natural: Option<Natural>,
+    ) -> Option<BoxId> {
+        let mut style = self.page.pseudo(node, key)?;
+        let is_placed = matches!(style.word(Property::POSITION), Word::ABSOLUTE | Word::FIXED);
+        if !is_placed && matches!(key, PseudoKey::Transition(Part::Whole, _)) {
+            let mut own = (*style).clone();
+            own.set(Property::POSITION, Word::ABSOLUTE.into());
+            style = Rc::new(own);
+        }
+        let display = read_display(style.get(Property::DISPLAY));
+        if matches!(display.outer, Outer::Nothing | Outer::Contents) {
+            return None;
+        }
+        let content = natural.map_or(Content::Children, Content::Replaced);
+        let id = self.make(parent, &style, display, &content);
+        self.tree[id].node = Some(node);
+        self.tree[id].pseudo = Some(key);
+        self.tree.by_pseudo.insert((node, key), id);
+        self.set_flags(id, None);
+        Some(id)
+    }
+
+    /// Notes which boxes view transitions show as pictures.
+    fn note_captured(&mut self) {
+        for (picture, (node, key)) in std::mem::take(&mut self.pictures) {
+            let id = match key {
+                Some(key) => self.tree.by_pseudo.get(&(node, key)),
+                None => self.tree.by_node.get(&node),
+            };
+            if let Some(id) = id.copied() {
+                let is_root = self.tree[id].is(flag::ROOT);
+                let shown = self.tree.captured.add(id, is_root);
+                if let Some(picture) = picture {
+                    self.tree.shows.insert(picture, shown);
+                }
             }
         }
     }
@@ -885,19 +1496,34 @@ impl Builder<'_> {
 
     /// Gives what can be in the first line of a block a style for that.
     fn spread_first(&mut self, id: BoxId) {
+        let owner = self.tree[id].node;
         let Some(style) = self.tree[id].first_line.clone() else {
             return;
         };
+        if let Some(owner) = owner {
+            self.spread_first_of(id, owner, style);
+        }
+    }
+
+    /// Spreads the style of the `::first-line` of `owner`, which `style` is in
+    /// the box `id`, to what is in that box.
+    fn spread_first_of(&mut self, id: BoxId, owner: NodeRef, style: Rc<Style>) {
         let children = self.tree[id].children.clone();
         if self.tree[id].is(flag::LINES) {
             for child in children {
-                self.first_in_line(child, &style);
+                self.first_in_line(child, owner, &style);
             }
             return;
         }
         let first = children.into_iter().find(|child| {
             let own = &self.tree[*child];
-            own.is_in_flow() && !own.is(flag::OUTSIDE)
+            let is_hollow = own.is(flag::ANONYMOUS)
+                && matches!(own.kind, Kind::Block)
+                && own
+                    .children
+                    .iter()
+                    .all(|inner| !self.tree[*inner].is_in_flow());
+            own.is_in_flow() && !own.is(flag::OUTSIDE) && !is_hollow
         });
         let Some(first) = first else { return };
         let own = &self.tree[first];
@@ -905,72 +1531,66 @@ impl Builder<'_> {
             return;
         }
         let made = match own.node {
-            Some(node) if own.pseudo.is_none() && !own.is(flag::ANONYMOUS) => {
-                self.page.style_in(node, &style)
+            Some(_) if own.pseudo.is_none() && !own.is(flag::ANONYMOUS) => {
+                self.page.pseudo_in(owner, PseudoKey::FirstLine, &own.style)
             }
-            _ => style,
+            _ => None,
         };
-        self.tree[first].first_line = Some(made);
-        self.spread_first(first);
+        let made = made.unwrap_or(style);
+        self.tree[first].first_line = Some(made.clone());
+        self.spread_first_of(first, owner, made);
     }
 
     /// Gives something in a line a style for when that is the first one.
-    /// `around` is that of what it is in.
-    fn first_in_line(&mut self, id: BoxId, around: &Rc<Style>) {
+    /// `around` is that of what it is in, and `owner` the element whose first
+    /// line it is.
+    fn first_in_line(&mut self, id: BoxId, owner: NodeRef, around: &Rc<Style>) {
         let own = &self.tree[id];
         let made = match (&own.kind, own.node) {
             (Kind::Text(_) | Kind::Break, _) => around.clone(),
-            (Kind::Inline, Some(node)) if own.pseudo.is_none() => self.page.style_in(node, around),
+            (Kind::Inline, Some(node)) => match own.pseudo {
+                None => self.page.style_in(node, around),
+                Some(key @ (PseudoKey::Before | PseudoKey::After)) => {
+                    let Some(made) = self.page.pseudo_in(node, key, around) else {
+                        return;
+                    };
+                    made
+                }
+                Some(_) => return,
+            },
             _ => return,
         };
         self.tree[id].first_line = Some(made.clone());
         for child in self.tree[id].children.clone() {
-            self.first_in_line(child, &made);
+            self.first_in_line(child, owner, &made);
         }
     }
 
     /// Changes the counters for an element.
     fn count(&mut self, node: NodeRef, style: &Rc<Style>, is_item: bool) {
+        let initial = &self.initial;
         let is_touched = is_item
-            || !style.shares_group(&Style::initial(), Property::COUNTER_RESET)
-            || !style.shares_group(&Style::initial(), Property::COUNTER_INCREMENT);
+            || !style.shares_group(initial, Property::COUNTER_RESET)
+            || !style.shares_group(initial, Property::COUNTER_INCREMENT)
+            || !style.shares_group(initial, Property::COUNTER_SET);
         if !is_touched {
             return;
         }
-        let number = |local: &str| {
-            let element = node.as_element()?;
-            let value = element.attribute(Atom::new(local))?;
-            let text = value.trim_start();
-            let end = text
-                .char_indices()
-                .find(|(at, c)| !c.is_ascii_digit() && !(*at == 0 && matches!(c, '-' | '+')))
-                .map_or(text.len(), |(at, _)| at);
-            text[..end].parse::<i64>().ok()
-        };
         let mut own_start = None;
-        let mut own_value = None;
+        let own_value = item_value(node);
         if node.is_html(name::ol) {
             let element = node.as_element().expect("it is an element");
-            let is_reversed = element.has_attribute(Atom::new("reversed"));
-            own_start = match (number("start"), is_reversed) {
-                (Some(start), false) => Some((start - 1, false)),
-                (Some(start), true) => Some((start + 1, true)),
-                (None, true) => Some((self.items_in(node, Atom::new("list-item")) + 1, true)),
-                (None, false) => None,
+            let is_reversed = element.has_attribute(name::reversed);
+            own_start = match (number_of(node, name::start), is_reversed) {
+                (Some(start), false) => Some((start.saturating_sub(1), false)),
+                (Some(start), true) => Some((start.saturating_add(1), true)),
+                (None, _) => None,
             };
-        } else if node.is_html(name::li) {
-            own_value = number("value");
         }
-        let items = |name: Atom| self.items_in(node, name);
-        let counts = RefCell::new(Vec::new());
-        for item in style.get(Property::COUNTER_RESET).items() {
-            if let Value::Function(function) = item
-                && let Some(Value::Name(name)) = function.items.first()
-            {
-                counts.borrow_mut().push((*name, items(*name)));
-            }
-        }
-        let counts = counts.into_inner();
+        let counts = match style.get(Property::COUNTER_RESET) {
+            Value::Word(Word::NONE) => Vec::new(),
+            resets => self.reversed_starts(node, style, resets, own_start, is_item),
+        };
         self.counters
             .apply(style, is_item, own_start, own_value, |name| {
                 let known = counts.iter().find(|(known, _)| *known == name);
@@ -978,33 +1598,109 @@ impl Builder<'_> {
             });
     }
 
-    /// Returns how much the elements in another one count a counter down.
-    fn items_in(&self, node: NodeRef, name: Atom) -> i64 {
-        let is_list = name.as_str() == "list-item";
-        let mut count = 0;
-        for child in self.page.children(node) {
-            if child.kind() != NodeKind::Element {
-                continue;
-            }
-            let style = self.page.style(child);
-            let display = read_display(style.get(Property::DISPLAY));
-            if display.outer == Outer::Nothing {
-                continue;
-            }
-            count += i64::from(is_list && display.is_item);
-            let resets = style.get(Property::COUNTER_RESET).items().iter();
-            let starts_own = resets
-                .filter_map(|item| match item {
-                    Value::Name(own) => Some(own.as_str()),
-                    Value::Word(own) => Some(own.name()),
-                    _ => None,
-                })
-                .any(|own| own == name.as_str());
-            if !starts_own {
-                count += self.items_in(child, name);
+    /// Returns the first numbers of the counters in `resets` that count down
+    /// and were given none. `own_start` is what attributes say about the one of
+    /// lists.
+    fn reversed_starts(
+        &self,
+        node: NodeRef,
+        style: &Rc<Style>,
+        resets: &Value,
+        own_start: Option<(i64, bool)>,
+        is_item: bool,
+    ) -> Vec<(Atom, i64)> {
+        pairs(resets, 0)
+            .into_iter()
+            .filter(|reset| {
+                let is_list = reset.0.as_str() == "list-item";
+                let is_given = is_list && own_start.is_some_and(|own| own.1);
+                reset.2 && reset.1.is_none() && !is_given
+            })
+            .map(|reset| (reset.0, self.reversed_start(node, style, reset.0, is_item)))
+            .collect()
+    }
+
+    /// Reports whether what follows a list inside a list belongs to the list
+    /// around it, as an item of that one does.
+    fn is_of_outer_list(node: NodeRef, sibling: NodeRef) -> bool {
+        let is_list = |own: NodeRef| own.is_html(name::ol) || own.is_html(name::ul);
+        sibling.is_html(name::li) && is_list(node) && node.parent().is_some_and(is_list)
+    }
+
+    /// Returns the first number of a counter of `name` that counts down and
+    /// was given none, from what counts in its scope: the element that starts
+    /// it, what is in that and what follows it, up to an element that starts
+    /// a counter of the same name.
+    fn reversed_start(&self, node: NodeRef, style: &Rc<Style>, name: Atom, is_item: bool) -> i64 {
+        let mut tally = Tally::default();
+        tally.add(style, name, is_item, item_value(node));
+        self.tally_inside(node, name, &mut tally);
+        if let Some(parent) = node.parent() {
+            let siblings = self.page.children(parent);
+            let after = siblings.iter().skip_while(|sibling| **sibling != node);
+            for sibling in after.skip(1) {
+                if name.as_str() == "list-item" && Self::is_of_outer_list(node, *sibling)
+                    || self.starts(*sibling, name)
+                    || !self.tally_node(*sibling, name, &mut tally)
+                {
+                    break;
+                }
             }
         }
-        count
+        tally.total()
+    }
+
+    /// Reports whether an element starts a counter of a name.
+    fn starts(&self, node: NodeRef, name: Atom) -> bool {
+        node.kind() == NodeKind::Element && {
+            let style = self.page.style(node);
+            let resets = pairs(style.get(Property::COUNTER_RESET), 0);
+            resets.iter().any(|reset| reset.0 == name)
+        }
+    }
+
+    /// Counts what a node and what is in it do to a counter. Returns whether
+    /// what follows the node still belongs to the same counter. Items of
+    /// lists go on after a list in a list.
+    fn tally_node(&self, node: NodeRef, name: Atom, tally: &mut Tally) -> bool {
+        if tally.is_over || node.kind() != NodeKind::Element {
+            return !tally.is_over;
+        }
+        let style = self.page.style(node);
+        let display = read_display(style.get(Property::DISPLAY));
+        if display.outer == Outer::Nothing {
+            return true;
+        }
+        if self.starts(node, name) {
+            return name.as_str() == "list-item";
+        }
+        tally.add(&style, name, display.is_item, item_value(node));
+        self.tally_inside(node, name, tally);
+        !tally.is_over
+    }
+
+    /// Counts what the children of an element and its `::before` and
+    /// `::after` do to a counter.
+    fn tally_inside(&self, node: NodeRef, name: Atom, tally: &mut Tally) {
+        self.tally_pseudo(node, PseudoKey::Before, name, tally);
+        for child in self.page.children(node) {
+            if !self.tally_node(child, name, tally) {
+                break;
+            }
+        }
+        self.tally_pseudo(node, PseudoKey::After, name, tally);
+    }
+
+    /// Counts what a pseudo-element that is shown does to a counter.
+    fn tally_pseudo(&self, node: NodeRef, key: PseudoKey, name: Atom, tally: &mut Tally) {
+        let Some(style) = self.page.pseudo(node, key) else {
+            return;
+        };
+        let display = read_display(style.get(Property::DISPLAY));
+        let content = style.get(Property::CONTENT).word();
+        if display.outer != Outer::Nothing && !matches!(content, Some(Word::NONE | Word::NORMAL)) {
+            tally.add(&style, name, display.is_item, None);
+        }
     }
 
     /// Makes the box for a way to be shown.
@@ -1038,6 +1734,15 @@ impl Builder<'_> {
             own.set(Property::DISPLAY, Word::INLINE_BLOCK.into());
             display = read_display(own.get(Property::DISPLAY));
             style = Rc::new(own);
+        } else if display.outer == Outer::Inline
+            && display.inner == Word::FLOW
+            && style.get(Property::WRITING_MODE)
+                != self.tree[parent].style.get(Property::WRITING_MODE)
+        {
+            let mut own = (*style).clone();
+            own.set(Property::DISPLAY, Word::INLINE_BLOCK.into());
+            display = read_display(own.get(Property::DISPLAY));
+            style = Rc::new(own);
         } else if (is_item || is_out || floats) && display.outer != Outer::Block {
             let mut own = (*style).clone();
             own.set(Property::DISPLAY, as_block(own.get(Property::DISPLAY)));
@@ -1049,7 +1754,18 @@ impl Builder<'_> {
         } else {
             0
         };
-        if is_inline || is_out && style.original_display == Word::INLINE {
+        if display.is_run_in && !is_out && !floats {
+            flags |= flag::RUN_IN;
+        }
+        let was_inline = matches!(
+            style.original_display,
+            Word::INLINE
+                | Word::INLINE_BLOCK
+                | Word::INLINE_TABLE
+                | Word::INLINE_FLEX
+                | Word::INLINE_GRID
+        );
+        if is_inline || is_out && was_inline {
             flags |= flag::WAS_INLINE;
         }
         if is_item {
@@ -1090,13 +1806,29 @@ impl Builder<'_> {
         };
         if is_out {
             flags |= flag::OUT;
-        } else if floats {
+        } else if floats && !is_item {
             flags |= flag::FLOATS;
         }
         if display.inner == Word::FLOW_ROOT || matches!(content, Content::Control(_)) {
             flags |= flag::CONTEXT;
         }
         self.add(parent, kind, style, flags)
+    }
+
+    /// Reports whether a box is in one with a filter before columns come, or is
+    /// one. What spans all columns would leave that.
+    fn is_in_filter(&self, mut at: BoxId) -> bool {
+        while at != BoxId::VIEW {
+            let own = &self.tree[at];
+            if own.is(flag::COLUMNS) {
+                return false;
+            }
+            if has(&own.style, Property::FILTER, Word::NONE) {
+                return true;
+            }
+            at = own.parent;
+        }
+        false
     }
 
     /// Notes what is true about a box because of its style.
@@ -1112,13 +1844,15 @@ impl Builder<'_> {
                 flags |= flag::MOVED;
             }
         }
-        let wanted = style.get(Property::WILL_CHANGE).items();
+        let wanted = style.get(Property::WILL_CHANGE);
+        let has_wishes = !wanted.is(Word::AUTO);
         let will = |word: &str| {
-            wanted.iter().any(|item| match item {
-                Value::Name(name) => name.as_str() == word,
-                Value::Word(own) => own.name() == word,
-                _ => false,
-            })
+            has_wishes
+                && wanted.items().iter().any(|item| match item {
+                    Value::Name(name) => name.as_str() == word,
+                    Value::Word(own) => own.name() == word,
+                    _ => false,
+                })
         };
         let has_filter = has(&style, Property::FILTER, Word::NONE)
             || has(&style, Property::BACKDROP_FILTER, Word::NONE);
@@ -1130,36 +1864,37 @@ impl Builder<'_> {
             flags |= flag::HOLDS_OUT;
         }
         if !is_line_part {
-            let is_contained = contains(&style, Word::LAYOUT) || contains(&style, Word::PAINT);
+            let may_contain = !style.get(Property::CONTAIN).is(Word::NONE)
+                || !style.get(Property::CONTENT_VISIBILITY).is(Word::VISIBLE);
+            let holds_apart = |wanted: Word| may_contain && own.is_contained(wanted);
+            let is_contained = holds_apart(Word::LAYOUT) || holds_apart(Word::PAINT);
             if is_transformed(&style)
                 || is_contained
                 || has(&style, Property::TRANSFORM_STYLE, Word::FLAT)
-                || [
-                    "transform",
-                    "translate",
-                    "rotate",
-                    "scale",
-                    "perspective",
-                    "filter",
-                    "contain",
-                ]
-                .into_iter()
-                .any(will)
+                || has_wishes && HOLDING.into_iter().any(will)
             {
                 flags |= flag::HOLDS_FIXED;
             }
             if is_contained {
                 flags |= flag::CONTEXT;
             }
-            if contains(&style, Word::SIZE) {
+            if holds_apart(Word::SIZE) {
                 flags |= flag::SIZED_INLINE | flag::SIZED_BLOCK;
             }
-            if contains(&style, Word::INLINE_SIZE) {
+            if holds_apart(Word::INLINE_SIZE) {
                 flags |= flag::SIZED_INLINE;
             }
             let is_open =
                 |property: Property| matches!(style.word(property), Word::VISIBLE | Word::CLIP);
-            if node.is_none() || node != self.passes {
+            let is_track = matches!(
+                own.kind,
+                Kind::Rows(_) | Kind::Row | Kind::Column | Kind::ColumnGroup
+            );
+
+            if matches!(own.control.as_deref(), Some(Control::Field(..))) {
+                flags |= flag::CLIPS | flag::HIDES | flag::CONTEXT;
+            }
+            if !is_track && (node.is_none() || node != self.passes) {
                 if !is_open(Property::OVERFLOW_X) || !is_open(Property::OVERFLOW_Y) {
                     flags |= flag::CLIPS | flag::CONTEXT;
                 }
@@ -1167,16 +1902,25 @@ impl Builder<'_> {
                     flags |= flag::HIDES;
                 }
             }
-            if contains(&style, Word::PAINT) {
+            if holds_apart(Word::PAINT) {
                 flags |= flag::HIDES;
             }
             let has_columns = has(&style, Property::COLUMN_COUNT, Word::AUTO)
-                || has(&style, Property::COLUMN_WIDTH, Word::AUTO);
+                || has(&style, Property::COLUMN_WIDTH, Word::AUTO)
+                || has(&style, Property::COLUMN_HEIGHT, Word::AUTO);
             if has_columns && matches!(own.kind, Kind::Block | Kind::Cell | Kind::Caption) {
                 flags |= flag::COLUMNS | flag::CONTEXT;
             }
-            if style.word(Property::COLUMN_SPAN) == Word::ALL && own.is_in_flow() {
+            if style.word(Property::COLUMN_SPAN) == Word::ALL
+                && own.is_in_flow()
+                && !self.is_in_filter(own.parent)
+            {
                 flags |= flag::SPANS | flag::CONTEXT;
+            }
+            if flags & flag::COLUMNS == 0
+                && crate::clamp::is_clamped(&own.kind, own.control.as_deref(), &style)
+            {
+                flags |= flag::CLAMPS | flag::CONTEXT;
             }
             let is_kind = |word: Word| {
                 let items = style.get(Property::CONTAINER_TYPE).items();
@@ -1206,32 +1950,16 @@ impl Builder<'_> {
                 flags |= flag::CONTEXT;
             }
         }
-        let stacks = [
-            "opacity",
-            "transform",
-            "translate",
-            "rotate",
-            "scale",
-            "perspective",
-            "filter",
-            "backdrop-filter",
-            "z-index",
-            "position",
-            "clip-path",
-            "mask",
-            "mask-image",
-            "mix-blend-mode",
-            "isolation",
-            "contain",
-        ];
         let is_named = has(&style, Property::VIEW_TRANSITION_NAME, Word::NONE);
+        let takes_index = is_positioned || own.flags & flag::ITEM != 0;
         if is_named
-            || stacks.into_iter().any(will)
+            || has_wishes && STACKING.into_iter().any(will)
+            || takes_index && will("z-index")
             || node.is_some_and(|node| self.page.is_stacking(node, &style))
         {
             flags |= flag::WILL_STACK;
         }
-        if has_filter && !is_root {
+        if (has_filter || will("filter") || will("backdrop-filter")) && !is_root {
             flags |= flag::HOLDS_FIXED;
         }
         if flags & (flag::FLOATS | flag::OUT | flag::ITEM) != 0
@@ -1239,6 +1967,14 @@ impl Builder<'_> {
             || matches!(own.kind, Kind::Cell | Kind::Caption)
         {
             flags |= flag::CONTEXT;
+        }
+        if self.has_scopes
+            && let Some(node) = node.filter(|node| !is_line_part && self.page.is_scope(*node))
+        {
+            flags |= flag::HOLDS_OUT | flag::HOLDS_FIXED | flag::CONTEXT | flag::WILL_STACK;
+            if self.page.held_size(node).is_some() {
+                flags |= flag::HELD | flag::SIZED_INLINE | flag::SIZED_BLOCK;
+            }
         }
         if is_root {
             flags |= flag::ROOT | flag::CONTEXT;
@@ -1253,7 +1989,11 @@ impl Builder<'_> {
                 flags |= flag::FIELDSET | flag::CONTEXT;
             }
         }
+        if is_plain(&style, flags) {
+            flags |= flag::PLAIN;
+        }
         self.tree.has_skipped |= flags & flag::SKIPS != 0;
+        self.tree.has_clamps |= flags & flag::CLAMPS != 0;
         self.tree[id].flags = flags;
     }
 
@@ -1272,7 +2012,10 @@ impl Builder<'_> {
         }
         self.count(node, &style, display.is_item);
         if display.outer == Outer::Contents {
+            let inherited = self.plain_style(&style);
+            let around = self.inherited.replace(inherited);
             self.generated(parent, node, &style, content);
+            self.inherited = around;
             return;
         }
         let id = self.make(parent, &style, display, &Content::Children);
@@ -1281,7 +2024,12 @@ impl Builder<'_> {
         self.tree.by_pseudo.insert((node, key), id);
         self.set_flags(id, None);
         self.counters.enter();
+        let around = self.inherited.take();
+        if display.is_item {
+            self.marker(id, node, &style, false);
+        }
         self.generated(id, node, &style, content);
+        self.inherited = around;
         self.counters.leave();
         self.settle(id);
     }
@@ -1403,9 +2151,13 @@ impl Builder<'_> {
         }
     }
 
-    /// Adds the marker of a list item.
-    fn marker(&mut self, item: BoxId, node: NodeRef, style: &Rc<Style>) {
-        let own = self.page.pseudo(node, PseudoKey::Marker);
+    /// Adds the marker of a list item. `is_element` tells that the item is the
+    /// element itself, which `::marker` styles; a pseudo-element that is a list
+    /// item has a marker no rule styles and no script finds.
+    fn marker(&mut self, item: BoxId, node: NodeRef, style: &Rc<Style>, is_element: bool) {
+        let own = is_element
+            .then(|| self.page.pseudo(node, PseudoKey::Marker))
+            .flatten();
         let marker_style = own.unwrap_or_else(|| {
             let mut own = Style::child_of(style);
             own.set(Property::UNICODE_BIDI, Word::ISOLATE.into());
@@ -1440,6 +2192,9 @@ impl Builder<'_> {
             (Kind::Block, flag::OUTSIDE | flag::CONTEXT)
         };
         let mut marker_style = (*marker_style).clone();
+        if !is_inside {
+            marker_style.set(Property::TEXT_INDENT, Value::Size(0.0, css::Unit::Px));
+        }
         let white = matches!(
             marker_style.word(Property::WHITE_SPACE_COLLAPSE),
             Word::COLLAPSE
@@ -1448,6 +2203,18 @@ impl Builder<'_> {
             marker_style.set(Property::WHITE_SPACE_COLLAPSE, Word::PRESERVE.into());
             marker_style.set(Property::TEXT_WRAP_MODE, Word::NOWRAP.into());
         }
+        let symbol = match &kind {
+            Value::Word(word) => word.name(),
+            Value::Name(name) => name.as_str(),
+            _ => "",
+        };
+        let is_symbol = content.is(Word::NORMAL)
+            && !has_image
+            && matches!(symbol, "disc" | "circle" | "square");
+        if is_symbol {
+            marker_style.set(Property::LETTER_SPACING, Word::NORMAL.into());
+            marker_style.set(Property::WORD_SPACING, Word::NORMAL.into());
+        }
         let marker_style = Rc::new(marker_style);
         let id = self.add(
             item,
@@ -1455,15 +2222,17 @@ impl Builder<'_> {
             marker_style.clone(),
             flags | flag::MARKER,
         );
-        self.tree[id].node = Some(node);
-        self.tree[id].pseudo = Some(PseudoKey::Marker);
-        self.tree.by_pseudo.insert((node, PseudoKey::Marker), id);
+        if is_element {
+            self.tree[id].node = Some(node);
+            self.tree[id].pseudo = Some(PseudoKey::Marker);
+            self.tree.by_pseudo.insert((node, PseudoKey::Marker), id);
+        }
         if !content.is(Word::NORMAL) {
             self.generated(id, node, &marker_style, &content);
         } else if has_image {
             self.add_picture(id, &marker_style, &image);
         } else {
-            let number = self.counters.number(Atom::new("list-item"));
+            let number = self.counters.item();
             let text = self.styles.marker(&kind, number);
             self.add_text(id, &text);
         }
@@ -1543,7 +2312,16 @@ impl Builder<'_> {
                 self.tree[inner].flags |= flag::LINES;
             }
             Control::Label(text) | Control::Menu(text, _) => {
-                let plain = self.plain_style(style);
+                let mut plain = self.plain_style(style);
+                let is_drawn = !matches!(
+                    style.word(Property::APPEARANCE),
+                    Word::NONE | Word::BASE_SELECT
+                );
+                if matches!(control, Control::Menu(..)) && is_drawn {
+                    let inside = Rc::make_mut(&mut plain);
+                    inside.set(Property::PADDING_TOP, Value::px(1.0));
+                    inside.set(Property::PADDING_BOTTOM, Value::px(1.0));
+                }
                 let inner = self.add(id, Kind::Block, plain, flag::ANONYMOUS);
                 self.add_text(inner, text);
                 self.settle(inner);
@@ -1606,6 +2384,93 @@ impl Builder<'_> {
         self.settle(id);
     }
 
+    /// Returns the style of the box of a first letter. One with
+    /// `initial-letter` floats, as large as its capitals have to be to span
+    /// that many lines of the block, with its base line on that of the line it
+    /// sinks to. A letter that sinks fewer lines than it spans makes room
+    /// above the lines of the block.
+    fn initial_letter(&mut self, block: BoxId, style: &Rc<Style>) -> Rc<Style> {
+        let items = style.get(Property::INITIAL_LETTER).items();
+        let around = self.tree[block].style.clone();
+        let Some(size) = items.first().and_then(Value::number) else {
+            return style.clone();
+        };
+        let sink = match items.get(1) {
+            Some(value) if value.is(Word::RAISE) => 1.0,
+            Some(value) => value.number().unwrap_or(size.floor()),
+            None => size.floor(),
+        }
+        .max(1.0);
+        let book = self.page.book();
+        let body = book.set(&around).first();
+        let height = around
+            .line_height()
+            .unwrap_or_else(|| book.set(&around).sizes().line);
+        let (ascent, descent) = (f64::from(body.ascent), f64::from(body.descent));
+        let base = ((height - ascent - descent) / 2.0).floor() + ascent;
+        let cap = f64::from(body.metrics.cap_height * body.scale());
+        let letter = book.set(style).first();
+        let share = f64::from(letter.metrics.cap_height / letter.font.face.units);
+        if share <= 0.0 {
+            return style.clone();
+        }
+        let font_size = ((size - 1.0) * height + cap) / share;
+        let mut own = (**style).clone();
+        own.set(Property::FONT_SIZE, Value::Size(font_size, Unit::Px));
+        own.set(Property::LINE_HEIGHT, Word::NORMAL.into());
+        let own = Rc::new(own);
+        let large = f64::from(book.set(&own).first().ascent);
+        let mut own = (*own).clone();
+        let float = match around.word(Property::DIRECTION) {
+            Word::RTL => Word::RIGHT,
+            _ => Word::LEFT,
+        };
+        own.set(Property::FLOAT, float.into());
+        let is_trimmed = matches!(
+            around.word(Property::TEXT_BOX_TRIM),
+            Word::TRIM_START | Word::TRIM_BOTH
+        );
+        let above = (size - sink).max(0.0) * height;
+        let mode = around.word(Property::WRITING_MODE);
+        let (margin, padding) = match mode {
+            Word::VERTICAL_RL | Word::SIDEWAYS_RL => {
+                (Property::MARGIN_RIGHT, Property::PADDING_RIGHT)
+            }
+            Word::VERTICAL_LR | Word::SIDEWAYS_LR => {
+                (Property::MARGIN_LEFT, Property::PADDING_LEFT)
+            }
+            _ => (Property::MARGIN_TOP, Property::PADDING_TOP),
+        };
+        let px = |style: &Style, property: Property| match style.get(property) {
+            Value::Size(number, Unit::Px) => *number,
+            _ => 0.0,
+        };
+        let start = match mode {
+            Word::VERTICAL_RL | Word::VERTICAL_LR => {
+                (sink.min(size) - size / 2.0) * height - font_size / 2.0
+            }
+            _ => base + (sink.min(size) - 1.0) * height - large,
+        };
+        let start = start + px(style, margin);
+        own.set(margin, Value::Size(start, Unit::Px));
+        if sink > size {
+            let after = match mode {
+                Word::VERTICAL_RL | Word::SIDEWAYS_RL => Property::MARGIN_LEFT,
+                Word::VERTICAL_LR | Word::SIDEWAYS_LR => Property::MARGIN_RIGHT,
+                _ => Property::MARGIN_BOTTOM,
+            };
+            let rest = sink * height - start - font_size + px(style, after);
+            own.set(after, Value::Size(rest, Unit::Px));
+        }
+        if above > 0.0 && !is_trimmed {
+            let mut room = (*around).clone();
+            let added = px(&around, padding) + above;
+            room.set(padding, Value::Size(added, Unit::Px));
+            self.tree[block].style = Rc::new(room);
+        }
+        Rc::new(own)
+    }
+
     /// Splits off the first letter of a block.
     fn first_letter(&mut self, block: BoxId, node: NodeRef, style: &Rc<Style>) {
         let Some(text) = self.first_text(block) else {
@@ -1614,44 +2479,17 @@ impl Builder<'_> {
         let Kind::Text(source) = self.tree[text].kind.clone() else {
             return;
         };
+        let is_dutch = css::language(node)
+            .split('-')
+            .next()
+            .is_some_and(|first| first.eq_ignore_ascii_case("nl"));
         let (start, end, length) = source.read(|text, _| {
-            let is_mark = |c: char| {
-                use unicode::Category::{
-                    ClosePunctuation, DashPunctuation, FinalPunctuation, InitialPunctuation,
-                    OpenPunctuation, OtherPunctuation,
-                };
-                matches!(
-                    unicode::category(c),
-                    ClosePunctuation
-                        | DashPunctuation
-                        | FinalPunctuation
-                        | InitialPunctuation
-                        | OpenPunctuation
-                        | OtherPunctuation
-                )
-            };
             let start = text.len() - text.trim_start_matches([' ', '\t', '\n', '\r']).len();
-            let rest = &text[start..];
-            let before = rest.len() - rest.trim_start_matches(is_mark).len();
-            let mut end = rest.len();
-            unicode::segment::graphemes(&rest[before..], |at| {
-                if at > 0 && end == rest.len() {
-                    end = before + at;
-                }
-            });
-            let after = &rest[end..];
-            let after = after.len()
-                - after
-                    .trim_start_matches(|c| {
-                        is_mark(c)
-                            && !matches!(
-                                unicode::category(c),
-                                unicode::Category::OpenPunctuation
-                                    | unicode::Category::DashPunctuation
-                            )
-                    })
-                    .len();
-            (start, start + end + after, text.len())
+            (
+                start,
+                start + first_letter_length(&text[start..], is_dutch),
+                text.len(),
+            )
         });
         if start >= length {
             return;
@@ -1667,6 +2505,7 @@ impl Builder<'_> {
             .iter()
             .position(|child| *child == text)
             .expect("it is a child");
+        let style = &self.initial_letter(block, style);
         let floats = has(style, Property::FLOAT, Word::NONE);
         let own_flags = if floats {
             flag::FLOATS | flag::CONTEXT
@@ -1745,7 +2584,7 @@ impl Builder<'_> {
                 self.settle_ruby(id);
             }
             Kind::Block | Kind::Cell | Kind::Caption => {
-                self.wrap_table_parts(id, false);
+                self.wrap_table_parts(id, self.tree[id].is(flag::RUN_IN));
                 if read_display(self.tree[id].style.get(Property::DISPLAY)).inner == Word::RUBY {
                     self.settle_ruby(id);
                 }
@@ -1902,11 +2741,88 @@ impl Builder<'_> {
         }
     }
 
+    /// Moves each sequence of run-in boxes among the children of a box to the
+    /// start of the block that follows it. One that holds a block stays a
+    /// block, as do those that no block follows.
+    fn run_in(&mut self, id: BoxId) {
+        let mut at = 0;
+        while at < self.tree[id].children.len() {
+            let Some((runs, target)) = self.run_in_sequence(id, at) else {
+                at += 1;
+                continue;
+            };
+            self.tree[id].children.retain(|child| !runs.contains(child));
+            for run in &runs {
+                let own = &mut self.tree[*run];
+                own.kind = Kind::Inline;
+                own.parent = target;
+                own.flags |= flag::INLINE;
+                own.flags &= !(flag::LINES | flag::RUN_IN);
+                let mut style = (*own.style).clone();
+                style.set(Property::DISPLAY, Word::INLINE.into());
+                own.style = Rc::new(style);
+            }
+            self.put_first(target, runs);
+        }
+    }
+
+    /// Returns the run-in boxes from a child of a box on and the block they run
+    /// into, if there is one. Boxes out of flow and gaps may be between them.
+    fn run_in_sequence(&self, id: BoxId, start: usize) -> Option<(Vec<BoxId>, BoxId)> {
+        let mut runs = Vec::new();
+        for &child in self.tree[id].children.get(start..)? {
+            let own = &self.tree[child];
+            if own.is(flag::RUN_IN) && !self.holds_block(child) {
+                runs.push(child);
+            } else if runs.is_empty() {
+                return None;
+            } else if own.is_in_flow() && !self.is_gap(child) {
+                let is_open = matches!(own.kind, Kind::Block)
+                    && !own.is(flag::INLINE)
+                    && !own.is(flag::CONTEXT)
+                    && !own.is(flag::RUN_IN);
+                return is_open.then_some((runs, child));
+            }
+        }
+        None
+    }
+
+    /// Reports whether a block is among the children of a box or of the inline
+    /// boxes in it.
+    fn holds_block(&self, id: BoxId) -> bool {
+        self.tree[id].children.iter().any(|child| {
+            let own = &self.tree[*child];
+            let is_block = own.is_in_flow() && !own.is_inline_level();
+            is_block && !matches!(own.kind, Kind::Text(_))
+                || matches!(own.kind, Kind::Inline) && self.holds_block(*child)
+        })
+    }
+
+    /// Puts inline boxes before everything else a block holds, into a block of
+    /// lines of their own if it holds blocks.
+    fn put_first(&mut self, id: BoxId, boxes: Vec<BoxId>) {
+        let count = boxes.len();
+        let has_blocks = !self.tree[id].is(flag::LINES) && !self.tree[id].children.is_empty();
+        self.tree[id].children.splice(0..0, boxes);
+        if has_blocks {
+            self.wrap(id, 0..count, Kind::Block, Word::BLOCK, flag::LINES);
+        } else {
+            self.tree[id].flags |= flag::LINES;
+        }
+    }
+
     /// Decides whether a block has lines or blocks, and puts lines between
     /// blocks into blocks of their own.
     fn settle_block(&mut self, id: BoxId) {
         if self.tree[id].is(flag::FIELDSET) {
             self.settle_fieldset(id);
+        }
+        if self.tree[id]
+            .children
+            .iter()
+            .any(|child| self.tree[*child].is(flag::RUN_IN))
+        {
+            self.run_in(id);
         }
         let children = &self.tree[id].children;
         let is_block = |child: &BoxId| {
@@ -2068,11 +2984,19 @@ impl Builder<'_> {
         end
     }
 
-    /// Removes texts without anything to show from a part of a table.
+    /// Removes texts of nothing but white space from a part of a table. Where
+    /// white space is kept, it stays if something that is no part of a table
+    /// is beside it.
     fn drop_gaps(&mut self, id: BoxId) {
         let mut children = std::mem::take(&mut self.tree[id].children);
         let count = children.len();
-        let gaps: Vec<bool> = children.iter().map(|child| self.is_gap(*child)).collect();
+        let gaps: Vec<bool> = children
+            .iter()
+            .map(|child| match &self.tree[*child].kind {
+                Kind::Text(source) => source.read(|text, _| is_blank(text)),
+                _ => false,
+            })
+            .collect();
         let is_part = |at: usize| {
             let own = &self.tree[children[at]];
             !own.is_in_flow() || self.is_table_part(children[at])
@@ -2084,7 +3008,12 @@ impl Builder<'_> {
                 }
                 let before = (0..at).rev().find(|at| !gaps[*at]);
                 let after = (at + 1..count).find(|at| !gaps[*at]);
-                before.is_some_and(|at| !is_part(at)) && after.is_some_and(|at| !is_part(at))
+                let is_other = |at: Option<usize>| at.is_some_and(|at| !is_part(at));
+                if self.is_gap(children[at]) {
+                    is_other(before) && is_other(after)
+                } else {
+                    is_other(before) || is_other(after)
+                }
             })
             .collect();
         let mut at = 0;
@@ -2179,6 +3108,24 @@ impl Builder<'_> {
     }
 }
 
+/// Returns the number an attribute of an element starts with, if it does.
+fn number_of(node: NodeRef, local: Atom) -> Option<i64> {
+    let element = node.as_element()?;
+    let value = element.attribute(local)?;
+    let text = value.trim_start();
+    let end = text
+        .char_indices()
+        .find(|(at, c)| !c.is_ascii_digit() && !(*at == 0 && matches!(c, '-' | '+')))
+        .map_or(text.len(), |(at, _)| at);
+    text[..end].parse().ok()
+}
+
+/// Returns the number a list item sets its counter to with an attribute.
+fn item_value(node: NodeRef) -> Option<i64> {
+    let number = || number_of(node, name::value);
+    node.is_html(name::li).then(number).flatten()
+}
+
 /// Returns the quotes of a language: the outer and the inner pair.
 fn quotes_of(language: &str) -> [&'static str; 4] {
     let language = language.to_ascii_lowercase();
@@ -2199,7 +3146,7 @@ fn quotes_of(language: &str) -> [&'static str; 4] {
         ("ru" | "be", _) => ["«", "»", "„", "“"],
         ("uk", _) => ["«", "»", "„", "“"],
         ("pl" | "hu" | "ro" | "hr", _) => ["„", "”", "«", "»"],
-        ("nl", _) => ["‘", "’", "“", "”"],
+        ("nl", _) => ["‘", "’", "‘", "’"],
         ("sv" | "fi", _) => ["”", "”", "’", "’"],
         ("he", _) => ["”", "”", "’", "’"],
         ("ja", _) | ("zh", "tw" | "hant" | "hk") => ["「", "」", "『", "』"],

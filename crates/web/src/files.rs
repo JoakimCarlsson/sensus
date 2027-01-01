@@ -15,6 +15,18 @@ use gc::{Gc, Marker, Trace};
 use ipc::{Input, Pack};
 use js::object::Obj;
 use js::value::{Result, Value};
+impl Web {
+    /// Revokes the `blob:` addresses that the given globals handed out, as
+    /// they are gone with them.
+    pub(crate) fn drop_blob_urls(&self, globals: &[Obj]) {
+        for scope in globals.iter().filter_map(|global| self.scope_of(*global)) {
+            for url in std::mem::take(&mut *scope.blob_urls.borrow_mut()) {
+                lock(&self.shared.blobs).remove(&url);
+            }
+        }
+    }
+}
+
 use std::cell::Cell;
 use std::sync::Arc;
 
@@ -314,6 +326,27 @@ fn package(web: &Web, blob: &Blob, wanted: &Wanted) -> Result {
     }
 }
 
+/// Reads a blob at once, as `FileReaderSync` does.
+///
+/// # Errors
+///
+/// Fails with a `NotFoundError` for a blob whose bytes cannot be read.
+fn read_now(web: &Web, value: Value, wanted: &Wanted) -> Result {
+    let object = value.as_object().expect("the argument was converted");
+    let blob = &known(&object).blob;
+    if blob.is_gone {
+        return Err(fail_gone(web));
+    }
+    package(web, blob, wanted)
+}
+
+/// Fails because the bytes of a blob cannot be read.
+fn fail_gone(web: &Web) -> js::value::Thrown {
+    let message = "A requested file or directory could not be found at the time an operation was \
+                   processed.";
+    web.fail_dom("NotFoundError", message)
+}
+
 /// Tells an object how far something has come.
 pub fn fire_progress(web: &Web, target: Obj, kind: &str, loaded: usize, total: Option<usize>) {
     let fields = [
@@ -364,9 +397,7 @@ fn read(web: &Web, this: Obj, value: Value, wanted: Wanted) -> Result {
             web.in_realm(realm, || {
                 own.state.set(2);
                 let made = if blob.is_gone {
-                    let message = "A requested file or directory could not be found at the time \
-                                   an operation was processed.";
-                    Err(web.fail_dom("NotFoundError", message))
+                    Err(fail_gone(web))
                 } else {
                     package(web, &blob, &wanted)
                 };
@@ -526,6 +557,28 @@ pub const CLASSES: &[Class] = &[
         ],
     ),
     (
+        "FileReaderSync",
+        &[
+            call(NEW, |web, proto, _| {
+                let interface = Interface::named("FileReaderSync");
+                Ok(web.new_platform_with(proto, interface, ()).into())
+            }),
+            call("readAsArrayBuffer", |web, _, args| {
+                read_now(web, args[0], &Wanted::Buffer)
+            }),
+            call("readAsBinaryString", |web, _, args| {
+                read_now(web, args[0], &Wanted::Binary)
+            }),
+            call("readAsText", |web, _, args| {
+                let label = args[1].as_string().map(|label| label.to_string());
+                read_now(web, args[0], &Wanted::Text(label))
+            }),
+            call("readAsDataURL", |web, _, args| {
+                read_now(web, args[0], &Wanted::Address)
+            }),
+        ],
+    ),
+    (
         "URL",
         &[
             call("createObjectURL", |web, _, args| {
@@ -535,13 +588,19 @@ pub const CLASSES: &[Class] = &[
                 if !crate::media::source::publish(web, &object, &url) {
                     let blob = known(&object).blob.clone();
                     lock(&web.shared.blobs).insert(url.clone(), blob);
+                    if let Some(scope) = web.scope_of(web.realm().global) {
+                        scope.blob_urls.borrow_mut().push(url.clone());
+                    }
                 }
                 Ok(web.text(&url))
             }),
             call("revokeObjectURL", |web, _, args| {
                 let url = web.string(args[0]);
-                lock(&web.shared.blobs).remove(&url);
-                crate::media::source::revoke(web, &url);
+                let origin = web.origin_of(web.realm().global);
+                if url.starts_with(&format!("blob:{origin}/")) {
+                    lock(&web.shared.blobs).remove(&url);
+                    crate::media::source::revoke(web, &url);
+                }
                 Ok(Value::UNDEFINED)
             }),
         ],

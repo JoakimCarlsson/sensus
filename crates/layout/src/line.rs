@@ -57,6 +57,11 @@ struct Span {
     parts: usize,
     /// How many it gets in all.
     all: usize,
+    /// Whether something of the line is in it.
+    is_used: bool,
+    /// The level around it, if its direction is apart from that of the text
+    /// around it and it starts in the line.
+    apart: Option<u8>,
 }
 
 /// Elements that are put on a line together: those on its base line, or one
@@ -132,8 +137,15 @@ struct Placing<'p> {
     groups: Vec<Group>,
     /// Everything that is not an element.
     leaves: Vec<Leaf>,
+    /// The levels around elements whose direction is apart from that of the text
+    /// around them, with how many leaves are before.
+    gaps: Vec<(usize, u8)>,
     /// How much wider spaces are made.
     stretch: f32,
+    /// Which parts of the line keep the width of their spaces.
+    unstretched: Vec<bool>,
+    /// The first and the last part that is more than spaces.
+    shown: Option<(usize, usize)>,
     /// Where its base line is, down from its top.
     baseline: Len,
     /// Its height.
@@ -142,14 +154,17 @@ struct Placing<'p> {
     axes: Axes,
     /// The size percentages of places are of.
     content: Logical<Option<Len>>,
-    /// Where text is cut off, with the width of the dots.
-    cut: Option<(Len, Len, BoxId)>,
-    /// Whether the dots are there.
-    has_dots: bool,
 }
 
 /// A fragment with its place on a line, from its left and top.
 type Seen = (Logical, Rc<Fragment>);
+
+/// Reports whether marks of `text-emphasis-position` go below the letters,
+/// which in lines that run down is at their left.
+pub fn is_marked_under(position: &[Value], is_vertical: bool) -> bool {
+    let below = if is_vertical { Word::LEFT } else { Word::UNDER };
+    position.iter().any(|item| item.is(below))
+}
 
 /// Reports whether the first line is at the side letters go down to.
 pub fn is_under_first(axes: Axes) -> bool {
@@ -209,7 +224,8 @@ impl Engine<'_> {
         let (ascent, descent, ..) = self.letter_sizes(text);
         let mark = Len(ascent.0 + descent.0).half();
         let position = style.get(Property::TEXT_EMPHASIS_POSITION).items();
-        let is_under = position.iter().any(|item| item.is(Word::UNDER));
+        let is_vertical = style.word(Property::WRITING_MODE) != Word::HORIZONTAL_TB;
+        let is_under = is_marked_under(position, is_vertical);
         if is_under {
             span.under = span.under.max(descent + mark);
         } else {
@@ -259,16 +275,17 @@ impl Engine<'_> {
         }
     }
 
-    /// Returns how far down something is moved by `vertical-align`, or the side
-    /// of the line it is at. `top` and `bottom` are how far it goes from its
-    /// base line.
+    /// Returns how far down something is moved by `vertical-align`, its parts
+    /// `alignment-baseline` and `baseline-shift` among them, or the side of the
+    /// line it is at. `top` and `bottom` are how far it goes from its base
+    /// line.
     fn vertical_shift(&self, id: BoxId, parent: &Span, top: Len, bottom: Len) -> Result<Len, Word> {
         let style = self.style(id);
         let value = style.get(Property::VERTICAL_ALIGN);
         let around = self.style(parent.id);
         let size = Len::px(around.font_size());
-        Ok(match value {
-            Value::Word(Word::BASELINE) => Len::ZERO,
+        let aligned = match value {
+            Value::Word(Word::BASELINE) => self.baseline_shift_to(id, parent, (top, bottom)),
             Value::Word(word @ (Word::TOP | Word::BOTTOM)) => return Err(*word),
             Value::Word(Word::SUB) => Len((size.0 / 5 + 64) & !63),
             Value::Word(Word::SUPER) => -Len((size.0 / 3 + 64) & !63),
@@ -287,7 +304,96 @@ impl Engine<'_> {
                 let whole = self.line_height(style, id);
                 -length(value, Some(whole)).unwrap_or_default()
             }
-        })
+        };
+        let moved = match style.get(Property::BASELINE_SHIFT) {
+            Value::Word(word @ (Word::TOP | Word::BOTTOM)) => return Err(*word),
+            Value::Word(Word::SUB) => Len((size.0 / 5 + 64) & !63),
+            Value::Word(Word::SUPER) => -Len((size.0 / 3 + 64) & !63),
+            Value::Word(_) => Len::ZERO,
+            Value::Size(0.0, _) => Len::ZERO,
+            value => -length(value, Some(self.line_height(style, id))).unwrap_or_default(),
+        };
+        Ok(aligned + moved)
+    }
+
+    /// Returns how far down something is moved so that the base line
+    /// `alignment-baseline` names is at the same height in it as in what is
+    /// around it. `edges` are how far it goes up and down from its own base
+    /// line, which give the base lines of what has no letters.
+    fn baseline_shift_to(&self, id: BoxId, parent: &Span, edges: (Len, Len)) -> Len {
+        let named = self.style(id).word(Property::ALIGNMENT_BASELINE);
+        let around = self.style(parent.id);
+        let dominant = around.word(Property::DOMINANT_BASELINE);
+        let is_usual = named == Word::BASELINE && dominant == Word::AUTO;
+        if is_usual && !is_central(around) {
+            return Len::ZERO;
+        }
+        let wanted = match named {
+            Word::BASELINE if dominant != Word::AUTO => dominant,
+            Word::BASELINE if is_central(around) => Word::CENTRAL,
+            Word::BASELINE => Word::ALPHABETIC,
+            named => named,
+        };
+        let in_parent = self.baseline_from_origin(around, wanted, is_central(around));
+        let own = if matches!(self.tree[id].kind, Kind::Inline) {
+            self.baseline_from_origin(self.style(id), wanted, is_central(around))
+        } else if is_usual {
+            Len::ZERO
+        } else {
+            let (over, under) = edges;
+            match wanted {
+                Word::TEXT_TOP | Word::TEXT_BEFORE_EDGE | Word::BEFORE_EDGE | Word::HANGING => over,
+                Word::MIDDLE | Word::CENTRAL | Word::MATHEMATICAL => (over - under).half(),
+                _ => -under,
+            }
+        };
+        own - in_parent
+    }
+
+    /// Returns how far a base line of a style is above where letters are put:
+    /// half way between their ascent and descent where lines are central, and
+    /// on their own zero else.
+    fn baseline_from_origin(
+        &self,
+        style: &Rc<css::style::Style>,
+        name: Word,
+        is_middle: bool,
+    ) -> Len {
+        let height = self.baseline_height(style, name);
+        if !is_middle {
+            return height;
+        }
+        let set = self.book.set(style);
+        let used = set.first();
+        height - Len::px(((used.ascent - used.descent) / 2.0).into())
+    }
+
+    /// Returns how far above the base line of letters a base line of the first
+    /// font of a style is.
+    fn baseline_height(&self, style: &Rc<css::style::Style>, name: Word) -> Len {
+        let set = self.book.set(style);
+        let used = set.first();
+        let mark = |tag: &[u8; 4]| {
+            let found = used.font.face.baseline_mark(tag);
+            found.map(|at| at * used.scale())
+        };
+        let height = match name {
+            Word::TEXT_TOP | Word::TEXT_BEFORE_EDGE | Word::BEFORE_EDGE => used.ascent,
+            Word::TEXT_BOTTOM | Word::TEXT_AFTER_EDGE | Word::AFTER_EDGE => -used.descent,
+            Word::MIDDLE => {
+                let roman = mark(b"romn").unwrap_or(0.0);
+                (roman + used.metrics.x_height * used.scale()) / 2.0
+            }
+            Word::CENTRAL => match (mark(b"idtp"), mark(b"ideo")) {
+                (Some(over), Some(under)) => (over + under) / 2.0,
+                _ => (used.ascent - used.descent) / 2.0,
+            },
+            Word::IDEOGRAPHIC => mark(b"ideo").unwrap_or(-used.descent),
+            Word::MATHEMATICAL => mark(b"math").unwrap_or(used.ascent * 0.5),
+            Word::HANGING => mark(b"hang").unwrap_or(used.ascent * 0.8),
+            _ => mark(b"romn").unwrap_or(0.0),
+        };
+        Len::px(height.into())
     }
 
     /// Puts something on a line that goes up and down from its base line. Tells
@@ -349,6 +455,8 @@ impl Engine<'_> {
             counts: !self.tree.is_quirky || frame.inline() + margin.inline() != Len::ZERO,
             parts: 0,
             all: 0,
+            is_used: false,
+            apart: None,
         });
         placing.spans.len() - 1
     }
@@ -368,6 +476,7 @@ impl Engine<'_> {
         let base = Some(room.width);
         let (ascent, descent, over, under) = self.letter_sizes(id);
         let mut placing = Placing {
+            gaps: Vec::new(),
             paragraph,
             line,
             spans: vec![Span {
@@ -384,38 +493,78 @@ impl Engine<'_> {
                 under,
                 shift: Len::ZERO,
                 group: 0,
-                counts: !self.tree.is_quirky || self.tree[id].is(flag::MARKER),
+                counts: !self.tree.is_quirky || self.tree[id].is(flag::MARKER) || line.is_bare,
                 parts: 0,
                 all: 0,
+                is_used: false,
+                apart: None,
             }],
             groups: vec![Group::new(Word::BASELINE)],
             leaves: Vec::with_capacity(line.items.len()),
             stretch: 0.0,
+            unstretched: Vec::new(),
+            shown: None,
             baseline: Len::ZERO,
             height: Len::ZERO,
             axes,
             content: Logical::new(Some(room.width), room.height),
-            cut: None,
-            has_dots: false,
         };
         self.collect(&mut placing, base);
         self.find_height(&mut placing);
-        let is_reversed = self.runs_left(paragraph, line, axes);
+        let first = line.items.first().map_or(0, |part| part.start);
+        let is_reversed = match &line.ellipsis {
+            Some(own) => own.is_reversed,
+            None => runs_left(paragraph, first, axes),
+        };
         let mut outs = Vec::new();
         let free = bounds.1 - bounds.0 - line.width;
         let shift = self.align(id, &mut placing, is_reversed, free);
         let start = if is_reversed { shift } else { shift + indent };
-        self.find_cut(id, &mut placing, bounds.1 - bounds.0, start);
-        let nodes = placing.nodes();
+        placing.shown = placing.shown_ends();
+        let is_flat = placing.spans.len() == 1 && !placing.has_levels();
         let mut at = start;
-        let mut seen = Vec::with_capacity(nodes.len());
-        let mut places = vec![Len::ZERO; line.items.len()];
-        for node in nodes {
-            self.place(node, &mut placing, &mut at, &mut seen, &mut places);
+        let mut seen = Vec::with_capacity(placing.leaves.len());
+        let has_outs = line
+            .items
+            .iter()
+            .any(|part| matches!(paragraph.items[part.item].kind, ItemKind::Out));
+        let mut places = if has_outs {
+            vec![Len::ZERO; line.items.len()]
+        } else {
+            Vec::new()
+        };
+        let ellipsis = line.ellipsis.as_ref();
+        let baseline = placing.baseline;
+        if let Some(own) = ellipsis.filter(|_| is_reversed) {
+            seen.extend(self.place_ellipsis(own, axes, at, baseline));
+            at += own.width;
+        }
+        if is_flat {
+            for leaf in 0..placing.leaves.len() {
+                self.place_leaf(leaf, &mut placing, &mut at, &mut seen, &mut places);
+            }
+        } else {
+            for node in placing.nodes() {
+                self.place(node, &mut placing, &mut at, &mut seen, &mut places);
+            }
+        }
+        if let Some(own) = ellipsis.filter(|_| !is_reversed) {
+            seen.extend(self.place_ellipsis(own, axes, at, baseline));
+        }
+        let mut counts = [0, 0];
+        if shift < Len::ZERO || shift + line.width > bounds.1 - bounds.0 {
+            let ellipses = self.line_ellipses(id, is_reversed);
+            for (count, own) in counts.iter_mut().zip(&ellipses) {
+                let Some(own) = own else { continue };
+                let parts = self.place_ellipsis(own, axes, Len::ZERO, baseline);
+                *count = parts.len();
+                seen.extend(parts);
+            }
         }
         let mut before = start;
         let mut has_content = false;
-        for (part, place) in line.items.iter().zip(&places) {
+        let parts = if has_outs { &line.items[..] } else { &[] };
+        for (part, place) in parts.iter().zip(&places) {
             let item = &paragraph.items[part.item];
             if !matches!(item.kind, ItemKind::Out) {
                 if matches!(item.kind, ItemKind::Text(_) | ItemKind::Atom) {
@@ -452,6 +601,9 @@ impl Engine<'_> {
         fragment.baseline = Some(baseline);
         fragment.last_baseline = Some(baseline);
         self.hold(&mut fragment, seen, &placing);
+        if counts != [0, 0] {
+            self.hide_ellipses(&mut fragment, counts);
+        }
         MadeLine {
             left: bounds.0,
             fragment: Rc::new(fragment),
@@ -467,16 +619,21 @@ impl Engine<'_> {
         for id in line.open.iter() {
             open = self.open_span(*id, open, false, placing, base);
         }
-        let mut is_used = vec![false; placing.spans.len()];
         for (at, part) in line.items.iter().enumerate() {
             let item = &paragraph.items[part.item];
             match &item.kind {
                 ItemKind::Open => {
+                    let text = &paragraph.text[item.start as usize..item.end as usize];
+                    let is_apart =
+                        !text.is_empty() && text.starts_with(['\u{2066}', '\u{2067}', '\u{2068}']);
+                    if is_apart {
+                        placing.gaps.push((placing.leaves.len(), item.level));
+                    }
                     open = self.open_span(item.id, open, true, placing, base);
-                    is_used.push(false);
+                    placing.spans[open].apart = is_apart.then_some(item.level);
                 }
                 ItemKind::Close => {
-                    if !is_used[open] {
+                    if !placing.spans[open].is_used {
                         let own = &placing.spans[open];
                         placing.leaves.push(Leaf {
                             span: open,
@@ -486,13 +643,16 @@ impl Engine<'_> {
                             group: own.group,
                         });
                     }
+                    if let Some(level) = placing.spans[open].apart {
+                        placing.gaps.push((placing.leaves.len(), level));
+                    }
                     placing.spans[open].has_end = true;
                     open = placing.spans[open].parent;
-                    is_used[open] = true;
+                    placing.spans[open].is_used = true;
                 }
                 ItemKind::Text(run) => {
-                    is_used[open] = true;
                     let span = &mut placing.spans[open];
+                    span.is_used = true;
                     span.counts |= part.width != Len::ZERO;
                     if let Some((up, down)) = other_fonts(run)
                         && self.style(span.id).word(Property::LINE_HEIGHT) == Word::NORMAL
@@ -512,8 +672,8 @@ impl Engine<'_> {
                     placing.leaves.push(leaf);
                 }
                 ItemKind::Tab | ItemKind::Newline => {
-                    is_used[open] = true;
                     let span = &mut placing.spans[open];
+                    span.is_used = true;
                     span.counts = true;
                     let leaf = Leaf {
                         span: open,
@@ -525,7 +685,7 @@ impl Engine<'_> {
                     placing.leaves.push(leaf);
                 }
                 ItemKind::Atom => {
-                    is_used[open] = true;
+                    placing.spans[open].is_used = true;
                     let fragment = part.fragment.as_ref().expect("it was laid out");
                     let (over, under) = over_under(axes, &part.margins);
                     let whole = over + fragment.logical(axes).block + under;
@@ -546,7 +706,7 @@ impl Engine<'_> {
             }
         }
         while open != 0 {
-            if !is_used[open] {
+            if !placing.spans[open].is_used {
                 let own = &placing.spans[open];
                 placing.leaves.push(Leaf {
                     span: open,
@@ -557,7 +717,7 @@ impl Engine<'_> {
                 });
             }
             open = placing.spans[open].parent;
-            is_used[open] = true;
+            placing.spans[open].is_used = true;
         }
     }
 
@@ -597,19 +757,23 @@ impl Engine<'_> {
         };
     }
 
-    /// Reports whether a line starts at the right.
-    fn runs_left(&self, paragraph: &Paragraph, line: &Line, axes: Axes) -> bool {
-        if !paragraph.is_plain {
-            return axes.is_reversed;
-        }
-        let Some(first) = line.items.first() else {
-            return axes.is_reversed;
-        };
-        let at = first.start as usize;
-        let start = paragraph.text[..at].rfind('\n').map_or(0, |at| at + 1);
-        let text = &paragraph.text[start..];
-        let text = text.split('\n').next().unwrap_or("");
-        bidi::first_direction(text).unwrap_or(0) == 1
+    /// Says for each part of a line whether its spaces keep their width: those
+    /// before the last tab and those of text with `text-justify: none`.
+    fn unstretched(&self, placing: &Placing) -> Vec<bool> {
+        let items = &placing.line.items;
+        let kind_of = |part: &LineItem| &placing.paragraph.items[part.item].kind;
+        let after_tab = items
+            .iter()
+            .rposition(|part| matches!(kind_of(part), ItemKind::Tab))
+            .unwrap_or(0);
+        items
+            .iter()
+            .enumerate()
+            .map(|(number, part)| {
+                let id = placing.paragraph.items[part.item].id;
+                number < after_tab || self.style(id).word(Property::TEXT_JUSTIFY) == Word::NONE
+            })
+            .collect()
     }
 
     /// Returns how far right a line starts, and makes its spaces wider if both
@@ -622,6 +786,11 @@ impl Engine<'_> {
             (true, Word::AUTO) if align == Word::JUSTIFY => Word::START,
             (true, other) if other != Word::AUTO => other,
             _ => align,
+        };
+        let align = if align == Word::JUSTIFY_ALL {
+            Word::JUSTIFY
+        } else {
+            align
         };
         let hanging = placing.line.hanging;
         let left = match align {
@@ -658,6 +827,7 @@ impl Engine<'_> {
             Word::JUSTIFY
                 if free > Len::ZERO && style.word(Property::TEXT_JUSTIFY) != Word::NONE =>
             {
+                placing.unstretched = self.unstretched(placing);
                 let count = placing.spaces();
                 if count > 0 {
                     placing.stretch = free.to_f32() / count as f32;
@@ -671,41 +841,15 @@ impl Engine<'_> {
             _ if is_reversed => free,
             _ => Len::ZERO,
         };
-        if is_reversed { left - hanging } else { left }
-    }
-
-    /// Finds where text is cut off that does not fit into its block.
-    fn find_cut(&self, id: BoxId, placing: &mut Placing, width: Len, start: Len) {
-        let own = &self.tree[id];
-        let id = if own.is(flag::ANONYMOUS) {
-            own.parent
+        let is_flipped = placing.line.items.iter().rev().any(|part| {
+            let item = &placing.paragraph.items[part.item];
+            matches!(item.kind, ItemKind::Text(_)) && (item.level % 2 == 1) != is_reversed
+        });
+        if is_reversed == is_flipped {
+            left
         } else {
-            id
-        };
-        let style = self.style(id);
-        let value = style.get(Property::TEXT_OVERFLOW);
-        let is_cut = self.tree[id].is(flag::CLIPS)
-            && value
-                .items()
-                .last()
-                .is_some_and(|last| !last.is(Word::CLIP));
-        if !is_cut || start + placing.line.width <= width {
-            return;
+            left - hanging
         }
-        let dots = self.dots(id);
-        placing.cut = Some((width, dots, id));
-    }
-
-    /// Returns the width of the dots after text that is cut off.
-    pub fn dots(&self, id: BoxId) -> Len {
-        let style = self.style(id);
-        let text = match style.get(Property::TEXT_OVERFLOW).items().last() {
-            Some(Value::Text(text)) => text.to_string(),
-            _ => "\u{2026}".to_owned(),
-        };
-        let set = self.book.set(style);
-        let shaped = set.shape_line(&text, "", Default::default(), Default::default());
-        Len::above(shaped.width)
     }
 
     /// Puts a part of a line at its place and moves on to the right.
@@ -794,7 +938,9 @@ impl Engine<'_> {
         let item = &placing.paragraph.items[part.item];
         let axes = placing.axes;
         let line = leaf.shift + placing.groups[leaf.group].shift + placing.baseline;
-        places[number] = *at;
+        if let Some(place) = places.get_mut(number) {
+            *place = *at;
+        }
         if let Some(fragment) = &part.fragment {
             let whole = self.atom_baseline(item.id, part, axes);
             let (over, _) = over_under(axes, &part.margins);
@@ -805,66 +951,63 @@ impl Engine<'_> {
         }
         let span = &placing.spans[leaf.span];
         let (ascent, descent) = (span.ascent, span.descent);
-        let mut width = part.width;
-        if placing.stretch != 0.0 && matches!(item.kind, ItemKind::Text(_)) {
+        let lead = match item.kind {
+            ItemKind::Text(_) => part.margins.left,
+            _ => Len::ZERO,
+        };
+        let mut width = part.width - lead;
+        let is_fixed = placing.unstretched.get(number) == Some(&true);
+        let stretch = if is_fixed { 0.0 } else { placing.stretch };
+        if stretch != 0.0 && matches!(item.kind, ItemKind::Text(_)) {
             let text = &placing.paragraph.text[part.start as usize..part.end as usize];
             let count = text.matches([' ', '\u{a0}']).count();
             let count = count.min(placing.stretched(number, count));
-            width += Len::px(f64::from(placing.stretch) * count as f64);
+            width += Len::px(f64::from(stretch) * count as f64);
         }
-        let mut cut = None;
-        if let Some((limit, dots, block)) = placing.cut
-            && *at + width > limit - dots
-        {
-            cut = Some((
-                self.cut_at(placing, number, limit - dots - *at),
-                (!placing.has_dots).then_some(block),
-            ));
-            placing.has_dots = true;
-        }
+
         let size = axes.physical(Logical::new(width, ascent + descent));
         let text = TextPart {
             paragraph: placing.paragraph.clone(),
             item: part.item as u32,
             start: part.start,
             end: part.end,
-            stretch: placing.stretch,
+            stretch,
+            spacers: self.spacers(placing, number),
             baseline: if axes.is_rising { ascent } else { descent },
             has_hyphen: part.has_hyphen,
-            cut,
         };
-        let fragment = Fragment::new(item.id, Shape::Text(text), size, axes);
-        let place = Logical::new(*at, line - ascent);
-        *at += width;
-        seen.push((place, Rc::new(fragment)));
+        let place = Logical::new(*at + lead, line - ascent);
+        *at += lead + width;
+        let fragment = Rc::new(Fragment::new(item.id, Shape::Text(text), size, axes));
+        seen.push((place, fragment));
     }
 
-    /// Returns the byte a text is cut off at, so that no more than some room is
-    /// taken. The first letter of a line is never taken away.
-    fn cut_at(&self, placing: &Placing, number: usize, room: Len) -> u32 {
+    /// Returns how wide the spaces are that a text of a line starts and ends
+    /// with where nothing else of the line is before or after them.
+    fn spacers(&self, placing: &Placing, number: usize) -> (f32, f32) {
         let part = &placing.line.items[number];
         let item = &placing.paragraph.items[part.item];
         let ItemKind::Text(run) = &item.kind else {
-            return part.start;
+            return (0.0, 0.0);
         };
-        let text = &placing.paragraph.text[part.start as usize..part.end as usize];
-        let from = part.start - item.start;
-        let mut before = placing.line.items[..number].iter();
-        let is_first = before.all(|part| part.width == Len::ZERO);
-        let mut best = 0;
-        let mut first = None;
-        unicode::segment::graphemes(text, |end| {
-            if end > 0 {
-                first.get_or_insert(end as u32);
-            }
-            if Len::above(run.width(from, from + end as u32)) <= room {
-                best = best.max(end as u32);
-            }
-        });
-        if is_first && best == 0 {
-            best = first.unwrap_or(text.len() as u32);
+        if item.level % 2 == 1 {
+            return (0.0, 0.0);
         }
-        part.start + best
+        let (first, last) = placing.shown.unwrap_or((number, number));
+        let text = &placing.paragraph.text[part.start as usize..part.end as usize];
+        let (from, to) = (part.start - item.start, part.end - item.start);
+        let lead = if first < number {
+            0.0
+        } else {
+            let lead = text.len() - text.trim_start().len();
+            run.width(from, from + lead as u32)
+        };
+        let trail = if last > number {
+            0.0
+        } else {
+            run.width(from + text.trim_end().len() as u32, to)
+        };
+        (lead, trail)
     }
 
     /// Puts fragments into another one, by their places on the line.
@@ -887,6 +1030,7 @@ impl Engine<'_> {
             fragment.children.push(Child {
                 at,
                 moved,
+                is_hidden: false,
                 fragment: child,
             });
         }
@@ -912,6 +1056,9 @@ impl Placing<'_> {
     /// Returns how many of the spaces of a text are made wider: not those at
     /// the end of the line.
     fn stretched(&self, number: usize, count: usize) -> usize {
+        if self.unstretched.get(number) == Some(&true) {
+            return 0;
+        }
         let is_shown = |part: &LineItem| {
             let item = &self.paragraph.items[part.item];
             match item.kind {
@@ -932,20 +1079,65 @@ impl Placing<'_> {
         shown.matches([' ', '\u{a0}']).count()
     }
 
+    /// Returns the numbers of the first and the last part of the line that is
+    /// more than spaces.
+    fn shown_ends(&self) -> Option<(usize, usize)> {
+        let is_shown = |part: &LineItem| match self.paragraph.items[part.item].kind {
+            ItemKind::Text(_) => {
+                let text = &self.paragraph.text[part.start as usize..part.end as usize];
+                !text.chars().all(char::is_whitespace)
+            }
+            ItemKind::Atom => true,
+            _ => false,
+        };
+        let first = self.line.items.iter().position(is_shown)?;
+        let last = self.line.items.iter().rposition(is_shown)?;
+        Some((first, last))
+    }
+
+    /// Returns the numbers of the leaves from left to right.
+    fn visual_order(&self) -> Vec<usize> {
+        if self.gaps.is_empty() {
+            let levels: Vec<u8> = self.leaves.iter().map(|leaf| leaf.level).collect();
+            return bidi::visual_order(&levels);
+        }
+        let mut gaps = self.gaps.iter().peekable();
+        let mut all = Vec::with_capacity(self.leaves.len() + self.gaps.len());
+        for (number, leaf) in self.leaves.iter().enumerate() {
+            while let Some((_, level)) = gaps.next_if(|(at, _)| *at <= number) {
+                all.push((None, *level));
+            }
+            all.push((Some(number), leaf.level));
+        }
+        let levels: Vec<u8> = all.iter().map(|(_, level)| *level).collect();
+        let order = bidi::visual_order(&levels).into_iter();
+        order.filter_map(|at| all[at].0).collect()
+    }
+
+    /// Reports whether something in the line runs in another direction.
+    fn has_levels(&self) -> bool {
+        self.paragraph.has_bidi && self.leaves.iter().any(|leaf| leaf.level > 0)
+    }
+
     /// Brings what is in the line into the order it is seen, from left to
     /// right, in the elements it is in.
     fn nodes(&mut self) -> Vec<Node> {
-        let levels: Vec<u8> = self.leaves.iter().map(|leaf| leaf.level).collect();
-        let order = if self.paragraph.has_bidi && levels.iter().any(|level| *level > 0) {
-            bidi::visual_order(&levels)
+        let order = if self.has_levels() {
+            self.visual_order()
         } else {
-            (0..levels.len()).collect()
+            (0..self.leaves.len()).collect()
         };
         let mut open: Vec<(usize, Vec<Node>)> = vec![(0, Vec::new())];
         let mut chain = Vec::new();
         for leaf in order {
-            chain.clear();
             let mut at = self.leaves[leaf].span;
+            if let Some((span, nodes)) = open.last_mut()
+                && *span == at
+            {
+                nodes.push(Node::Leaf(leaf));
+                continue;
+            }
+            chain.clear();
             while at != 0 {
                 chain.push(at);
                 at = self.spans[at].parent;
@@ -972,6 +1164,19 @@ impl Placing<'_> {
         }
         open.pop().expect("the block is open").1
     }
+}
+
+/// Reports whether the line with a byte of a text starts at the right.
+pub fn runs_left(paragraph: &Paragraph, at: u32, axes: Axes) -> bool {
+    if !paragraph.is_plain {
+        return axes.is_reversed;
+    }
+    let start = paragraph.text[..at as usize]
+        .rfind('\n')
+        .map_or(0, |at| at + 1);
+    let text = &paragraph.text[start..];
+    let text = text.split('\n').next().unwrap_or("");
+    bidi::first_direction(text).unwrap_or(0) == 1
 }
 
 /// Puts the innermost open element into the one around it.

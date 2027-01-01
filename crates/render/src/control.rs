@@ -1,6 +1,7 @@
 //! Pictures, drawings and controls.
 
 use crate::painter::Painter;
+use css::style::Style;
 use css::{Property, Value, Word};
 use layout::Corners;
 use layout::fragment::{Extra, Shape};
@@ -37,6 +38,47 @@ fn rect_outline(rect: &Rect) -> Outline {
     outline
 }
 
+/// Returns the map and the rectangle to draw a bar with as if it ran from
+/// left to right, so that it runs as the lines of its writing mode and
+/// direction do.
+fn along(style: &Style, content: &Rect, matrix: &Matrix) -> (Matrix, Rect) {
+    let mode = style.word(Property::WRITING_MODE);
+    let is_backwards = style.word(Property::DIRECTION) == Word::RTL;
+    let is_vertical = matches!(
+        mode,
+        Word::VERTICAL_RL | Word::VERTICAL_LR | Word::SIDEWAYS_RL | Word::SIDEWAYS_LR
+    );
+    if !is_vertical && !is_backwards {
+        return (*matrix, *content);
+    }
+    let is_reversed = is_backwards != (mode == Word::SIDEWAYS_LR);
+    let sign = if is_reversed { -1.0 } else { 1.0 };
+    let (turn, length, breadth) = if is_vertical {
+        let turn = Matrix {
+            xx: 0.0,
+            yx: sign,
+            xy: -1.0,
+            yy: 0.0,
+            dx: content.right(),
+            dy: if is_reversed {
+                content.bottom()
+            } else {
+                content.y
+            },
+        };
+        (turn, content.height, content.width)
+    } else {
+        let turn = Matrix {
+            xx: -1.0,
+            dx: content.right(),
+            dy: content.y,
+            ..Matrix::IDENTITY
+        };
+        (turn, content.width, content.height)
+    };
+    (matrix.after(&turn), Rect::new(0.0, 0.0, length, breadth))
+}
+
 impl Painter<'_> {
     /// Paints what is in a spot that is no box: text, a picture or a control.
     pub(crate) fn content(&mut self, spot: u32) {
@@ -50,6 +92,23 @@ impl Painter<'_> {
         }
         if let Some(control) = &own.control {
             self.control(spot, control);
+        }
+    }
+
+    /// Paints only what is inside of the edge a box cuts its content off at,
+    /// and inside of its outer edge where the two may cross.
+    fn within_edges(
+        &mut self,
+        spot: u32,
+        inner: &Outline,
+        matrix: &Matrix,
+        paint: impl FnOnce(&mut Self),
+    ) {
+        match self.bent_border(spot, matrix) {
+            Some(outer) => self.within(&outer, matrix, Rule::EvenOdd, |painter| {
+                painter.within(inner, matrix, Rule::EvenOdd, paint);
+            }),
+            None => self.within(inner, matrix, Rule::NonZero, paint),
         }
     }
 
@@ -68,6 +127,7 @@ impl Painter<'_> {
         if content.is_empty() || place.is_empty() || own.is(flag::SKIPS) {
             return;
         }
+        let exact = place;
         let (content, place) = (self.snap(&content, &matrix), self.snap(&place, &matrix));
         let style = self.style(spot);
         let generated = style.get(Property::CONTENT);
@@ -78,6 +138,15 @@ impl Painter<'_> {
             }
             return;
         };
+        let part = own.view_part();
+        let place = part.map_or(place, |part| whole(&place, &part));
+        let exact = part.map_or(exact, |part| self.snap(&whole(&exact, &part), &matrix));
+        let transition = self.transition_picture(spot, &exact, &matrix);
+        let (transition, place) = match transition {
+            Some(Some((surface, place))) => (Some(surface), place),
+            Some(None) => return,
+            None => (None, place),
+        };
         if matches!(own.kind, Kind::Shapes(_)) {
             let size = (f64::from(content.width), f64::from(content.height));
             let moved = matrix.after(&Matrix {
@@ -85,18 +154,17 @@ impl Painter<'_> {
                 dy: content.y,
                 ..Matrix::IDENTITY
             });
-            if style.word(Property::OVERFLOW_X) == Word::VISIBLE {
+            let is_open = |axis: Property| style.word(axis) == Word::VISIBLE;
+            if is_open(Property::OVERFLOW_X) && is_open(Property::OVERFLOW_Y) {
                 return self.drawing(node, size, &moved);
             }
-            let mut outline = Outline::default();
-            paint::add_rect(&mut outline, &content);
-            return self.within(&outline, &matrix, Rule::NonZero, |painter| {
+            let clip = self.content_clip(spot, &matrix);
+            return self.within_clip(clip, |painter| {
                 painter.drawing(node, size, &moved);
             });
         }
-        let part = own.view_part();
-        let place = part.map_or(place, |part| whole(&place, &part));
-        let seen = if style.word(Property::OVERFLOW_X) == Word::VISIBLE {
+        let is_transition = transition.is_some();
+        let seen = if is_transition || style.word(Property::OVERFLOW_X) == Word::VISIBLE {
             place
         } else {
             place.shared(&content)
@@ -110,7 +178,8 @@ impl Painter<'_> {
         let size = (across.round().max(1.0) as u32, down.round().max(1.0) as u32);
         let smoothing = Self::smoothing(style);
         let is_smooth = smoothing == Smoothing::Smooth;
-        let Some(surface) = self.stage.shown(node, size, is_smooth) else {
+        let shown = transition.or_else(|| self.stage.shown(node, size, is_smooth));
+        let Some(surface) = shown else {
             return;
         };
         let (width, height) = (surface.width as f32, surface.height as f32);
@@ -132,6 +201,15 @@ impl Painter<'_> {
             repeats: (false, false),
             smoothing,
         }));
+        if is_transition {
+            if style.word(Property::OVERFLOW_X) == Word::VISIBLE {
+                return self.fill_rect(&place, &matrix, &paint);
+            }
+            let outline = self.clip_shape(spot, &matrix);
+            return self.within_edges(spot, &outline, &matrix, |painter| {
+                painter.fill_rect(&place, &matrix, &paint);
+            });
+        }
         let border = self.boxes(spot, &matrix);
         let sides: [f32; 4] = [
             content.y - border.border.y,
@@ -139,13 +217,17 @@ impl Painter<'_> {
             border.border.bottom() - content.bottom(),
             content.x - border.border.x,
         ];
-        let corners = border.corners.inside(sides);
+        let corners = if style.word(Property::OVERFLOW_X) == Word::VISIBLE {
+            Corners::default()
+        } else {
+            border.corners.inside(sides)
+        };
         let mut outline = Outline::default();
         if corners.is_square() {
             return self.fill_rect(&seen, &matrix, &paint);
         }
         corners.add(&mut outline, &content);
-        self.within(&outline, &matrix, Rule::NonZero, |painter| {
+        self.within_edges(spot, &outline, &matrix, |painter| {
             painter.fill_rect(&seen, &matrix, &paint);
         });
     }
@@ -193,7 +275,12 @@ impl Painter<'_> {
             _ => style.rgba(Property::ACCENT_COLOR).0,
         };
         let white = [255; 4];
-        let content = boxes.content;
+        let (matrix, content) = match control {
+            Control::Range(_) | Control::Progress(_) | Control::Meter(..) => {
+                along(style, &boxes.content, &matrix)
+            }
+            _ => (matrix, boxes.content),
+        };
         let middle = content.y + content.height / 2.0;
         if is_bare
             && !matches!(

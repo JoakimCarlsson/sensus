@@ -228,7 +228,8 @@ fn resolve(vm: &Vm, object: Obj, key: Key) {
         None => realm_of_global(web, object),
     };
     if let Some(realm) = realm {
-        if object.data::<ProtoData>().is_none() && web.install_named(realm, key) {
+        let is_global = object.data::<ProtoData>().is_none();
+        if is_global && (web.is_withheld(object, key) || web.install_named(realm, key)) {
             return;
         }
         web.in_realm(realm, || resolve_here(web, object, key));
@@ -326,6 +327,10 @@ fn resolve_all(vm: &Vm, object: Obj) {
     }
     if let Some(realm) = realm_of_global(web, object) {
         web.install_all(realm);
+        let shared = vm.key("SharedArrayBuffer");
+        if web.is_withheld(object, shared) {
+            object.remove(vm, shared);
+        }
     }
     if let Some(scope) = web.scope_of(object) {
         let mut next = Some(scope.interface);
@@ -341,6 +346,7 @@ fn resolve_all(vm: &Vm, object: Obj) {
                 store(name);
             }
         }
+        ALIASES.iter().for_each(|alias| store(alias.0));
         crate::observable::GLOBALS.into_iter().for_each(store);
     }
 }
@@ -388,6 +394,19 @@ fn enter(vm: &Vm, outer: Obj, global: Obj) -> Result<Obj> {
 pub const ACCESSOR: Attributes = Attributes::ACCESSOR
     .with(Attributes::ENUMERABLE)
     .with(Attributes::CONFIGURABLE);
+
+/// Other names of interfaces, and factory functions that idl does not list.
+const ALIASES: [(&str, Interface); 9] = [
+    ("HTMLDocument", Interface::named("Document")),
+    ("SVGPoint", Interface::named("DOMPoint")),
+    ("SVGRect", Interface::named("DOMRect")),
+    ("SVGMatrix", Interface::named("DOMMatrix")),
+    ("webkitURL", Interface::named("URL")),
+    ("WebKitCSSMatrix", Interface::named("DOMMatrix")),
+    ("Image", Interface::named("HTMLImageElement")),
+    ("Audio", Interface::named("HTMLAudioElement")),
+    ("Option", Interface::named("HTMLOptionElement")),
+];
 
 impl Web {
     /// Returns the prototype of an interface in the current realm.
@@ -577,17 +596,6 @@ impl Web {
 
     /// Stores another name of an interface, or a factory function.
     fn resolve_alias(&self, global: Obj, scope: &Scope, name: &[u8], key: Key) {
-        const ALIASES: [(&str, Interface); 9] = [
-            ("HTMLDocument", Interface::named("Document")),
-            ("SVGPoint", Interface::named("DOMPoint")),
-            ("SVGRect", Interface::named("DOMRect")),
-            ("SVGMatrix", Interface::named("DOMMatrix")),
-            ("webkitURL", Interface::named("URL")),
-            ("WebKitCSSMatrix", Interface::named("DOMMatrix")),
-            ("Image", Interface::named("HTMLImageElement")),
-            ("Audio", Interface::named("HTMLAudioElement")),
-            ("Option", Interface::named("HTMLOptionElement")),
-        ];
         let Some((name, interface)) = ALIASES.iter().find(|(known, _)| known.as_bytes() == name)
         else {
             return;
@@ -650,7 +658,9 @@ impl Web {
                 continue;
             }
             let is_own = member.flags().unforgeable();
-            if is_own && !interface.is_global() && target.data::<ProtoData>().is_some() {
+            let is_elsewhere =
+                interface == Interface::named("Window") || (is_own && !interface.is_global());
+            if is_elsewhere && target.data::<ProtoData>().is_some() {
                 continue;
             }
             self.add_member(target, interface, member, key);
