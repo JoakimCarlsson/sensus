@@ -2,6 +2,7 @@
 
 use crate::cff::Cff;
 use crate::data::Data;
+use crate::layout::Classes;
 use crate::path::{Outline, Point, Segment};
 use crate::read::{from, i16_at, index_at, linked, offset_at, u8_at, u16_at, u32_at};
 use crate::variation::{self, Axis, Store};
@@ -80,6 +81,9 @@ pub struct Face {
     tables: Tables,
     /// Whether its letters are plain rectangles, once somebody asked.
     is_blocky: OnceLock<bool>,
+    /// The glyphs of the characters of ASCII with their kinds, once somebody
+    /// asked.
+    plain: OnceLock<Box<[(u16, u8); 128]>>,
     /// How many units the size of the font is.
     pub units: f32,
     /// How many glyphs there are.
@@ -144,6 +148,7 @@ impl Face {
         }
         let mut face = Face {
             is_blocky: OnceLock::new(),
+            plain: OnceLock::new(),
             data,
             tables,
             units: 1000.0,
@@ -182,6 +187,7 @@ impl Face {
     pub fn nothing() -> Face {
         Face {
             is_blocky: OnceLock::new(),
+            plain: OnceLock::new(),
             data: Arc::new(Data::Owned(Vec::new())),
             tables: Tables::default(),
             units: 1000.0,
@@ -231,6 +237,33 @@ impl Face {
 
     /// Returns the glyph of a character, or 0 if there is none.
     pub fn glyph(&self, c: char) -> u16 {
+        match self.plain().get(c as usize) {
+            Some((glyph, _)) => *glyph,
+            None => self.find_glyph(c),
+        }
+    }
+
+    /// Returns the glyph of each character of ASCII, or 0 if there is none,
+    /// with its kind: 1 for letters, 2 for several in one, 3 for marks.
+    #[inline]
+    pub(crate) fn plain(&self) -> &[(u16, u8); 128] {
+        self.plain.get_or_init(|| {
+            let classes = Classes(self.gdef());
+            let has_kinds = classes.has_kinds();
+            Box::new(std::array::from_fn(|code| {
+                let glyph = self.find_glyph(char::from(code as u8));
+                let kind = if has_kinds {
+                    classes.kind(glyph) as u8
+                } else {
+                    1
+                };
+                (glyph, kind)
+            }))
+        })
+    }
+
+    /// Looks for the glyph of a character. Returns 0 if there is none.
+    fn find_glyph(&self, c: char) -> u16 {
         let code = u32::from(c);
         let found = self.look_up(code);
         if found == 0 && self.is_symbol && code < 0x100 {

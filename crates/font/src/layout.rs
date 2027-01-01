@@ -105,6 +105,20 @@ impl Digest {
         }
     }
 
+    /// Adds a glyph.
+    #[inline]
+    pub fn insert(&mut self, glyph: u16) {
+        for (part, shift) in self.0.iter_mut().zip(Digest::SHIFTS) {
+            *part |= 1 << (glyph >> shift & 63);
+        }
+    }
+
+    /// Reports whether some glyph may be in both.
+    #[inline]
+    pub fn may_meet(&self, other: &Digest) -> bool {
+        self.0.iter().zip(&other.0).all(|(one, two)| one & two != 0)
+    }
+
     /// Reports whether a glyph may be in it.
     #[inline]
     pub fn may_have(&self, glyph: u16) -> bool {
