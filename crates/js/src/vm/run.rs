@@ -786,8 +786,8 @@ impl Vm {
                         }
                     }
                     Code::NewRegExp => {
-                        let source = tri!(self.to_str(constant!(op.b)));
-                        let flags = tri!(self.to_str(constant!(op.c)));
+                        let source = tri!(self.to_str(r!(op.b)));
+                        let flags = tri!(self.to_str(r!(op.b + 1)));
                         let regexp = tri!(self.new_regexp(source, flags));
                         set!(op.a, regexp.into());
                     }
@@ -795,7 +795,8 @@ impl Vm {
                         set!(op.a, self.template_object(code, op.get_wide() as usize));
                     }
                     Code::NewFunction => {
-                        let template = code.templates[usize::from(op.b)];
+                        let number = usize::from(op.x) << 16 | usize::from(op.b);
+                        let template = code.templates[number];
                         set!(op.a, self.new_function(template, env!(op.c)).into());
                     }
                     Code::NewClass => {

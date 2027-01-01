@@ -273,19 +273,26 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
         )
     }
 
+    /// Makes a cache for the key of a property, or returns nothing for an index or
+    /// if the function has too many of them, so that the key goes into a register.
+    fn property_cache(&mut self, key: Key) -> Option<u16> {
+        match key.as_index() {
+            Some(_) => None,
+            None => self.short_cache(key),
+        }
+    }
+
     /// Defines a property with a known key.
-    pub(super) fn define(&mut self, object: Reg, key: Key, value: Reg) -> Result {
-        if key.as_index().is_some() {
+    pub(super) fn define(&mut self, object: Reg, key: Key, value: Reg) {
+        if let Some(cache) = self.property_cache(key) {
+            self.emit(Code::DefineProp, 0, object, value, cache);
+        } else {
             let free = self.next;
             let register = self.temp();
             self.load_key(register, key);
             self.emit(Code::DefineIndex, 0, object, register, value);
             self.next = free;
-        } else {
-            let cache = self.cache(key)?;
-            self.emit(Code::DefineProp, 0, object, value, cache);
         }
-        Ok(())
     }
 
     /// Puts a key into a register.
@@ -332,23 +339,21 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
     }
 
     /// Reads a property with a known key.
-    pub(super) fn get(&mut self, to: Reg, object: Reg, key: Key) -> Result {
-        if key.as_index().is_some() {
+    pub(super) fn get(&mut self, to: Reg, object: Reg, key: Key) {
+        let Some(cache) = self.property_cache(key) else {
             let free = self.next;
             let register = self.temp();
             self.load_key(register, key);
             self.emit(Code::GetIndex, 0, to, object, register);
             self.next = free;
-            return Ok(());
-        }
+            return;
+        };
         let code = if key == self.unit.key(known::LENGTH) {
             Code::GetLength
         } else {
             Code::GetProp
         };
-        let cache = self.cache(key)?;
         self.emit(code, 0, to, object, cache);
-        Ok(())
     }
 
     /// Evaluates an expression into a register.
@@ -380,10 +385,11 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
             ExprKind::Ident(name) => self.ident(name, to)?,
             ExprKind::Regex(pattern, flags) => {
                 let pattern = self.unit.string(pattern).into();
-                let pattern = self.short_constant(pattern)?;
                 let flags = self.unit.string(flags).into();
-                let flags = self.short_constant(flags)?;
-                self.emit(Code::NewRegExp, 0, to, pattern, flags);
+                let both = self.temps(2);
+                self.load(both, pattern);
+                self.load(both + 1, flags);
+                self.emit(Code::NewRegExp, 0, to, both, 0);
             }
             ExprKind::Template(quasis, values) => self.template(quasis, values, to)?,
             ExprKind::Tagged(callee, quasis, values) => self.tagged(callee, quasis, values, to)?,
@@ -450,7 +456,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
                 self.leave_chain(object, optional);
                 self.at = place(expr);
                 let key = self.unit.key(name);
-                self.get(to, object, key)?;
+                self.get(to, object, key);
             }
             ExprKind::Index(object, index, optional, _) => {
                 let object = self.stable(object, &[index])?;
@@ -458,7 +464,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
                 self.at = place(expr);
                 if let ExprKind::String(name) = bare(index).kind {
                     let key = self.unit.key(name);
-                    self.get(to, object, key)?;
+                    self.get(to, object, key);
                 } else {
                     let index = self.any(index)?;
                     self.at = place(expr);
@@ -703,7 +709,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
                                 register
                             }
                         };
-                        self.define(object, key, register)?;
+                        self.define(object, key, register);
                     } else {
                         let start = self.temps(2);
                         self.key(key, start)?;
@@ -1046,7 +1052,10 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
                 self.read_place(*name, found, to, false)?;
                 self.land(end)
             }
-            Reference::Property(object, key) => self.get(to, *object, *key),
+            Reference::Property(object, key) => {
+                self.get(to, *object, *key);
+                Ok(())
+            }
             Reference::Index(object, key) => {
                 self.emit(Code::GetIndex, 0, to, *object, *key);
                 Ok(())
@@ -1080,16 +1089,16 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
                 self.write_place(*name, found, from, false)?;
                 self.land(end)?;
             }
-            Reference::Property(object, key) if key.as_index().is_some() => {
+            Reference::Property(object, key) => {
+                if let Some(cache) = self.property_cache(*key) {
+                    self.emit(Code::SetProp, strict, *object, from, cache);
+                    return Ok(());
+                }
                 let free = self.next;
                 let register = self.temp();
                 self.load_key(register, *key);
                 self.emit(Code::SetIndex, strict, *object, register, from);
                 self.next = free;
-            }
-            Reference::Property(object, key) => {
-                let cache = self.cache(*key)?;
-                self.emit(Code::SetProp, strict, *object, from, cache);
             }
             Reference::Index(object, key) => {
                 self.emit(Code::SetIndex, strict, *object, *key, from);
@@ -1220,8 +1229,8 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
         };
         let known = self.temp();
         let key = self.unit.key(*name);
-        let cache = self.cache(key)?;
-        self.emit_wide(Code::HasGlobal, 0, known, cache.into());
+        let cache = self.cache(key);
+        self.emit_wide(Code::HasGlobal, 0, known, cache as i32);
         Ok(Some((*name, known)))
     }
 
@@ -1309,8 +1318,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
         if let ExprKind::Function(function) = bare(callee).kind {
             self.at = callee.at;
             let number = self.add_template(function, None, true)?;
-            let env = self.env();
-            self.emit(Code::NewFunction, 0, to, number, env);
+            self.make(number, to);
             return Ok(());
         }
         self.to(callee, to)
@@ -1329,7 +1337,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
                 self.leave_chain(this, optional);
                 self.at = place(inner);
                 let key = self.unit.key(name);
-                self.get(start, this, key)?;
+                self.get(start, this, key);
             }
             ExprKind::Index(object, index, optional, _) => {
                 self.to(object, this)?;
@@ -1533,7 +1541,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
         self.land(goes_on)?;
         if is_async {
             let vm = self.unit.vm;
-            self.get(call, result, vm.state.keys.value)?;
+            self.get(call, result, vm.state.keys.value);
             self.emit(Code::YieldRaw, 0, received, call, 0);
             let others = self.emit(Code::JumpIfInt, 0, mode, 2, 1);
             self.jump_back(start);

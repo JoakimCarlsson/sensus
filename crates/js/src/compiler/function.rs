@@ -623,8 +623,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
         name: Option<Key>,
     ) -> Result {
         let number = self.add_template(function, name, false)?;
-        let env = self.env();
-        self.emit(Code::NewFunction, 0, to, number, env);
+        self.make(number, to);
         Ok(())
     }
 
@@ -635,7 +634,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
         function: &'a Function<'a>,
         name: Option<Key>,
         at_once: bool,
-    ) -> Result<u16> {
+    ) -> Result<u32> {
         let own = function.name.map(|name| match name {
             known::STAR_DEFAULT => self.unit.key(known::DEFAULT),
             name => self.unit.key(name),
@@ -657,13 +656,22 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
         self.keep_template(template)
     }
 
+    /// Makes the function of a template in a register. The instruction has the
+    /// upper bits of the number apart.
+    pub(super) fn make(&mut self, number: u32, to: Reg) {
+        let env = self.env();
+        let upper = (number >> 16) as u8;
+        self.emit(Code::NewFunction, upper, to, number as u16, env);
+    }
+
     /// Adds a template to those of the function and returns its number.
-    pub(super) fn keep_template(&mut self, template: Gc<Template>) -> Result<u16> {
+    pub(super) fn keep_template(&mut self, template: Gc<Template>) -> Result<u32> {
+        let number = self.templates.len() as u32;
         self.templates.push(template);
-        match u16::try_from(self.templates.len() - 1) {
-            Ok(number) => Ok(number),
-            Err(_) => self.fail("Function is too large"),
+        if number >> 24 != 0 {
+            return self.fail("Function is too large");
         }
+        Ok(number)
     }
 
     /// Compiles the initializers of a class.
@@ -674,8 +682,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
                 Field::Block(function) => {
                     let callee = self.temps(2);
                     let number = self.add_template(function, None, true)?;
-                    let env = self.env();
-                    self.emit(Code::NewFunction, 0, callee, number, env);
+                    self.make(number, callee);
                     let home = self.temp();
                     self.emit(Code::LoadHome, 0, home, 0, 0);
                     self.emit(Code::SetHome, 0, callee, home, 0);
@@ -708,7 +715,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
                         (_, Naming::Register(key)) => {
                             self.emit(Code::DefineIndex, 0, 0, key, register);
                         }
-                        (_, Naming::Key(key)) => self.define(0, key, register)?,
+                        (_, Naming::Key(key)) => self.define(0, key, register),
                         (_, Naming::Nothing) => {}
                     }
                 }

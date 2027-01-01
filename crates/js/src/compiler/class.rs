@@ -41,7 +41,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
         let template = match class.constructor {
             Some(function) => {
                 let number = self.add_template(function, name, false)?;
-                let template = self.templates[usize::from(number)];
+                let template = self.templates[number as usize];
                 unsafe {
                     (*template.as_ptr()).start = class.start;
                     (*template.as_ptr()).end = class.end;
@@ -49,6 +49,9 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
                 number
             }
             None => self.default_constructor(class, name)?,
+        };
+        let Ok(template) = u16::try_from(template) else {
+            return self.fail("Function is too large");
         };
         self.at = at;
         let env = self.env();
@@ -108,14 +111,13 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
     /// Makes the function that runs initializers.
     fn initializer(&mut self, fields: &'a ast::Function<'a>, to: Reg, home: Reg) -> Result {
         let number = self.add_template(fields, None, true)?;
-        let env = self.env();
-        self.emit(Code::NewFunction, 0, to, number, env);
+        self.make(number, to);
         self.emit(Code::SetHome, 0, to, home, 0);
         Ok(())
     }
 
     /// Makes the constructor of a class that has none.
-    fn default_constructor(&mut self, class: &Class<'a>, name: Option<Key>) -> Result<u16> {
+    fn default_constructor(&mut self, class: &Class<'a>, name: Option<Key>) -> Result<u32> {
         let is_derived = class.heritage.is_some();
         let kind = if is_derived {
             FunctionKind::DerivedConstructor

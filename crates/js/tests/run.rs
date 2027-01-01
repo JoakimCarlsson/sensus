@@ -27,6 +27,21 @@ fn check(cases: &[(&str, &str)]) {
     }
 }
 
+/// Runs a function with more properties, functions and texts than short
+/// operands can count.
+#[test]
+fn large_functions() {
+    let mut source = String::from("(function () { const a = {}; let n = 0;");
+    for number in 0..70_000 {
+        source.push_str(&format!("a.p{number} = () => 't{number}';"));
+    }
+    source.push_str("a.p69999.q = {r: /x(y)/g, 5: 'z'}; n = a.p69999.q;");
+    source.push_str(
+        "return [a.p1(), a.p69999(), n.r.source, n.r.flags, n[5], [1, 2].length] + ''; })()",
+    );
+    check(&[(&source, "t1,t69999,x(y),g,z,2")]);
+}
+
 #[test]
 fn operators() {
     check(&[

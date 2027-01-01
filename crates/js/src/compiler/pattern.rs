@@ -114,7 +114,7 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
             let taker = self.taker(&element.pattern, declares)?;
             let value = self.temp();
             match known {
-                Some(key) => self.get(value, from, key)?,
+                Some(key) => self.get(value, from, key),
                 None => {
                     self.emit(Code::GetIndex, 0, value, from, register);
                 }

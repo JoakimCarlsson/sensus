@@ -136,12 +136,13 @@ operations! {
     CopyProps,
     /// Sets the prototype of `r[a]` to `r[b]` if that can be one
     SetProto,
-    /// `r[a]` = a new regular expression with pattern constant `b` and flags
-    /// constant `c`
+    /// `r[a]` = a new regular expression with pattern `r[b]` and flags
+    /// `r[b+1]`
     NewRegExp,
     /// `r[a]` = the object for tagged template `wide`
     TemplateObject,
-    /// `r[a]` = a new function of template `b` in the environment `r[c]`
+    /// `r[a]` = a new function of template `b`, whose number has `x` as its
+    /// upper bits, in the environment `r[c]`
     NewFunction,
     /// `r[a]`, `r[a+1]` = a new class of template `b` and its prototype; its
     /// environment is in `r[a]` and with `x` it extends `r[a+1]`

@@ -507,11 +507,16 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
     }
 
     /// Makes a cache for a key.
-    fn cache(&mut self, key: Key) -> Result<u16> {
-        let number = u16::try_from(self.caches.len())
-            .map_err(|_| Failure::Syntax("Function is too large".to_owned(), self.at))?;
+    fn cache(&mut self, key: Key) -> u32 {
         self.caches.push(Cache::new(key));
-        Ok(number)
+        self.caches.len() as u32 - 1
+    }
+
+    /// Makes a cache for a key if its number still fits into a short operand.
+    fn short_cache(&mut self, key: Key) -> Option<u16> {
+        let number = u16::try_from(self.caches.len()).ok()?;
+        self.caches.push(Cache::new(key));
+        Some(number)
     }
 
     /// Puts a value into a register.
@@ -819,8 +824,8 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
             }
             Place::Global => {
                 let key = self.unit.key(name);
-                let cache = self.cache(key)?;
-                self.emit_wide(Code::GetGlobal, is_typeof.into(), to, cache.into());
+                let cache = self.cache(key);
+                self.emit_wide(Code::GetGlobal, is_typeof.into(), to, cache as i32);
             }
         }
         Ok(())
@@ -907,8 +912,8 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
                     self.emit_wide(Code::InitGlobal, 0, from, number as i32);
                 } else {
                     let key = self.unit.key(name);
-                    let cache = self.cache(key)?;
-                    self.emit_wide(Code::SetGlobal, self.strict.into(), from, cache.into());
+                    let cache = self.cache(key);
+                    self.emit_wide(Code::SetGlobal, self.strict.into(), from, cache as i32);
                 }
             }
         }
