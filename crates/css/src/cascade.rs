@@ -3111,10 +3111,18 @@ impl Styles {
         let mut depth = depth;
         while let Some(shadow) = root.as_shadow() {
             let host = shadow.host;
-            root = root_of(host);
+            let outer = root_of(host);
+            let above = outer.as_shadow().map(|shadow| shadow.host);
+            let sources = [
+                (root, Some(host), depth),
+                (outer, above, depth.saturating_sub(1)),
+            ];
+            root = outer;
             depth = depth.saturating_sub(1);
-            if let Some(rules) = scopes.get(&root) {
-                let around = root.as_shadow().map(|shadow| shadow.host);
+            for (tree, around, depth) in sources {
+                let Some(rules) = scopes.get(&tree) else {
+                    continue;
+                };
                 let matcher = matcher.with_host(around);
                 for entry in &rules.parts {
                     let selector = entry.selector();

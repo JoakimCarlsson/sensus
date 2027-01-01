@@ -225,6 +225,40 @@ fn logical_shorthands_take_variables() {
 }
 
 #[test]
+fn a_shadow_tree_styles_its_own_parts() {
+    let heap = Heap::new();
+    heap.pause(|| {
+        let markup = "<!DOCTYPE html><x-a id=x><template shadowrootmode=open>\
+            <p part=p></p></template></x-a>";
+        let options = html::Options {
+            shadow_roots: true,
+            ..html::Options::default()
+        };
+        let document = html::parse(&heap, markup, options);
+        let host = query_all(document, &SelectorList::parse("#x").unwrap())[0];
+        let root = host.shadow().unwrap();
+        let part = query_all(root, &SelectorList::parse("p").unwrap())[0];
+        for (text, wanted) in [
+            (":host::part(p) { width: 7px }", "7px"),
+            (":host(#x)::part(p) { width: 7px }", "7px"),
+            (":host(#y)::part(p) { width: 7px }", "auto"),
+            (":host::part(q) { width: 7px }", "auto"),
+            ("::part(p) { width: 7px }", "auto"),
+        ] {
+            let source = Source {
+                text: text.to_owned(),
+                base: String::new(),
+                is_quirky: false,
+            };
+            let styles = Styles::default();
+            styles.set_sheets(root, &[Sheet::parse(source)]);
+            let style = styles.style(part, &Plain);
+            assert_eq!(style.get(Property::WIDTH).to_string(), wanted, "{text}");
+        }
+    });
+}
+
+#[test]
 fn rules_style_what_their_selectors_find() {
     let body = "<div class='a b'><p id=x class=a>1<p id=y class=a>2<p id=X class=A>3\
         <p class=a>4<a href=q class=a>5</a><a class=a>6</a></div>\
