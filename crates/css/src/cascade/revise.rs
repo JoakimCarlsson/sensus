@@ -844,6 +844,7 @@ impl Styles {
         &self,
         changes: &Changes,
         is_motion: bool,
+        self.starts.borrow_mut().clear();
         live: &dyn Environment,
         calm: &dyn Environment,
     ) {

@@ -1373,6 +1373,8 @@ pub struct Styles {
     calm: RefCell<FastMap<NodeRef, Rc<Style>>>,
     /// What elements and all around them have.
     marks: RefCell<FastMap<NodeRef, Marks>>,
+    /// Whether scopes start at elements, as far as that was asked.
+    starts: Starts,
     /// Declarations for cues without those that mean nothing there.
     cues: RefCell<Vec<Rc<LazyBlock>>>,
     /// The element whose rules were looked for last.
@@ -1932,6 +1934,7 @@ impl Default for Styles {
             is_starting: Cell::new(false),
             calm: RefCell::default(),
             marks: RefCell::default(),
+            starts: Starts::default(),
             is_inside: Cell::new(false),
             tested: Cell::new(None),
             calm_pseudos: RefCell::default(),
@@ -1959,6 +1962,7 @@ impl Styles {
         self.calm_pseudos.borrow_mut().clear();
         self.looked.set(None);
         self.marks.borrow_mut().clear();
+        self.starts.borrow_mut().clear();
         self.cues.borrow_mut().clear();
         self.ties.clear();
         self.spoiled.borrow_mut().clear();
@@ -2183,6 +2187,7 @@ impl Styles {
     pub fn drop_rules(&self, root: NodeRef) {
         if self.scopes.borrow_mut().remove(&root).is_some() {
             self.styled.set(None);
+            self.starts.borrow_mut().clear();
         }
     }
 
@@ -2215,6 +2220,7 @@ impl Styles {
         let is_shadow = root.as_shadow().is_some();
         let set = RuleSet::owned(sheets, roots, is_shadow, &self.device.get(), is_quirky);
         self.scopes.borrow_mut().insert(root, Rc::new(set));
+        self.starts.borrow_mut().clear();
         self.styled.set(None);
     }
 
@@ -2547,10 +2553,12 @@ impl Styles {
                     return;
                 }
             }
-            Some(scope) => match nearest_scope(scope, selector, node, &matcher.wide()) {
-                Some(distance) => nearness = u32::MAX - distance,
-                None => return,
-            },
+            Some(scope) => {
+                match nearest_scope(scope, selector, node, &matcher.wide(), &self.starts) {
+                    Some(distance) => nearness = u32::MAX - distance,
+                    None => return,
+                }
+            }
         }
         if !selector.pseudo_states.is_empty()
             && !selector.pseudo_states.iter().all(|state| {
@@ -3920,6 +3928,9 @@ fn lighter(weight: f64) -> Value {
     })
 }
 
+/// Whether scopes start at elements, by the address of the scope.
+type Starts = RefCell<FastMap<(*const Scope, NodeRef), bool>>;
+
 /// Returns how near the root of the scope of a selector is, if the element
 /// matches in one.
 fn nearest_scope(
@@ -3927,6 +3938,7 @@ fn nearest_scope(
     selector: &Selector,
     node: NodeRef,
     matcher: &Matcher,
+    starts: &Starts,
 ) -> Option<u32> {
     let climb = match scope.implicit {
         Some(implicit) => matcher.with_scope(implicit),
@@ -3936,7 +3948,7 @@ fn nearest_scope(
     let mut at = Some(node);
     while let Some(root) = at {
         let is_start = match &scope.start {
-            Some(start) => is_scope_root(scope, start, root, matcher, &climb),
+            Some(start) => is_scope_root(scope, start, root, matcher, &climb, starts),
             None => match scope.implicit {
                 Some(implicit) => root == implicit,
                 None => is_root_element(root),
@@ -3983,13 +3995,33 @@ fn starts_in(selector: &Selector, node: NodeRef, root: NodeRef) -> bool {
             .any(|(compound, _)| compound.0.iter().any(names_scope))
 }
 
-/// Reports whether a scope can start at an element. `climb` knows the way up.
+/// Reports whether a scope can start at an element. `climb` knows the way up, and
+/// `starts` what was found before.
 fn is_scope_root(
     scope: &Scope,
     start: &SelectorList,
     root: NodeRef,
     matcher: &Matcher,
     climb: &Matcher,
+    starts: &Starts,
+) -> bool {
+    let place = (std::ptr::from_ref(scope), root);
+    let known = starts.borrow().get(&place).copied();
+    known.unwrap_or_else(|| {
+        let found = finds_scope_root(scope, start, root, matcher, climb, starts);
+        starts.borrow_mut().insert(place, found);
+        found
+    })
+}
+
+/// Finds out whether a scope can start at an element.
+fn finds_scope_root(
+    scope: &Scope,
+    start: &SelectorList,
+    root: NodeRef,
+    matcher: &Matcher,
+    climb: &Matcher,
+    starts: &Starts,
 ) -> bool {
     let Some(around) = &scope.around else {
         return matcher.matches(start, root);
@@ -3997,7 +4029,7 @@ fn is_scope_root(
     let mut at = Some(root);
     while let Some(outer) = at {
         let is_outer = match (&around.start, around.implicit) {
-            (Some(start), _) => is_scope_root(around, start, outer, matcher, climb),
+            (Some(start), _) => is_scope_root(around, start, outer, matcher, climb, starts),
             (None, Some(implicit)) => outer == implicit,
             (None, None) => is_root_element(outer),
         };
