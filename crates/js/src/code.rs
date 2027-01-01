@@ -520,9 +520,16 @@ impl Script {
         let line = lines.partition_point(|start| *start <= offset).max(1) - 1;
         let start = lines[line] as usize;
         let text = &self.source[start..(offset as usize).clamp(start, self.source.len())];
-        let column = String::from_utf8_lossy(text).encode_utf16().count() as u32;
+        let column = units_in(text);
         (line as u32 + self.first_line, column + 1)
     }
+}
+
+/// Returns how many units of UTF-16 a text in UTF-8 has: one for each character,
+/// and another one for those of four bytes.
+fn units_in(text: &[u8]) -> u32 {
+    let units = |byte: &u8| u32::from(*byte & 0xc0 != 0x80) + u32::from(*byte >= 0xf0);
+    text.iter().map(units).sum()
 }
 
 /// A variable that functions inside of its scope can use.
