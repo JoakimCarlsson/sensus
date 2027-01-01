@@ -1,6 +1,6 @@
 //! Loading documents and running their scripts.
 
-use crate::csp::{Inline, Use};
+use crate::csp::{Inline, Use, nonce_of};
 use crate::document::{Moment, Ready, info};
 use crate::event;
 use crate::fetching::{Mode, Outcome, Request, Tainting};
@@ -233,7 +233,7 @@ fn mark_of(node: NodeRef) -> Mark {
     let read = |name| crate::form::attribute(node, name).unwrap_or_default();
     let policy = read(name::referrerpolicy).to_ascii_lowercase();
     Mark {
-        nonce: read(name::nonce),
+        nonce: nonce_of(node),
         policy: match crate::fetching::is_policy(&policy) {
             true => policy,
             false => String::new(),
@@ -692,7 +692,7 @@ impl Web {
             return;
         }
         if src.is_none() {
-            let nonce = crate::form::attribute(node, name::nonce).unwrap_or_default();
+            let nonce = nonce_of(node);
             let wanted = Use::Inline {
                 kind: Inline::Script,
                 nonce: &nonce,

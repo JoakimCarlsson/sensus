@@ -717,7 +717,7 @@ impl Web {
             return;
         }
         let text = crate::form::own_text(node);
-        let nonce = attribute(node, name::nonce).unwrap_or_default();
+        let nonce = crate::csp::nonce_of(node);
         let wanted = crate::csp::Use::Inline {
             kind: crate::csp::Inline::Style,
             nonce: &nonce,

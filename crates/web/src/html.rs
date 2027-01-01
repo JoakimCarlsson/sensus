@@ -876,9 +876,7 @@ pub const CLASSES: &[Class] = &[
                 "nonce",
                 |web, this, _| {
                     let node = web.node(this);
-                    let kept = crate::info::info(node).and_then(|info| info.nonce.borrow().clone());
-                    let nonce = kept.or_else(|| attribute(node, name::nonce));
-                    Ok(web.text(&nonce.unwrap_or_default()))
+                    Ok(web.text(&crate::csp::nonce_of(node)))
                 },
                 |web, this, args| {
                     *web.info(web.node(this)).nonce.borrow_mut() = Some(web.string(args[0]));

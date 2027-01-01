@@ -477,6 +477,11 @@ impl Web {
         {
             info.invoked.set(None);
         }
+        if local == dom::name::nonce
+            && let Some(info) = info(node)
+        {
+            info.nonce.take();
+        }
         let change = Change::Attribute {
             name: local,
             namespace,
