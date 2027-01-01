@@ -1253,10 +1253,8 @@ impl Web {
             for key in PSEUDOS {
                 let is_possible = match key {
                     PseudoKey::Marker => own.get(Property::DISPLAY).is(Word::LIST_ITEM),
-                    PseudoKey::Backdrop => {
-                        let own = self.info(node);
-                        own.is_modal.get() || own.is_popover_open.get()
-                    }
+                    PseudoKey::Backdrop => crate::info::info(node)
+                        .is_some_and(|own| own.is_modal.get() || own.is_popover_open.get()),
                     _ => true,
                 };
                 if !is_possible {

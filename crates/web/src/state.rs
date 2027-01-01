@@ -70,32 +70,33 @@ impl Environment for Live<'_> {
 
     fn state(&self, node: NodeRef, state: State) -> Option<bool> {
         let is_of_part = matches!(
-            state.name(),
-            "focus" | "focus-visible" | "active" | "past" | "future"
+            state,
+            State::Focus | State::FocusVisible | State::Active | State::Past | State::Future
         );
         if is_of_part && self.web.is_browsers_part(node) {
-            match state.name() {
-                "focus" => return Some(self.web.is_focused_part(node)),
-                "focus-visible" => {
+            match state {
+                State::Focus => return Some(self.web.is_focused_part(node)),
+                State::FocusVisible => {
                     let by_keys = !self.web.roots.hand.by_mouse.get();
                     return Some(by_keys && self.web.is_focused_part(node));
                 }
-                "active" => return Some(self.web.is_pressed_part(node)),
-                "past" | "future" => {
-                    return Some(crate::media::is_when(node, state.name()));
-                }
-                _ => {}
+                State::Active => return Some(self.web.is_pressed_part(node)),
+                _ => return Some(crate::media::is_when(node, state.name())),
             }
         }
-        match state.name() {
-            "defined" => Some(is_defined(node)),
-            "disabled" if crate::form::is_face(node) => Some(crate::form::is_face_disabled(node)),
-            "enabled" if crate::form::is_face(node) => Some(!crate::form::is_face_disabled(node)),
-            "checked" => {
+        match state {
+            State::Defined => Some(is_defined(node)),
+            State::Disabled if crate::form::is_face(node) => {
+                Some(crate::form::is_face_disabled(node))
+            }
+            State::Enabled if crate::form::is_face(node) => {
+                Some(!crate::form::is_face_disabled(node))
+            }
+            State::Checked => {
                 let is_box = node.is_html(name::input) || node.is_html(name::option);
                 (is_box && info(node).is_some()).then(|| crate::form::is_checked(node))
             }
-            "indeterminate" if node.is_html(name::input) => {
+            State::Indeterminate if node.is_html(name::input) => {
                 Some(match crate::form::control_type(node).as_str() {
                     "checkbox" => info(node).is_some_and(|info| info.indeterminate.get()),
                     "radio" => {
@@ -105,55 +106,60 @@ impl Environment for Live<'_> {
                     _ => false,
                 })
             }
-            "default" if node.is_html(name::button) || node.is_html(name::input) => {
+            State::Default if node.is_html(name::button) || node.is_html(name::input) => {
                 let kind = crate::form::control_type(node);
                 matches!(kind.as_str(), "submit" | "image").then(|| {
                     let form = crate::form::owner_of(node);
                     form.and_then(crate::form::default_button) == Some(node)
                 })
             }
-            "read-write" | "read-only" => {
+            State::ReadWrite | State::ReadOnly => {
                 let is_field = node.is_html(name::input) || node.is_html(name::textarea);
                 let is_on = crate::document::info(node.owner())?.is_editable.get();
-                (is_on && !is_field).then_some(state.name() == "read-write")
+                (is_on && !is_field).then_some(state == State::ReadWrite)
             }
-            "in-range" => Some(crate::control::is_in_range(node) == Some(true)),
-            "out-of-range" => Some(crate::control::is_in_range(node) == Some(false)),
-            "focus" => Some(
+            State::InRange => Some(crate::control::is_in_range(node) == Some(true)),
+            State::OutOfRange => Some(crate::control::is_in_range(node) == Some(false)),
+            State::Focus => Some(
                 self.focused(node)
                     .is_some_and(|focused| hosts(node, focused))
                     && !self.has_focus_inside(node),
             ),
-            "focus-visible" => {
+            State::FocusVisible => {
                 let is_seen = !self.web.roots.hand.by_mouse.get() || crate::editing::is_field(node);
                 Some(is_seen && self.focused(node) == Some(node))
             }
-            "hover" => Some(crate::input::is_hovered(self.web, node)),
-            "active" => Some(crate::input::is_pressed(self.web, node)),
-            "focus-within" => {
+            State::Hover => Some(crate::input::is_hovered(self.web, node)),
+            State::Active => Some(crate::input::is_pressed(self.web, node)),
+            State::FocusWithin => {
                 let focused = self.focused(node);
                 Some(
                     focused
                         .is_some_and(|focused| crate::node::contains_with_shadows(node, focused)),
                 )
             }
-            "valid" => Some(crate::control::is_valid(node) == Some(true)),
-            "invalid" => Some(crate::control::is_valid(node) == Some(false)),
-            "fullscreen" => {
+            State::Valid => Some(crate::control::is_valid(node) == Some(true)),
+            State::Invalid => Some(crate::control::is_valid(node) == Some(false)),
+            State::Fullscreen => {
                 let info = crate::document::info(node.owner())?;
                 Some(info.fullscreen.get() == Some(node))
             }
-            "modal" => Some(info(node).is_some_and(|info| info.is_modal.get())),
-            "popover-open" => Some(info(node).is_some_and(|info| info.is_popover_open.get())),
-            "active-view-transition" => Some(self.web.has_transition(node, None)),
-            "target-current" | "target-before" | "target-after" => {
+            State::Modal => Some(info(node).is_some_and(|info| info.is_modal.get())),
+            State::PopoverOpen => Some(info(node).is_some_and(|info| info.is_popover_open.get())),
+            State::ActiveViewTransition => Some(self.web.has_transition(node, None)),
+            State::TargetCurrent | State::TargetBefore | State::TargetAfter => {
                 Some(self.web.is_link_at(node, state))
             }
-            "target" => {
+            State::Target => {
                 let document = crate::document::info(node.owner())?;
                 Some(document.target.get() == Some(node))
             }
-            "playing" | "paused" | "seeking" | "buffering" | "stalled" | "muted"
+            State::Playing
+            | State::Paused
+            | State::Seeking
+            | State::Buffering
+            | State::Stalled
+            | State::Muted
                 if node.is_html(name::audio) || node.is_html(name::video) =>
             {
                 Some(self.web.media_is(node, state))
