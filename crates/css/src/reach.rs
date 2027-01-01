@@ -27,6 +27,8 @@ impl Reach {
     pub const WHOLE: Reach = Reach(16);
     /// Those inside of the host of its shadow tree, also in slots.
     pub const HOSTED: Reach = Reach(32);
+    /// All children of the node it is in, and those inside of them.
+    pub const AROUND: Reach = Reach(64);
 
     /// Returns the elements of both.
     #[must_use]
@@ -53,6 +55,9 @@ impl Reach {
         match combinator {
             Combinator::Descendant | Combinator::Child => Reach::INNER,
             Combinator::Next | Combinator::Later => {
+                if self.has(Reach::AROUND) {
+                    return Reach::AROUND;
+                }
                 let inner = self.has(Reach::INNER.and(Reach::LATER_INNER));
                 let own = self.has(Reach::OWN.and(Reach::LATER));
                 let inner = if inner {
@@ -254,8 +259,10 @@ impl Echoes {
                 }
             }
             Simple::Nth(nth) => {
-                if let Some(list) = &nth.of {
-                    self.add_everywhere(list);
+                let is_far = reach.has(Reach::WHOLE.and(Reach::HOSTED));
+                let reach = if is_far { Reach::WHOLE } else { Reach::AROUND };
+                for selector in nth.of.iter().flat_map(|list| &list.0) {
+                    self.add_from(selector, reach);
                 }
             }
             Simple::Has(list) => {

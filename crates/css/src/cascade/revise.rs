@@ -57,15 +57,18 @@ const COMMON: [&str; 12] = [
 ];
 
 /// Elements whose attributes say what they load or where they lead.
-const LOADING: [&str; 7] = ["a", "iframe", "img", "source", "script", "area", "embed"];
+const LOADING: [&str; 10] = [
+    "a", "audio", "area", "canvas", "embed", "iframe", "img", "script", "source", "video",
+];
 
 /// Attributes that matter only for the element with one of these names that has
 /// them.
-const LOADED: [&str; 21] = [
+const LOADED: [&str; 26] = [
     "allow",
     "allowfullscreen",
     "alt",
     "async",
+    "autoplay",
     "crossorigin",
     "decoding",
     "defer",
@@ -76,7 +79,11 @@ const LOADED: [&str; 21] = [
     "href",
     "hreflang",
     "loading",
+    "loop",
     "ping",
+    "playsinline",
+    "poster",
+    "preload",
     "referrerpolicy",
     "sizes",
     "src",
@@ -108,6 +115,9 @@ const PARTICULAR: [&str; 15] = [
     "textarea",
     "video",
 ];
+
+/// Those of them for which a text in them means nothing.
+const WORDLESS: [&str; 5] = ["audio", "fieldset", "map", "picture", "video"];
 
 /// Elements with a value.
 const CONTROLS: [&str; 7] = [
@@ -310,6 +320,12 @@ impl Plan<'_> {
             self.is_whole = true;
             return;
         }
+        if reach.has(Reach::AROUND) {
+            match outer(node).filter(|around| around.kind() == Kind::Element) {
+                Some(around) => self.mark(around, Reach::INNER),
+                None => self.mark(node, Reach::OWN.and(Reach::INNER)),
+            }
+        }
         if reach.has(Reach::HOSTED) {
             let hosts = std::iter::successors(host_of(node), |host| host_of(*host));
             hosts.for_each(|host| self.mark(host, Reach::INNER));
@@ -473,7 +489,8 @@ impl Plan<'_> {
         let mut is_whole = ties.is_turned(parent)
             || ties.has_slotted.get()
             || parent.kind() == Kind::Document
-            || PARTICULAR.contains(&html_name(parent));
+            || PARTICULAR.contains(&html_name(parent))
+                && (child.kind() == Kind::Element || !WORDLESS.contains(&html_name(parent)));
         let asks_all = self.any(|echoes| echoes.seeks_all || echoes.seeks_states);
         let asks_validity = self.any(|echoes| echoes.asks_validity);
         let mut is_sought = asks_all || is_element && self.any(|echoes| echoes.seeks_beside);
@@ -827,6 +844,7 @@ impl Styles {
         self.hints.borrow_mut().clear();
         self.marks.borrow_mut().clear();
         self.cues.borrow_mut().clear();
+        self.starts.borrow_mut().clear();
         let cache = self.cache.borrow();
         let mut calm = self.calm.borrow_mut();
         calm.retain(|node, _| cache.contains_key(node));
@@ -844,7 +862,6 @@ impl Styles {
         &self,
         changes: &Changes,
         is_motion: bool,
-        self.starts.borrow_mut().clear();
         live: &dyn Environment,
         calm: &dyn Environment,
     ) {

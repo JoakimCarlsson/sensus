@@ -258,6 +258,41 @@ fn a_shadow_tree_styles_its_own_parts() {
     });
 }
 
+/// Changes an attribute that decides which child is the first of some kind, and
+/// looks at which styles were worked out again.
+#[test]
+fn a_place_among_some_children_matters_around_an_element() {
+    let heap = Heap::new();
+    heap.pause(|| {
+        let markup = "<!DOCTYPE html><div><p id=x></p><p id=y><b></b></p></div><p id=z></p>";
+        let document = html::parse(&heap, markup, html::Options::default());
+        let find = |text: &str| query_all(document, &SelectorList::parse(text).unwrap())[0];
+        let (first, second, inner, other) = (find("#x"), find("#y"), find("b"), find("#z"));
+        let source = Source {
+            text: ":nth-child(1 of p:not([title])) { width: 7px }\
+                :nth-child(1 of p:not([title])) b { width: 8px }"
+                .to_owned(),
+            base: String::new(),
+            is_quirky: false,
+        };
+        let styles = Styles::default();
+        styles.set_sheets(document, &[Sheet::parse(source)]);
+        let changes = || document.as_document().unwrap().changes.borrow_mut().take();
+        let width = |node| styles.style(node, &Plain).get(Property::WIDTH).to_string();
+        let _ = changes();
+        assert_eq!([first, second, inner].map(width), ["7px", "auto", "auto"]);
+        let before = styles.style(other, &Plain);
+        first
+            .as_element()
+            .unwrap()
+            .set_attribute(Atom::new("title"), "");
+        styles.revise(&changes(), &Plain, &Plain);
+        assert_eq!([first, second, inner].map(width), ["auto", "7px", "8px"]);
+        let now = styles.style(other, &Plain);
+        assert!(std::rc::Rc::ptr_eq(&before, &now));
+    });
+}
+
 /// Changes a text that decides a direction, and looks at which styles were worked
 /// out again.
 #[test]
