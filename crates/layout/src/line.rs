@@ -57,6 +57,11 @@ struct Span {
     parts: usize,
     /// How many it gets in all.
     all: usize,
+    /// Whether something of the line is in it.
+    is_used: bool,
+    /// The level around it, if its direction is apart from that of the text
+    /// around it and it starts in the line.
+    apart: Option<u8>,
 }
 
 /// Elements that are put on a line together: those on its base line, or one
@@ -139,6 +144,8 @@ struct Placing<'p> {
     stretch: f32,
     /// Which parts of the line keep the width of their spaces.
     unstretched: Vec<bool>,
+    /// The first and the last part that is more than spaces.
+    shown: Option<(usize, usize)>,
     /// Where its base line is, down from its top.
     baseline: Len,
     /// Its height.
@@ -448,6 +455,8 @@ impl Engine<'_> {
             counts: !self.tree.is_quirky || frame.inline() + margin.inline() != Len::ZERO,
             parts: 0,
             all: 0,
+            is_used: false,
+            apart: None,
         });
         placing.spans.len() - 1
     }
@@ -487,11 +496,14 @@ impl Engine<'_> {
                 counts: !self.tree.is_quirky || self.tree[id].is(flag::MARKER) || line.is_bare,
                 parts: 0,
                 all: 0,
+                is_used: false,
+                apart: None,
             }],
             groups: vec![Group::new(Word::BASELINE)],
             leaves: Vec::with_capacity(line.items.len()),
             stretch: 0.0,
             unstretched: Vec::new(),
+            shown: None,
             baseline: Len::ZERO,
             height: Len::ZERO,
             axes,
@@ -508,18 +520,33 @@ impl Engine<'_> {
         let free = bounds.1 - bounds.0 - line.width;
         let shift = self.align(id, &mut placing, is_reversed, free);
         let start = if is_reversed { shift } else { shift + indent };
-        let nodes = placing.nodes();
+        placing.shown = placing.shown_ends();
+        let is_flat = placing.spans.len() == 1 && !placing.has_levels();
         let mut at = start;
-        let mut seen = Vec::with_capacity(nodes.len());
-        let mut places = vec![Len::ZERO; line.items.len()];
+        let mut seen = Vec::with_capacity(placing.leaves.len());
+        let has_outs = line
+            .items
+            .iter()
+            .any(|part| matches!(paragraph.items[part.item].kind, ItemKind::Out));
+        let mut places = if has_outs {
+            vec![Len::ZERO; line.items.len()]
+        } else {
+            Vec::new()
+        };
         let ellipsis = line.ellipsis.as_ref();
         let baseline = placing.baseline;
         if let Some(own) = ellipsis.filter(|_| is_reversed) {
             seen.extend(self.place_ellipsis(own, axes, at, baseline));
             at += own.width;
         }
-        for node in nodes {
-            self.place(node, &mut placing, &mut at, &mut seen, &mut places);
+        if is_flat {
+            for leaf in 0..placing.leaves.len() {
+                self.place_leaf(leaf, &mut placing, &mut at, &mut seen, &mut places);
+            }
+        } else {
+            for node in placing.nodes() {
+                self.place(node, &mut placing, &mut at, &mut seen, &mut places);
+            }
         }
         if let Some(own) = ellipsis.filter(|_| !is_reversed) {
             seen.extend(self.place_ellipsis(own, axes, at, baseline));
@@ -536,7 +563,8 @@ impl Engine<'_> {
         }
         let mut before = start;
         let mut has_content = false;
-        for (part, place) in line.items.iter().zip(&places) {
+        let parts = if has_outs { &line.items[..] } else { &[] };
+        for (part, place) in parts.iter().zip(&places) {
             let item = &paragraph.items[part.item];
             if !matches!(item.kind, ItemKind::Out) {
                 if matches!(item.kind, ItemKind::Text(_) | ItemKind::Atom) {
@@ -591,23 +619,21 @@ impl Engine<'_> {
         for id in line.open.iter() {
             open = self.open_span(*id, open, false, placing, base);
         }
-        let mut is_used = vec![false; placing.spans.len()];
-        let mut outer = Vec::new();
         for (at, part) in line.items.iter().enumerate() {
             let item = &paragraph.items[part.item];
             match &item.kind {
                 ItemKind::Open => {
                     let text = &paragraph.text[item.start as usize..item.end as usize];
-                    let is_apart = text.starts_with(['\u{2066}', '\u{2067}', '\u{2068}']);
-                    outer.push(is_apart.then_some(item.level));
+                    let is_apart =
+                        !text.is_empty() && text.starts_with(['\u{2066}', '\u{2067}', '\u{2068}']);
                     if is_apart {
                         placing.gaps.push((placing.leaves.len(), item.level));
                     }
                     open = self.open_span(item.id, open, true, placing, base);
-                    is_used.push(false);
+                    placing.spans[open].apart = is_apart.then_some(item.level);
                 }
                 ItemKind::Close => {
-                    if !is_used[open] {
+                    if !placing.spans[open].is_used {
                         let own = &placing.spans[open];
                         placing.leaves.push(Leaf {
                             span: open,
@@ -617,16 +643,16 @@ impl Engine<'_> {
                             group: own.group,
                         });
                     }
-                    if let Some(level) = outer.pop().flatten() {
+                    if let Some(level) = placing.spans[open].apart {
                         placing.gaps.push((placing.leaves.len(), level));
                     }
                     placing.spans[open].has_end = true;
                     open = placing.spans[open].parent;
-                    is_used[open] = true;
+                    placing.spans[open].is_used = true;
                 }
                 ItemKind::Text(run) => {
-                    is_used[open] = true;
                     let span = &mut placing.spans[open];
+                    span.is_used = true;
                     span.counts |= part.width != Len::ZERO;
                     if let Some((up, down)) = other_fonts(run)
                         && self.style(span.id).word(Property::LINE_HEIGHT) == Word::NORMAL
@@ -646,8 +672,8 @@ impl Engine<'_> {
                     placing.leaves.push(leaf);
                 }
                 ItemKind::Tab | ItemKind::Newline => {
-                    is_used[open] = true;
                     let span = &mut placing.spans[open];
+                    span.is_used = true;
                     span.counts = true;
                     let leaf = Leaf {
                         span: open,
@@ -659,7 +685,7 @@ impl Engine<'_> {
                     placing.leaves.push(leaf);
                 }
                 ItemKind::Atom => {
-                    is_used[open] = true;
+                    placing.spans[open].is_used = true;
                     let fragment = part.fragment.as_ref().expect("it was laid out");
                     let (over, under) = over_under(axes, &part.margins);
                     let whole = over + fragment.logical(axes).block + under;
@@ -680,7 +706,7 @@ impl Engine<'_> {
             }
         }
         while open != 0 {
-            if !is_used[open] {
+            if !placing.spans[open].is_used {
                 let own = &placing.spans[open];
                 placing.leaves.push(Leaf {
                     span: open,
@@ -691,7 +717,7 @@ impl Engine<'_> {
                 });
             }
             open = placing.spans[open].parent;
-            is_used[open] = true;
+            placing.spans[open].is_used = true;
         }
     }
 
@@ -912,7 +938,9 @@ impl Engine<'_> {
         let item = &placing.paragraph.items[part.item];
         let axes = placing.axes;
         let line = leaf.shift + placing.groups[leaf.group].shift + placing.baseline;
-        places[number] = *at;
+        if let Some(place) = places.get_mut(number) {
+            *place = *at;
+        }
         if let Some(fragment) = &part.fragment {
             let whole = self.atom_baseline(item.id, part, axes);
             let (over, _) = over_under(axes, &part.margins);
@@ -948,10 +976,10 @@ impl Engine<'_> {
             baseline: if axes.is_rising { ascent } else { descent },
             has_hyphen: part.has_hyphen,
         };
-        let fragment = Fragment::new(item.id, Shape::Text(text), size, axes);
         let place = Logical::new(*at + lead, line - ascent);
         *at += lead + width;
-        seen.push((place, Rc::new(fragment)));
+        let fragment = Rc::new(Fragment::new(item.id, Shape::Text(text), size, axes));
+        seen.push((place, fragment));
     }
 
     /// Returns how wide the spaces are that a text of a line starts and ends
@@ -965,26 +993,16 @@ impl Engine<'_> {
         if item.level % 2 == 1 {
             return (0.0, 0.0);
         }
-        let is_shown = |other: &LineItem| {
-            let item = &placing.paragraph.items[other.item];
-            match item.kind {
-                ItemKind::Text(_) => {
-                    let text = &placing.paragraph.text[other.start as usize..other.end as usize];
-                    !text.chars().all(char::is_whitespace)
-                }
-                ItemKind::Atom => true,
-                _ => false,
-            }
-        };
+        let (first, last) = placing.shown.unwrap_or((number, number));
         let text = &placing.paragraph.text[part.start as usize..part.end as usize];
         let (from, to) = (part.start - item.start, part.end - item.start);
-        let lead = text.len() - text.trim_start().len();
-        let lead = if placing.line.items[..number].iter().any(is_shown) {
+        let lead = if first < number {
             0.0
         } else {
+            let lead = text.len() - text.trim_start().len();
             run.width(from, from + lead as u32)
         };
-        let trail = if placing.line.items[number + 1..].iter().any(is_shown) {
+        let trail = if last > number {
             0.0
         } else {
             run.width(from + text.trim_end().len() as u32, to)
@@ -1061,6 +1079,22 @@ impl Placing<'_> {
         shown.matches([' ', '\u{a0}']).count()
     }
 
+    /// Returns the numbers of the first and the last part of the line that is
+    /// more than spaces.
+    fn shown_ends(&self) -> Option<(usize, usize)> {
+        let is_shown = |part: &LineItem| match self.paragraph.items[part.item].kind {
+            ItemKind::Text(_) => {
+                let text = &self.paragraph.text[part.start as usize..part.end as usize];
+                !text.chars().all(char::is_whitespace)
+            }
+            ItemKind::Atom => true,
+            _ => false,
+        };
+        let first = self.line.items.iter().position(is_shown)?;
+        let last = self.line.items.iter().rposition(is_shown)?;
+        Some((first, last))
+    }
+
     /// Returns the numbers of the leaves from left to right.
     fn visual_order(&self) -> Vec<usize> {
         if self.gaps.is_empty() {
@@ -1080,11 +1114,15 @@ impl Placing<'_> {
         order.filter_map(|at| all[at].0).collect()
     }
 
+    /// Reports whether something in the line runs in another direction.
+    fn has_levels(&self) -> bool {
+        self.paragraph.has_bidi && self.leaves.iter().any(|leaf| leaf.level > 0)
+    }
+
     /// Brings what is in the line into the order it is seen, from left to
     /// right, in the elements it is in.
     fn nodes(&mut self) -> Vec<Node> {
-        let has_levels = self.paragraph.has_bidi && self.leaves.iter().any(|leaf| leaf.level > 0);
-        let order = if has_levels {
+        let order = if self.has_levels() {
             self.visual_order()
         } else {
             (0..self.leaves.len()).collect()
@@ -1092,8 +1130,14 @@ impl Placing<'_> {
         let mut open: Vec<(usize, Vec<Node>)> = vec![(0, Vec::new())];
         let mut chain = Vec::new();
         for leaf in order {
-            chain.clear();
             let mut at = self.leaves[leaf].span;
+            if let Some((span, nodes)) = open.last_mut()
+                && *span == at
+            {
+                nodes.push(Node::Leaf(leaf));
+                continue;
+            }
+            chain.clear();
             while at != 0 {
                 chain.push(at);
                 at = self.spans[at].parent;

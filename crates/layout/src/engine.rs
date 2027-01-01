@@ -521,7 +521,9 @@ impl<'a> Engine<'a> {
             next = css::language_parent(at);
         }
         let found = found.unwrap_or_else(|| css::pragma_language(node).into());
-        known.extend(open.into_iter().map(|at| (at, found.clone())));
+        for at in open {
+            known.insert(at, found.clone());
+        }
         found
     }
 
