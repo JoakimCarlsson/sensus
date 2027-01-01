@@ -19,7 +19,9 @@ use crate::selector::{
 };
 use crate::sheet::{Rule, RuleKind, Sheet};
 use crate::stage::{Part, PartTest, Parts};
-use crate::style::{Basis, Custom, FontSizes, Style, compute, compute_font_size, magnified};
+use crate::style::{
+    Basis, Custom, FontSizes, Style, compute, compute_font_size, is_fixed_size, magnified,
+};
 use crate::substitute::{Values, substitute};
 use crate::value::{Raw, Value};
 use crate::word::Word;
@@ -3642,6 +3644,9 @@ impl Styles {
         }
         if let Some(value) = picked.take(Property::ACCENT_COLOR) {
             let made = settle(Property::ACCENT_COLOR, value, &mut resolver);
+            if let Some(is_fixed) = made.as_ref().and_then(is_fixed_size) {
+                style.has_fixed_size = is_fixed;
+            }
             let made = match made {
                 None => unset(Property::ACCENT_COLOR),
                 Some(Value::Word(word)) if word.is_global() => global(Property::ACCENT_COLOR, word),
@@ -3656,6 +3661,7 @@ impl Styles {
             style.set(Property::ACCENT_COLOR, made);
         }
         let accent = style.get(Property::ACCENT_COLOR).clone();
+                _ if style.has_fixed_size => 1.0,
         let outer_accent = crate::color::set_accent(accent_of(&accent, parent.color()));
         if needs_custom {
             let names: Vec<Atom> = resolver.declared.keys().copied().collect();
@@ -4374,3 +4380,4 @@ fn adjust(style: &mut Style, parent: &Style, is_root: bool, node: NodeRef, key: 
 pub fn last_combinator(selector: &Selector) -> Option<Combinator> {
     (selector.parts.len() > 1).then(|| selector.parts[0].1)
 }
+            _ if is_root => Word::START,

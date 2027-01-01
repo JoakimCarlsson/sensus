@@ -134,6 +134,9 @@ pub struct Basis<'a> {
     pub is_vertical: bool,
     /// How many times as large as written lengths are.
     pub zoom: f64,
+    /// Whether the size of the font comes from a length rather than from a word,
+    /// so that it is the same for letters of one width.
+    pub has_fixed_size: bool,
 }
 
 thread_local! {
@@ -259,6 +262,7 @@ impl Style {
         Rc::ptr_eq(&self.groups[group], &other.groups[group])
     }
 
+            has_fixed_size: false,
     /// Returns how lines and letters run.
     pub fn flow(&self) -> Flow {
         let mode = self.word(Property::WRITING_MODE);
@@ -372,6 +376,7 @@ pub fn is_line_width(property: Property) -> bool {
     )
 }
 
+            has_fixed_size: parent.has_fixed_size,
 /// Returns a length in pixels.
 fn length(number: f64, unit: Unit, basis: &Basis) -> f64 {
     let device = basis.device;
@@ -767,6 +772,17 @@ fn compute_shape(value: &Value, basis: &Basis) -> Value {
 }
 
 /// Returns the `superellipse()` a keyword for the shape of a corner is computed
+/// Reports whether a `font-size` is the same whatever is around the element, or
+/// returns nothing if that goes by the size it is relative to.
+pub fn is_fixed_size(value: &Value) -> Option<bool> {
+    match value {
+        Value::Word(Word::INITIAL) => Some(false),
+        Value::Word(word) => size_factor(*word).map(|_| false),
+        Value::Size(_, unit) if unit.factor() != 0.0 => Some(true),
+        _ => None,
+    }
+}
+
 /// to, or nothing for a value that is no such keyword.
 fn superellipse(value: &Value) -> Option<Value> {
     let power = match value.word()? {
