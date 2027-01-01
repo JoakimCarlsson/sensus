@@ -136,7 +136,8 @@ pub trait Page {
     fn children(&self, node: NodeRef) -> Vec<NodeRef>;
 
     /// Returns what is in an element instead of its children.
-    fn content(&self, node: NodeRef) -> Content;
+    /// `style` is the one the element has.
+    fn content(&self, node: NodeRef, style: &Rc<Style>) -> Content;
 
     /// Returns the picture at an address as a style wants it.
     fn picture(&self, address: &str, style: &Rc<Style>) -> Option<Picture>;
@@ -835,6 +836,46 @@ fn is_blank(text: &str) -> bool {
         .all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c))
 }
 
+/// The properties whose change, if `will-change` names it, makes a box hold what
+/// is fixed.
+const HOLDING: [&str; 10] = [
+    "transform",
+    "-webkit-transform",
+    "translate",
+    "rotate",
+    "scale",
+    "perspective",
+    "-webkit-perspective",
+    "transform-style",
+    "offset-path",
+    "contain",
+];
+
+/// The properties whose change, if `will-change` names it, makes a box be
+/// painted as a whole.
+const STACKING: [&str; 20] = [
+    "opacity",
+    "transform",
+    "-webkit-transform",
+    "translate",
+    "rotate",
+    "scale",
+    "perspective",
+    "-webkit-perspective",
+    "transform-style",
+    "offset-path",
+    "view-transition-name",
+    "filter",
+    "backdrop-filter",
+    "position",
+    "clip-path",
+    "mask",
+    "mask-image",
+    "mix-blend-mode",
+    "isolation",
+    "contain",
+];
+
 /// Which pseudo-elements that have to do with scrolling rules are for.
 #[derive(Clone, Copy, Debug)]
 struct Wants {
@@ -852,6 +893,8 @@ struct Builder<'p> {
     page: &'p dyn Page,
     /// What was built.
     tree: Tree,
+    /// The values without any declaration.
+    initial: Rc<Style>,
     /// The counters.
     counters: Counters,
     /// How many quotes are open.
@@ -914,6 +957,7 @@ pub fn build(page: &dyn Page, root: Option<NodeRef>) -> Tree {
             is_quirky: page.is_quirky(),
             ..Tree::default()
         },
+        initial: Style::initial(),
         counters: Counters::default(),
         quotes: 0,
         styles: page.counter_styles(),
@@ -1102,7 +1146,7 @@ impl Builder<'_> {
         if self.skipped > 0 && front.is_some() {
             return;
         }
-        let content = self.page.content(node);
+        let content = self.page.content(node, &style);
         if matches!(content, Content::Nothing) {
             return;
         }
@@ -1524,10 +1568,11 @@ impl Builder<'_> {
 
     /// Changes the counters for an element.
     fn count(&mut self, node: NodeRef, style: &Rc<Style>, is_item: bool) {
+        let initial = &self.initial;
         let is_touched = is_item
-            || !style.shares_group(&Style::initial(), Property::COUNTER_RESET)
-            || !style.shares_group(&Style::initial(), Property::COUNTER_INCREMENT)
-            || !style.shares_group(&Style::initial(), Property::COUNTER_SET);
+            || !style.shares_group(initial, Property::COUNTER_RESET)
+            || !style.shares_group(initial, Property::COUNTER_INCREMENT)
+            || !style.shares_group(initial, Property::COUNTER_SET);
         if !is_touched {
             return;
         }
@@ -1535,14 +1580,36 @@ impl Builder<'_> {
         let own_value = item_value(node);
         if node.is_html(name::ol) {
             let element = node.as_element().expect("it is an element");
-            let is_reversed = element.has_attribute(Atom::new("reversed"));
-            own_start = match (number_of(node, "start"), is_reversed) {
+            let is_reversed = element.has_attribute(name::reversed);
+            own_start = match (number_of(node, name::start), is_reversed) {
                 (Some(start), false) => Some((start.saturating_sub(1), false)),
                 (Some(start), true) => Some((start.saturating_add(1), true)),
                 (None, _) => None,
             };
         }
-        let counts: Vec<(Atom, i64)> = pairs(style.get(Property::COUNTER_RESET), 0)
+        let counts = match style.get(Property::COUNTER_RESET) {
+            Value::Word(Word::NONE) => Vec::new(),
+            resets => self.reversed_starts(node, style, resets, own_start, is_item),
+        };
+        self.counters
+            .apply(style, is_item, own_start, own_value, |name| {
+                let known = counts.iter().find(|(known, _)| *known == name);
+                known.map_or(0, |(_, count)| *count)
+            });
+    }
+
+    /// Returns the first numbers of the counters in `resets` that count down
+    /// and were given none. `own_start` is what attributes say about the one of
+    /// lists.
+    fn reversed_starts(
+        &self,
+        node: NodeRef,
+        style: &Rc<Style>,
+        resets: &Value,
+        own_start: Option<(i64, bool)>,
+        is_item: bool,
+    ) -> Vec<(Atom, i64)> {
+        pairs(resets, 0)
             .into_iter()
             .filter(|reset| {
                 let is_list = reset.0.as_str() == "list-item";
@@ -1550,12 +1617,7 @@ impl Builder<'_> {
                 reset.2 && reset.1.is_none() && !is_given
             })
             .map(|reset| (reset.0, self.reversed_start(node, style, reset.0, is_item)))
-            .collect();
-        self.counters
-            .apply(style, is_item, own_start, own_value, |name| {
-                let known = counts.iter().find(|(known, _)| *known == name);
-                known.map_or(0, |(_, count)| *count)
-            });
+            .collect()
     }
 
     /// Reports whether what follows a list inside a list belongs to the list
@@ -1782,13 +1844,15 @@ impl Builder<'_> {
                 flags |= flag::MOVED;
             }
         }
-        let wanted = style.get(Property::WILL_CHANGE).items();
+        let wanted = style.get(Property::WILL_CHANGE);
+        let has_wishes = !wanted.is(Word::AUTO);
         let will = |word: &str| {
-            wanted.iter().any(|item| match item {
-                Value::Name(name) => name.as_str() == word,
-                Value::Word(own) => own.name() == word,
-                _ => false,
-            })
+            has_wishes
+                && wanted.items().iter().any(|item| match item {
+                    Value::Name(name) => name.as_str() == word,
+                    Value::Word(own) => own.name() == word,
+                    _ => false,
+                })
         };
         let has_filter = has(&style, Property::FILTER, Word::NONE)
             || has(&style, Property::BACKDROP_FILTER, Word::NONE);
@@ -1800,35 +1864,24 @@ impl Builder<'_> {
             flags |= flag::HOLDS_OUT;
         }
         if !is_line_part {
-            let is_contained =
-                self.tree[id].is_contained(Word::LAYOUT) || self.tree[id].is_contained(Word::PAINT);
+            let may_contain = !style.get(Property::CONTAIN).is(Word::NONE)
+                || !style.get(Property::CONTENT_VISIBILITY).is(Word::VISIBLE);
+            let holds_apart = |wanted: Word| may_contain && own.is_contained(wanted);
+            let is_contained = holds_apart(Word::LAYOUT) || holds_apart(Word::PAINT);
             if is_transformed(&style)
                 || is_contained
                 || has(&style, Property::TRANSFORM_STYLE, Word::FLAT)
-                || [
-                    "transform",
-                    "-webkit-transform",
-                    "translate",
-                    "rotate",
-                    "scale",
-                    "perspective",
-                    "-webkit-perspective",
-                    "transform-style",
-                    "offset-path",
-                    "contain",
-                ]
-                .into_iter()
-                .any(will)
+                || has_wishes && HOLDING.into_iter().any(will)
             {
                 flags |= flag::HOLDS_FIXED;
             }
             if is_contained {
                 flags |= flag::CONTEXT;
             }
-            if self.tree[id].is_contained(Word::SIZE) {
+            if holds_apart(Word::SIZE) {
                 flags |= flag::SIZED_INLINE | flag::SIZED_BLOCK;
             }
-            if self.tree[id].is_contained(Word::INLINE_SIZE) {
+            if holds_apart(Word::INLINE_SIZE) {
                 flags |= flag::SIZED_INLINE;
             }
             let is_open =
@@ -1849,7 +1902,7 @@ impl Builder<'_> {
                     flags |= flag::HIDES;
                 }
             }
-            if self.tree[id].is_contained(Word::PAINT) {
+            if holds_apart(Word::PAINT) {
                 flags |= flag::HIDES;
             }
             let has_columns = has(&style, Property::COLUMN_COUNT, Word::AUTO)
@@ -1897,32 +1950,10 @@ impl Builder<'_> {
                 flags |= flag::CONTEXT;
             }
         }
-        let stacks = [
-            "opacity",
-            "transform",
-            "-webkit-transform",
-            "translate",
-            "rotate",
-            "scale",
-            "perspective",
-            "-webkit-perspective",
-            "transform-style",
-            "offset-path",
-            "view-transition-name",
-            "filter",
-            "backdrop-filter",
-            "position",
-            "clip-path",
-            "mask",
-            "mask-image",
-            "mix-blend-mode",
-            "isolation",
-            "contain",
-        ];
         let is_named = has(&style, Property::VIEW_TRANSITION_NAME, Word::NONE);
         let takes_index = is_positioned || own.flags & flag::ITEM != 0;
         if is_named
-            || stacks.into_iter().any(will)
+            || has_wishes && STACKING.into_iter().any(will)
             || takes_index && will("z-index")
             || node.is_some_and(|node| self.page.is_stacking(node, &style))
         {
@@ -2201,7 +2232,7 @@ impl Builder<'_> {
         } else if has_image {
             self.add_picture(id, &marker_style, &image);
         } else {
-            let number = self.counters.number(Atom::new("list-item"));
+            let number = self.counters.item();
             let text = self.styles.marker(&kind, number);
             self.add_text(id, &text);
         }
@@ -3078,9 +3109,9 @@ impl Builder<'_> {
 }
 
 /// Returns the number an attribute of an element starts with, if it does.
-fn number_of(node: NodeRef, local: &str) -> Option<i64> {
+fn number_of(node: NodeRef, local: Atom) -> Option<i64> {
     let element = node.as_element()?;
-    let value = element.attribute(Atom::new(local))?;
+    let value = element.attribute(local)?;
     let text = value.trim_start();
     let end = text
         .char_indices()
@@ -3091,7 +3122,8 @@ fn number_of(node: NodeRef, local: &str) -> Option<i64> {
 
 /// Returns the number a list item sets its counter to with an attribute.
 fn item_value(node: NodeRef) -> Option<i64> {
-    number_of(node, "value").filter(|_| node.is_html(name::li))
+    let number = || number_of(node, name::value);
+    node.is_html(name::li).then(number).flatten()
 }
 
 /// Returns the quotes of a language: the outer and the inner pair.

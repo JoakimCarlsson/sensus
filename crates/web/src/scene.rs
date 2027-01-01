@@ -348,7 +348,7 @@ impl Page for Scene<'_> {
         });
     }
 
-    fn content(&self, node: NodeRef) -> Content {
+    fn content(&self, node: NodeRef, style: &Rc<Style>) -> Content {
         let Some(element) = node.as_element() else {
             return Content::Children;
         };
@@ -362,7 +362,6 @@ impl Page for Scene<'_> {
         if element.namespace != Namespace::Html {
             return Content::Children;
         }
-        let style = self.style(node);
         if let Value::Url(address) = style.get(Property::CONTENT)
             && let Some(loaded) = self.web.style_picture(self.document, &address.full, None)
         {
@@ -376,12 +375,12 @@ impl Page for Scene<'_> {
         let content = match element.local.as_str() {
             "br" => Content::Break,
             "wbr" => Content::WordBreak,
-            "img" => image_content(node, &style),
+            "img" => image_content(node, style),
             "canvas" => Content::Replaced(canvas_size(node)),
             "video" => Content::Replaced(self.web.video_natural(node).unwrap_or(framed)),
             "audio" => Content::Replaced(Natural::sized(SOUND_SIZE.0, SOUND_SIZE.1)),
-            "object" | "embed" if styled_picture(node, &style).is_some() => {
-                image_content(node, &style)
+            "object" | "embed" if styled_picture(node, style).is_some() => {
+                image_content(node, style)
             }
             "embed" if !has(node, name::src) && !has(node, name::type_) => Content::Nothing,
             "iframe" | "embed" | "frame" => Content::Replaced(framed),
@@ -393,7 +392,7 @@ impl Page for Scene<'_> {
                 "button" => Content::Control(Rc::new(Control::Button)),
                 _ => Content::Children,
             },
-            "input" => input_content(node, &style),
+            "input" => input_content(node, style),
             "button" => Content::Control(Rc::new(Control::Button)),
             "select" => Content::Control(Rc::new(select_content(node))),
             "textarea" => {
@@ -445,7 +444,7 @@ impl Page for Scene<'_> {
                     | Control::Radio(_)
                     | Control::Range(_)
             )
-        ) && self.style(node).word(Property::APPEARANCE) == Word::NONE;
+        ) && style.word(Property::APPEARANCE) == Word::NONE;
         if is_plain {
             return Content::Children;
         }

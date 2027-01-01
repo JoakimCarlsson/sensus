@@ -627,7 +627,6 @@ struct Counter {
 }
 
 /// The counters while a page is walked through.
-#[derive(Default)]
 pub struct Counters {
     /// Those that can be seen, the innermost last.
     open: Vec<Counter>,
@@ -636,6 +635,19 @@ pub struct Counters {
     /// How many of the open counters were there when the walk went into an
     /// element that contains its style. Those are read but not changed.
     floor: usize,
+    /// The name of the counter of lists.
+    list_item: Atom,
+}
+
+impl Default for Counters {
+    fn default() -> Self {
+        Counters {
+            open: Vec::new(),
+            depth: 0,
+            floor: 0,
+            list_item: Atom::new("list-item"),
+        }
+    }
 }
 
 /// What the elements in the scope of a counter that counts down do to it,
@@ -792,7 +804,7 @@ impl Counters {
         count: impl Fn(Atom) -> i64,
     ) {
         use css::Property;
-        let list_item = Atom::new("list-item");
+        let list_item = self.list_item;
         let reset = style.get(Property::COUNTER_RESET);
         if !reset.is(Word::NONE) {
             for (name, number, is_reversed, usual) in pairs(reset, 0) {
@@ -840,6 +852,11 @@ impl Counters {
     pub fn number(&mut self, name: Atom) -> i64 {
         let found = self.open.iter().rev().find(|counter| counter.name == name);
         found.map_or(0, |counter| counter.number)
+    }
+
+    /// Returns the number of the innermost counter of lists.
+    pub fn item(&mut self) -> i64 {
+        self.number(self.list_item)
     }
 
     /// Returns the numbers of all counters with a name, the outermost first.
