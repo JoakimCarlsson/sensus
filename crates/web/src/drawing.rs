@@ -1164,7 +1164,7 @@ fn read_spacing(text: &str, basis: &Basis) -> Option<(String, f32)> {
         return None;
     }
     let made = css::style::compute(Property::LETTER_SPACING, &value, basis);
-    Some((value.to_string(), made.resolve(0.0)? as f32))
+    Some((value.to_string(), made.resolve(0.0).unwrap_or(0.0) as f32))
 }
 
 /// Changes the space between letters or words.
@@ -1230,7 +1230,7 @@ fn lay_out(web: &Web, own: &Context, text: &str) -> Line {
     let spacing = Spacing {
         letter: lettering.letter.1,
         word: lettering.word.1,
-        trims: false,
+        trims: Default::default(),
     };
     let is_space = |c: char| matches!(c, '\t' | '\n' | '\x0b' | '\x0c' | '\r');
     let text: String = text

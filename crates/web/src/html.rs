@@ -336,6 +336,39 @@ fn first_position(host: NodeRef) -> NodeRef {
     }
 }
 
+/// Returns the letter right before a text on its line, if no space or box is
+/// between them.
+fn letter_before(web: &Web, node: NodeRef) -> Option<char> {
+    let is_inline = |node: NodeRef| {
+        let display = web.style_of(node).word(Property::DISPLAY);
+        matches!(display, Word::INLINE | Word::CONTENTS)
+    };
+    let mut at = node;
+    loop {
+        let Some(mut before) = at.previous() else {
+            at = at.parent().filter(|parent| parent.as_element().is_some())?;
+            if !is_inline(at) {
+                return None;
+            }
+            continue;
+        };
+        while before.as_element().is_some() && is_inline(before) {
+            let Some(last) = before.last() else { break };
+            before = last;
+        }
+        at = before;
+        if let Some(text) = at.as_text() {
+            match text.to_string().chars().next_back() {
+                Some(c) => return (!c.is_whitespace()).then_some(c),
+                None => continue,
+            }
+        }
+        if at.is_html(name::br) || at.as_element().is_some() && !is_inline(at) {
+            return None;
+        }
+    }
+}
+
 /// Collects the text of a node as it is shown. `around` is the style of what it
 /// is in.
 fn collect_text(
@@ -360,7 +393,11 @@ fn collect_text(
             true => String::new(),
             false => language_of(node),
         };
-        let text = layout::inline::transformed(around, &language, text);
+        let before = match around.word(Property::TEXT_TRANSFORM) {
+            Word::CAPITALIZE => letter_before(web, node),
+            _ => None,
+        };
+        let text = layout::inline::transformed(around, &language, text, before);
         out.push(match around.word(Property::WHITE_SPACE_COLLAPSE) {
             Word::COLLAPSE => Piece::Loose(text),
             Word::PRESERVE_BREAKS => Piece::Lines(text),

@@ -19,8 +19,12 @@ pub struct TextPart {
     pub start: u32,
     /// The byte after the last one.
     pub end: u32,
-    /// How much wider each space between words is made.
+    /// How much space is added in each gap.
     pub stretch: f32,
+    /// Where the gaps are that get wider.
+    pub gaps: crate::justify::Gaps,
+    /// The byte from which on there are none.
+    pub gaps_end: u32,
     /// How much of its start and of its end is spaces at an end of the line,
     /// which decorations may leave out.
     pub spacers: (f32, f32),
@@ -42,8 +46,9 @@ impl TextPart {
         if self.stretch == 0.0 {
             return width;
         }
-        let text = &self.paragraph.text[self.start as usize..at as usize];
-        let count = text.chars().filter(|c| matches!(c, ' ' | '\u{a0}')).count();
+        let end = at.min(self.gaps_end);
+        let text = &self.paragraph.text;
+        let count = crate::justify::count(self.gaps, text, item, run, self.start, end);
         width + self.stretch * count as f32
     }
 }

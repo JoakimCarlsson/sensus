@@ -6,6 +6,7 @@ use crate::engine::{Engine, LetterSizes, length};
 use crate::fragment::{Child, Edge, Fragment, Out, Shape, TextPart};
 use crate::geometry::{Axes, Edges, Len, Logical};
 use crate::inline::{ItemKind, Line, LineItem, Paragraph, is_central, other_fonts};
+use crate::justify::{self, Gaps};
 use crate::tree::{BoxId, Kind, flag};
 use css::value::Value;
 use css::{Property, Word};
@@ -59,6 +60,8 @@ struct Span {
     all: usize,
     /// Whether something of the line is in it.
     is_used: bool,
+    /// Whether something that makes the line higher is in it, or it starts there.
+    holds: bool,
     /// The level around it, if its direction is apart from that of the text
     /// around it and it starts in the line.
     apart: Option<u8>,
@@ -129,6 +132,17 @@ enum Node {
     Span(usize, Vec<Node>),
 }
 
+/// Where a part of a line gets wider.
+#[derive(Clone, Copy, Default)]
+struct PartGaps {
+    /// After which letters.
+    gaps: Gaps,
+    /// The byte from which on it does not.
+    end: u32,
+    /// How many gaps it has.
+    count: usize,
+}
+
 /// How a line is filled from left to right.
 struct Placing<'p> {
     /// The text.
@@ -146,8 +160,8 @@ struct Placing<'p> {
     gaps: Vec<(usize, u8)>,
     /// How much wider spaces are made.
     stretch: f32,
-    /// Which parts of the line keep the width of their spaces.
-    unstretched: Vec<bool>,
+    /// Where the parts of the line get wider, if it is justified.
+    wider: Vec<PartGaps>,
     /// The first and the last part that is more than spaces.
     shown: Option<(usize, usize)>,
     /// Where its base line is, down from its top.
@@ -462,6 +476,7 @@ impl Engine<'_> {
             parts: 0,
             all: 0,
             is_used: false,
+            holds: has_start,
             apart: None,
             is_reversed: self.axes(id).is_reversed,
         });
@@ -504,13 +519,14 @@ impl Engine<'_> {
                 parts: 0,
                 all: 0,
                 is_used: false,
+                holds: true,
                 apart: None,
                 is_reversed: axes.is_reversed,
             }],
             groups: vec![Group::new(Word::BASELINE)],
             leaves: Vec::with_capacity(line.items.len()),
             stretch: 0.0,
-            unstretched: Vec::new(),
+            wider: Vec::new(),
             shown: None,
             baseline: Len::ZERO,
             height: Len::ZERO,
@@ -676,14 +692,23 @@ impl Engine<'_> {
                     if let Some(level) = placing.spans[open].apart {
                         placing.gaps.push((placing.leaves.len(), level));
                     }
-                    placing.spans[open].has_end = true;
-                    open = placing.spans[open].parent;
+                    let span = &mut placing.spans[open];
+                    span.has_end = true;
+                    let edges = [&span.margin, &span.border, &span.padding];
+                    span.holds |= edges
+                        .iter()
+                        .any(|own| own.left != Len::ZERO || own.right != Len::ZERO);
+                    span.counts &= span.holds;
+                    let holds = span.holds;
+                    open = span.parent;
                     placing.spans[open].is_used = true;
+                    placing.spans[open].holds |= holds;
                 }
                 ItemKind::Text(run) => {
                     let span = &mut placing.spans[open];
                     span.is_used = true;
                     span.counts |= part.width != Len::ZERO;
+                    span.holds |= part.end > part.start;
                     let (from, to) = (part.start - item.start, part.end - item.start);
                     if let Some((up, down)) = other_fonts(run, from, to)
                         && self.style(span.id).word(Property::LINE_HEIGHT) == Word::NORMAL
@@ -717,6 +742,7 @@ impl Engine<'_> {
                     let span = &mut placing.spans[open];
                     span.is_used = true;
                     span.counts = true;
+                    span.holds = true;
                     let leaf = Leaf {
                         span: open,
                         part: Some(at),
@@ -727,6 +753,7 @@ impl Engine<'_> {
                     placing.leaves.push(leaf);
                 }
                 ItemKind::Atom => {
+                    placing.spans[open].holds = true;
                     placing.spans[open].is_used = true;
                     let fragment = part.fragment.as_ref().expect("it was laid out");
                     let (over, under) = over_under(axes, &part.margins);
@@ -799,23 +826,84 @@ impl Engine<'_> {
         };
     }
 
-    /// Says for each part of a line whether its spaces keep their width: those
-    /// before the last tab and those of text with `text-justify: none`.
-    fn unstretched(&self, placing: &Placing) -> Vec<bool> {
-        let items = &placing.line.items;
-        let kind_of = |part: &LineItem| &placing.paragraph.items[part.item].kind;
-        let after_tab = items
+    /// Finds where the parts of a line can get wider: not before its last tab, nor
+    /// at its end, nor in text with `text-justify: none`.
+    fn find_gaps(&self, placing: &Placing) -> Vec<PartGaps> {
+        let paragraph = placing.paragraph;
+        let parts = &placing.line.items;
+        let kind_of = |part: &LineItem| &paragraph.items[part.item].kind;
+        let text_of = |part: &LineItem| {
+            paragraph.text[part.start as usize..part.end as usize].trim_end_matches(' ')
+        };
+        let after_tab = parts
             .iter()
             .rposition(|part| matches!(kind_of(part), ItemKind::Tab))
             .unwrap_or(0);
-        items
-            .iter()
-            .enumerate()
-            .map(|(number, part)| {
-                let id = placing.paragraph.items[part.item].id;
-                number < after_tab || self.style(id).word(Property::TEXT_JUSTIFY) == Word::NONE
-            })
-            .collect()
+        let last = parts.iter().rposition(|part| match kind_of(part) {
+            ItemKind::Text(_) => !text_of(part).is_empty(),
+            ItemKind::Atom | ItemKind::Tab => true,
+            _ => false,
+        });
+        let last = last.unwrap_or(0);
+        let find = |(number, part): (usize, &LineItem)| {
+            let item = &paragraph.items[part.item];
+            let is_atom = matches!(item.kind, ItemKind::Atom);
+            let id = if is_atom {
+                self.tree[item.id].parent
+            } else {
+                item.id
+            };
+            let in_range = (after_tab..=last).contains(&number);
+            let gaps = Gaps::of(self.style(id), paragraph.is_ascii).filter(|_| in_range)?;
+            if is_atom {
+                let next = parts[number + 1..].iter().find(|part| {
+                    !matches!(
+                        kind_of(part),
+                        ItemKind::Open | ItemKind::Close | ItemKind::Out | ItemKind::Float
+                    )
+                });
+                let is_before_text = next.is_some_and(|next| {
+                    matches!(kind_of(next), ItemKind::Text(_)) && next.end > next.start
+                });
+                let count = gaps == Gaps::Letters && number < last && is_before_text;
+                return Some(PartGaps {
+                    count: count.into(),
+                    ..PartGaps::default()
+                });
+            }
+            let ItemKind::Text(run) = &item.kind else {
+                return None;
+            };
+            let mut end = part.end;
+            if number == last {
+                let mut start = 0;
+                let shown = text_of(part);
+                if gaps == Gaps::Words {
+                    start = shown.len();
+                } else {
+                    unicode::segment::graphemes(shown, |at| start = at);
+                }
+                end = part.start + start as u32;
+            }
+            let count = justify::count(gaps, &paragraph.text, item, run, part.start, end);
+            Some(PartGaps { gaps, end, count })
+        };
+        let each = parts.iter().enumerate();
+        each.map(|own| find(own).unwrap_or_default()).collect()
+    }
+
+    /// Returns how last lines are aligned in a block that leaves that to its
+    /// parent.
+    fn last_of_parent(&self, id: BoxId) -> Word {
+        let around = self.style(self.tree[id].parent);
+        let align = match around.word(Property::TEXT_ALIGN_LAST) {
+            Word::AUTO | Word::MATCH_PARENT => around.word(Property::TEXT_ALIGN),
+            own => own,
+        };
+        match align {
+            Word::JUSTIFY => css::cascade::side_of(around, Word::START),
+            own => css::cascade::side_of(around, own),
+        }
     }
 
     /// Returns how far right a line starts, and makes its spaces wider if both
@@ -823,7 +911,10 @@ impl Engine<'_> {
     fn align(&self, id: BoxId, placing: &mut Placing, is_reversed: bool, free: Len) -> Len {
         let style = self.style(id);
         let align = style.word(Property::TEXT_ALIGN);
-        let last = style.word(Property::TEXT_ALIGN_LAST);
+        let last = match style.word(Property::TEXT_ALIGN_LAST) {
+            Word::MATCH_PARENT => self.last_of_parent(id),
+            last => last,
+        };
         let align = match (placing.line.is_last, last) {
             (true, Word::AUTO) if align == Word::JUSTIFY => Word::START,
             (true, other) if other != Word::AUTO => other,
@@ -869,8 +960,8 @@ impl Engine<'_> {
             Word::JUSTIFY
                 if free > Len::ZERO && style.word(Property::TEXT_JUSTIFY) != Word::NONE =>
             {
-                placing.unstretched = self.unstretched(placing);
-                let count = placing.spaces();
+                placing.wider = self.find_gaps(placing);
+                let count: usize = placing.wider.iter().map(|own| own.count).sum();
                 if count > 0 {
                     placing.stretch = free.to_f32() / count as f32;
                     Len::ZERO
@@ -883,7 +974,11 @@ impl Engine<'_> {
             _ if is_reversed => free,
             _ => Len::ZERO,
         };
-        if is_reversed { left - hanging } else { left }
+        if is_reversed {
+            left - hanging - placing.line.hung
+        } else {
+            left
+        }
     }
 
     /// Puts a part of a line at its place and moves on to the right.
@@ -979,7 +1074,9 @@ impl Engine<'_> {
             let whole = self.atom_baseline(item.id, part, axes);
             let (over, _) = over_under(axes, &part.margins);
             let place = Logical::new(*at + part.margins.left, line - whole + over);
-            *at += part.width;
+            let own = placing.wider.get(number).copied().unwrap_or_default();
+            let more = Len::px(f64::from(placing.stretch) * own.count as f64);
+            *at += part.width + more;
             seen.push((place, fragment.clone()));
             return;
         }
@@ -994,13 +1091,10 @@ impl Engine<'_> {
             _ => Len::ZERO,
         };
         let mut width = part.width - lead;
-        let is_fixed = placing.unstretched.get(number) == Some(&true);
-        let stretch = if is_fixed { 0.0 } else { placing.stretch };
-        if stretch != 0.0 && matches!(item.kind, ItemKind::Text(_)) {
-            let text = &placing.paragraph.text[part.start as usize..part.end as usize];
-            let count = text.matches([' ', '\u{a0}']).count();
-            let count = count.min(placing.stretched(number, count));
-            width += Len::px(f64::from(stretch) * count as f64);
+        let own = placing.wider.get(number).copied().unwrap_or_default();
+        let stretch = if own.count == 0 { 0.0 } else { placing.stretch };
+        if stretch != 0.0 {
+            width += Len::px(f64::from(stretch) * own.count as f64);
         }
 
         let size = axes.physical(Logical::new(width, ascent + descent));
@@ -1010,6 +1104,8 @@ impl Engine<'_> {
             start: part.start,
             end: part.end,
             stretch,
+            gaps: own.gaps,
+            gaps_end: own.end,
             spacers: self.spacers(placing, number),
             baseline: if axes.is_rising { ascent } else { descent },
             has_hyphen: part.has_hyphen,
@@ -1077,46 +1173,6 @@ impl Engine<'_> {
 }
 
 impl Placing<'_> {
-    /// Returns how many spaces can be made wider.
-    fn spaces(&self) -> usize {
-        let parts = self.line.items.iter().enumerate();
-        let own = parts.filter_map(|(number, part)| {
-            let item = &self.paragraph.items[part.item];
-            matches!(item.kind, ItemKind::Text(_)).then(|| {
-                let text = &self.paragraph.text[part.start as usize..part.end as usize];
-                let count = text.matches([' ', '\u{a0}']).count();
-                count.min(self.stretched(number, count))
-            })
-        });
-        own.sum()
-    }
-
-    /// Returns how many of the spaces of a text are made wider: not those at
-    /// the end of the line.
-    fn stretched(&self, number: usize, count: usize) -> usize {
-        if self.unstretched.get(number) == Some(&true) {
-            return 0;
-        }
-        let is_shown = |part: &LineItem| {
-            let item = &self.paragraph.items[part.item];
-            match item.kind {
-                ItemKind::Text(_) => {
-                    let text = &self.paragraph.text[part.start as usize..part.end as usize];
-                    !text.trim_end_matches(' ').is_empty()
-                }
-                ItemKind::Atom | ItemKind::Tab => true,
-                _ => false,
-            }
-        };
-        if self.line.items[number + 1..].iter().any(is_shown) {
-            return count;
-        }
-        let part = &self.line.items[number];
-        let text = &self.paragraph.text[part.start as usize..part.end as usize];
-        let shown = text.trim_end_matches(' ');
-        shown.matches([' ', '\u{a0}']).count()
-    }
-
     /// Returns the numbers of the first and the last part of the line that is
     /// more than spaces.
     fn shown_ends(&self) -> Option<(usize, usize)> {

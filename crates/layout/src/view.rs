@@ -1237,6 +1237,9 @@ impl View {
         let fragment = &self.spot(number).fragment;
         let own = &self.tree[fragment.id];
         match (&fragment.shape, &own.first_line) {
+            (Shape::Text(part), _) if let Some(style) = part.paragraph.style_of(fragment.id) => {
+                style
+            }
             (Shape::Text(part), Some(style)) if part.paragraph.is_first => style,
             _ => &own.style,
         }

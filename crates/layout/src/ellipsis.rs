@@ -141,6 +141,8 @@ impl Engine<'_> {
                 start: item.start,
                 end: item.end,
                 stretch: 0.0,
+                gaps: Default::default(),
+                gaps_end: 0,
                 baseline: if axes.is_rising { ascent } else { descent },
                 has_hyphen: false,
             };

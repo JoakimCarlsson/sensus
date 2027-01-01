@@ -21,6 +21,18 @@ pub enum Direction {
     DownUpright,
 }
 
+/// Which fullwidth punctuation takes half its width.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Trims {
+    /// None.
+    #[default]
+    None,
+    /// That beside other punctuation.
+    Pairs,
+    /// All of it.
+    All,
+}
+
 /// Space that is added or taken away.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Spacing {
@@ -28,8 +40,8 @@ pub struct Spacing {
     pub letter: f32,
     /// After each space between words.
     pub word: f32,
-    /// Whether fullwidth punctuation beside other punctuation is trimmed.
-    pub trims: bool,
+    /// Which fullwidth punctuation is trimmed.
+    pub trims: Trims,
 }
 
 /// Glyphs of one font.
@@ -136,7 +148,7 @@ fn is_attached(c: char) -> bool {
 }
 
 /// Reports whether spaces between words are after a character.
-fn is_word_space(c: char) -> bool {
+pub fn is_word_space(c: char) -> bool {
     matches!(
         c,
         ' ' | '\u{a0}' | '\u{1361}' | '\u{10100}' | '\u{10101}' | '\u{1039f}' | '\u{1091f}'
@@ -381,8 +393,9 @@ impl FontSet {
         }
         let mut shaped = Shaped::default();
         let parts = self.parts(text, language, direction);
-        let trims =
-            spacing.trims && direction != Direction::Left && crate::punctuation::may_trim(text);
+        let trims = spacing.trims != Trims::None
+            && direction != Direction::Left
+            && crate::punctuation::may_trim(text);
         let script = parts
             .iter()
             .map(|part| part.script)
@@ -398,7 +411,11 @@ impl FontSet {
                 feature.value != 0 && matches!(&feature.tag, b"pwid" | b"palt" | b"vpal")
             });
             if !is_sized {
-                crate::punctuation::trim_pairs(&mut shaped, text, language, script);
+                let trim = match spacing.trims {
+                    Trims::All => crate::punctuation::trim_all,
+                    _ => crate::punctuation::trim_pairs,
+                };
+                trim(&mut shaped, text, language, script);
             }
         }
         if direction == Direction::Left {

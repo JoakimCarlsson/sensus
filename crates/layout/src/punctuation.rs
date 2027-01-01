@@ -1,7 +1,7 @@
 //! `text-spacing-trim`: fullwidth punctuation beside other punctuation takes
 //! half its width, as the `halt` and `vhal` features of the font have it.
 
-use crate::shaping::Shaped;
+use crate::shaping::{Piece, Shaped};
 use font::{Feature, Glyph, Request};
 use unicode::{Category, Script, category};
 
@@ -65,14 +65,33 @@ struct Mark {
     is_full: bool,
 }
 
+/// Returns the piece and the place in it of the glyph for the character at a
+/// byte. Glyphs are mostly in the order of the text, so that it is looked for
+/// by halves before all of them are gone through.
+pub(crate) fn place_of(shaped: &Shaped, at: usize) -> Option<(usize, usize)> {
+    let at = at as u32;
+    let starts_before = |piece: &Piece| piece.glyphs.first().is_none_or(|own| own.cluster <= at);
+    let piece = shaped.pieces.partition_point(starts_before);
+    let guess = piece.checked_sub(1).and_then(|piece| {
+        let glyphs = &shaped.pieces[piece].glyphs;
+        let number = glyphs.partition_point(|own| own.cluster < at);
+        let is_found = glyphs.get(number).is_some_and(|own| own.cluster == at);
+        is_found.then_some((piece, number))
+    });
+    guess.or_else(|| {
+        let mut pieces = shaped.pieces.iter().enumerate();
+        pieces.find_map(|(piece, own)| {
+            let number = own.glyphs.iter().position(|own| own.cluster == at)?;
+            Some((piece, number))
+        })
+    })
+}
+
 /// Returns the mark a character at a byte is, if its font can make it half as
 /// wide.
 fn mark_at(shaped: &Shaped, c: char, at: usize, language: &str, script: Script) -> Option<Mark> {
     let class = class_of(c)?;
-    let (piece, number) = shaped.pieces.iter().enumerate().find_map(|(piece, own)| {
-        let number = own.glyphs.iter().position(|g| g.cluster == at as u32)?;
-        Some((piece, number))
-    })?;
+    let (piece, number) = place_of(shaped, at)?;
     let own = &shaped.pieces[piece];
     let is_sized =
         own.used.features.iter().any(|feature| {
@@ -136,6 +155,16 @@ fn halve(shaped: &mut Shaped, mark: Mark) {
     shaped.width += mark.half.advance;
 }
 
+/// Trims all punctuation of a shaped text.
+pub(crate) fn trim_all(shaped: &mut Shaped, text: &str, language: &str, script: Script) {
+    for (at, c) in text.char_indices() {
+        let mark = mark_at(shaped, c, at, language, script).filter(|mark| mark.is_full);
+        if let Some(mark) = mark.filter(|_| c != '\u{3000}') {
+            halve(shaped, mark);
+        }
+    }
+}
+
 /// Trims the punctuation of a shaped text that stands beside other
 /// punctuation: a closing mark before a closing or middle one, and an opening
 /// mark after any of the three. A narrow bracket counts as a neighbour too: one
@@ -153,12 +182,16 @@ pub(crate) fn trim_pairs(shaped: &mut Shaped, text: &str, language: &str, script
                 _ => {}
             },
             (Some(first), None) if first.class == Class::Close => {
-                if is(c, Category::ClosePunctuation) {
+                let is_narrow_quote = class_of(c) == Some(Class::Close);
+                if is(c, Category::ClosePunctuation) || is_narrow_quote {
                     halve(shaped, first);
                 }
             }
             (None, Some(second)) if second.class == Class::Open => {
-                if last.is_some_and(|last| is(last, Category::OpenPunctuation)) {
+                let is_open = |last: char| {
+                    is(last, Category::OpenPunctuation) || class_of(last) == Some(Class::Open)
+                };
+                if last.is_some_and(is_open) {
                     halve(shaped, second);
                 }
             }
