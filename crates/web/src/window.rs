@@ -548,6 +548,27 @@ fn date_of(web: &Web, time: f64) -> Value {
     }
 }
 
+/// Returns the milliseconds from the start of the current window to a time of
+/// `PerformanceTiming`, or nothing if what it names has not happened.
+pub fn named_time(web: &Web, name: &str) -> Option<f64> {
+    let time = match name {
+        "navigationStart" => return Some(0.0),
+        "unloadEventStart" => web.unloaded().0,
+        "unloadEventEnd" => web.unloaded().1,
+        "domLoading" => web.moment(Moment::Loading),
+        "domInteractive" => web.moment(Moment::Interactive),
+        "domContentLoadedEventStart" => web.moment(Moment::ReadStart),
+        "domContentLoadedEventEnd" => web.moment(Moment::ReadEnd),
+        "domComplete" => web.moment(Moment::Complete),
+        "loadEventStart" => web.moment(Moment::LoadStart),
+        "loadEventEnd" => web.moment(Moment::LoadEnd),
+        _ => web.arrived_at(name),
+    };
+    let start = web.scope().origin_time.get();
+    let has_happened = time != 0.0 || name == "fetchStart";
+    has_happened.then(|| (start + time).floor() - start.floor())
+}
+
 /// Starts a timer.
 fn set_timer(web: &Web, args: &[Value], repeats: bool) -> Result {
     let delay = args[1].as_number().unwrap_or(0.0).max(0.0);
@@ -1091,7 +1112,8 @@ pub const CLASSES: &[Class] = &[
                 Ok(date_of(web, web.arrived_at("redirectEnd")))
             }),
             call("fetchStart", |web, _, _| {
-                Ok(date_of(web, web.arrived_at("fetchStart")))
+                let start = web.scope().origin_time.get();
+                Ok((start + web.arrived_at("fetchStart")).floor().into())
             }),
             call("domainLookupStart", |web, _, _| {
                 Ok(date_of(web, web.arrived_at("domainLookupStart")))

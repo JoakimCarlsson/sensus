@@ -382,8 +382,8 @@ fn time_of(web: &Web, value: Value) -> Result<f64> {
     }
     drop(entries);
     if web.scope().window.is_some() && RESERVED.contains(&format!(" {name} ")) {
-        if name == "navigationStart" {
-            return Ok(0.0);
+        if let Some(time) = crate::window::named_time(web, &name) {
+            return Ok(time);
         }
         let message = format!("'{name}' is empty: either the event has not happened yet.");
         return Err(web.fail_dom("InvalidAccessError", &message));
