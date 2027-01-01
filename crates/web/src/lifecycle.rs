@@ -36,6 +36,7 @@ impl Web {
         if !is_connected(node) {
             return;
         }
+        self.follow_tree(node);
         crate::select::follow_connected(self, node);
         if crate::script::is_script(node) {
             self.prepare_script(node);
@@ -145,6 +146,7 @@ impl Web {
 
     /// Follows an element that left a document.
     pub fn element_disconnected(&self, node: NodeRef, parent: NodeRef) {
+        self.follow_tree(node);
         self.leave_motion(node);
         crate::front::hide_removed(self, node);
         self.release_frames(node.owner(), node);
@@ -283,7 +285,7 @@ impl Web {
                 if let Some(owned) = crate::sheets::owned(node) {
                     *owned.sheet.media.borrow_mut() =
                         css::media::MediaList::parse(new.unwrap_or(""));
-                    self.sheets_changed(node.owner());
+                    self.tree_sheets_changed(crate::node::root(node));
                 } else {
                     self.update_sheet(node);
                 }

@@ -180,7 +180,7 @@ pub type LetterSizes = (Len, Len, Len, Len);
 
 /// What was found out about a box.
 #[derive(Default)]
-struct Known {
+pub struct Known {
     /// Its lines.
     paragraph: Option<Rc<Paragraph>>,
     /// Its cells.
@@ -225,7 +225,10 @@ pub struct Engine<'a> {
     /// styles of their own.
     pub is_first: Cell<bool>,
     /// What is known about boxes.
-    known: RefCell<Vec<Known>>,
+    pub(crate) known: RefCell<Vec<Known>>,
+    /// Whether something was asked that can have another answer although no box
+    /// changed.
+    pub(crate) is_fleeting: Cell<bool>,
     /// The rows and columns lent to grids, by box.
     pub lent: RefCell<HashMap<u32, Logical<Option<Lent>>>>,
     /// The parts of grids that boxes further in are placed in, by box.
@@ -498,6 +501,7 @@ impl<'a> Engine<'a> {
             device: page.device(),
             is_first: Cell::new(false),
             known: RefCell::new(known),
+            is_fleeting: Cell::new(false),
             lent: RefCell::default(),
             areas: RefCell::default(),
             chosen: RefCell::default(),
@@ -1216,6 +1220,8 @@ impl<'a> Engine<'a> {
             true => Property::CONTAIN_INTRINSIC_WIDTH,
             false => Property::CONTAIN_INTRINSIC_HEIGHT,
         };
+        let asks_page = self.tree[id].is(flag::HELD | flag::SKIPS);
+        self.is_fleeting.set(self.is_fleeting.get() || asks_page);
         let value = self.style(id).get(property);
         let own = &self.tree[id];
         if own.is(flag::HELD)

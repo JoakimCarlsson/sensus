@@ -1,7 +1,7 @@
 //! Nodes and the links between them.
 
 use crate::walk::{Ancestors, Children, Descendants};
-use crate::{Atom, name};
+use crate::{Atom, Change, Changes, Named, name};
 use gc::{AnyGc, Gc, Heap, Marker, Trace};
 use std::cell::{Cell, Ref, RefCell};
 
@@ -84,6 +84,9 @@ impl Namespace {
 
 /// A pointer to a node of any kind.
 pub type NodeRef = Gc<Node>;
+
+/// The bit in the flags of a node that says that somebody keeps its style.
+pub const STYLED: u32 = 1;
 
 /// The part every node starts with.
 #[repr(C)]
@@ -307,6 +310,8 @@ pub struct Document {
     /// How many of these changes were only to what elements show, such as a
     /// picture that arrived, which no style depends on.
     pub shown: Cell<u64>,
+    /// What changed since its styles were worked out.
+    pub changes: RefCell<Changes>,
     /// The document that owns the contents of this one's templates.
     templates: Cell<Option<NodeRef>>,
     /// What the host knows about the document.
@@ -320,6 +325,7 @@ unsafe impl Trace for Document {
         self.node.trace(marker);
         self.templates.trace(marker);
         self.info.trace(marker);
+        self.changes.borrow().trace(marker);
     }
 }
 
@@ -347,6 +353,7 @@ impl Node {
             quirks: Cell::new(Quirks::No),
             version: Cell::new(0),
             shown: Cell::new(0),
+            changes: RefCell::default(),
             templates: Cell::new(None),
             info: Cell::new(None),
             language: RefCell::default(),
@@ -711,7 +718,7 @@ impl Tree for NodeRef {
         child.previous.set(previous);
         child.next.set(before);
         child.parent.set(Some(self));
-        self.touch();
+        self.note_child(child, before.is_none());
     }
 
     fn detach(self) {
@@ -728,7 +735,7 @@ impl Tree for NodeRef {
             Some(next) => next.previous.set(previous),
             None => parent.last.set(previous),
         }
-        parent.touch();
+        parent.note_child(self, next.is_none());
     }
 
     fn move_children(self, target: NodeRef) {
@@ -827,22 +834,73 @@ fn copy_one(node: NodeRef, heap: &Heap, document: NodeRef) -> NodeRef {
 }
 
 impl Node {
-    /// Records that the document changed.
+    /// Records that the document changed in a way that can matter for all of
+    /// it.
     pub fn touch(&self) {
         if let Some(document) = self.document.get()
             && let Some(document) = document.as_document()
         {
             document.version.set(document.version.get() + 1);
+            document.changes.borrow_mut().spread();
         }
+    }
+
+    /// Reports whether the node is in its document or in a shadow tree of it.
+    fn is_in_document(&self) -> bool {
+        let (mut kind, mut up) = (self.kind, self.parent.get());
+        if let Some(shadow) = self.as_shadow() {
+            up = Some(shadow.host);
+        }
+        while let Some(node) = up {
+            kind = node.kind;
+            up = match node.as_shadow() {
+                Some(shadow) => Some(shadow.host),
+                None => node.parent.get(),
+            };
+        }
+        kind == Kind::Document
+    }
+
+    /// Records a change of the document. It is noted only if the node is in the
+    /// document or its style is kept.
+    fn note(&self, change: impl FnOnce(NodeRef) -> Change) {
+        let Some(document) = self.document.get() else {
+            return;
+        };
+        let Some(document) = document.as_document() else {
+            return;
+        };
+        document.version.set(document.version.get() + 1);
+        if document.changes.borrow().wants_more()
+            && (self.flags.get() & STYLED != 0 || self.is_in_document())
+        {
+            let own = unsafe { Gc::from_ptr((self as *const Node).cast_mut()) };
+            document.changes.borrow_mut().add(change(own));
+        }
+    }
+
+    /// Records that a child came or left. That is noted too if the style of the
+    /// child is kept although the node is in no document.
+    fn note_child(&self, child: NodeRef, is_last: bool) {
+        let made = |parent: NodeRef| Change::Child {
+            parent,
+            child,
+            is_last,
+        };
+        let is_kept = child.flags.get() & STYLED != 0;
+        let own = self.flags.get();
+        self.flags.set(own | if is_kept { STYLED } else { 0 });
+        self.note(made);
+        self.flags.set(own);
     }
 
     /// Records that something else is shown for an element, such as a picture
     /// that arrived. Styles stay as they are.
     pub fn touch_shown(&self) {
+        self.note(Change::Shown);
         if let Some(document) = self.document.get()
             && let Some(document) = document.as_document()
         {
-            document.version.set(document.version.get() + 1);
             document.shown.set(document.shown.get() + 1);
         }
     }
@@ -898,20 +956,42 @@ impl Element {
     /// Adds an attribute, or replaces the value of the one with its name.
     /// Returns the old value.
     pub fn put_attribute(&self, attribute: Attribute) -> Option<Box<str>> {
-        if attribute.namespace == Namespace::None {
-            self.note_attribute(attribute.local, &attribute.value);
+        let (namespace, local) = (attribute.namespace, attribute.local);
+        if namespace == Namespace::None {
+            self.note_attribute(local, &attribute.value);
         }
-        self.node.touch();
         let mut attributes = self.attributes.borrow_mut();
         let old = attributes
             .iter_mut()
-            .find(|item| item.local == attribute.local && item.namespace == attribute.namespace);
-        match old {
-            Some(old) => Some(std::mem::replace(&mut old.value, attribute.value)),
+            .find(|item| item.local == local && item.namespace == namespace);
+        let (old, is_same) = match old {
+            Some(old) => {
+                let is_same = old.value == attribute.value;
+                (
+                    Some(std::mem::replace(&mut old.value, attribute.value)),
+                    is_same,
+                )
+            }
             None => {
                 attributes.push(attribute);
-                None
+                (None, false)
             }
+        };
+        drop(attributes);
+        if !is_same {
+            self.note_value(namespace, local, old.is_some());
+        }
+        old
+    }
+
+    /// Records that an attribute is new, gone or has another value. `stayed`
+    /// tells whether it was there before and is now.
+    fn note_value(&self, namespace: Namespace, local: Atom, stayed: bool) {
+        match namespace {
+            Namespace::None | Namespace::XLink => self
+                .node
+                .note(|node| Change::Attribute(node, local, stayed)),
+            _ => self.node.touch(),
         }
     }
 
@@ -936,7 +1016,7 @@ impl Element {
         if namespace == Namespace::None {
             self.note_attribute(local, "");
         }
-        self.node.touch();
+        self.note_value(namespace, local, false);
         Some(removed)
     }
 
@@ -945,17 +1025,30 @@ impl Element {
         qualified(self.prefix.get(), self.local)
     }
 
-    /// Updates what is remembered about `id` and `class`.
+    /// Updates what is remembered about `id` and `class`, and records which
+    /// names came and went.
     fn note_attribute(&self, local: Atom, value: &str) {
+        let note = |kind: Named, name: Atom| {
+            self.node.note(|node| Change::Name(node, kind, name));
+        };
         if local == name::id {
-            self.id.set(Atom::new(value));
+            let new = Atom::new(value);
+            let old = self.id.replace(new);
+            if old != new {
+                let both = [old, new].into_iter().filter(|name| !name.is_empty());
+                both.for_each(|name| note(Named::Id, name));
+            }
         } else if local == name::class {
             let words = value
                 .split(['\t', '\n', '\x0c', '\r', ' '])
                 .filter(|word| !word.is_empty())
                 .map(Atom::new)
                 .collect();
-            *self.classes.borrow_mut() = words;
+            let old = self.classes.replace(words);
+            let new = self.classes.borrow();
+            let gone = old.iter().filter(|name| !new.contains(name));
+            let came = new.iter().filter(|name| !old.contains(name));
+            gone.chain(came).for_each(|name| note(Named::Class, *name));
         }
     }
 }
@@ -970,12 +1063,12 @@ impl Text {
     /// Replaces the characters.
     pub fn set_data(&self, data: impl Into<String>) {
         *self.data.borrow_mut() = data.into();
-        self.node.touch();
+        self.node.note(Change::Text);
     }
 
     /// Adds characters at the end.
     pub fn push(&self, data: &str) {
         self.data.borrow_mut().push_str(data);
-        self.node.touch();
+        self.node.note(Change::Text);
     }
 }

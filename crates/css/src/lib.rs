@@ -24,6 +24,7 @@ mod names;
 pub mod parse;
 pub mod position_area;
 mod property;
+mod reach;
 pub mod register;
 mod rules;
 mod selector;

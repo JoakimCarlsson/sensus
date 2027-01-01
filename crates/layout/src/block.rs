@@ -2057,7 +2057,9 @@ impl Engine<'_> {
                 kept.push(out);
                 continue;
             };
-            let mut child = if crate::anchor::is_used(self.style(out.id)) {
+            let is_anchored = crate::anchor::is_used(self.style(out.id));
+            self.is_fleeting.set(self.is_fleeting.get() || is_anchored);
+            let mut child = if is_anchored {
                 self.place_anchored(&out, area, fragment, holder)
             } else {
                 let pages = space.pages.as_ref();

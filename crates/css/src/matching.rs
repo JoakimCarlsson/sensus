@@ -4,6 +4,7 @@ use crate::block::{Block, LazyBlock};
 use crate::cascade::PseudoKey;
 use crate::container::{Anchored, ScrollState};
 use crate::parse::Context;
+use crate::reach::{Reach, Sought, Ties};
 use crate::selector::{
     AttributeTest, CaseRule, Combinator, Comparison, Compound, NamespaceRule, Nth, Selector,
     SelectorList, Simple, State,
@@ -117,6 +118,12 @@ pub trait Environment {
         false
     }
 
+    /// Reports whether no animation is for an element or a pseudo-element of it,
+    /// also if this knows of no animations otherwise.
+    fn is_still(&self, _node: NodeRef, _pseudo: Option<PseudoKey>) -> bool {
+        false
+    }
+
     /// Returns what animations set now. They are given the style without them
     /// and a function that works out the style with some declarations.
     fn moved(
@@ -149,6 +156,10 @@ pub struct Matcher<'e> {
     /// Whether elements are taken for one that is alone and has no name,
     /// namespace or attributes, as in the style sheets of cues.
     is_nameless: bool,
+    /// Where what matters about the tree is noted.
+    ties: Option<&'e Ties>,
+    /// The elements the answer matters for, seen from the one being tested.
+    reach: Reach,
 }
 
 /// Reports whether a simple selector speaks of the root of the scope, itself
@@ -270,6 +281,44 @@ impl<'e> Matcher<'e> {
             anchor: None,
             host: None,
             is_nameless: false,
+            ties: None,
+            reach: Reach::OWN,
+        }
+    }
+
+    /// Notes what matters about the tree from now on.
+    #[must_use]
+    pub(crate) fn noting(self, ties: &'e Ties) -> Self {
+        Matcher {
+            ties: Some(ties),
+            ..self
+        }
+    }
+
+    /// Notes what is found as something that matters for the whole page.
+    #[must_use]
+    pub(crate) fn wide(self) -> Self {
+        Matcher {
+            reach: Reach::WHOLE,
+            ..self
+        }
+    }
+
+    /// Notes what is found as something that matters for the element and all
+    /// inside of it.
+    #[must_use]
+    pub(crate) fn inside(self) -> Self {
+        Matcher {
+            reach: Reach::OWN.and(Reach::INNER),
+            ..self
+        }
+    }
+
+    /// Notes that the siblings on one side of an element matter.
+    #[inline]
+    fn note_around(&self, node: NodeRef, is_after: bool) {
+        if let Some(ties) = self.ties {
+            ties.ask_around(node, is_after, self.reach);
         }
     }
 
@@ -327,6 +376,16 @@ impl<'e> Matcher<'e> {
         if self.is_nameless {
             return false;
         }
+        let inner = Matcher {
+            reach: match self.ties {
+                Some(_) => self.reach.before(*combinator),
+                None => self.reach,
+            },
+            ..*self
+        };
+        if matches!(combinator, Combinator::Next | Combinator::Later) {
+            self.note_around(node, false);
+        }
         let mut at = node;
         loop {
             let next = match combinator {
@@ -336,7 +395,7 @@ impl<'e> Matcher<'e> {
             let Some(next) = next else {
                 return false;
             };
-            if self.matches_from(rest, next) {
+            if inner.matches_from(rest, next) {
                 return true;
             }
             if matches!(combinator, Combinator::Child | Combinator::Next) {
@@ -445,7 +504,12 @@ impl<'e> Matcher<'e> {
                             .any(|other| other.as_str().eq_ignore_ascii_case(class.as_str())))
             }
             Simple::Attribute(test) => matches_attribute(test, node, element),
-            Simple::State(State::HasSlotted) => self.has_slotted(node, 0),
+            Simple::State(State::HasSlotted) => {
+                if let Some(ties) = self.ties {
+                    ties.has_slotted.set(true);
+                }
+                self.has_slotted(node, 0)
+            }
             Simple::State(state) => self
                 .environment
                 .state(node, *state)
@@ -453,13 +517,18 @@ impl<'e> Matcher<'e> {
             Simple::Root => node
                 .parent()
                 .is_some_and(|parent| parent.kind() == Kind::Document),
-            Simple::Empty => node.children().all(|child| match child.kind() {
-                Kind::Element => false,
-                Kind::Text | Kind::CData => child
-                    .as_character()
-                    .is_none_or(|text| text.data().is_empty()),
-                _ => true,
-            }),
+            Simple::Empty => {
+                if let Some(ties) = self.ties {
+                    ties.ask(node, |asked| asked.empty = asked.empty.and(self.reach));
+                }
+                node.children().all(|child| match child.kind() {
+                    Kind::Element => false,
+                    Kind::Text | Kind::CData => child
+                        .as_character()
+                        .is_none_or(|text| text.data().is_empty()),
+                    _ => true,
+                })
+            }
             Simple::Scope | Simple::Nesting | Simple::Implied => match self.scope {
                 Some(scope) => scope == node,
                 None => node
@@ -472,6 +541,8 @@ impl<'e> Matcher<'e> {
                 self.matches(list, node)
             }
             Simple::Only(of_type) => {
+                self.note_around(node, false);
+                self.note_around(node, true);
                 let is_same = |other: &NodeRef| {
                     !of_type
                         || other.as_element().is_some_and(|other| {
@@ -485,11 +556,18 @@ impl<'e> Matcher<'e> {
             }
             Simple::Not(list) => !self.matches(list, node),
             Simple::Has(list) => {
-                let matcher = Matcher {
-                    anchor: Some(node),
-                    ..*self
-                };
-                list.0.iter().any(|selector| matcher.has(selector, node))
+                let is_found = self.finds(list, node);
+                if let Some(ties) = self.ties {
+                    let sought = Sought {
+                        list: list.clone(),
+                        scope: self.scope,
+                        host: self.host,
+                        reach: self.reach,
+                        is_found,
+                    };
+                    ties.ask_has(node, sought);
+                }
+                is_found
             }
             Simple::Lang(ranges) => {
                 let language = language(node);
@@ -500,6 +578,10 @@ impl<'e> Matcher<'e> {
             Simple::Heading(levels) => heading_level(node)
                 .is_some_and(|level| levels.is_empty() || levels.contains(&level)),
             Simple::Dir(rtl) => {
+                if let Some(ties) = self.ties {
+                    let goes = goes_by_text(node);
+                    ties.has_direction.set(ties.has_direction.get() || goes);
+                }
                 is_right_to_left(node, &|node| self.environment.directed_value(node)) == *rtl
             }
             Simple::DirOther(_) => false,
@@ -517,6 +599,26 @@ impl<'e> Matcher<'e> {
             Simple::Custom(name) => self.environment.has_custom_state(node, *name),
             Simple::TransitionType(types) => self.environment.has_transition_type(node, types),
         }
+    }
+
+    /// Reports whether `:has()` finds something from an element.
+    fn finds(&self, list: &SelectorList, node: NodeRef) -> bool {
+        let matcher = Matcher {
+            anchor: Some(node),
+            ties: None,
+            ..*self
+        };
+        list.0.iter().any(|selector| matcher.has(selector, node))
+    }
+
+    /// Reports whether `:has()` finds now what it was asked for before.
+    pub(crate) fn finds_again(&self, sought: &Sought, node: NodeRef) -> bool {
+        let matcher = Matcher {
+            scope: sought.scope,
+            host: sought.host,
+            ..*self
+        };
+        matcher.finds(&sought.list, node)
     }
 
     /// Reports whether an element is a slot that shows something: a node that
@@ -575,13 +677,15 @@ impl<'e> Matcher<'e> {
 
     /// Reports whether an element has the right place among its siblings.
     fn matches_nth(&self, nth: &Nth, node: NodeRef, element: &Element) -> bool {
+        self.note_around(node, nth.from_end);
         let counts = |other: NodeRef| {
             if nth.of_type {
                 other.as_element().is_some_and(|other| {
                     other.local == element.local && other.namespace == element.namespace
                 })
             } else {
-                nth.of.as_ref().is_none_or(|list| self.matches(list, other))
+                let wide = self.wide();
+                nth.of.as_ref().is_none_or(|list| wide.matches(list, other))
             }
         };
         if nth.of.is_some() && !counts(node) {
@@ -837,6 +941,25 @@ fn matches_language(range: &str, language: &str) -> bool {
         }
         false
     })
+}
+
+/// Reports whether the text in an element, or in one around it, decides how its
+/// text runs.
+fn goes_by_text(node: NodeRef) -> bool {
+    let kind = inclusive_ancestors(node).find_map(|node| {
+        let element = node.as_element()?;
+        let value = element.attribute(name::dir);
+        let is = |word: &str| {
+            value
+                .as_ref()
+                .is_some_and(|value| value.eq_ignore_ascii_case(word))
+        };
+        if is("rtl") || is("ltr") {
+            return Some(false);
+        }
+        (is("auto") || element.local == name::bdi).then_some(true)
+    });
+    kind.unwrap_or(false)
 }
 
 /// Reports whether the text of an element runs from right to left by its

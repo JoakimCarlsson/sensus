@@ -151,6 +151,8 @@ pub struct Book {
     recent: RefCell<Vec<(Rc<Style>, Rc<FontSet>)>>,
     /// Whether some font of the page is wanted that is not there.
     has_wishes: Rc<Cell<bool>>,
+    /// How often the fonts changed.
+    version: Cell<u64>,
     /// Texts that were turned into glyphs.
     pub(crate) runs: crate::runs::Runs,
 }
@@ -265,10 +267,16 @@ impl Book {
 
     /// Forgets what was chosen, because a font came or left.
     pub fn forget(&self) {
+        self.version.set(self.version.get() + 1);
         self.near.borrow_mut().clear();
         self.recent.borrow_mut().clear();
         self.sets.borrow_mut().clear();
         self.runs.clear();
+    }
+
+    /// Returns a number that grows whenever fonts come or leave.
+    pub fn version(&self) -> u64 {
+        self.version.get()
     }
 
     /// Reports whether text needed fonts that are not there, once.
@@ -562,14 +570,6 @@ impl FontSet {
         found.map_or(first, |face| self.use_face(&face, None))
     }
 
-    /// Looks for the font of a character. Returns it and whether it stays the
-    /// best one.
-    fn look_for(&self, c: char, language: &str, is_picture: bool) -> (Rc<Used>, bool) {
-        if c.is_control() && !matches!(c, '\t' | '\n' | '\r') {
-            return (self.find_missing(), false);
-        }
-        let system = System::get();
-        let mut is_final = true;
     /// Reports whether one of the fonts that the style names has a character.
     pub fn has_named(&self, c: char) -> bool {
         self.families.iter().any(|family| match family {
@@ -583,6 +583,14 @@ impl FontSet {
         })
     }
 
+    /// Looks for the font of a character. Returns it and whether it stays the
+    /// best one.
+    fn look_for(&self, c: char, language: &str, is_picture: bool) -> (Rc<Used>, bool) {
+        if c.is_control() && !matches!(c, '\t' | '\n' | '\r') {
+            return (self.find_missing(), false);
+        }
+        let system = System::get();
+        let mut is_final = true;
         let mut any = None;
         for family in &self.families {
             match family {

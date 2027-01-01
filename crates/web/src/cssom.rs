@@ -170,7 +170,16 @@ fn changed(web: &Web, object: Obj) {
     if let Some(info) = crate::document::info(document) {
         info.motion.is_used.set(true);
     }
-    web.sheets_changed(document);
+    let mut holder = object;
+    while let Some(own) = data::<RuleData>(&holder) {
+        holder = own.sheet;
+    }
+    let own = sheet(&holder);
+    if let Some(owner) = own.owner {
+        web.tree_sheets_changed(crate::node::root(owner));
+    } else if !own.is_made || web.is_collected(document, &own.sheet) {
+        web.sheets_changed(document);
+    }
 }
 
 /// Returns the interface of a rule.
@@ -633,6 +642,10 @@ fn edit(web: &Web, own: &StyleData, change: impl FnOnce(&mut Block) -> bool) {
                 web.flush_motion(node.owner());
                 *block.get_mut() = new;
             }
+            let is_written = crate::form::attribute(*node, name::style).as_deref() == Some(&*text);
+            if is_written && text.contains("url(") {
+                node.touch();
+            }
             web.is_writing_style.set(true);
             web.set_attribute(*node, name::style, &text);
             web.is_writing_style.set(false);
@@ -1074,7 +1087,7 @@ fn define_adopted(vm: &Vm, args: &Args) -> Result {
         check_adopted(web, top, value)?;
     }
     let result = web.define(array, key, wanted)?;
-    web.sheets_changed(top.owner());
+    web.tree_sheets_changed(top);
     Ok(result.into())
 }
 
@@ -1085,7 +1098,7 @@ fn delete_adopted(vm: &Vm, args: &Args) -> Result {
     let array = args.get(0).as_object().expect("it is the array");
     let key = web.to_key(args.get(1))?;
     let result = web.delete(array, key)?;
-    web.sheets_changed(top.owner());
+    web.tree_sheets_changed(top);
     Ok(result.into())
 }
 
@@ -1102,7 +1115,7 @@ fn set_adopted(web: &Web, this: Obj, args: &[Value]) -> Result {
     for (index, value) in values.into_iter().enumerate() {
         web.set(array, Key::index(index as u32), value, array.into())?;
     }
-    web.sheets_changed(top.owner());
+    web.tree_sheets_changed(top);
     Ok(Value::UNDEFINED)
 }
 

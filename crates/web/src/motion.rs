@@ -41,6 +41,8 @@ const PSEUDOS: [PseudoKey; 4] = [
 
 thread_local! {
     static VERSION: Cell<u64> = const { Cell::new(0) };
+    /// Grows whenever it changed for elements that are not noted.
+    static WIDE: Cell<u64> = const { Cell::new(0) };
     static TARGETS: Cell<u64> = const { Cell::new(1) };
     static NUMBER: Cell<u64> = const { Cell::new(0) };
 }
@@ -50,9 +52,16 @@ pub fn version() -> u64 {
     VERSION.get()
 }
 
+/// Returns a number that grows whenever they can do so for elements that are not
+/// noted.
+pub fn wide_version() -> u64 {
+    WIDE.get()
+}
+
 /// Says that animations change styles.
 pub fn shake() {
     VERSION.set(VERSION.get() + 1);
+    WIDE.set(WIDE.get() + 1);
 }
 
 /// An event about an animation that programs are told about with the next
@@ -93,8 +102,12 @@ pub struct Motion {
     pub is_used: Cell<bool>,
     /// The versions of the document and states that were looked at last.
     seen: Cell<Option<(u64, u64)>>,
+    /// The turn of the styles that were looked at last.
+    turned: Cell<Option<u64>>,
     /// Whether styles are being looked at.
     is_flushing: Cell<bool>,
+    /// The elements with animations that changed.
+    shaken: RefCell<Vec<NodeRef>>,
     /// The timer for the next picture that matters.
     wake: Cell<u32>,
     /// The last animation that has an effect while its styles are committed.
@@ -118,6 +131,7 @@ unsafe impl Trace for Motion {
             waiting.event.trace(marker);
         }
         self.limit.trace(marker);
+        self.shaken.borrow().trace(marker);
     }
 }
 
@@ -126,6 +140,16 @@ impl Motion {
     pub fn next_number() -> u64 {
         NUMBER.set(NUMBER.get() + 1);
         NUMBER.get()
+    }
+
+    /// Returns the elements whose animations changed, once.
+    pub fn take_shaken(&self) -> Vec<NodeRef> {
+        self.shaken.take()
+    }
+
+    /// Notes that the styles of elements are to be looked at again.
+    pub fn look_again(&self) {
+        self.seen.set(None);
     }
 
     /// Notes that a style sheet or attribute may speak of animations.
@@ -499,6 +523,36 @@ impl Web {
         Some(place.map_or_else(|| self.document(), |node| node.owner()))
     }
 
+    /// Says that what an animation does changed, for what it is for.
+    pub fn shake_for(&self, object: Obj) {
+        let what = animation(&object).effect.get();
+        let target = what.and_then(|what| effect(&what).target.get());
+        let Some((node, info)) = target.and_then(|node| Some((node, info(node.owner())?))) else {
+            shake();
+            return;
+        };
+        VERSION.set(VERSION.get() + 1);
+        let mut shaken = info.motion.shaken.borrow_mut();
+        if shaken.last() != Some(&node) {
+            shaken.push(node);
+        }
+    }
+
+    /// Puts the animations at a place in order after some got another origin. An
+    /// index that is out of date can name animations that are gone, and is put in
+    /// order once it is made again.
+    fn sort_again(&self, place: Place) {
+        let Some(info) = info(place.0.owner()) else {
+            return;
+        };
+        if info.motion.indexed.get() != TARGETS.get() {
+            return;
+        }
+        if let Some(list) = info.motion.index.borrow_mut().get_mut(&place) {
+            list.sort_by(|one, other| compare(*one, *other));
+        }
+    }
+
     /// Follows an animation from now on.
     pub fn enlist(&self, object: Obj) {
         let Some(info) = self.document_for_animation(object).and_then(info) else {
@@ -508,9 +562,30 @@ impl Web {
         if !list.contains(&object) {
             list.push(object);
             drop(list);
-            self.targets_changed();
+            let is_indexed = info.motion.indexed.get() == TARGETS.get();
+            TARGETS.set(TARGETS.get() + 1);
+            self.shake_for(object);
+            if is_indexed {
+                self.add_to_index(object, &info.motion);
+                info.motion.indexed.set(TARGETS.get());
+            }
             self.want_frame();
         }
+    }
+
+    /// Adds an animation to those of what it is for.
+    fn add_to_index(&self, object: Obj, motion: &Motion) {
+        let Some(own) = animation(&object).effect.get() else {
+            return;
+        };
+        let own = effect(&own);
+        let Some(target) = own.target.get() else {
+            return;
+        };
+        let mut index = motion.index.borrow_mut();
+        let list = index.entry((target, own.pseudo.get())).or_default();
+        list.push(object);
+        list.sort_by(|one, other| compare(*one, *other));
     }
 
     /// Returns the animations of an element or pseudo-element, the weakest
@@ -793,6 +868,9 @@ impl Web {
     pub fn is_rendered(&self, node: NodeRef) -> bool {
         let mut at = Some(node);
         while let Some(node) = at.filter(|node| node.kind() == Kind::Element) {
+            if info(node.owner()).is_none() {
+                return false;
+            }
             if self.style_of(node).get(Property::DISPLAY).is(Word::NONE) {
                 return false;
             }
@@ -1196,18 +1274,28 @@ impl Web {
         let Some(info) = info(document) else { return };
         let motion = &info.motion;
         let now = versions(document);
-        let is_known = !motion.is_used.get() || motion.seen.get() == Some(now);
-        if is_known || info.global.get().is_none() || motion.is_flushing.replace(true) {
+        if !motion.is_used.get() || info.global.get().is_none() {
             return;
         }
         let looks = self.looks(document);
+        let turn = looks.styles.turn();
+        if motion.turned.get() == Some(turn) {
+            motion.seen.set(Some(now));
+            return;
+        }
+        if motion.is_flushing.replace(true) {
+            return;
+        }
         let realm = self.realm_for(document);
         self.in_realm(realm, || self.walk_styles(document, &looks, motion));
+        motion.turned.set(Some(looks.styles.turn()));
         motion.seen.set(Some(now));
         motion.is_flushing.set(false);
     }
 
-    /// Looks at the styles of all elements that are shown.
+    /// Looks at the styles of all elements that are shown. One that only its
+    /// animations showed keeps them when they do not anymore, so that they end
+    /// instead of being cancelled.
     fn walk_styles(&self, document: NodeRef, looks: &Rc<Looks>, motion: &Motion) {
         let styles = &looks.styles;
         let live = Live::new(self, document);
@@ -1238,7 +1326,7 @@ impl Web {
             }
             changed |= self.sync_transitions((node, None), &before, &own, looks);
             if changed {
-                styles.forget(node);
+                styles.renew(node, &live, &calm);
             }
             after.insert((node, None), own.clone());
             if is_hidden
@@ -1247,7 +1335,13 @@ impl Web {
                     .get(Property::DISPLAY)
                     .is(Word::NONE)
             {
-                after.remove(&(node, None));
+                let was_hidden = before
+                    .get(&(node, None))
+                    .is_some_and(|own| own.get(Property::DISPLAY).is(Word::NONE));
+                let has_some = motion.styled.borrow().contains_key(&(node, None));
+                if !(was_hidden && has_some) {
+                    after.remove(&(node, None));
+                }
                 continue;
             }
             for key in PSEUDOS {
@@ -1278,7 +1372,7 @@ impl Web {
                 let mut changed = self.sync_animations(place, &own, looks, motion);
                 changed |= self.sync_transitions(place, &before, &own, looks);
                 if changed {
-                    styles.forget(node);
+                    styles.renew(node, &live, &calm);
                 }
                 after.insert(place, own);
             }
@@ -1342,7 +1436,7 @@ impl Web {
         let mut changed = self.sync_animations(place, &own, looks, &info.motion);
         changed |= self.sync_transitions(place, before, &own, looks);
         if changed {
-            looks.styles.forget(node);
+            looks.styles.renew(node, &Live::new(self, node), &calm);
         }
         after.insert(place, own);
     }
@@ -1426,7 +1520,7 @@ impl Web {
             motion.styled.borrow_mut().insert(place, list);
         }
         if has_changed {
-            self.targets_changed();
+            self.sort_again(place);
         }
         has_changed
     }
@@ -1689,7 +1783,7 @@ impl Web {
             }
         }
         if has_changed {
-            self.targets_changed();
+            self.sort_again(place);
         }
         has_changed
     }
@@ -1778,6 +1872,19 @@ impl Web {
         let now = self.current_time(object);
         self.queue_playback(object, "remove", now, now);
     }
+}
+
+/// Returns the elements of a document that animations are for.
+pub fn moving(document: NodeRef) -> Vec<NodeRef> {
+    let Some(info) = info(document) else {
+        return Vec::new();
+    };
+    let list = info.motion.list.borrow();
+    let targets = list.iter().filter_map(|object| {
+        let what = animation(object).effect.get()?;
+        effect(&what).target.get()
+    });
+    targets.collect()
 }
 
 /// Returns the versions of a document and of the states of elements.

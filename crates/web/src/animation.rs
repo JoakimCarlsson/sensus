@@ -320,7 +320,7 @@ impl Web {
     /// Says that what an animation does changed.
     fn note_animation(&self, object: Obj) {
         self.enlist(object);
-        crate::motion::shake();
+        self.shake_for(object);
     }
 
     /// Sets the own time of an animation without looking whether it is
@@ -511,7 +511,7 @@ impl Web {
         }
         self.resolve_promise(own.ready.get(), object.into());
         self.update_finished(object, false, false);
-        crate::motion::shake();
+        self.shake_for(object);
     }
 
     /// Brings an animation to its end.
@@ -578,7 +578,7 @@ impl Web {
         own.hold.set(None);
         own.start.set(None);
         own.told.set((Phase::Idle, 0.0));
-        crate::motion::shake();
+        self.shake_for(object);
     }
 
     /// Returns the state of the effect of an animation.

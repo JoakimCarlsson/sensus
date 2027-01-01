@@ -8,14 +8,14 @@ use crate::picture::{Loaded, Progress, with_picture};
 use crate::sheets::{Looks, each_rule, is_quirky};
 use crate::state::Live;
 use crate::web::Web;
-use css::cascade::PseudoKey;
+use css::cascade::{PseudoKey, Reach};
 use css::color::Surroundings;
 use css::media::Device;
 use css::sheet::{RuleKind, Sheet};
 use css::style::Style;
 use css::value::Value;
 use css::{Property, Word};
-use dom::{Atom, FastMap, Kind, Namespace, NodeRef, name};
+use dom::{Atom, FastMap, FastSet, Kind, Namespace, NodeRef, name};
 use gc::Gc;
 use layout::View;
 use layout::counters::CounterStyles;
@@ -36,18 +36,16 @@ const MOST_FITS: usize = 4;
 
 /// The boxes of a document and what they were made for.
 pub struct Kept {
-    /// The version of the document.
-    version: u64,
-    /// The version of states that are not in the document.
-    states: u64,
-    /// The version of what animations change.
-    motion: u64,
+    /// The turn of its styles.
+    turn: u64,
     /// What it is shown on.
     device: Device,
     /// How often something was scrolled, if the boxes depend on that.
     scrolls: Option<u64>,
     /// The boxes.
     view: Rc<View>,
+    /// What was found out about the boxes, for the next ones.
+    findings: RefCell<Option<layout::Findings>>,
     /// The shapes of its drawings that were asked for.
     pub traces: RefCell<FastMap<NodeRef, Rc<Vec<Traced>>>>,
 }
@@ -712,24 +710,34 @@ impl Web {
             if is_same {
                 return;
             }
-            *scene.looks.seen.borrow_mut() = seen;
+            let has_other_parts = *scene.looks.carousel.borrow() != carousel;
+            let before = scene.looks.seen.replace(seen);
             *scene.looks.carousel.borrow_mut() = carousel;
-            crate::info::bump();
+            if has_other_parts {
+                crate::info::bump();
+                continue;
+            }
+            let now = scene.looks.seen.borrow();
+            let is_other = |node: &&NodeRef| now.get(*node) != before.get(*node);
+            let gone = before.keys().filter(|node| !now.contains_key(*node));
+            for node in now.keys().filter(is_other).chain(gone) {
+                let inside = Reach::OWN.and(Reach::INNER);
+                scene.looks.styles.spoil(*node, inside);
+                if let Some(shadow) = crate::node::root(*node).as_shadow() {
+                    scene.looks.styles.spoil(shadow.host, inside);
+                }
+            }
         }
     }
 
     /// Lays a document out if it changed since that was done last.
     fn lay_out(&self, document: NodeRef) -> Option<(Scene<'_>, Rc<View>)> {
         let scene = self.scene(document)?;
-        let motion = crate::motion::version();
-        let version = crate::document::document_of(document).version.get();
-        let states = crate::info::version();
+        let turn = scene.looks.styles.turn();
         let device = scene.device();
         let scrolls = scene.info.scrolls.get();
         let known = scene.info.view.borrow().as_ref().and_then(|kept| {
-            let is_same = kept.version == version
-                && kept.states == states
-                && kept.motion == motion
+            let is_same = kept.turn == turn
                 && kept.device == device
                 && kept.scrolls.is_none_or(|own| own == scrolls);
             is_same.then(|| kept.view.clone())
@@ -740,7 +748,17 @@ impl Web {
         let root = crate::document::root_element(document);
         let tree = layout::tree::build(&scene, root);
         ask_for_pictures(&scene, &tree);
-        let view = Rc::new(View::of(tree, &scene, None));
+        let edited = scene.looks.edited.replace(Some(FastSet::default()));
+        let (view, findings) = {
+            let kept = scene.info.view.borrow();
+            let earlier = kept.as_ref().zip(edited.as_ref());
+            let earlier = earlier.and_then(|(kept, edited)| {
+                let findings = kept.findings.take()?;
+                Some((&kept.view.tree, findings, edited))
+            });
+            View::of(tree, &scene, None, earlier)
+        };
+        let view = Rc::new(view);
         let before = scene
             .info
             .view
@@ -754,11 +772,10 @@ impl Web {
             self.choose_all_again(document);
         }
         *scene.info.view.borrow_mut() = Some(Kept {
-            version,
-            states,
-            motion,
+            turn,
             device,
             view: view.clone(),
+            findings: RefCell::new(findings),
             traces: RefCell::default(),
             scrolls: scene.has_read_scroll.get().then_some(scrolls),
         });
