@@ -1010,7 +1010,7 @@ impl RuleSet {
             let inner = rule.rules.borrow();
             match &rule.kind {
                 RuleKind::Style(selectors, block) => {
-                    let selectors = Rc::new(selectors.borrow().clone());
+                    let selectors = selectors.borrow().clone();
                     self.add(&selectors, block, setting);
                     self.collect_inside(&inner, &selectors, setting, device, depth);
                 }
@@ -1075,7 +1075,7 @@ impl RuleSet {
             let inner = rule.rules.borrow();
             match &rule.kind {
                 RuleKind::Style(selectors, block) => {
-                    let selectors = Rc::new(selectors.borrow().clone());
+                    let selectors = selectors.borrow().clone();
                     self.add(&selectors, block, setting);
                     self.collect_inside(&inner, &selectors, setting, device, depth);
                 }

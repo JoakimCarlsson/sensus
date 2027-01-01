@@ -390,7 +390,7 @@ fn follow_selectors(sheet: &Sheet, outer: &Rule) {
         if let RuleKind::Style(selectors, _) = &inner.kind {
             let text = selectors.borrow().to_string();
             if let Some(read) = css::sheet::read_selectors(Some(sheet), inner, &text) {
-                *selectors.borrow_mut() = read;
+                *selectors.borrow_mut() = Rc::new(read);
             }
         }
         follow_selectors(sheet, inner);
@@ -1776,7 +1776,7 @@ pub const CLASSES: &[Class] = &[
                         let read: Option<SelectorList> =
                             css::sheet::read_selectors(Some(&sheet), &own.rule, &text);
                         if let Some(read) = read {
-                            *selectors.borrow_mut() = read;
+                            *selectors.borrow_mut() = Rc::new(read);
                             follow_selectors(&sheet, &own.rule);
                             changed(web, this);
                         }
