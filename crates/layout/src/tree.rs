@@ -379,6 +379,9 @@ pub mod flag {
     pub const OVER: u32 = 1 << 29;
     /// It keeps its size while the page is changed for a view transition.
     pub const HELD: u32 = 1 << 30;
+    /// Nothing in its style gives it a turn of its own when the page is painted,
+    /// or turns or moves it or what is in it. Boxes without it may still be so.
+    pub const PLAIN: u32 = 1 << 31;
 }
 
 /// A box.
@@ -736,6 +739,18 @@ pub fn is_transformed(style: &Style) -> bool {
     .into_iter()
     .any(|property| has(style, property, Word::NONE))
         || crate::motion::is_moved(style)
+}
+
+/// Reports whether a box with a style and flags is painted in its turn and
+/// stays where it is, without looking at everything that could change that.
+fn is_plain(style: &Style, flags: u32) -> bool {
+    const OTHER: u32 =
+        flag::HOLDS_OUT | flag::HOLDS_FIXED | flag::WILL_STACK | flag::ITEM | flag::ROOT;
+    flags & OTHER == 0
+        && style.shares_group(&Style::initial(), Property::TRANSFORM)
+        && style.number(Property::OPACITY) >= 1.0
+        && style.get(Property::CONTAIN).is(Word::NONE)
+        && style.get(Property::CONTENT_VISIBILITY).is(Word::VISIBLE)
 }
 
 /// Reports whether a kind of containment is asked for.
@@ -1942,6 +1957,9 @@ impl Builder<'_> {
             if node.is_html(name::fieldset) {
                 flags |= flag::FIELDSET | flag::CONTEXT;
             }
+        }
+        if is_plain(&style, flags) {
+            flags |= flag::PLAIN;
         }
         self.tree.has_skipped |= flags & flag::SKIPS != 0;
         self.tree.has_clamps |= flags & flag::CLAMPS != 0;

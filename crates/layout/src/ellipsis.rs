@@ -185,7 +185,13 @@ pub struct Elision {
 
 impl Elision {
     /// Reports whether a spot is not shown.
+    #[inline]
     pub fn hides(&self, spot: u32) -> bool {
+        !self.hidden.is_empty() && self.has_hidden(spot)
+    }
+
+    /// Looks for a spot among those that are not shown.
+    fn has_hidden(&self, spot: u32) -> bool {
         let next = self.hidden.partition_point(|own| own.start <= spot);
         next > 0 && self.hidden[next - 1].contains(&spot)
     }

@@ -209,6 +209,12 @@ struct Whole {
 pub struct Engine<'a> {
     /// The boxes.
     pub tree: &'a Tree,
+    /// How the lines of each box run.
+    axes: Vec<Axes>,
+    /// The style without any declaration.
+    usual: Rc<Style>,
+    /// Whether any box asks for its first or last lines to be trimmed.
+    pub trims_text: bool,
     /// The page.
     pub page: &'a dyn Page,
     /// The fonts.
@@ -470,10 +476,23 @@ impl<'a> Engine<'a> {
     pub fn new(tree: &'a Tree, page: &'a dyn Page) -> Engine<'a> {
         let mut known = Vec::new();
         known.resize_with(tree.boxes.len(), Known::default);
+        let mut last: Option<(&Style, Axes)> = None;
+        let ways = tree.boxes.iter().map(|own| match last {
+            Some((style, axes)) if style.shares_group(&own.style, Property::DIRECTION) => axes,
+            _ => {
+                let axes = Axes::of(&own.style);
+                last = Some((&own.style, axes));
+                axes
+            }
+        });
+        let axes = ways.collect();
         let book = page.book();
         book.runs.turn();
         Engine {
             tree,
+            axes,
+            usual: Style::initial(),
+            trims_text: crate::trim::has_trims(tree),
             page,
             book,
             device: page.device(),
@@ -500,7 +519,7 @@ impl<'a> Engine<'a> {
 
     /// Returns how the lines of a box run.
     pub fn axes(&self, id: BoxId) -> Axes {
-        Axes::of(&self.tree[id].style)
+        self.axes[id.0 as usize]
     }
 
     /// Returns the language of a node, empty if it is unknown. It is remembered
@@ -575,8 +594,8 @@ impl<'a> Engine<'a> {
             };
             return Frame { border, padding };
         }
-        if style.shares_group(&Style::initial(), Property::PADDING_TOP)
-            && style.shares_group(&Style::initial(), Property::BORDER_TOP_WIDTH)
+        if style.shares_group(&self.usual, Property::PADDING_TOP)
+            && style.shares_group(&self.usual, Property::BORDER_TOP_WIDTH)
         {
             return Frame::default();
         }
@@ -608,7 +627,7 @@ impl<'a> Engine<'a> {
     pub fn margins(&self, id: BoxId, axes: Axes, base: Option<Len>) -> Edges<Option<Len>> {
         let style = self.style(id);
         let own = &self.tree[id];
-        if style.shares_group(&Style::initial(), Property::MARGIN_TOP)
+        if style.shares_group(&self.usual, Property::MARGIN_TOP)
             || own.is_table_part()
             || matches!(own.kind, Kind::Cell)
         {
@@ -2105,6 +2124,9 @@ impl<'a> Engine<'a> {
     /// is not.
     fn turned(&self, own: Bounds, child: &Child, around: &Fragment) -> Option<Bounds> {
         let inner = &self.tree[child.fragment.id];
+        if !inner.is(flag::HOLDS_FIXED) {
+            return None;
+        }
         let around = crate::motion::Around {
             fragment: around,
             style: &self.tree[around.id].style,
@@ -2202,95 +2224,116 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Returns the rectangle a child of a fragment takes there with all that can
+    /// be scrolled to in it, and whether it is turned or has something in it that
+    /// is. Returns nothing for one that takes no room.
+    fn child_spill(&self, child: &Child, around: &Fragment) -> Option<(Bounds, bool)> {
+        let inner = &self.tree[child.fragment.id];
+        let place = child.place();
+        let is_block = matches!(child.fragment.shape, Shape::Block);
+        let mut own = match is_block && inner.is(flag::HIDES) {
+            true => Bounds::new(Offset::default(), child.fragment.size),
+            false => child.fragment.whole(),
+        };
+        if self.tree.has_clamps && inner.is(flag::FLOATS) && self.tree.clamp_around(inner).is_some()
+        {
+            own = cut_below(own.moved(place), around.size, around.axes)
+                .moved(Offset::new(-place.x, -place.y));
+        }
+        if own.is_empty() && child.fragment.children.is_empty() {
+            return None;
+        }
+        let turned = self.turned(own, child, around);
+        let is_turned = turned.is_some() || child.fragment.is_turned;
+        Some((turned.unwrap_or(own).moved(place), is_turned))
+    }
+
     /// Finds the rectangle around everything in a fragment. `reach` is where its
     /// content ends across lines with the margins there, if that is known.
     fn find_spill_to(&self, fragment: &mut Fragment, reach: Option<Len>) {
-        let own = Bounds::new(Offset::default(), fragment.size);
-        let mut spill = own;
-        let id = fragment.id;
-        let is_scroller = self.tree[id].is(flag::CLIPS) && matches!(fragment.shape, Shape::Block);
-        let view = fragment.padding_box();
+        let is_scroller =
+            matches!(fragment.shape, Shape::Block) && self.tree[fragment.id].is(flag::CLIPS);
         if is_scroller {
-            spill = fragment.padding_box();
+            self.find_scrolled_spill(fragment, reach);
+            return;
         }
-        let starts = match is_scroller {
-            true => self.starts(id, fragment.axes),
-            false => Default::default(),
-        };
+        let mut spill = Bounds::new(Offset::default(), fragment.size);
+        let mut is_turned = false;
+        for child in fragment.children.iter().filter(|child| !child.is_hidden) {
+            let own = if matches!(child.fragment.shape, Shape::Text(_)) {
+                let own = child.fragment.whole();
+                if own.is_empty() {
+                    continue;
+                }
+                own.moved(child.place())
+            } else {
+                let Some((own, turned)) = self.child_spill(child, fragment) else {
+                    continue;
+                };
+                is_turned |= turned;
+                own
+            };
+            if !spill.holds(&own) {
+                spill = spill.joined(&own);
+            }
+        }
+        fragment.spill = spill;
+        fragment.is_turned = is_turned;
+    }
+
+    /// Finds the rectangle around everything that can be scrolled to in a scroll
+    /// container, for `find_spill_to`.
+    fn find_scrolled_spill(&self, fragment: &mut Fragment, reach: Option<Len>) {
+        let id = fragment.id;
         let axes = fragment.axes;
+        let view = fragment.padding_box();
+        let starts = self.starts(id, axes);
+        let mut spill = view;
         let mut flow: Option<Bounds> = None;
         let mut is_turned = false;
         for child in fragment.children.iter().filter(|child| !child.is_hidden) {
-            if !is_scroller && matches!(child.fragment.shape, Shape::Text(_)) {
-                let own = Bounds::new(Offset::default(), child.fragment.size);
-                let own = own.joined(&child.fragment.spill);
-                if !own.is_empty() {
-                    spill = spill.joined(&own.moved(child.place()));
-                }
-                continue;
-            }
             let inner = &self.tree[child.fragment.id];
             let is_fixed =
                 || inner.is(flag::OUT) && inner.style.word(Property::POSITION) == Word::FIXED;
             if id == BoxId::VIEW && is_fixed() {
                 continue;
             }
-            let place = child.place();
-            let mut own = Bounds::new(Offset::default(), child.fragment.size);
-            if !self.hides_spill(&child.fragment) {
-                own = own.joined(&child.fragment.spill);
-            }
-            if inner.is(flag::FLOATS)
-                && self.tree.has_clamps
-                && self.tree.clamp_around(inner).is_some()
-            {
-                own = cut_below(own.moved(place), fragment.size, axes)
-                    .moved(Offset::new(-place.x, -place.y));
-            }
-            let is_hidden = own.is_empty() && child.fragment.children.is_empty();
-            if is_scroller && !inner.is(flag::OUT) {
+            if !inner.is(flag::OUT) {
                 let around = self.flow_around(child, axes, reach.is_some());
                 flow = Some(flow.map_or(around, |known| known.joined(&around)));
             }
-            if is_hidden {
+            let Some((own, turned)) = self.child_spill(child, fragment) else {
                 continue;
+            };
+            is_turned |= turned;
+            if !is_unreachable(own, view, starts) {
+                spill = spill.joined(&own);
             }
-            let turned = self.turned(own, child, fragment);
-            is_turned |= turned.is_some() || child.fragment.is_turned;
-            let own = turned.unwrap_or(own).moved(place);
-            if is_scroller && is_unreachable(own, view, starts) {
-                continue;
-            }
-            spill = spill.joined(&own);
         }
-        if is_scroller {
-            if let Some(flow) = flow {
-                spill = spill.joined(&flow.outside(&fragment.padding));
-            }
-            if let Some(reach) = reach {
-                let content = fragment.logical(axes);
-                let padding = axes.edges(&fragment.padding).end;
-                let size = axes.physical(Logical::new(content.inline, reach + padding));
-                let at = axes.offset(Logical::default(), size, fragment.size);
-                let ended = Bounds::new(at, size);
-                let is_long = if axes.is_vertical {
-                    size.width > fragment.size.width - fragment.border[1]
+        if let Some(flow) = flow {
+            spill = spill.joined(&flow.outside(&fragment.padding));
+        }
+        if let Some(reach) = reach {
+            let content = fragment.logical(axes);
+            let padding = axes.edges(&fragment.padding).end;
+            let size = axes.physical(Logical::new(content.inline, reach + padding));
+            let at = axes.offset(Logical::default(), size, fragment.size);
+            let mut ended = Bounds::new(at, size);
+            let is_long = if axes.is_vertical {
+                size.width > fragment.size.width - fragment.border[1]
+            } else {
+                size.height > fragment.size.height - fragment.border[2]
+            };
+            if is_long {
+                if axes.is_vertical {
+                    (ended.at.y, ended.size.height) = (view.at.y, view.size.height);
                 } else {
-                    size.height > fragment.size.height - fragment.border[2]
-                };
-                if is_long {
-                    let mut ended = ended;
-                    if axes.is_vertical {
-                        (ended.at.y, ended.size.height) = (view.at.y, view.size.height);
-                    } else {
-                        (ended.at.x, ended.size.width) = (view.at.x, view.size.width);
-                    }
-                    spill = spill.joined(&ended);
+                    (ended.at.x, ended.size.width) = (view.at.x, view.size.width);
                 }
+                spill = spill.joined(&ended);
             }
-            spill = clip_unreachable(spill, view, starts);
         }
-        fragment.spill = spill;
+        fragment.spill = clip_unreachable(spill, view, starts);
         fragment.is_turned = is_turned;
     }
 

@@ -218,18 +218,29 @@ impl Bounds {
 
     /// Returns the rectangle moved.
     #[must_use]
+    #[inline]
     pub fn moved(&self, by: Offset) -> Bounds {
         Bounds::new(self.at + by, self.size)
     }
 
     /// Returns the smallest rectangle around both, even if one is empty.
     #[must_use]
+    #[inline]
     pub fn joined(&self, other: &Bounds) -> Bounds {
         let x = self.at.x.min(other.at.x);
         let y = self.at.y.min(other.at.y);
         let right = self.right().max(other.right());
         let bottom = self.bottom().max(other.bottom());
         Bounds::new(Offset::new(x, y), Size::new(right - x, bottom - y))
+    }
+
+    /// Reports whether another rectangle does not stick out of this one.
+    #[inline]
+    pub fn holds(&self, other: &Bounds) -> bool {
+        self.at.x <= other.at.x
+            && self.at.y <= other.at.y
+            && other.right() <= self.right()
+            && other.bottom() <= self.bottom()
     }
 
     /// Returns what both share, which may be empty.
@@ -244,6 +255,7 @@ impl Bounds {
 
     /// Returns the rectangle with its sides moved in.
     #[must_use]
+    #[inline]
     pub fn inside(&self, sides: &Sides) -> Bounds {
         Bounds::new(
             self.at + Offset::new(sides.left, sides.top),

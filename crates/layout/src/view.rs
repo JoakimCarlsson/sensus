@@ -69,8 +69,11 @@ pub struct View {
     /// The numbers of the lines that are too long for their blocks and have
     /// ellipses for that.
     pub(crate) long_lines: Vec<u32>,
-    /// The numbers of spots by box, sorted.
-    by_box: Vec<(BoxId, u32)>,
+    /// Where the spots of each box start among the numbers sorted by box, and
+    /// where those of the last one end.
+    starts: Vec<u32>,
+    /// The numbers of spots by box.
+    by_box: Vec<u32>,
     /// The steps of painting.
     steps: OnceCell<Vec<Step>>,
     /// What the order of painting depends on.
@@ -406,7 +409,7 @@ fn is_grouping(style: &Style) -> bool {
 struct Plan {
     /// Where each box stands as written, by its number. Those that are not among
     /// the children of others have 0.
-    order: Vec<u32>,
+    order: OnceCell<Vec<u32>>,
     /// Which spots have their own turn.
     apart: Vec<bool>,
     /// Which spots float or have something in them that does.
@@ -449,22 +452,26 @@ fn written_order(tree: &Tree) -> Vec<u32> {
     let mut order = vec![0; tree.boxes.len()];
     let mut count = 0;
     let mut open = vec![BoxId::VIEW];
-    let mut children = Vec::new();
+    let place = |child: &BoxId| {
+        let own = &tree[*child];
+        let is_item = own.is(flag::ITEM) && own.is_in_flow();
+        if is_item {
+            own.style.number(Property::ORDER) as i64
+        } else {
+            0
+        }
+    };
     while let Some(id) = open.pop() {
         count += 1;
         order[id.0 as usize] = count;
-        children.clone_from(&tree[id].children);
-        children.sort_by_key(|child| {
-            let own = &tree[*child];
-            let is_item = own.is(flag::ITEM) && own.is_in_flow();
-            if is_item {
-                own.style.number(Property::ORDER) as i64
-            } else {
-                0
-            }
-        });
-        open.extend(children.drain(..).rev());
         let own = &tree[id];
+        let first = open.len();
+        open.extend(own.children.iter().rev());
+        if own.children.iter().any(|child| place(child) != 0) {
+            open[first..].reverse();
+            open[first..].sort_by_key(place);
+            open[first..].reverse();
+        }
         open.extend(own.marker.filter(|_| own.is(flag::FIELDSET)));
     }
     order
@@ -485,6 +492,9 @@ fn has_own_turn(view: &View, spot: u32) -> bool {
     }
     let id = view.spots[spot as usize].fragment.id;
     let own = &view.tree[id];
+    if own.flags & (flag::PLAIN | flag::OVER) == flag::PLAIN {
+        return false;
+    }
     let is_placed = !own.is(flag::ANONYMOUS)
         && own.node.is_some()
         && own.style.word(Property::POSITION) != Word::STATIC;
@@ -494,44 +504,48 @@ fn has_own_turn(view: &View, spot: u32) -> bool {
 impl Plan {
     /// Finds out what painting a page depends on.
     fn new(view: &View) -> Plan {
-        let numbers = 0..view.spots.len() as u32;
+        let count = view.spots.len();
         let mut plan = Plan {
-            order: written_order(&view.tree),
-            apart: numbers
-                .clone()
-                .map(|spot| has_own_turn(view, spot))
-                .collect(),
-            floating: vec![false; view.spots.len()],
+            order: OnceCell::new(),
+            apart: vec![false; count],
+            floating: vec![false; count],
             strays: FastMap::default(),
-            is_stray: vec![false; view.spots.len()],
+            is_stray: vec![false; count],
         };
-        for spot in numbers.rev() {
-            let id = view.spots[spot as usize].fragment.id;
-            let is_float = is_box(view, spot) && view.tree[id].is(flag::FLOATS);
-            if is_float || plan.floating[spot as usize] {
-                plan.floating[spot as usize] = true;
-                plan.floating[view.spots[spot as usize].parent as usize] = true;
+        let mut apart = Vec::new();
+        for (number, spot) in view.spots.iter().enumerate().rev() {
+            if has_own_turn(view, number as u32) {
+                plan.apart[number] = true;
+                apart.push(number as u32);
+            }
+            let is_float =
+                view.tree[spot.fragment.id].is(flag::FLOATS) && is_box(view, number as u32);
+            if is_float || plan.floating[number] {
+                plan.floating[number] = true;
+                plan.floating[spot.parent as usize] = true;
             }
         }
-        plan.find_strays(view);
+        apart.reverse();
+        plan.find_strays(view, &apart);
         plan
     }
 
     /// Finds what is placed in a box around the one it is painted with, as an
-    /// absolute box in one that is only transparent is.
-    fn find_strays(&mut self, view: &View) {
+    /// absolute box in one that is only transparent is. `apart` are the spots that
+    /// have their own turn.
+    fn find_strays(&mut self, view: &View, apart: &[u32]) {
         let tree = &view.tree;
         let id = |spot: u32| view.spots[spot as usize].fragment.id;
         let mut wholes: FastMap<BoxId, u32> = FastMap::default();
-        for spot in 0..view.spots.len() as u32 {
-            if self.apart[spot as usize] && is_context(tree, id(spot)) {
-                wholes.insert(id(spot), spot);
+        for spot in apart {
+            if is_context(tree, id(*spot)) {
+                wholes.insert(id(*spot), *spot);
             }
         }
-        for spot in 1..view.spots.len() as u32 {
+        for spot in apart.iter().copied().filter(|spot| *spot != 0) {
             let own = &tree[id(spot)];
             let is_out = own.is(flag::OUT) && !view.spots[spot as usize].fragment.is_hidden;
-            if !self.apart[spot as usize] || !is_out || own.is(flag::TOP) {
+            if !is_out || own.is(flag::TOP) {
                 continue;
             }
             let mut whole = own.parent;
@@ -766,10 +780,12 @@ impl<'v> Order<'v> {
 
     /// Puts layers in the order they are painted in.
     fn sort(&self, layers: &mut [Layer]) {
-        layers.sort_by_key(|layer| {
-            let place = self.id(layer.spot).0 as usize;
-            (layer.index, self.plan.order[place])
-        });
+        if layers.len() < 2 {
+            return;
+        }
+        let tree = &self.view.tree;
+        let order = self.plan.order.get_or_init(|| written_order(tree));
+        layers.sort_by_key(|layer| (layer.index, order[self.id(layer.spot).0 as usize]));
     }
 
     /// Paints a box as a whole, with everything in it.
@@ -904,6 +920,9 @@ impl<'v> Order<'v> {
     fn ellipses(&mut self, line: u32) {
         let spots = &self.view.spots;
         let count = crate::ellipsis::ellipses_in(&spots[line as usize].fragment).len();
+        if count == 0 {
+            return;
+        }
         let end = spots[line as usize].end;
         self.steps
             .extend((end - count as u32..end).map(Step::Content));
@@ -989,16 +1008,13 @@ impl View {
         let long_lines = (0..spots.len() as u32)
             .filter(|spot| crate::ellipsis::counts_of(&spots[*spot as usize].fragment).is_some())
             .collect();
-        let numbered = spots.iter().enumerate();
-        let mut by_box: Vec<(BoxId, u32)> = numbered
-            .map(|(number, spot)| (spot.fragment.id, number as u32))
-            .collect();
-        by_box.sort_unstable();
+        let (starts, by_box) = spots_by_box(&spots, tree.boxes.len());
         View {
             tree,
             size,
             spots,
             long_lines,
+            starts,
             by_box,
             steps: OnceCell::new(),
             plan: OnceCell::new(),
@@ -1008,10 +1024,12 @@ impl View {
 
     /// Returns the numbers of the spots of a box.
     pub fn spots_of(&self, id: BoxId) -> impl Iterator<Item = u32> + '_ {
-        let start = self.by_box.partition_point(|(own, _)| *own < id);
-        let own = self.by_box[start..].iter();
-        own.take_while(move |(own, _)| *own == id)
-            .map(|(_, spot)| *spot)
+        let place = id.0 as usize;
+        let all = match self.starts.get(place..place + 2) {
+            Some([start, end]) => &self.by_box[*start as usize..*end as usize],
+            _ => &[],
+        };
+        all.iter().copied()
     }
 
     /// Returns the box of something with a name, if it is shown.
@@ -1280,6 +1298,9 @@ impl View {
     /// Returns the map of a box that is turned or made larger, with its origin.
     pub fn transform(&self, number: u32) -> Option<Matrix> {
         let fragment = &self.spot(number).fragment;
+        if !self.tree[fragment.id].is(flag::HOLDS_FIXED) {
+            return None;
+        }
         map_of(&self.tree[fragment.id], fragment, &self.around(number))
     }
 
@@ -1357,6 +1378,22 @@ impl View {
         style.get(Property::TRANSFORM_STYLE).is(Word::FLAT) || is_grouping(style)
     }
 
+    /// Reports whether a spot is simply where the one around it has it: it is not
+    /// turned or held in view, and nothing around it changes that.
+    fn is_still(&self, number: u32) -> bool {
+        let spot = self.spot(number);
+        let flags = self.tree[spot.fragment.id].flags;
+        let is_own = flags & flag::PLAIN != 0
+            || matches!(spot.fragment.shape, Shape::Text(_) | Shape::Line(_));
+        if !is_own || flags & flag::OVER != 0 || spot.parent == 0 {
+            return false;
+        }
+        let around = &self.spot(spot.parent).fragment;
+        !matches!(around.shape, Shape::Block)
+            || self.tree[around.id].is(flag::PLAIN)
+            || self.perspective(spot.parent).is_none()
+    }
+
     /// Returns where a spot is in the window, given where the one around it is.
     fn step_down(&self, page: &dyn Page, number: u32, around: &Place) -> Place {
         let spot = self.spot(number);
@@ -1422,12 +1459,20 @@ impl View {
         };
         let mut places: Vec<Place> = Vec::with_capacity(self.spots.len());
         for (number, spot) in self.spots.iter().enumerate() {
-            let around = if number == 0 {
-                start
-            } else {
-                places[spot.parent as usize]
-            };
-            places.push(self.step_down(page, number as u32, &around));
+            if number == 0 {
+                places.push(self.step_down(page, 0, &start));
+                continue;
+            }
+            let around = &places[spot.parent as usize];
+            if around.map.is_none() && self.is_still(number as u32) {
+                let (x, y) = self.scroll(page, spot.parent);
+                let x = around.x + (spot.at.x.to_f64() - x);
+                let y = around.y + (spot.at.y.to_f64() - y);
+                places.push(Place { x, y, map: None });
+                continue;
+            }
+            let place = self.step_down(page, number as u32, around);
+            places.push(place);
         }
         places
     }
@@ -1780,6 +1825,27 @@ fn back_to_plane(back: &Matrix, x: f64, y: f64) -> Option<(f64, f64)> {
     let mix = |at: usize| near[at] + (far[at] - near[at]) * share;
     let w = mix(3);
     (w > 0.0).then(|| (mix(0) / w, mix(1) / w))
+}
+
+/// Returns the numbers of spots sorted by box, after where those of each of
+/// `count` boxes start among them.
+fn spots_by_box(spots: &[Spot], count: usize) -> (Vec<u32>, Vec<u32>) {
+    let mut starts = vec![0; count + 1];
+    for spot in spots {
+        starts[spot.fragment.id.0 as usize] += 1;
+    }
+    let mut all = 0;
+    for start in &mut starts {
+        all += *start;
+        *start = all;
+    }
+    let mut numbers = vec![0; spots.len()];
+    for (number, spot) in spots.iter().enumerate().rev() {
+        let start = &mut starts[spot.fragment.id.0 as usize];
+        *start -= 1;
+        numbers[*start as usize] = number as u32;
+    }
+    (starts, numbers)
 }
 
 /// Adds a fragment with all in it.

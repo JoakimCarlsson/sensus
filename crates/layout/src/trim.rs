@@ -1,13 +1,27 @@
 //! What `text-box-trim` cuts off the first and last lines of a block.
 
+use css::style::Style;
 use css::{Property, Word};
+use std::rc::Rc;
 
 use crate::engine::Engine;
 use crate::fonts::Used;
 use crate::geometry::Len;
 use crate::inline::is_central;
 use crate::line::is_under_first;
-use crate::tree::{BoxId, Kind, flag};
+use crate::tree::{BoxId, Kind, Tree, flag};
+
+/// Reports whether any box of a page asks for its first or last lines to be
+/// trimmed.
+pub fn has_trims(tree: &Tree) -> bool {
+    let asks = |style: &Rc<Style>| style.word(Property::TEXT_BOX_TRIM) != Word::NONE;
+    let mut last: Option<&Rc<Style>> = None;
+    tree.boxes.iter().any(|own| {
+        let is_known = last.is_some_and(|last| Rc::ptr_eq(last, &own.style));
+        last = Some(&own.style);
+        !is_known && asks(&own.style) || own.first_line.as_ref().is_some_and(asks)
+    })
+}
 
 impl Engine<'_> {
     /// Reports whether the first line in a box, or the last one if `is_end`,
@@ -95,7 +109,7 @@ impl Engine<'_> {
     /// to that side. `in_first` says that the line has the styles of a first
     /// line.
     pub fn text_box_trim(&self, id: BoxId, reach: Len, is_end: bool, in_first: bool) -> Len {
-        if !self.is_trimmed(id, is_end) {
+        if !self.trims_text || !self.is_trimmed(id, is_end) {
             return Len::ZERO;
         }
         self.is_first.set(in_first);

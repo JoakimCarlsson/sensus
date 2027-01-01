@@ -245,6 +245,18 @@ impl Fragment {
         }
     }
 
+    /// Returns the rectangle around it and all that can be scrolled to in it,
+    /// from its corner.
+    #[inline]
+    pub fn whole(&self) -> Bounds {
+        let own = Bounds::new(Offset::default(), self.size);
+        if self.spill == own {
+            own
+        } else {
+            own.joined(&self.spill)
+        }
+    }
+
     /// Returns the size along lines of a kind.
     #[inline]
     pub fn logical(&self, axes: Axes) -> Logical {
