@@ -1239,8 +1239,21 @@ pub fn compute(property: Property, value: &Value, basis: &Basis) -> Value {
         Property::BOX_SHADOW | Property::TEXT_SHADOW => compute_shadow(property, value, basis),
         Property::LETTER_SPACING | Property::WORD_SPACING => match generic(value, basis) {
             Value::Word(_) if property == Property::WORD_SPACING => Value::ZERO,
+            Value::ZERO if property == Property::LETTER_SPACING => Word::NORMAL.into(),
             other => other,
         },
+        Property::HYPHENATE_LIMIT_CHARS => {
+            let each = |item: &Value| match item {
+                Value::Calc(_) => limit(property, generic(item, basis)),
+                other => other.clone(),
+            };
+            Value::list(value.items().iter().map(each).collect())
+        }
+        Property::TEXT_FIT => {
+            let items = value.items().iter();
+            let kept = items.filter(|item| !item.is(Word::CONSISTENT));
+            Value::list(kept.map(|item| generic(item, basis)).collect())
+        }
         Property::BORDER_TOP_LEFT_RADIUS
         | Property::BORDER_TOP_RIGHT_RADIUS
         | Property::BORDER_BOTTOM_LEFT_RADIUS

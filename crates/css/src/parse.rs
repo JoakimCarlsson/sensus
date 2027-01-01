@@ -530,8 +530,12 @@ impl Reader<'_, '_> {
             !order.is_empty()
         };
         if is_complete {
-            let keeps_order = self.property == Property::POSITION_TRY_FALLBACKS
-                && parts.iter().all(|part| matches!(part, Node::Word(_)));
+            let keeps_order = matches!(
+                self.property,
+                Property::POSITION_TRY_FALLBACKS
+                    | Property::HANGING_PUNCTUATION
+                    | Property::WORD_SPACE_TRANSFORM
+            ) && parts.iter().all(is_keyword);
             if !keeps_order {
                 order.sort_unstable();
             }
@@ -1653,6 +1657,39 @@ fn tidy_border_shape(items: &mut Vec<Value>) {
         .collect();
 }
 
+/// Reports whether a part of a definition is a keyword that may be left out,
+/// or one of several.
+fn is_keyword(node: &Node) -> bool {
+    match node {
+        Node::Word(_) => true,
+        Node::One(parts) => parts.iter().all(is_keyword),
+        Node::Times(inner, _, 1, _) => is_keyword(inner),
+        _ => false,
+    }
+}
+
+/// Returns all three numbers of `hyphenate-limit-chars`: how many letters a
+/// word, its part before a hyphen and its part after one have at least. What is
+/// left out is as the one before, or `auto` where that is the whole word.
+pub(crate) fn spread_hyphen_limits(items: &[Value]) -> [Value; 3] {
+    let auto = || Value::Word(Word::AUTO);
+    let word = items.first().cloned().unwrap_or_else(auto);
+    let before = items.get(1).cloned().unwrap_or_else(auto);
+    let after = items.get(2).unwrap_or(&before).clone();
+    [word, before, after]
+}
+
+/// Leaves out numbers of `hyphenate-limit-chars` at the end that follow from
+/// those before them.
+pub(crate) fn shorten_hyphen_limits(items: &mut Vec<Value>) {
+    if items.len() == 3 && items[2] == items[1] {
+        items.pop();
+    }
+    if items.len() == 2 && items[1].is(Word::AUTO) {
+        items.pop();
+    }
+}
+
 /// Brings a value into the shortest form.
 fn tidy(property: Property, mut items: Vec<Value>) -> Value {
     match property {
@@ -1765,6 +1802,10 @@ fn tidy(property: Property, mut items: Vec<Value>) -> Value {
                 other => other.to_vec(),
             });
             items = join_layers(layers.collect());
+        }
+        Property::HYPHENATE_LIMIT_CHARS => shorten_hyphen_limits(&mut items),
+        Property::TEXT_JUSTIFY if items[0].is(Word::DISTRIBUTE) => {
+            items[0] = Word::INTER_CHARACTER.into();
         }
         Property::TEXT_DECORATION_INSET if items.len() == 2 && items[0] == items[1] => {
             items.pop();

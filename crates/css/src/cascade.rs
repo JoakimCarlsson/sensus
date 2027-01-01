@@ -4336,6 +4336,17 @@ fn is_around(node: NodeRef, key: Option<PseudoKey>) -> bool {
     key.is_some_and(|key| !key.is_beside() || is_root())
 }
 
+/// Returns the side that lines are at in an element with an alignment of its
+/// parent.
+pub fn side_of(parent: &Style, align: Word) -> Word {
+    let is_reversed = parent.word(Property::DIRECTION) == Word::RTL;
+    match (align, is_reversed) {
+        (Word::START, false) | (Word::END, true) => Word::LEFT,
+        (Word::START, true) | (Word::END, false) => Word::RIGHT,
+        (other, _) => other,
+    }
+}
+
 /// Changes values that depend on others of the same element.
 fn adjust(style: &mut Style, parent: &Style, is_root: bool, node: NodeRef, key: Option<PseudoKey>) {
     let initial = Style::initial();
@@ -4437,15 +4448,11 @@ fn adjust(style: &mut Style, parent: &Style, is_root: bool, node: NodeRef, key: 
         }
     }
     if style.get(Property::TEXT_ALIGN).is(Word::MATCH_PARENT) {
-        let own = parent.word(Property::TEXT_ALIGN);
-        let is_reversed = parent.word(Property::DIRECTION) == Word::RTL;
-        let made = match (own, is_reversed) {
+        let own = match parent.word(Property::TEXT_ALIGN) {
             _ if is_root => Word::START,
-            (Word::START, false) | (Word::END, true) => Word::LEFT,
-            (Word::START, true) | (Word::END, false) => Word::RIGHT,
-            (other, _) => other,
+            own => side_of(parent, own),
         };
-        style.set(Property::TEXT_ALIGN, made.into());
+        style.set(Property::TEXT_ALIGN, own.into());
     }
     if style.get(Property::JUSTIFY_ITEMS).is(Word::LEGACY) {
         let around = parent.get(Property::JUSTIFY_ITEMS);

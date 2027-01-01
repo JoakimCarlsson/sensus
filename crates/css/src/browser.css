@@ -130,6 +130,17 @@ address {
   font-style: italic
 }
 
+code,
+kbd,
+listing,
+plaintext,
+pre,
+samp,
+tt,
+xmp {
+  text-autospace: no-autospace
+}
+
 listing,
 plaintext,
 pre,

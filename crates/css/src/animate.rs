@@ -4,7 +4,7 @@
 use crate::calc::Calc;
 use crate::color::{self, Color, Exact, HueWay, Rgba, Space, Surroundings};
 use crate::movement;
-use crate::parse::{from_calc, join_layers};
+use crate::parse::{from_calc, join_layers, shorten_hyphen_limits, spread_hyphen_limits};
 use crate::property::Property;
 use crate::style::limit;
 use crate::value::{Function, Unit, Value};
@@ -733,6 +733,25 @@ impl Mixer {
                     return None;
                 }
                 self.tracks(one, other)
+            }
+            Property::LETTER_SPACING => {
+                let read = |value: &Value| match value {
+                    Value::Word(Word::NORMAL) => Value::ZERO,
+                    other => other.clone(),
+                };
+                let made = self.length(&read(one), &read(other))?;
+                Some(if made == Value::ZERO {
+                    Word::NORMAL.into()
+                } else {
+                    made
+                })
+            }
+            Property::HYPHENATE_LIMIT_CHARS => {
+                let read = |value: &Value| spread_hyphen_limits(value.items());
+                let made = self.items(&read(one), &read(other))?;
+                let mut items = made.into_iter().map(|item| limit(property, item)).collect();
+                shorten_hyphen_limits(&mut items);
+                Some(Value::list(items))
             }
             _ => self.any(one, other),
         }

@@ -27,15 +27,15 @@ interest-delay line-fit-edge line-grid line-height-step line-padding line-snap l
 marker-side max-size min-intrinsic-sizing min-size nav- pause portal- position-context region-fragment rest
 scroll-group shape-inside shape-padding slider-orientation spatial speak string-set stroke-align
 stroke-break stroke-color stroke-dash-corner stroke-dash-justify stroke-dashadjust stroke-dashcorner stroke-image
-stroke-origin stroke-position stroke-repeat stroke-size text-align-all text-autospace-size text-decoration-skip$
-text-decoration-skip-box text-decoration-skip-self text-decoration-skip-spaces text-emphasis-skip text-fit
-text-group-align text-spacing$ voice- white-space-trim window-drag word-space-transform wrap- z-align-
-size$ hyphenate-limit-last hyphenate-limit-lines
+stroke-origin stroke-position stroke-repeat stroke-size text-align-all text-decoration-skip$
+text-decoration-skip-box text-decoration-skip-self text-decoration-skip-spaces text-emphasis-skip
+voice- window-drag word-space-transform wrap- z-align-
+size$ hyphenate-limit-last
 hyphenate-limit-zone inset-front inset-back
 display-visibility overscroll-container-type animation-delay- animation-range-center animation-trigger
 event-trigger pointer-timeline timeline-trigger trigger-scope inset-top inset-right inset-bottom$
 inset-left overflow-clip-margin- path-length reading- math-shift$
-glyph-orientation hanging-punctuation hyphenate-limit-chars line-clamp
+glyph-orientation line-clamp
 scroll-initial-target baseline-source -webkit-user-select`.split(/\s+/);
 
 /** Definitions that differ from the collected ones. */
@@ -49,7 +49,10 @@ const isUnknown = (name) =>
 const flat = (text) => (text ?? "").replace(/\s+/g, " ").trim();
 
 const table = new Map();
-const aliases = [["-webkit-user-select", "user-select"]];
+const aliases = [
+  ["-webkit-user-select", "user-select"],
+  ["text-align-all", "text-align"],
+];
 for (const [name, [inherited, initial, syntax]] of Object.entries(OVERRIDES.properties)) {
   table.set(name, { inherited, initial, syntax });
 }
@@ -65,7 +68,7 @@ for (const property of properties) {
     syntax: flat(property.syntax),
   });
 }
-table.set("white-space", { ...table.get("white-space"), syntax: "normal | pre | pre-wrap | pre-line | nowrap | break-spaces | <'white-space-collapse'> || <'text-wrap-mode'>" });
+table.set("white-space", { ...table.get("white-space"), syntax: "normal | pre | pre-wrap | pre-line | nowrap | break-spaces | <'white-space-collapse'> || <'text-wrap-mode'> || <'white-space-trim'>" });
 
 const shorthands = OVERRIDES.shorthands;
 const isShorthand = (name) => name in shorthands;

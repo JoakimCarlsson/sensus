@@ -417,6 +417,7 @@ fn own(property: Property, reader: &mut Reader, out: &mut Pairs) -> Option<()> {
                 if word(reader, name) && is_done(reader) {
                     out.push((longhands[0], collapse.into()));
                     out.push((longhands[1], wrap.into()));
+                    out.push((longhands[2], longhands[2].initial()));
                     return Some(());
                 }
                 reader.input.back(start);
@@ -427,6 +428,7 @@ fn own(property: Property, reader: &mut Reader, out: &mut Pairs) -> Option<()> {
             }
             Some(())
         }
+        Property::TEXT_SPACING => text_spacing(reader, longhands, out),
         Property::TEXT_BOX => {
             if word(reader, Word::NORMAL) {
                 reset(longhands, out);
@@ -629,6 +631,68 @@ fn own(property: Property, reader: &mut Reader, out: &mut Pairs) -> Option<()> {
         Property::GRID => grid(reader, out),
         _ => None,
     }
+}
+
+/// Reads `text-spacing`: one word for both longhands, or a value for one or
+/// both in any order, where `normal` is a value of either.
+fn text_spacing(reader: &mut Reader, longhands: &[Property], out: &mut Pairs) -> Option<()> {
+    const NAMES: [(Word, Word, Word); 2] = [
+        (Word::NONE, Word::SPACE_ALL, Word::NO_AUTOSPACE),
+        (Word::AUTO, Word::AUTO, Word::AUTO),
+    ];
+    for (name, trim, space) in NAMES {
+        if word(reader, name) {
+            out.push((longhands[0], trim.into()));
+            out.push((longhands[1], space.into()));
+            return Some(());
+        }
+    }
+    let (mut found, mut normals) = ([None, None], 0);
+    while normals + found.iter().flatten().count() < 2 {
+        if word(reader, Word::NORMAL) {
+            normals += 1;
+            continue;
+        }
+        let next = (0..2).find_map(|at| {
+            if found[at].is_some() {
+                return None;
+            }
+            reader.longhand(longhands[at]).map(|value| (at, value))
+        });
+        let Some((at, value)) = next else { break };
+        if value.is(Word::AUTO) {
+            return None;
+        }
+        found[at] = Some(value);
+    }
+    if normals == 0 && found.iter().all(Option::is_none) {
+        return None;
+    }
+    for (part, value) in longhands.iter().zip(found) {
+        out.push((*part, value.unwrap_or(Word::NORMAL.into())));
+    }
+    Some(())
+}
+
+/// Writes `text-spacing`, if it can stand for the values of its longhands.
+fn text_spacing_text(trim: &Value, space: &Value) -> Option<String> {
+    let is = |value: &Value, word: Word| value.is(word);
+    match (is(trim, Word::AUTO), is(space, Word::AUTO)) {
+        (true, true) => return Some("auto".to_owned()),
+        (false, false) => {}
+        _ => return None,
+    }
+    Some(
+        if is(trim, Word::SPACE_ALL) && is(space, Word::NO_AUTOSPACE) {
+            "none".to_owned()
+        } else if is(space, Word::NORMAL) {
+            trim.to_string()
+        } else if is(trim, Word::NORMAL) {
+            space.to_string()
+        } else {
+            format!("{trim} {space}")
+        },
+    )
 }
 
 /// Reads the radii of `count` corners: the horizontal ones, and the vertical
@@ -1686,6 +1750,8 @@ fn contract_own(property: Property, longhands: &[Property], values: Vec<Value>) 
             }
             Some(some(longhands, &values))
         }
+        Property::TEXT_SPACING => text_spacing_text(&values[0], &values[1]),
+        Property::WHITE_SPACE if !is_initial(2) => Some(some(longhands, &values)),
         Property::WHITE_SPACE => {
             let name = match (values[0].word()?, values[1].word()?) {
                 (Word::COLLAPSE, Word::WRAP) => "normal",

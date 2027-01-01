@@ -458,7 +458,12 @@
     ],
     "white-space": [
       "white-space-collapse",
-      "text-wrap-mode"
+      "text-wrap-mode",
+      "white-space-trim"
+    ],
+    "text-spacing": [
+      "text-spacing-trim",
+      "text-autospace"
     ],
     "text-box": [
       "text-box-trim",
@@ -1061,12 +1066,57 @@
     "text-spacing-trim": [
       true,
       "normal",
-      "normal | space-all | space-first | trim-start"
+      "normal | auto | space-all | space-first | trim-start | trim-both | trim-all"
     ],
     "text-autospace": [
       true,
       "no-autospace",
-      "normal | no-autospace"
+      "normal | auto | no-autospace | [ ideograph-alpha || ideograph-numeric || punctuation ] || [ insert | replace ]"
+    ],
+    "text-autospace-size": [
+      true,
+      "0.125",
+      "<number>"
+    ],
+    "text-spacing": [
+      true,
+      "normal",
+      "none | auto | <'text-spacing-trim'> || <'text-autospace'>"
+    ],
+    "text-fit": [
+      true,
+      "none",
+      "none | [ grow | shrink ] [ consistent | per-line | per-line-all ]? <percentage [0,∞]>?"
+    ],
+    "text-group-align": [
+      false,
+      "none",
+      "none | start | end | left | right | center"
+    ],
+    "white-space-trim": [
+      false,
+      "none",
+      "none | discard-before || discard-after || discard-inner"
+    ],
+    "wrap-inside": [
+      false,
+      "auto",
+      "auto | avoid"
+    ],
+    "hanging-punctuation": [
+      true,
+      "none",
+      "none | first || [ force-end | allow-end ] || last"
+    ],
+    "hyphenate-limit-chars": [
+      true,
+      "auto",
+      "[ auto | <integer [0,∞]> ]{1,3}"
+    ],
+    "hyphenate-limit-lines": [
+      true,
+      "no-limit",
+      "no-limit | <integer [0,∞]>"
     ],
     "text-decoration-skip-spaces": [
       true,
@@ -1126,7 +1176,7 @@
     "word-break": [
       true,
       "normal",
-      "normal | break-all | keep-all | auto-phrase | break-word"
+      "normal | break-all | keep-all | keep-hangul | manual | auto-phrase | break-word"
     ],
     "z-index": [
       false,
