@@ -4,7 +4,7 @@ use crate::{
     BidiClass, Category, Form, bidi_class, category, combining_class, domain_to_ascii,
     domain_to_unicode, normalize,
 };
-use crate::{LineRules, Strictness, bidi, line_breaks, segment};
+use crate::{Hyphens, LineRules, Strictness, bidi, line_breaks, segment};
 
 #[test]
 fn properties_are_found() {
@@ -43,6 +43,45 @@ fn domains_are_converted() {
     assert_eq!(ascii("a\u{200d}b"), None);
     assert_eq!(ascii("אb.com"), None);
     assert_eq!(domain_to_unicode("xn--bcher-kva.de"), "bücher.de");
+}
+
+/// Returns a word with hyphens where the patterns of a language part it.
+fn hyphenated(language: &str, word: &str) -> String {
+    let hyphens = Hyphens::of(language).expect("the language is known");
+    let mut made = word.to_owned();
+    for at in hyphens.places(word).into_iter().rev() {
+        made.insert(at, '-');
+    }
+    made
+}
+
+#[test]
+fn words_are_hyphenated() {
+    assert_eq!(hyphenated("en", "implementation"), "im-ple-men-ta-tion");
+    assert_eq!(hyphenated("en-US", "Initialization"), "Ini-tial-iza-tion");
+    assert_eq!(hyphenated("en", "associate"), "as-so-ciate");
+    assert_eq!(hyphenated("de-DE", "Straßenbahnen"), "Stra-ßen-bah-nen");
+    assert!(Hyphens::of("xx").is_none());
+    assert!(Hyphens::of("").is_none());
+    assert!(Hyphens::of("en").is_some_and(|own| own.places("").is_empty()));
+}
+
+#[test]
+fn phrases_are_found() {
+    let parted = |text: &str| {
+        let mut made = text.to_owned();
+        for at in crate::phrases(text).into_iter().rev() {
+            made.insert(at, '|');
+        }
+        made
+    };
+    assert_eq!(parted("東京へ行きましょう。"), "東京へ|行きましょう。");
+    assert_eq!(parted("楽しいドライブ。"), "楽しい|ドライブ。");
+    assert_eq!(
+        parted("東京\u{200b}へ行きましょう。"),
+        "東京\u{200b}へ|行きましょう。"
+    );
+    assert_eq!(parted(""), "");
 }
 
 #[test]
