@@ -3,7 +3,7 @@
 use crate::block::Source;
 use crate::cascade::Styles;
 use crate::sheet::Sheet;
-use crate::{Plain, SelectorList, Specificity, query_all};
+use crate::{Plain, Property, SelectorList, Specificity, query_all};
 use dom::{Atom, NodeRef};
 use gc::Heap;
 
@@ -194,6 +194,32 @@ fn check_rules(markup: &str, selectors: &[&str]) {
                 let is_found = wanted.contains(&node);
                 assert_eq!(value.is_some(), is_found || is_inherited, "{selector}");
             }
+        }
+    });
+}
+
+#[test]
+fn logical_shorthands_take_variables() {
+    let heap = Heap::new();
+    heap.pause(|| {
+        let markup = "<!DOCTYPE html><p id=x></p><p id=y dir=rtl></p>";
+        let document = html::parse(&heap, markup, html::Options::default());
+        let text = "p { --a: 4px; padding-inline: var(--a) 9px; margin-block: calc(var(--a) * 2) }
+            #y { direction: rtl }";
+        let source = Source {
+            text: text.to_owned(),
+            base: String::new(),
+            is_quirky: false,
+        };
+        let styles = Styles::default();
+        styles.set_sheets(document, &[Sheet::parse(source)]);
+        for (selector, left, right) in [("#x", "4px", "9px"), ("#y", "9px", "4px")] {
+            let node = query_all(document, &SelectorList::parse(selector).unwrap())[0];
+            let style = styles.style(node, &Plain);
+            let of = |property| style.get(property).to_string();
+            assert_eq!(of(Property::PADDING_LEFT), left, "{selector}");
+            assert_eq!(of(Property::PADDING_RIGHT), right, "{selector}");
+            assert_eq!(of(Property::MARGIN_TOP), "8px", "{selector}");
         }
     });
 }

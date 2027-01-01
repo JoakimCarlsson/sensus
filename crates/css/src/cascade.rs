@@ -3549,6 +3549,7 @@ impl Styles {
         let font_size_first = picked.take(Property::FONT_SIZE);
         let family = picked.take(Property::FONT_FAMILY);
         let scheme = picked.take(Property::COLOR_SCHEME);
+        let flow = style.flow();
         let mut settle =
             |property: Property, value: Value, resolver: &mut Resolver| -> Option<Value> {
                 let made = match &value {
@@ -3595,7 +3596,8 @@ impl Styles {
                             last = Some((raw.clone(), *shorthand, found));
                         }
                         let (_, _, found) = last.as_ref()?;
-                        let found = found.iter().rev().find(|(own, _)| *own == property)?;
+                        let mut found = found.iter().rev();
+                        let found = found.find(|(own, _)| own.physical(flow) == property)?;
                         found.1.clone()
                     }
                     _ => value,
