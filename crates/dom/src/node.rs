@@ -894,6 +894,17 @@ impl Node {
         self.flags.set(own);
     }
 
+    /// Records that a state of an element that selectors can ask for is another
+    /// one.
+    pub fn touch_state(&self) {
+        self.note(Change::State);
+    }
+
+    /// Records that an element became a defined one, which selectors can ask for.
+    pub fn touch_defined(&self) {
+        self.note(Change::Defined);
+    }
+
     /// Records that something else is shown for an element, such as a picture
     /// that arrived. Styles stay as they are.
     pub fn touch_shown(&self) {

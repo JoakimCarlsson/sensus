@@ -36,6 +36,10 @@ pub enum Change {
     Text(NodeRef),
     /// An element shows something else, such as a picture that arrived.
     Shown(NodeRef),
+    /// An element of a page's own kind was defined, which makes it one.
+    Defined(NodeRef),
+    /// A state of an element that selectors can ask for is another one.
+    State(NodeRef),
 }
 
 /// The changes of a document since somebody asked for them last.
@@ -56,7 +60,9 @@ unsafe impl Trace for Changes {
                 Change::Name(node, ..)
                 | Change::Attribute(node, ..)
                 | Change::Text(node)
-                | Change::Shown(node) => node.trace(marker),
+                | Change::Shown(node)
+                | Change::Defined(node)
+                | Change::State(node) => node.trace(marker),
                 Change::Child { parent, child, .. } => {
                     parent.trace(marker);
                     child.trace(marker);

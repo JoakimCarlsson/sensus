@@ -258,6 +258,44 @@ fn a_shadow_tree_styles_its_own_parts() {
     });
 }
 
+/// Changes a text that decides a direction, and looks at which styles were worked
+/// out again.
+#[test]
+fn a_text_matters_if_it_turns_the_direction() {
+    let heap = Heap::new();
+    heap.pause(|| {
+        let markup = "<!DOCTYPE html><p id=x dir=auto>one</p><p id=y>two</p>";
+        let document = html::parse(&heap, markup, html::Options::default());
+        let find = |text: &str| query_all(document, &SelectorList::parse(text).unwrap())[0];
+        let (own, other) = (find("#x"), find("#y"));
+        let source = Source {
+            text: "p:dir(rtl) { width: 7px }".to_owned(),
+            base: String::new(),
+            is_quirky: false,
+        };
+        let styles = Styles::default();
+        styles.set_sheets(document, &[Sheet::parse(source)]);
+        let changes = || document.as_document().unwrap().changes.borrow_mut().take();
+        let width = || styles.style(own, &Plain).get(Property::WIDTH).to_string();
+        let _ = changes();
+        assert_eq!(width(), "auto");
+        for (text, wanted, is_kept) in [
+            ("three", "auto", true),
+            ("\u{5d0}", "7px", false),
+            ("\u{5d1}", "7px", true),
+            ("four", "auto", false),
+        ] {
+            let before = styles.style(other, &Plain);
+            let text_node = own.first().unwrap();
+            text_node.as_character().unwrap().set_data(text);
+            styles.revise(&changes(), &Plain, &Plain);
+            assert_eq!(width(), wanted, "{text}");
+            let now = styles.style(other, &Plain);
+            assert_eq!(std::rc::Rc::ptr_eq(&before, &now), is_kept, "{text}");
+        }
+    });
+}
+
 #[test]
 fn rules_style_what_their_selectors_find() {
     let body = "<div class='a b'><p id=x class=a>1<p id=y class=a>2<p id=X class=A>3\

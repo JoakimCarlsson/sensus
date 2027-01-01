@@ -228,7 +228,7 @@ impl Web {
     pub(super) fn media_event(&self, node: NodeRef, kind: &'static str) {
         self.media_looks_changed(node);
         if !matches!(kind, "timeupdate" | "progress") {
-            crate::info::bump();
+            node.touch_state();
         }
         self.media_task(node, move |web, node, _| {
             event::fire_at(web, node, kind, 0);

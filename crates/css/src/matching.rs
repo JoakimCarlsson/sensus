@@ -579,8 +579,9 @@ impl<'e> Matcher<'e> {
                 .is_some_and(|level| levels.is_empty() || levels.contains(&level)),
             Simple::Dir(rtl) => {
                 if let Some(ties) = self.ties {
-                    let goes = goes_by_text(node);
-                    ties.has_direction.set(ties.has_direction.get() || goes);
+                    if let Some(around) = directed_by_text(node) {
+                        ties.ask_direction(around, runs_right_to_left(around));
+                    }
                 }
                 is_right_to_left(node, &|node| self.environment.directed_value(node)) == *rtl
             }
@@ -943,10 +944,10 @@ fn matches_language(range: &str, language: &str) -> bool {
     })
 }
 
-/// Reports whether the text in an element, or in one around it, decides how its
-/// text runs.
-fn goes_by_text(node: NodeRef) -> bool {
-    let kind = inclusive_ancestors(node).find_map(|node| {
+/// Returns the element whose text decides how that of an element runs: itself or
+/// one around it.
+fn directed_by_text(node: NodeRef) -> Option<NodeRef> {
+    let decides = |node: NodeRef| {
         let element = node.as_element()?;
         let value = element.attribute(name::dir);
         let is = |word: &str| {
@@ -955,11 +956,11 @@ fn goes_by_text(node: NodeRef) -> bool {
                 .is_some_and(|value| value.eq_ignore_ascii_case(word))
         };
         if is("rtl") || is("ltr") {
-            return Some(false);
+            return Some(None);
         }
-        (is("auto") || element.local == name::bdi).then_some(true)
-    });
-    kind.unwrap_or(false)
+        (is("auto") || element.local == name::bdi).then_some(Some(node))
+    };
+    inclusive_ancestors(node).find_map(decides).flatten()
 }
 
 /// Reports whether the text of an element runs from right to left by its
@@ -986,30 +987,33 @@ pub fn is_right_to_left(node: NodeRef, value_of: &dyn Fn(NodeRef) -> Option<Stri
             Some("auto") if node.is_html(name::input) || node.is_html(name::textarea) => {
                 return value_of(node).is_some_and(|value| starts_right_to_left(&value));
             }
-            Some("auto") => return starts_right_to_left(&auto_text(node)),
-            _ if element.local == name::bdi => return starts_right_to_left(&auto_text(node)),
+            Some("auto") => return runs_right_to_left(node),
+            _ if element.local == name::bdi => return runs_right_to_left(node),
             _ => {}
         }
     }
     false
 }
 
-/// Returns the text that decides an element with `dir=auto`: that of its
-/// descendants except those below `script`, `style`, `textarea` and `bdi`
-/// elements and below elements with a direction of their own.
-fn auto_text(node: NodeRef) -> String {
-    let mut out = String::new();
-    push_auto_text(node, &mut out);
-    out
+/// Reports whether the text in an element with `dir=auto` runs from right to
+/// left. What counts is that of its descendants except those below `script`,
+/// `style`, `textarea` and `bdi` elements and below elements with a direction
+/// of their own.
+pub(crate) fn runs_right_to_left(node: NodeRef) -> bool {
+    text_direction(node).unwrap_or(false)
 }
 
-/// Appends the text that counts for `dir=auto` below a node.
-fn push_auto_text(node: NodeRef, out: &mut String) {
+/// Returns whether the first text that has a direction in a node runs from right
+/// to left.
+fn text_direction(node: NodeRef) -> Option<bool> {
     let mut child = node.first();
     while let Some(at) = child {
         child = at.next();
         if let Some(text) = at.as_text() {
-            out.push_str(&text);
+            let found = strong_direction(&text);
+            if found.is_some() {
+                return found;
+            }
             continue;
         }
         let Some(element) = at.as_element() else {
@@ -1025,17 +1029,27 @@ fn push_auto_text(node: NodeRef, out: &mut String) {
                     .any(|known| value.eq_ignore_ascii_case(known))
             });
         if !skipped {
-            push_auto_text(at, out);
+            let found = text_direction(at);
+            if found.is_some() {
+                return found;
+            }
         }
     }
+    None
 }
 
-/// Reports whether the first character with a strong direction, a letter or a
-/// direction mark, runs from right to left.
+/// Reports whether the first character with a strong direction runs from right to
+/// left.
 fn starts_right_to_left(text: &str) -> bool {
+    strong_direction(text).unwrap_or(false)
+}
+
+/// Returns whether the first character with a strong direction, a letter or a
+/// direction mark, runs from right to left.
+fn strong_direction(text: &str) -> Option<bool> {
     text.chars()
         .find(|c| c.is_alphabetic() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}'))
-        .is_some_and(|c| {
+        .map(|c| {
             matches!(u32::from(c), 0x200f | 0x590..=0x8ff | 0xfb1d..=0xfdff | 0xfe70..=0xfeff | 0x10800..=0x10fff | 0x1e800..=0x1efff)
         })
 }

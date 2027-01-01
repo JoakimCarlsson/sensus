@@ -141,6 +141,7 @@ impl Web {
                 return false;
             }
             self.info(around).is_near.set(Some(true));
+            around.touch_shown();
         }
         true
     }
@@ -168,7 +169,7 @@ impl Web {
             let boxes = view.tree.boxes.iter().filter(is_asked);
             let nodes = boxes.filter_map(|own| own.node);
             found = nodes.filter(|node| node.kind() == Kind::Element).collect();
-            let mut is_changed = false;
+            let mut decided = Vec::new();
             for node in &found {
                 if self.skipper_around(*node).is_some() {
                     continue;
@@ -179,10 +180,15 @@ impl Web {
                 let more = more.filter(|more| *more > 0.0);
                 let is_near = self.is_around_view(*node, MARGIN)
                     || more.is_some_and(|more| self.is_around_view(*node, &format!("{more}px")));
-                let is_near = Some(is_near);
-                is_changed |= self.info(*node).is_near.replace(is_near) != is_near;
+                if self.info(*node).is_near.get() != Some(is_near) {
+                    decided.push((*node, is_near));
+                }
             }
-            if !is_changed {
+            for (node, is_near) in &decided {
+                self.info(*node).is_near.set(Some(*is_near));
+                node.touch_shown();
+            }
+            if decided.is_empty() {
                 break;
             }
         }
@@ -194,7 +200,9 @@ impl Web {
         let mut known = own.skipping.borrow_mut();
         for node in known.iter().filter(|node| !found.contains(node)) {
             let own = self.info(*node);
-            own.is_near.set(None);
+            if own.is_near.replace(None).is_some() {
+                node.touch_shown();
+            }
             own.was_skipping.set(None);
         }
         known.retain(|node| {

@@ -390,6 +390,18 @@ impl Plan<'_> {
                 }
             }
             Change::Shown(_) => self.has_boxes = true,
+            Change::Defined(node) => self.follow_state(node, |echoes| echoes.defined),
+            Change::State(node) => self.follow_state(node, |echoes| echoes.states),
+        }
+    }
+
+    /// Follows a state of an element. The function tells for which elements that
+    /// matters by some rules.
+    fn follow_state(&mut self, node: NodeRef, reach: impl Fn(&Echoes) -> Reach) {
+        let all = self.sets.iter().map(|set| reach(set.echoes()));
+        self.spread(node, all.fold(Reach::NONE, Reach::and));
+        if self.any(|echoes| echoes.seeks_states) {
+            self.look_around(node);
         }
     }
 
@@ -433,7 +445,7 @@ impl Plan<'_> {
 
     /// Follows a change of a text in a node.
     fn follow_text(&mut self, parent: NodeRef) {
-        self.is_whole |= self.styles.ties.has_direction.get() || html_name(parent) == "textarea";
+        self.is_whole |= self.styles.ties.is_turned(parent) || html_name(parent) == "textarea";
         self.spread(parent, self.styles.ties.of(parent).empty);
         if self.any(|echoes| echoes.seeks_all) {
             self.look_around(parent);
@@ -458,7 +470,7 @@ impl Plan<'_> {
         let before = self.known(child);
         let is_element = child.kind() == Kind::Element;
         let ties = &self.styles.ties;
-        let mut is_whole = ties.has_direction.get()
+        let mut is_whole = ties.is_turned(parent)
             || ties.has_slotted.get()
             || parent.kind() == Kind::Document
             || PARTICULAR.contains(&html_name(parent));
@@ -845,6 +857,8 @@ impl Styles {
             | Change::Attribute(node, ..)
             | Change::Text(node)
             | Change::Shown(node)
+            | Change::Defined(node)
+            | Change::State(node)
             | Change::Child { parent: node, .. } => *node,
         });
         let Some(document) = first

@@ -1,6 +1,7 @@
 //! Which elements a change of one element can matter for, as far as that
 //! follows from the selectors of style sheets.
 
+use crate::matching::runs_right_to_left;
 use crate::property::Property;
 use crate::selector::{Combinator, Compound, PseudoElement, Selector, SelectorList, Simple, State};
 use dom::{Atom, FastMap, FastSet, NodeRef, STYLED};
@@ -86,6 +87,8 @@ pub struct Echoes {
     names: FastMap<(Sort, Atom), Reach>,
     /// For which elements a state of an element matters.
     pub states: Reach,
+    /// For which elements matters whether an element is defined.
+    pub defined: Reach,
     /// The names inside of `:has()`.
     sought: FastSet<(Sort, Atom)>,
     /// Whether what is inside of `:has()` can depend on any change.
@@ -213,6 +216,10 @@ impl Echoes {
             Simple::Id(name) => self.add_name(Sort::Id, *name, reach),
             Simple::Class(name) => self.add_name(Sort::Class, *name, reach),
             Simple::Attribute(test) => self.add_name(Sort::Attribute, test.name.exact, reach),
+            Simple::State(State::Defined) => {
+                self.states = self.states.and(reach);
+                self.defined = self.defined.and(reach);
+            }
             Simple::State(_) | Simple::Custom(_) | Simple::TransitionType(_) => {
                 self.asks_validity |= matches!(
                     simple,
@@ -344,8 +351,9 @@ pub struct Ties {
     asked: RefCell<FastMap<NodeRef, Asked>>,
     /// The elements from which `:has()` was looked at.
     anchors: RefCell<FastMap<NodeRef, Vec<Sought>>>,
-    /// Whether the direction of a text was asked for.
-    pub has_direction: Cell<bool>,
+    /// The elements whose direction follows from their text and was asked for,
+    /// with whether that is from right to left.
+    directed: RefCell<FastMap<NodeRef, bool>>,
     /// Whether it was asked what slots show.
     pub has_slotted: Cell<bool>,
     /// The attributes whose values went into styles.
@@ -374,6 +382,24 @@ impl Ties {
             };
             *side = side.and(reach);
         });
+    }
+
+    /// Notes that the text of an element was asked for its direction, and whether
+    /// that is from right to left.
+    pub fn ask_direction(&self, node: NodeRef, is_reversed: bool) {
+        node.flags.set(node.flags.get() | STYLED);
+        self.directed.borrow_mut().insert(node, is_reversed);
+    }
+
+    /// Reports whether an element has another direction now because of what
+    /// changed in a node.
+    pub fn is_turned(&self, node: NodeRef) -> bool {
+        let directed = self.directed.borrow();
+        !directed.is_empty()
+            && std::iter::successors(Some(node), |node| node.parent()).any(|node| {
+                let known = directed.get(&node);
+                known.is_some_and(|known| *known != runs_right_to_left(node))
+            })
     }
 
     /// Notes that `:has()` was looked at from an element.
@@ -418,13 +444,14 @@ impl Ties {
     pub fn forget(&self, node: NodeRef) {
         self.asked.borrow_mut().remove(&node);
         self.anchors.borrow_mut().remove(&node);
+        self.directed.borrow_mut().remove(&node);
     }
 
     /// Forgets all.
     pub fn clear(&self) {
         self.asked.borrow_mut().clear();
         self.anchors.borrow_mut().clear();
-        self.has_direction.set(false);
+        self.directed.borrow_mut().clear();
         self.has_slotted.set(false);
         self.attributes.borrow_mut().clear();
         self.taken.borrow_mut().clear();

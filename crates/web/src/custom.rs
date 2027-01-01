@@ -720,6 +720,7 @@ impl Web {
             return result;
         }
         info.custom.set(CustomState::Custom);
+        node.touch_defined();
         if definition.is_form {
             node.touch();
             self.watch_face(node);

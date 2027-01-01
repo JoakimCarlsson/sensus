@@ -302,12 +302,12 @@ fn note_texts(changes: &Changes, edited: &mut Option<FastSet<NodeRef>>) {
 impl Web {
     /// Says that the rules of a document changed.
     pub fn sheets_changed(&self, document: NodeRef) {
-        if let Some(info) = info(document)
-            && let Some(looks) = &*info.looks.borrow()
-        {
+        let Some(info) = info(document) else { return };
+        if let Some(looks) = &*info.looks.borrow() {
             looks.is_stale.set(true);
         }
-        crate::info::bump();
+        info.motion.look_again();
+        document.touch_shown();
     }
 
     /// Says that the rules of a document or of one of its shadow trees changed.
@@ -900,6 +900,10 @@ impl Web {
         let own = self.info(node);
         let ticket = own.ticket.get();
         let document = node.owner();
+        let has_any = |rule: &Rc<css::sheet::Rule>| matches!(rule.kind, RuleKind::Import(_));
+        if !sheet.rules.borrow().iter().any(has_any) {
+            return;
+        }
         let device = self.device_for(self.global_for(document));
         let is_used = sheet.media.borrow().matches(&device);
         let rules = sheet.rules.borrow().clone();

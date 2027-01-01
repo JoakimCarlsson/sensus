@@ -542,8 +542,9 @@ impl Web {
             sides.set(now);
         }
         let looks = info.looks.borrow().clone();
-        if looks.is_some_and(|looks| looks.asks.get()) {
-            crate::info::bump();
+        if let Some(looks) = looks.filter(|looks| looks.asks.get()) {
+            looks.fitted.set(std::ptr::null());
+            info.motion.look_again();
         }
         let mut waiting = info.scroll_events.borrow_mut();
         if !waiting.contains(&target) {
