@@ -771,12 +771,11 @@ impl Web {
         if !own.is_shared {
             return own.parent.0.put(Note::Failed(own.parent.1));
         }
+        let mut all = lock(&self.shared.workers);
         self.mailbox.stop();
-        for one in lock(&self.shared.workers).iter() {
-            if Arc::ptr_eq(&one.mailbox, &self.mailbox) {
-                for (mailbox, number) in &one.clients {
-                    mailbox.put(Note::Failed(*number));
-                }
+        for one in all.extract_if(.., |one| Arc::ptr_eq(&one.mailbox, &self.mailbox)) {
+            for (mailbox, number) in one.clients {
+                mailbox.put(Note::Failed(number));
             }
         }
     }
