@@ -101,11 +101,11 @@ fn is_long(root: &Path, test: &str) -> bool {
         .next()
         .unwrap_or(test)
         .trim_start_matches('/');
-    let is_made = file.ends_with(".any.html") || file.ends_with(".window.html");
-    let file = match file.strip_suffix(".html").filter(|_| is_made) {
-        Some(start) => format!("{start}.js"),
-        None => file.to_owned(),
-    };
+    let made = [".any.", ".window."]
+        .iter()
+        .filter(|_| file.ends_with(".html"))
+        .find_map(|kind| Some(&file[..file.rfind(kind)? + kind.len()]));
+    let file = made.map_or_else(|| file.to_owned(), |start| format!("{start}js"));
     let source = std::fs::read(root.join(file)).unwrap_or_default();
     let source = String::from_utf8_lossy(&source);
     [
