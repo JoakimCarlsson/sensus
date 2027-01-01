@@ -78,6 +78,8 @@ fn answer_by_path(mut stream: BufReader<TcpStream>) {
             "/none" => b"HTTP/1.1 204 No Content\r\n\r\n",
             "/early" => b"HTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
             "/close" => b"HTTP/1.1 200 OK\r\n\r\nuntil the end",
+            "/stray" => b"TESTHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+            "/noise" => b"NOISEHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
             "/short" => b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort",
             _ => b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nX-A: \xe9\r\n\r\nbody",
         };
@@ -101,6 +103,8 @@ fn bodies_end_in_all_ways() {
         assert_eq!(text("/none"), Ok((204, String::new())));
         assert_eq!(text("/early"), Ok((200, "ok".into())));
         assert_eq!(text("/length"), Ok((200, "body".into())));
+        assert_eq!(text("/stray"), Ok((200, "ok".into())));
+        assert_eq!(text("/noise"), Err(Error::Protocol("not HTTP")));
         assert_eq!(text("/close"), Ok((200, "until the end".into())));
         assert_eq!(text("/short"), Err(Error::Incomplete));
     }

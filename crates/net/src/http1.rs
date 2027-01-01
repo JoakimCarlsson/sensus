@@ -5,6 +5,8 @@ use crate::{Error, Head, Headers, Request, Version};
 
 /// The largest status line and headers accepted.
 const MOST_HEAD: usize = 256 * 1024;
+/// The most stray bytes skipped before a status line, as many as browsers do.
+const MOST_STRAY: usize = 4;
 
 /// Writes a request. `absolute` puts the whole address in the first line, as
 /// proxies want it.
@@ -152,11 +154,11 @@ impl Reader {
             let rest = &input[used..];
             match self.state {
                 State::Head => {
-                    let Some(length) = head_length(rest)? else {
+                    let Some((start, end)) = find_head(rest)? else {
                         return Ok((used, None));
                     };
-                    used += length;
-                    let head = parse_head(&rest[..length])?;
+                    used += end;
+                    let head = parse_head(&rest[start..end])?;
                     if (100..200).contains(&head.status) && head.status != 101 {
                         return Ok((used, Some(Item::Interim)));
                     }
@@ -297,6 +299,21 @@ fn chunk_size(text: &[u8]) -> Result<u64, Error> {
         .ok()
         .and_then(|digits| u64::from_str_radix(digits, 16).ok())
         .ok_or(Error::Protocol("bad chunk"))
+}
+
+/// Returns where a status line starts and the headers with the empty line end,
+/// if they are complete. As browsers do, it skips a few stray bytes, which
+/// servers send as the body of an earlier response that has none.
+///
+/// # Errors
+///
+/// Fails when the bytes are not HTTP.
+fn find_head(input: &[u8]) -> Result<Option<(usize, usize)>, Error> {
+    let most = input.len().min(MOST_STRAY);
+    let start = (0..=most).find(|start| head_length(&input[*start..]).is_ok());
+    let start = start.unwrap_or(0);
+    let length = head_length(&input[start..])?;
+    Ok(length.map(|length| (start, start + length)))
 }
 
 /// Returns the length of the status line and headers with the empty line, if
