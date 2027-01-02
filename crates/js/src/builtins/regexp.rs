@@ -59,6 +59,22 @@ fn searched(chars: Chars<'_>) -> Text<'_> {
 impl Vm {
     /// Returns a compiled pattern, which is kept for the next time.
     fn compile_regex(&self, source: JsStr, flags: JsStr) -> Result<Rc<Regex>> {
+        let place = (source.as_ptr() as usize, flags.as_ptr() as usize);
+        let patterns = &self.state.quick.patterns;
+        if let Some(regex) = patterns.borrow().get(&place) {
+            return Ok(regex.clone());
+        }
+        let regex = self.find_regex(source, flags)?;
+        let mut known = patterns.borrow_mut();
+        if known.len() >= 512 {
+            known.clear();
+        }
+        known.insert(place, regex.clone());
+        Ok(regex)
+    }
+
+    /// Returns a compiled pattern by its text, or compiles it.
+    fn find_regex(&self, source: JsStr, flags: JsStr) -> Result<Rc<Regex>> {
         let cache_key = {
             let mut key = Builder::with_capacity(source.len() + flags.len() + 1);
             key.push_chars(flags.chars());

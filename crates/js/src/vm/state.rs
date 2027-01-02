@@ -150,7 +150,7 @@ pub struct State {
     /// What property accesses found lately.
     pub(super) finds: Finds,
     /// What short ways need.
-    pub(super) quick: Quick,
+    pub(crate) quick: Quick,
 }
 
 unsafe impl Trace for State {

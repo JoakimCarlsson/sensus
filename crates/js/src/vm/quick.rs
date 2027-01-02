@@ -7,7 +7,9 @@ use crate::shape::Attributes;
 use crate::string::{JsStr, Str};
 use crate::symbol::Key;
 use crate::value::{Kind, Result, Type, Value};
+use dom::FastMap;
 use gc::{Marker, Trace};
+use regex::Regex;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -64,6 +66,9 @@ pub struct Quick {
     /// The latest names of loops by shape. They are forgotten rather than marked
     /// when the heap is collected.
     trails: RefCell<Vec<Option<Trail>>>,
+    /// Compiled patterns by the addresses of the pattern and the flags, forgotten
+    /// like the names.
+    pub(crate) patterns: RefCell<FastMap<(usize, usize), Rc<Regex>>>,
     /// The state of all prototypes and the realm for which the flags of regular
     /// expressions were found unchanged.
     flags: Cell<Option<(u32, usize)>>,
@@ -76,6 +81,7 @@ impl Default for Quick {
             types: std::array::from_fn(|_| Cell::new(None)),
             nothing: Cell::new(None),
             trails: RefCell::new((0..MOST_TRAILS).map(|_| None).collect()),
+            patterns: RefCell::default(),
             flags: Cell::new(None),
         }
     }
@@ -87,6 +93,7 @@ unsafe impl Trace for Quick {
         self.types.iter().for_each(|name| name.trace(marker));
         self.nothing.trace(marker);
         self.trails.borrow_mut().fill_with(|| None);
+        self.patterns.borrow_mut().clear();
         self.flags.set(None);
     }
 }

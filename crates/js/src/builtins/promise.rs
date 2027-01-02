@@ -24,10 +24,29 @@ pub enum PromiseState {
 pub struct Capability {
     /// The promise.
     pub promise: Value,
-    /// Resolves it.
+    /// Resolves it. This is `undefined` if the engine settles it directly.
     pub resolve: Value,
-    /// Rejects it.
+    /// Rejects it. This is `undefined` if the engine settles it directly.
     pub reject: Value,
+}
+
+impl Capability {
+    /// Returns a promise of the engine's own kind that needs no functions, as
+    /// no script gets to see them.
+    fn direct(promise: Obj) -> Capability {
+        Capability {
+            promise: promise.into(),
+            resolve: Value::UNDEFINED,
+            reject: Value::UNDEFINED,
+        }
+    }
+
+    /// Returns the promise if the engine settles it directly.
+    fn as_direct(&self) -> Option<Obj> {
+        self.promise
+            .as_object()
+            .filter(|_| self.resolve.is_undefined())
+    }
 }
 
 unsafe impl Trace for Capability {
@@ -405,6 +424,14 @@ impl Vm {
         } else {
             Err(self.throw(result))
         };
+        if let Some(next) = next
+            && let Some(promise) = next.as_direct()
+        {
+            return match result {
+                Ok(value) => self.resolve_promise(promise, value),
+                Err(_) => self.reject_promise(promise, self.take_exception()),
+            };
+        }
         let (settle, value) = match (result, next) {
             (Ok(value), Some(next)) => (next.resolve, value),
             (Err(_), Some(next)) => (next.reject, self.take_exception()),
@@ -585,7 +612,11 @@ fn then(vm: &Vm, args: &Args) -> Result {
     };
     let own = vm.class_of(Proto::Promise);
     let constructor = vm.species(promise, own)?;
-    let next = vm.new_capability(constructor)?;
+    let next = if constructor == own {
+        Capability::direct(vm.new_promise())
+    } else {
+        vm.new_capability(constructor)?
+    };
     let reaction = Reaction::Call {
         fulfilled: callable(args.get(0)),
         rejected: callable(args.get(1)),
