@@ -218,19 +218,32 @@ impl<'s> Chars<'s> {
     }
 }
 
+/// How many places a search tests at once.
+const LANES: usize = 32;
+
 /// Finds the first place where bytes occur in others.
 fn find_bytes(text: &[u8], needle: &[u8]) -> Option<usize> {
-    let first = needle[0];
-    let mut from = 0;
-    while from + needle.len() <= text.len() {
-        let end = text.len() - needle.len() + 1;
-        from += text[from..end].iter().position(|c| *c == first)?;
-        if text[from..from + needle.len()] == *needle {
-            return Some(from);
+    let (first, last) = (needle[0], needle[needle.len() - 1]);
+    let places = (text.len() + 1).checked_sub(needle.len())?;
+    let (starts, ends) = (&text[..places], &text[needle.len() - 1..]);
+    let is_found = |at: &usize| {
+        starts[*at] == first && ends[*at] == last && text[*at..*at + needle.len()] == *needle
+    };
+    let (start_lanes, rest) = starts.as_chunks::<LANES>();
+    let (end_lanes, _) = ends.as_chunks::<LANES>();
+    for (index, (starts, ends)) in start_lanes.iter().zip(end_lanes).enumerate() {
+        let may_match = starts
+            .iter()
+            .zip(ends)
+            .fold(false, |any, (a, b)| any | ((*a == first) & (*b == last)));
+        if may_match {
+            let from = index * LANES;
+            if let Some(at) = (from..from + LANES).find(is_found) {
+                return Some(at);
+            }
         }
-        from += 1;
     }
-    None
+    (places - rest.len()..places).find(is_found)
 }
 
 impl Str {
@@ -709,6 +722,20 @@ mod tests {
         assert_eq!(text.rfind(Chars::Latin1(b"abc"), 9), Some(3));
         let wide: Vec<u16> = "abd".encode_utf16().collect();
         assert_eq!(text.find(Chars::Wide(&wide), 0), Some(6));
+    }
+
+    #[test]
+    fn searches_find_every_place_of_a_long_text() {
+        for count in 1..5 {
+            for place in 0..100 {
+                let mut text = vec![b'.'; 104];
+                text[place..place + count].fill(b'x');
+                let needle = vec![b'x'; count];
+                let text = Chars::Latin1(&text);
+                assert_eq!(text.find(Chars::Latin1(&needle), 0), Some(place));
+                assert_eq!(text.find(Chars::Latin1(&needle), place + 1), None);
+            }
+        }
     }
 
     #[test]
