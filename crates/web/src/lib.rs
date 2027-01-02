@@ -129,6 +129,7 @@ pub mod transition;
 pub mod tree;
 pub mod trusted;
 pub mod typed;
+pub mod voyage;
 pub mod vtt;
 pub mod wasm;
 pub mod watch;
@@ -216,7 +217,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     touch::CLASSES,
     transfer::CLASSES,
     transition::CLASSES,
-    crossing::CLASSES,
+    voyage::CLASSES,
     geometry::CLASSES,
     picture::CLASSES,
     media::CLASSES,

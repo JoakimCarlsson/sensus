@@ -81,7 +81,7 @@ fn can_focus(web: &Web, node: NodeRef) -> bool {
 }
 
 /// Returns what in an element gets the focus because of `autofocus`.
-fn autofocus_in(web: &Web, top: NodeRef) -> Option<NodeRef> {
+pub fn autofocus_in(web: &Web, top: NodeRef) -> Option<NodeRef> {
     let wanted: Vec<NodeRef> = top
         .descendants()
         .filter(|node| attribute(*node, name::autofocus).is_some())

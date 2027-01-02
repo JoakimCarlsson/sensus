@@ -259,6 +259,7 @@ impl Web {
         if from == to {
             return;
         }
+        self.note_refocus(document);
         if let Some(from) = from {
             if let Some(inner) = crate::info::info(from).and_then(|info| info.window.get())
                 && let Some(scope) = self.scope_of(inner)

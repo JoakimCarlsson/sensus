@@ -653,6 +653,14 @@ impl Web {
         }
     }
 
+    /// Scrolls a document to a place at once.
+    pub fn scroll_document(&self, document: NodeRef, to: (f64, f64)) {
+        if let Some((scene, view)) = self.view_of(document) {
+            let what = Scroller::Window(document);
+            self.scroll_to(&scene, &view, what, to, Way::To, Some(false));
+        }
+    }
+
     /// Scrolls everything around an element so that it is seen. The positions
     /// say where it should be along lines and along blocks, as each scroll
     /// container writes them.

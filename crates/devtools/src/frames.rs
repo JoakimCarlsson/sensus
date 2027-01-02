@@ -19,6 +19,7 @@ use web::document::Ready;
 use web::fetching::{Mode, Request, Response};
 use web::navigation::{How, Opening};
 use web::passkeys::Passkey;
+use web::voyage::Errand;
 use web::watch::Watcher;
 use web::worker::Failure;
 
@@ -289,7 +290,7 @@ fn navigate(
     let before = current_ticket(web, window);
     web.note_address_given(window, false);
     agent.is_going.set(true);
-    let may_leave = web.send(window, window, request, How::Push);
+    let may_leave = web.send(window, window, request, How::Push, Errand::default());
     agent.is_going.set(false);
     let ticket = current_ticket(web, window);
     let mut shown = object! { "frameId": agent.frame_id(place) };
