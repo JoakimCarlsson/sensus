@@ -64,6 +64,8 @@ const CLASS_OF: [u8; SMALL_LIMIT / GRAIN + 1] = class_table();
 const FIRST_THRESHOLD: usize = 16 << 20;
 /// The most free blocks that keep their memory until the next collection.
 const MOST_WARM: usize = 512;
+/// How many blocks of other sizes are swept before a new one is taken.
+const SWEPT_AT_ONCE: usize = 2;
 
 /// Computes [`CLASS_OF`].
 const fn class_table() -> [u8; SMALL_LIMIT / GRAIN + 1] {
@@ -347,15 +349,21 @@ impl Heap {
                 return at as *mut u8;
             }
             let next = class.unswept.borrow_mut().pop();
-            if let Some(number) = next {
-                self.sweep(number, Some(class));
-                let free = class.free.get();
-                if !free.is_null() {
-                    class
-                        .free
-                        .set(unsafe { free.cast::<*mut u8>().add(1).read() });
-                    return free;
+            let is_emptied = match next {
+                Some(number) => self.sweep(number, Some(class)),
+                None => {
+                    self.sweep_some();
+                    true
                 }
+            };
+            let free = class.free.get();
+            if !free.is_null() {
+                class
+                    .free
+                    .set(unsafe { free.cast::<*mut u8>().add(1).read() });
+                return free;
+            }
+            if !is_emptied {
                 continue;
             }
             let number = self.take_blocks(1);
@@ -364,6 +372,20 @@ impl Heap {
             self.init_block(start, size);
             class.bump.set(start + FIRST);
             class.limit.set(start + BLOCK);
+        }
+    }
+
+    /// Sweeps a few blocks of any size that wait since the last collection, so
+    /// that the next one finds little left to do and their memory is used
+    /// before that of new blocks.
+    fn sweep_some(&self) {
+        for _ in 0..SWEPT_AT_ONCE {
+            let next = self
+                .classes
+                .iter()
+                .find_map(|class| class.unswept.borrow_mut().pop());
+            let Some(number) = next else { return };
+            self.sweep(number, None);
         }
     }
 
@@ -479,8 +501,8 @@ impl Heap {
     /// Finds everything reachable. The rest is freed as space is needed.
     pub fn collect(&self) {
         self.paused.set(self.paused.get() + 1);
-        self.finish_sweep();
         self.cool();
+        self.finish_sweep();
         self.clear_marks();
         let mut marker = Marker::new();
         for root in self.roots.borrow().iter() {
@@ -604,12 +626,18 @@ impl Heap {
 
     /// Runs the destructor of a cell and marks the cell unused.
     fn free_cell(&self, cell: *mut u8) {
+        self.drop_cell(cell);
+        unsafe { cell.cast::<*const Info>().write(ptr::null()) };
+    }
+
+    /// Runs the destructor of a cell if it is used and has one.
+    #[inline]
+    fn drop_cell(&self, cell: *mut u8) {
         unsafe {
-            let slot = cell.cast::<*const Info>();
-            if let Some(drop) = slot.read().as_ref().and_then(|info| info.drop) {
+            let info = cell.cast::<*const Info>().read().as_ref();
+            if let Some(drop) = info.and_then(|info| info.drop) {
                 drop(cell.add(HEADER));
             }
-            slot.write(ptr::null());
         }
     }
 
@@ -643,20 +671,27 @@ impl Heap {
 
     /// Frees the unmarked cells of a block. With a class given, its free list
     /// receives them; an entirely empty block is returned instead unless it is
-    /// the one the class still takes untouched cells from.
-    fn sweep(&self, number: u32, class: Option<&Class>) {
+    /// the one the class still takes untouched cells from. Returns whether it was.
+    fn sweep(&self, number: u32, class: Option<&Class>) -> bool {
         let start = self.address(number);
         let block = start as *mut Block;
         let (size, end) = unsafe { ((*block).cell_size, (*block).end) };
+        let owner = &self.classes[CLASS_OF[size / GRAIN] as usize];
+        let is_current = owner.limit.get() == start + BLOCK;
+        let is_dead = unsafe { (*block).marks.iter().all(|word| *word == 0) };
+        if is_dead && !is_current {
+            for at in (start + FIRST..end).step_by(size) {
+                self.drop_cell(at as *mut u8);
+            }
+            self.free_blocks(number, 1);
+            return true;
+        }
         let mut chain = ptr::null_mut();
-        let mut alive = false;
         let mut at = start + FIRST;
         while at < end {
             let cell = at as *mut u8;
             unsafe {
-                if (*block).is_marked(at) {
-                    alive = true;
-                } else {
+                if !(*block).is_marked(at) {
                     if !cell.cast::<*const Info>().read().is_null() {
                         self.free_cell(cell);
                     }
@@ -666,15 +701,12 @@ impl Heap {
             }
             at += size;
         }
-        let owner = &self.classes[CLASS_OF[size / GRAIN] as usize];
-        let current = owner.limit.get() == start + BLOCK;
-        if !alive && !current {
-            self.free_blocks(number, 1);
-        } else if let Some(class) = class {
+        if let Some(class) = class {
             class.free.set(chain);
         } else {
             self.append_free(owner, chain);
         }
+        false
     }
 
     /// Puts a chain of free cells in front of a class's free list.
