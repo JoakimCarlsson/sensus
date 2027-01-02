@@ -3,6 +3,10 @@
 use js::vm::Vm;
 use std::time::Instant;
 
+/// Where all memory comes from, as in the browser.
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
+
 /// Runs the files named on the command line in one engine.
 fn main() {
     let vm = Vm::new();

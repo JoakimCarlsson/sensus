@@ -15,3 +15,6 @@ locale.workspace = true
 regex.workspace = true
 time.workspace = true
 unicode.workspace = true
+
+[dev-dependencies]
+heap.workspace = true

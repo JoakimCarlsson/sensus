@@ -172,6 +172,7 @@ version = "0.1.0"
 dependencies = [
  "dom",
  "gc",
+ "heap",
  "locale",
  "regex",
  "time",
