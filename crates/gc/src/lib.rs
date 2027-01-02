@@ -128,6 +128,15 @@ impl<T> Gc<T> {
         self.ptr == other.ptr
     }
 
+    /// Counts memory the value got outside the heap after it was made, like
+    /// [`Heap::add_external`].
+    #[inline]
+    pub fn add_external(self, bytes: usize) {
+        let block = (self.as_ptr() as usize & !(heap::BLOCK - 1)) as *const heap::Block;
+        let count = unsafe { &*(*block).bytes };
+        count.set(count.get() + bytes);
+    }
+
     /// Forgets the type of the value.
     #[inline(always)]
     pub fn erase(self) -> AnyGc {

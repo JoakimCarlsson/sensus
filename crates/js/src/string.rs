@@ -220,6 +220,8 @@ impl<'s> Chars<'s> {
 
 /// How many places a search tests at once.
 const LANES: usize = 32;
+/// How many places a search tests one by one before that.
+const NEAR: usize = 12;
 
 /// Finds the first place where bytes occur in others.
 fn find_bytes(text: &[u8], needle: &[u8]) -> Option<usize> {
@@ -229,6 +231,9 @@ fn find_bytes(text: &[u8], needle: &[u8]) -> Option<usize> {
     let is_found = |at: &usize| {
         starts[*at] == first && ends[*at] == last && text[*at..*at + needle.len()] == *needle
     };
+    if let Some(at) = (0..places.min(NEAR)).find(is_found) {
+        return Some(at);
+    }
     let (start_lanes, rest) = starts.as_chunks::<LANES>();
     let (end_lanes, _) = ends.as_chunks::<LANES>();
     for (index, (starts, ends)) in start_lanes.iter().zip(end_lanes).enumerate() {
@@ -361,6 +366,32 @@ impl Str {
         string
     }
 
+    /// Makes the concatenation of several strings, which have a length together,
+    /// at once.
+    pub(crate) fn flat<I: Iterator<Item = JsStr>>(
+        heap: &Heap,
+        length: usize,
+        parts: impl Fn() -> I,
+    ) -> JsStr {
+        let wide = parts().any(|part| part.is_wide());
+        let string = Self::allocate(heap, length, wide);
+        let mut done = 0;
+        for part in parts() {
+            let count = part.len();
+            unsafe {
+                if wide {
+                    let start = string.behind().cast::<u16>().add(done);
+                    part.write_to(std::slice::from_raw_parts_mut(start, count));
+                } else {
+                    let start = string.behind().add(done);
+                    part.write_to(std::slice::from_raw_parts_mut(start, count));
+                }
+            }
+            done += count;
+        }
+        string
+    }
+
     /// Makes a part of a string.
     pub fn substring(heap: &Heap, string: JsStr, start: usize, end: usize) -> JsStr {
         let length = end - start;
@@ -464,6 +495,8 @@ impl Str {
             self.data.set(data);
         }
         self.flags.set((self.flags.get() & !ROPE) | OWNED);
+        let this: *const Str = self;
+        unsafe { Gc::from_ptr(this.cast_mut()) }.add_external(layout.size());
     }
 
     /// Copies the characters to memory of the same length.

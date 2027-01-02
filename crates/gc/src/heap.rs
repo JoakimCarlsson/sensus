@@ -62,6 +62,8 @@ const CLASSES: [usize; 32] = [
 const CLASS_OF: [u8; SMALL_LIMIT / GRAIN + 1] = class_table();
 /// Bytes allocated before the first collection.
 const FIRST_THRESHOLD: usize = 16 << 20;
+/// The most free blocks that keep their memory until the next collection.
+const MOST_WARM: usize = 128;
 
 /// Computes [`CLASS_OF`].
 const fn class_table() -> [u8; SMALL_LIMIT / GRAIN + 1] {
@@ -85,6 +87,8 @@ pub(crate) struct Block {
     cell_size: usize,
     /// Address just past the last cell handed out.
     end: usize,
+    /// The count of bytes of the heap the block belongs to.
+    pub(crate) bytes: *const Cell<usize>,
     /// One bit for each grain that starts a marked cell.
     marks: [u64; MARK_WORDS],
 }
@@ -165,12 +169,15 @@ pub struct Heap {
     uses: RefCell<Vec<Use>>,
     /// Single blocks that were emptied and can be used again.
     spare: RefCell<Vec<u32>>,
+    /// Free blocks that still have their memory, as it is likely to be needed
+    /// again soon.
+    warm: RefCell<Vec<u32>>,
     /// Allocation state of each size class.
     classes: [Class; CLASSES.len()],
     /// Highest address of the owning thread's stack.
     stack_top: usize,
-    /// Bytes allocated and still thought alive.
-    bytes: Cell<usize>,
+    /// Bytes allocated and still thought alive. Every block knows the place.
+    bytes: Box<Cell<usize>>,
     /// Bytes at which the next collection starts.
     threshold: Cell<usize>,
     /// Bytes the last collection left.
@@ -206,6 +213,7 @@ impl Heap {
             ready: Cell::new(0),
             uses: RefCell::default(),
             spare: RefCell::default(),
+            warm: RefCell::default(),
             classes: std::array::from_fn(|_| Class {
                 free: Cell::new(ptr::null_mut()),
                 bump: Cell::new(0),
@@ -213,7 +221,7 @@ impl Heap {
                 unswept: RefCell::default(),
             }),
             stack_top: sys::stack_top(),
-            bytes: Cell::new(0),
+            bytes: Box::default(),
             threshold: Cell::new(FIRST_THRESHOLD),
             live: Cell::new(0),
             paused: Cell::new(0),
@@ -379,6 +387,7 @@ impl Heap {
             (start as *mut Block).write(Block {
                 cell_size,
                 end: start + FIRST,
+                bytes: &raw const *self.bytes,
                 marks: [0; MARK_WORDS],
             });
         }
@@ -392,6 +401,8 @@ impl Heap {
     /// Panics when the reservation or the memory is used up.
     fn take_blocks(&self, count: usize) -> u32 {
         let first = self.find_blocks(count);
+        let taken = first..first + count as u32;
+        self.warm.borrow_mut().retain(|own| !taken.contains(own));
         let end = first as usize + count;
         let ready = self.ready.get();
         let (from, to) = match end > ready {
@@ -461,6 +472,7 @@ impl Heap {
         if self.bytes.get() >= self.live.get() + least {
             self.collect_if_allowed();
             self.finish_sweep();
+            self.cool();
         }
     }
 
@@ -468,6 +480,7 @@ impl Heap {
     pub fn collect(&self) {
         self.paused.set(self.paused.get() + 1);
         self.finish_sweep();
+        self.cool();
         self.clear_marks();
         let mut marker = Marker::new();
         for root in self.roots.borrow().iter() {
@@ -600,14 +613,28 @@ impl Heap {
         }
     }
 
-    /// Returns blocks and the memory behind them.
+    /// Returns blocks and the memory behind them, except for some that are kept
+    /// warm.
     fn free_blocks(&self, first: u32, count: u32) {
-        unsafe { sys::discard(self.address(first) as *mut u8, count as usize * BLOCK) };
+        let all = first..first + count;
+        let mut warm = self.warm.borrow_mut();
+        if warm.len() + count as usize <= MOST_WARM {
+            warm.extend(all.clone());
+        } else {
+            unsafe { sys::discard(self.address(first) as *mut u8, count as usize * BLOCK) };
+        }
         let mut uses = self.uses.borrow_mut();
         let mut spare = self.spare.borrow_mut();
-        for number in first..first + count {
+        for number in all {
             uses[number as usize] = Use::Free;
             spare.push(number);
+        }
+    }
+
+    /// Returns the memory of free blocks that nothing needed for a while.
+    fn cool(&self) {
+        for number in self.warm.take() {
+            unsafe { sys::discard(self.address(number) as *mut u8, BLOCK) };
         }
     }
 
