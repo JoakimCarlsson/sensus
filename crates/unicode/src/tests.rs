@@ -183,6 +183,36 @@ fn lines_are_broken() {
     });
 }
 
+/// Returns a text with a bar at every place where a line can end.
+fn parted(text: &str) -> String {
+    let rules = LineRules {
+        is_practical: true,
+        ..LineRules::default()
+    };
+    let mut ends = Vec::new();
+    line_breaks(text, rules, |at, _| ends.push(at));
+    let mut made = text.to_owned();
+    for at in ends.into_iter().rev() {
+        made.insert(at, '|');
+    }
+    made
+}
+
+#[test]
+fn words_without_spaces_are_found() {
+    assert_eq!(parted("ภาษาไทยภาษาไทย"), "ภาษา|ไทย|ภาษา|ไทย");
+    assert_eq!(parted("ภาษาខ្មែរ"), "ภาษา|ខ្មែរ");
+    assert_eq!(parted("ភាសាខ្មែរភាសាខ្មែរ"), "ភាសាខ្មែរ|ភាសាខ្មែរ");
+    assert_eq!(parted("မြန်မာစာမြန်မာစာ"), "မြန်မာ|စာ|မြန်မာ|စာ");
+    assert_eq!(parted("ພາສາລາວພາສາລາວ"), "ພາສາ|ລາວ|ພາສາ|ລາວ");
+    let mut found = Vec::new();
+    segment::words("ไทย ภาษาไทย", |at| found.push(at));
+    assert_eq!(found, [9, 10, 22]);
+    for c in ['\u{e40}', '\u{e31}', '\u{17d2}', '\u{1039}', 'ก', 'ໆ'] {
+        parted(&c.to_string().repeat(50));
+    }
+}
+
 #[test]
 fn words_are_found() {
     let mut found = Vec::new();

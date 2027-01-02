@@ -1,6 +1,7 @@
 //! Where lines can be broken, after annex 14 of the Unicode standard.
 
 use crate::property::{Category, LineClass, category, is_east_asian, is_pictographic, line_class};
+use crate::unspaced::{is_known, word_ends};
 use LineClass::{
     AI, AK, AL, AP, AS, B2, BA, BB, BK, CB, CJ, CL, CM, CP, CR, EB, EM, EX, GL, H2, H3, HH, HL, HY,
     ID, IN, IS, JL, JT, JV, LF, NL, NS, NU, OP, PO, PR, QU, RI, SA, SG, SP, SY, VF, VI, WJ, XX, ZW,
@@ -162,7 +163,7 @@ fn bond_of(mark: char) -> Bond {
 }
 
 /// Reports whether a line can end between two letters of scripts without spaces
-/// between words. Words are not known, but vowels that are written before or
+/// between words if their words are not known: vowels that are written before or
 /// after their consonant stay with it.
 fn can_part(one: Item, next: Item) -> bool {
     let leads = matches!(one.c, '\u{e40}'..='\u{e44}' | '\u{ec0}'..='\u{ec4}');
@@ -460,6 +461,14 @@ pub fn line_breaks(text: &str, rules: LineRules, mut found: impl FnMut(usize, bo
     }
     let items = items(text, rules);
     let is_word = |class: LineClass| matches!(class, AL | HL | NU);
+    let words = std::cell::OnceCell::new();
+    let can_part = |one: Item, next: Item| {
+        if !is_known(one.c) || !is_known(next.c) {
+            return can_part(one, next);
+        }
+        let ends = words.get_or_init(|| word_ends(text));
+        ends.binary_search(&(one.end as usize)).is_ok()
+    };
     for at in 1..items.len() {
         let (one, next) = (items[at - 1], items[at]);
         let must = match one.class {

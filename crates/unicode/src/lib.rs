@@ -9,6 +9,7 @@ mod phrase;
 mod property;
 pub mod segment;
 mod sets;
+mod unspaced;
 
 pub use hyphen::Hyphens;
 pub use idna::{domain_to_ascii, domain_to_unicode};
