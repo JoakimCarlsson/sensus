@@ -3747,7 +3747,8 @@ impl Engine<'_> {
         all
     }
 
-    /// Adds the ends of elements that directly follow a line to it.
+    /// Adds the ends of elements that directly follow a line to it, and the empty
+    /// elements between and after them.
     fn take_closes(
         &self,
         paragraph: &Paragraph,
@@ -3759,25 +3760,66 @@ impl Engine<'_> {
     ) {
         while cursor.at == 0
             && let Some(item) = paragraph.items.get(cursor.item)
-            && matches!(item.kind, ItemKind::Close)
         {
-            let edges = self.inline_edges(item.id, axes, base);
-            let is_left = self.axes(item.id).is_reversed;
-            let own = if is_left { edges.left } else { edges.right };
-            line.items.push(LineItem {
-                item: cursor.item,
-                start: item.start,
-                end: item.end,
-                width: own,
-                fragment: None,
-                margins: edges,
-                has_hyphen: false,
-                is_tail: false,
-            });
-            *width += own;
-            Rc::make_mut(&mut cursor.open).pop();
-            cursor.item += 1;
+            let end = match item.kind {
+                ItemKind::Close => cursor.item + 1,
+                _ => match self.end_of_empty(paragraph, cursor.item) {
+                    Some(end) => end,
+                    None => break,
+                },
+            };
+            for at in cursor.item..end {
+                let item = &paragraph.items[at];
+                let is_open = matches!(item.kind, ItemKind::Open);
+                if !is_open && !matches!(item.kind, ItemKind::Close) {
+                    continue;
+                }
+                let edges = self.inline_edges(item.id, axes, base);
+                let is_left = is_open != self.axes(item.id).is_reversed;
+                let own = if is_left { edges.left } else { edges.right };
+                line.items.push(LineItem {
+                    item: at,
+                    start: item.start,
+                    end: item.end,
+                    width: own,
+                    fragment: None,
+                    margins: edges,
+                    has_hyphen: false,
+                    is_tail: false,
+                });
+                *width += own;
+                let open = Rc::make_mut(&mut cursor.open);
+                if is_open {
+                    open.push(item.id);
+                } else {
+                    open.pop();
+                }
+            }
+            cursor.item = end;
         }
+    }
+
+    /// Returns the place after an element that starts at a place if it has
+    /// neither content nor margins, borders or padding.
+    fn end_of_empty(&self, paragraph: &Paragraph, start: usize) -> Option<usize> {
+        let mut depth = 0;
+        for (at, item) in paragraph.items.iter().enumerate().skip(start) {
+            match item.kind {
+                ItemKind::Open | ItemKind::Close
+                    if self.has_edges(item) || !matches!(self.tree[item.id].kind, Kind::Inline) =>
+                {
+                    return None;
+                }
+                ItemKind::Open => depth += 1,
+                ItemKind::Close => depth -= 1,
+                ItemKind::Text(_) if depth > 0 && item.start == item.end => {}
+                _ => return None,
+            }
+            if depth == 0 {
+                return Some(at + 1);
+            }
+        }
+        None
     }
 
     /// Returns the width of the spaces at the end of a line.
