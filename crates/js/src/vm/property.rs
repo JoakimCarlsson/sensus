@@ -133,7 +133,7 @@ unsafe impl Trace for ArgumentsData {
 
 /// An element of a typed array a key stands for.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TypedKey {
+pub(super) enum TypedKey {
     /// This index, which may be too large.
     Index(usize),
     /// A number that can never be an index.
@@ -182,7 +182,7 @@ impl Vm {
 
     /// Returns the element of a typed array a key stands for, if it looks like
     /// a number.
-    fn typed_key(&self, key: Key) -> Option<TypedKey> {
+    pub(super) fn typed_key(&self, key: Key) -> Option<TypedKey> {
         if let Some(index) = key.as_index() {
             return Some(TypedKey::Index(index as usize));
         }

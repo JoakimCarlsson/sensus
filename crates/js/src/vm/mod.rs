@@ -2,6 +2,7 @@
 
 mod convert;
 pub mod coverage;
+mod finds;
 mod function;
 mod generator;
 mod hooks;
@@ -34,6 +35,7 @@ use crate::shape::Shape;
 use crate::symbol::{Atoms, Key};
 use crate::value::{Kind, Value};
 use dom::FastMap;
+use finds::Finds;
 use gc::{Gc, Heap, Marker, Trace, Weak};
 use regex::Regex;
 use std::cell::{Cell, RefCell};
@@ -500,6 +502,7 @@ impl Vm {
             last_input: Cell::new(Value::UNDEFINED),
             waits: RefCell::default(),
             loads: RefCell::default(),
+            finds: Finds::default(),
         });
         heap.add_root(move |marker| {
             marker.mark(state);

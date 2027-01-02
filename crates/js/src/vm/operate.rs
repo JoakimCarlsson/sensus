@@ -86,45 +86,6 @@ impl Vm {
         Ok(Object::with(self, kind, shape, value))
     }
 
-    /// Reads a property and notes where it was found.
-    pub(super) fn get_cached(&self, value: Value, cache: &Cache) -> Result {
-        let key = cache.key;
-        let start = self.lookup_start(value, key)?;
-        if !start.shape().is_dictionary() {
-            let mut next = Some(start);
-            while let Some(object) = next {
-                if object.kind() >= Kind::Proxy {
-                    break;
-                }
-                if object.is_lazy() {
-                    self.resolve(object, key);
-                }
-                if let Some(place) = object.find(key) {
-                    let is_getter = place.attributes.is_accessor();
-                    if is_getter {
-                        let pair = unsafe { object.load(place.slot).cast::<Accessor>() };
-                        if object == start || pair.getter.is_undefined() {
-                            break;
-                        }
-                    }
-                    cache.shape.set(Some(start.shape()));
-                    cache.next.set(is_getter.then_some(start.shape()));
-                    cache.holder.set((object != start).then_some(object));
-                    cache.slot.set(place.slot);
-                    cache.epoch.set(self.epoch.get());
-                    break;
-                }
-                if !matches!(object.kind(), Kind::Object | Kind::Platform)
-                    && self.own_ordinary(object, key).is_some()
-                {
-                    break;
-                }
-                next = object.proto();
-            }
-        }
-        self.get_from(start, key, value)
-    }
-
     /// Assigns to a property and notes where it is.
     pub(super) fn set_cached(
         &self,

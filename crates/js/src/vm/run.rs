@@ -572,7 +572,12 @@ impl Vm {
                             tri!(Err(self.fail(ErrorKind::Type, &message)))
                         }
                         let key = tri!(self.to_key(index));
-                        let value = tri!(self.get_value(object, key));
+                        let is_named = object.is_object() && key.as_index().is_none();
+                        let value = if is_named {
+                            tri!(self.get_named(object, key, None))
+                        } else {
+                            tri!(self.get_value(object, key))
+                        };
                         set!(op.a, value);
                     }
                     Code::SetIndex => {

@@ -1,6 +1,7 @@
 //! What all programs of an engine share: common keys, symbols and the value
 //! that was thrown last.
 
+use super::finds::Finds;
 use super::stack::Stack;
 use super::{ErrorKind, Load, Place, Realm};
 use crate::builtins::promise::Job;
@@ -145,10 +146,13 @@ pub struct State {
     pub waits: RefCell<Vec<AsyncWait>>,
     /// What the host loads modules for, by ticket.
     pub loads: RefCell<FastMap<u32, Load>>,
+    /// What property accesses found lately.
+    pub(super) finds: Finds,
 }
 
 unsafe impl Trace for State {
     fn trace(&self, marker: &mut Marker) {
+        self.finds.clear();
         self.keys.trace(marker);
         self.exception.trace(marker);
         if let Some((value, place)) = self.origin.get() {
