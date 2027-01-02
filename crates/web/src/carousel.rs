@@ -36,6 +36,17 @@ pub struct Carousel {
     asked: RefCell<Vec<NodeRef>>,
 }
 
+impl Carousel {
+    /// Forgets elements that are gone.
+    pub fn forget_dead(&mut self, is_alive: impl Fn(&NodeRef) -> bool) {
+        self.columns.retain(|node, _| is_alive(node));
+        self.markers.retain(|(node, _), _| is_alive(node));
+        self.links.retain(|node, _| is_alive(node));
+        self.open.retain(|node, _| is_alive(node));
+        self.asked.borrow_mut().retain(is_alive);
+    }
+}
+
 impl PartialEq for Carousel {
     fn eq(&self, other: &Carousel) -> bool {
         self.columns == other.columns

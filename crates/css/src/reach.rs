@@ -454,6 +454,16 @@ impl Ties {
         self.directed.borrow_mut().remove(&node);
     }
 
+    /// Forgets elements that are gone, and what was asked in scopes that are.
+    pub fn forget_dead(&self, is_alive: &impl Fn(&NodeRef) -> bool) {
+        self.asked.borrow_mut().retain(|node, _| is_alive(node));
+        self.directed.borrow_mut().retain(|node, _| is_alive(node));
+        self.anchors.borrow_mut().retain(|node, all| {
+            all.retain(|own| own.scope.iter().chain(&own.host).all(is_alive));
+            is_alive(node)
+        });
+    }
+
     /// Forgets all.
     pub fn clear(&self) {
         self.asked.borrow_mut().clear();

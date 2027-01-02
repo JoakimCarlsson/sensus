@@ -1346,6 +1346,14 @@ impl PseudoStyles {
         self.others.retain(|(known, _), _| *known != node);
     }
 
+    /// Forgets the styles of elements that are gone.
+    fn forget_dead(&mut self, is_alive: &impl Fn(&NodeRef) -> bool) {
+        for styles in &mut self.usual {
+            styles.retain(|node, _| is_alive(node));
+        }
+        self.others.retain(|(node, _), _| is_alive(node));
+    }
+
     /// Forgets all styles.
     fn clear(&mut self) {
         self.usual.iter_mut().for_each(FastMap::clear);
@@ -2005,6 +2013,27 @@ impl Styles {
         self.touched.borrow_mut().take();
         self.has_lent.set(false);
         self.advance();
+    }
+
+    /// Forgets nodes that are gone, as nothing here keeps them. This has to be
+    /// done whenever the heap is collected.
+    pub fn forget_dead(&self, is_alive: impl Fn(&NodeRef) -> bool) {
+        self.scopes.borrow_mut().retain(|node, _| is_alive(node));
+        self.cache.borrow_mut().retain(|node, _| is_alive(node));
+        self.calm.borrow_mut().retain(|node, _| is_alive(node));
+        self.marks.borrow_mut().retain(|node, _| is_alive(node));
+        let mut overlays = self.overlays.borrow_mut();
+        overlays.retain(|(node, _), _| is_alive(node));
+        let mut starts = self.starts.borrow_mut();
+        starts.retain(|(_, node), _| is_alive(node));
+        self.pseudos.borrow_mut().forget_dead(&is_alive);
+        self.calm_pseudos.borrow_mut().forget_dead(&is_alive);
+        self.spoiled.borrow_mut().retain(|(node, _)| is_alive(node));
+        if let Some(touched) = &mut *self.touched.borrow_mut() {
+            touched.retain(&is_alive);
+        }
+        self.looked.set(None);
+        self.ties.forget_dead(&is_alive);
     }
 
     /// Works out the style of an element and its pseudo-elements again, and

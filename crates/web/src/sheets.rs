@@ -17,7 +17,7 @@ use css::style::Style;
 use css::{Property, Word};
 use dom::{Change, Changes, FastMap, FastSet, NodeRef, Quirks, Tree, name};
 use encoding::Encoding;
-use gc::{Gc, Marker, Trace};
+use gc::{Gc, Marker, Trace, Weak};
 use js::object::Obj;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -133,6 +133,26 @@ pub struct Looks {
 unsafe impl Trace for Looks {
     fn trace(&self, marker: &mut Marker) {
         self.stale_trees.borrow().trace(marker);
+        marker.defer_weak(self);
+    }
+}
+
+impl Weak for Looks {
+    fn propagate(&self, _: &mut Marker) -> bool {
+        false
+    }
+
+    fn clear(&self, marker: &Marker) {
+        let is_alive = |node: &NodeRef| marker.is_marked(*node);
+        self.styles.forget_dead(is_alive);
+        self.moving.borrow_mut().retain(is_alive);
+        if let Some(edited) = &mut *self.edited.borrow_mut() {
+            edited.retain(is_alive);
+        }
+        self.seen.borrow_mut().retain(|node, _| is_alive(node));
+        let mut options = self.options.borrow_mut();
+        options.retain(|(node, _), _| is_alive(node));
+        self.carousel.borrow_mut().forget_dead(is_alive);
     }
 }
 
@@ -443,8 +463,14 @@ impl Web {
         }
     }
 
-    /// Returns the styles of a document, with its rules as they are now.
+    /// Returns the styles of a document, with its rules as they are now. The heap
+    /// is not collected meanwhile, as nothing else keeps nodes that left.
     pub fn looks(&self, document: NodeRef) -> Rc<Looks> {
+        self.heap.pause(|| self.renewed_looks(document))
+    }
+
+    /// Brings the styles of a document up to date.
+    fn renewed_looks(&self, document: NodeRef) -> Rc<Looks> {
         let info = info(document).expect("the document has data");
         let known = info.looks.borrow().clone();
         let looks = known.unwrap_or_else(|| {

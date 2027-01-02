@@ -489,6 +489,27 @@ fn pseudo_elements_without_content_have_styles_for_programs_only() {
     });
 }
 
+/// Has styles forget an element as if the heap had been collected without it.
+#[test]
+fn styles_forget_elements_that_are_gone() {
+    let heap = Heap::new();
+    heap.pause(|| {
+        let markup = "<!DOCTYPE html><p></p><b></b>";
+        let document = html::parse(&heap, markup, html::Options::default());
+        let find = |name| query_all(document, &SelectorList::parse(name).unwrap())[0];
+        let nodes = [find("p"), find("b")];
+        let styles = Styles::default();
+        let width = |node| styles.style(node, &Plain).get(Property::WIDTH).to_string();
+        assert_eq!(nodes.map(width), ["auto", "auto"]);
+        for node in nodes {
+            let element = node.as_element().unwrap();
+            element.set_attribute(Atom::new("style"), "width: 7px");
+        }
+        styles.forget_dead(|node| *node != nodes[0]);
+        assert_eq!(nodes.map(width), ["7px", "auto"]);
+    });
+}
+
 /// Puts values in place of `var()` in sources of several shapes.
 #[test]
 fn sources_are_filled_like_any_text() {
