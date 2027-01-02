@@ -265,6 +265,19 @@ fn heading_offset(node: NodeRef) -> i32 {
     sum
 }
 
+/// What came of a try to match the parts of a selector.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Outcome {
+    /// All match.
+    Fits,
+    /// They do not, and an earlier sibling or an ancestor farther away may.
+    TrySibling,
+    /// They do not, and only an ancestor farther away may.
+    TryAncestor,
+    /// They do not, whichever ancestor is tried.
+    Never,
+}
+
 /// Reports whether the document of a node is in quirks mode.
 pub(crate) fn in_quirks(node: NodeRef) -> bool {
     node.owner()
@@ -358,23 +371,25 @@ impl<'e> Matcher<'e> {
     /// Reports whether an element matches a selector, apart from its
     /// pseudo-element.
     pub fn matches_one(&self, selector: &Selector, node: NodeRef) -> bool {
-        self.matches_from(&selector.parts, node)
+        self.try_from(&selector.parts, node) == Outcome::Fits
     }
 
-    /// Reports whether an element matches the first of the parts, and others
-    /// match the rest.
-    fn matches_from(&self, parts: &[(Compound, Combinator)], node: NodeRef) -> bool {
+    /// Tests whether an element matches the first of the parts, and others match
+    /// the rest. A way that failed is not tried again from farther away if that
+    /// cannot help, as each way would then be tried as often as there are
+    /// elements for all parts before it.
+    fn try_from(&self, parts: &[(Compound, Combinator)], node: NodeRef) -> Outcome {
         let Some(((compound, combinator), rest)) = parts.split_first() else {
-            return true;
+            return Outcome::Fits;
         };
         if !self.matches_compound(compound, node) {
-            return false;
+            return Outcome::TrySibling;
         }
         if rest.is_empty() {
-            return true;
+            return Outcome::Fits;
         }
         if self.is_nameless {
-            return false;
+            return Outcome::Never;
         }
         let inner = Matcher {
             reach: match self.ties {
@@ -383,25 +398,29 @@ impl<'e> Matcher<'e> {
             },
             ..*self
         };
-        if matches!(combinator, Combinator::Next | Combinator::Later) {
+        let is_beside = matches!(combinator, Combinator::Next | Combinator::Later);
+        if is_beside {
             self.note_around(node, false);
         }
         let mut at = node;
         loop {
-            let next = match combinator {
-                Combinator::Descendant | Combinator::Child => self.parent(at),
-                Combinator::Next | Combinator::Later => previous_element(at),
+            let next = match is_beside {
+                true => previous_element(at),
+                false => self.parent(at),
             };
             let Some(next) = next else {
-                return false;
+                return match is_beside {
+                    true => Outcome::TryAncestor,
+                    false => Outcome::Never,
+                };
             };
-            if inner.matches_from(rest, next) {
-                return true;
+            let outcome = inner.try_from(rest, next);
+            match (outcome, combinator) {
+                (Outcome::Fits | Outcome::Never, _) | (_, Combinator::Next) => return outcome,
+                (_, Combinator::Child) => return Outcome::TryAncestor,
+                (Outcome::TryAncestor, Combinator::Later) => return outcome,
+                _ => at = next,
             }
-            if matches!(combinator, Combinator::Child | Combinator::Next) {
-                return false;
-            }
-            at = next;
         }
     }
 
@@ -492,16 +511,12 @@ impl<'e> Matcher<'e> {
                 element.id() == *id
                     || (!element.id().is_empty()
                         && in_quirks(node)
-                        && element.id().as_str().eq_ignore_ascii_case(id.as_str()))
+                        && id.is_any_folded(&[element.id()]))
             }
             Simple::Class(class) => {
                 let classes = element.classes();
                 classes.contains(class)
-                    || (!classes.is_empty()
-                        && in_quirks(node)
-                        && classes
-                            .iter()
-                            .any(|other| other.as_str().eq_ignore_ascii_case(class.as_str())))
+                    || (!classes.is_empty() && in_quirks(node) && class.is_any_folded(&classes))
             }
             Simple::Attribute(test) => matches_attribute(test, node, element),
             Simple::State(State::HasSlotted) => {

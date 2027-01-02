@@ -3,6 +3,8 @@
 use crate::block::Source;
 use crate::cascade::PseudoKey;
 use crate::cascade::Styles;
+use crate::matching::Matcher;
+use crate::selector::{Combinator, Compound};
 use crate::sheet::Sheet;
 use crate::{Plain, Property, SelectorList, Specificity, query_all};
 use dom::{Atom, NodeRef};
@@ -65,6 +67,91 @@ fn combinators_and_simple_tests() {
 
 /// Looks up ids and classes, whose case matters only in documents that are not
 /// in quirks mode.
+/// Reports whether an element matches the parts of a selector by trying every
+/// way.
+fn matches_slowly(matcher: &Matcher, parts: &[(Compound, Combinator)], node: NodeRef) -> bool {
+    let Some(((compound, combinator), rest)) = parts.split_first() else {
+        return true;
+    };
+    if !matcher.matches_compound(compound, node) {
+        return false;
+    }
+    if rest.is_empty() {
+        return true;
+    }
+    let is_element = |node: &NodeRef| node.as_element().is_some();
+    let parent = |node: &NodeRef| node.parent().filter(is_element);
+    let before = |node: &NodeRef| {
+        std::iter::successors(node.previous(), |node| node.previous()).find(is_element)
+    };
+    let all: Vec<NodeRef> = match combinator {
+        Combinator::Descendant => std::iter::successors(parent(&node), parent).collect(),
+        Combinator::Child => parent(&node).into_iter().collect(),
+        Combinator::Later => std::iter::successors(before(&node), before).collect(),
+        Combinator::Next => before(&node).into_iter().collect(),
+    };
+    all.into_iter()
+        .any(|node| matches_slowly(matcher, rest, node))
+}
+
+/// Compares matches of many selectors with those of trying every way.
+#[test]
+fn ways_that_cannot_match_are_left_out() {
+    let mut state = 7u64;
+    let mut pick = |most: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (state >> 33) % most
+    };
+    let names = ["a", "b", "i", "u"];
+    for _ in 0..40 {
+        let (mut markup, mut depth) = ("<!DOCTYPE html>".to_owned(), 0);
+        for _ in 0..60 {
+            if depth > 0 && pick(5) < 2 {
+                markup.push_str("</x-y>");
+                depth -= 1;
+            } else {
+                let name = names[pick(4) as usize];
+                markup.push_str(&format!("<x-y class={name}>"));
+                depth += 1;
+            }
+        }
+        let heap = Heap::new();
+        heap.pause(|| {
+            let document = html::parse(&heap, &markup, html::Options::default());
+            let all = query_all(document, &SelectorList::parse("x-y").unwrap());
+            for _ in 0..60 {
+                let mut text = format!(".{}", names[pick(4) as usize]);
+                for _ in 0..1 + pick(5) {
+                    let combinator = [" ", " ", ">", "+", "~"][pick(5) as usize];
+                    text.push_str(&format!("{combinator}.{}", names[pick(4) as usize]));
+                }
+                let list = SelectorList::parse(&text).unwrap();
+                let matcher = Matcher::new(&Plain);
+                for node in &all {
+                    let wanted = matches_slowly(&matcher, &list.0[0].parts, *node);
+                    let found = matcher.matches_one(&list.0[0], *node);
+                    assert_eq!(found, wanted, "{text} in {markup}");
+                }
+            }
+        });
+    }
+}
+
+/// Matches a selector that could be tried in more ways than there is time for.
+#[test]
+fn long_selectors_take_little_time() {
+    let heap = Heap::new();
+    heap.pause(|| {
+        let markup = format!("<!DOCTYPE html>{}", "<div>".repeat(200));
+        let document = html::parse(&heap, &markup, html::Options::default());
+        let text = format!("p {}", "div ".repeat(40));
+        let list = SelectorList::parse(&text).unwrap();
+        assert!(query_all(document, &list).is_empty());
+    });
+}
+
 #[test]
 fn case_matters_outside_of_quirks_mode() {
     let heap = Heap::new();

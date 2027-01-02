@@ -73,6 +73,8 @@ struct Table {
     numbers: FastMap<&'static str, u32>,
     /// Strings by atom number.
     strings: Vec<&'static str>,
+    /// The numbers of their ASCII-lowercase forms by atom number.
+    lower: Vec<u32>,
 }
 
 impl Table {
@@ -82,13 +84,38 @@ impl Table {
         for (number, string) in STATIC.iter().enumerate() {
             numbers.insert(*string, number as u32);
         }
-        Table {
+        let mut table = Table {
             numbers,
             strings: STATIC.to_vec(),
+            lower: (0..STATIC.len() as u32).collect(),
+        };
+        for (number, string) in STATIC.iter().enumerate() {
+            if has_uppercase(string) {
+                table.lower[number] = table.intern(&string.to_ascii_lowercase());
+            }
         }
+        table
+    }
+
+    /// Returns the number of a string, which gets one if it has none.
+    fn intern(&mut self, string: &str) -> u32 {
+        if let Some(number) = self.numbers.get(string) {
+            return *number;
+        }
+        let lower = has_uppercase(string).then(|| self.intern(&string.to_ascii_lowercase()));
+        let number = self.strings.len() as u32;
+        let stored: &'static str = Box::leak(string.into());
+        self.strings.push(stored);
+        self.lower.push(lower.unwrap_or(number));
+        self.numbers.insert(stored, number);
+        number
     }
 }
 
+/// Reports whether a string has ASCII letters that are uppercase.
+fn has_uppercase(string: &str) -> bool {
+    string.bytes().any(|byte| byte.is_ascii_uppercase())
+}
 thread_local! {
     static TABLE: RefCell<Table> = RefCell::new(Table::new());
 }
@@ -99,16 +126,7 @@ impl Atom {
 
     /// Interns `string`.
     pub fn new(string: &str) -> Atom {
-        TABLE.with_borrow_mut(|table| {
-            if let Some(number) = table.numbers.get(string) {
-                return Atom(*number);
-            }
-            let number = table.strings.len() as u32;
-            let stored: &'static str = Box::leak(string.into());
-            table.strings.push(stored);
-            table.numbers.insert(stored, number);
-            Atom(number)
-        })
+        TABLE.with_borrow_mut(|table| Atom(table.intern(string)))
     }
 
     /// Returns the atom of `string` if something interned it before.
@@ -139,12 +157,16 @@ impl Atom {
 
     /// Returns the atom of the ASCII-lowercase form.
     pub fn to_lowercase(self) -> Atom {
-        let string = self.as_str();
-        if string.bytes().any(|byte| byte.is_ascii_uppercase()) {
-            Atom::new(&string.to_ascii_lowercase())
-        } else {
-            self
-        }
+        TABLE.with_borrow(|table| Atom(table.lower[self.0 as usize]))
+    }
+
+    /// Reports whether any of some atoms is this one if the case of ASCII letters
+    /// does not matter.
+    pub fn is_any_folded(self, others: &[Atom]) -> bool {
+        TABLE.with_borrow(|table| {
+            let lower = |atom: Atom| table.lower[atom.0 as usize];
+            others.iter().any(|other| lower(*other) == lower(self))
+        })
     }
 }
 
