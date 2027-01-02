@@ -11,6 +11,7 @@ mod namespace;
 mod operate;
 mod property;
 mod proxy;
+mod quick;
 mod resource;
 mod run;
 mod source;
@@ -18,13 +19,14 @@ mod stack;
 mod state;
 
 pub use convert::{Hint, parse_big};
-pub use function::{Args, BoundData, FunctionData, NativeData, NativeFn};
+pub use function::{Args, BoundData, FunctionData, NativeData, NativeFn, StepFn};
 pub use generator::{GeneratorData, Resume};
 pub use hooks::{Hooks, OuterData};
 pub use module::{Host, Load, Module};
 pub use operate::{IsArguments, PrivateMethod, PrivateMethods};
 pub use property::{ArgumentsData, Descriptor, Property};
 pub use proxy::ProxyData;
+pub(crate) use quick::add_step;
 pub use source::Place;
 pub(crate) use source::global_eval;
 pub use state::{Keys, State};
@@ -279,6 +281,10 @@ pub struct Realm {
     pub eval: Cell<Value>,
     /// The first value of `RegExp.prototype.exec`.
     pub exec: Cell<Value>,
+    /// The first getters for the flags of regular expressions by their key.
+    pub(crate) flag_getters: RefCell<Vec<(Key, Value)>>,
+    /// The first iterating method of arrays and `next` of what it returns.
+    pub(crate) array_steps: Cell<(Value, Value)>,
     /// The first value of `Iterator`.
     pub iterator_class: Cell<Value>,
     /// The first value of `Array.prototype.toString`.
@@ -349,6 +355,13 @@ unsafe impl Trace for Realm {
         self.thrower.trace(marker);
         self.eval.trace(marker);
         self.exec.trace(marker);
+        for (key, getter) in &*self.flag_getters.borrow() {
+            key.trace(marker);
+            getter.trace(marker);
+        }
+        let (values, next) = self.array_steps.get();
+        values.trace(marker);
+        next.trace(marker);
         self.iterator_class.trace(marker);
         self.array_text.trace(marker);
         self.fallback.trace(marker);
@@ -503,6 +516,7 @@ impl Vm {
             waits: RefCell::default(),
             loads: RefCell::default(),
             finds: Finds::default(),
+            quick: quick::Quick::default(),
         });
         heap.add_root(move |marker| {
             marker.mark(state);
@@ -565,6 +579,7 @@ impl Vm {
             }
             let nothing = NativeData {
                 function: |_, _| Ok(Value::UNDEFINED),
+                step: Cell::new(None),
                 captures: Vec::new(),
                 realm: Cell::new(None),
                 host: (0, 0),
@@ -609,6 +624,8 @@ impl Vm {
                 thrower: Cell::new(Value::UNDEFINED),
                 eval: Cell::new(Value::EMPTY),
                 exec: Cell::new(Value::EMPTY),
+                flag_getters: RefCell::default(),
+                array_steps: Cell::new((Value::EMPTY, Value::EMPTY)),
                 iterator_class: Cell::new(Value::UNDEFINED),
                 array_text: Cell::new(Value::UNDEFINED),
                 fallback: Cell::new(Value::UNDEFINED),

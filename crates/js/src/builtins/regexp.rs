@@ -155,7 +155,7 @@ impl Vm {
     /// Returns a string for a range of another one, or `undefined`.
     fn part(&self, text: JsStr, range: Option<(usize, usize)>) -> Value {
         range.map_or(Value::UNDEFINED, |(start, end)| {
-            Str::substring(&self.heap, text, start, end).into()
+            self.part_of(text, start, end).into()
         })
     }
 
@@ -516,6 +516,19 @@ const FLAG_GETTERS: [NativeFn; 8] = [
 
 /// Returns the flags of a regular expression as text.
 fn flags_text(vm: &Vm, object: Obj) -> Result<String> {
+    if let Some(data) = object.data::<RegExpData>()
+        && vm.has_first_flags(object)
+    {
+        let given = data.flags.get();
+        let has = |letter: char| {
+            given
+                .chars()
+                .units()
+                .any(|unit| u32::from(unit) == letter.into())
+        };
+        let letters = FLAGS.iter().map(|(_, letter)| *letter);
+        return Ok(letters.filter(|letter| has(*letter)).collect());
+    }
     let flags = vm.get(object, vm.key("flags"))?;
     Ok(vm.to_str(flags)?.to_string())
 }
@@ -1206,6 +1219,10 @@ pub(super) fn install(vm: &Vm) {
     for ((name, _), getter) in FLAGS.into_iter().zip(FLAG_GETTERS) {
         vm.add_getter(proto, vm.key(name), name, getter);
     }
+    let names = FLAGS.iter().map(|(name, _)| *name).chain(["flags"]);
+    let first = |key: Key| vm.own_ordinary(proto, key).map(|own| (key, own.value));
+    let getters = names.filter_map(|name| first(vm.key(name))).collect();
+    *vm.realm().flag_getters.borrow_mut() = getters;
     let iterator = vm.proto(Proto::RegExpStringIterator);
     vm.add_methods(iterator, &[("next", 0, match_next)]);
     vm.add_tag(iterator, "RegExp String Iterator");

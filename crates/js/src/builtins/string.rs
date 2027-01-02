@@ -1,5 +1,6 @@
 //! `String`.
 
+use super::iterator::show_step;
 use super::regexp::{Matched, expand};
 use crate::number;
 use crate::object::Object;
@@ -7,7 +8,7 @@ use crate::shape::Attributes;
 use crate::string::{Builder, Chars, JsStr, Str};
 use crate::symbol::Key;
 use crate::value::{Kind, Result, Value};
-use crate::vm::{Args, ErrorKind, NativeFn, Proto, Vm};
+use crate::vm::{Args, ErrorKind, NativeFn, Proto, Vm, add_step};
 use gc::{Marker, Trace};
 use std::cell::Cell;
 use unicode::Form;
@@ -46,6 +47,10 @@ fn construct(vm: &Vm, args: &Args) -> Result {
 
 /// `String.fromCharCode`
 fn from_char_code(vm: &Vm, args: &Args) -> Result {
+    if let [value] = args.list {
+        let unit = number::to_int32(vm.to_number(*value)?) as u16;
+        return Ok(vm.letter(unit).into());
+    }
     let mut text = Builder::with_capacity(args.list.len());
     for value in args.list {
         text.push(number::to_int32(vm.to_number(*value)?) as u16);
@@ -97,8 +102,7 @@ fn at(vm: &Vm, args: &Args) -> Result {
     if at < 0.0 || at >= text.len() as f64 {
         return Ok(Value::UNDEFINED);
     }
-    let at = at as usize;
-    Ok(Str::substring(&vm.heap, text, at, at + 1).into())
+    Ok(vm.letter(text.chars().at(at as usize)).into())
 }
 
 /// `String.prototype.charAt`
@@ -108,8 +112,7 @@ fn char_at(vm: &Vm, args: &Args) -> Result {
     if at < 0.0 || at >= text.len() as f64 {
         return Ok(vm.text(""));
     }
-    let at = at as usize;
-    Ok(Str::substring(&vm.heap, text, at, at + 1).into())
+    Ok(vm.letter(text.chars().at(at as usize)).into())
 }
 
 /// `String.prototype.charCodeAt`
@@ -436,20 +439,21 @@ fn split(vm: &Vm, args: &Args) -> Result {
     }
     let limit = limit as usize;
     if separator.is_empty() {
+        result.reserve_dense(vm, text.len().min(limit));
         for at in 0..text.len().min(limit) {
-            vm.push(result, Str::substring(&vm.heap, text, at, at + 1).into());
+            vm.push(result, vm.letter(text.chars().at(at)).into());
         }
         return Ok(result.into());
     }
     let mut done = 0;
     while let Some(at) = text.chars().find(separator.chars(), done) {
-        vm.push(result, Str::substring(&vm.heap, text, done, at).into());
+        vm.push(result, vm.part_of(text, done, at).into());
         if result.dense().len() == limit {
             return Ok(result.into());
         }
         done = at + separator.len();
     }
-    let rest = Str::substring(&vm.heap, text, done, text.len());
+    let rest = vm.part_of(text, done, text.len());
     vm.push(result, rest.into());
     Ok(result.into())
 }
@@ -768,21 +772,25 @@ fn iterate(vm: &Vm, args: &Args) -> Result {
     Ok(Object::with(vm, Kind::Object, shape, data).into())
 }
 
-/// `next` of iterators of strings.
-fn iterator_next(vm: &Vm, args: &Args) -> Result {
-    let this = args.this.as_object();
+/// Returns the next character of an iterator of a string, or nothing at the end.
+fn iterator_step(vm: &Vm, this: Value) -> Result<Option<Value>> {
+    let this = this.as_object();
     let data = this.as_ref().and_then(|this| this.data::<StringIterator>());
     let Some(data) = data else {
         return Err(vm.fail_receiver("String Iterator", "next"));
     };
     let at = data.at.get();
     if at >= data.text.len() {
-        return Ok(vm.new_iterator_result(Value::UNDEFINED, true).into());
+        return Ok(None);
     }
     let end = at + data.text.chars().code_point(at).1;
     data.at.set(end);
-    let part = Str::substring(&vm.heap, data.text, at, end);
-    Ok(vm.new_iterator_result(part.into(), false).into())
+    Ok(Some(vm.part_of(data.text, at, end).into()))
+}
+
+/// `next` of iterators of strings.
+fn iterator_next(vm: &Vm, args: &Args) -> Result {
+    iterator_step(vm, args.this).map(|stepped| show_step(vm, stepped))
 }
 
 /// Puts text into an HTML element, for the oldest methods of strings.
@@ -893,6 +901,7 @@ pub(super) fn install(vm: &Vm) {
     vm.add_methods(proto, &OLD);
     vm.add_method(proto, keys.iterator, "[Symbol.iterator]", 0, iterate);
     let iterator = vm.proto(Proto::StringIterator);
-    vm.add_methods(iterator, &[("next", 0, iterator_next)]);
+    let next = vm.add_method(iterator, keys.next, "next", 0, iterator_next);
+    add_step(next, iterator_step);
     vm.add_tag(iterator, "String Iterator");
 }

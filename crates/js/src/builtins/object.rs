@@ -91,6 +91,16 @@ impl Vm {
         mut visit: impl FnMut(Key, Option<Value>) -> Result<()>,
         wants_value: bool,
     ) -> Result<()> {
+        if self.is_plain_data(object) {
+            let mut result = Ok(());
+            object.shape().each(|key, place| {
+                let is_wanted = place.attributes.is_enumerable() && key.as_symbol().is_none();
+                if result.is_ok() && is_wanted {
+                    result = visit(key, Some(object.load(place.slot)));
+                }
+            });
+            return result;
+        }
         for key in self.own_keys(object)?.iter() {
             if key.as_symbol().is_some() {
                 continue;
@@ -211,6 +221,9 @@ fn assign(vm: &Vm, args: &Args) -> Result {
     let target = vm.to_object(args.get(0))?;
     for source in args.list.iter().skip(1).filter(|value| !value.is_nullish()) {
         let source = vm.to_object(*source)?;
+        if vm.copy_plainly(target, source, true, |_| false) {
+            continue;
+        }
         for key in vm.own_keys(source)?.iter() {
             let own = vm.own_property(source, *key)?;
             if own.is_some_and(|own| own.attributes.is_enumerable()) {

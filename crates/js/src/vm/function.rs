@@ -48,10 +48,16 @@ impl Args<'_> {
 /// A function written in Rust.
 pub type NativeFn = fn(&Vm, &Args) -> Result;
 
+/// What the method `next` of an iterator of the library does, without an object
+/// for the result: it returns the next value, or nothing at the end.
+pub type StepFn = fn(&Vm, Value) -> Result<Option<Value>>;
+
 /// The data of a native function.
 pub struct NativeData {
     /// What it does.
     pub function: NativeFn,
+    /// What it does in short, if it is the method `next` of an iterator.
+    pub step: Cell<Option<StepFn>>,
     /// Values it holds on to.
     pub captures: Vec<Value>,
     /// The realm it belongs to.
@@ -195,6 +201,7 @@ impl Vm {
         let shape = self.root_shape(Some(realm.proto(Proto::Function)));
         let data = NativeData {
             function,
+            step: Cell::new(None),
             captures,
             realm: Cell::new(Some(realm)),
             host,
@@ -419,6 +426,7 @@ impl Vm {
     pub fn new_masked(&self, function: NativeFn) -> Obj {
         let data = NativeData {
             function,
+            step: Cell::new(None),
             captures: Vec::new(),
             realm: Cell::new(Some(self.realm())),
             host: (0, 0),

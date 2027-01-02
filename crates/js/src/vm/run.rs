@@ -143,9 +143,9 @@ impl Vm {
         }
         unsafe {
             stack.register(base).write(this);
-            stack
-                .register(base + 1)
-                .copy_from(list.as_ptr(), list.len());
+            for (at, value) in list.iter().enumerate() {
+                stack.register(base + 1 + at).write(*value);
+            }
         }
         stack.set_top(base + 1 + list.len());
         let before = self.state.realm.get();
@@ -370,19 +370,19 @@ impl Vm {
             macro_rules! finish {
                 ($value:expr) => {{
                     let value: Value = $value;
-                    let done = stack.pop();
-                    if done.is_entry {
+                    let (is_entry, instance, to) = stack.leave();
+                    if is_entry {
                         return Ok(value);
                     }
-                    let value = if done.instance.is_empty() || value.is_object() {
+                    let value = if instance.is_empty() || value.is_object() {
                         value
                     } else {
-                        done.instance
+                        instance
                     };
                     unsafe {
                         let caller = stack.frame();
                         stack
-                            .register((*caller).base + usize::from(done.to))
+                            .register((*caller).base + usize::from(to))
                             .write(value);
                     }
                     continue 'frame;
@@ -765,9 +765,18 @@ impl Vm {
                     }
                     Code::PushAll => {
                         let array = unsafe { r!(op.a).cast::<Object>() };
-                        let (iterator, next) = tri!(self.get_iterator(r!(op.b)));
-                        while let Some(value) = tri!(self.next_value(iterator, next)) {
-                            array.push_dense(self, value);
+                        let items = r!(op.b);
+                        let plain = items.as_object().filter(|own| self.gives_elements(*own));
+                        if let Some(items) = plain {
+                            array.reserve_dense(self, array.dense().len() + items.dense().len());
+                            for value in items.dense() {
+                                array.push_dense(self, *value);
+                            }
+                        } else {
+                            let (iterator, next) = tri!(self.get_iterator(items));
+                            while let Some(value) = tri!(self.next_value(iterator, next)) {
+                                array.push_dense(self, value);
+                            }
                         }
                         let count = array.dense().len() as u32;
                         unsafe { array.data_unchecked::<crate::object::ArrayData>() }
@@ -1160,7 +1169,7 @@ impl Vm {
                     }
                     Code::Not => set!(op.a, (!Self::to_bool(r!(op.b))).into()),
                     Code::Typeof => {
-                        set!(op.a, self.text(Self::type_name(r!(op.b))));
+                        set!(op.a, self.type_text(r!(op.b)));
                     }
                     Code::ToNumber => {
                         let number = tri!(self.to_number(r!(op.b)));
@@ -1188,12 +1197,15 @@ impl Vm {
                         set!(op.a, object.into());
                     }
                     Code::Concat => {
-                        let mut text = tri!(self.to_str(r!(op.b)));
-                        for at in 1..op.c {
-                            let part = tri!(self.to_str(r!(op.b + at)));
-                            text = tri!(self.concat(text, part));
+                        for at in op.b..op.b + op.c {
+                            if !r!(at).is_string() {
+                                let part = tri!(self.to_str(r!(at)));
+                                set!(at, part.into());
+                            }
                         }
-                        set!(op.a, text.into());
+                        let first = unsafe { regs.add(usize::from(op.b)) };
+                        let parts = unsafe { std::slice::from_raw_parts(first, op.c.into()) };
+                        set!(op.a, tri!(self.concat_all(parts)).into());
                     }
                     Code::SloppyThis => {
                         let this = r!(op.a);

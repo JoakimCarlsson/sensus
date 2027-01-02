@@ -2,6 +2,7 @@
 //! that was thrown last.
 
 use super::finds::Finds;
+use super::quick::Quick;
 use super::stack::Stack;
 use super::{ErrorKind, Load, Place, Realm};
 use crate::builtins::promise::Job;
@@ -148,11 +149,14 @@ pub struct State {
     pub loads: RefCell<FastMap<u32, Load>>,
     /// What property accesses found lately.
     pub(super) finds: Finds,
+    /// What short ways need.
+    pub(super) quick: Quick,
 }
 
 unsafe impl Trace for State {
     fn trace(&self, marker: &mut Marker) {
         self.finds.clear();
+        self.quick.trace(marker);
         self.keys.trace(marker);
         self.exception.trace(marker);
         if let Some((value, place)) = self.origin.get() {

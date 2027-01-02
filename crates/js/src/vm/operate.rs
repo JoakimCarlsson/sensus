@@ -3,13 +3,14 @@
 use super::{ArgumentsData, Descriptor, ErrorKind, FunctionData, Hint, Lexical, Proto, Vm};
 use crate::code::{Cache, Compiled, Env, Template, method};
 use crate::object::{Accessor, Obj, Object};
-use crate::shape::Attributes;
+use crate::shape::{Attributes, Shape};
 use crate::symbol::Key;
 use crate::syntax::ast::FunctionKind;
 use crate::value::{Kind, Result, Value};
 use gc::{Gc, Marker, Trace};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::rc::Rc;
 
 /// Marks `arguments` objects that share no variables.
 pub struct IsArguments;
@@ -23,7 +24,10 @@ pub(super) struct Names {
     /// The object.
     object: Option<Obj>,
     /// The names.
-    keys: Vec<Key>,
+    keys: Rc<[Key]>,
+    /// The shape of the object and the state of all prototypes for which all
+    /// names exist.
+    known: Option<(Gc<Shape>, u32)>,
     /// How many were taken.
     at: Cell<usize>,
 }
@@ -31,7 +35,8 @@ pub(super) struct Names {
 unsafe impl Trace for Names {
     fn trace(&self, marker: &mut Marker) {
         self.object.trace(marker);
-        self.keys.trace(marker);
+        self.keys.iter().for_each(|key| key.trace(marker));
+        self.known.map(|(shape, _)| shape).trace(marker);
     }
 }
 
@@ -539,6 +544,9 @@ impl Vm {
                 hidden.push(self.to_key(*key)?);
             }
         }
+        if self.copy_plainly(target, source, false, |key| hidden.contains(&key)) {
+            return Ok(());
+        }
         let keys = self.own_keys(source)?;
         for key in keys.iter().filter(|key| !hidden.contains(key)) {
             let Some(property) = self.own_property(source, *key)? else {
@@ -628,6 +636,9 @@ impl Vm {
     ///
     /// Fails when the iterator does.
     pub fn next_value(&self, iterator: Value, next: Value) -> Result<Option<Value>> {
+        if let Some(stepped) = self.step(iterator, next) {
+            return stepped;
+        }
         let result = self.call(next, iterator, &[])?;
         let result = self.iterator_result(result)?;
         if Self::to_bool(self.get(result, self.state.keys.done)?) {
@@ -677,18 +688,32 @@ impl Vm {
 
     /// Finds the names a `for (in)` loop goes over.
     pub(super) fn new_names(&self, value: Value) -> Result {
-        let mut keys: gc::List<Key> = gc::List::new(&self.heap);
-        let mut object = None;
-        if !value.is_nullish() {
-            let start = self.to_object(value)?;
-            object = Some(start);
-            self.visible_names(start, &mut keys)?;
-        }
-        let names = Names {
-            object,
-            keys: keys.clone(),
+        let mut names = Names {
+            object: None,
+            keys: Rc::default(),
+            known: None,
             at: Cell::new(0),
         };
+        if !value.is_nullish() {
+            let start = self.to_object(value)?;
+            names.object = Some(start);
+            let listed = self.known_names(start);
+            let mut is_known = listed.is_some();
+            let mut keys: gc::List<Key> = gc::List::new(&self.heap);
+            names.keys = match listed {
+                Some(listed) => listed,
+                None => {
+                    self.visible_names(start, &mut keys)?;
+                    let listed = Rc::from(keys.as_slice());
+                    is_known = self.keep_names(start, &listed);
+                    listed
+                }
+            };
+            names.known = is_known.then(|| (start.shape(), self.epoch.get()));
+            let result = Object::with(self, Kind::Object, self.bare_shape, names);
+            std::hint::black_box(start);
+            return Ok(result.into());
+        }
         Ok(Object::with(self, Kind::Object, self.bare_shape, names).into())
     }
 
@@ -737,7 +762,9 @@ impl Vm {
         };
         while let Some(key) = names.keys.get(names.at.get()) {
             names.at.set(names.at.get() + 1);
-            if self.has_property(object, *key)? {
+            if names.known == Some((object.shape(), self.epoch.get()))
+                || self.has_property(object, *key)?
+            {
                 return Ok(Some(key.to_value(&self.heap)));
             }
         }

@@ -290,7 +290,7 @@ impl Vm {
             {
                 let at = index as usize;
                 return Some(Property {
-                    value: Str::substring(&self.heap, string, at, at + 1).into(),
+                    value: self.part_of(string, at, at + 1).into(),
                     attributes: Attributes::ENUMERABLE,
                 });
             }
@@ -370,7 +370,17 @@ impl Vm {
     ///
     /// Fails when a getter does.
     pub fn get(&self, object: Obj, key: Key) -> Result {
-        self.get_from(object, key, object.into())
+        self.get_known(object.into(), object, key)
+    }
+
+    /// Returns the value of a property of a value that is looked up from an
+    /// object on, remembering where it was if that can help.
+    #[inline]
+    fn get_known(&self, value: Value, start: Obj, key: Key) -> Result {
+        if key.as_index().is_some() || key == self.state.keys.length {
+            return self.get_from(start, key, value);
+        }
+        self.get_named(value, key, None)
     }
 
     /// Returns the value of a property of an object as `receiver` sees it, or
@@ -454,11 +464,11 @@ impl Vm {
                 && (index as usize) < string.len()
             {
                 let at = index as usize;
-                return Ok(Str::substring(&self.heap, string, at, at + 1).into());
+                return Ok(self.part_of(string, at, at + 1).into());
             }
         }
         let start = self.lookup_start(value, key)?;
-        self.get_from(start, key, value)
+        self.get_known(value, start, key)
     }
 
     /// Returns a method, or nothing if it is `undefined` or `null`.
@@ -707,6 +717,9 @@ impl Vm {
         }
         if let Some(place) = object.find(key) {
             object.store(place.slot, value);
+            if attributes.is_accessor() {
+                object.note_change(self);
+            }
         }
         Ok(true)
     }

@@ -1,8 +1,9 @@
 //! `Array`.
 
+use crate::number::digits;
 use crate::object::{ArrayData, Obj, Object};
 use crate::shape::Attributes;
-use crate::string::Builder;
+use crate::string::{Builder, Chars};
 use crate::symbol::Key;
 use crate::value::{Kind, Result, Value};
 use crate::vm::{Args, Descriptor, ErrorKind, Proto, Vm};
@@ -54,6 +55,7 @@ impl Vm {
         object.dense().len() == data.length.get() as usize
             && data.is_writable.get()
             && object.is_extensible()
+            && !object.is_prototype()
             && object.dense_attributes() == Attributes::ALL
             && object.dense().iter().all(|value| !value.is_empty())
     }
@@ -113,6 +115,9 @@ impl Vm {
 
     /// Defines an element of a result.
     fn define_element(&self, object: Obj, index: f64, value: Value) -> Result<()> {
+        if index < f64::from(u32::MAX) && self.append(object, index as u32, value) {
+            return Ok(());
+        }
         let wanted = Descriptor::data(value, Attributes::ALL);
         self.define_or_fail(object, self.index_key(index), wanted)
     }
@@ -441,6 +446,9 @@ fn map(vm: &Vm, args: &Args) -> Result {
     let (object, length) = vm.this_list(args)?;
     let function = vm.to_function(args.get(0))?;
     let result = vm.species_array(object, length)?;
+    if result.kind() == Kind::Array {
+        result.reserve_dense(vm, object.dense().len());
+    }
     let mut at = 0.0;
     while at < length {
         if let Some(value) = vm.existing(object, at)? {
@@ -630,7 +638,7 @@ fn join_with(
     vm: &Vm,
     object: Obj,
     separator: Value,
-    show: impl Fn(Value) -> Result<crate::string::JsStr>,
+    show: impl Fn(Value, &mut Builder) -> Result<()>,
 ) -> Result {
     if vm.state.joining.borrow().contains(&object) {
         return Ok(vm.text(""));
@@ -638,7 +646,7 @@ fn join_with(
     vm.check_stack()?;
     let length = vm.length_of(object)?;
     let separator = if separator.is_undefined() {
-        vm.text(",").as_string()
+        Some(vm.letter(u16::from(b',')))
     } else {
         Some(vm.to_str(separator)?)
     };
@@ -654,7 +662,7 @@ fn join_with(
             }
             let value = vm.at(object, at)?;
             if !value.is_nullish() {
-                text.push_chars(show(value)?.chars());
+                show(value, &mut text)?;
             }
             if text.len() > (1 << 29) {
                 return Err(vm.fail(ErrorKind::Range, "Invalid string length"));
@@ -671,7 +679,13 @@ fn join_with(
 /// `Array.prototype.join`
 fn join(vm: &Vm, args: &Args) -> Result {
     let object = vm.to_object(args.this)?;
-    join_with(vm, object, args.get(0), |value| vm.to_str(value))
+    join_with(vm, object, args.get(0), |value, text| {
+        match value.as_int() {
+            Some(int) => text.push_chars(Chars::Latin1(digits(int, &mut [0; 11]))),
+            None => text.push_chars(vm.to_str(value)?.chars()),
+        }
+        Ok(())
+    })
 }
 
 /// `Array.prototype.toString`
@@ -692,9 +706,11 @@ fn to_locale_string(vm: &Vm, args: &Args) -> Result {
     let object = vm.to_object(args.this)?;
     let key = vm.key("toLocaleString");
     let list = [args.get(0), args.get(1)];
-    join_with(vm, object, Value::UNDEFINED, |value| {
+    join_with(vm, object, Value::UNDEFINED, |value, text| {
         let method = vm.get_value(value, key)?;
-        vm.to_str(vm.call(method, value, &list)?)
+        let shown = vm.to_str(vm.call(method, value, &list)?)?;
+        text.push_chars(shown.chars());
+        Ok(())
     })
 }
 
@@ -731,6 +747,7 @@ impl Vm {
                 .is_writable
                 .get()
             && object.is_extensible()
+            && !object.is_prototype()
             && object.dense_attributes() == Attributes::ALL
             && object.dense().last().is_none_or(|last| !last.is_empty())
     }

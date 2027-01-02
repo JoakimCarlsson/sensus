@@ -2,6 +2,22 @@
 
 use crate::string::Chars;
 
+/// Writes an integer into memory for its text and returns the text.
+pub fn digits(value: i32, text: &mut [u8; 11]) -> &[u8] {
+    let mut rest = value.unsigned_abs();
+    let mut at = text.len();
+    while rest > 0 || at == text.len() {
+        at -= 1;
+        text[at] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+    }
+    if value < 0 {
+        at -= 1;
+        text[at] = b'-';
+    }
+    &text[at..]
+}
+
 /// Returns the shortest digits that stand for a positive number, and the
 /// position of the decimal point relative to their start.
 pub fn shortest_digits(value: f64) -> (String, i32) {

@@ -1,10 +1,11 @@
 //! `Map`, `Set`, their weak variants, `WeakRef` and `FinalizationRegistry`.
 
+use super::iterator::show_step;
 use crate::bigint::BigInt;
 use crate::object::{Obj, Object};
 use crate::symbol::SymbolUse;
 use crate::value::{Kind, Result, Value};
-use crate::vm::{Args, ErrorKind, NativeFn, Proto, Vm};
+use crate::vm::{Args, ErrorKind, NativeFn, Proto, StepFn, Vm, add_step};
 use dom::FastMap;
 use gc::{Gc, Marker, Trace, Weak};
 use std::cell::{Cell, RefCell};
@@ -567,9 +568,9 @@ fn set_values(vm: &Vm, args: &Args) -> Result {
     iterate(vm, args.this, false, false, true)
 }
 
-/// Returns the next result of an iterator of a map or set.
-fn iterator_next(vm: &Vm, args: &Args, is_map: bool) -> Result {
-    let this = args.this.as_object();
+/// Returns the next value of an iterator of a map or set, or nothing at the end.
+fn iterator_step(vm: &Vm, this: Value, is_map: bool) -> Result<Option<Value>> {
+    let this = this.as_object();
     let data = this
         .as_ref()
         .and_then(|this| this.data::<TableIterator>())
@@ -590,24 +591,34 @@ fn iterator_next(vm: &Vm, args: &Args, is_map: bool) -> Result {
     }
     let Some(entry) = found else {
         data.object.set(None);
-        return Ok(vm.new_iterator_result(Value::UNDEFINED, true).into());
+        return Ok(None);
     };
     let value = match (data.has_keys, data.has_values) {
         (true, true) => vm.new_array(&[entry.key, entry.value]).into(),
         (true, false) => entry.key,
         _ => entry.value,
     };
-    Ok(vm.new_iterator_result(value, false).into())
+    Ok(Some(value))
+}
+
+/// Returns the next value of an iterator of a map.
+fn map_step(vm: &Vm, this: Value) -> Result<Option<Value>> {
+    iterator_step(vm, this, true)
+}
+
+/// Returns the next value of an iterator of a set.
+fn set_step(vm: &Vm, this: Value) -> Result<Option<Value>> {
+    iterator_step(vm, this, false)
 }
 
 /// `next` of iterators of maps.
 fn map_iterator_next(vm: &Vm, args: &Args) -> Result {
-    iterator_next(vm, args, true)
+    map_step(vm, args.this).map(|stepped| show_step(vm, stepped))
 }
 
 /// `next` of iterators of sets.
 fn set_iterator_next(vm: &Vm, args: &Args) -> Result {
-    iterator_next(vm, args, false)
+    set_step(vm, args.this).map(|stepped| show_step(vm, stepped))
 }
 
 /// Another set, or something that behaves like one.
@@ -1312,12 +1323,23 @@ pub(super) fn install(vm: &Vm) {
     vm.add_getter(proto, vm.key("size"), "size", set_size);
     vm.add_tag(proto, "Set");
 
-    let iterators: [(Proto, &str, NativeFn); 2] = [
-        (Proto::MapIterator, "Map Iterator", map_iterator_next),
-        (Proto::SetIterator, "Set Iterator", set_iterator_next),
+    let iterators: [(Proto, &str, NativeFn, StepFn); 2] = [
+        (
+            Proto::MapIterator,
+            "Map Iterator",
+            map_iterator_next,
+            map_step,
+        ),
+        (
+            Proto::SetIterator,
+            "Set Iterator",
+            set_iterator_next,
+            set_step,
+        ),
     ];
-    for (proto, name, next) in iterators {
-        vm.add_methods(vm.proto(proto), &[("next", 0, next)]);
+    for (proto, name, next, step) in iterators {
+        let method = vm.add_method(vm.proto(proto), vm.state.keys.next, "next", 0, next);
+        add_step(method, step);
         vm.add_tag(vm.proto(proto), name);
     }
 

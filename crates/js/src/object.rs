@@ -312,7 +312,7 @@ impl Object {
 
     /// Tells caches that they may be wrong if they depend on this object.
     #[inline(always)]
-    fn note_change(&self, vm: &Vm) {
+    pub(crate) fn note_change(&self, vm: &Vm) {
         if self.has_flag(PROTOTYPE) {
             vm.epoch.set(vm.epoch.get().wrapping_add(1));
         }

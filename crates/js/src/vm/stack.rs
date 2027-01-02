@@ -174,6 +174,25 @@ impl Stack {
         frame
     }
 
+    /// Removes the last frame, which must exist, and frees its registers. Returns
+    /// whether native code called the function, the new object it was called for
+    /// and the register of the caller for the result.
+    #[inline(always)]
+    pub(super) fn leave(&self) -> (bool, Value, u16) {
+        unsafe {
+            let frames = &mut *self.frames.get();
+            let last = frames.len() - 1;
+            let frame = frames.as_mut_ptr().add(last);
+            self.top.set((*frame).old_top);
+            let left = ((*frame).is_entry, (*frame).instance, (*frame).to);
+            frames.set_len(last);
+            if (*frame).args.capacity() != 0 {
+                (&raw mut (*frame).args).drop_in_place();
+            }
+            left
+        }
+    }
+
     /// Makes room for a function that an instruction calls with `count`
     /// arguments: removes the functions native code did not call since that only
     /// wait for the result of another one to return it. Returns where the new

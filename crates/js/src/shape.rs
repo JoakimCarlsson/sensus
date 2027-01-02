@@ -314,6 +314,25 @@ impl Shape {
         }
     }
 
+    /// Reports whether a test holds for every property.
+    pub fn all(&self, test: impl Fn(Key, Attributes) -> bool) -> bool {
+        if let Some(table) = &*self.table.borrow() {
+            let mut entries = table.entries.iter();
+            return entries.all(|own| own.key.is_none_or(|key| test(key, own.place.attributes)));
+        }
+        let mut shape = self;
+        while let Some(key) = shape.key {
+            if !test(key, shape.place.attributes) {
+                return false;
+            }
+            match shape.parent.as_deref() {
+                Some(parent) => shape = parent,
+                None => break,
+            }
+        }
+        true
+    }
+
     /// Returns the number of properties.
     pub fn count(&self) -> usize {
         match &*self.table.borrow() {

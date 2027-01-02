@@ -7,7 +7,7 @@ use crate::object::{Obj, Object};
 use crate::shape::Attributes;
 use crate::symbol::Key;
 use crate::value::{Kind, Result, Value};
-use crate::vm::{Args, ErrorKind, Proto, Resume, Vm};
+use crate::vm::{Args, ErrorKind, Proto, Resume, Vm, add_step};
 use gc::{Marker, Trace};
 use std::cell::Cell;
 
@@ -65,15 +65,15 @@ fn entries(vm: &Vm, args: &Args) -> Result {
     new_array_iterator(vm, args.this, Part::Entries)
 }
 
-/// `next` of the iterators of arrays.
-fn array_next(vm: &Vm, args: &Args) -> Result {
-    let this = args.this.as_object();
+/// Returns the next value of an iterator of an array, or nothing at the end.
+fn array_step(vm: &Vm, this: Value) -> Result<Option<Value>> {
+    let this = this.as_object();
     let Some(data) = this.as_ref().and_then(|this| this.data::<ArrayIterator>()) else {
         let message = "next was called on something that is no Array Iterator";
         return Err(vm.fail(ErrorKind::Type, message));
     };
     let Some(array) = data.array.get() else {
-        return Ok(vm.new_iterator_result(Value::UNDEFINED, true).into());
+        return Ok(None);
     };
     let index = data.next.get();
     let length = if array.kind() == Kind::TypedArray {
@@ -88,18 +88,32 @@ fn array_next(vm: &Vm, args: &Args) -> Result {
     };
     if f64::from(index) >= length {
         data.array.set(None);
-        return Ok(vm.new_iterator_result(Value::UNDEFINED, true).into());
+        return Ok(None);
     }
     data.next.set(index + 1);
     let value = match data.part {
         Part::Keys => index.into(),
-        Part::Values => vm.get(array, Key::index(index))?,
+        Part::Values => match array.dense().get(index as usize) {
+            Some(value) if array.kind() == Kind::Array && !value.is_empty() => *value,
+            _ => vm.get(array, Key::index(index))?,
+        },
         Part::Entries => {
             let value = vm.get(array, Key::index(index))?;
             vm.new_array(&[index.into(), value]).into()
         }
     };
-    Ok(vm.new_iterator_result(value, false).into())
+    Ok(Some(value))
+}
+
+/// Makes the result of a method `next` of what the iterator returned.
+pub(super) fn show_step(vm: &Vm, stepped: Option<Value>) -> Value {
+    let value = stepped.unwrap_or(Value::UNDEFINED);
+    vm.new_iterator_result(value, stepped.is_none()).into()
+}
+
+/// `next` of the iterators of arrays.
+fn array_next(vm: &Vm, args: &Args) -> Result {
+    array_step(vm, args.this).map(|stepped| show_step(vm, stepped))
 }
 
 /// `next` of generators.
@@ -245,7 +259,9 @@ pub(super) fn install(vm: &Vm) {
     vm.put(array, keys_of.iterator, method.into(), Attributes::HIDDEN);
 
     let array_iterator = vm.proto(Proto::ArrayIterator);
-    vm.add_methods(array_iterator, &[("next", 0, array_next)]);
+    let next = vm.add_method(array_iterator, keys_of.next, "next", 0, array_next);
+    add_step(next, array_step);
+    vm.realm().array_steps.set((method.into(), next.into()));
     vm.add_tag(array_iterator, "Array Iterator");
 
     let generator = vm.proto(Proto::Generator);

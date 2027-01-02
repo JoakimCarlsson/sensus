@@ -8,6 +8,9 @@ use crate::string::{JsStr, MAX_LENGTH, Str};
 use crate::value::{Kind, Result, Type, Value};
 use std::cmp::Ordering;
 
+/// A concatenation of several strings that is not longer is made at once.
+const SHORT_TEXT: usize = 256;
+
 /// What kind of primitive value is preferred.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Hint {
@@ -184,6 +187,12 @@ impl Vm {
         if let Some(string) = value.as_string() {
             return Ok(string);
         }
+        if let Some(int) = value.as_int() {
+            return Ok(match int {
+                0..=9 => self.letter(u16::from(b'0') + int as u16),
+                _ => Str::latin1(&self.heap, number::digits(int, &mut [0; 11])),
+            });
+        }
         let value = self.to_primitive(value, Hint::String)?;
         let text = match value.type_of() {
             Type::Undefined => "undefined".to_owned(),
@@ -214,6 +223,28 @@ impl Vm {
             return Err(self.fail(ErrorKind::Range, "Invalid string length"));
         }
         Ok(Str::concat(&self.heap, left, right))
+    }
+
+    /// Joins the strings in some registers. A short result is made at once.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the result is too long.
+    pub(super) fn concat_all(&self, parts: &[Value]) -> Result<JsStr> {
+        let strings = || parts.iter().filter_map(|part| part.as_string());
+        let length = strings().map(|part| part.len()).sum();
+        if length <= SHORT_TEXT {
+            return Ok(Str::flat(&self.heap, length, strings));
+        }
+        let mut text = self.letter(0);
+        for (at, part) in strings().enumerate() {
+            text = if at == 0 {
+                part
+            } else {
+                self.concat(text, part)?
+            };
+        }
+        Ok(text)
     }
 
     /// Applies `+`.
@@ -409,24 +440,6 @@ impl Vm {
     pub fn same_value_zero(a: Value, b: Value) -> bool {
         let is_nan = |value: Value| value.as_number().is_some_and(f64::is_nan);
         Self::strict_equals(a, b) || is_nan(a) && is_nan(b)
-    }
-
-    /// Returns what `typeof` says.
-    pub fn type_name(value: Value) -> &'static str {
-        match value.type_of() {
-            Type::Undefined => "undefined",
-            Type::Null => "object",
-            Type::Boolean => "boolean",
-            Type::Number => "number",
-            Type::String => "string",
-            Type::Symbol => "symbol",
-            Type::BigInt => "bigint",
-            Type::Object if value.kind() == Some(Kind::Masked) => "undefined",
-            Type::Object if value.as_object().is_some_and(|object| object.is_callable()) => {
-                "function"
-            }
-            Type::Object => "object",
-        }
     }
 }
 
