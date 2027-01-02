@@ -4,10 +4,12 @@ use super::{Entry, PseudoKey, RuleSet, Styles, shown_parent};
 use crate::matching::{Environment, Matcher};
 use crate::property::Property;
 use crate::reach::{Echoes, Reach, Sort};
-use crate::sheet::RuleKind;
+use crate::sheet::{Rule, RuleKind};
 use crate::style::Style;
 use crate::word::Word;
-use dom::{Atom, Change, Changes, FastMap, FastSet, Kind, Namespace, NodeRef, STYLED, Tree, name};
+use dom::{
+    Atom, Change, Changes, FastMap, FastSet, Kind, Namespace, NodeRef, Quirks, STYLED, Tree, name,
+};
 use std::rc::Rc;
 
 /// What a change of an attribute can matter for apart from selectors that name
@@ -606,6 +608,30 @@ impl Plan<'_> {
         }
     }
 
+    /// Marks the elements that rules which came or left are for. They are those
+    /// of a document and not of its shadow trees.
+    fn meet(&mut self, rules: &RuleSet) {
+        let others = [&rules.hosts, &rules.slotted, &rules.parts, &rules.cues];
+        let is_moving = |key: &PseudoKey| matches!(key, PseudoKey::Transition(..));
+        if others.iter().any(|list| !list.is_empty()) || rules.pseudos.keys().any(is_moving) {
+            self.is_whole = true;
+            return;
+        }
+        let nodes: Vec<NodeRef> = self.styles.cache.borrow().keys().copied().collect();
+        for node in nodes {
+            if self.styles.is_met(rules, None, node, self.live) {
+                self.spread(node, Reach::OWN);
+            }
+            for key in rules.pseudos.keys() {
+                if self.styles.is_met(rules, Some(*key), node, self.live) {
+                    self.spread(node, Reach::OWN.and(Reach::INNER));
+                    self.styles.touch(node);
+                    self.has_boxes = true;
+                }
+            }
+        }
+    }
+
     /// Works out the styles of all that hosts of shadow trees show whose own
     /// values others ask for.
     fn run_hosts(&mut self, document: NodeRef) {
@@ -853,7 +879,20 @@ impl Styles {
     /// Works out again what changes of a document matter for. `calm` knows of no
     /// animations.
     pub fn revise(&self, changes: &Changes, live: &dyn Environment, calm: &dyn Environment) {
-        self.revise_with(changes, false, live, calm);
+        self.revise_with(changes, None, false, live, calm);
+    }
+
+    /// Does so after rules of a document came or left, which matter only for the
+    /// elements they match. The rules are collected again already.
+    pub fn revise_for(
+        &self,
+        document: NodeRef,
+        rules: &[Rc<Rule>],
+        changes: &Changes,
+        live: &dyn Environment,
+        calm: &dyn Environment,
+    ) {
+        self.revise_with(changes, Some((document, rules)), false, live, calm);
     }
 
     /// Does so. Keeps what is only for rules and elements that did not change if
@@ -861,6 +900,7 @@ impl Styles {
     pub(super) fn revise_with(
         &self,
         changes: &Changes,
+        moved: Option<(NodeRef, &[Rc<Rule>])>,
         is_motion: bool,
         live: &dyn Environment,
         calm: &dyn Environment,
@@ -881,6 +921,7 @@ impl Styles {
         });
         let Some(document) = first
             .or(spoiled.first().map(|(node, _)| *node))
+            .or(moved.map(|(document, _)| document))
             .map(|node| node.owner())
         else {
             return;
@@ -889,6 +930,13 @@ impl Styles {
         let controls = super::CONTROLS.with(Rc::clone);
         let mut sets = vec![shared_browser, shared_quirks, controls];
         sets.extend(self.scopes.borrow().values().cloned());
+        let moved = moved.map(|(document, rules)| {
+            let is_quirky = document
+                .as_document()
+                .is_some_and(|document| document.quirks.get() == Quirks::Yes);
+            Rc::new(RuleSet::apart(rules, &self.device.get(), is_quirky))
+        });
+        sets.extend(moved.clone());
         let mut plan = Plan {
             styles: self,
             sets,
@@ -921,6 +969,9 @@ impl Styles {
             }
         }
         plan.seek_again();
+        if let Some(rules) = &moved {
+            plan.meet(rules);
+        }
         plan.run(document);
         plan.run_hosts(document);
         if plan.is_whole {

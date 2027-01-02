@@ -1635,6 +1635,17 @@ fn write_scope(out: &mut String, start: Option<&SelectorList>, end: Option<&Sele
 }
 
 impl Rule {
+    /// Reports whether it matters only for the elements that selectors in it
+    /// match.
+    pub fn is_plain(&self) -> bool {
+        let is_usual = matches!(
+            self.kind,
+            RuleKind::Style(..) | RuleKind::Nested(_) | RuleKind::Media(_) | RuleKind::Supports(..)
+        );
+        is_usual && self.rules.borrow().iter().all(|rule| rule.is_plain())
+            || matches!(self.kind, RuleKind::Keyframes(_))
+    }
+
     /// Returns the declarations.
     pub fn block(&self) -> Option<&Rc<LazyBlock>> {
         match &self.kind {

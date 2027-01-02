@@ -266,7 +266,7 @@ fn heading_offset(node: NodeRef) -> i32 {
 }
 
 /// Reports whether the document of a node is in quirks mode.
-fn in_quirks(node: NodeRef) -> bool {
+pub(crate) fn in_quirks(node: NodeRef) -> bool {
     node.owner()
         .as_document()
         .is_some_and(|document| document.quirks.get() == Quirks::Yes)

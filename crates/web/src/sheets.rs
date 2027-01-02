@@ -107,6 +107,8 @@ pub struct Looks {
     is_stale: Cell<bool>,
     /// The shadow trees whose rules have to be.
     stale_trees: RefCell<Vec<NodeRef>>,
+    /// The rules of the document that came or left since they were collected.
+    moved: RefCell<Vec<Rc<Rule>>>,
     /// The addresses of the sheets whose rules were.
     collected: RefCell<FastSet<*const Sheet>>,
     /// The ways to write counters.
@@ -144,6 +146,7 @@ impl Default for Looks {
             motion: Cell::default(),
             is_stale: Cell::default(),
             stale_trees: RefCell::default(),
+            moved: RefCell::default(),
             collected: RefCell::default(),
             counters: RefCell::default(),
             asks: Cell::default(),
@@ -310,6 +313,24 @@ impl Web {
         document.touch_shown();
     }
 
+    /// Says that rules came to the sheets of a document or one of its shadow
+    /// trees, or left them.
+    pub fn rules_moved(&self, top: NodeRef, rules: &[Rc<Rule>]) {
+        let info = info(top);
+        let looks = info.and_then(|info| info.looks.borrow().clone());
+        let (Some(info), Some(looks)) = (info, looks) else {
+            self.tree_sheets_changed(top);
+            return;
+        };
+        if looks.is_stale.get() || !rules.iter().all(|rule| rule.is_plain()) {
+            self.tree_sheets_changed(top);
+            return;
+        }
+        looks.moved.borrow_mut().extend_from_slice(rules);
+        info.motion.look_again();
+        top.touch_shown();
+    }
+
     /// Says that the rules of a document or of one of its shadow trees changed.
     pub fn tree_sheets_changed(&self, top: NodeRef) {
         let document = top.owner();
@@ -463,6 +484,11 @@ impl Web {
         if !looks.is_stale.get() && !self.collect_trees(document, &trees, &looks) {
             looks.is_stale.set(true);
         }
+        let moved = looks.moved.take();
+        if !looks.is_stale.get() && !moved.is_empty() {
+            looks.styles.drop_rules(document);
+            self.collect_tree(document, document, &looks);
+        }
         if looks.is_stale.replace(false) {
             looks.styles.clear_rules();
             self.collect_rules(document, &looks);
@@ -471,7 +497,12 @@ impl Web {
             looks.styles.clear();
         } else {
             let (live, calm) = Live::both(self, document);
-            looks.styles.revise(&changes, &live, &calm);
+            if moved.is_empty() {
+                looks.styles.revise(&changes, &live, &calm);
+            } else {
+                let styles = &looks.styles;
+                styles.revise_for(document, &moved, &changes, &live, &calm);
+            }
         }
         looks
     }
@@ -701,9 +732,9 @@ impl Web {
         if own.sheet_wait.replace(0) > 0 {
             self.release_sheet(node);
         }
-        if own.sheet.take().is_some() {
+        if let Some(owned) = own.sheet.take() {
             own.sheet_object.set(None);
-            self.tree_sheets_changed(root(node));
+            self.rules_moved(root(node), &owned.sheet.rules.borrow());
         }
         if !is_connected(node) || info(document).is_none_or(|info| info.global.get().is_none()) {
             return;
@@ -891,7 +922,7 @@ impl Web {
             is_clean,
         }));
         self.read_motion(document, &sheet);
-        self.tree_sheets_changed(root(node));
+        self.rules_moved(root(node), &sheet.rules.borrow());
         self.load_imports(node, &sheet, 0);
     }
 

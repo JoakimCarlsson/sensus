@@ -10,8 +10,8 @@ use crate::function::Function;
 use crate::generated::BOUNDS;
 use crate::generated::LONGHANDS;
 use crate::hints;
-use crate::marks::Marks;
-use crate::matching::{Environment, Matcher, Moved, fits, names_host, names_scope};
+use crate::marks::{Marks, folded};
+use crate::matching::{Environment, Matcher, Moved, fits, in_quirks, names_host, names_scope};
 use crate::media::{self, Device, Feature, compare, compare_word, number_of};
 use crate::parse;
 use crate::property::{Flow, Property};
@@ -530,12 +530,17 @@ impl Looked {
         let Some(element) = node.as_element() else {
             return looked;
         };
-        looked.id = element.id();
+        let is_quirky = in_quirks(node);
+        looked.id = folded(element.id(), is_quirky);
         looked.own = plain.with_id(looked.id);
         let own = element.classes();
         if own.len() <= MOST_CLASSES {
             let mut classes = [Atom::EMPTY; MOST_CLASSES];
-            classes[..own.len()].copy_from_slice(&own);
+            let all = own.iter().map(|class| folded(*class, is_quirky));
+            classes
+                .iter_mut()
+                .zip(all)
+                .for_each(|(to, class)| *to = class);
             looked.likeness = Some(Likeness {
                 marks: plain,
                 classes,
@@ -611,9 +616,10 @@ fn keys_of(compound: &Compound, is_quirky: bool) -> Vec<Key> {
     let mut is_name = true;
     for simple in &compound.0 {
         match simple {
-            Simple::Id(id) if !is_quirky => return vec![Key::Id(*id)],
-            Simple::Class(class) if !is_quirky => {
-                (best, is_name) = (vec![Key::Class(*class)], false)
+            Simple::Id(id) => return vec![Key::Id(folded(*id, is_quirky))],
+            Simple::Class(class) => {
+                let class = folded(*class, is_quirky);
+                (best, is_name) = (vec![Key::Class(class)], false);
             }
             Simple::Name(_, name) if best.is_empty() => best = vec![Key::Name(name.lower)],
             Simple::Is(list) | Simple::Parent(list) | Simple::Where(list)
@@ -640,7 +646,7 @@ impl Buckets {
         let number = self.entries.len() as u32;
         let subject = &entry.selector().parts[0].0;
         Marks::each_id(subject, &mut |id| {
-            self.named_ids.insert(id);
+            self.named_ids.insert(folded(id, is_quirky));
         });
         let keys = keys_of(subject, is_quirky);
         self.entries.push(entry);
@@ -694,8 +700,17 @@ impl Buckets {
         let Some(element) = node.as_element() else {
             return;
         };
+        let is_quirky = in_quirks(node);
+        let id = folded(element.id(), is_quirky);
         let classes = element.classes();
-        self.each_number(element.id(), &classes, element.local, &mut |number| {
+        let lower: Vec<Atom>;
+        let classes = if is_quirky {
+            lower = classes.iter().map(|class| class.to_lowercase()).collect();
+            &lower[..]
+        } else {
+            &classes[..]
+        };
+        self.each_number(id, classes, element.local, &mut |number| {
             visit(&self.entries[number as usize]);
         });
     }
@@ -865,6 +880,13 @@ impl RuleSet {
             }
         }
         set.order_layers();
+        set
+    }
+
+    /// Collects rules that are for a document, apart from all others.
+    fn apart(rules: &[Rc<Rule>], device: &Device, is_quirky: bool) -> RuleSet {
+        let mut set = RuleSet::owned(&[], &[], false, device, is_quirky);
+        set.collect(rules, &Rc::default(), device, 0);
         set
     }
 
@@ -1991,7 +2013,7 @@ impl Styles {
     pub fn renew(&self, node: NodeRef, environment: &dyn Environment, calm: &dyn Environment) {
         self.overlays.borrow_mut().clear();
         self.spoil(node, Reach::OWN);
-        self.revise_with(&Changes::default(), true, environment, calm);
+        self.revise_with(&Changes::default(), None, true, environment, calm);
     }
 
     /// Reports whether there are rules for how elements start.
@@ -2578,6 +2600,43 @@ impl Styles {
                 );
             }
         });
+    }
+
+    /// Reports whether any rule of a set is for an element or a pseudo-element of
+    /// it.
+    fn is_met(
+        &self,
+        rules: &RuleSet,
+        key: Option<PseudoKey>,
+        node: NodeRef,
+        environment: &dyn Environment,
+    ) -> bool {
+        let Some(buckets) = rules.buckets(key) else {
+            return false;
+        };
+        let was_inside = self.is_inside.replace(is_around(node, key));
+        let was_tested = self.tested.replace(key);
+        let matcher = Matcher::new(environment).noting(&self.ties);
+        let base = Level {
+            origin: Origin::Browser,
+            context: 0,
+            is_inline: false,
+            layer: 0,
+        };
+        let mut out = Vec::new();
+        self.collect(
+            rules,
+            buckets,
+            &self.look(node),
+            &OnceCell::new(),
+            &matcher,
+            base,
+            environment,
+            &mut out,
+        );
+        self.is_inside.set(was_inside);
+        self.tested.set(was_tested);
+        !out.is_empty()
     }
 
     /// Adds the declarations of a selector if it matches. `part` is the element

@@ -182,6 +182,21 @@ fn changed(web: &Web, object: Obj) {
     }
 }
 
+/// Says that a rule came to a sheet or another rule, or left it.
+fn moved(web: &Web, object: Obj, rule: &Rc<Rule>) {
+    let owner = match data::<SheetData>(&object) {
+        Some(own) if own.rule.is_none() => own.owner,
+        _ => None,
+    };
+    let Some(owner) = owner else {
+        return changed(web, object);
+    };
+    if let Some(info) = crate::document::info(owner.owner()) {
+        info.motion.is_used.set(true);
+    }
+    web.rules_moved(crate::node::root(owner), std::slice::from_ref(rule));
+}
+
 /// Returns the interface of a rule.
 fn interface_of(rule: &Rule) -> Interface {
     Interface::named(match &rule.kind {
@@ -339,7 +354,7 @@ fn insert_rule(web: &Web, this: Obj, text: &str, index: usize) -> Result {
     let text = css::preprocess(text);
     let made = own.sheet.insert(&text, index, around.as_ref());
     let made = made.map_err(|error| fail_rule(web, error))?;
-    changed(web, this);
+    moved(web, this, &made);
     if let (RuleKind::Import(_), Some(owner)) = (&made.kind, own.owner) {
         web.load_imports(owner, &own.sheet, 0);
     }
@@ -369,10 +384,13 @@ fn delete_rule(web: &Web, this: Obj, index: usize) -> Result {
     let removed = rules_in(this).get(index).cloned();
     let result = own.sheet.remove(index, around.as_deref());
     result.map_err(|error| fail_rule(web, error))?;
-    if let Some(removed) = removed {
-        forget(own, &removed);
+    match removed {
+        Some(removed) => {
+            forget(own, &removed);
+            moved(web, this, &removed);
+        }
+        None => changed(web, this),
     }
-    changed(web, this);
     Ok(Value::UNDEFINED)
 }
 

@@ -63,6 +63,49 @@ fn combinators_and_simple_tests() {
     );
 }
 
+/// Looks up ids and classes, whose case matters only in documents that are not
+/// in quirks mode.
+#[test]
+fn case_matters_outside_of_quirks_mode() {
+    let heap = Heap::new();
+    heap.pause(|| {
+        let body =
+            "<div class=Box id=Top><p class='one Two Three four Five'></p><p id=Low></p></div>";
+        for (start, is_quirky) in [("", true), ("<!DOCTYPE html>", false)] {
+            let markup = format!("{start}{body}");
+            let document = html::parse(&heap, &markup, html::Options::default());
+            let all = query_all(document, &SelectorList::parse("p").unwrap());
+            let width = |node: NodeRef, selector: &str| {
+                let source = Source {
+                    text: format!("{selector} {{ width: 7px }}"),
+                    base: String::new(),
+                    is_quirky,
+                };
+                let styles = Styles::default();
+                styles.set_sheets(document, &[Sheet::parse(source)]);
+                let style = styles.style(node, &Plain);
+                style.get(Property::WIDTH).to_string() == "7px"
+            };
+            for selector in [
+                ".two",
+                "p.TWO",
+                ".BOX > .Three",
+                "#top .four",
+                ":is(.ONE, b)",
+            ] {
+                assert_eq!(width(all[0], selector), is_quirky, "{selector}");
+            }
+            for selector in ["#low", "p#LOW", ".box #Low", "#TOP #Low"] {
+                assert_eq!(width(all[1], selector), is_quirky, "{selector}");
+            }
+            for selector in [".Two", ".Box > .Three.Five", "#Top .four"] {
+                assert!(width(all[0], selector), "{selector}");
+            }
+            assert!(!width(all[0], ".three .four") && !width(all[1], ".two"));
+        }
+    });
+}
+
 #[test]
 fn places_among_siblings() {
     check(
@@ -255,6 +298,73 @@ fn a_shadow_tree_styles_its_own_parts() {
             styles.set_sheets(root, &[Sheet::parse(source)]);
             let style = styles.style(part, &Plain);
             assert_eq!(style.get(Property::WIDTH).to_string(), wanted, "{text}");
+        }
+    });
+}
+
+/// Adds and removes rules one after the other, and compares the styles that are
+/// kept with those that are worked out from nothing.
+#[test]
+fn rules_that_come_and_leave_matter_for_what_they_match() {
+    let heap = Heap::new();
+    heap.pause(|| {
+        let markup = "<!DOCTYPE html><div class=a><p>1</p><p class=b>2</p><i id=c></i></div>\
+                      <div><p>3</p><b></b></div>";
+        let document = html::parse(&heap, markup, html::Options::default());
+        let all = query_all(document, &SelectorList::parse("*").unwrap());
+        let sheet = |text: &str| {
+            Sheet::parse(Source {
+                text: text.to_owned(),
+                base: String::new(),
+                is_quirky: false,
+            })
+        };
+        let base = sheet("p { width: 1px; color: red } .a { --x: 2px } i { height: var(--x) }");
+        let kept = Styles::default();
+        kept.set_sheets(document, &[base.clone()]);
+        for node in &all {
+            kept.style(*node, &Plain);
+        }
+        let changes = || document.as_document().unwrap().changes.borrow_mut().take();
+        let _ = changes();
+        for text in [
+            "p { width: 3px }",
+            ".a { --x: 5px; color: blue }",
+            ".a > p:first-child, b { height: 9px }",
+            "div:has(.b) p { width: 8px }",
+            "p::before { content: 'x' }",
+            "p::marker { color: green }",
+            "div:not(.a) { font-size: 30px } b { width: 2em }",
+            "html { font-size: 10px } b { width: 3rem }",
+            "@media all { @supports (width: 1px) { p:nth-child(2) { width: 6px } } }",
+            ":where(.b, #c) { display: none }",
+            "p { &.b { width: 77px } }",
+        ] {
+            for sheets in [vec![base.clone(), sheet(text)], vec![base.clone()]] {
+                let more = sheet(text);
+                let rules = more.rules.borrow();
+                let moved = sheets
+                    .get(1)
+                    .map_or(rules.clone(), |own| own.rules.borrow().clone());
+                assert!(moved.iter().all(|rule| rule.is_plain()), "{text}");
+                let before = kept.turn();
+                kept.set_sheets(document, &sheets);
+                kept.revise_for(document, &moved, &changes(), &Plain, &Plain);
+                let fresh = Styles::default();
+                fresh.set_sheets(document, &sheets);
+                assert_ne!(kept.turn(), before, "{text}");
+                for node in &all {
+                    let own = |styles: &Styles| styles.style(*node, &Plain);
+                    assert!(own(&kept).is_same(&own(&fresh)), "{text}");
+                    for key in [PseudoKey::Before, PseudoKey::Marker] {
+                        let own = |styles: &Styles| {
+                            let style = styles.pseudo(*node, key, &Plain)?;
+                            Some(style.get(Property::CONTENT).to_string())
+                        };
+                        assert_eq!(own(&kept), own(&fresh), "{text}");
+                    }
+                }
+            }
         }
     });
 }
