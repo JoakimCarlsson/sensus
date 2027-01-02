@@ -1109,10 +1109,7 @@ impl Web {
             source,
         }) = self.choose_picture(node)
         else {
-            let has_any = source_of(node).is_some()
-                || attribute(node, name::srcset).is_some()
-                || picture_around(node).is_some();
-            let tells = has_any && !is_holder(node);
+            let tells = source_of(node).is_some() && !is_holder(node);
             return self.fail_picture(node, Progress::Missing, String::new(), tells);
         };
         let base = self.with_shown(node, |shown| shown.base.take());
