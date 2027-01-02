@@ -27,16 +27,8 @@ macro_rules! tokens {
             $($keyword,)*
         }
 
-        /// Returns the kind of a reserved word.
-        fn keyword(text: &[u8]) -> Option<Kind> {
-            if !(2..=10).contains(&text.len()) || !text[0].is_ascii_lowercase() {
-                return None;
-            }
-            $(if text == $text.as_bytes() {
-                return Some(Kind::$keyword);
-            })*
-            None
-        }
+        /// The reserved words with their kinds.
+        pub(super) const KEYWORDS: &[(&str, Kind)] = &[$(($text, Kind::$keyword)),*];
 
         impl Kind {
             /// Reports whether the token is a reserved word.
@@ -405,8 +397,8 @@ impl<'a> Lexer<'a> {
             }
             if self.byte(0) != b'\\' && self.byte(0) < 0x80 {
                 let text = &self.source[start..self.at];
-                token.kind = keyword(text).unwrap_or(Kind::Ident);
                 token.name = names.add(text);
+                token.kind = Names::kind(token.name);
                 return Ok(());
             }
         }
@@ -452,8 +444,8 @@ impl<'a> Lexer<'a> {
         if text.is_empty() {
             return error(self.at, "Invalid or unexpected token");
         }
-        token.kind = keyword(&text).unwrap_or(Kind::Ident);
         token.name = names.copy(&text);
+        token.kind = Names::kind(token.name);
         Ok(())
     }
 
