@@ -5,7 +5,7 @@ use crate::fonts::{FontSet, SMALL, Used};
 use font::{Feature, Glyph, Request};
 use std::borrow::Cow;
 use std::rc::Rc;
-use unicode::{Category, Orientation, Script, category, script};
+use unicode::{Category, JoiningType, Orientation, Script, category, joining_type, script};
 
 /// How a text runs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -431,6 +431,17 @@ fn is_letter_before(text: &str, at: usize) -> bool {
     before.is_some_and(|c| !c.is_whitespace())
 }
 
+/// Reports whether letters beside a part of a text join its first and last ones.
+fn joins_beside(text: &str, start: usize, end: usize) -> (bool, bool) {
+    let kind = |c: char| Some(joining_type(c)).filter(|kind| *kind != JoiningType::Transparent);
+    let before = text[..start].chars().rev().find_map(kind);
+    let after = text[end..].chars().find_map(kind);
+    (
+        before.is_some_and(JoiningType::joins_next),
+        after.is_some_and(JoiningType::joins_last),
+    )
+}
+
 impl Part {
     /// Shapes the part.
     fn shape(
@@ -448,6 +459,7 @@ impl Part {
             all = Cow::Owned([&self.used.features, features].concat());
         }
         let request = Request {
+            joins: joins_beside(text, self.start, self.end),
             script: self.script,
             language,
             is_reversed: direction == Direction::Left,

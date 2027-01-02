@@ -103,6 +103,7 @@ fn mark_at(shaped: &Shaped, c: char, at: usize, language: &str, script: Script) 
     let tag = if own.is_upright { *b"vhal" } else { *b"halt" };
     let shape = |features: &[Feature]| -> Option<Glyph> {
         let request = Request {
+            joins: (false, false),
             script,
             language,
             is_reversed: false,

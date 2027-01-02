@@ -1882,22 +1882,8 @@ impl Engine<'_> {
             _ => true,
         };
         let is_solid = |c: &char| joining_type(*c) != JoiningType::Transparent || *c >= '\u{2000}';
-        let joins_next = |c: Option<char>| {
-            c.is_some_and(|c| {
-                matches!(
-                    joining_type(c),
-                    JoiningType::Dual | JoiningType::Left | JoiningType::JoinCausing
-                )
-            })
-        };
-        let joins_last = |c: Option<char>| {
-            c.is_some_and(|c| {
-                matches!(
-                    joining_type(c),
-                    JoiningType::Dual | JoiningType::Right | JoiningType::JoinCausing
-                )
-            })
-        };
+        let joins_next = |c: Option<char>| c.is_some_and(|c| joining_type(c).joins_next());
+        let joins_last = |c: Option<char>| c.is_some_and(|c| joining_type(c).joins_last());
         let before = made.items[..at]
             .iter()
             .rev()
@@ -4088,7 +4074,7 @@ impl Engine<'_> {
             }
             let has_hyphen = line.items.iter().any(|part| part.has_hyphen);
             let is_torn = next.at > 0 && !has_hyphen && !paragraph.breaks[next.at as usize];
-            is_over |= line.width > width || is_torn && !limits.is_cut;
+            is_over |= line.width > width + shrink || is_torn && !limits.is_cut;
             let is_stuck = next.item == cursor.item && next.at == cursor.at;
             if is_stuck && !limits.is_cut {
                 cursor.item += 1;

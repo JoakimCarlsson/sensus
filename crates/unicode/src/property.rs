@@ -225,6 +225,24 @@ pub fn grapheme_class(c: char) -> GraphemeClass {
     GraphemeClass::ALL[usize::from(lookup!("data/grapheme.bin", c))]
 }
 
+impl JoiningType {
+    /// Reports whether a letter joins the one that follows it.
+    pub fn joins_next(self) -> bool {
+        matches!(
+            self,
+            JoiningType::Dual | JoiningType::Left | JoiningType::JoinCausing
+        )
+    }
+
+    /// Reports whether a letter joins the one before it.
+    pub fn joins_last(self) -> bool {
+        matches!(
+            self,
+            JoiningType::Dual | JoiningType::Right | JoiningType::JoinCausing
+        )
+    }
+}
+
 /// Returns how a character takes part in words.
 pub fn word_class(c: char) -> WordClass {
     WordClass::ALL[usize::from(lookup!("data/word.bin", c))]
