@@ -9,6 +9,7 @@ use crate::syntax::ast::FunctionKind;
 use crate::value::{Kind, Result, Value};
 use gc::{Gc, Marker, Trace};
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 
 /// Marks `arguments` objects that share no variables.
 pub struct IsArguments;
@@ -681,20 +682,7 @@ impl Vm {
         if !value.is_nullish() {
             let start = self.to_object(value)?;
             object = Some(start);
-            let mut seen: std::collections::HashSet<Key> = std::collections::HashSet::new();
-            let mut next = Some(start);
-            while let Some(object) = next {
-                for key in self.own_keys(object)?.iter() {
-                    if key.as_symbol().is_some() || !seen.insert(*key) {
-                        continue;
-                    }
-                    let own = self.own_property(object, *key)?;
-                    if own.is_some_and(|own| own.attributes.is_enumerable()) {
-                        keys.push(*key);
-                    }
-                }
-                next = self.proto_of(object)?;
-            }
+            self.visible_names(start, &mut keys)?;
         }
         let names = Names {
             object,
@@ -702,6 +690,42 @@ impl Vm {
             at: Cell::new(0),
         };
         Ok(Object::with(self, Kind::Object, self.bare_shape, names).into())
+    }
+
+    /// Adds the names of the properties of an object and its prototypes that
+    /// loops see to `keys`. Names are only compared with those of objects before
+    /// where that matters, as prototypes seldom have any that loops see.
+    fn visible_names(&self, start: Obj, keys: &mut gc::List<'_, Key>) -> Result<()> {
+        let mut passed: gc::List<Key> = gc::List::new(&self.heap);
+        let mut seen: HashSet<Key> = HashSet::new();
+        let mut counted = 0;
+        let mut next = Some(start);
+        while let Some(object) = next {
+            let is_plain = object.kind() < Kind::Proxy;
+            let is_first = passed.is_empty();
+            let mut is_new = |key: Key| {
+                seen.extend(passed[counted..].iter().copied());
+                counted = passed.len();
+                seen.insert(key)
+            };
+            let own = self.own_keys(object)?;
+            for key in own.iter().filter(|key| key.as_symbol().is_none()) {
+                if !is_plain && !is_new(*key) {
+                    continue;
+                }
+                let property = self.own_property(object, *key)?;
+                if property.is_some_and(|own| own.attributes.is_enumerable())
+                    && (!is_plain || is_first || is_new(*key))
+                {
+                    keys.push(*key);
+                }
+            }
+            next = self.proto_of(object)?;
+            if next.is_some() {
+                passed.extend(own.iter().copied());
+            }
+        }
+        Ok(())
     }
 
     /// Returns the next name of a `for (in)` loop that still exists.
