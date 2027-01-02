@@ -53,11 +53,7 @@ pub(crate) fn inflate_onto(data: &[u8], out: &mut Vec<u8>, limit: usize) -> Resu
         match reader.take(2)? {
             0 => stored(&mut reader, out, limit)?,
             1 => {
-                let mut lengths = [8; 288];
-                lengths[144..256].fill(9);
-                lengths[256..280].fill(7);
-                let literals = Decoder::new(&lengths, false)?;
-                let distances = Decoder::new(&[5; 32], false)?;
+                let (literals, distances) = fixed_codes()?;
                 block(&mut reader, out, &literals, &distances, limit)?;
             }
             2 => {
@@ -71,6 +67,42 @@ pub(crate) fn inflate_onto(data: &[u8], out: &mut Vec<u8>, limit: usize) -> Resu
             return Ok(reader.position());
         }
     }
+}
+
+/// Returns the codes of literals and distances that need no description.
+///
+/// # Errors
+///
+/// Never fails, as the codes are complete.
+pub(crate) fn fixed_codes() -> Result<(Decoder, Decoder), Error> {
+    let mut lengths = [8; 288];
+    lengths[144..256].fill(9);
+    lengths[256..280].fill(7);
+    Ok((
+        Decoder::new(&lengths, false)?,
+        Decoder::new(&[5; 32], false)?,
+    ))
+}
+
+/// Reads the rest of a copy after its first symbol. Returns its length and
+/// distance.
+///
+/// # Errors
+///
+/// Fails at the end of the input and for symbols that mean nothing.
+#[inline(always)]
+pub(crate) fn read_match(
+    reader: &mut Reader,
+    symbol: u16,
+    distances: &Decoder,
+) -> Result<(usize, usize), Error> {
+    let index = usize::from(symbol) - 257;
+    let bits = u32::from(*LENGTH_BITS.get(index).ok_or(Error::Invalid)?);
+    let length = usize::from(LENGTHS[index]) + reader.take(bits)? as usize;
+    let symbol = usize::from(distances.read(reader)?);
+    let start = *DISTANCES.get(symbol).ok_or(Error::Invalid)?;
+    let distance = usize::from(start) + reader.take(distance_bits(symbol))? as usize;
+    Ok((length, distance))
 }
 
 /// Copies a block that is not compressed.
@@ -93,7 +125,7 @@ fn stored(reader: &mut Reader, out: &mut Vec<u8>, limit: usize) -> Result<(), Er
 }
 
 /// Reads the codes of a block.
-fn read_codes(reader: &mut Reader) -> Result<(Decoder, Decoder), Error> {
+pub(crate) fn read_codes(reader: &mut Reader) -> Result<(Decoder, Decoder), Error> {
     let literals = reader.take(5)? as usize + 257;
     let distances = reader.take(5)? as usize + 1;
     let count = reader.take(4)? as usize + 4;
@@ -161,12 +193,7 @@ fn block(
                 Ok(())
             };
         }
-        let index = usize::from(symbol) - 257;
-        let bits = u32::from(*LENGTH_BITS.get(index).ok_or(Error::Invalid)?);
-        let length = usize::from(LENGTHS[index]) + reader.take(bits)? as usize;
-        let symbol = usize::from(distances.read(reader)?);
-        let start = *DISTANCES.get(symbol).ok_or(Error::Invalid)?;
-        let distance = usize::from(start) + reader.take(distance_bits(symbol))? as usize;
+        let (length, distance) = read_match(reader, symbol, distances)?;
         copy_match(out, distance, length, limit)?;
     }
 }

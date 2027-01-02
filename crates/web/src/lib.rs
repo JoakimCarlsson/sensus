@@ -259,6 +259,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     streams::bytes::CLASSES,
     streams::writable::CLASSES,
     streams::transform::CLASSES,
+    streams::compression::CLASSES,
     error::CLASSES,
     typed::CLASSES,
     typed::color::CLASSES,

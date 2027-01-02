@@ -7,6 +7,7 @@ mod deflate;
 mod gzip;
 mod huffman;
 mod inflate;
+mod stream;
 mod zstd;
 
 pub use brotli::decompress as brotli;
@@ -15,6 +16,7 @@ pub use deflate::{Packer, deflate, zlib};
 pub use gzip::{gunzip, gzip, unzlib, unzlib_some};
 pub use huffman::{codes as prefix_codes, lengths as prefix_lengths};
 pub use inflate::inflate;
+pub use stream::{Unpacker, Wrapper};
 pub use zstd::decompress as zstd;
 
 use std::fmt;
