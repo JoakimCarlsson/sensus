@@ -40,6 +40,13 @@ impl Glide {
     }
 }
 
+unsafe impl Trace for Glide {
+    fn trace(&self, marker: &mut Marker) {
+        self.node().trace(marker);
+        self.waiting.trace(marker);
+    }
+}
+
 /// All smooth scrolls that are under way.
 #[derive(Default)]
 pub struct Glides {
@@ -49,10 +56,7 @@ pub struct Glides {
 
 unsafe impl Trace for Glides {
     fn trace(&self, marker: &mut Marker) {
-        for own in &*self.list.borrow() {
-            own.node().trace(marker);
-            own.waiting.trace(marker);
-        }
+        self.list.borrow().trace(marker);
     }
 }
 
@@ -81,7 +85,7 @@ impl Web {
             at.map(|at| list.remove(at))
         };
         if let Some(glide) = found {
-            self.end_glide(glide, true);
+            self.end_glide(&self.hold(vec![glide])[0], true);
         }
     }
 
@@ -132,13 +136,12 @@ impl Web {
     }
 
     /// Resolves the promises of a scroll that is over.
-    fn end_glide(&self, glide: Glide, is_interrupted: bool) {
+    fn end_glide(&self, glide: &Glide, is_interrupted: bool) {
         let Some(global) = self.global_for(glide.node().owner()) else {
             return;
         };
-        let waiting = gc::List::from_vec(&self.heap, glide.waiting);
         self.in_realm(self.realm_of_window(global), || {
-            for promise in waiting.iter() {
+            for promise in &glide.waiting {
                 self.resolve_promise(*promise, self.scroll_result(is_interrupted).into());
             }
         });
@@ -169,6 +172,7 @@ impl Web {
             }
             !is_over
         });
+        let done = self.hold(done);
         for (what, at) in steps {
             let is_still = self.put_scroll(what, at) == at;
             let is_over = done.iter().any(|glide| glide.what == what);
@@ -188,7 +192,7 @@ impl Web {
                 }
             }
         }
-        for glide in done {
+        for glide in done.iter() {
             self.end_glide(glide, false);
         }
         if !self.roots.glides.list.borrow().is_empty() {
