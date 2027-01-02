@@ -33,8 +33,15 @@ const MOST_STEPS: usize = 50;
 /// How often a program may move through the history in [`WALK_SPAN`].
 const MOST_WALKS: u32 = 200;
 
-/// The time in which [`MOST_WALKS`] counts.
+/// How often a program may change the entry of the history that is shown in
+/// [`WALK_SPAN`].
+const MOST_CHANGES: u32 = 200;
+
+/// The time in which [`MOST_WALKS`] and [`MOST_CHANGES`] count.
 const WALK_SPAN: Duration = Duration::from_secs(10);
+
+/// Since when something was done and how often.
+type Count = Cell<(Option<Instant>, u32)>;
 
 /// The number of the document a frame is in and the number of the frame there,
 /// or zeros for a window of its own.
@@ -365,7 +372,9 @@ pub struct Place {
     /// inside a sandbox, or zero.
     pub opened_by: Cell<u32>,
     /// Since when programs moved through the history and how often.
-    walks: Cell<(Option<Instant>, u32)>,
+    walks: Count,
+    /// Since when programs changed the entry that is shown and how often.
+    changes: Count,
 }
 
 /// What is about to be shown in a window.
@@ -1965,16 +1974,15 @@ impl Web {
         self.queue_walk(global, Aim::At(key), Some(global));
     }
 
-    /// Moves along the history of a window for its own program, unless that did it
-    /// too often. Returns whether it may.
-    fn may_walk(&self, global: Obj) -> bool {
-        let place = self.place(global);
-        let (since, count) = match place.walks.get() {
-            (Some(since), count) if clock::since(since) < WALK_SPAN => (since, count + 1),
+    /// Counts something a program does with its history. Returns whether it did
+    /// that at most `most` times lately.
+    fn may_again(count: &Count, most: u32) -> bool {
+        let (since, number) = match count.get() {
+            (Some(since), number) if clock::since(since) < WALK_SPAN => (since, number + 1),
             _ => (clock::now(), 1),
         };
-        place.walks.set((Some(since), count));
-        count <= MOST_WALKS
+        count.set((Some(since), number));
+        number <= most
     }
 
     /// Moves through the history of a window in a task.
@@ -2792,6 +2800,10 @@ fn set_state(web: &Web, this: Obj, args: &[Value], how: How) -> Result {
             web.fail_dom("SecurityError", &message)
         })?;
     }
+    if !Web::may_again(&web.place(global).changes, MOST_CHANGES) {
+        let message = "The history was changed too often in a short time.";
+        return Err(web.fail_dom("SecurityError", message));
+    }
     let kind = match how {
         How::Push if !web.place(global).is_fresh.get() => "push",
         _ => "replace",
@@ -2819,7 +2831,7 @@ fn policies_of(response: &Response) -> Vec<Rc<Policy>> {
 /// Moves along the history for a program.
 fn walk(web: &Web, this: Obj, delta: i32) -> Result {
     let global = active(web, this)?;
-    if !web.may_walk(global) {
+    if !Web::may_again(&web.place(global).walks, MOST_WALKS) {
         return Ok(Value::UNDEFINED);
     }
     if delta == 0 {
