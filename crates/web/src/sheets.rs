@@ -17,7 +17,7 @@ use css::style::Style;
 use css::{Property, Word};
 use dom::{Change, Changes, FastMap, FastSet, NodeRef, Quirks, Tree, name};
 use encoding::Encoding;
-use gc::{Gc, Marker, Trace, Weak};
+use gc::{AnyGc, Gc, Marker, Trace, Weak};
 use js::object::Obj;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -845,7 +845,7 @@ impl Web {
         let integrity = attribute(node, name::integrity).unwrap_or_default();
         let fallback = attribute(node, name::charset).and_then(|label| Encoding::for_label(&label));
         self.guard(&mut request, document, Some(node));
-        self.fetch_shared(request, vec![node.erase()], move |web, held, outcome| {
+        let work = move |web: &Web, held: &[AnyGc], outcome: Outcome| {
             let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
             if web.info(node).ticket.get() != ticket {
                 return;
@@ -863,7 +863,11 @@ impl Web {
                 web.own_sheet(node, sheet, Some(url), is_clean);
             }
             web.sheet_part_done(node, ticket, is_there);
-        });
+        };
+        let held = vec![node.erase()];
+        if let Some((held, work)) = self.take_ahead(document, &request, held, Box::new(work)) {
+            self.fetch_shared(request, held, work);
+        }
     }
 
     /// Reads a style sheet that was loaded. Returns it with its address and

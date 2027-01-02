@@ -177,6 +177,8 @@ pub struct DocumentInfo {
     pub changes: crate::changes::Changes,
     /// Pictures that were loaded for it.
     pub album: crate::picture::Album,
+    /// What was asked for ahead of its parser.
+    pub ahead: RefCell<crate::ahead::Ahead>,
     /// How many style sheets scripts wait for.
     pub sheets_waiting: Cell<u32>,
     /// Whether what the parser inserted is being followed.
@@ -348,6 +350,7 @@ impl Web {
             is_dark: Cell::new(None),
             looks: RefCell::default(),
             album: crate::picture::Album::default(),
+            ahead: RefCell::default(),
             sheets_waiting: Cell::new(0),
             is_following: Cell::new(false),
             holders: RefCell::default(),

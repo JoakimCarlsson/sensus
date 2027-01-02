@@ -272,6 +272,21 @@ impl Request {
         self
     }
 
+    /// Reports whether another request of the same global object is for the same
+    /// thing, so that one answer does for both.
+    pub fn is_same(&self, other: &Request) -> bool {
+        self.api == other.api
+            && self.client == other.client
+            && self.place == other.place
+            && self.url == other.url
+            && self.destination == other.destination
+            && self.is_module == other.is_module
+            && (self.is_module
+                || self.mode == other.mode
+                    && self.credentials == other.credentials
+                    && self.policy == other.policy)
+    }
+
     /// Returns what tells the global object that asks from others.
     fn asker_key(&self) -> Asker {
         (self.place, self.client)
@@ -523,7 +538,7 @@ impl Response {
 pub type Outcome = Result<Response, String>;
 
 /// What to do with a response.
-type Work = Box<dyn FnOnce(&Web, &[AnyGc], Outcome)>;
+pub type Work = Box<dyn FnOnce(&Web, &[AnyGc], Outcome)>;
 
 /// Something that was asked for.
 pub struct Waiting {
@@ -533,6 +548,8 @@ pub struct Waiting {
     work: Work,
     /// What else is done with it, with cells that must stay alive.
     pub others: Vec<(Vec<AnyGc>, Work)>,
+    /// The request as it was made, if no element asks for it yet.
+    early: Option<Box<Request>>,
     /// The request as it is now.
     request: Request,
     /// How often the server named another address.
@@ -1070,20 +1087,8 @@ impl Web {
         held: Vec<AnyGc>,
         work: impl FnOnce(&Web, &[AnyGc], Outcome) + 'static,
     ) {
-        let is_same = |waiting: &&mut Waiting| {
-            let own = &waiting.request;
-            waiting.hops == 0
-                && own.api == request.api
-                && own.client == request.client
-                && own.place == request.place
-                && own.url == request.url
-                && own.destination == request.destination
-                && own.is_module == request.is_module
-                && (own.is_module
-                    || own.mode == request.mode
-                        && own.credentials == request.credentials
-                        && own.policy == request.policy)
-        };
+        let is_same =
+            |waiting: &&mut Waiting| waiting.hops == 0 && waiting.request.is_same(&request);
         let mut fetches = self.roots.fetches.borrow_mut();
         if let Some(same) = fetches.values_mut().find(is_same) {
             same.others.push((held, Box::new(work)));
@@ -1094,6 +1099,46 @@ impl Web {
         }
         drop(fetches);
         self.fetch(request, held, work);
+    }
+
+    /// Does what [`Web::fetch`] does for something that an element is going to
+    /// ask for, which then takes the request over.
+    pub fn fetch_early(
+        &self,
+        request: Request,
+        held: Vec<AnyGc>,
+        work: impl FnOnce(&Web, &[AnyGc], Outcome) + 'static,
+    ) {
+        let asked = Box::new(request.clone());
+        let ticket = self.fetch(request, held, work);
+        if let Some(waiting) = self.roots.fetches.borrow_mut().get_mut(&ticket) {
+            waiting.early = Some(asked);
+        }
+    }
+
+    /// Takes over a request that [`Web::fetch_early`] made and that is under way.
+    /// Returns what is to be done with the answer if there is none.
+    pub fn join_early(
+        &self,
+        request: &Request,
+        held: Vec<AnyGc>,
+        work: Work,
+    ) -> Option<(Vec<AnyGc>, Work)> {
+        let mut fetches = self.roots.fetches.borrow_mut();
+        let is_same = |waiting: &&mut Waiting| {
+            let early = waiting.early.as_ref();
+            early.is_some_and(|early| early.is_same(request))
+        };
+        let Some(waiting) = fetches.values_mut().find(is_same) else {
+            return Some((held, work));
+        };
+        waiting.early = None;
+        waiting.held = held;
+        waiting.work = work;
+        if let Some(record) = waiting.record.as_mut().filter(|_| request.is_blocking) {
+            record.is_blocking = true;
+        }
+        None
     }
 
     /// Does what [`Web::fetch`] does with a number that was taken before.
@@ -1253,6 +1298,7 @@ impl Web {
             held,
             work,
             others: Vec::new(),
+            early: None,
             request,
             hops: 0,
             tainting: Tainting::Basic,

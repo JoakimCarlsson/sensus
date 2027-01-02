@@ -595,6 +595,16 @@ impl Web {
         is_allowed
     }
 
+    /// Reports whether the policies of a document allow something, without
+    /// telling anybody if they do not.
+    pub fn would_allow(&self, document: NodeRef, wanted: Use) -> bool {
+        let own = self.own_address(document);
+        let policies = self.policies(document);
+        policies
+            .iter()
+            .all(|policy| policy.reports_only || policy.forbids(wanted, own.as_ref()).is_none())
+    }
+
     /// Checks that the current realm may run a text as a program. Tools and
     /// their worlds always may.
     ///

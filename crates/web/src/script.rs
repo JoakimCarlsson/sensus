@@ -8,7 +8,7 @@ use crate::node::is_connected;
 use crate::web::Web;
 use dom::{NodeRef, name};
 use encoding::Encoding;
-use gc::{Gc, Marker, Trace};
+use gc::{AnyGc, Gc, Marker, Trace};
 use html::{Parser, Step};
 use js::PromiseData;
 use js::code::Mark;
@@ -317,6 +317,7 @@ impl Web {
         let info = info(document).expect("the document has data");
         loop {
             if info.is_blocked.get() {
+                self.ask_ahead(document);
                 return;
             }
             let step = if info.xml.borrow().is_some() {
@@ -344,6 +345,7 @@ impl Web {
                         self.silence_scripts(node);
                     }
                     info.xml.borrow_mut().take();
+                    self.forget_ahead(document);
                     info.is_open.set(false);
                     self.end_parsing(document);
                     return;
@@ -787,7 +789,7 @@ impl Web {
         let mut request = self.script_request(node, url);
         request.is_blocking = self.holds_picture(node, is_blocking);
         let integrity = crate::form::attribute(node, name::integrity).unwrap_or_default();
-        self.fetch(request, vec![node.erase()], move |web, held, outcome| {
+        let work = move |web: &Web, held: &[AnyGc], outcome: Outcome| {
             let node: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
             let source = match outcome {
                 Ok(response)
@@ -814,7 +816,11 @@ impl Web {
                 _ => Source::Missing,
             };
             web.script_arrived(node, source);
-        });
+        };
+        let held = vec![node.erase()];
+        if let Some((held, work)) = self.take_ahead(document, &request, held, Box::new(work)) {
+            self.fetch(request, held, work);
+        }
     }
 
     /// Returns the request for the script of an element.
