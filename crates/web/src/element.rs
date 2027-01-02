@@ -1064,8 +1064,14 @@ impl Web {
         self.fail(ErrorKind::Type, message)
     }
 
-    /// Returns nodes as a list that is safe while programs run.
-    pub fn hold(&self, nodes: Vec<NodeRef>) -> List<'_, NodeRef> {
-        List::from_vec(&self.heap, nodes)
+    /// Returns references as a list that is safe while programs run.
+    pub fn hold<T: gc::Trace>(&self, all: Vec<T>) -> List<'_, T> {
+        List::from_vec(&self.heap, all)
+    }
+
+    /// Returns the windows and workers there are now.
+    pub fn all_globals(&self) -> List<'_, Obj> {
+        let all = self.roots.globals.borrow().clone();
+        self.hold(all)
     }
 }

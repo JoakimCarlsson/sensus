@@ -1117,21 +1117,31 @@ impl Vm {
         Ok(self.to_integer(value)?.clamp(0.0, 9_007_199_254_740_991.0))
     }
 
-    /// Makes an array of values.
+    /// Makes an array of values, which nothing else has to keep alive.
     pub fn new_array(&self, values: &[Value]) -> Obj {
-        let data = ArrayData {
-            length: std::cell::Cell::new(values.len() as u32),
-            is_writable: std::cell::Cell::new(true),
-        };
-        let shape = self.root_shape(Some(self.proto(Proto::Array)));
-        let array = Object::with(self, Kind::Array, shape, data);
-        array.reserve_dense(self, values.len());
-        for value in values {
-            array.push_dense(self, *value);
-        }
-        array
+        self.heap.pause(|| {
+            let data = ArrayData {
+                length: std::cell::Cell::new(values.len() as u32),
+                is_writable: std::cell::Cell::new(true),
+            };
+            let shape = self.root_shape(Some(self.proto(Proto::Array)));
+            let array = Object::with(self, Kind::Array, shape, data);
+            array.reserve_dense(self, values.len());
+            for value in values {
+                array.push_dense(self, *value);
+            }
+            array
+        })
     }
 
+    /// Makes an array of values that are made one after the other.
+    pub fn array_of(&self, values: impl Iterator<Item = Value>) -> Obj {
+        let mut all = gc::List::new(&self.heap);
+        for value in values {
+            all.push(value);
+        }
+        self.new_array(&all)
+    }
     /// Returns the index a key made of text stands for.
     pub fn index_of(text: Gc<Str>) -> Option<u32> {
         parse_index(text.chars())

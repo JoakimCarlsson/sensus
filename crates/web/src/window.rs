@@ -1180,8 +1180,7 @@ pub const CLASSES: &[Class] = &[
             call("languages", |web, this, _| {
                 web.kept(this, "languages", || {
                     let names = web.languages();
-                    let names: Vec<Value> = names.iter().map(|name| web.text(name)).collect();
-                    let list = web.new_array(&names);
+                    let list = web.array_of(names.iter().map(|name| web.text(name)));
                     web.freeze(list);
                     Ok(list)
                 })

@@ -22,8 +22,8 @@ impl Web {
         let media = self.media(node);
         let elements: Vec<NodeRef> = node.children().filter(|child| is_track(*child)).collect();
         let now: Vec<Obj> = elements.iter().map(|child| self.track_of(*child)).collect();
-        let old = media.element_tracks.replace(now.clone());
-        for object in &old {
+        let old = self.hold(media.element_tracks.replace(now.clone()));
+        for object in old.iter() {
             if !now.contains(object) {
                 track(object).media.set(None);
                 track(object).active.borrow_mut().clear();

@@ -1991,13 +1991,11 @@ pub const CLASSES: &[Class] = &[
         &[call("nameList", |web, this, _| {
             web.kept(this, "nameList", || {
                 let own = rule(&this);
-                let names: Vec<Value> = match &own.rule.kind {
-                    RuleKind::LayerNames(names) => {
-                        names.iter().map(|name| web.text(name)).collect()
-                    }
-                    _ => Vec::new(),
+                let names = match &own.rule.kind {
+                    RuleKind::LayerNames(names) => &names[..],
+                    _ => &[],
                 };
-                Ok(web.new_array(&names))
+                Ok(web.array_of(names.iter().map(|name| web.text(name))))
             })
         })],
     ),
@@ -2260,8 +2258,7 @@ pub const CLASSES: &[Class] = &[
                     let value = descriptor(web, this, "types")?;
                     let text = web.string(value);
                     let words = css::descriptor::transition_types(&text).unwrap_or_default();
-                    let words: Vec<Value> = words.iter().map(|word| web.text(word)).collect();
-                    let list = web.new_array(&words);
+                    let list = web.array_of(words.iter().map(|word| web.text(word)));
                     web.freeze(list);
                     Ok(list)
                 })

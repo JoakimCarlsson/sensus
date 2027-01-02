@@ -823,8 +823,7 @@ pub const CLASSES: &[Class] = &[
             call("ancestorOrigins", |web, this, _| {
                 web.kept(this, "ancestorOrigins", || {
                     let around = client(&this).around.iter();
-                    let around: Vec<Value> = around.map(|own| web.text(own)).collect();
-                    let list = web.new_array(&around);
+                    let list = web.array_of(around.map(|own| web.text(own)));
                     web.freeze(list);
                     Ok(list)
                 })

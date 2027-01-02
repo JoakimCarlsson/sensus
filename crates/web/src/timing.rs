@@ -569,6 +569,7 @@ pub fn to_json(web: &Web, this: Obj, _: &[Value]) -> Result {
         next = interface.parent();
     }
     let mut fields = Vec::new();
+    let mut kept = web.hold(Vec::new());
     for interface in chain.into_iter().rev() {
         for member in interface
             .members()
@@ -576,6 +577,7 @@ pub fn to_json(web: &Web, this: Obj, _: &[Value]) -> Result {
         {
             let name = member.name();
             let value = web.get(this, web.key(name))?;
+            kept.push(value);
             if value.is_object() && !name.starts_with("on") {
                 let object = value.as_object().expect("it was checked");
                 if web.is_array(value)? {
@@ -584,7 +586,9 @@ pub fn to_json(web: &Web, this: Obj, _: &[Value]) -> Result {
                 }
                 let method = web.get(object, web.key("toJSON"))?;
                 if method.is_object() {
-                    fields.push((name, web.call(method, value, &[])?));
+                    let value = web.call(method, value, &[])?;
+                    kept.push(value);
+                    fields.push((name, value));
                 }
             } else if !value.is_undefined() && !name.starts_with("on") {
                 fields.push((name, value));
@@ -700,8 +704,7 @@ pub const CLASSES: &[Class] = &[
             call("supportedEntryTypes", |web, _, _| {
                 let global = web.realm().global;
                 web.kept(global, "supportedEntryTypes", || {
-                    let names = kinds(web).iter().map(|kind| web.text(kind));
-                    let list = web.new_array(&names.collect::<Vec<_>>());
+                    let list = web.array_of(kinds(web).iter().map(|kind| web.text(kind)));
                     web.freeze(list);
                     Ok(list)
                 })

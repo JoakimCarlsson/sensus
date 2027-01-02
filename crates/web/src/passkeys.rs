@@ -368,7 +368,7 @@ pub fn create(web: &Web, options: Value) -> Result {
     }
     let kinds = web.field(options, "pubKeyCredParams").as_object();
     let kinds = kinds.map(|list| web.list_of(list)).transpose()?;
-    let kinds: Vec<Value> = kinds.iter().flat_map(|list| list.iter().copied()).collect();
+    let kinds = web.hold(kinds.iter().flat_map(|list| list.iter().copied()).collect());
     let wanted = kinds
         .iter()
         .filter(|one| web.string_field(**one, "type").as_deref() == Some("public-key"));
@@ -691,7 +691,7 @@ fn read_options(web: &Web, given: Value, list: &str) -> Result {
         );
     }
     if let Some(known) = web.field(given, list).as_object() {
-        let mut keys = Vec::new();
+        let mut keys = web.hold(Vec::<Value>::new());
         for one in web.list_of(known)?.iter() {
             let one = copy(*one)?;
             unpack(web, one, "id")?;

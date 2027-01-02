@@ -161,8 +161,7 @@ fn watch(web: &Web, object: Obj) {
 fn tell(web: &Web, object: Obj, changed: &[(String, String)], deleted: &[(String, String)]) {
     web.in_realm(web.realm_of_window(store(&object).global), || {
         let array = |pairs: &[(String, String)]| {
-            let items: Vec<Value> = pairs.iter().map(|pair| item(web, pair)).collect();
-            Value::from(web.new_array(&items))
+            Value::from(web.array_of(pairs.iter().map(|pair| item(web, pair))))
         };
         let fields = [("changed", array(changed)), ("deleted", array(deleted))];
         let interface = Interface::named("CookieChangeEvent");
@@ -204,8 +203,8 @@ pub const CLASSES: &[Class] = &[
             call("getAll", |web, this, args| {
                 let given = args.first().copied().unwrap_or(Value::UNDEFINED);
                 let found = asked(web, this, given)?;
-                let items: Vec<Value> = found.iter().map(|pair| item(web, pair)).collect();
-                Ok(web.new_array(&items).into())
+                let items = found.iter().map(|pair| item(web, pair));
+                Ok(web.array_of(items).into())
             }),
             call("set", |web, this, args| change(web, this, args, false)),
             call("delete", |web, this, args| change(web, this, args, true)),

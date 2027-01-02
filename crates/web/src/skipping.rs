@@ -240,7 +240,7 @@ impl Web {
         if !css::parse::may_skip() || self.is_unseen.get() {
             return;
         }
-        for global in self.roots.globals.borrow().clone() {
+        for global in self.all_globals().iter().copied() {
             let scope = self.scope_of(global);
             if let Some(scope) = scope.filter(|scope| scope.window.is_some()) {
                 self.remember_sizes_in(scope.document());

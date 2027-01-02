@@ -256,7 +256,7 @@ pub fn set_idle(web: &Web, global: Obj, state: Option<(bool, bool)>) {
         .filter_map(|value| value.as_object())
         .collect();
     web.in_realm(web.realm_of_window(global), || {
-        for detector in watching {
+        for detector in web.hold(watching).iter().copied() {
             crate::event::fire(web, detector, "change", 0);
         }
     });

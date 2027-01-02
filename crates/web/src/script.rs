@@ -1655,17 +1655,13 @@ pub fn compile_handler(
     let realm = web.realm_of_window(global);
     web.in_realm(realm, || {
         let made = web.compile_function(name, params, source);
-        let scopes: Vec<Value> = if for_window {
-            Vec::new()
-        } else {
+        let mut scopes = web.hold(Vec::<Value>::new());
+        if !for_window {
             let form = crate::form::owner_of(node);
-            let around = [Some(node.owner()), form, Some(node)];
-            around
-                .into_iter()
-                .flatten()
-                .map(|node| web.wrap(node))
-                .collect()
-        };
+            for node in [Some(node.owner()), form, Some(node)].into_iter().flatten() {
+                scopes.push(web.wrap(node));
+            }
+        }
         match made.and_then(|make| web.call(make, Value::UNDEFINED, &scopes)) {
             Ok(function) => function,
             Err(_) => {
