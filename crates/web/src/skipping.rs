@@ -243,12 +243,12 @@ impl Web {
         for global in self.all_globals().iter().copied() {
             let scope = self.scope_of(global);
             if let Some(scope) = scope.filter(|scope| scope.window.is_some()) {
-                self.remember_sizes_in(scope.document());
+                self.heap.pause(|| self.remember_sizes_in(scope.document()));
             }
         }
     }
 
-    /// Does that for a document.
+    /// Does that for a document, while the heap must not be collected.
     fn remember_sizes_in(&self, document: NodeRef) {
         let Some((_, view)) = self.view_of(document) else {
             return;
