@@ -367,7 +367,7 @@ impl Vm {
 
     /// Makes a plain object with a prototype of the current realm.
     pub fn new_plain(&self, proto: Proto) -> Obj {
-        Object::plain(self, self.root_shape(Some(self.proto(proto))), 4)
+        Object::plain(self, self.shape_for(proto), 4)
     }
 
     /// Makes an empty object.
@@ -431,7 +431,7 @@ impl Vm {
             realm: Cell::new(Some(self.realm())),
             host: (0, 0),
         };
-        let shape = self.root_shape(Some(self.proto(Proto::Object)));
+        let shape = self.shape_for(Proto::Object);
         let object = Object::with(self, Kind::Masked, shape, data);
         object.set_callable(false);
         object

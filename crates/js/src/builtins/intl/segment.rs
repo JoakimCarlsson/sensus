@@ -135,7 +135,7 @@ fn segment(vm: &Vm, args: &Args) -> Result {
     vm.with_intl(args, Proto::Segmenter, "segment", |data: &Segmenter| {
         let text = vm.to_str(args.get(0))?;
         let segments = Segments::new(text, data.granularity);
-        let shape = vm.root_shape(Some(vm.proto(Proto::Segments)));
+        let shape = vm.shape_for(Proto::Segments);
         Ok(Object::with(vm, Kind::Object, shape, segments).into())
     })
 }
@@ -178,7 +178,7 @@ fn iterate(vm: &Vm, args: &Args) -> Result {
         segments,
         next: Cell::new(0),
     };
-    let shape = vm.root_shape(Some(vm.proto(Proto::SegmentIterator)));
+    let shape = vm.shape_for(Proto::SegmentIterator);
     Ok(Object::with(vm, Kind::Object, shape, walk).into())
 }
 

@@ -609,7 +609,7 @@ fn match_all(vm: &Vm, args: &Args) -> Result {
         unicode: flags.contains(['u', 'v']),
         is_done: Cell::new(false),
     };
-    let shape = vm.root_shape(Some(vm.proto(Proto::RegExpStringIterator)));
+    let shape = vm.shape_for(Proto::RegExpStringIterator);
     Ok(Object::with(vm, Kind::Object, shape, data).into())
 }
 

@@ -1137,7 +1137,7 @@ impl Vm {
                 length: std::cell::Cell::new(values.len() as u32),
                 is_writable: std::cell::Cell::new(true),
             };
-            let shape = self.root_shape(Some(self.proto(Proto::Array)));
+            let shape = self.shape_for(Proto::Array);
             let array = Object::with(self, Kind::Array, shape, data);
             array.reserve_dense(self, values.len());
             for value in values {

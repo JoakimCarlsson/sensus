@@ -412,7 +412,7 @@ impl Vm {
         let next = self.state.keys.next;
         let Some(method) = self.get_method(value, self.state.keys.async_iterator)? else {
             let inner = self.get_iterator(value)?;
-            let shape = self.root_shape(Some(self.proto(Proto::AsyncFromSyncIterator)));
+            let shape = self.shape_for(Proto::AsyncFromSyncIterator);
             let wrapper = Object::with(self, Kind::Object, shape, inner);
             return Ok((wrapper.into(), self.get(wrapper, next)?));
         };

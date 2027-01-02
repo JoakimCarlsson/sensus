@@ -63,7 +63,7 @@ const CLASS_OF: [u8; SMALL_LIMIT / GRAIN + 1] = class_table();
 /// Bytes allocated before the first collection.
 const FIRST_THRESHOLD: usize = 16 << 20;
 /// The most free blocks that keep their memory until the next collection.
-const MOST_WARM: usize = 128;
+const MOST_WARM: usize = 512;
 
 /// Computes [`CLASS_OF`].
 const fn class_table() -> [u8; SMALL_LIMIT / GRAIN + 1] {
@@ -633,8 +633,11 @@ impl Heap {
 
     /// Returns the memory of free blocks that nothing needed for a while.
     fn cool(&self) {
-        for number in self.warm.take() {
-            unsafe { sys::discard(self.address(number) as *mut u8, BLOCK) };
+        let mut warm = self.warm.take();
+        warm.sort_unstable();
+        for run in warm.chunk_by(|one, next| next - one <= 1) {
+            let count = (run[run.len() - 1] - run[0] + 1) as usize;
+            unsafe { sys::discard(self.address(run[0]) as *mut u8, count * BLOCK) };
         }
     }
 

@@ -46,7 +46,7 @@ pub(super) fn new_array_iterator(vm: &Vm, this: Value, part: Part) -> Result {
         next: Cell::new(0),
         part,
     };
-    let shape = vm.root_shape(Some(vm.proto(Proto::ArrayIterator)));
+    let shape = vm.shape_for(Proto::ArrayIterator);
     Ok(Object::with(vm, Kind::Object, shape, data).into())
 }
 

@@ -75,7 +75,7 @@ impl Vm {
             is_shared: false,
             is_immutable: true,
         };
-        let shape = self.root_shape(Some(self.proto(Proto::ArrayBuffer)));
+        let shape = self.shape_for(Proto::ArrayBuffer);
         Object::with(self, Kind::Object, shape, data)
     }
 
@@ -106,7 +106,7 @@ impl Vm {
 
     /// Makes a data view.
     pub fn new_data_view(&self, view: ViewData) -> Obj {
-        let shape = self.root_shape(Some(self.proto(Proto::DataView)));
+        let shape = self.shape_for(Proto::DataView);
         Object::with(self, Kind::Object, shape, DataViewData(view))
     }
 

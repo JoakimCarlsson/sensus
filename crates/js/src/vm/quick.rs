@@ -2,7 +2,7 @@
 //! program can tell them from the long ones.
 
 use super::{NativeData, Proto, Vm};
-use crate::object::{ArrayData, Obj};
+use crate::object::{ArrayData, Obj, Object};
 use crate::shape::Attributes;
 use crate::string::{JsStr, Str};
 use crate::symbol::Key;
@@ -58,6 +58,9 @@ pub struct Quick {
     letters: Box<[Cell<Option<JsStr>>]>,
     /// The names of types that were needed so far, by their number.
     types: [Cell<Option<JsStr>>; TYPES.len()],
+    /// An object whose first slot is `undefined`, for caches of properties that
+    /// do not exist.
+    nothing: Cell<Option<Obj>>,
     /// The latest names of loops by shape. They are forgotten rather than marked
     /// when the heap is collected.
     trails: RefCell<Vec<Option<Trail>>>,
@@ -71,6 +74,7 @@ impl Default for Quick {
         Quick {
             letters: (0..256).map(|_| Cell::new(None)).collect(),
             types: std::array::from_fn(|_| Cell::new(None)),
+            nothing: Cell::new(None),
             trails: RefCell::new((0..MOST_TRAILS).map(|_| None).collect()),
             flags: Cell::new(None),
         }
@@ -81,6 +85,7 @@ unsafe impl Trace for Quick {
     fn trace(&self, marker: &mut Marker) {
         self.letters.iter().for_each(|letter| letter.trace(marker));
         self.types.iter().for_each(|name| name.trace(marker));
+        self.nothing.trace(marker);
         self.trails.borrow_mut().fill_with(|| None);
         self.flags.set(None);
     }
@@ -125,6 +130,22 @@ impl Vm {
     /// Returns what `typeof` says.
     pub fn type_name(value: Value) -> &'static str {
         TYPES[type_number(value)]
+    }
+
+    /// Returns an object whose first slot is `undefined`.
+    pub(super) fn nothing(&self) -> Obj {
+        let place = &self.state.quick.nothing;
+        place.get().unwrap_or_else(|| {
+            let object = Object::plain(self, self.bare_shape, 1);
+            object.add(
+                self,
+                self.state.keys.value,
+                Value::UNDEFINED,
+                Attributes::ALL,
+            );
+            place.set(Some(object));
+            object
+        })
     }
 
     /// Returns what `typeof` says as a string.

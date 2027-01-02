@@ -131,7 +131,7 @@ impl Vm {
         let (holder, slot) = match spot {
             Spot::Own(slot) => (None, slot),
             Spot::Other(holder, slot) | Spot::Getter(holder, slot) => (Some(holder), slot),
-            Spot::Nowhere => return,
+            Spot::Nowhere => (Some(self.nothing()), 0),
         };
         let is_getter = matches!(spot, Spot::Getter(..));
         cache.shape.set(Some(start.shape()));

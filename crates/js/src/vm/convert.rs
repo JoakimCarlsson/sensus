@@ -170,6 +170,12 @@ impl Vm {
     ///
     /// Fails like [`Vm::to_number`].
     pub fn to_integer(&self, value: Value) -> Result<f64> {
+        if value.is_undefined() {
+            return Ok(0.0);
+        }
+        if let Some(int) = value.as_int() {
+            return Ok(int.into());
+        }
         let number = self.to_number(value)?;
         Ok(if number.is_nan() {
             0.0
@@ -349,8 +355,9 @@ impl Vm {
         if a == b {
             return !a.is_double() || a != Value::NAN;
         }
-        if let (Some(a), Some(b)) = (a.as_number(), b.as_number()) {
-            return a == b;
+        if !a.is_cell() || !b.is_cell() {
+            let numbers = a.as_number().zip(b.as_number());
+            return numbers.is_some_and(|(a, b)| a == b);
         }
         match (a.kind(), b.kind()) {
             (Some(Kind::String), Some(Kind::String)) => a

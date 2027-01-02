@@ -218,10 +218,19 @@ impl<'s> Chars<'s> {
     }
 }
 
-/// How many places a search tests at once.
-const LANES: usize = 32;
-/// How many places a search tests one by one before that.
-const NEAR: usize = 12;
+/// Reports whether one of `N` places from `at` on, which must exist, may be
+/// where a text with these first and last bytes occurs.
+#[inline(always)]
+fn may_start<const N: usize>(starts: &[u8], ends: &[u8], at: usize, first: u8, last: u8) -> bool {
+    let (Some(starts), Some(ends)) = (starts[at..].first_chunk(), ends[at..].first_chunk()) else {
+        return true;
+    };
+    let (starts, ends): (&[u8; N], &[u8; N]) = (starts, ends);
+    starts
+        .iter()
+        .zip(ends)
+        .fold(false, |any, (a, b)| any | ((*a == first) & (*b == last)))
+}
 
 /// Finds the first place where bytes occur in others.
 fn find_bytes(text: &[u8], needle: &[u8]) -> Option<usize> {
@@ -231,24 +240,33 @@ fn find_bytes(text: &[u8], needle: &[u8]) -> Option<usize> {
     let is_found = |at: &usize| {
         starts[*at] == first && ends[*at] == last && text[*at..*at + needle.len()] == *needle
     };
-    if let Some(at) = (0..places.min(NEAR)).find(is_found) {
-        return Some(at);
-    }
-    let (start_lanes, rest) = starts.as_chunks::<LANES>();
-    let (end_lanes, _) = ends.as_chunks::<LANES>();
-    for (index, (starts, ends)) in start_lanes.iter().zip(end_lanes).enumerate() {
-        let may_match = starts
-            .iter()
-            .zip(ends)
-            .fold(false, |any, (a, b)| any | ((*a == first) & (*b == last)));
-        if may_match {
-            let from = index * LANES;
-            if let Some(at) = (from..from + LANES).find(is_found) {
+    let mut at = 0;
+    if places >= 16 {
+        if may_start::<16>(starts, ends, 0, first, last)
+            && let Some(at) = (0..16).find(is_found)
+        {
+            return Some(at);
+        }
+        at = 16;
+        while at + 32 <= places {
+            if may_start::<32>(starts, ends, at, first, last)
+                && let Some(at) = (at..at + 32).find(is_found)
+            {
                 return Some(at);
             }
+            at += 32;
+        }
+        while at < places {
+            let from = at.min(places - 16);
+            if may_start::<16>(starts, ends, from, first, last)
+                && let Some(at) = (at..from + 16).find(is_found)
+            {
+                return Some(at);
+            }
+            at = from + 16;
         }
     }
-    (places - rest.len()..places).find(is_found)
+    (at..places).find(is_found)
 }
 
 impl Str {

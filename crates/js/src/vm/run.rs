@@ -744,7 +744,7 @@ impl Vm {
                         set!(op.a, this);
                     }
                     Code::NewObject => {
-                        let shape = self.root_shape(Some(self.proto(Proto::Object)));
+                        let shape = self.shape_for(Proto::Object);
                         let count = op.get_wide().clamp(0, 64) as u8;
                         set!(op.a, Object::plain(self, shape, count).into());
                     }

@@ -539,7 +539,7 @@ fn iterate(vm: &Vm, this: Value, is_map: bool, has_keys: bool, has_values: bool)
     } else {
         Proto::SetIterator
     };
-    let shape = vm.root_shape(Some(vm.proto(proto)));
+    let shape = vm.shape_for(proto);
     Ok(Object::with(vm, Kind::Object, shape, data).into())
 }
 

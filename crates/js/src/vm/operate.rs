@@ -657,7 +657,7 @@ impl Vm {
 
     /// Makes `{ value, done }`.
     pub fn new_iterator_result(&self, value: Value, done: bool) -> Obj {
-        let shape = self.root_shape(Some(self.proto(Proto::Object)));
+        let shape = self.shape_for(Proto::Object);
         let result = Object::plain(self, shape, 2);
         result.add(self, self.state.keys.value, value, Attributes::ALL);
         result.add(self, self.state.keys.done, done.into(), Attributes::ALL);
@@ -779,7 +779,7 @@ impl Vm {
         callee: Option<Obj>,
         shared: Option<ArgumentsData>,
     ) -> Obj {
-        let shape = self.root_shape(Some(self.proto(Proto::Object)));
+        let shape = self.shape_for(Proto::Object);
         let object = match shared {
             Some(shared) => Object::with(self, Kind::Arguments, shape, shared),
             None => Object::with(self, Kind::Object, shape, IsArguments),

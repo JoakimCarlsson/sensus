@@ -306,6 +306,8 @@ pub struct Realm {
     /// Shapes of functions without their common properties, for the first few
     /// prototypes.
     lazy_shapes: Vec<Gc<Shape>>,
+    /// Shapes without properties for the prototypes, as far as they were needed.
+    first_shapes: Vec<Cell<Option<Gc<Shape>>>>,
 }
 
 impl Realm {
@@ -367,6 +369,7 @@ unsafe impl Trace for Realm {
         self.fallback.trace(marker);
         self.protos.trace(marker);
         self.lazy_shapes.trace(marker);
+        self.first_shapes.trace(marker);
         for (key, lexical) in &*self.lexicals.borrow() {
             key.trace(marker);
             lexical.value.trace(marker);
@@ -632,6 +635,7 @@ impl Vm {
                 waiting: Cell::new(ALL_PARTS),
                 protos,
                 lazy_shapes,
+                first_shapes: Proto::ALL.iter().map(|_| Cell::new(None)).collect(),
             });
             if let Some(data) = nothing.data::<NativeData>() {
                 data.realm.set(Some(realm));
@@ -697,6 +701,18 @@ impl Vm {
         let realm = self.realm();
         self.complete(realm.proto(proto));
         realm.classes.borrow()[proto as usize]
+    }
+
+    /// Returns the shape without properties for a prototype of the current realm.
+    #[inline]
+    pub fn shape_for(&self, proto: Proto) -> Gc<Shape> {
+        let realm = self.realm();
+        let place = &realm.first_shapes[proto as usize];
+        place.get().unwrap_or_else(|| {
+            let shape = self.root_shape(Some(realm.proto(proto)));
+            place.set(Some(shape));
+            shape
+        })
     }
 
     /// Returns the shape without properties for a prototype.

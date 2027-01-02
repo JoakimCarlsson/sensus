@@ -107,7 +107,7 @@ impl Vm {
 
     /// Makes an object of `Temporal`.
     pub(super) fn new_temporal(&self, slot: Slot) -> Value {
-        let shape = self.root_shape(Some(self.proto(slot.proto())));
+        let shape = self.shape_for(slot.proto());
         Object::with(self, Kind::Object, shape, Stored(slot)).into()
     }
 

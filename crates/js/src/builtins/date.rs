@@ -126,7 +126,7 @@ impl Vm {
 
     /// Makes a date.
     pub fn new_date(&self, time: f64) -> Obj {
-        let shape = self.root_shape(Some(self.proto(Proto::Date)));
+        let shape = self.shape_for(Proto::Date);
         Object::with(self, Kind::Object, shape, DateData(Cell::new(clip(time))))
     }
 

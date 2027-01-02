@@ -361,6 +361,16 @@ fn replace_text(vm: &Vm, args: &Args, all: bool) -> Result {
     let Some(first) = text.chars().find(wanted.chars(), 0) else {
         return Ok(text.into());
     };
+    let end = first + wanted.len();
+    let is_gone = replacement.as_string().is_some_and(|own| own.is_empty());
+    if !all && is_gone && (first == 0 || end == text.len()) {
+        let (start, end) = if first == 0 {
+            (end, text.len())
+        } else {
+            (0, first)
+        };
+        return Ok(vm.part_of(text, start, end).into());
+    }
     if !all && text.len() >= LONG_TEXT {
         let mut middle = Builder::default();
         add_replacement(vm, &mut middle, replacement, wanted, (text, first))?;
@@ -764,7 +774,7 @@ unsafe impl Trace for StringIterator {
 /// `String.prototype[Symbol.iterator]`
 fn iterate(vm: &Vm, args: &Args) -> Result {
     let text = this_string(vm, args, "[Symbol.iterator]")?;
-    let shape = vm.root_shape(Some(vm.proto(Proto::StringIterator)));
+    let shape = vm.shape_for(Proto::StringIterator);
     let data = StringIterator {
         text,
         at: Cell::new(0),

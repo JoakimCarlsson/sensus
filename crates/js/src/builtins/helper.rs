@@ -156,7 +156,7 @@ impl Vm {
             count: Cell::new(0.0),
             phase: Cell::new(Phase::Fresh),
         };
-        let shape = self.root_shape(Some(self.proto(Proto::IteratorHelper)));
+        let shape = self.shape_for(Proto::IteratorHelper);
         Object::with(self, Kind::Object, shape, data).into()
     }
 
@@ -786,7 +786,7 @@ fn from(vm: &Vm, args: &Args) -> Result {
     if vm.instance_of(inner.0, class)? {
         return Ok(inner.0);
     }
-    let shape = vm.root_shape(Some(vm.proto(Proto::WrapForValidIterator)));
+    let shape = vm.shape_for(Proto::WrapForValidIterator);
     Ok(Object::with(vm, Kind::Object, shape, Wrapped(inner)).into())
 }
 
