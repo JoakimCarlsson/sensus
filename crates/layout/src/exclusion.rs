@@ -131,6 +131,7 @@ impl Engine<'_> {
             let rect = content.to_rect();
             let pixels = (rect.width.round() as u32, rect.height.round() as u32);
             let node = self.tree[id].node;
+            self.is_fleeting.set(true);
             let surface = self.page.drawn_picture(node, picture, style, pixels)?;
             if surface.width == 0 || surface.height == 0 {
                 return None;

@@ -833,7 +833,7 @@ fn first_letter_length(text: &str, is_dutch: bool) -> usize {
 /// Reports whether only `white-space` characters that can go are in a text.
 fn is_blank(text: &str) -> bool {
     text.bytes()
-        .all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c))
+        .all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
 }
 
 /// The properties whose change, if `will-change` names it, makes a box hold what

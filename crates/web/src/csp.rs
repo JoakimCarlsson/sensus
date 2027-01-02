@@ -341,6 +341,15 @@ fn describe(wanted: Use, used: &str, sources: &[String]) -> String {
     )
 }
 
+/// Returns the secret of an element for policies: the one a program gave it, or
+/// else the one of its attribute.
+pub fn nonce_of(node: NodeRef) -> String {
+    let given = crate::info::info(node).and_then(|info| info.nonce.borrow().clone());
+    given
+        .or_else(|| crate::form::attribute(node, name::nonce))
+        .unwrap_or_default()
+}
+
 impl Web {
     /// Returns the policies a document is under. Documents without an address
     /// of their own are under those of the document around them too. There are
@@ -413,7 +422,7 @@ impl Web {
     /// something in the clear for a page that came safely, or if the policies
     /// of the document forbid it.
     pub fn guard(&self, request: &mut Request, document: NodeRef, element: Option<NodeRef>) {
-        let nonce = element.and_then(|node| crate::form::attribute(node, name::nonce));
+        let nonce = element.map(nonce_of);
         self.guard_as(request, document, element, &nonce.unwrap_or_default());
     }
 

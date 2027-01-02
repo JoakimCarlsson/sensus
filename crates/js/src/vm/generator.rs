@@ -164,8 +164,10 @@ impl Vm {
     /// Takes the running function off the stack to go on later.
     pub(super) fn suspend(&self, object: Obj, phase: Phase, is_raw: bool) {
         let stack = &self.state.stack;
-        let base = unsafe { (*stack.frame()).base };
-        let count = stack.top() - base;
+        let (base, count) = unsafe {
+            let frame = &*stack.frame();
+            (frame.base, frame.code.registers as usize)
+        };
         let registers = unsafe { std::slice::from_raw_parts(stack.register(base), count) };
         let registers = registers.to_vec();
         let frame = stack.pop();

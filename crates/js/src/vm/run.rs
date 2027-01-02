@@ -115,7 +115,7 @@ impl Vm {
             to: to.unwrap_or(0),
             is_entry: to.is_none(),
         });
-        stack.set_top(base + registers);
+        stack.set_top(old_top.max(base + registers));
         Ok(())
     }
 
@@ -572,7 +572,12 @@ impl Vm {
                             tri!(Err(self.fail(ErrorKind::Type, &message)))
                         }
                         let key = tri!(self.to_key(index));
-                        let value = tri!(self.get_value(object, key));
+                        let is_named = object.is_object() && key.as_index().is_none();
+                        let value = if is_named {
+                            tri!(self.get_named(object, key, None))
+                        } else {
+                            tri!(self.get_value(object, key))
+                        };
                         set!(op.a, value);
                     }
                     Code::SetIndex => {
@@ -786,8 +791,8 @@ impl Vm {
                         }
                     }
                     Code::NewRegExp => {
-                        let source = tri!(self.to_str(constant!(op.b)));
-                        let flags = tri!(self.to_str(constant!(op.c)));
+                        let source = tri!(self.to_str(r!(op.b)));
+                        let flags = tri!(self.to_str(r!(op.b + 1)));
                         let regexp = tri!(self.new_regexp(source, flags));
                         set!(op.a, regexp.into());
                     }
@@ -795,7 +800,8 @@ impl Vm {
                         set!(op.a, self.template_object(code, op.get_wide() as usize));
                     }
                     Code::NewFunction => {
-                        let template = code.templates[usize::from(op.b)];
+                        let number = usize::from(op.x) << 16 | usize::from(op.b);
+                        let template = code.templates[number];
                         set!(op.a, self.new_function(template, env!(op.c)).into());
                     }
                     Code::NewClass => {

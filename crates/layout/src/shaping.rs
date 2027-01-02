@@ -5,7 +5,7 @@ use crate::fonts::{FontSet, SMALL, Used};
 use font::{Feature, Glyph, Request};
 use std::borrow::Cow;
 use std::rc::Rc;
-use unicode::{Category, Orientation, Script, category, script};
+use unicode::{Category, JoiningType, Orientation, Script, category, joining_type, script};
 
 /// How a text runs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -21,6 +21,18 @@ pub enum Direction {
     DownUpright,
 }
 
+/// Which fullwidth punctuation takes half its width.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Trims {
+    /// None.
+    #[default]
+    None,
+    /// That beside other punctuation.
+    Pairs,
+    /// All of it.
+    All,
+}
+
 /// Space that is added or taken away.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Spacing {
@@ -28,8 +40,8 @@ pub struct Spacing {
     pub letter: f32,
     /// After each space between words.
     pub word: f32,
-    /// Whether fullwidth punctuation beside other punctuation is trimmed.
-    pub trims: bool,
+    /// Which fullwidth punctuation is trimmed.
+    pub trims: Trims,
 }
 
 /// Glyphs of one font.
@@ -60,6 +72,56 @@ pub struct Shaped {
     pub width: f32,
 }
 
+impl Shaped {
+    /// Returns the glyphs of the letters from byte `start` to byte `end`, as if
+    /// the text started there.
+    pub fn part(&self, start: u32, end: u32) -> Shaped {
+        let mut made = Shaped::default();
+        for piece in &self.pieces {
+            let own = piece.glyphs.iter();
+            let own = own.filter(|glyph| (start..end).contains(&glyph.cluster));
+            let glyphs: Vec<Glyph> = own
+                .map(|glyph| {
+                    let mut glyph = glyph.clone();
+                    glyph.cluster -= start;
+                    glyph
+                })
+                .collect();
+            if glyphs.is_empty() {
+                continue;
+            }
+            let width = glyphs.iter().map(|glyph| glyph.advance).sum();
+            made.width += width;
+            made.pieces.push(Piece {
+                glyphs,
+                width,
+                ..piece.clone()
+            });
+        }
+        made
+    }
+
+    /// Adds space after the last letter of a text that can be seen. `text` is
+    /// what the glyphs are of.
+    pub fn widen_last(&mut self, text: &str, amount: f32) {
+        let mut last: Option<(u32, usize, usize)> = None;
+        for (number, piece) in self.pieces.iter().enumerate() {
+            for (at, glyph) in piece.glyphs.iter().enumerate() {
+                let c = text[glyph.cluster as usize..].chars().next();
+                if !c.is_some_and(font::is_ignorable) {
+                    last = last.max(Some((glyph.cluster, number, at)));
+                }
+            }
+        }
+        if let Some((_, number, at)) = last {
+            let piece = &mut self.pieces[number];
+            piece.glyphs[at].advance += amount;
+            piece.width += amount;
+            self.width += amount;
+        }
+    }
+}
+
 /// A part of a text that is shaped at once.
 struct Part {
     /// Its first byte.
@@ -86,7 +148,7 @@ fn is_attached(c: char) -> bool {
 }
 
 /// Reports whether spaces between words are after a character.
-fn is_word_space(c: char) -> bool {
+pub fn is_word_space(c: char) -> bool {
     matches!(
         c,
         ' ' | '\u{a0}' | '\u{1361}' | '\u{10100}' | '\u{10101}' | '\u{1039f}' | '\u{1091f}'
@@ -277,8 +339,8 @@ impl FontSet {
         shaped
     }
 
-    /// Returns how much further the second letter of a pair that runs to the
-    /// right is than its size says, or 0 if they are not two glyphs.
+    /// Returns how much further the second letter of a pair is than its size
+    /// says, or not a number if the font has a single glyph for both.
     pub fn kern(&self, (tail, lead): (char, char)) -> f32 {
         if let Some(known) = self.kerns.borrow().get(&(tail, lead)) {
             return *known;
@@ -287,6 +349,7 @@ impl FontSet {
         let pair = self.shape(&pair, "", Direction::Right, Spacing::default());
         let count: usize = pair.pieces.iter().map(|piece| piece.glyphs.len()).sum();
         let kern = match count {
+            1 => f32::NAN,
             2 => pair.width - self.letter_width(tail) - self.letter_width(lead),
             _ => 0.0,
         };
@@ -330,8 +393,9 @@ impl FontSet {
         }
         let mut shaped = Shaped::default();
         let parts = self.parts(text, language, direction);
-        let trims =
-            spacing.trims && direction != Direction::Left && crate::punctuation::may_trim(text);
+        let trims = spacing.trims != Trims::None
+            && direction != Direction::Left
+            && crate::punctuation::may_trim(text);
         let script = parts
             .iter()
             .map(|part| part.script)
@@ -347,7 +411,11 @@ impl FontSet {
                 feature.value != 0 && matches!(&feature.tag, b"pwid" | b"palt" | b"vpal")
             });
             if !is_sized {
-                crate::punctuation::trim_pairs(&mut shaped, text, language, script);
+                let trim = match spacing.trims {
+                    Trims::All => crate::punctuation::trim_all,
+                    _ => crate::punctuation::trim_pairs,
+                };
+                trim(&mut shaped, text, language, script);
             }
         }
         if direction == Direction::Left {
@@ -361,6 +429,17 @@ impl FontSet {
 fn is_letter_before(text: &str, at: usize) -> bool {
     let before = text[..at].chars().next_back();
     before.is_some_and(|c| !c.is_whitespace())
+}
+
+/// Reports whether letters beside a part of a text join its first and last ones.
+fn joins_beside(text: &str, start: usize, end: usize) -> (bool, bool) {
+    let kind = |c: char| Some(joining_type(c)).filter(|kind| *kind != JoiningType::Transparent);
+    let before = text[..start].chars().rev().find_map(kind);
+    let after = text[end..].chars().find_map(kind);
+    (
+        before.is_some_and(JoiningType::joins_next),
+        after.is_some_and(JoiningType::joins_last),
+    )
 }
 
 impl Part {
@@ -380,6 +459,7 @@ impl Part {
             all = Cow::Owned([&self.used.features, features].concat());
         }
         let request = Request {
+            joins: joins_beside(text, self.start, self.end),
             script: self.script,
             language,
             is_reversed: direction == Direction::Left,
@@ -400,7 +480,7 @@ impl Part {
             glyph.y *= scale;
             glyph.cluster += self.start as u32;
         }
-        self.space(text, &mut glyphs, spacing, direction);
+        self.space(text, &mut glyphs, spacing);
         Piece {
             used: self.used.clone(),
             size,
@@ -426,23 +506,28 @@ impl Part {
         glyphs
     }
 
-    /// Adds space after letters and words.
-    fn space(&self, text: &str, glyphs: &mut [Glyph], spacing: Spacing, direction: Direction) {
+    /// Adds space at the right of letters with their marks, and of spaces
+    /// between words.
+    fn space(&self, text: &str, glyphs: &mut [Glyph], spacing: Spacing) {
         if spacing.letter == 0.0 && spacing.word == 0.0 {
             return;
         }
-        let is_reversed = direction == Direction::Left;
+        let mut units = Vec::new();
+        if !text.is_ascii() {
+            unicode::segment::graphemes(text, |at| units.push(at as u32));
+        }
+        let unit_of = |glyph: &Glyph| {
+            if text.is_ascii() {
+                return glyph.cluster;
+            }
+            let count = units.partition_point(|start| *start <= glyph.cluster);
+            count.checked_sub(1).map_or(0, |place| units[place])
+        };
         for at in 0..glyphs.len() {
-            let cluster = glyphs[at].cluster;
-            let is_end = if is_reversed {
-                at == 0 || glyphs[at - 1].cluster != cluster
-            } else {
-                glyphs
-                    .get(at + 1)
-                    .is_none_or(|next| next.cluster != cluster)
-            };
-            let c = text[cluster as usize..].chars().next().unwrap_or(' ');
-            if !is_end || font::is_ignorable(c) {
+            let unit = unit_of(&glyphs[at]);
+            let next = glyphs.get(at + 1);
+            let c = text[unit as usize..].chars().next().unwrap_or(' ');
+            if next.is_some_and(|next| unit_of(next) == unit) || font::is_ignorable(c) {
                 continue;
             }
             let mut added = 0.0;
@@ -459,7 +544,7 @@ impl Part {
 
 /// Reports whether letters of the script of a character join, so that no space
 /// may be put between them.
-fn is_joined(c: char) -> bool {
+pub fn is_joined(c: char) -> bool {
     matches!(
         script(c).code(),
         "Arab" | "Syrc" | "Mong" | "Nkoo" | "Phag" | "Mand" | "Mani" | "Rohg" | "Adlm"

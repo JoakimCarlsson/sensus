@@ -142,7 +142,8 @@ pub fn run(web: &Web, node: NodeRef, object: Obj, before: Before) {
             let fields = data.fields.get();
             let is_held = |key| data.has(flag::TRUSTED) && web.flag(fields, key);
             let is_apart = is_held("ctrlKey") || is_held("metaKey") || is_held("shiftKey");
-            web.follow_link(node, is_apart, is_held("altKey") && !is_apart);
+            let is_users = data.has(flag::TRUSTED);
+            web.follow_link(node, is_apart, is_held("altKey") && !is_apart, is_users);
         }
         name::summary => {
             if let Some(details) = node.parent() {

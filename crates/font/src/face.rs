@@ -262,12 +262,16 @@ impl Face {
         })
     }
 
-    /// Looks for the glyph of a character. Returns 0 if there is none.
+    /// Looks for the glyph of a character. Returns 0 if there is none. A hyphen
+    /// that keeps lines from ending looks like the usual one.
     fn find_glyph(&self, c: char) -> u16 {
         let code = u32::from(c);
         let found = self.look_up(code);
         if found == 0 && self.is_symbol && code < 0x100 {
             return self.look_up(0xf000 + code);
+        }
+        if found == 0 && c == '\u{2011}' {
+            return self.look_up(0x2010);
         }
         found
     }

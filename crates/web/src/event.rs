@@ -1584,16 +1584,6 @@ pub const CLASSES: &[Class] = &[
             init(web, this, args, &["oldURL", "newURL"])
         })],
     ),
-    (
-        "NavigateEvent",
-        &[call("intercept", |web, this, args| {
-            if let Some(head) = head(&this) {
-                let handler = web.field(args[0], "handler");
-                head.keep("intercept", handler);
-            }
-            Ok(Value::UNDEFINED)
-        })],
-    ),
 ];
 
 /// Fails because a member is not what it should be.

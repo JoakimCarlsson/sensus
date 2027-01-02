@@ -136,12 +136,13 @@ operations! {
     CopyProps,
     /// Sets the prototype of `r[a]` to `r[b]` if that can be one
     SetProto,
-    /// `r[a]` = a new regular expression with pattern constant `b` and flags
-    /// constant `c`
+    /// `r[a]` = a new regular expression with pattern `r[b]` and flags
+    /// `r[b+1]`
     NewRegExp,
     /// `r[a]` = the object for tagged template `wide`
     TemplateObject,
-    /// `r[a]` = a new function of template `b` in the environment `r[c]`
+    /// `r[a]` = a new function of template `b`, whose number has `x` as its
+    /// upper bits, in the environment `r[c]`
     NewFunction,
     /// `r[a]`, `r[a+1]` = a new class of template `b` and its prototype; its
     /// environment is in `r[a]` and with `x` it extends `r[a+1]`
@@ -456,6 +457,44 @@ pub struct Mark {
     pub base: Option<String>,
 }
 
+/// How many bytes of a source are counted together.
+const BLOCK: usize = 1024;
+
+/// What places in a source are found with.
+pub struct Places {
+    /// Offsets at which lines start.
+    lines: Vec<u32>,
+    /// How many units of UTF-16 are before each block of bytes.
+    units: Vec<u32>,
+}
+
+impl Places {
+    /// Looks through a source.
+    fn of(source: &[u8]) -> Places {
+        let mut lines = vec![0];
+        let mut before = 0;
+        for (at, byte) in source.iter().enumerate() {
+            if *byte == b'\n' || (before == b'\r' && *byte != b'\n') {
+                lines.push(at as u32 + u32::from(*byte == b'\n'));
+            }
+            before = *byte;
+        }
+        let mut count = 0;
+        let blocks = source.chunks(BLOCK).map(|block| {
+            count += units_in(block);
+            count
+        });
+        let units = std::iter::once(0).chain(blocks).collect();
+        Places { lines, units }
+    }
+
+    /// Returns how many units of UTF-16 are before an offset of the source.
+    fn units_before(&self, source: &[u8], offset: usize) -> u32 {
+        let block = offset / BLOCK;
+        self.units[block] + units_in(&source[block * BLOCK..offset])
+    }
+}
+
 /// The source of functions and what they have in common.
 pub struct Script {
     /// The source as WTF-8.
@@ -466,8 +505,8 @@ pub struct Script {
     pub alias: Option<String>,
     /// Line of the first character, counted from 1.
     pub first_line: u32,
-    /// Offsets at which lines start, found when needed.
-    pub lines: OnceCell<Vec<u32>>,
+    /// What places in it are found with, made when needed.
+    pub places: OnceCell<Places>,
     /// Whether something in it may ask functions for their `arguments`, found
     /// when needed.
     pub asks_arguments: OnceCell<bool>,
@@ -505,23 +544,22 @@ impl Script {
 
     /// Returns the line and column of an offset, both counted from 1.
     pub fn position(&self, offset: u32) -> (u32, u32) {
-        let lines = self.lines.get_or_init(|| {
-            let mut lines = vec![0];
-            let mut before = 0;
-            for (at, byte) in self.source.iter().enumerate() {
-                if *byte == b'\n' || (before == b'\r' && *byte != b'\n') {
-                    lines.push(at as u32 + u32::from(*byte == b'\n'));
-                }
-                before = *byte;
-            }
-            lines
-        });
+        let places = self.places.get_or_init(|| Places::of(&self.source));
+        let lines = &places.lines;
         let line = lines.partition_point(|start| *start <= offset).max(1) - 1;
-        let start = lines[line] as usize;
-        let text = &self.source[start..(offset as usize).clamp(start, self.source.len())];
-        let column = String::from_utf8_lossy(text).encode_utf16().count() as u32;
+        let start = (lines[line] as usize).min(self.source.len());
+        let end = (offset as usize).clamp(start, self.source.len());
+        let before = |offset| places.units_before(&self.source, offset);
+        let column = before(end) - before(start);
         (line as u32 + self.first_line, column + 1)
     }
+}
+
+/// Returns how many units of UTF-16 a text in UTF-8 has: one for each character,
+/// and another one for those of four bytes.
+fn units_in(text: &[u8]) -> u32 {
+    let units = |byte: &u8| u32::from(*byte & 0xc0 != 0x80) + u32::from(*byte >= 0xf0);
+    text.iter().map(units).sum()
 }
 
 /// A variable that functions inside of its scope can use.

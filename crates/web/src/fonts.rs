@@ -497,6 +497,7 @@ fn make_face(family: &str, values: &[String; DESCRIPTORS.len()], source: Source)
             size: read_share(&values[10]).unwrap_or(1.0),
         },
         source: RefCell::new(source),
+        gives_way: matches!(&*values[6], "fallback" | "optional"),
         is_wanted: Cell::new(false),
     })
 }
@@ -571,17 +572,25 @@ fn new_face(web: &Web, proto: Obj, args: &[Value]) -> Result {
         finish(web, object, None, "SyntaxError");
     } else if let Some(bytes) = bytes {
         face(&object).status.set(Status::Loading);
-        finish(web, object, read_font(bytes), "SyntaxError");
+        finish(web, object, read_font(web, bytes), "SyntaxError");
     }
     Ok(object.into())
 }
 
-/// Reads a font.
-fn read_font(bytes: Vec<u8>) -> Option<Arc<Face>> {
-    let bytes = font::unpack(bytes).filter(|bytes| font::is_font(bytes))?;
-    Face::new(Arc::new(Data::Owned(bytes)), 0)
-        .ok()
-        .map(Arc::new)
+/// Reads a font, or returns the one in use that was read from the same file.
+fn read_font(web: &Web, file: Vec<u8>) -> Option<Arc<Face>> {
+    let hash = ring::digest::digest(&ring::digest::SHA256, &file);
+    let known = web.read_fonts.borrow().get(hash.as_ref()).cloned();
+    if let Some(known) = known.and_then(|known| known.upgrade()) {
+        return Some(known);
+    }
+    let bytes = font::unpack(file).filter(|bytes| font::is_font(bytes))?;
+    let made = Face::new(Arc::new(Data::Owned(bytes)), 0).ok()?;
+    let made = Arc::new(made);
+    let mut all = web.read_fonts.borrow_mut();
+    all.retain(|_, own| own.strong_count() > 0);
+    all.insert(hash.as_ref().to_vec(), Arc::downgrade(&made));
+    Some(made)
 }
 
 /// Notes that a font is there, or that there is none.
@@ -764,7 +773,7 @@ fn try_place(web: &Web, object: Obj, at: usize) {
                 && response.tainting != Tainting::Opaque
                 && (response.status == 0 || (200..300).contains(&response.status))
         });
-        match response.and_then(|response| read_font(response.body)) {
+        match response.and_then(|response| read_font(web, response.body)) {
             Some(found) => finish_in_realm(web, object, Some(found)),
             None => try_place(web, object, at + 1),
         }

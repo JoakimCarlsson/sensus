@@ -1,6 +1,9 @@
 //! Tests against the reference tools and round trips.
 
-use crate::{Error, brotli, crc32, deflate, gunzip, gzip, inflate, unzlib, zlib, zstd};
+use crate::{
+    Error, Packer, Unpacker, Wrapper, brotli, crc32, deflate, gunzip, gzip, inflate, unzlib, zlib,
+    zstd,
+};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -55,6 +58,61 @@ fn compressed_data_survives_a_round_trip() {
         if let Some(out) = run("gzip", &["-dc"], &gzip(&sample)) {
             assert!(out == sample, "gzip disagrees");
         }
+    }
+}
+
+/// Decompresses data that comes in parts of a size.
+///
+/// # Errors
+///
+/// Fails when it is broken or not complete.
+fn unpack(wrapper: Wrapper, data: &[u8], size: usize) -> Result<Vec<u8>, Error> {
+    let (mut unpacker, mut out) = (Unpacker::new(wrapper), Vec::new());
+    for part in data.chunks(size) {
+        unpacker.feed(part);
+        while let Some(piece) = unpacker.next_piece()? {
+            out.extend(piece);
+        }
+    }
+    unpacker.finish().map(|()| out)
+}
+
+#[test]
+fn data_in_parts_survives_a_round_trip() {
+    for sample in samples() {
+        for wrapper in [Wrapper::Gzip, Wrapper::Zlib, Wrapper::Raw] {
+            let (mut packer, mut packed) = (Packer::new(wrapper), Vec::new());
+            for part in sample.chunks(30_011) {
+                packer.write(part);
+                packed.extend(packer.take());
+            }
+            packed.extend(packer.finish());
+            let whole = match wrapper {
+                Wrapper::Gzip => gunzip(&packed, usize::MAX),
+                Wrapper::Zlib => unzlib(&packed, usize::MAX),
+                Wrapper::Raw => inflate(&packed, usize::MAX).map(|(out, _)| out),
+            };
+            assert!(whole.unwrap() == sample);
+            for size in [7, 4096, usize::MAX] {
+                assert!(unpack(wrapper, &packed, size).unwrap() == sample);
+            }
+            let short = &packed[..packed.len() - 1];
+            assert_eq!(unpack(wrapper, short, 4096), Err(Error::Truncated));
+            packed.push(0);
+            assert_eq!(unpack(wrapper, &packed, 4096), Err(Error::Invalid));
+        }
+    }
+}
+
+#[test]
+fn parts_of_a_gzip_header_are_skipped() {
+    let plain = gzip(b"text");
+    let mut packed = plain[..10].to_vec();
+    packed[3] = 2 | 4 | 8 | 16;
+    packed.extend(b"\x03\0abcname\0comment\0\x01\x02");
+    packed.extend(&plain[10..]);
+    for size in [1, 5, 100] {
+        assert_eq!(unpack(Wrapper::Gzip, &packed, size).unwrap(), b"text");
     }
 }
 

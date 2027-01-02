@@ -3,6 +3,7 @@
 use crate::Error;
 
 /// Reads bits from bytes.
+#[derive(Clone, Copy)]
 pub(crate) struct Reader<'a> {
     /// The input.
     data: &'a [u8],
@@ -23,6 +24,17 @@ impl<'a> Reader<'a> {
             buffer: 0,
             count: 0,
         }
+    }
+
+    /// Starts at a bit.
+    pub(crate) fn at_bit(data: &'a [u8], bit: usize) -> Self {
+        let mut reader = Reader::new(data);
+        reader.at = (bit / 8).min(data.len());
+        reader.refill();
+        let skipped = (bit % 8) as u32;
+        reader.buffer >>= skipped;
+        reader.count = reader.count.saturating_sub(skipped);
+        reader
     }
 
     /// Buffers at least 56 bits if the input has them.
@@ -122,6 +134,16 @@ impl<'a> Reader<'a> {
     /// Returns the offset of the first byte that was not touched.
     pub(crate) fn position(&self) -> usize {
         self.at - (self.count / 8) as usize
+    }
+
+    /// Returns how many bits were read.
+    pub(crate) fn bit_position(&self) -> usize {
+        self.at * 8 - self.count as usize
+    }
+
+    /// Reports whether no whole byte is left.
+    pub(crate) fn is_over(&self) -> bool {
+        self.position() >= self.data.len()
     }
 }
 

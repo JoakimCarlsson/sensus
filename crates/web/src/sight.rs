@@ -653,7 +653,7 @@ impl Web {
     /// Tells observers what changed, before a picture is made.
     pub fn tell_sights(&self) {
         let lookers = &self.roots.lookers;
-        let globals = self.roots.globals.borrow().clone();
+        let globals = self.all_globals();
         lookers
             .seers
             .borrow_mut()
@@ -672,7 +672,7 @@ impl Web {
             }
         }
         let seers = lookers.seers.borrow().clone();
-        for object in seers {
+        for object in self.hold(seers).iter().copied() {
             let own = seer(&object);
             let realm = self.realm_of_window(own.home);
             self.in_realm(realm, || self.look_at_all(own));

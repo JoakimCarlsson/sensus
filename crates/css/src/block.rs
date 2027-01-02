@@ -5,6 +5,7 @@ use crate::parse::{self, Context};
 use crate::property::Property;
 use crate::shorthand;
 use crate::value::{Raw, Value, write_name};
+use crate::word::Word;
 use dom::Atom;
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::ops::Range;
@@ -79,10 +80,7 @@ fn read(target: Target, value: &str, context: Context) -> Option<Vec<(Target, Va
                 return Some(vec![(target, word.into())]);
             }
             parse::needs_element(&pieces)?;
-            let raw = Raw {
-                text: text.to_owned(),
-                base: context.base.to_owned(),
-            };
+            let raw = Raw::new(text.to_owned(), context.base.to_owned());
             Some(vec![(target, Value::Raw(Rc::new(raw)))])
         }
         Target::Known(property) => {
@@ -158,10 +156,24 @@ impl Block {
         let Some(found) = read(target, value, context) else {
             return false;
         };
+        if name.eq_ignore_ascii_case("text-align-all") {
+            self.keep_last_line(is_important);
+        }
         for (target, value) in found {
             self.push(target, value, is_important);
         }
         true
+    }
+
+    /// Lets the last line still follow the parent if `text-align` says so for
+    /// all lines, before `text-align-all` changes the others.
+    fn keep_last_line(&mut self, is_important: bool) {
+        let last = Target::Known(Property::TEXT_ALIGN_LAST);
+        let align = self.value(Target::Known(Property::TEXT_ALIGN));
+        let is_kept = align.is_some_and(|align| align.is(Word::MATCH_PARENT));
+        if is_kept && self.value(last).is_none() {
+            self.push(last, Word::MATCH_PARENT.into(), is_important);
+        }
     }
 
     /// Sets a property where it is, or at the end. Reports whether anything

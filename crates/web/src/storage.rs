@@ -109,8 +109,12 @@ fn tell(web: &Web, object: Obj, change: &Change) {
     };
     let info = crate::document::info(scope.document());
     let url = info.map_or_else(String::new, |info| info.url.borrow().to_string());
-    let globals = web.roots.globals.borrow().clone();
-    for global in globals.into_iter().filter(|global| *global != own.global) {
+    let globals = web.all_globals();
+    for global in globals
+        .iter()
+        .copied()
+        .filter(|global| *global != own.global)
+    {
         for name in ["localStorage", "sessionStorage"] {
             let kept = crate::object::head(&global).and_then(|head| head.kept(name));
             let other = match kept.and_then(|kept| kept.as_object()) {

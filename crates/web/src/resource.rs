@@ -982,10 +982,7 @@ fn server_timing(web: &Web, this: Obj, _: &[Value]) -> Result {
         let text = if record.is_secret { "" } else { &record.server };
         let interface = Interface::named("PerformanceServerTiming");
         let made = read_server(text).into_iter();
-        let made: Vec<Value> = made
-            .map(|made| web.new_platform(interface, made).into())
-            .collect();
-        let list = web.new_array(&made);
+        let list = web.array_of(made.map(|made| web.new_platform(interface, made).into()));
         web.freeze(list);
         Ok(list)
     })

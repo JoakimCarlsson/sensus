@@ -85,6 +85,8 @@ pub struct PageFace {
     pub overrides: Overrides,
     /// The font itself.
     pub source: RefCell<Source>,
+    /// Whether text goes on with other fonts soon if it takes long to load.
+    pub gives_way: bool,
     /// Whether text needed it before it was there.
     pub is_wanted: Cell<bool>,
 }
@@ -151,6 +153,8 @@ pub struct Book {
     recent: RefCell<Vec<(Rc<Style>, Rc<FontSet>)>>,
     /// Whether some font of the page is wanted that is not there.
     has_wishes: Rc<Cell<bool>>,
+    /// How often the fonts changed.
+    version: Cell<u64>,
     /// Texts that were turned into glyphs.
     pub(crate) runs: crate::runs::Runs,
 }
@@ -265,10 +269,16 @@ impl Book {
 
     /// Forgets what was chosen, because a font came or left.
     pub fn forget(&self) {
+        self.version.set(self.version.get() + 1);
         self.near.borrow_mut().clear();
         self.recent.borrow_mut().clear();
         self.sets.borrow_mut().clear();
         self.runs.clear();
+    }
+
+    /// Returns a number that grows whenever fonts come or leave.
+    pub fn version(&self) -> u64 {
+        self.version.get()
     }
 
     /// Reports whether text needed fonts that are not there, once.
@@ -562,14 +572,29 @@ impl FontSet {
         found.map_or(first, |face| self.use_face(&face, None))
     }
 
+    /// Reports whether one of the fonts that the style names has a character.
+    pub fn has_named(&self, c: char) -> bool {
+        self.families.iter().any(|family| match family {
+            Family::Page(faces) => faces.iter().filter(|own| own.is_for(c)).any(
+                |own| matches!(&*own.source.borrow(), Source::Loaded(face) if face.glyph(c) != 0),
+            ),
+            Family::System(number) => {
+                let face = System::get().face(*number);
+                face.is_some_and(|face| face.glyph(c) != 0)
+            }
+        })
+    }
+
     /// Looks for the font of a character. Returns it and whether it stays the
-    /// best one.
+    /// best one. Of the fonts that are not there only the first one is asked for, as
+    /// it may have the character, and those after fonts that give way.
     fn look_for(&self, c: char, language: &str, is_picture: bool) -> (Rc<Used>, bool) {
         if c.is_control() && !matches!(c, '\t' | '\n' | '\r') {
             return (self.find_missing(), false);
         }
         let system = System::get();
         let mut is_final = true;
+        let mut may_ask = true;
         let mut any = None;
         for family in &self.families {
             match family {
@@ -582,12 +607,14 @@ impl FontSet {
                                     return (self.use_face(&face, Some(own)), true);
                                 }
                             }
-                            Source::Idle => {
-                                own.is_wanted.set(true);
-                                self.has_wishes.set(true);
+                            Source::Idle | Source::Loading => {
+                                if may_ask && matches!(source, Source::Idle) {
+                                    own.is_wanted.set(true);
+                                    self.has_wishes.set(true);
+                                }
                                 is_final = false;
+                                may_ask &= own.gives_way;
                             }
-                            Source::Loading => is_final = false,
                             Source::Failed => {}
                         }
                     }
@@ -726,4 +753,48 @@ fn aspect(font: &Font, metrics: &font::Metrics, measure: Word) -> Option<f32> {
         _ => metrics.x_height,
     };
     Some(own / font.face.units)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Looks for a character in the fonts of a page while none is there, and
+    /// after the first one failed.
+    #[test]
+    fn one_font_is_asked_for_at_a_time() {
+        let face = |family: &str| {
+            Rc::new(PageFace {
+                family: family.to_owned(),
+                ..PageFace::default()
+            })
+        };
+        let faces = [face("a"), face("b"), face("c")];
+        let wanted = || faces.each_ref().map(|own| own.is_wanted.get());
+        let book = Book::default();
+        let mut found = Vec::new();
+        let context = css::parse::Context::default();
+        assert!(css::parse::parse(
+            Property::FONT_FAMILY,
+            "a, b, c",
+            context,
+            &mut found
+        ));
+        let mut style = Style::child_of(&Style::initial());
+        for (property, value) in found {
+            style.set(property, value);
+        }
+        let style = Rc::new(style);
+        book.set_faces(faces.to_vec());
+        book.set(&style).find('x', "", false);
+        assert_eq!(wanted(), [true, false, false]);
+        *faces[0].source.borrow_mut() = Source::Loading;
+        book.forget();
+        book.set(&style).find('x', "", false);
+        assert_eq!(wanted(), [true, false, false]);
+        *faces[0].source.borrow_mut() = Source::Failed;
+        book.forget();
+        book.set(&style).find('x', "", false);
+        assert_eq!(wanted(), [true, true, false]);
+    }
 }

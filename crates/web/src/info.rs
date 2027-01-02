@@ -73,7 +73,7 @@ pub struct Selected {
 #[derive(Default)]
 pub struct ElementInfo {
     /// Whether it is a custom element.
-    pub custom: Noted<CustomState>,
+    pub custom: Cell<CustomState>,
     /// What defines the custom element.
     pub definition: Cell<Option<Gc<Definition>>>,
     /// The registry of custom elements it has.
@@ -221,7 +221,7 @@ pub struct ElementInfo {
     pub style: RefCell<Option<Rc<LazyBlock>>>,
     /// Whether it is near the view, once that was found out for an element with
     /// `content-visibility: auto`.
-    pub is_near: Noted<Option<bool>>,
+    pub is_near: Cell<Option<bool>>,
     /// Whether its content was skipped when programs were told last.
     pub was_skipping: Cell<Option<bool>>,
     /// The sizes along and across lines its content had when it was seen last.

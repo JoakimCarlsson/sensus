@@ -1,8 +1,16 @@
 //! A quick test whether an element or those around it have what a selector
 //! names. It says yes too often, but never no by mistake.
 
+use crate::matching::in_quirks;
 use crate::selector::{Combinator, Compound, Selector, Simple, State};
 use dom::{Atom, NodeRef, name};
+
+/// Returns what an id or class is looked up by: itself, or in small letters if
+/// its case does not matter because the document `is_quirky`.
+#[inline]
+pub fn folded(name: Atom, is_quirky: bool) -> Atom {
+    if is_quirky { name.to_lowercase() } else { name }
+}
 
 /// Two of 256 bits for each name, id, class and attribute, one in each half.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -45,7 +53,7 @@ impl Marks {
     pub fn of(node: NodeRef) -> Marks {
         let marks = Marks::without_id(node);
         match node.as_element() {
-            Some(element) => marks.with_id(element.id()),
+            Some(element) => marks.with_id(folded(element.id(), in_quirks(node))),
             None => marks,
         }
     }
@@ -67,8 +75,9 @@ impl Marks {
             return marks;
         };
         marks.add(0, element.local);
+        let is_quirky = in_quirks(node);
         for class in element.classes().iter() {
-            marks.add(2, *class);
+            marks.add(2, folded(*class, is_quirky));
         }
         for attribute in element.attributes().iter() {
             marks.add(3, attribute.local);
@@ -92,13 +101,13 @@ impl Marks {
     }
 
     /// Adds what an element must have to pass a compound. If `is_quirky`, the
-    /// case of ids and classes does not matter, so they say nothing.
+    /// case of ids and classes does not matter.
     fn require(&mut self, compound: &Compound, is_quirky: bool) {
         for simple in &compound.0 {
             match simple {
                 Simple::Name(_, name) if name.exact == name.lower => self.add(0, name.lower),
-                Simple::Id(id) if !is_quirky => self.add(1, *id),
-                Simple::Class(class) if !is_quirky => self.add(2, *class),
+                Simple::Id(id) => self.add(1, folded(*id, is_quirky)),
+                Simple::Class(class) => self.add(2, folded(*class, is_quirky)),
                 Simple::Attribute(test) if test.name.exact == test.name.lower => {
                     self.add(3, test.name.lower);
                 }

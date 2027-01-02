@@ -368,6 +368,8 @@ pub struct Needs {
     pub scroll: bool,
     /// The fallback of anchor positioning.
     pub anchored: bool,
+    /// Values of its properties, or something that is only known then.
+    pub values: bool,
 }
 
 impl Needs {
@@ -376,6 +378,7 @@ impl Needs {
         match condition {
             Condition::Test(ContainerTest::Size(feature)) => self.add_feature(&feature.name),
             Condition::Test(ContainerTest::Late(text)) => {
+                self.values = true;
                 for piece in split(text) {
                     if let Token::Ident(name) = &piece.token {
                         self.add_feature(&name.to_ascii_lowercase());
@@ -384,7 +387,7 @@ impl Needs {
             }
             Condition::Test(ContainerTest::Scroll(_)) => self.scroll = true,
             Condition::Test(ContainerTest::Anchored(_)) => self.anchored = true,
-            Condition::Test(ContainerTest::Style(_)) | Condition::Unknown(_) => {}
+            Condition::Test(ContainerTest::Style(_)) | Condition::Unknown(_) => self.values = true,
             Condition::Not(inner) | Condition::Group(inner) => self.add(inner),
             Condition::And(list) | Condition::Or(list) => {
                 list.iter().for_each(|inner| self.add(inner));

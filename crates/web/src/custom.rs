@@ -720,6 +720,7 @@ impl Web {
             return result;
         }
         info.custom.set(CustomState::Custom);
+        node.touch_defined();
         if definition.is_form {
             node.touch();
             self.watch_face(node);
@@ -1189,12 +1190,13 @@ fn when_defined(web: &Web, this: Obj, args: &[Value]) -> Result {
         web.resolve_promise(promise, class);
         return Ok(promise.into());
     }
-    let mut waiting = registry.waiting.borrow_mut();
-    if let Some((_, promise)) = waiting.iter().find(|(known, _)| *known == name) {
-        return Ok((*promise).into());
+    let find = |own: &&(Atom, Obj)| own.0 == name;
+    let known = registry.waiting.borrow().iter().find(find).copied();
+    if let Some((_, promise)) = known {
+        return Ok(promise.into());
     }
     let promise = web.new_promise();
-    waiting.push((name, promise));
+    registry.waiting.borrow_mut().push((name, promise));
     Ok(promise.into())
 }
 

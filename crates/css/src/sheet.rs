@@ -51,7 +51,7 @@ pub type Descriptors = RefCell<Vec<(Box<str>, Box<str>)>>;
 #[derive(Debug)]
 pub enum RuleKind {
     /// Selectors with declarations.
-    Style(RefCell<SelectorList>, Rc<LazyBlock>),
+    Style(RefCell<Rc<SelectorList>>, Rc<LazyBlock>),
     /// Declarations after a nested rule.
     Nested(Rc<LazyBlock>),
     /// `@import`
@@ -546,7 +546,10 @@ impl Rules<'_> {
         let text = self.text(inside.clone());
         if !text.contains(['{', '@']) {
             let block = Rc::new(LazyBlock::new(self.source.clone(), inside));
-            return make(RuleKind::Style(RefCell::new(selectors), block), Vec::new());
+            return make(
+                RuleKind::Style(RefCell::new(Rc::new(selectors)), block),
+                Vec::new(),
+            );
         }
         let mut inner = Rules {
             around: Some(selectors.clone()),
@@ -564,7 +567,10 @@ impl Rules<'_> {
             }
             _ => Rc::default(),
         };
-        make(RuleKind::Style(RefCell::new(selectors), block), rules)
+        make(
+            RuleKind::Style(RefCell::new(Rc::new(selectors)), block),
+            rules,
+        )
     }
 
     /// Reads descriptors.
@@ -1352,7 +1358,7 @@ impl Sheet {
         while let Some(rule) = at {
             match &rule.kind {
                 RuleKind::Style(selectors, _) => {
-                    nesting = Some(selectors.borrow().clone());
+                    nesting = Some((**selectors.borrow()).clone());
                     is_nested = true;
                     break;
                 }
@@ -1629,6 +1635,17 @@ fn write_scope(out: &mut String, start: Option<&SelectorList>, end: Option<&Sele
 }
 
 impl Rule {
+    /// Reports whether it matters only for the elements that selectors in it
+    /// match.
+    pub fn is_plain(&self) -> bool {
+        let is_usual = matches!(
+            self.kind,
+            RuleKind::Style(..) | RuleKind::Nested(_) | RuleKind::Media(_) | RuleKind::Supports(..)
+        );
+        is_usual && self.rules.borrow().iter().all(|rule| rule.is_plain())
+            || matches!(self.kind, RuleKind::Keyframes(_))
+    }
+
     /// Returns the declarations.
     pub fn block(&self) -> Option<&Rc<LazyBlock>> {
         match &self.kind {

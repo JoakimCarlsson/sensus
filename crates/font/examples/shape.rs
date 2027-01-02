@@ -30,6 +30,7 @@ fn main() {
         language: &arguments[2],
         is_reversed: arguments[3] == "rtl",
         is_vertical: arguments[3] == "ttb",
+        joins: (false, false),
         features: &[],
     };
     let glyphs: Vec<String> = font

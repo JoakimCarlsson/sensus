@@ -487,7 +487,10 @@ impl Web {
     /// Makes a transition between documents, with its types, in the current
     /// realm.
     fn new_crossing(&self, document: NodeRef, types: &[String]) -> Obj {
-        let kinds: Vec<Value> = types.iter().map(|kind| self.text(kind)).collect();
+        let mut kinds = self.hold(Vec::new());
+        for kind in types {
+            kinds.push(self.text(kind));
+        }
         let made = self.new_transition(document, Value::UNDEFINED, &kinds);
         if let Some(data) = transition(&made).ready.data::<PromiseData>() {
             data.set_handled();

@@ -6,7 +6,9 @@ use css::style::Style;
 use css::value::Value;
 use css::{Property, Word};
 use layout::fragment::{Shape, TextPart};
+use layout::hyphenate::hyphen_of;
 use layout::inline::ItemKind;
+use layout::justify::{self, Gaps};
 use layout::shaping::{Direction, Shaped, Spacing};
 use layout::tree::{BoxId, LayoutBox, flag};
 use layout::{Fragment, Used};
@@ -402,12 +404,25 @@ impl<'a> Painter<'a> {
         let (from, to) = (part.start - item.start, part.end - item.start);
 
         let text = &part.paragraph.text[item.start as usize..item.end as usize];
-        let mut at = 0.0;
-        let more = |cluster: u32| {
-            let is_space =
-                part.stretch != 0.0 && text[cluster as usize..].starts_with([' ', '\u{a0}']);
-            if is_space { part.stretch } else { 0.0 }
+        let hyphen = part.has_hyphen.then(|| {
+            let set = self.book.set(style);
+            let spaced = Spacing {
+                letter: layout::inline::spacing_of(style, &set).letter,
+                ..Spacing::default()
+            };
+            hyphen_of(style, &set, axes, item.level, spaced)
+        });
+        let mut at = match &hyphen {
+            Some((made, _)) if item.level % 2 == 1 => made.width,
+            _ => 0.0,
         };
+        let is_last = within.is_none_or(|(_, end)| end == part.end);
+        let hyphen = hyphen.filter(|_| is_last);
+        let is_wider = |at: u32| part.stretch != 0.0 && justify::is_wider(part, item, run, at);
+        if item.level % 2 == 1 && part.gaps != Gaps::Words && is_wider(to) {
+            at += part.stretch;
+        }
+        let more = |cluster: u32| if is_wider(cluster) { part.stretch } else { 0.0 };
         let is_wanted = |cluster: u32| cluster >= from && cluster < to;
         let is_kept = |cluster: u32| {
             within.is_none_or(|(start, end)| (start..end).contains(&(cluster + item.start)))
@@ -431,22 +446,9 @@ impl<'a> Painter<'a> {
             let half = layout::inline::spacing_of(style, &set).letter / 2.0;
             ready.middles.iter_mut().for_each(|middle| *middle -= half);
         }
-        let is_last = within.is_none_or(|(_, end)| end == part.end);
-        if part.has_hyphen && is_last {
-            let set = self.book.set(style);
-            let has = |c: char| set.first().font.glyph(c) != 0;
-            let text = match style.get(Property::HYPHENATE_CHARACTER) {
-                Value::Text(text) => text.to_string(),
-                _ if has('\u{2010}') => "\u{2010}".to_owned(),
-                _ => "-".to_owned(),
-            };
-            let spaced = Spacing {
-                letter: layout::inline::spacing_of(style, &set).letter,
-                ..Spacing::default()
-            };
-            let made = set.shape(&text, "", Direction::Right, spaced);
+        if let Some((made, text)) = hyphen {
             if item.level % 2 == 1 {
-                at = -made.width;
+                at = 0.0;
             }
             let said = self.is_noting().then_some(text.as_str());
             collect(
@@ -557,13 +559,19 @@ impl<'a> Painter<'a> {
                     found.push(made);
                 }
             };
+            let fitted = match &self.spot(spot).fragment.shape {
+                Shape::Text(part) => part.paragraph.style_of(at),
+                _ => None,
+            };
             if let Some(style) = own.first_line.as_ref().filter(|_| is_first)
                 && !is_inline
             {
-                add(style);
+                add(fitted.unwrap_or(style));
             }
             if !own.is(flag::ANONYMOUS) {
-                add(&own.style);
+                add(fitted
+                    .filter(|_| !is_first || is_inline)
+                    .unwrap_or(&own.style));
             }
             if ends_lines(own) {
                 break;

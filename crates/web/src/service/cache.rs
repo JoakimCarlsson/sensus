@@ -459,8 +459,7 @@ pub const CLASSES: &[Class] = &[
                 let cabinet = cabinet(web)?;
                 let names = cabinet.lock();
                 let names: Vec<String> = names.present().map(|own| own.name.clone()).collect();
-                let names: Vec<Value> = names.iter().map(|name| web.text(name)).collect();
-                Ok(web.new_array(&names).into())
+                Ok(web.array_of(names.iter().map(|name| web.text(name))).into())
             }),
         ],
     ),

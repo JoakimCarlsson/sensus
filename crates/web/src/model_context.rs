@@ -6,7 +6,7 @@ use crate::idl::Interface;
 use crate::object::data;
 use crate::web::Web;
 use dom::{Atom, NodeRef, Tree as _, name};
-use gc::{Marker, Trace};
+use gc::{List, Marker, Trace};
 use js::Spot;
 use js::object::Obj;
 use js::shape::Attributes;
@@ -78,7 +78,8 @@ fn context(this: &Obj) -> &ContextData {
 
 /// Forgets the tools whose signal was aborted.
 fn drop_aborted(web: &Web, own: &ContextData) {
-    let signals: Vec<Value> = own.tools.borrow().iter().map(|tool| tool.signal).collect();
+    let signals = own.tools.borrow().iter().map(|tool| tool.signal).collect();
+    let signals: List<'_, Value> = web.hold(signals);
     let is_aborted = |signal: &Value| {
         signal.as_object().is_some_and(|signal| {
             web.get(signal, web.key("aborted"))
@@ -157,7 +158,7 @@ fn declared(document: NodeRef) -> Vec<(String, NodeRef)> {
 
 /// Returns the schema of what the controls of a form take.
 fn form_schema(web: &Web, form: NodeRef) -> Value {
-    let mut properties: Vec<(String, Value)> = Vec::new();
+    let listed = web.object_with(&[]);
     for node in form.descendants() {
         let is_control = [name::input, name::select, name::textarea]
             .iter()
@@ -172,22 +173,22 @@ fn form_schema(web: &Web, form: NodeRef) -> Value {
             _ => "string",
         };
         let property = web.object_with(&[("type", web.text(kind))]);
-        properties.push((name, property.into()));
+        web.put(
+            listed,
+            web.key_from(&name),
+            property.into(),
+            Attributes::ALL,
+        );
     }
-    let listed = web.object_with(&[]);
-    for (name, property) in properties {
-        web.put(listed, web.key_from(&name), property, Attributes::ALL);
-    }
-    let required: Vec<Value> = form
+    let required = form
         .descendants()
         .filter(|node| crate::form::attribute(*node, Atom::new("required")).is_some())
         .filter_map(|node| crate::form::attribute(node, name::name))
-        .map(|name| web.text(&name))
-        .collect();
+        .map(|name| web.text(&name));
     let fields = [
         ("type", web.text("object")),
         ("properties", listed.into()),
-        ("required", web.new_array(&required).into()),
+        ("required", web.array_of(required).into()),
     ];
     web.object_with(&fields).into()
 }
@@ -202,12 +203,15 @@ fn get_tools(web: &Web, this: Obj, _: &[Value]) -> Result {
         .iter()
         .map(|tool| (tool.name.clone(), tool.given))
         .collect();
-    let mut found = Vec::with_capacity(registered.len());
+    let _given = web.hold(registered.iter().map(|one| one.1).collect());
+    let mut found = web.hold(Vec::with_capacity(registered.len()));
     for (name, given) in registered {
-        let mut fields = vec![("name", web.text(&name))];
+        let mut kept = web.hold(vec![web.text(&name)]);
+        let mut fields = vec![("name", kept[0])];
         for field in ["description", "inputSchema", "annotations"] {
             let value = web.get(given, web.key(field))?;
             if value != Value::UNDEFINED {
+                kept.push(value);
                 fields.push((field, value));
             }
         }
@@ -291,6 +295,7 @@ pub fn listed(web: &Web, document: NodeRef) -> Vec<Listed> {
         .iter()
         .map(|tool| (tool.id, tool.name.clone(), tool.given, tool.spots.clone()))
         .collect();
+    let _given = web.hold(registered.iter().map(|one| one.2).collect());
     let json = |value: Value| {
         let text = web.stringify(value, Value::UNDEFINED, Value::UNDEFINED);
         text.ok()

@@ -47,6 +47,9 @@ pub struct Request<'a> {
     pub is_vertical: bool,
     /// Features that differ from the usual ones.
     pub features: &'a [Feature],
+    /// Whether letters before and after the text, which are shaped apart from it,
+    /// join its first and last ones.
+    pub joins: (bool, bool),
 }
 
 /// A font at a place of its axes.
@@ -642,7 +645,7 @@ impl Shaping<'_> {
 
     /// Replaces glyphs.
     fn replace(&mut self, plan: &Plan) {
-        plan.shaper.prepare(&mut self.items);
+        plan.shaper.prepare(&mut self.items, self.request.joins);
         let has_syllables = plan.shaper.has_syllables();
         for (number, stage) in plan.stages.iter().enumerate() {
             if number == 1 && has_syllables {

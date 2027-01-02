@@ -712,7 +712,7 @@ impl Web {
             let link = around(self, target)
                 .find(|node| node.is_html(name::a) && attribute(*node, name::href).is_some());
             if let Some(link) = link.filter(|_| is_free && moment.button == 1) {
-                self.follow_link(link, true, false);
+                self.follow_link(link, true, false, true);
             }
             return;
         }

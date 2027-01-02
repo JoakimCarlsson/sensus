@@ -273,8 +273,8 @@ fn shown(web: &Web, value: Value) -> Value {
         return value;
     };
     if object.kind() == js::value::Kind::Array {
-        let all: Vec<Value> = object.dense().iter().map(|own| shown(web, *own)).collect();
-        return web.new_array(&all).into();
+        let all = object.dense().iter().map(|own| shown(web, *own));
+        return web.array_of(all).into();
     }
     let ideal = web.field(value, "ideal");
     let is_alone = ["exact", "min", "max"]

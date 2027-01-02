@@ -229,6 +229,9 @@ unsafe impl Trace for DocumentInfo {
             .iter()
             .for_each(|snap| snap.trace(marker));
         self.changes.trace(marker);
+        if let Some(looks) = &*self.looks.borrow() {
+            looks.trace(marker);
+        }
         self.transitions.borrow().trace(marker);
         if let Some(crossing) = &*self.crossing.borrow() {
             crossing.trace(marker);

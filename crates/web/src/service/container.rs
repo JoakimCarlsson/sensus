@@ -397,8 +397,7 @@ pub fn document_read(web: &Web, global: Obj) {
 
 /// Settles the promises for registrations that serve, where there is one.
 fn look_for_ready(web: &Web) {
-    let globals = web.roots.globals.borrow().clone();
-    for global in List::from_vec(&web.heap, globals).iter() {
+    for global in web.all_globals().iter() {
         let kept = crate::object::head(global).and_then(|head| head.kept("serviceWorker"));
         let Some(object) = kept.and_then(|kept| kept.as_object()) else {
             continue;

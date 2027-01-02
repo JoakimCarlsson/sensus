@@ -3,6 +3,9 @@
 use crate::inflate::inflate_onto;
 use crate::{Error, deflate, inflate};
 
+/// A header without a name or a time.
+pub(crate) const HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+
 /// Decompresses gzip data, which may have several members.
 ///
 /// # Errors
@@ -56,7 +59,7 @@ fn header_length(data: &[u8]) -> Result<usize, Error> {
 
 /// Compresses data as gzip data.
 pub fn gzip(data: &[u8]) -> Vec<u8> {
-    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+    let mut out = HEADER.to_vec();
     out.extend(deflate(data));
     out.extend(crate::crc32(0, data).to_le_bytes());
     out.extend((data.len() as u32).to_le_bytes());

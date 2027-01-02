@@ -130,7 +130,11 @@ fn refresh(vm: &js::vm::Vm, args: &js::vm::Args) -> js::value::Result {
     let global = web.realm().global;
     let text = web.string(args.capture(0));
     if let Some(url) = Url::parse(&text, None) {
-        let how = if args.capture(1) == Value::TRUE {
+        let document = web.scope_of(global).map(|scope| scope.document());
+        let own = document.and_then(info);
+        let how = if own.is_some_and(|own| *own.url.borrow() == url) {
+            How::Reload
+        } else if args.capture(1) == Value::TRUE {
             How::Replace
         } else {
             How::Push

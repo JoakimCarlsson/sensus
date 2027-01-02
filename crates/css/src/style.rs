@@ -11,6 +11,57 @@ use crate::word::Word;
 use dom::{Atom, FastMap};
 use std::rc::Rc;
 
+/// How many of the groups of values are for properties that are inherited.
+const INHERITED: usize = 3;
+
+/// Properties that say how a box is painted or changes, but neither its size nor
+/// its place.
+const PAINTED: [Property; 43] = [
+    Property::COLOR,
+    Property::CURSOR,
+    Property::POINTER_EVENTS,
+    Property::USER_SELECT,
+    Property::TEXT_SHADOW,
+    Property::TEXT_DECORATION_COLOR,
+    Property::FILL,
+    Property::STROKE,
+    Property::Z_INDEX,
+    Property::BORDER_TOP_COLOR,
+    Property::BORDER_RIGHT_COLOR,
+    Property::BORDER_BOTTOM_COLOR,
+    Property::BORDER_LEFT_COLOR,
+    Property::OUTLINE_COLOR,
+    Property::BOX_SHADOW,
+    Property::BACKGROUND_ATTACHMENT,
+    Property::BACKGROUND_BLEND_MODE,
+    Property::BACKGROUND_CLIP,
+    Property::BACKGROUND_COLOR,
+    Property::BACKGROUND_IMAGE,
+    Property::BACKGROUND_ORIGIN,
+    Property::BACKGROUND_POSITION_X,
+    Property::BACKGROUND_POSITION_Y,
+    Property::BACKGROUND_REPEAT_X,
+    Property::BACKGROUND_REPEAT_Y,
+    Property::BACKGROUND_SIZE,
+    Property::ANIMATION_COMPOSITION,
+    Property::ANIMATION_DELAY,
+    Property::ANIMATION_DIRECTION,
+    Property::ANIMATION_DURATION,
+    Property::ANIMATION_FILL_MODE,
+    Property::ANIMATION_ITERATION_COUNT,
+    Property::ANIMATION_NAME,
+    Property::ANIMATION_PLAY_STATE,
+    Property::ANIMATION_RANGE_END,
+    Property::ANIMATION_RANGE_START,
+    Property::ANIMATION_TIMELINE,
+    Property::ANIMATION_TIMING_FUNCTION,
+    Property::TRANSITION_BEHAVIOR,
+    Property::TRANSITION_DELAY,
+    Property::TRANSITION_DURATION,
+    Property::TRANSITION_PROPERTY,
+    Property::TRANSITION_TIMING_FUNCTION,
+];
+
 /// Properties of the page with their values.
 #[derive(Debug, Default)]
 pub struct Custom {
@@ -32,6 +83,24 @@ impl Custom {
             at = custom.parent.as_deref();
         }
         None
+    }
+
+    /// Reports whether others are the same and come from the same elements.
+    fn is_same(self: &Rc<Self>, other: &Rc<Custom>) -> bool {
+        let (mut own, mut other) = (self, other);
+        loop {
+            if Rc::ptr_eq(own, other) {
+                return true;
+            }
+            if own.own != other.own {
+                return false;
+            }
+            match (&own.parent, &other.parent) {
+                (None, None) => return true,
+                (Some(above), Some(beside)) => (own, other) = (above, beside),
+                _ => return false,
+            }
+        }
     }
 
     /// Returns the names of all properties that have a value.
@@ -65,6 +134,9 @@ pub struct Style {
     /// How many times as large as written the lengths of the element are:
     /// its own `zoom` times those of the elements around it.
     pub zoom: f64,
+    /// Whether the size of the font comes from a length rather than from a word,
+    /// so that it is the same for letters of one width.
+    pub has_fixed_size: bool,
     /// The styles the element would have with each rule of `@position-try`
     /// that `position-try-fallbacks` names, by name.
     pub tried: Option<Rc<[(Atom, Style)]>>,
@@ -190,6 +262,7 @@ impl Style {
             original_display: Word::INLINE,
             is_dressed: false,
             zoom: 1.0,
+            has_fixed_size: false,
             tried: None,
         }
     }
@@ -233,13 +306,72 @@ impl Style {
         Rc::as_ptr(&self.groups[group]).cast::<Value>() as usize
     }
 
+    /// Reports whether the properties of the page have the same values.
+    pub fn has_same_custom(&self, other: &Style) -> bool {
+        self.custom.is_same(&other.custom)
+    }
+
+    /// Reports whether everything is the same.
+    pub fn is_same(&self, other: &Style) -> bool {
+        self.has_same_values(other) && self.has_same_custom(other)
+    }
+
+    /// Reports whether everything but the properties of the page is the same, so
+    /// that a box looks and is laid out as with the other one.
+    pub fn has_same_values(&self, other: &Style) -> bool {
+        let has_same_tried = match (&self.tried, &other.tried) {
+            (None, None) => true,
+            (Some(own), Some(other)) => {
+                own.len() == other.len()
+                    && own
+                        .iter()
+                        .zip(&**other)
+                        .all(|(own, other)| own.0 == other.0 && own.1.is_same(&other.1))
+            }
+            _ => false,
+        };
+        let mut groups = self.groups.iter().zip(&other.groups);
+        has_same_tried
+            && self.original_display == other.original_display
+            && self.is_dressed == other.is_dressed
+            && self.has_fixed_size == other.has_fixed_size
+            && self.zoom == other.zoom
+            && groups.all(|(own, other)| Rc::ptr_eq(own, other) || own == other)
+    }
+
+    /// Reports whether a box with this style is laid out like one with another,
+    /// even if it is painted in another way.
+    pub fn is_laid_out_like(&self, other: &Style) -> bool {
+        if std::ptr::eq(self, other) {
+            return true;
+        }
+        let is_opaque = |style: &Style| style.number(Property::OPACITY) >= 1.0;
+        let has_same_group = |group: usize| {
+            let (own, other) = (&self.groups[group], &other.groups[group]);
+            let is_painted = |place: usize| {
+                let property = Property((BOUNDS[group] + place) as u16);
+                property == Property::OPACITY || PAINTED.contains(&property)
+            };
+            let mut values = own.iter().zip(&**other).enumerate();
+            Rc::ptr_eq(own, other)
+                || values.all(|(place, (own, other))| own == other || is_painted(place))
+        };
+        self.tried.is_none()
+            && other.tried.is_none()
+            && self.original_display == other.original_display
+            && self.is_dressed == other.is_dressed
+            && self.zoom == other.zoom
+            && is_opaque(self) == is_opaque(other)
+            && (0..GROUPS).all(has_same_group)
+    }
+
     /// Returns the values an element starts with: those of its parent for
     /// inherited properties and the initial ones for others.
     pub fn child_of(parent: &Style) -> Style {
         let initial = Style::initial();
         Style {
             groups: std::array::from_fn(|group| {
-                if group < 3 {
+                if group < INHERITED {
                     parent.groups[group].clone()
                 } else {
                     initial.groups[group].clone()
@@ -249,8 +381,30 @@ impl Style {
             original_display: Word::INLINE,
             is_dressed: false,
             zoom: parent.zoom,
+            has_fixed_size: parent.has_fixed_size,
             tried: None,
         }
+    }
+
+    /// Reports whether elements inside of one with this style would have other
+    /// styles inside of one with another. `taken` are the properties they take
+    /// from it although those are not inherited.
+    pub fn passes_on_more_than(
+        &self,
+        other: &Style,
+        mut taken: impl Iterator<Item = Property>,
+    ) -> bool {
+        const LOOKED_AT: [Property; 3] =
+            [Property::DISPLAY, Property::JUSTIFY_ITEMS, Property::ZOOM];
+        let is_other = |property: Property| self.get(property) != other.get(property);
+        (0..INHERITED).any(|group| {
+            let (own, other) = (&self.groups[group], &other.groups[group]);
+            !Rc::ptr_eq(own, other) && own != other
+        }) || self.zoom != other.zoom
+            || self.has_fixed_size != other.has_fixed_size
+            || LOOKED_AT.into_iter().any(is_other)
+            || taken.any(is_other)
+            || !self.has_same_custom(other)
     }
 
     /// Reports whether a group has the same values, without looking at each.
@@ -621,6 +775,17 @@ fn size_factor(word: Word) -> Option<f64> {
         Word::XXX_LARGE => 48.0 / 16.0,
         _ => return None,
     })
+}
+
+/// Reports whether a `font-size` is the same whatever is around the element, or
+/// returns nothing if that goes by the size it is relative to.
+pub fn is_fixed_size(value: &Value) -> Option<bool> {
+    match value {
+        Value::Word(Word::INITIAL) => Some(false),
+        Value::Word(word) => size_factor(*word).map(|_| false),
+        Value::Size(_, unit) if unit.factor() != 0.0 => Some(true),
+        _ => None,
+    }
 }
 
 /// Works out the size of a font from that of the parent. `is_mono` tells
@@ -1079,8 +1244,21 @@ pub fn compute(property: Property, value: &Value, basis: &Basis) -> Value {
         Property::BOX_SHADOW | Property::TEXT_SHADOW => compute_shadow(property, value, basis),
         Property::LETTER_SPACING | Property::WORD_SPACING => match generic(value, basis) {
             Value::Word(_) if property == Property::WORD_SPACING => Value::ZERO,
+            Value::ZERO if property == Property::LETTER_SPACING => Word::NORMAL.into(),
             other => other,
         },
+        Property::HYPHENATE_LIMIT_CHARS => {
+            let each = |item: &Value| match item {
+                Value::Calc(_) => limit(property, generic(item, basis)),
+                other => other.clone(),
+            };
+            Value::list(value.items().iter().map(each).collect())
+        }
+        Property::TEXT_FIT => {
+            let items = value.items().iter();
+            let kept = items.filter(|item| !item.is(Word::CONSISTENT));
+            Value::list(kept.map(|item| generic(item, basis)).collect())
+        }
         Property::BORDER_TOP_LEFT_RADIUS
         | Property::BORDER_TOP_RIGHT_RADIUS
         | Property::BORDER_BOTTOM_LEFT_RADIUS

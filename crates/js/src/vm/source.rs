@@ -28,12 +28,12 @@ pub(crate) fn global_eval(vm: &Vm, args: &Args) -> Result {
     vm.eval(&text.to_wtf8(), None, None, Surroundings::default(), false)
 }
 
-/// A compiled script. The function must be kept alive by the native stack.
+/// A compiled script. What it holds must be kept alive by the native stack.
 pub struct Program {
     /// What runs it.
     function: Obj,
     /// The names it declares.
-    globals: Globals,
+    globals: Gc<Globals>,
 }
 
 impl Vm {
@@ -45,7 +45,7 @@ impl Vm {
             source,
             name: name.to_owned(),
             first_line,
-            lines: OnceCell::new(),
+            places: OnceCell::new(),
             asks_arguments: OnceCell::new(),
             id: self.next_script.replace(self.next_script.get() + 1),
         })
@@ -117,6 +117,15 @@ impl Vm {
     pub fn run_script_at(&self, source: &[u8], name: &str, first_line: u32) -> Result {
         let program = self.read_script(source, name, first_line)?;
         self.run_program(&program)
+    }
+
+    /// Reports whether a source can be read as a script, without compiling it.
+    pub fn is_script(&self, source: &[u8]) -> bool {
+        let options = Options {
+            stack_limit: self.stack_limit,
+            ..Options::default()
+        };
+        parse(source, &Arena::default(), options).is_ok()
     }
 
     /// Compiles a script for the current realm.

@@ -1,9 +1,10 @@
 //! Compression to deflate data, tuned for speed.
 
 use crate::bits::Writer;
-use crate::checksum::adler32_from;
+use crate::gzip::HEADER;
 use crate::huffman::{codes, lengths};
 use crate::inflate::{DISTANCES, LENGTH_BITS, LENGTHS, ORDER, distance_bits};
+use crate::stream::Wrapper;
 
 /// Farthest a match may reach back.
 const WINDOW: usize = 32 * 1024;
@@ -33,30 +34,47 @@ pub fn deflate(data: &[u8]) -> Vec<u8> {
     packing.finish()
 }
 
-/// Compresses data that comes in parts as zlib data.
+/// Compresses data that comes in parts.
 pub struct Packer {
     /// The data that matches may reach back to, and what is left to do.
     data: Vec<u8>,
     /// What was done.
     packing: Packing,
+    /// What goes around the result.
+    wrapper: Wrapper,
     /// The checksum.
     sum: u32,
+    /// How many bytes there were, without the highest bits.
+    total: u32,
 }
 
 impl Default for Packer {
     fn default() -> Packer {
-        Packer {
-            data: Vec::with_capacity(4 * CHUNK),
-            packing: Packing::new(vec![0x78, 0x01]),
-            sum: 1,
-        }
+        Packer::new(Wrapper::Zlib)
     }
 }
 
 impl Packer {
+    /// Begins before the first byte.
+    pub fn new(wrapper: Wrapper) -> Packer {
+        let header = match wrapper {
+            Wrapper::Gzip => HEADER.to_vec(),
+            Wrapper::Zlib => vec![0x78, 0x01],
+            Wrapper::Raw => Vec::new(),
+        };
+        Packer {
+            data: Vec::with_capacity(4 * CHUNK),
+            packing: Packing::new(header),
+            wrapper,
+            sum: wrapper.first_sum(),
+            total: 0,
+        }
+    }
+
     /// Adds data.
     pub fn write(&mut self, part: &[u8]) {
-        self.sum = adler32_from(self.sum, part);
+        self.sum = self.wrapper.sum(self.sum, part);
+        self.total = self.total.wrapping_add(part.len() as u32);
         self.data.extend_from_slice(part);
         if self.data.len() - self.packing.at < CHUNK {
             return;
@@ -69,11 +87,23 @@ impl Packer {
         }
     }
 
-    /// Returns everything compressed.
+    /// Returns what is compressed so far, without what was returned before.
+    pub fn take(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.packing.writer.out)
+    }
+
+    /// Returns everything compressed that was not taken.
     pub fn finish(mut self) -> Vec<u8> {
         self.packing.run(&self.data, 0);
         let mut out = self.packing.finish();
-        out.extend(self.sum.to_be_bytes());
+        match self.wrapper {
+            Wrapper::Gzip => {
+                out.extend(self.sum.to_le_bytes());
+                out.extend(self.total.to_le_bytes());
+            }
+            Wrapper::Zlib => out.extend(self.sum.to_be_bytes()),
+            Wrapper::Raw => {}
+        }
         out
     }
 }

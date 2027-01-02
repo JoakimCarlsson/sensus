@@ -27,6 +27,73 @@ fn check(cases: &[(&str, &str)]) {
     }
 }
 
+/// Asks for the places of errors far into long lines, where some characters take
+/// more than one byte or unit.
+#[test]
+fn places_far_into_lines() {
+    for (filler, units) in [("x", 1), ("é", 1), ("ക", 1), ("😀", 2)] {
+        for count in [0, 255, 256, 1023, 1024, 1025, 5000] {
+            let text = filler.repeat(count);
+            let source = format!("'{text}'\n;'{text}'; new Error().stack");
+            let column = count * units + 6;
+            let stack = run(&Vm::new(), &source);
+            let wanted = format!("test.js:2:{column}");
+            assert!(stack.contains(&wanted), "{wanted} is not in {stack}");
+        }
+    }
+}
+
+/// Runs a function with more properties, functions and texts than short
+/// operands can count.
+#[test]
+fn large_functions() {
+    let mut source = String::from("(function () { const a = {}; let n = 0;");
+    for number in 0..70_000 {
+        source.push_str(&format!("a.p{number} = () => 't{number}';"));
+    }
+    source.push_str("a.p69999.q = {r: /x(y)/g, 5: 'z'}; n = a.p69999.q;");
+    source.push_str(
+        "return [a.p1(), a.p69999(), n.r.source, n.r.flags, n[5], [1, 2].length] + ''; })()",
+    );
+    check(&[(&source, "t1,t69999,x(y),g,z,2")]);
+}
+
+/// Declares so many variables that the script is collected around before they are
+/// all known.
+#[test]
+fn many_global_variables() {
+    let mut source = String::new();
+    for number in 0..250_000 {
+        source.push_str(&format!(
+            "var a_variable_with_a_very_long_name_to_fill_memory_{number};"
+        ));
+    }
+    source.push_str("Object.keys(globalThis).filter((name) => /^a_var.*\\d$/.test(name)).length");
+    check(&[(&source, "250000")]);
+}
+
+/// Collects while a function with few registers runs, after one with many left
+/// objects where only the function that called both has registers.
+#[test]
+fn collections_during_short_calls() {
+    let source = "
+        function leave() {
+            return [[/a/, [/b/, [/c/, [/d/, [/e/, [/f/, [/g/, [/h/]]]]]]]]].length;
+        }
+        function fill() { for (let i = 0; i < 400000; i++) ({a: 1, b: 2}); }
+        function around() {
+            let sum = 0;
+            for (let turn = 0; turn < 4; turn++) {
+                sum += leave();
+                fill();
+                for (let i = 0; i < 400000; i++) ({a: 1, b: 2});
+            }
+            return sum + [1, [2, [3, [4, [5, [6, [7, [8, [9, [10, [11, [12]]]]]]]]]]]].length;
+        }
+        around()";
+    check(&[(source, "6")]);
+}
+
 #[test]
 fn operators() {
     check(&[

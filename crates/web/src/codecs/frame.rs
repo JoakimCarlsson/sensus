@@ -589,8 +589,7 @@ fn copy_to(web: &Web, this: Obj, args: &[Value]) -> Result {
         ];
         web.object_with(&numbers).into()
     });
-    let places: Vec<Value> = places.collect();
-    Ok(web.new_array(&places).into())
+    Ok(web.array_of(places).into())
 }
 
 /// Returns a number of a picture, which is 0 once it is closed.

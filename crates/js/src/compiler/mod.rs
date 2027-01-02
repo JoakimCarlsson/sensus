@@ -18,7 +18,7 @@ use crate::value::Value;
 use crate::vm::{Realm, Vm};
 use dom::FastMap;
 use function::surroundings;
-use gc::Gc;
+use gc::{Gc, Marker, Trace};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -52,6 +52,17 @@ pub struct Globals {
     pub hoisted: Vec<Key>,
     /// `let`, `const` and classes, with whether they are constant.
     pub lexicals: Vec<(Key, bool)>,
+}
+
+unsafe impl Trace for Globals {
+    fn trace(&self, marker: &mut Marker) {
+        self.functions.trace(marker);
+        self.vars.trace(marker);
+        self.hoisted.trace(marker);
+        for (key, _) in &self.lexicals {
+            key.trace(marker);
+        }
+    }
 }
 
 /// What is compiled as the top of a source.
@@ -335,7 +346,7 @@ pub struct Top {
     /// The function to run.
     pub template: Gc<Template>,
     /// Global names it declares.
-    pub globals: Globals,
+    pub globals: Gc<Globals>,
     /// The scope of a module.
     pub scope: Option<Gc<ScopeInfo>>,
 }
@@ -507,11 +518,16 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
     }
 
     /// Makes a cache for a key.
-    fn cache(&mut self, key: Key) -> Result<u16> {
-        let number = u16::try_from(self.caches.len())
-            .map_err(|_| Failure::Syntax("Function is too large".to_owned(), self.at))?;
+    fn cache(&mut self, key: Key) -> u32 {
         self.caches.push(Cache::new(key));
-        Ok(number)
+        self.caches.len() as u32 - 1
+    }
+
+    /// Makes a cache for a key if its number still fits into a short operand.
+    fn short_cache(&mut self, key: Key) -> Option<u16> {
+        let number = u16::try_from(self.caches.len()).ok()?;
+        self.caches.push(Cache::new(key));
+        Some(number)
     }
 
     /// Puts a value into a register.
@@ -819,8 +835,8 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
             }
             Place::Global => {
                 let key = self.unit.key(name);
-                let cache = self.cache(key)?;
-                self.emit_wide(Code::GetGlobal, is_typeof.into(), to, cache.into());
+                let cache = self.cache(key);
+                self.emit_wide(Code::GetGlobal, is_typeof.into(), to, cache as i32);
             }
         }
         Ok(())
@@ -907,8 +923,8 @@ impl<'u, 'v, 'a> Compiler<'u, 'v, 'a> {
                     self.emit_wide(Code::InitGlobal, 0, from, number as i32);
                 } else {
                     let key = self.unit.key(name);
-                    let cache = self.cache(key)?;
-                    self.emit_wide(Code::SetGlobal, self.strict.into(), from, cache.into());
+                    let cache = self.cache(key);
+                    self.emit_wide(Code::SetGlobal, self.strict.into(), from, cache as i32);
                 }
             }
         }

@@ -233,8 +233,7 @@ impl Web {
     fn look_for_plays(&self) {
         let start = Instant::now();
         while_set(&self.plays.is_looking, true, || {
-            let globals = self.roots.globals.borrow().clone();
-            for global in globals {
+            for global in self.all_globals().iter().copied() {
                 let scope = self.scope_of(global);
                 let scope = scope.filter(|own| own.window.is_some());
                 if let Some(scope) = scope.filter(|_| self.parent_of(global).is_none()) {

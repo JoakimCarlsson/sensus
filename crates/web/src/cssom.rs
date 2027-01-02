@@ -170,7 +170,31 @@ fn changed(web: &Web, object: Obj) {
     if let Some(info) = crate::document::info(document) {
         info.motion.is_used.set(true);
     }
-    web.sheets_changed(document);
+    let mut holder = object;
+    while let Some(own) = data::<RuleData>(&holder) {
+        holder = own.sheet;
+    }
+    let own = sheet(&holder);
+    if let Some(owner) = own.owner {
+        web.tree_sheets_changed(crate::node::root(owner));
+    } else if !own.is_made || web.is_collected(document, &own.sheet) {
+        web.sheets_changed(document);
+    }
+}
+
+/// Says that a rule came to a sheet or another rule, or left it.
+fn moved(web: &Web, object: Obj, rule: &Rc<Rule>) {
+    let owner = match data::<SheetData>(&object) {
+        Some(own) if own.rule.is_none() => own.owner,
+        _ => None,
+    };
+    let Some(owner) = owner else {
+        return changed(web, object);
+    };
+    if let Some(info) = crate::document::info(owner.owner()) {
+        info.motion.is_used.set(true);
+    }
+    web.rules_moved(crate::node::root(owner), std::slice::from_ref(rule));
 }
 
 /// Returns the interface of a rule.
@@ -330,7 +354,7 @@ fn insert_rule(web: &Web, this: Obj, text: &str, index: usize) -> Result {
     let text = css::preprocess(text);
     let made = own.sheet.insert(&text, index, around.as_ref());
     let made = made.map_err(|error| fail_rule(web, error))?;
-    changed(web, this);
+    moved(web, this, &made);
     if let (RuleKind::Import(_), Some(owner)) = (&made.kind, own.owner) {
         web.load_imports(owner, &own.sheet, 0);
     }
@@ -360,10 +384,13 @@ fn delete_rule(web: &Web, this: Obj, index: usize) -> Result {
     let removed = rules_in(this).get(index).cloned();
     let result = own.sheet.remove(index, around.as_deref());
     result.map_err(|error| fail_rule(web, error))?;
-    if let Some(removed) = removed {
-        forget(own, &removed);
+    match removed {
+        Some(removed) => {
+            forget(own, &removed);
+            moved(web, this, &removed);
+        }
+        None => changed(web, this),
     }
-    changed(web, this);
     Ok(Value::UNDEFINED)
 }
 
@@ -381,7 +408,7 @@ fn follow_selectors(sheet: &Sheet, outer: &Rule) {
         if let RuleKind::Style(selectors, _) = &inner.kind {
             let text = selectors.borrow().to_string();
             if let Some(read) = css::sheet::read_selectors(Some(sheet), inner, &text) {
-                *selectors.borrow_mut() = read;
+                *selectors.borrow_mut() = Rc::new(read);
             }
         }
         follow_selectors(sheet, inner);
@@ -632,6 +659,10 @@ fn edit(web: &Web, own: &StyleData, change: impl FnOnce(&mut Block) -> bool) {
                 motion.is_used.set(true);
                 web.flush_motion(node.owner());
                 *block.get_mut() = new;
+            }
+            let is_written = crate::form::attribute(*node, name::style).as_deref() == Some(&*text);
+            if is_written && text.contains("url(") {
+                node.touch();
             }
             web.is_writing_style.set(true);
             web.set_attribute(*node, name::style, &text);
@@ -1074,7 +1105,7 @@ fn define_adopted(vm: &Vm, args: &Args) -> Result {
         check_adopted(web, top, value)?;
     }
     let result = web.define(array, key, wanted)?;
-    web.sheets_changed(top.owner());
+    web.tree_sheets_changed(top);
     Ok(result.into())
 }
 
@@ -1085,7 +1116,7 @@ fn delete_adopted(vm: &Vm, args: &Args) -> Result {
     let array = args.get(0).as_object().expect("it is the array");
     let key = web.to_key(args.get(1))?;
     let result = web.delete(array, key)?;
-    web.sheets_changed(top.owner());
+    web.tree_sheets_changed(top);
     Ok(result.into())
 }
 
@@ -1102,7 +1133,7 @@ fn set_adopted(web: &Web, this: Obj, args: &[Value]) -> Result {
     for (index, value) in values.into_iter().enumerate() {
         web.set(array, Key::index(index as u32), value, array.into())?;
     }
-    web.sheets_changed(top.owner());
+    web.tree_sheets_changed(top);
     Ok(Value::UNDEFINED)
 }
 
@@ -1763,7 +1794,7 @@ pub const CLASSES: &[Class] = &[
                         let read: Option<SelectorList> =
                             css::sheet::read_selectors(Some(&sheet), &own.rule, &text);
                         if let Some(read) = read {
-                            *selectors.borrow_mut() = read;
+                            *selectors.borrow_mut() = Rc::new(read);
                             follow_selectors(&sheet, &own.rule);
                             changed(web, this);
                         }
@@ -1960,13 +1991,11 @@ pub const CLASSES: &[Class] = &[
         &[call("nameList", |web, this, _| {
             web.kept(this, "nameList", || {
                 let own = rule(&this);
-                let names: Vec<Value> = match &own.rule.kind {
-                    RuleKind::LayerNames(names) => {
-                        names.iter().map(|name| web.text(name)).collect()
-                    }
-                    _ => Vec::new(),
+                let names = match &own.rule.kind {
+                    RuleKind::LayerNames(names) => &names[..],
+                    _ => &[],
                 };
-                Ok(web.new_array(&names))
+                Ok(web.array_of(names.iter().map(|name| web.text(name))))
             })
         })],
     ),
@@ -2229,8 +2258,7 @@ pub const CLASSES: &[Class] = &[
                     let value = descriptor(web, this, "types")?;
                     let text = web.string(value);
                     let words = css::descriptor::transition_types(&text).unwrap_or_default();
-                    let words: Vec<Value> = words.iter().map(|word| web.text(word)).collect();
-                    let list = web.new_array(&words);
+                    let list = web.array_of(words.iter().map(|word| web.text(word)));
                     web.freeze(list);
                     Ok(list)
                 })

@@ -83,12 +83,14 @@ pub mod node;
 pub mod object;
 pub mod observable;
 pub mod observer;
+pub mod opaque;
 pub mod origin;
 pub mod passkeys;
 pub mod pen;
 pub mod picture;
 pub mod pixels;
 pub mod play;
+pub mod plugin;
 pub mod port;
 pub mod print;
 pub mod random;
@@ -127,6 +129,7 @@ pub mod transition;
 pub mod tree;
 pub mod trusted;
 pub mod typed;
+pub mod voyage;
 pub mod vtt;
 pub mod wasm;
 pub mod watch;
@@ -175,6 +178,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     identity::CLASSES,
     passkeys::CLASSES,
     devices::CLASSES,
+    plugin::CLASSES,
     model_context::CLASSES,
     origin::CLASSES,
     text::CLASSES,
@@ -213,7 +217,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     touch::CLASSES,
     transfer::CLASSES,
     transition::CLASSES,
-    crossing::CLASSES,
+    voyage::CLASSES,
     geometry::CLASSES,
     picture::CLASSES,
     media::CLASSES,
@@ -255,6 +259,7 @@ pub(crate) static CLASSES: &[&[bind::Class]] = &[
     streams::bytes::CLASSES,
     streams::writable::CLASSES,
     streams::transform::CLASSES,
+    streams::compression::CLASSES,
     error::CLASSES,
     typed::CLASSES,
     typed::color::CLASSES,

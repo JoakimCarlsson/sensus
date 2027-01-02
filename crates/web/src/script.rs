@@ -1,6 +1,6 @@
 //! Loading documents and running their scripts.
 
-use crate::csp::{Inline, Use};
+use crate::csp::{Inline, Use, nonce_of};
 use crate::document::{Moment, Ready, info};
 use crate::event;
 use crate::fetching::{Mode, Outcome, Request, Tainting};
@@ -233,7 +233,7 @@ fn mark_of(node: NodeRef) -> Mark {
     let read = |name| crate::form::attribute(node, name).unwrap_or_default();
     let policy = read(name::referrerpolicy).to_ascii_lowercase();
     Mark {
-        nonce: read(name::nonce),
+        nonce: nonce_of(node),
         policy: match crate::fetching::is_policy(&policy) {
             true => policy,
             false => String::new(),
@@ -692,7 +692,7 @@ impl Web {
             return;
         }
         if src.is_none() {
-            let nonce = crate::form::attribute(node, name::nonce).unwrap_or_default();
+            let nonce = nonce_of(node);
             let wanted = Use::Inline {
                 kind: Inline::Script,
                 nonce: &nonce,
@@ -800,13 +800,16 @@ impl Web {
                     let named = named.and_then(Encoding::for_label);
                     let text = encoding::decode(&response.body, named.unwrap_or(fallback));
                     let is_hidden = response.tainting == Tainting::Opaque;
-                    Source::Classic(Rc::new(Classic {
-                        text,
-                        name: response.url.to_string(),
-                        line: 1,
-                        base: is_hidden.then(|| "about:blank".to_owned()),
-                        is_hidden,
-                    }))
+                    match web.holds_back(&response, Some(&text)) {
+                        true => Source::Missing,
+                        false => Source::Classic(Rc::new(Classic {
+                            text,
+                            name: response.url.to_string(),
+                            line: 1,
+                            base: is_hidden.then(|| "about:blank".to_owned()),
+                            is_hidden,
+                        })),
+                    }
                 }
                 _ => Source::Missing,
             };
@@ -1652,17 +1655,13 @@ pub fn compile_handler(
     let realm = web.realm_of_window(global);
     web.in_realm(realm, || {
         let made = web.compile_function(name, params, source);
-        let scopes: Vec<Value> = if for_window {
-            Vec::new()
-        } else {
+        let mut scopes = web.hold(Vec::<Value>::new());
+        if !for_window {
             let form = crate::form::owner_of(node);
-            let around = [Some(node.owner()), form, Some(node)];
-            around
-                .into_iter()
-                .flatten()
-                .map(|node| web.wrap(node))
-                .collect()
-        };
+            for node in [Some(node.owner()), form, Some(node)].into_iter().flatten() {
+                scopes.push(web.wrap(node));
+            }
+        }
         match made.and_then(|make| web.call(make, Value::UNDEFINED, &scopes)) {
             Ok(function) => function,
             Err(_) => {

@@ -180,7 +180,7 @@ pub type LetterSizes = (Len, Len, Len, Len);
 
 /// What was found out about a box.
 #[derive(Default)]
-struct Known {
+pub struct Known {
     /// Its lines.
     paragraph: Option<Rc<Paragraph>>,
     /// Its cells.
@@ -224,8 +224,13 @@ pub struct Engine<'a> {
     /// Whether the first line of a block is laid out, for which boxes have
     /// styles of their own.
     pub is_first: Cell<bool>,
+    /// The styles of lines whose letters have another size than usual.
+    pub fits: crate::fit::Fits,
     /// What is known about boxes.
-    known: RefCell<Vec<Known>>,
+    pub(crate) known: RefCell<Vec<Known>>,
+    /// Whether something was asked that can have another answer although no box
+    /// changed.
+    pub(crate) is_fleeting: Cell<bool>,
     /// The rows and columns lent to grids, by box.
     pub lent: RefCell<HashMap<u32, Logical<Option<Lent>>>>,
     /// The parts of grids that boxes further in are placed in, by box.
@@ -497,7 +502,9 @@ impl<'a> Engine<'a> {
             book,
             device: page.device(),
             is_first: Cell::new(false),
+            fits: Default::default(),
             known: RefCell::new(known),
+            is_fleeting: Cell::new(false),
             lent: RefCell::default(),
             areas: RefCell::default(),
             chosen: RefCell::default(),
@@ -508,13 +515,28 @@ impl<'a> Engine<'a> {
     }
 
     /// Returns the style of a box.
-    #[inline]
+    #[inline(always)]
     pub fn style(&self, id: BoxId) -> &Rc<Style> {
-        let own = &self.tree[id];
-        match &own.first_line {
-            Some(style) if self.is_first.get() => style,
-            _ => &own.style,
+        if self.is_first.get() || self.fits.is_on() {
+            return self.special_style(id);
         }
+        &self.tree[id].style
+    }
+
+    /// Returns the style of a box in a line whose letters differ from those of
+    /// others: the first one, or one that is made to fit.
+    #[cold]
+    #[inline(never)]
+    fn special_style(&self, id: BoxId) -> &Rc<Style> {
+        let own = &self.tree[id];
+        let (usual, is_first) = match &own.first_line {
+            Some(style) if self.is_first.get() => (style, true),
+            _ => (&own.style, false),
+        };
+        if self.fits.is_on() {
+            return self.fits.style(id, is_first, usual);
+        }
+        usual
     }
 
     /// Returns how the lines of a box run.
@@ -559,7 +581,7 @@ impl<'a> Engine<'a> {
     /// Returns how far the letters of a box go, which is worked out once for its
     /// usual style.
     pub fn letter_sizes(&self, id: BoxId) -> LetterSizes {
-        if self.is_first.get() {
+        if self.is_first.get() || self.fits.is_on() {
             return self.find_letter_sizes(id);
         }
         if let Some(known) = self.known.borrow()[id.0 as usize].letters {
@@ -1216,6 +1238,8 @@ impl<'a> Engine<'a> {
             true => Property::CONTAIN_INTRINSIC_WIDTH,
             false => Property::CONTAIN_INTRINSIC_HEIGHT,
         };
+        let asks_page = self.tree[id].is(flag::HELD | flag::SKIPS);
+        self.is_fleeting.set(self.is_fleeting.get() || asks_page);
         let value = self.style(id).get(property);
         let own = &self.tree[id];
         if own.is(flag::HELD)
@@ -1890,9 +1914,11 @@ impl<'a> Engine<'a> {
             }
         }
         let was_first = self.is_first.replace(false);
+        let scale = self.fits.replace(1.0);
         let whole = self.whole.replace(None);
         let fragment = Rc::new(self.make_layout(id, space));
         self.whole.set(whole);
+        self.fits.replace(scale);
         self.is_first.set(was_first);
         let mut known = self.known.borrow_mut();
         let layouts = &mut known[place].layouts;

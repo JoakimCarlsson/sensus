@@ -4,6 +4,7 @@ use crate::stage::{Part, PartTest};
 use crate::token::{Token, Tokenizer, preprocess};
 use dom::{Atom, Namespace};
 use std::ops::{Add, AddAssign};
+use std::rc::Rc;
 
 /// How specific a selector is: ids, then classes, then names.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Debug)]
@@ -288,7 +289,7 @@ pub enum Simple {
     /// `:not()`
     Not(SelectorList),
     /// `:has()`; every selector in the list starts at an [`Simple::Anchor`].
-    Has(SelectorList),
+    Has(Rc<SelectorList>),
     /// The element that `:has()` is tested for.
     Anchor,
     /// `:lang()`
@@ -481,9 +482,8 @@ fn specificity_of(simple: &Simple) -> Specificity {
         }
         Simple::Name(..) => Specificity::NAME,
         Simple::Id(_) => Specificity::ID,
-        Simple::Is(list) | Simple::Not(list) | Simple::Has(list) | Simple::Parent(list) => {
-            list.specificity()
-        }
+        Simple::Has(list) => list.specificity(),
+        Simple::Is(list) | Simple::Not(list) | Simple::Parent(list) => list.specificity(),
         Simple::Host(Some(list)) | Simple::HostContext(list) => {
             Specificity::CLASS + list.specificity()
         }
@@ -1119,7 +1119,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                 if list.0.iter().any(|selector| selector.pseudo.is_some()) {
                     return None;
                 }
-                Simple::Has(list)
+                Simple::Has(Rc::new(list))
             }
             "host" => Simple::Host(Some(self.single_compound()?)),
             "host-context" => Simple::HostContext(self.single_compound()?),

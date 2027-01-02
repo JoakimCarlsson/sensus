@@ -1,6 +1,7 @@
 //! A page that was laid out: where everything is in the window, and in which
 //! order it is painted.
 
+use crate::again::Findings;
 use crate::anchor::Choice;
 use crate::engine::{Engine, INSETS, Pages, Space, length};
 use crate::fragment::{Fragment, Shape};
@@ -12,7 +13,7 @@ use css::style::Style;
 use css::transform::Matrix;
 use css::value::Value;
 use css::{Property, Word};
-use dom::{FastMap, NodeRef};
+use dom::{FastMap, FastSet, NodeRef};
 use std::cell::OnceCell;
 use std::rc::Rc;
 
@@ -983,17 +984,29 @@ impl View {
     /// Lays out a page, whose content is not cut by the ends of printed pages
     /// of a height, if there is one.
     pub fn paged(page: &dyn Page, root: Option<NodeRef>, pages: Option<Len>) -> View {
-        View::of(build(page, root), page, pages)
+        View::of(build(page, root), page, pages, None).0
     }
 
-    /// Lays out boxes that were made before.
-    pub fn of(tree: Tree, page: &dyn Page, pages: Option<Len>) -> View {
+    /// Lays out boxes that were made before. What an earlier layout of the same
+    /// page found out is used if it is given with its boxes and the texts that
+    /// are other ones now. Returns what this one found out as well, if another
+    /// can use it.
+    pub fn of(
+        tree: Tree,
+        page: &dyn Page,
+        pages: Option<Len>,
+        earlier: Option<(&Tree, Findings, &FastSet<NodeRef>)>,
+    ) -> (View, Option<Findings>) {
         let device = page.device();
         let size = Size::new(Len::px(device.width), Len::px(device.height));
         let mut spots = Vec::new();
         let chosen;
+        let findings;
         {
             let engine = Engine::new(&tree, page);
+            if let Some((before, findings, edited)) = earlier {
+                engine.take_over(before, findings, edited);
+            }
             let axes = engine.axes(BoxId::VIEW);
             let logical = axes.size(size);
             let mut space = Space::of(logical.inline, Some(logical.block));
@@ -1003,13 +1016,14 @@ impl View {
             space.pages = pages.map(Pages::even);
             let fragment = engine.layout(BoxId::VIEW, &space);
             add_spots(&mut spots, &fragment, (Offset::default(), false), 0);
-            chosen = engine.chosen.take();
+            chosen = engine.chosen.borrow().clone();
+            findings = engine.findings().filter(|_| pages.is_none());
         }
         let long_lines = (0..spots.len() as u32)
             .filter(|spot| crate::ellipsis::counts_of(&spots[*spot as usize].fragment).is_some())
             .collect();
         let (starts, by_box) = spots_by_box(&spots, tree.boxes.len());
-        View {
+        let view = View {
             tree,
             size,
             spots,
@@ -1019,7 +1033,8 @@ impl View {
             steps: OnceCell::new(),
             plan: OnceCell::new(),
             chosen,
-        }
+        };
+        (view, findings)
     }
 
     /// Returns the numbers of the spots of a box.
@@ -1222,6 +1237,9 @@ impl View {
         let fragment = &self.spot(number).fragment;
         let own = &self.tree[fragment.id];
         match (&fragment.shape, &own.first_line) {
+            (Shape::Text(part), _) if let Some(style) = part.paragraph.style_of(fragment.id) => {
+                style
+            }
             (Shape::Text(part), Some(style)) if part.paragraph.is_first => style,
             _ => &own.style,
         }

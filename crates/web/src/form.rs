@@ -11,10 +11,11 @@ use crate::idl::Interface;
 use crate::info::info;
 use crate::navigation::{How, Opening};
 use crate::node::root;
+use crate::voyage::Errand;
 use crate::web::Web;
 use dom::{Atom, Kind, NodeRef, Tree, name};
 use encoding::Encoding;
-use gc::Gc;
+use gc::{AnyGc, Gc};
 use js::object::Obj;
 use js::value::{Result, Value};
 
@@ -553,7 +554,7 @@ impl Web {
                 url.set_raw_query(Some(query()));
             }
             let request = self.request_for(from, url, is_quiet);
-            self.queue_form(form, target, request, how);
+            self.queue_form((form, button), target, request, how, None);
             return;
         }
         let (kind, body) = if encoding.eq_ignore_ascii_case("multipart/form-data") {
@@ -575,22 +576,49 @@ impl Web {
         request.method = "POST".to_owned();
         request.headers.push(("Content-Type".to_owned(), kind));
         request.body = Some(body);
-        self.queue_form(form, target, request, how);
+        self.queue_form((form, button), target, request, how, Some(data));
     }
 
-    /// Sends a form in a task, unless it is sent again before.
-    fn queue_form(&self, form: NodeRef, target: String, request: Request, how: Opening) {
+    /// Sends a form in a task, unless it is sent again before. The sender is the
+    /// form with the button that sends it, and `data` is what goes into the
+    /// body.
+    fn queue_form(
+        &self,
+        sender: (NodeRef, Option<NodeRef>),
+        target: String,
+        request: Request,
+        how: Opening,
+        data: Option<Obj>,
+    ) {
+        let (form, button) = sender;
         let own = self.info(form);
         let number = own.sending.get() + 1;
         own.sending.set(number);
         let is_over = crate::document::info(form.owner()).is_some_and(|info| info.is_over.get());
         let step = if is_over { How::Push } else { How::Replace };
-        self.queue_task(vec![form.erase()], move |web, held| {
-            let form: NodeRef = unsafe { Gc::from_ptr(held[0].as_ptr().cast()) };
+        let (is_sent, is_button) = (data.is_some(), button.is_some());
+        let held = [Some(form.erase()), data.map(|data| data.erase())];
+        let held = held
+            .into_iter()
+            .chain([button.map(|button| button.erase())]);
+        self.queue_task(held.flatten().collect(), move |web, held| {
+            let node = |cell: AnyGc| -> NodeRef { unsafe { Gc::from_ptr(cell.as_ptr().cast()) } };
+            let form = node(held[0]);
+            let data = is_sent.then(|| -> Obj { unsafe { Gc::from_ptr(held[1].as_ptr().cast()) } });
+            let source = is_button.then(|| node(held[held.len() - 1]));
             if web.info(form).sending.get() == number
                 && let Some(from) = web.global_for(form.owner())
             {
-                web.open_window(from, &target, Some(request), how, step);
+                let errand = Errand {
+                    source: Some(source.unwrap_or(form)),
+                    form: data,
+                    ..Errand::default()
+                };
+                let step = match web.find_window(from, &target) {
+                    Some(there) if there == from => step,
+                    _ => How::Push,
+                };
+                web.open_window(from, &target, Some(request), how, step, errand);
             }
         });
     }

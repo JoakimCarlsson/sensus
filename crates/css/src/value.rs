@@ -3,6 +3,7 @@
 use crate::calc::Calc;
 use crate::color::{Color, Named, Rgba};
 use crate::property::Property;
+pub use crate::raw::Raw;
 use crate::word::Word;
 use dom::Atom;
 use std::fmt::{self, Write};
@@ -108,15 +109,6 @@ pub struct Address {
     /// The whole address, or what was written if there is none, with what it
     /// asks of the request as `Asks::join` puts it.
     pub full: String,
-}
-
-/// Source with parts that are only known for an element, such as `var()`.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Raw {
-    /// The source.
-    pub text: String,
-    /// What addresses in it are relative to.
-    pub base: String,
 }
 
 /// A function with its arguments.

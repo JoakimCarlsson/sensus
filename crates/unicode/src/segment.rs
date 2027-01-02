@@ -5,6 +5,7 @@ use crate::property::{
     Conjunct, GraphemeClass, SentenceClass, WordClass, conjunct, grapheme_class, is_pictographic,
     sentence_class, word_class,
 };
+use crate::unspaced::{is_known, word_ends};
 
 /// Calls `found` with every offset between two characters as readers see them.
 pub fn graphemes(text: &str, mut found: impl FnMut(usize)) {
@@ -74,12 +75,21 @@ pub fn words(text: &str, mut found: impl FnMut(usize)) {
         MidLetter, MidNum, MidNumLet, Newline, Numeric, RegionalIndicator, SingleQuote, WSegSpace,
         ZWJ,
     };
+    let class_of = |c: char| match word_class(c) {
+        WordClass::Other if is_known(c) => ALetter,
+        class => class,
+    };
     let all: Vec<(usize, char, WordClass)> = text
         .char_indices()
-        .map(|(at, c)| (at, c, word_class(c)))
+        .map(|(at, c)| (at, c, class_of(c)))
         .collect();
     let is_loose = |class: WordClass| matches!(class, Extend | Format | ZWJ);
     let is_letter = |class: Option<WordClass>| matches!(class, Some(ALetter | HebrewLetter));
+    let unspaced = std::cell::OnceCell::new();
+    let ends_unspaced = |at: usize| {
+        let ends = unspaced.get_or_init(|| word_ends(text));
+        ends.binary_search(&at).is_ok()
+    };
     let mut before: [Option<WordClass>; 2] = [None, None];
     let mut flags = 0;
     for (index, &(at, c, class)) in all.iter().enumerate() {
@@ -95,6 +105,7 @@ pub fn words(text: &str, mut found: impl FnMut(usize)) {
             (Some(CR | LF | Newline), _) | (_, CR | LF | Newline) => false,
             (Some(ZWJ), _) if is_pictographic(c) => true,
             (Some(WSegSpace), WSegSpace) => true,
+            _ if is_known(c) && is_known(all[index - 1].1) => !ends_unspaced(at),
             (_, Extend | Format | ZWJ) => true,
             _ => {
                 let own = Some(class);

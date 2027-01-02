@@ -14,6 +14,8 @@ use unicode::Form;
 
 /// The longest string.
 const LONGEST: usize = (1 << 29) - 24;
+/// Shorter texts are copied when a part is replaced.
+const LONG_TEXT: usize = 256;
 
 /// Returns the value a method was called on as a string.
 fn this_string(vm: &Vm, args: &Args, method: &str) -> Result<JsStr> {
@@ -315,7 +317,33 @@ fn search(vm: &Vm, args: &Args) -> Result {
     }
 }
 
-/// Replaces the first or all places where a text occurs.
+/// Adds what comes instead of a match: the result of a function, or what a
+/// template says.
+fn add_replacement(
+    vm: &Vm,
+    result: &mut Builder,
+    replacement: Value,
+    wanted: JsStr,
+    (text, start): (JsStr, usize),
+) -> Result<()> {
+    let Some(template) = replacement.as_string() else {
+        let list = [wanted.into(), start.into(), text.into()];
+        let value = vm.call(replacement, Value::UNDEFINED, &list)?;
+        result.push_chars(vm.to_str(value)?.chars());
+        return Ok(());
+    };
+    let matched = Matched {
+        text,
+        start,
+        end: start + wanted.len(),
+        groups: &[],
+        named: Value::UNDEFINED,
+    };
+    expand(vm, result, template.chars(), &matched)
+}
+
+/// Replaces the first or all places where a text occurs. What stays of a long
+/// text is not copied if there is just one.
 fn replace_text(vm: &Vm, args: &Args, all: bool) -> Result {
     let text = vm.to_str(args.this)?;
     let wanted = vm.to_str(args.get(0))?;
@@ -327,28 +355,26 @@ fn replace_text(vm: &Vm, args: &Args, all: bool) -> Result {
         replacement = vm.to_str(replacement)?.into();
     }
     let step = wanted.len().max(1);
+    let Some(first) = text.chars().find(wanted.chars(), 0) else {
+        return Ok(text.into());
+    };
+    if !all && text.len() >= LONG_TEXT {
+        let mut middle = Builder::default();
+        add_replacement(vm, &mut middle, replacement, wanted, (text, first))?;
+        if middle.len() > LONGEST {
+            return Err(vm.fail(ErrorKind::Range, "Invalid string length"));
+        }
+        let before = Str::substring(&vm.heap, text, 0, first);
+        let after = Str::substring(&vm.heap, text, first + wanted.len(), text.len());
+        let start = vm.concat(before, middle.build(&vm.heap))?;
+        return Ok(vm.concat(start, after)?.into());
+    }
     let mut result = Builder::with_capacity(text.len());
     let mut done = 0;
-    let mut next = text.chars().find(wanted.chars(), 0);
-    if next.is_none() {
-        return Ok(text.into());
-    }
+    let mut next = Some(first);
     while let Some(start) = next {
         result.push_chars(text.chars().slice(done, start));
-        if is_function {
-            let list = [wanted.into(), start.into(), text.into()];
-            let value = vm.call(replacement, Value::UNDEFINED, &list)?;
-            result.push_chars(vm.to_str(value)?.chars());
-        } else if let Some(template) = replacement.as_string() {
-            let matched = Matched {
-                text,
-                start,
-                end: start + wanted.len(),
-                groups: &[],
-                named: Value::UNDEFINED,
-            };
-            expand(vm, &mut result, template.chars(), &matched)?;
-        }
+        add_replacement(vm, &mut result, replacement, wanted, (text, start))?;
         if result.len() > LONGEST {
             return Err(vm.fail(ErrorKind::Range, "Invalid string length"));
         }

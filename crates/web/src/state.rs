@@ -232,6 +232,10 @@ impl Environment for Live<'_> {
         !self.is_calm && self.web.is_moving(node, pseudo)
     }
 
+    fn is_still(&self, node: NodeRef, pseudo: Option<PseudoKey>) -> bool {
+        !self.web.is_moving(node, pseudo)
+    }
+
     fn moved(
         &self,
         node: NodeRef,
@@ -251,6 +255,16 @@ impl<'w> Live<'w> {
             document: node.owner(),
             is_calm: false,
         }
+    }
+
+    /// Answers for pages as they are shown, and as they are without animations.
+    pub fn both(web: &'w Web, document: NodeRef) -> (Live<'w>, Live<'w>) {
+        let calm = Live {
+            web,
+            document,
+            is_calm: true,
+        };
+        (Live::new(web, document), calm)
     }
 
     /// Returns how a container was laid out.

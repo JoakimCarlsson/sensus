@@ -341,11 +341,12 @@ impl Shaper {
         })
     }
 
-    /// Notes what is known from characters alone.
-    pub fn prepare(self, items: &mut [Item]) {
+    /// Notes what is known from characters alone. `joins` tells whether letters
+    /// before and after them join the first and the last one.
+    pub fn prepare(self, items: &mut [Item], joins: (bool, bool)) {
         match self {
             Shaper::Plain => lower_dots(items),
-            Shaper::Cursive => join_cursive(items),
+            Shaper::Cursive => join_cursive(items, joins),
             Shaper::Hangul => {
                 for item in items {
                     item.mask |= match u32::from(item.c) {
@@ -401,8 +402,9 @@ fn lower_dots(items: &mut [Item]) {
     }
 }
 
-/// Finds the shape of each letter of a cursive script.
-fn join_cursive(items: &mut [Item]) {
+/// Finds the shape of each letter of a cursive script, where others before and
+/// after them may join the first and the last one.
+fn join_cursive(items: &mut [Item], joins: (bool, bool)) {
     let mut before: Option<(usize, JoiningType)> = None;
     for at in 0..items.len() {
         let kind = joining_type(items[at].c);
@@ -410,26 +412,27 @@ fn join_cursive(items: &mut [Item]) {
             continue;
         }
         items[at].mask |= ALONE;
-        if let Some((other, joining)) = before
-            && matches!(
-                joining,
-                JoiningType::Dual | JoiningType::Left | JoiningType::JoinCausing
-            )
-            && matches!(
-                kind,
-                JoiningType::Dual | JoiningType::Right | JoiningType::JoinCausing
-            )
-        {
-            let mask = &mut items[other].mask;
-            *mask = if *mask & LAST != 0 {
-                *mask & !LAST | MIDDLE
-            } else {
-                *mask & !ALONE | FIRST
-            };
+        let is_joined = before.map_or(joins.0, |(_, joining)| joining.joins_next());
+        if is_joined && kind.joins_last() {
+            if let Some((other, _)) = before {
+                join_next(&mut items[other].mask);
+            }
             items[at].mask = items[at].mask & !ALONE | LAST;
         }
         before = Some((at, kind));
     }
+    if let Some((last, _)) = before.filter(|(_, kind)| joins.1 && kind.joins_next()) {
+        join_next(&mut items[last].mask);
+    }
+}
+
+/// Changes the shape of a letter to one that joins the next one.
+fn join_next(mask: &mut u32) {
+    *mask = if *mask & LAST != 0 {
+        *mask & !LAST | MIDDLE
+    } else {
+        *mask & !ALONE | FIRST
+    };
 }
 
 /// Numbers syllables, whose ends a function finds.

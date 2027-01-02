@@ -10,13 +10,14 @@ use crate::state::Live;
 use crate::web::Web;
 use css::asks::Asks;
 use css::block::{Block, LazyBlock, Source};
-use css::cascade::{PseudoKey, Styles};
+use css::cascade::{PseudoKey, Reach, Styles};
 use css::media::{Device, MediaList};
 use css::sheet::{Rule, RuleKind, Sheet};
 use css::style::Style;
-use dom::{FastMap, NodeRef, Quirks, Tree, name};
+use css::{Property, Word};
+use dom::{Change, Changes, FastMap, FastSet, NodeRef, Quirks, Tree, name};
 use encoding::Encoding;
-use gc::Gc;
+use gc::{Gc, Marker, Trace, Weak};
 use js::object::Obj;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -93,18 +94,29 @@ pub struct Owned {
 pub struct Looks {
     /// The styles.
     pub styles: Styles,
-    /// The version of the document they are for.
-    version: Cell<u64>,
+    /// The elements that animations changed when that was looked at last.
+    moving: RefCell<Vec<NodeRef>>,
+    /// The texts that came or are other ones since the document was laid out
+    /// last, unless anything can have changed.
+    pub edited: RefCell<Option<FastSet<NodeRef>>>,
     /// The version of states that are not in the document.
     states: Cell<u64>,
     /// The version of what animations change.
     motion: Cell<u64>,
     /// Whether the rules have to be collected again.
     is_stale: Cell<bool>,
+    /// The shadow trees whose rules have to be.
+    stale_trees: RefCell<Vec<NodeRef>>,
+    /// The rules of the document that came or left since they were collected.
+    moved: RefCell<Vec<Rc<Rule>>>,
+    /// The addresses of the sheets whose rules were.
+    collected: RefCell<FastSet<*const Sheet>>,
     /// The ways to write counters.
     pub counters: RefCell<Rc<layout::counters::CounterStyles>>,
     /// Whether styles depend on how containers are laid out.
     pub asks: Cell<bool>,
+    /// Whether they depend on boxes that are not around an element as well.
+    asks_boxes: Cell<bool>,
     /// What was found out about the containers.
     pub seen: RefCell<FastMap<NodeRef, Seen>>,
     /// What was found out about scroll buttons and scroll markers.
@@ -118,16 +130,47 @@ pub struct Looks {
     pub has_options: Cell<bool>,
 }
 
+unsafe impl Trace for Looks {
+    fn trace(&self, marker: &mut Marker) {
+        self.stale_trees.borrow().trace(marker);
+        marker.defer_weak(self);
+    }
+}
+
+impl Weak for Looks {
+    fn propagate(&self, _: &mut Marker) -> bool {
+        false
+    }
+
+    fn clear(&self, marker: &Marker) {
+        let is_alive = |node: &NodeRef| marker.is_marked(*node);
+        self.styles.forget_dead(is_alive);
+        self.moving.borrow_mut().retain(is_alive);
+        if let Some(edited) = &mut *self.edited.borrow_mut() {
+            edited.retain(is_alive);
+        }
+        self.seen.borrow_mut().retain(|node, _| is_alive(node));
+        let mut options = self.options.borrow_mut();
+        options.retain(|(node, _), _| is_alive(node));
+        self.carousel.borrow_mut().forget_dead(is_alive);
+    }
+}
+
 impl Default for Looks {
     fn default() -> Looks {
         Looks {
+            edited: RefCell::default(),
             styles: Styles::default(),
-            version: Cell::default(),
+            moving: RefCell::default(),
             states: Cell::default(),
             motion: Cell::default(),
             is_stale: Cell::default(),
+            stale_trees: RefCell::default(),
+            moved: RefCell::default(),
+            collected: RefCell::default(),
             counters: RefCell::default(),
             asks: Cell::default(),
+            asks_boxes: Cell::default(),
             seen: RefCell::default(),
             carousel: RefCell::default(),
             options: RefCell::default(),
@@ -152,16 +195,22 @@ pub struct Seen {
     pub anchored: Option<css::container::Anchored>,
 }
 
+/// Reports whether the rules of a sheet depend on what is only known of boxes,
+/// wherever they are.
+fn asks_carousel(sheet: &Sheet) -> bool {
+    let source = sheet.source.borrow();
+    [":target-", "::scroll-button", "::column"]
+        .iter()
+        .any(|name| source.text.contains(name))
+}
+
 /// Reports whether the rules of a sheet depend on how containers are laid out.
 fn asks_containers(sheet: &Sheet) -> bool {
-    let source = sheet.source.borrow();
-    let bytes = source.text.as_bytes();
-    let has_carousel = [":target-", "::scroll-button", "::column"]
-        .iter()
-        .any(|name| source.text.contains(name));
-    if has_carousel {
+    if asks_carousel(sheet) {
         return true;
     }
+    let source = sheet.source.borrow();
+    let bytes = source.text.as_bytes();
     let mut places = source.text.match_indices(['@', 'c', 'C']);
     places.any(|(at, _)| {
         let starts = |word: &[u8]| {
@@ -235,15 +284,108 @@ pub fn owned(node: NodeRef) -> Option<Rc<Owned>> {
     owned
 }
 
+/// Adds the texts that changes brought to others. Nothing is known about those
+/// anymore if something else changed that boxes do not tell.
+fn note_texts(changes: &Changes, edited: &mut Option<FastSet<NodeRef>>) {
+    const TOLD_BY_NODES: [&str; 6] = [
+        "lang",
+        "rowspan",
+        "colspan",
+        "span",
+        "content",
+        "http-equiv",
+    ];
+    let is_hidden = |change: &Change| match change {
+        Change::Attribute(_, name, _) => TOLD_BY_NODES.contains(&name.as_str()),
+        Change::Child { child, .. } => child.is_html(name::meta),
+        _ => false,
+    };
+    if changes.is_whole || changes.list.iter().any(is_hidden) {
+        *edited = None;
+    }
+    let Some(edited) = edited else { return };
+    for change in &changes.list {
+        match change {
+            Change::Text(node) => {
+                edited.insert(*node);
+            }
+            Change::Child { child, .. } => {
+                let mut open = vec![*child];
+                while let Some(node) = open.pop() {
+                    edited.insert(node);
+                    open.extend(node.any_shadow());
+                    open.extend(node.children());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Web {
     /// Says that the rules of a document changed.
     pub fn sheets_changed(&self, document: NodeRef) {
-        if let Some(info) = info(document)
-            && let Some(looks) = &*info.looks.borrow()
-        {
+        let Some(info) = info(document) else { return };
+        if let Some(looks) = &*info.looks.borrow() {
             looks.is_stale.set(true);
         }
-        crate::info::bump();
+        info.motion.look_again();
+        document.touch_shown();
+    }
+
+    /// Says that rules came to the sheets of a document or one of its shadow
+    /// trees, or left them.
+    pub fn rules_moved(&self, top: NodeRef, rules: &[Rc<Rule>]) {
+        let info = info(top);
+        let looks = info.and_then(|info| info.looks.borrow().clone());
+        let (Some(info), Some(looks)) = (info, looks) else {
+            self.tree_sheets_changed(top);
+            return;
+        };
+        if looks.is_stale.get() || !rules.iter().all(|rule| rule.is_plain()) {
+            self.tree_sheets_changed(top);
+            return;
+        }
+        looks.moved.borrow_mut().extend_from_slice(rules);
+        info.motion.look_again();
+        top.touch_shown();
+    }
+
+    /// Says that the rules of a document or of one of its shadow trees changed.
+    pub fn tree_sheets_changed(&self, top: NodeRef) {
+        let document = top.owner();
+        let looks = info(document).and_then(|info| info.looks.borrow().clone());
+        let (Some(looks), Some(shadow)) = (looks, top.as_shadow()) else {
+            self.sheets_changed(document);
+            return;
+        };
+        let mut trees = looks.stale_trees.borrow_mut();
+        trees.retain(|own| *own != top);
+        if !is_connected(top) {
+            looks.styles.drop_rules(top);
+            return;
+        }
+        trees.push(top);
+        shadow.host.touch_shown();
+        if let Some(info) = info(document) {
+            info.motion.look_again();
+        }
+    }
+
+    /// Follows the shadow tree of an element that came into a document or left
+    /// it, for the sheets that no element of it has.
+    pub fn follow_tree(&self, host: NodeRef) {
+        if let Some(shadow) = host.any_shadow()
+            && (!is_connected(shadow) || !self.adopted_sheets(shadow).is_empty())
+        {
+            self.tree_sheets_changed(shadow);
+        }
+    }
+
+    /// Reports whether the rules of a sheet were collected for a document.
+    pub fn is_collected(&self, document: NodeRef, sheet: &Rc<Sheet>) -> bool {
+        let looks = info(document).and_then(|info| info.looks.borrow().clone());
+        looks.is_some_and(|looks| looks.collected.borrow().contains(&Rc::as_ptr(sheet)))
     }
 
     /// Notes whether a sheet of a document speaks of animations.
@@ -321,8 +463,14 @@ impl Web {
         }
     }
 
-    /// Returns the styles of a document, with its rules as they are now.
+    /// Returns the styles of a document, with its rules as they are now. The heap
+    /// is not collected meanwhile, as nothing else keeps nodes that left.
     pub fn looks(&self, document: NodeRef) -> Rc<Looks> {
+        self.heap.pause(|| self.renewed_looks(document))
+    }
+
+    /// Brings the styles of a document up to date.
+    fn renewed_looks(&self, document: NodeRef) -> Rc<Looks> {
         let info = info(document).expect("the document has data");
         let known = info.looks.borrow().clone();
         let looks = known.unwrap_or_else(|| {
@@ -332,9 +480,10 @@ impl Web {
             made
         });
         let _ = self.clock(document);
-        let motion = crate::motion::version();
+        let motion = crate::motion::wide_version();
         let own = crate::document::document_of(document);
-        let version = own.version.get() - own.shown.get();
+        let changes = own.changes.borrow_mut().take();
+        note_texts(&changes, &mut looks.edited.borrow_mut());
         let states = crate::info::version();
         let mut device = self.device_for(info.global.get());
         device.scheme = self.page_scheme(document);
@@ -346,63 +495,132 @@ impl Web {
                 looks.is_stale.set(true);
             }
         }
+        if looks.motion.replace(motion) != motion {
+            let moving = crate::motion::moving(document);
+            let before = looks.moving.replace(moving.clone());
+            for node in before.into_iter().chain(moving) {
+                looks.styles.spoil(node, Reach::OWN);
+            }
+        }
+        for node in info.motion.take_shaken() {
+            looks.styles.spoil(node, Reach::OWN);
+        }
+        let has_new_states = looks.states.replace(states) != states;
+        let trees = looks.stale_trees.take();
+        if !looks.is_stale.get() && !self.collect_trees(document, &trees, &looks) {
+            looks.is_stale.set(true);
+        }
+        let moved = looks.moved.take();
+        if !looks.is_stale.get() && !moved.is_empty() {
+            looks.styles.drop_rules(document);
+            self.collect_tree(document, document, &looks);
+        }
         if looks.is_stale.replace(false) {
             looks.styles.clear_rules();
             self.collect_rules(document, &looks);
             self.take_fonts(document, &looks);
-        } else if has_new_device
-            || looks.version.get() != version
-            || looks.states.get() != states
-            || looks.motion.get() != motion
-        {
+        } else if has_new_device || has_new_states {
             looks.styles.clear();
+        } else {
+            let (live, calm) = Live::both(self, document);
+            if moved.is_empty() {
+                looks.styles.revise(&changes, &live, &calm);
+            } else {
+                let styles = &looks.styles;
+                styles.revise_for(document, &moved, &changes, &live, &calm);
+            }
         }
-        looks.version.set(version);
-        looks.states.set(states);
-        looks.motion.set(motion);
         looks
     }
 
     /// Collects the rules of a document and its shadow trees.
     fn collect_rules(&self, document: NodeRef, looks: &Looks) {
-        let styles = &looks.styles;
         let mut tops = vec![document];
         let mut all = Vec::new();
         if self.has_shadows.get() {
             let nodes = crate::node::with_shadows(document);
             tops.extend(nodes.filter(|node| node.as_shadow().is_some()));
         }
+        looks.collected.borrow_mut().clear();
         for top in tops {
-            let owned = owners_in(top)
-                .into_iter()
-                .filter_map(|node| Some((scope_root_of(node, top), owned(node)?)));
-            let (mut roots, mut sheets): (Vec<NodeRef>, Vec<Rc<Sheet>>) = owned
-                .map(|(root, owned)| (root, owned.sheet.clone()))
-                .unzip();
-            let adopted = self.adopted_sheets(top);
-            for sheet in &adopted {
-                self.read_motion(document, sheet);
-            }
-            for sheet in sheets.iter().chain(&adopted) {
-                looks.asks.set(looks.asks.get() || asks_containers(sheet));
-            }
-            roots.resize(roots.len() + adopted.len(), top);
-            sheets.extend(adopted);
-            if !sheets.is_empty() {
-                styles.set_owned_sheets(top, &sheets, &roots);
-            }
-            all.extend(sheets);
+            all.extend(self.collect_tree(document, top, looks));
         }
         for (tree, sheets) in self.caption_sheets(document) {
-            styles.set_sheets(tree, &sheets);
+            looks.styles.set_sheets(tree, &sheets);
         }
         let counters = crate::scene::counter_styles(&all);
         *looks.counters.borrow_mut() = Rc::new(counters);
     }
 
-    /// Finds out what the styles of a document depend on, before they are read.
-    fn settle_styles(&self, document: NodeRef) {
-        if info(document).is_some() && self.looks(document).asks.get() {
+    /// Collects the rules of a document without its shadow trees, or of one of
+    /// those. Returns its sheets.
+    fn collect_tree(&self, document: NodeRef, top: NodeRef, looks: &Looks) -> Vec<Rc<Sheet>> {
+        let owned = owners_in(top)
+            .into_iter()
+            .filter_map(|node| Some((scope_root_of(node, top), owned(node)?)));
+        let (mut roots, mut sheets): (Vec<NodeRef>, Vec<Rc<Sheet>>) = owned
+            .map(|(root, owned)| (root, owned.sheet.clone()))
+            .unzip();
+        let adopted = self.adopted_sheets(top);
+        for sheet in &adopted {
+            self.read_motion(document, sheet);
+        }
+        for sheet in sheets.iter().chain(&adopted) {
+            looks.asks.set(looks.asks.get() || asks_containers(sheet));
+            looks
+                .asks_boxes
+                .set(looks.asks_boxes.get() || asks_carousel(sheet));
+        }
+        roots.resize(roots.len() + adopted.len(), top);
+        sheets.extend(adopted);
+        let addresses = sheets.iter().map(Rc::as_ptr);
+        looks.collected.borrow_mut().extend(addresses);
+        if !sheets.is_empty() {
+            looks.styles.set_owned_sheets(top, &sheets, &roots);
+        }
+        sheets
+    }
+
+    /// Collects the rules of shadow trees whose sheets changed. Reports whether
+    /// that is enough, because those matter for nothing else.
+    fn collect_trees(&self, document: NodeRef, tops: &[NodeRef], looks: &Looks) -> bool {
+        tops.iter().all(|top| {
+            let Some(host) = top.as_shadow().map(|shadow| shadow.host) else {
+                return false;
+            };
+            if !looks.styles.is_closed(*top) {
+                return false;
+            }
+            looks.styles.drop_rules(*top);
+            self.collect_tree(document, *top, looks);
+            looks.styles.spoil(host, Reach::OWN.and(Reach::INNER));
+            looks.styles.is_closed(*top)
+        })
+    }
+
+    /// Reports whether the styles of an element can depend on how the page is laid
+    /// out: a container is around it, or something else asks for that.
+    fn is_contained(&self, node: NodeRef, looks: &Looks) -> bool {
+        if looks.asks_boxes.get() {
+            return true;
+        }
+        let live = Live::new(self, node);
+        std::iter::successors(Some(node), |node| css::cascade::shown_parent(*node, &live)).any(
+            |node| {
+                let style = looks.styles.style(node, &live);
+                !style.get(Property::CONTAINER_TYPE).is(Word::NORMAL)
+            },
+        )
+    }
+
+    /// Finds out what the styles of an element depend on, before they are read.
+    fn settle_styles(&self, node: NodeRef) {
+        let document = node.owner();
+        if info(document).is_none() {
+            return;
+        }
+        let looks = self.looks(document);
+        if looks.asks.get() && self.is_contained(node, &looks) {
             let _ = self.view_of(document);
         } else {
             self.flush_motion(document);
@@ -413,40 +631,39 @@ impl Web {
     /// are known.
     pub fn settle_looks(&self, document: NodeRef) {
         let looks = info(document).and_then(|info| info.looks.borrow().clone());
-        if looks.is_some_and(|looks| looks.asks.get()) {
+        if looks.is_some_and(|looks| looks.asks_boxes.get()) {
             let _ = self.view_of(document);
         }
     }
 
     /// Reads a style, again if it turns out to depend on containers.
-    fn read_style<R>(&self, document: NodeRef, read: impl Fn(&Styles) -> R) -> R {
-        self.settle_styles(document);
+    fn read_style<R>(&self, node: NodeRef, read: impl Fn(&Styles) -> R) -> R {
+        let document = node.owner();
+        self.settle_styles(node);
         let looks = self.looks(document);
         let had_asked = looks.asks.get();
         let found = read(&looks.styles);
         if had_asked || !looks.asks.get() {
             return found;
         }
-        self.settle_styles(document);
+        self.settle_styles(node);
         read(&self.looks(document).styles)
     }
 
     /// Returns the style of an element that is shown.
     pub fn style_of(&self, node: NodeRef) -> Rc<Style> {
-        self.read_style(node.owner(), |styles| {
-            styles.style(node, &Live::new(self, node))
-        })
+        self.read_style(node, |styles| styles.style(node, &Live::new(self, node)))
     }
 
     /// Returns the style of a pseudo-element, if rules are for it.
     pub fn pseudo_style(&self, node: NodeRef, key: PseudoKey) -> Option<Rc<Style>> {
-        self.read_style(node.owner(), |styles| {
+        self.read_style(node, |styles| {
             let live = Live::new(self, node);
             if key.is_highlight() {
                 return styles.highlight(node, key, &live).map(|own| own.style);
             }
             let key = key.settled(styles.style(node, &live).flow());
-            styles.pseudo(node, key, &live)
+            styles.pseudo_in_full(node, key, &live)
         })
     }
 
@@ -541,9 +758,9 @@ impl Web {
         if own.sheet_wait.replace(0) > 0 {
             self.release_sheet(node);
         }
-        if own.sheet.take().is_some() {
+        if let Some(owned) = own.sheet.take() {
             own.sheet_object.set(None);
-            self.sheets_changed(document);
+            self.rules_moved(root(node), &owned.sheet.rules.borrow());
         }
         if !is_connected(node) || info(document).is_none_or(|info| info.global.get().is_none()) {
             return;
@@ -557,7 +774,7 @@ impl Web {
             return;
         }
         let text = crate::form::own_text(node);
-        let nonce = attribute(node, name::nonce).unwrap_or_default();
+        let nonce = crate::csp::nonce_of(node);
         let wanted = crate::csp::Use::Inline {
             kind: crate::csp::Inline::Style,
             nonce: &nonce,
@@ -731,7 +948,7 @@ impl Web {
             is_clean,
         }));
         self.read_motion(document, &sheet);
-        self.sheets_changed(document);
+        self.rules_moved(root(node), &sheet.rules.borrow());
         self.load_imports(node, &sheet, 0);
     }
 
@@ -740,6 +957,10 @@ impl Web {
         let own = self.info(node);
         let ticket = own.ticket.get();
         let document = node.owner();
+        let has_any = |rule: &Rc<css::sheet::Rule>| matches!(rule.kind, RuleKind::Import(_));
+        if !sheet.rules.borrow().iter().any(has_any) {
+            return;
+        }
         let device = self.device_for(self.global_for(document));
         let is_used = sheet.media.borrow().matches(&device);
         let rules = sheet.rules.borrow().clone();
@@ -789,7 +1010,7 @@ impl Web {
                 {
                     *import.sheet.borrow_mut() = Some(sheet.clone());
                     web.read_motion(node.owner(), &sheet);
-                    web.sheets_changed(node.owner());
+                    web.tree_sheets_changed(root(node));
                     web.load_imports(node, &sheet, depth + 1);
                 }
                 web.sheet_part_done(node, ticket, is_there);
@@ -866,7 +1087,7 @@ impl Web {
     pub fn choose_sheet(&self, node: NodeRef, is_disabled: bool) {
         if let Some(owned) = owned(node) {
             owned.sheet.is_disabled.set(is_disabled);
-            self.sheets_changed(node.owner());
+            self.tree_sheets_changed(root(node));
         }
     }
 }

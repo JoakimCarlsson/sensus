@@ -1,5 +1,7 @@
 //! Where everything of a page goes.
 
+mod again;
+pub use again::Findings;
 mod align;
 mod anchor;
 mod autospace;
@@ -16,6 +18,7 @@ pub mod ellipsis;
 pub mod engine;
 mod exclusion;
 pub mod features;
+pub mod fit;
 mod flex;
 pub mod font_values;
 pub mod fonts;
@@ -23,13 +26,18 @@ pub mod fragment;
 pub mod gaps;
 pub mod geometry;
 mod grid;
+mod group;
+mod hanging;
+pub mod hyphenate;
 pub mod inline;
+pub mod justify;
 mod line;
 pub use line::is_marked_under;
 pub mod motion;
 mod motion_url;
 mod paging;
 mod punctuation;
+mod reluctance;
 mod runs;
 pub mod shape;
 pub mod shaping;
@@ -40,6 +48,7 @@ mod table;
 pub mod tree;
 mod trim;
 pub mod view;
+mod white_space;
 
 pub use anchor::Choice;
 pub use engine::{Engine, Pages, Space, length};

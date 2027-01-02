@@ -542,8 +542,9 @@ impl Web {
             sides.set(now);
         }
         let looks = info.looks.borrow().clone();
-        if looks.is_some_and(|looks| looks.asks.get()) {
-            crate::info::bump();
+        if let Some(looks) = looks.filter(|looks| looks.asks.get()) {
+            looks.fitted.set(std::ptr::null());
+            info.motion.look_again();
         }
         let mut waiting = info.scroll_events.borrow_mut();
         if !waiting.contains(&target) {
@@ -649,6 +650,14 @@ impl Web {
         } else if is_top && let Some((scene, view)) = self.view_of(document) {
             let what = Scroller::Window(document);
             self.scroll_to(&scene, &view, what, (0.0, 0.0), Way::To, None);
+        }
+    }
+
+    /// Scrolls a document to a place at once.
+    pub fn scroll_document(&self, document: NodeRef, to: (f64, f64)) {
+        if let Some((scene, view)) = self.view_of(document) {
+            let what = Scroller::Window(document);
+            self.scroll_to(&scene, &view, what, to, Way::To, Some(false));
         }
     }
 

@@ -29,13 +29,16 @@ impl Vm {
         data.length.set(array.dense().len() as u32);
     }
 
-    /// Makes an object with properties programs can change.
+    /// Makes an object with properties programs can change. Nothing else has to
+    /// keep the values alive.
     pub fn object_with(&self, entries: &[(&str, Value)]) -> Obj {
-        let object = self.new_object();
-        for (name, value) in entries {
-            self.put(object, self.key(name), *value, Attributes::ALL);
-        }
-        object
+        self.heap.pause(|| {
+            let object = self.new_object();
+            for (name, value) in entries {
+                self.put(object, self.key(name), *value, Attributes::ALL);
+            }
+            object
+        })
     }
 
     /// Makes an object impossible to extend and its properties impossible to

@@ -106,7 +106,8 @@ pub struct Stack {
     registers: UnsafeCell<Vec<Value>>,
     /// The frames, the running function last.
     frames: UnsafeCell<Vec<Frame>>,
-    /// Number of registers in use.
+    /// Number of registers in use. It is never lower in a function than it was in
+    /// its caller, as what the caller has above it would not be kept alive.
     top: Cell<usize>,
 }
 

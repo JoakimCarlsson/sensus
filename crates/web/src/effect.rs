@@ -481,10 +481,10 @@ impl Values<'_> {
 
 /// Returns a value of a property of the page as it is kept.
 pub fn raw(text: &str) -> css::Value {
-    css::Value::Raw(Rc::new(css::value::Raw {
-        text: text.to_owned(),
-        base: String::new(),
-    }))
+    css::Value::Raw(Rc::new(css::value::Raw::new(
+        text.to_owned(),
+        String::new(),
+    )))
 }
 
 /// Returns the value a style has; `initial` for a property of the page that was

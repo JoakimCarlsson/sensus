@@ -316,13 +316,12 @@ impl Web {
 
     /// Tells pages what changed about what they may do.
     pub fn grants_changed(&self) {
-        let globals = self.roots.globals.borrow().clone();
-        for global in globals {
+        for global in self.all_globals().iter().copied() {
             let Some(permissions) = self.from_navigator(global, "permissions") else {
                 continue;
             };
             let answers = data::<AnswersData>(&permissions).map(|own| own.0.borrow().clone());
-            for answer in answers.unwrap_or_default() {
+            for answer in self.hold(answers.unwrap_or_default()).iter().copied() {
                 let own = data::<StatusData>(&answer).expect("answers have data");
                 let state = self.grant_state(own.global, &own.name);
                 if *own.state.borrow() != state {
@@ -337,8 +336,7 @@ impl Web {
     /// Moves the device, or takes away what is known about its place.
     pub fn move_to(&self, spot: Option<Spot>) {
         self.spot.set(spot);
-        let globals = self.roots.globals.borrow().clone();
-        for global in globals {
+        for global in self.all_globals().iter().copied() {
             let Some(locator) = self.from_navigator(global, "geolocation") else {
                 continue;
             };
@@ -347,7 +345,7 @@ impl Web {
                 let watches = own.watches.borrow();
                 watches.iter().map(|one| (one.found, one.failed)).collect()
             };
-            for (found, failed) in watches {
+            for (found, failed) in self.hold(watches).iter().copied() {
                 self.in_realm(self.realm_of_window(global), || locate(self, found, failed));
             }
         }

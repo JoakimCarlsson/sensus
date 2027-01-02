@@ -161,7 +161,7 @@ impl Space {
 }
 
 /// A colour with exact parts. Missing parts are NaN.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Exact {
     /// The space.
     pub space: Space,
@@ -169,6 +169,18 @@ pub struct Exact {
     pub parts: [f64; 3],
     /// The opacity.
     pub alpha: f64,
+}
+
+impl PartialEq for Exact {
+    /// Reports whether both are the same colour, where a missing part is only
+    /// the same as another missing one.
+    fn eq(&self, other: &Exact) -> bool {
+        let is_same = |one: f64, other: f64| one == other || one.is_nan() && other.is_nan();
+        let mut parts = self.parts.into_iter().zip(other.parts);
+        self.space == other.space
+            && is_same(self.alpha, other.alpha)
+            && parts.all(|(one, other)| is_same(one, other))
+    }
 }
 
 /// Which way angles are mixed.
